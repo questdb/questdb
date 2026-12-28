@@ -122,24 +122,30 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
     }
 
     public void clear() {
-        ilpTudCache.clear();
-        recvBuffer.clear();
-        error.clear();
-        currentStatus = Status.OK;
-        errorLine = 0;
-        line = 0;
-        sendStatus = SendStatus.NONE;
-        cleanupGzip();
+        try {
+            ilpTudCache.clear();
+        } finally {
+            recvBuffer.clear();
+            error.clear();
+            currentStatus = Status.OK;
+            errorLine = 0;
+            line = 0;
+            sendStatus = SendStatus.NONE;
+            cleanupGzip();
+        }
     }
 
     @Override
     public void close() {
         Misc.free(appender);
         Misc.free(recvBuffer);
-        Misc.free(ilpTudCache);
-        Misc.free(symbolCachePool);
-        Misc.free(parser);
-        cleanupGzip();
+        try {
+            Misc.free(ilpTudCache);
+        } finally {
+            Misc.free(symbolCachePool);
+            Misc.free(parser);
+            cleanupGzip();
+        }
     }
 
     public void commit() {
@@ -243,8 +249,18 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
 
     @Override
     public void onDisconnected() {
-        clear();
-        ilpTudCache.reset();
+        Throwable failure = null;
+        try {
+            clear();
+        } catch (Throwable th) {
+            failure = th;
+        }
+        try {
+            ilpTudCache.reset();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void onMessageComplete() {

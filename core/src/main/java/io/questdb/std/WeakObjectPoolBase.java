@@ -74,8 +74,8 @@ abstract class WeakObjectPoolBase<T> {
                 } catch (Throwable closeEx) {
                     clearFailure = Misc.foldCleanupFailurePreferringError(clearFailure, closeEx);
                 }
-                if (clearFailure instanceof Error) {
-                    throw (Error) clearFailure;
+                if (clearFailure instanceof Error err) {
+                    throw err;
                 }
                 throw (RuntimeException) clearFailure;
             }

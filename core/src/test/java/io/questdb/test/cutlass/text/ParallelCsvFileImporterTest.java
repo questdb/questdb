@@ -193,7 +193,6 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
             executeWithPool(
                     2, 8, ff, CommitMode.SYNC,
                     (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
-                        execute(compiler, "CREATE TABLE IF NOT EXISTS t_other (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", sqlExecutionContext);
                         final String tableName = "alltypes_poison_" + poisonPoint;
                         final AtomicBoolean poisonedOnce = new AtomicBoolean();
                         final AtomicInteger postPoisonPhasesStarted = new AtomicInteger();
@@ -465,7 +464,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                 }
         );
 
-        // Case 5: NOSYNC negative control — createTable msync failure stays TextImportException and does not poison engine.
+        // Case 5: NOSYNC negative control -- createTable msync failure stays TextImportException and does not poison engine.
         executeWithPool(
                 2, 8, ff, CommitMode.NOSYNC,
                 (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
@@ -1073,13 +1072,28 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             failRollbackMsync.set(false);
                             engine.resetDurabilityFailure();
                         }
+                        Assert.assertTrue("rollback msync EIO must have fired", rollbackMsyncFired.get());
+                        Assert.assertEquals(
+                                "SerialCsvFileImporter.process() must free NATIVE_IMPORT buffer when textLoader.clear() throws",
+                                importMemBefore,
+                                Unsafe.getMemUsedByTag(MemoryTag.NATIVE_IMPORT)
+                        );
+                        // Reusing the same importer exercises cleared CairoTextWriter/TextLoader state (would fail
+                        // assert writer == null in CairoTextWriter.prepareTable if clear() did not reset in finally).
+                        importer.of(
+                                "serial_reuse_ok",
+                                "test-alltypes-with-gaps.csv",
+                                2,
+                                (byte) ',',
+                                null,
+                                null,
+                                true,
+                                sqlExecutionContext.getCircuitBreaker(),
+                                Atomicity.SKIP_ALL
+                        );
+                        importer.process(AllowAllSecurityContext.INSTANCE);
                     }
-                    Assert.assertTrue("rollback msync EIO must have fired", rollbackMsyncFired.get());
-                    Assert.assertEquals(
-                            "SerialCsvFileImporter.process() must free NATIVE_IMPORT buffer when textLoader.clear() throws",
-                            importMemBefore,
-                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_IMPORT)
-                    );
+                    Assert.assertNotNull("reused SerialCsvFileImporter must import cleanly", engine.getTableTokenIfExists("serial_reuse_ok"));
 
                     // Case 2: TextLoader.close() and TextLoader.closeWriter() with an uncommitted 1-column
                     // non-WAL TableWriter hitting rollback msync EIO must free ddlMem/TextLoader buffers and null writer.
@@ -1130,7 +1144,21 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                                 engine.resetDurabilityFailure();
                             }
                             Assert.assertTrue("TextLoader.closeWriter() msync EIO must have fired", rollbackMsyncFired.get());
+                            Assert.assertNull("closeWriter() must clear metadata even when writer.close() throws", closeWriterLoader.getMetadata());
+                            // Reusing the same TextLoader after closeWriter() threw must succeed cleanly (fails
+                            // assert writer == null if closeWriter() did not null writer in finally).
+                            closeWriterLoader.configureDestination(new Utf8String("tl_rollback_eio"), false, Atomicity.SKIP_ALL, PartitionBy.NONE, null, null);
+                            closeWriterLoader.configureColumnDelimiter((byte) ',');
+                            closeWriterLoader.setForceHeaders(true);
+                            closeWriterLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+                            closeWriterLoader.parse(buf, buf + csvBytes.length, AllowAllSecurityContext.INSTANCE);
+                            closeWriterLoader.wrapUp();
                         }
+                        refreshTablesInBaseEngine();
+                        assertQuery("SELECT v FROM tl_rollback_eio").noLeakCheck().expectSize().returns("""
+                                v
+                                42
+                                """);
                     } finally {
                         Unsafe.free(buf, csvBytes.length, MemoryTag.NATIVE_DEFAULT);
                     }

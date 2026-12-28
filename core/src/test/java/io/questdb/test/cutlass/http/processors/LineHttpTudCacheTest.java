@@ -25,6 +25,7 @@
 package io.questdb.test.cutlass.http.processors;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
@@ -34,6 +35,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
+import io.questdb.cutlass.http.processors.LineHttpProcessorState;
 import io.questdb.cutlass.http.processors.LineHttpTudCache;
 import io.questdb.cutlass.line.tcp.DefaultColumnTypes;
 import io.questdb.cutlass.line.tcp.LineProtocolException;
@@ -58,6 +60,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.ref.WeakReference;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -72,6 +75,117 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             + Files.PAGE_SIZE + ']';
     private static final String SERVER_TIMESTAMP_MESSAGE = "table: v; backfill row without a designated timestamp takes the server's time, "
             + "which falls in or past the managed zone of the materialized view";
+
+    @Test
+    public void testCloseClearAndResetFreeAllResourcesWhenWalWriterCloseThrows() throws Exception {
+        // When WalWriter.doClose() throws CairoError on a poisoned engine under SYNC, LineHttpTudCache
+        // (close/reset/clear) and LineHttpProcessorState (close/onDisconnected/clear) must still close
+        // every remaining WalWriter and free native ddlMem, Path, SymbolCache pool, LineTcpParser, and gzip state.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failWalCloseMsync = new AtomicBoolean();
+        final AtomicBoolean msyncFired = new AtomicBoolean();
+        final FilesFacade customFf = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
+                        && failWalCloseMsync.compareAndSet(true, false)) {
+                    msyncFired.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected ilp http wal close msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+        };
+
+        try {
+            assertMemoryLeak(customFf, () -> {
+                execute("CREATE TABLE t_ilp_eio_1 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE TABLE t_ilp_eio_2 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final LineHttpProcessorConfiguration lineConfig =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+                final String twoTablePayload =
+                        "t_ilp_eio_1 v=1i 1000000000\n" +
+                                "t_ilp_eio_2 v=2i 2000000000\n";
+                final long payloadMem = TestUtils.toMemory(twoTablePayload);
+                try {
+                    // Case 1: LineHttpProcessorState.close() with 2 cached WAL writers hits msync EIO on the 1st writer;
+                    // must still close the 2nd WAL writer and free ddlMem, path, symbolCachePool, and parser.
+                    final LineHttpProcessorState stateClose = new LineHttpProcessorState(1024, 1024, engine, lineConfig);
+                    stateClose.of(1, CommonUtils.TIMESTAMP_UNIT_NANOS, AllowAllSecurityContext.INSTANCE);
+                    stateClose.parse(payloadMem, payloadMem + twoTablePayload.length());
+                    Assert.assertEquals(2, engine.getBusyWalWriterCount());
+                    Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                            CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before state close")
+                    ));
+                    failWalCloseMsync.set(true);
+                    try {
+                        stateClose.close();
+                        Assert.fail("expected CairoError from LineHttpProcessorState.close()");
+                    } catch (CairoError expected) {
+                        Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                    } finally {
+                        failWalCloseMsync.set(false);
+                        engine.resetDurabilityFailure();
+                    }
+                    Assert.assertTrue("msync EIO must have fired during stateClose.close()", msyncFired.get());
+                    Assert.assertEquals("all cached WAL writers must be closed on close()", 0, engine.getBusyWalWriterCount());
+
+                    // Case 2: LineHttpProcessorState.onDisconnected() (clear() + ilpTudCache.reset()) with 2 cached
+                    // WAL writers hits msync EIO on the 1st writer; must close the 2nd writer too, and subsequent
+                    // close() must free all native state cleanly.
+                    msyncFired.set(false);
+                    try (LineHttpProcessorState stateDisc = new LineHttpProcessorState(1024, 1024, engine, lineConfig)) {
+                        stateDisc.of(2, CommonUtils.TIMESTAMP_UNIT_NANOS, AllowAllSecurityContext.INSTANCE);
+                        stateDisc.parse(payloadMem, payloadMem + twoTablePayload.length());
+                        Assert.assertEquals(2, engine.getBusyWalWriterCount());
+                        Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before disconnect")
+                        ));
+                        failWalCloseMsync.set(true);
+                        try {
+                            stateDisc.onDisconnected();
+                            Assert.fail("expected CairoError from LineHttpProcessorState.onDisconnected()");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                        } finally {
+                            failWalCloseMsync.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                        Assert.assertTrue("msync EIO must have fired during onDisconnected()", msyncFired.get());
+                        Assert.assertEquals("all cached WAL writers must be closed on onDisconnected()", 0, engine.getBusyWalWriterCount());
+                    }
+
+                    // Case 3: distressed LineHttpTudCache.clear() with 2 cached WAL writers hits msync EIO on the 1st
+                    // writer; must close the 2nd writer, clear the map, and reset distressed flag.
+                    msyncFired.set(false);
+                    try (IlpRequest req = new IlpRequest()) {
+                        req.append(AllowAllSecurityContext.INSTANCE, "t_ilp_eio_1 v=3i 3000000");
+                        req.append(AllowAllSecurityContext.INSTANCE, "t_ilp_eio_2 v=4i 4000000");
+                        Assert.assertEquals(2, engine.getBusyWalWriterCount());
+                        Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before clear")
+                        ));
+                        failWalCloseMsync.set(true);
+                        try {
+                            req.discard();
+                            Assert.fail("expected CairoError from distressed LineHttpTudCache.clear()");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                        } finally {
+                            failWalCloseMsync.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                        Assert.assertTrue("msync EIO must have fired during distressed clear()", msyncFired.get());
+                        Assert.assertEquals("all cached WAL writers must be closed on distressed clear()", 0, engine.getBusyWalWriterCount());
+                    }
+                } finally {
+                    Unsafe.free(payloadMem, twoTablePayload.length(), MemoryTag.NATIVE_DEFAULT);
+                }
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        }
+    }
 
     @Test
     public void testAppendAuthorizesViewLineWithoutTimestampFirst() throws Exception {

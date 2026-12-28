@@ -511,6 +511,12 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
             } else {
                 ioContextFactory.done(context);
             }
+        } catch (Throwable th) {
+            LOG.critical()
+                    .$("failed to clean up disconnected context [fd=").$(fd)
+                    .$(", src=").$(DISCONNECT_SOURCES[src])
+                    .$(", ex=").$(th)
+                    .I$();
         } finally {
             connectionCount.decrementAndGet();
             checkConnectionLimitAndRestartListener();

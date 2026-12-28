@@ -1159,8 +1159,8 @@ public class CairoEngineTest extends AbstractCairoTest {
     public void testFailedWalCtasRollbackDoesNotStealConcurrentTableNameLock() throws Exception {
         // Session A starts WAL CTAS for `dst`; mid-copy Session B drops `dst` and Session C acquires
         // TableNameRegistry.LOCKED_TOKEN for `dst` (as concurrent CREATE TABLE / RENAME TABLE / COPY does).
-        // When Session A's copy fails — both unpoisoned (drop throws tableDoesNotExist) and poisoned (drop
-        // skipped by !engine.isDurabilityFailed()) — CTAS rollback must NOT strip Session C's LOCKED_TOKEN.
+        // When Session A's copy fails -- both unpoisoned (drop throws tableDoesNotExist) and poisoned (drop
+        // skipped by !engine.isDurabilityFailed()) -- CTAS rollback must NOT strip Session C's LOCKED_TOKEN.
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         for (boolean legacyPlanner : new boolean[]{false, true}) {
             node1.setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacyPlanner);

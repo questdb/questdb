@@ -128,20 +128,29 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         Misc.free(recvBuffer);
         peerDisconnected = false;
         goodMeasurement = true;
+        Throwable failure = null;
         ObjList<Utf8String> keys = tableUpdateDetailsUtf8.keys();
         for (int n = keys.size() - 1; n >= 0; --n) {
             final Utf8String tableNameUtf8 = keys.get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
-            tud.close();
             tableUpdateDetailsUtf8.remove(tableNameUtf8);
+            try {
+                tud.close();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     public void close() {
-        clear();
-        Misc.free(authenticator);
-        Misc.free(parser);
+        try {
+            clear();
+        } finally {
+            Misc.free(authenticator);
+            Misc.free(parser);
+        }
     }
 
     public long commitWalTables(long wallClockMillis) {

@@ -398,7 +398,11 @@ public class WaitProcessor extends SynchronizedJob implements RescheduleContext,
             dispatcher.registerChannel(context, IOOperation.READ);
         } catch (ServerDisconnectException e) {
             HttpConnectionContext context = (HttpConnectionContext) retry;
-            dispatcher.disconnect((HttpConnectionContext) retry, context.getDisconnectReason());
+            dispatcher.disconnect(context, context.getDisconnectReason());
+        } catch (Throwable th) {
+            HttpConnectionContext context = (HttpConnectionContext) retry;
+            dispatcher.disconnect(context, IODispatcher.DISCONNECT_REASON_SERVER_ERROR);
+            throw th;
         }
     }
 

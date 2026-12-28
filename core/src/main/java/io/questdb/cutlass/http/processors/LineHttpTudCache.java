@@ -28,6 +28,7 @@ import io.questdb.Telemetry;
 import io.questdb.TelemetryEvent;
 import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
@@ -87,34 +88,49 @@ public class LineHttpTudCache implements QuietCloseable {
     }
 
     public void clear() {
+        Throwable failure = null;
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0, n = keys.size(); i < n; i++) {
-            Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
+            Utf8Sequence tableName = keys.get(i);
             WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-            if (distressed) {
-                Misc.free(tud);
-            } else {
-                tud.rollback();
+            try {
+                if (distressed) {
+                    Misc.free(tud);
+                } else {
+                    tud.rollback();
+                }
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
             }
         }
         if (distressed) {
             tableUpdateDetails.clear();
             distressed = false;
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     public void close() {
         // Close happens when HTTP connection is closed
-        ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
-            WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-            Misc.free(tud);
+        Throwable failure = null;
+        try {
+            ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                Utf8Sequence tableName = keys.get(i);
+                WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
+                try {
+                    Misc.free(tud);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
+            }
+        } finally {
+            tableUpdateDetails.clear();
+            Misc.free(ddlMem);
+            Misc.free(path);
         }
-        tableUpdateDetails.clear();
-        Misc.free(ddlMem);
-        Misc.free(path);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void commitAll() throws Throwable {
@@ -209,13 +225,22 @@ public class LineHttpTudCache implements QuietCloseable {
     }
 
     public void reset() {
-        ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
-            WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-            Misc.free(tud);
+        Throwable failure = null;
+        try {
+            ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                Utf8Sequence tableName = keys.get(i);
+                WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
+                try {
+                    Misc.free(tud);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
+            }
+        } finally {
+            tableUpdateDetails.clear();
         }
-        tableUpdateDetails.clear();
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void setDistressed() {

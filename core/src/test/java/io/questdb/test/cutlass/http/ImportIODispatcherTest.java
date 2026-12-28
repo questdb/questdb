@@ -24,10 +24,12 @@
 
 package io.questdb.test.cutlass.http;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
+import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
@@ -495,13 +497,17 @@ public class ImportIODispatcherTest extends AbstractTest {
 
     @Test
     public void testMidUploadDisconnectRollbackMsyncEioFreesContext() throws Exception {
-        // An HTTP /imp upload with an uncommitted row in a 1-column non-WAL table disconnects while
-        // rollback msync throws fatal EIO in SYNC mode. AbstractIODispatcher.doDisconnect ->
-        // WeakObjectPoolBase.push -> HttpConnectionContext.clear() -> TextImportProcessorState.clear()
-        // must close the context (freeing TextLoader and HTTP buffers), decrement connectionCount, and
-        // leave zero native memory or fd leaks.
+        // Exercises three AbstractIODispatcher.doDisconnect paths when an HTTP /imp upload with an
+        // uncommitted row in a 1-column non-WAL table hits fatal rollback msync EIO under SYNC:
+        // Case 1 (client disconnect, closed=false): frees context via WeakObjectPoolBase.push -> close(),
+        //         decrements connectionCount to 0, and leaves subsequent HTTP requests working.
+        // Case 2 (server shutdown with /imp + 2nd live socket open, closed=true): hits Misc.free(context)
+        //         and TextImportProcessorState.close()'s exception edge, and still closes the 2nd socket,
+        //         serverFd, and OS multiplexer with zero leaks.
+        // Case 3 (idle timeout with clean C0 ahead of failing /imp C1): pending.zapTop() still runs so
+        //         a newly accepted connection C2 is neither killed nor aliased.
         final AtomicLong colFd = new AtomicLong(-1);
-        final SOCountDownLatch rowWrittenLatch = new SOCountDownLatch(1);
+        final AtomicReference<SOCountDownLatch> rowWrittenLatchRef = new AtomicReference<>(new SOCountDownLatch(1));
         final AtomicBoolean failRollbackMsync = new AtomicBoolean();
         final AtomicBoolean msyncFired = new AtomicBoolean();
         final FilesFacade ff = new TestFilesFacadeImpl() {
@@ -509,7 +515,7 @@ public class ImportIODispatcherTest extends AbstractTest {
             public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
                 final long addr = super.mmap(fd, len, offset, flags, memoryTag);
                 if (fd == colFd.get() && addr != FilesFacade.MAP_FAILED) {
-                    rowWrittenLatch.countDown();
+                    rowWrittenLatchRef.get().countDown();
                 }
                 return addr;
             }
@@ -547,51 +553,189 @@ public class ImportIODispatcherTest extends AbstractTest {
             }
         };
 
-        new HttpQueryTestBuilder()
+        final StringBuilder partialUploadBuilder = new StringBuilder()
+                .append("POST /imp?name=imp_disc_eio&forceHeader=true&delimiter=, HTTP/1.1\r\n")
+                .append("Host: localhost:9001\r\n")
+                .append("Content-Length: 100000\r\n")
+                .append("Content-Type: multipart/form-data; boundary=----b1\r\n")
+                .append("\r\n")
+                .append("------b1\r\n")
+                .append("Content-Disposition: form-data; name=\"data\"; filename=\"d.csv\"\r\n")
+                .append("\r\n")
+                .append("v\r\n");
+        for (int i = 0; i < 120; i++) {
+            partialUploadBuilder.append(i).append("\r\n");
+        }
+        final byte[] partialUploadBytes = partialUploadBuilder.toString().getBytes(StandardCharsets.UTF_8);
+
+        // Case 1: client disconnect (closed == false).
+        final HttpQueryTestBuilder case1Builder = new HttpQueryTestBuilder()
                 .withTempFolder(root)
                 .withWorkerCount(1)
                 .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder())
-                .withTelemetry(false)
-                .run(syncConfig, (engine, sqlExecutionContext) -> {
-                    engine.execute("CREATE TABLE imp_disc_eio (v INT)", sqlExecutionContext);
-                    final SOCountDownLatch writerReturnedLatch = new SOCountDownLatch(1);
-                    engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
-                        if (factoryType == PoolListener.SRC_WRITER
-                                && event == PoolListener.EV_RETURN
-                                && name != null && Chars.equals("imp_disc_eio", name.getTableName())) {
-                            writerReturnedLatch.countDown();
-                        }
+                .withTelemetry(false);
+        case1Builder.run(syncConfig, (engine, sqlExecutionContext) -> {
+            engine.execute("CREATE TABLE imp_disc_eio (v INT)", sqlExecutionContext);
+            final SOCountDownLatch writerReturnedLatch = new SOCountDownLatch(1);
+            engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                if (factoryType == PoolListener.SRC_WRITER
+                        && event == PoolListener.EV_RETURN
+                        && name != null && Chars.equals("imp_disc_eio", name.getTableName())) {
+                    writerReturnedLatch.countDown();
+                }
+            });
+            try {
+                try (Socket client = new Socket("127.0.0.1", 9001)) {
+                    final OutputStream out = client.getOutputStream();
+                    out.write(partialUploadBytes);
+                    out.flush();
+                    Assert.assertTrue("upload chunk must open column v.d", rowWrittenLatchRef.get().await(TimeUnit.SECONDS.toNanos(10)));
+                    failRollbackMsync.set(true);
+                }
+                Assert.assertTrue("disconnect must release TableWriter", writerReturnedLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                Assert.assertTrue("rollback msync EIO must have fired on disconnect", msyncFired.get());
+                Assert.assertTrue(engine.isDurabilityFailed());
+                TestUtils.assertEventually(() -> Assert.assertEquals(
+                        "doDisconnect must decrement connectionCount even when cleanup throws",
+                        0,
+                        case1Builder.getHttpServer().getGroupConnectionCount(0)
+                ));
+            } finally {
+                failRollbackMsync.set(false);
+                engine.setPoolListener(null);
+                engine.resetDurabilityFailure();
+            }
+            new SendAndReceiveRequestBuilder().execute(
+                    "GET /exec?query=select+1 HTTP/1.1\r\nHost: localhost:9001\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\n" +
+                            "Server: questDB/1.0\r\n" +
+                            "Date: Thu, 1 Jan 1970 00:00:00 GMT\r\n" +
+                            "Transfer-Encoding: chunked\r\n" +
+                            "Content-Type: application/json; charset=utf-8\r\n" +
+                            "Connection: close\r\n" +
+                            "Keep-Alive: timeout=5, max=10000\r\n" +
+                            "\r\n" +
+                            "63\r\n" +
+                            "{\"query\":\"select 1\",\"columns\":[{\"name\":\"1\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}\r\n" +
+                            "00\r\n" +
+                            "\r\n"
+            );
+        });
+
+        // Case 2: server shutdown while stalled /imp upload AND a 2nd live client socket are open (closed == true).
+        colFd.set(-1);
+        rowWrittenLatchRef.set(new SOCountDownLatch(1));
+        msyncFired.set(false);
+        final SOCountDownLatch shutdownWriterReturnedLatch = new SOCountDownLatch(1);
+        final AtomicReference<CairoEngine> shutdownEngineRef = new AtomicReference<>();
+        try (Socket uploadClient = new Socket(); Socket secondClient = new Socket()) {
+            new HttpQueryTestBuilder()
+                    .withTempFolder(root)
+                    .withWorkerCount(1)
+                    .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder())
+                    .withTelemetry(false)
+                    .run(syncConfig, (engine, sqlExecutionContext) -> {
+                        shutdownEngineRef.set(engine);
+                        engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                            if (factoryType == PoolListener.SRC_WRITER
+                                    && event == PoolListener.EV_RETURN
+                                    && name != null && Chars.equals("imp_disc_eio", name.getTableName())) {
+                                shutdownWriterReturnedLatch.countDown();
+                            }
+                        });
+                        uploadClient.connect(new java.net.InetSocketAddress("127.0.0.1", 9001));
+                        final OutputStream out = uploadClient.getOutputStream();
+                        out.write(partialUploadBytes);
+                        out.flush();
+                        Assert.assertTrue("case 2 upload chunk must open column v.d", rowWrittenLatchRef.get().await(TimeUnit.SECONDS.toNanos(10)));
+                        secondClient.connect(new java.net.InetSocketAddress("127.0.0.1", 9001));
+                        // Leave both sockets connected while HttpServer.close() runs doDisconnect(..., DISCONNECT_SRC_SHUTDOWN).
+                        failRollbackMsync.set(true);
                     });
-                    try {
-                        final StringBuilder partialUpload = new StringBuilder()
-                                .append("POST /imp?name=imp_disc_eio&forceHeader=true&delimiter=, HTTP/1.1\r\n")
-                                .append("Host: localhost:9001\r\n")
-                                .append("Content-Length: 100000\r\n")
-                                .append("Content-Type: multipart/form-data; boundary=----b1\r\n")
-                                .append("\r\n")
-                                .append("------b1\r\n")
-                                .append("Content-Disposition: form-data; name=\"data\"; filename=\"d.csv\"\r\n")
-                                .append("\r\n")
-                                .append("v\r\n");
-                        for (int i = 0; i < 120; i++) {
-                            partialUpload.append(i).append("\r\n");
-                        }
-                        try (Socket client = new Socket("127.0.0.1", 9001)) {
-                            final OutputStream out = client.getOutputStream();
-                            out.write(partialUpload.toString().getBytes(StandardCharsets.UTF_8));
-                            out.flush();
-                            Assert.assertTrue("upload chunk must open column v.d", rowWrittenLatch.await(TimeUnit.SECONDS.toNanos(10)));
-                            failRollbackMsync.set(true);
-                        }
-                        Assert.assertTrue("disconnect must release TableWriter", writerReturnedLatch.await(TimeUnit.SECONDS.toNanos(10)));
-                        Assert.assertTrue("rollback msync EIO must have fired on disconnect", msyncFired.get());
-                        Assert.assertTrue(engine.isDurabilityFailed());
-                    } finally {
-                        failRollbackMsync.set(false);
-                        engine.setPoolListener(null);
-                        engine.resetDurabilityFailure();
+            Assert.assertTrue("shutdown doDisconnect must release TableWriter", shutdownWriterReturnedLatch.await(TimeUnit.SECONDS.toNanos(10)));
+            Assert.assertTrue("shutdown rollback msync EIO must have fired", msyncFired.get());
+        } finally {
+            failRollbackMsync.set(false);
+            final CairoEngine eng = shutdownEngineRef.get();
+            if (eng != null) {
+                eng.setPoolListener(null);
+                eng.resetDurabilityFailure();
+            }
+        }
+
+        // Case 3: idle timeout disconnects clean C0 then failing /imp C1; pending.zapTop() must still run so
+        // a newly accepted connection C2 succeeds instead of being killed/aliased by stale pending[0].
+        colFd.set(-1);
+        rowWrittenLatchRef.set(new SOCountDownLatch(1));
+        msyncFired.set(false);
+        final HttpServerConfigurationBuilder shortIdleBuilder = new HttpServerConfigurationBuilder() {
+            @Override
+            public DefaultHttpServerConfiguration build(CairoConfiguration configuration) {
+                final DefaultHttpServerConfiguration base = super.build(configuration);
+                return new DefaultHttpServerConfiguration(configuration, base.getHttpContextConfiguration()) {
+                    @Override
+                    public int getBindPort() {
+                        return base.getBindPort();
                     }
-                });
+
+                    @Override
+                    public long getTimeout() {
+                        return 200L;
+                    }
+
+                    @Override
+                    public int getWorkerCount() {
+                        return base.getWorkerCount();
+                    }
+                };
+            }
+        };
+        final HttpQueryTestBuilder case3Builder = new HttpQueryTestBuilder()
+                .withTempFolder(root)
+                .withWorkerCount(1)
+                .withHttpServerConfigBuilder(shortIdleBuilder)
+                .withTelemetry(false);
+        case3Builder.run(syncConfig, (engine, sqlExecutionContext) -> {
+            final SOCountDownLatch idleWriterReturnedLatch = new SOCountDownLatch(1);
+            engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                if (factoryType == PoolListener.SRC_WRITER
+                        && event == PoolListener.EV_RETURN
+                        && name != null && Chars.equals("imp_disc_eio", name.getTableName())) {
+                    idleWriterReturnedLatch.countDown();
+                }
+            });
+            try (Socket c0 = new Socket("127.0.0.1", 9001);
+                 Socket c1 = new Socket("127.0.0.1", 9001)) {
+                final OutputStream out = c1.getOutputStream();
+                out.write(partialUploadBytes);
+                out.flush();
+                Assert.assertTrue("case 3 upload chunk must open column v.d", rowWrittenLatchRef.get().await(TimeUnit.SECONDS.toNanos(10)));
+                failRollbackMsync.set(true);
+                Assert.assertTrue("idle timeout must disconnect C1 and release TableWriter", idleWriterReturnedLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                Assert.assertTrue("idle rollback msync EIO must have fired", msyncFired.get());
+                TestUtils.assertEventually(() -> Assert.assertEquals(0, case3Builder.getHttpServer().getGroupConnectionCount(0)));
+            } finally {
+                failRollbackMsync.set(false);
+                engine.setPoolListener(null);
+                engine.resetDurabilityFailure();
+            }
+            new SendAndReceiveRequestBuilder().execute(
+                    "GET /exec?query=select+1 HTTP/1.1\r\nHost: localhost:9001\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\n" +
+                            "Server: questDB/1.0\r\n" +
+                            "Date: Thu, 1 Jan 1970 00:00:00 GMT\r\n" +
+                            "Transfer-Encoding: chunked\r\n" +
+                            "Content-Type: application/json; charset=utf-8\r\n" +
+                            "Connection: close\r\n" +
+                            "Keep-Alive: timeout=5, max=10000\r\n" +
+                            "\r\n" +
+                            "63\r\n" +
+                            "{\"query\":\"select 1\",\"columns\":[{\"name\":\"1\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}\r\n" +
+                            "00\r\n" +
+                            "\r\n"
+            );
+            TestUtils.assertEventually(() -> Assert.assertEquals(0, case3Builder.getHttpServer().getGroupConnectionCount(0)));
+        });
     }
 
     @Test
