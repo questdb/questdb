@@ -393,7 +393,7 @@ impl<'a> Array<'a> {
         self.for_each_run(
             #[inline(always)]
             |run| {
-                run.for_each(&mut f);
+                run.for_each_mut(&mut f);
                 Ok(())
             },
         )
@@ -447,18 +447,32 @@ impl Run<'_> {
     /// elements side by side, for one that repeats, and for the others.
     #[inline(always)]
     pub fn for_each(&self, mut f: impl FnMut(f64)) {
+        self.for_each_mut(&mut f);
+    }
+
+    #[inline(always)]
+    fn for_each_mut(&self, f: &mut impl FnMut(f64)) {
         match self.stride {
-            1 => self.elements.iter().for_each(|element| f(double(element))),
-            0 => {
-                if let Some(element) = self.elements.first() {
-                    (0..self.len).for_each(|_| f(double(element)));
+            1 => {
+                for element in self.elements {
+                    f(double(element));
                 }
             }
-            stride => self
-                .elements
-                .iter()
-                .step_by(stride)
-                .for_each(|element| f(double(element))),
+            0 => {
+                if let Some(element) = self.elements.first() {
+                    let value = double(element);
+                    for _ in 0..self.len {
+                        f(value);
+                    }
+                }
+            }
+            stride => {
+                let mut at = 0;
+                while at < self.elements.len() {
+                    f(double(&self.elements[at]));
+                    at += stride;
+                }
+            }
         }
     }
 

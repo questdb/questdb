@@ -268,7 +268,7 @@ pub trait Results<T>: Send + Sync {
         order: Order,
         positions: Range<usize>,
         buffer: &mut Buffer,
-        fill: impl FnOnce(&mut [T]) -> KernelResult<()>,
+        fill: impl FnMut(&mut [T]) -> KernelResult<()>,
     ) -> KernelResult<()>;
 
     /// The same for neighbours that have one result together: `results` has it for the rows up to
@@ -303,7 +303,7 @@ impl<T: Value> Results<T> for Plain {
         order: Order,
         positions: Range<usize>,
         buffer: &mut Buffer,
-        fill: impl FnOnce(&mut [T]) -> KernelResult<()>,
+        fill: impl FnMut(&mut [T]) -> KernelResult<()>,
     ) -> KernelResult<()> {
         // SAFETY: forwarded to the caller.
         unsafe { cells.write_all(order, positions, buffer, fill) }
@@ -322,10 +322,16 @@ impl<T: Value> Results<T> for Plain {
         let first = positions.start;
         // SAFETY: forwarded to the caller.
         unsafe {
-            cells.write_all(order, positions, buffer, |out| {
-                repeat(results, ends, first, out);
-                Ok(())
-            })
+            cells.write_all(
+                order,
+                positions,
+                buffer,
+                #[inline(always)]
+                |out| {
+                    repeat(results, ends, first, out);
+                    Ok(())
+                },
+            )
         }
     }
 }

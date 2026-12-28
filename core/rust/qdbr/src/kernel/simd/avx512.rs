@@ -58,6 +58,17 @@ pub unsafe fn run<T: SimdTask>(task: T) -> T::Output {
     task.run(Avx512(()))
 }
 
+/// Runs `task` out of line with AVX-512 code so repeated callers share one compiled copy.
+///
+/// # Safety
+///
+/// The CPU supports AVX-512 F, BW, VL and DQ, FMA, POPCNT, BMI1 and BMI2.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,fma,popcnt,bmi1,bmi2")]
+#[inline(never)]
+unsafe fn call_out_of_line<T: SimdTask>(task: T) -> T::Output {
+    task.run(Avx512(()))
+}
+
 /// Row offsets 0..16 of a 16-row group.
 static IOTA: [i32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
@@ -72,6 +83,12 @@ impl Simd for Avx512 {
     const HAS_I64_ORDER: bool = true;
     const HAS_SHUFFLE: bool = true;
     const HAS_LONG_CONVERSIONS: bool = true;
+
+    #[inline(always)]
+    fn call<T: SimdTask>(self, task: T) -> T::Output {
+        // SAFETY: `run` constructs `Avx512` only after CPU feature detection proves AVX-512 support.
+        unsafe { call_out_of_line(task) }
+    }
 
     #[inline(always)]
     fn hash_words(self, words: &Words, hashes: &mut [u64; CHUNK], len: usize) {

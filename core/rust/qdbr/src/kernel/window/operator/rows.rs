@@ -135,14 +135,20 @@ impl OwnRows {
             .flat_map(|batch| unsafe { batch.addresses_mut() });
         let mut addresses = self.entries.iter_mut().chain(of_rows);
         let stride = spec.layout.stride();
-        self.spread
-            .split(partitioning, own.shape.form(), tier, stride, |_, to| {
+        self.spread.split(
+            partitioning,
+            own.shape.form(),
+            tier,
+            stride,
+            #[inline(always)]
+            |_, to| {
                 // the rows move in the order in which they came
                 if let Some(address) = addresses.next() {
                     *address = to;
                 }
                 Ok(())
-            })
+            },
+        )
     }
 }
 

@@ -319,7 +319,7 @@ impl<E: Units, const AS_STRING: bool> PreparedKernel for StartsWithConst<E, AS_S
                 cx,
                 self.column_head,
                 #[inline(always)]
-                |text, _| {
+                |text: &[E::Unit], _| {
                     text.get(..prefix_len)
                         .is_some_and(|head| equal_bytes(E::bytes(head), prefix_bytes))
                 },

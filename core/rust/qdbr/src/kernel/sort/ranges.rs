@@ -46,9 +46,8 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::simd::{dispatch, Tier};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::sort::entry::{Entry, TAILS_AHEAD};
-use crate::kernel::sort::run::Loop;
 use std::cmp::Ordering;
 use std::hint::select_unpredictable;
 use std::ops::Range;
@@ -188,7 +187,7 @@ impl<E: Entry> Ranges<E> {
         assert_eq!(keys.len(), ranges.len());
         let has_one_step = self.nodes.len() == 1 && self.nodes[0].word == 0;
         if has_one_step {
-            dispatch(tier, Loop(|| self.find_by_word(keys, ranges)));
+            dispatch(tier, FindByWord { table: self, keys, ranges });
             return;
         }
         for (at, (range, key)) in ranges.iter_mut().zip(keys).enumerate() {
@@ -236,7 +235,24 @@ impl<E: Entry> Ranges<E> {
             *range = self.of(key) as u16;
         }
     }
+}
 
+struct FindByWord<'a, E> {
+    table: &'a Ranges<E>,
+    keys: &'a [E],
+    ranges: &'a mut [u16],
+}
+
+impl<E: Entry> SimdTask for FindByWord<'_, E> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        self.table.find_by_word(self.keys, self.ranges);
+    }
+}
+
+impl<E: Entry> Ranges<E> {
     /// Adds a node for the keys of `sample`, whose first ones go to the open range, and
     /// returns its index. The open range takes the last ones.
     fn add_node(

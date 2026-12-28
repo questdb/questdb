@@ -201,7 +201,8 @@ fn add_offsets(
     values: &mut [i64],
     value_of: impl Fn(i64) -> i64,
 ) {
-    let add = || {
+    let add = #[inline(always)]
+    || {
         for (values, &time) in values.chunks_mut(offsets.len()).zip(times) {
             if time == NULL_TIME {
                 values.fill(NULL_TIME);
@@ -538,7 +539,8 @@ impl HorizonDriver {
         self.through.resize(rows.len(), 0)?;
         let (times, offsets) = (self.times.values()?, self.spec.offsets_of(rows));
         let times = times.get(rows.row..).unwrap_or_default();
-        let bound = |time| clocks.through(clocks.fine(time));
+        let bound = #[inline(always)]
+        |time| clocks.through(clocks.fine(time));
         add_offsets(self.tier, times, offsets, &mut self.through, bound);
         Ok(())
     }
@@ -663,7 +665,14 @@ impl HorizonDriver {
         })?;
         let times = self.times.values()?.get(rows.row..).unwrap_or_default();
         batch.compute(self.spec.time.1, 0, |values, _| {
-            add_offsets(self.tier, times, offsets, values.dense(count)?, |time| time);
+            add_offsets(
+                self.tier,
+                times,
+                offsets,
+                values.dense(count)?,
+                #[inline(always)]
+                |time| time,
+            );
             Ok(())
         })
     }

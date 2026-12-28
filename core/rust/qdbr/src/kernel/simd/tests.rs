@@ -1738,3 +1738,83 @@ fn expand_puts_the_values_to_the_lanes_of_set_bits() {
         check(tier, words, [0x0102_0304; 2]);
     }
 }
+
+#[test]
+fn simd_call_runs_out_of_line_task_on_same_tier() {
+    type Caps = (usize, bool, bool, bool, bool, bool);
+
+    fn caps<S: Simd>() -> Caps {
+        (
+            S::REGISTER_BYTES,
+            S::HAS_FMA,
+            S::COMPARES_WORDS,
+            S::HAS_I64_ORDER,
+            S::HAS_SHUFFLE,
+            S::HAS_LONG_CONVERSIONS,
+        )
+    }
+
+    struct Inner<'a> {
+        words: &'a Words,
+        len: usize,
+    }
+
+    impl SimdTask for Inner<'_> {
+        type Output = (Caps, [u64; CHUNK]);
+
+        #[inline(always)]
+        fn run<S: Simd>(self, simd: S) -> Self::Output {
+            let mut hashes = [0u64; CHUNK];
+            simd.hash_words(self.words, &mut hashes, self.len);
+            (caps::<S>(), hashes)
+        }
+    }
+
+    struct Outer<'a> {
+        words: &'a Words,
+        len: usize,
+    }
+
+    impl SimdTask for Outer<'_> {
+        type Output = (Caps, Caps, [u64; CHUNK]);
+
+        #[inline(always)]
+        fn run<S: Simd>(self, simd: S) -> Self::Output {
+            let (inner_caps, hashes) = simd.call(Inner { words: self.words, len: self.len });
+            (caps::<S>(), inner_caps, hashes)
+        }
+    }
+
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let mut words = Words::new();
+    for slot in words.0.iter_mut() {
+        *slot = rng.random();
+    }
+    let expected = dispatch(
+        Tier::new(Isa::Scalar).unwrap(),
+        HashTask {
+            words: &words,
+            len: CHUNK,
+            _life: std::marker::PhantomData,
+        },
+    );
+
+    let mut tested = 0usize;
+    for &isa in Isa::ALL {
+        if !isa.is_supported() {
+            continue;
+        }
+        let tier = Tier::new(isa).unwrap();
+        let (outer_caps, inner_caps, hashes) = dispatch(tier, Outer { words: &words, len: CHUNK });
+        assert_eq!(
+            outer_caps, inner_caps,
+            "tier {isa:?} changed inside Simd::call"
+        );
+        assert_eq!(
+            hashes, expected,
+            "tier {isa:?} hashes diverged inside Simd::call"
+        );
+        tested += 1;
+    }
+    assert!(tested >= 1);
+}

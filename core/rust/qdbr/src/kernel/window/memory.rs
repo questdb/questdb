@@ -336,7 +336,7 @@ impl Cells {
         order: Order,
         positions: Range<usize>,
         buffer: &mut Buffer,
-        fill: impl FnOnce(&mut [T]) -> KernelResult<()>,
+        mut fill: impl FnMut(&mut [T]) -> KernelResult<()>,
     ) -> KernelResult<()> {
         assert!(positions.end <= order.len() && positions.start <= positions.end);
         if positions.is_empty() {

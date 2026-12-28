@@ -463,6 +463,13 @@ pub trait Simd: Bytes {
     /// # Safety
     /// `out` has room for 8 rows. Those behind the ones that count may change.
     unsafe fn write_kept(self, rows: &[u32; 8], kept: u8, out: *mut u32) -> usize;
+
+    /// Runs `task` in an out-of-line function compiled with this tier's target features,
+    /// sharing one copy per `(tier, task)` across callers without dropping back to baseline SSE2.
+    #[inline(never)]
+    fn call<T: SimdTask>(self, task: T) -> T::Output {
+        task.run(self)
+    }
 }
 
 /// A computation generic over the SIMD tier: [`dispatch`] runs it with the

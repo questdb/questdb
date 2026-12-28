@@ -135,7 +135,15 @@ pub fn sort_by_codes<E: Entry>(
     };
     dispatch(tier, Pack { entries, word, packing, codes: from });
     let digit = Digit::of(bits.div_ceil(passes));
-    let is_other = radix(tier, from, to, |code| code >> MAX_BITS, digit, passes);
+    let is_other = radix(
+        tier,
+        from,
+        to,
+        #[inline(always)]
+        |code| code >> MAX_BITS,
+        digit,
+        passes,
+    );
     // each pass moves the codes, as each bit of the mask differs in some of them
     assert!(is_other != is_even);
     // SAFETY: the codes ended in the last longs of `other`. They are read before an entry

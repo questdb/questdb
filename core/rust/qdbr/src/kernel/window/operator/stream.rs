@@ -764,8 +764,11 @@ fn has_missing(tier: Tier, numbers: &[u32]) -> bool {
     let task = Loop(
         #[inline(always)]
         || {
-            let is_missing = numbers.iter().map(|&number| number == NO_NUMBER);
-            is_missing.fold(false, |any, is_missing| any | is_missing)
+            let mut has_any = false;
+            for &number in numbers {
+                has_any |= number == NO_NUMBER;
+            }
+            has_any
         },
     );
     dispatch(tier, task)

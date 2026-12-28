@@ -95,13 +95,22 @@ fn join_spans(spans: &mut AcVec<Span>) {
 /// windows of rows in time order do.
 fn one_span(tier: Tier, from: &[i64], to: &[i64]) -> Option<Span> {
     let (first, next) = from.split_first()?;
-    let is_joined = || {
-        let windows = from.iter().zip(to).zip(next);
-        windows.fold(true, |all, ((from, to), next)| {
-            all & (from <= next) & (next <= to)
-        })
+    let is_joined = #[inline(always)]
+    || {
+        let mut is_all = true;
+        for ((from, to), next) in from.iter().zip(to).zip(next) {
+            is_all &= (from <= next) & (next <= to);
+        }
+        is_all
     };
-    let last = || to.iter().copied().fold(i64::MIN, i64::max);
+    let last = #[inline(always)]
+    || {
+        let mut max = i64::MIN;
+        for &time in to {
+            max = max.max(time);
+        }
+        max
+    };
     let is_joined = dispatch(tier, Loop(is_joined));
     let last = dispatch(tier, Loop(last));
     (is_joined && *first < last).then(|| Span { first: first + 1, last })

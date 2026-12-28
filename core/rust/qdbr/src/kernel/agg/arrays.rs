@@ -430,23 +430,31 @@ impl<O: Position<P>, const P: usize, V: Source> Elementwise<O, P, V> {
         }
         let run = other_shape.last().map_or(0, int);
         let other_strides = self::strides(other_shape);
-        walk(other_shape, [&other_strides, &strides], |[from, to]| {
-            let others = others.each_ref();
-            change(
-                part_of(&mut parts, to, run),
-                others.map(|part| part.get(from..from + run).unwrap_or_default()),
-                #[inline(always)]
-                |held, other| {
-                    let (has_value, other_has) = (held[0].is_finite(), other[0].is_finite());
-                    let mut merged = O::merge(held, has_value, other, other_has);
-                    if is_before && !has_value && !other_has {
-                        merged[0] = other[0];
-                    }
-                    merged
-                },
-            );
-            KernelResult::Ok(())
-        })?;
+        walk(
+            other_shape,
+            [&other_strides, &strides],
+            #[inline(always)]
+            |[from, to]| {
+                let others = others.each_ref();
+                change(
+                    part_of(&mut parts, to, run),
+                    others.map(
+                        #[inline(always)]
+                        |part| part.get(from..from + run).unwrap_or_default(),
+                    ),
+                    #[inline(always)]
+                    |held, other| {
+                        let (has_value, other_has) = (held[0].is_finite(), other[0].is_finite());
+                        let mut merged = O::merge(held, has_value, other, other_has);
+                        if is_before && !has_value && !other_has {
+                            merged[0] = other[0];
+                        }
+                        merged
+                    },
+                );
+                KernelResult::Ok(())
+            },
+        )?;
         other.block.free(heap);
         Ok(())
     }
@@ -676,7 +684,7 @@ impl<O: Position<P>, const P: usize, V: Source> Finish for Elementwise<O, P, V> 
         let task = Loop(
             #[inline(always)]
             || {
-                for (state, view) in states.iter().zip(views) {
+                for (state, view) in states.iter().zip(views.iter_mut()) {
                     let grid: Grid = state.read();
                     if grid.len == 0 {
                         *view = View::NULL;
@@ -700,7 +708,10 @@ impl<O: Position<P>, const P: usize, V: Source> Finish for Elementwise<O, P, V> 
                         self.shape(grid.block),
                         #[inline(always)]
                         |out| {
-                            let parts = parts.map(|part| &*part);
+                            let parts = parts.map(
+                                #[inline(always)]
+                                |part| &*part,
+                            );
                             change(
                                 [out],
                                 parts,

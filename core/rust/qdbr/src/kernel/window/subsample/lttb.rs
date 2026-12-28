@@ -328,7 +328,8 @@ impl Line {
         mut share: impl FnMut(BinPart) -> KernelResult<()>,
     ) -> KernelResult<()> {
         let (times, last) = (points.times(), first + points.len);
-        let seen = |number: usize| Seen {
+        let seen = #[inline(always)]
+        |number: usize| Seen {
             position: points.position(number - first),
             time: times[number - first],
             value: values[number - first],
@@ -343,12 +344,23 @@ impl Line {
                 break;
             }
             match segment.way() {
-                Way::All => own.for_each(|number| keep(points.position(number - first))),
-                Way::Ends => [start, end - 1]
-                    .into_iter()
-                    .filter(|end| own.contains(end))
-                    .for_each(|number| keep(points.position(number - first))),
-                Way::Each => own.for_each(|number| see(slot + number - start, seen(number))),
+                Way::All => {
+                    for number in own {
+                        keep(points.position(number - first));
+                    }
+                }
+                Way::Ends => {
+                    for number in [start, end - 1] {
+                        if own.contains(&number) {
+                            keep(points.position(number - first));
+                        }
+                    }
+                }
+                Way::Each => {
+                    for number in own {
+                        see(slot + number - start, seen(number));
+                    }
+                }
                 Way::Binned(bins) => {
                     if own.start == start {
                         see(slot, seen(start));
@@ -623,8 +635,11 @@ impl<V: Measure> Lttb<V> {
         line.look(
             simd,
             (points, values, 0),
+            #[inline(always)]
             |position| unsafe { self.keep(rows, position) },
+            #[inline(always)]
             |slot, point| seen[slot] = point,
+            #[inline(always)]
             |_| Ok(()),
         )?;
         line.gather(seen);
@@ -690,9 +705,12 @@ impl<V: Measure> Lttb<V> {
             simd,
             (points, values, part.number),
             // SAFETY: as in `keep_ends`.
+            #[inline(always)]
             |position| unsafe { self.keep(rows, position) },
             // SAFETY: a point, and a bin with no other points, has a place of its own.
+            #[inline(always)]
             |slot, point| unsafe { seen.put(slot, point) },
+            #[inline(always)]
             |bin| Ok(locked(&line.shared).push(bin)?),
         )
     }

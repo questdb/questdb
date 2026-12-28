@@ -39,7 +39,7 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8};
-use crate::kernel::simd::has_any;
+use crate::kernel::simd::{dispatch, has_any, Simd as Isa, SimdTask, Tier};
 use std::simd::cmp::SimdPartialEq;
 use std::simd::Simd;
 
@@ -103,7 +103,8 @@ pub trait SearchEncoding: Encoding + Sized {
     ) -> u64;
 
     /// Dispatches `Needle::find` across the encoding's natural SIMD block widths.
-    fn find_simd(
+    fn find_simd<S: Isa>(
+        simd: S,
         needle: &Needle<Self>,
         text: &[Self::Unit],
         from: usize,
@@ -112,7 +113,8 @@ pub trait SearchEncoding: Encoding + Sized {
     ) -> Option<usize>;
 
     /// Dispatches contiguous batch-buffer search using the encoding's single wide SIMD width.
-    fn find_buffer_simd<const HAS_FOLD: bool>(
+    fn find_buffer_simd<const HAS_FOLD: bool, S: Isa>(
+        simd: S,
         needle: &Needle<Self>,
         text: &[Self::Unit],
         from: usize,
@@ -197,8 +199,9 @@ impl SearchEncoding for Utf8 {
         Some(needle)
     }
 
-    #[inline]
-    fn find_simd(
+    #[inline(always)]
+    fn find_simd<S: Isa>(
+        simd: S,
         needle: &Needle<Self>,
         text: &[u8],
         from: usize,
@@ -207,27 +210,28 @@ impl SearchEncoding for Utf8 {
     ) -> Option<usize> {
         if needle.has_fold {
             if room >= 32 {
-                needle.scan::<32, true>(text, from, last)
+                needle.scan::<32, true, _>(simd, text, from, last)
             } else if room >= 16 {
-                needle.scan::<16, true>(text, from, last)
+                needle.scan::<16, true, _>(simd, text, from, last)
             } else if room >= 8 {
-                needle.scan::<8, true>(text, from, last)
+                needle.scan::<8, true, _>(simd, text, from, last)
             } else {
-                needle.find_scalar(text, from, last)
+                needle.find_scalar(simd, text, from, last)
             }
         } else if room >= 32 {
-            needle.scan::<32, false>(text, from, last)
+            needle.scan::<32, false, _>(simd, text, from, last)
         } else if room >= 16 {
-            needle.scan::<16, false>(text, from, last)
+            needle.scan::<16, false, _>(simd, text, from, last)
         } else if room >= 8 {
-            needle.scan::<8, false>(text, from, last)
+            needle.scan::<8, false, _>(simd, text, from, last)
         } else {
-            needle.find_scalar(text, from, last)
+            needle.find_scalar(simd, text, from, last)
         }
     }
 
     #[inline(always)]
-    fn find_buffer_simd<const HAS_FOLD: bool>(
+    fn find_buffer_simd<const HAS_FOLD: bool, S: Isa>(
+        simd: S,
         needle: &Needle<Self>,
         text: &[u8],
         from: usize,
@@ -235,9 +239,9 @@ impl SearchEncoding for Utf8 {
         room: usize,
     ) -> Option<usize> {
         if room >= 32 {
-            needle.scan::<32, HAS_FOLD>(text, from, last)
+            needle.scan::<32, HAS_FOLD, _>(simd, text, from, last)
         } else {
-            needle.find_scalar(text, from, last)
+            needle.find_scalar(simd, text, from, last)
         }
     }
 
@@ -352,8 +356,9 @@ impl SearchEncoding for Utf16 {
         Some(needle)
     }
 
-    #[inline]
-    fn find_simd(
+    #[inline(always)]
+    fn find_simd<S: Isa>(
+        simd: S,
         needle: &Needle<Self>,
         text: &[[u8; 2]],
         from: usize,
@@ -362,23 +367,24 @@ impl SearchEncoding for Utf16 {
     ) -> Option<usize> {
         if needle.has_fold {
             if room >= 16 {
-                needle.scan::<16, true>(text, from, last)
+                needle.scan::<16, true, _>(simd, text, from, last)
             } else if room >= 8 {
-                needle.scan::<8, true>(text, from, last)
+                needle.scan::<8, true, _>(simd, text, from, last)
             } else {
-                needle.find_scalar(text, from, last)
+                needle.find_scalar(simd, text, from, last)
             }
         } else if room >= 16 {
-            needle.scan::<16, false>(text, from, last)
+            needle.scan::<16, false, _>(simd, text, from, last)
         } else if room >= 8 {
-            needle.scan::<8, false>(text, from, last)
+            needle.scan::<8, false, _>(simd, text, from, last)
         } else {
-            needle.find_scalar(text, from, last)
+            needle.find_scalar(simd, text, from, last)
         }
     }
 
     #[inline(always)]
-    fn find_buffer_simd<const HAS_FOLD: bool>(
+    fn find_buffer_simd<const HAS_FOLD: bool, S: Isa>(
+        simd: S,
         needle: &Needle<Self>,
         text: &[[u8; 2]],
         from: usize,
@@ -386,9 +392,9 @@ impl SearchEncoding for Utf16 {
         room: usize,
     ) -> Option<usize> {
         if room >= 16 {
-            needle.scan::<16, HAS_FOLD>(text, from, last)
+            needle.scan::<16, HAS_FOLD, _>(simd, text, from, last)
         } else {
-            needle.find_scalar(text, from, last)
+            needle.find_scalar(simd, text, from, last)
         }
     }
 
@@ -632,23 +638,58 @@ impl<E: SearchEncoding> Needle<E> {
 
     /// Whether `text` holds the literal at `at`.
     #[inline(always)]
-    pub fn is_at(&self, text: &[E::Unit], at: usize) -> bool {
-        at.checked_add(self.len())
-            .and_then(|end| text.get(at..end))
-            .is_some_and(|text| self.equals(text))
+    pub fn is_at<S: Isa>(&self, simd: S, text: &[E::Unit], at: usize) -> bool {
+        match at.checked_add(self.len()).and_then(|end| text.get(at..end)) {
+            Some(slice) => self.equals(simd, slice),
+            None => false,
+        }
     }
 
     /// Whether `text`, as long as the literal, is the literal.
     #[inline(always)]
-    pub fn equals(&self, text: &[E::Unit]) -> bool {
-        equals_folded(E::bytes(text), E::bytes(&self.units), E::bytes(&self.folds))
+    pub fn equals<S: Isa>(&self, simd: S, text: &[E::Unit]) -> bool {
+        equals_folded(
+            simd,
+            E::bytes(text),
+            E::bytes(&self.units),
+            E::bytes(&self.folds),
+        )
     }
 
-    /// Out-of-line full verification for needles longer than 2 units so the hot
-    /// SIMD scan loop keeps minimal register pressure.
-    #[inline(never)]
-    fn verify_at(&self, text: &[E::Unit], at: usize) -> bool {
-        self.is_at(text, at)
+    /// Inline check used inside already out-of-line tier helpers ([`VerifyAt`], [`FindScalar`]).
+    #[inline(always)]
+    fn is_at_inline(&self, text: &[E::Unit], at: usize) -> bool {
+        match at.checked_add(self.len()).and_then(|end| text.get(at..end)) {
+            Some(slice) => equals_folded_inline(
+                E::bytes(slice),
+                E::bytes(&self.units),
+                E::bytes(&self.folds),
+            ),
+            None => false,
+        }
+    }
+
+    /// Out-of-line full verification for needles longer than 2 units, compiled per tier so
+    /// the hot SIMD scan loop keeps minimal register pressure without dropping back to SSE2.
+    #[inline(always)]
+    fn verify_at<S: Isa>(&self, simd: S, text: &[E::Unit], at: usize) -> bool {
+        simd.call(VerifyAt { needle: self, text, at })
+    }
+
+    /// The first place from `from` on where `text` holds the literal, compiled for the active
+    /// SIMD tier as one shared copy per tier.
+    #[inline(always)]
+    pub fn find_with<S: Isa>(&self, simd: S, text: &[E::Unit], from: usize) -> Option<usize> {
+        let last = text.len().checked_sub(self.len())?;
+        if from > last {
+            return None;
+        }
+        if self.units.is_empty() {
+            return Some(from);
+        }
+        // the places a step of `N` reads, from the second probe on
+        let room = text.len() - from - self.probes[1];
+        simd.call(FindNeedle { needle: self, text, from, last, room })
     }
 
     /// The first place from `from` on where `text` holds the literal.
@@ -661,16 +702,19 @@ impl<E: SearchEncoding> Needle<E> {
         if self.units.is_empty() {
             return Some(from);
         }
-        // the places a step of `N` reads, from the second probe on
         let room = text.len() - from - self.probes[1];
-        E::find_simd(self, text, from, last, room)
+        dispatch(
+            Tier::detect(),
+            FindNeedle { needle: self, text, from, last, room },
+        )
     }
 
     /// The first place from `from` on where contiguous batch buffer `text` holds the literal,
     /// using the encoding's single wide SIMD scan specialized for `HAS_FOLD`.
     #[inline(always)]
-    pub fn find_in_buffer<const HAS_FOLD: bool>(
+    pub fn find_in_buffer<const HAS_FOLD: bool, S: Isa>(
         &self,
+        simd: S,
         text: &[E::Unit],
         from: usize,
     ) -> Option<usize> {
@@ -682,32 +726,33 @@ impl<E: SearchEncoding> Needle<E> {
             return Some(from);
         }
         let room = text.len() - from - self.probes[1];
-        E::find_buffer_simd::<HAS_FOLD>(self, text, from, last, room)
+        E::find_buffer_simd::<HAS_FOLD, _>(simd, self, text, from, last, room)
     }
 
-    #[inline(never)]
-    #[allow(clippy::manual_find)]
-    fn find_scalar(&self, text: &[E::Unit], from: usize, last: usize) -> Option<usize> {
-        // a loop, as a closure of an iterator compiles for the least CPU
-        for at in from..=last {
-            if self.is_at(text, at) {
-                return Some(at);
-            }
-        }
-        None
+    #[inline(always)]
+    fn find_scalar<S: Isa>(
+        &self,
+        simd: S,
+        text: &[E::Unit],
+        from: usize,
+        last: usize,
+    ) -> Option<usize> {
+        simd.call(FindScalar { needle: self, text, from, last })
     }
 
     /// [`Needle::find`] by steps of `N` places up to the place `last`. The
     /// text holds `N` units from the second probe of place `from` on.
     #[inline(always)]
-    fn scan<const N: usize, const HAS_FOLD: bool>(
+    fn scan<const N: usize, const HAS_FOLD: bool, S: Isa>(
         &self,
+        simd: S,
         text: &[E::Unit],
         from: usize,
         last: usize,
     ) -> Option<usize> {
         let [first, second] = self.probes;
-        let probe = |at: usize| Some((*self.units.get(at)?, *self.folds.get(at)?));
+        let probe = #[inline(always)]
+        |at: usize| Some((*self.units.get(at)?, *self.folds.get(at)?));
         let ((unit0, fold0), (unit1, fold1)) = (probe(first)?, probe(second)?);
         let probes = Probes { units: [unit0, unit1], folds: [fold0, fold1] };
         let len = self.units.len();
@@ -723,7 +768,10 @@ impl<E: SearchEncoding> Needle<E> {
                 let count = (last + 1 - at) / E::PLACES;
                 // SAFETY: the text has both probes of each place up to `last`.
                 let free = unsafe {
-                    let texts = [first, second].map(|probe| text.as_ptr().add(at + probe));
+                    let texts = [first, second].map(
+                        #[inline(always)]
+                        |probe| text.as_ptr().add(at + probe),
+                    );
                     if is_pair {
                         skip::<E, HAS_FOLD, true>(texts, probes, count)
                     } else {
@@ -740,9 +788,10 @@ impl<E: SearchEncoding> Needle<E> {
                 let step = at.min(last_step);
                 // SAFETY: the text has `N` units from the second probe of the last step on, and
                 // the first probe is no later.
-                let [a, b] = [first, second].map(|probe| unsafe {
-                    &*text.as_ptr().add(step + probe).cast::<[E::Unit; N]>()
-                });
+                let [a, b] = [first, second].map(
+                    #[inline(always)]
+                    |probe| unsafe { &*text.as_ptr().add(step + probe).cast::<[E::Unit; N]>() },
+                );
                 let mut places = if is_pair {
                     E::equal_pair::<N, HAS_FOLD>(a, unit0, fold0, b, unit1, fold1)
                 } else {
@@ -757,7 +806,7 @@ impl<E: SearchEncoding> Needle<E> {
                             return None;
                         }
                         // the probes are all units of a short literal
-                        if len <= 2 || self.verify_at(text, place) {
+                        if len <= 2 || self.verify_at(simd, text, place) {
                             return Some(place);
                         }
                         wasted += len;
@@ -795,16 +844,24 @@ impl<E: SearchEncoding> Needle<E> {
     }
 
     /// Whether the units of `text` hold the literal once `fold` has mapped
-    /// each.
+    /// each, using the active SIMD tier.
     #[inline(always)]
-    pub fn is_in_folded(&self, text: &[E::Unit], fold: impl Fn(E::Unit) -> E::Unit) -> bool {
+    pub fn is_in_folded_with<S: Isa>(
+        &self,
+        simd: S,
+        text: &[E::Unit],
+        fold: impl Fn(E::Unit) -> E::Unit,
+    ) -> bool {
         const WINDOW: usize = 512;
         const { assert!(WINDOW > 2 * SHORT) };
         if !self.borders.is_empty() {
             let mut matched = 0;
-            return text
-                .iter()
-                .any(|&unit| self.is_end(&mut matched, fold(unit)));
+            for &unit in text {
+                if self.is_end(&mut matched, fold(unit)) {
+                    return true;
+                }
+            }
+            return false;
         }
         // windows that overlap by all but one unit of the literal
         let step = WINDOW - self.len().saturating_sub(1);
@@ -816,7 +873,7 @@ impl<E: SearchEncoding> Needle<E> {
             for (folded, &unit) in window.iter_mut().zip(rest) {
                 *folded = fold(unit);
             }
-            if self.find(window, 0).is_some() {
+            if self.find_with(simd, window, 0).is_some() {
                 return true;
             }
             if rest.len() <= WINDOW {
@@ -827,11 +884,72 @@ impl<E: SearchEncoding> Needle<E> {
     }
 }
 
+struct FindNeedle<'a, E: SearchEncoding> {
+    needle: &'a Needle<E>,
+    text: &'a [E::Unit],
+    from: usize,
+    last: usize,
+    room: usize,
+}
+
+impl<E: SearchEncoding> SimdTask for FindNeedle<'_, E> {
+    type Output = Option<usize>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> Option<usize> {
+        E::find_simd(
+            simd,
+            self.needle,
+            self.text,
+            self.from,
+            self.last,
+            self.room,
+        )
+    }
+}
+
+struct VerifyAt<'a, E: SearchEncoding> {
+    needle: &'a Needle<E>,
+    text: &'a [E::Unit],
+    at: usize,
+}
+
+impl<E: SearchEncoding> SimdTask for VerifyAt<'_, E> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _simd: S) -> bool {
+        self.needle.is_at_inline(self.text, self.at)
+    }
+}
+
+struct FindScalar<'a, E: SearchEncoding> {
+    needle: &'a Needle<E>,
+    text: &'a [E::Unit],
+    from: usize,
+    last: usize,
+}
+
+impl<E: SearchEncoding> SimdTask for FindScalar<'_, E> {
+    type Output = Option<usize>;
+
+    #[inline(always)]
+    #[allow(clippy::manual_find)]
+    fn run<S: Isa>(self, _simd: S) -> Option<usize> {
+        for at in self.from..=self.last {
+            if self.needle.is_at_inline(self.text, at) {
+                return Some(at);
+            }
+        }
+        None
+    }
+}
+
 impl Needle<Utf8> {
     /// Searches an inlined 16-byte native VARCHAR aux entry `[low, high]` whose
     /// `size` bytes (`<= 15`, typically `<= 9`) sit in `bytes[1..1 + size]`.
     #[inline(always)]
-    pub fn find_inlined_varchar(&self, low: u64, high: u64, size: usize) -> bool {
+    pub fn find_inlined_varchar<S: Isa>(&self, simd: S, low: u64, high: u64, size: usize) -> bool {
         let len = self.units.len();
         if len == 0 {
             return true;
@@ -869,7 +987,7 @@ impl Needle<Utf8> {
         while hits != 0 {
             let pos = hits.trailing_zeros() as usize;
             hits &= hits - 1;
-            if self.verify_at(text, pos - 1) {
+            if self.verify_at(simd, text, pos - 1) {
                 return true;
             }
         }
@@ -901,10 +1019,30 @@ unsafe fn skip<E: SearchEncoding, const HAS_FOLD: bool, const IS_PAIR: bool>(
     count
 }
 
+struct EqualsFolded<'a> {
+    text: &'a [u8],
+    literal: &'a [u8],
+    folds: &'a [u8],
+}
+
+impl SimdTask for EqualsFolded<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _simd: S) -> bool {
+        equals_folded_inline(self.text, self.literal, self.folds)
+    }
+}
+
 /// Whether `text`, with the bits of `folds` set, is `literal`. The three are
-/// of one length.
-#[inline]
-pub fn equals_folded(text: &[u8], literal: &[u8], folds: &[u8]) -> bool {
+/// of one length. Compiled once per SIMD tier via [`Isa::call`].
+#[inline(always)]
+pub fn equals_folded<S: Isa>(simd: S, text: &[u8], literal: &[u8], folds: &[u8]) -> bool {
+    simd.call(EqualsFolded { text, literal, folds })
+}
+
+#[inline(always)]
+fn equals_folded_inline(text: &[u8], literal: &[u8], folds: &[u8]) -> bool {
     /// Whether the first and the last `N` bytes, which cover the text, match.
     #[inline(always)]
     fn ends<const N: usize>(text: &[u8], literal: &[u8], folds: &[u8]) -> Option<bool> {
@@ -918,11 +1056,14 @@ pub fn equals_folded(text: &[u8], literal: &[u8], folds: &[u8]) -> bool {
     }
     const BYTES: usize = 32;
     match text.len() {
-        0..4 => text
-            .iter()
-            .zip(literal)
-            .zip(folds)
-            .all(|((&text, &literal), &fold)| text | fold == literal),
+        0..4 => {
+            for ((&text, &literal), &fold) in text.iter().zip(literal).zip(folds) {
+                if text | fold != literal {
+                    return false;
+                }
+            }
+            true
+        }
         4..=8 => ends::<4>(text, literal, folds).unwrap_or(false),
         9..=16 => ends::<8>(text, literal, folds).unwrap_or(false),
         17..=32 => ends::<16>(text, literal, folds).unwrap_or(false),
@@ -1055,16 +1196,43 @@ mod tests {
             let (own, literal) = (units::<E>(text), units::<E>(literal));
             let exact = Needle::<E>::new::<false>(&literal, &tas.allocator()).unwrap();
             let folded = Needle::<E>::new::<true>(&literal, &tas.allocator()).unwrap();
+            struct FindInBuffer<'a, E: Encoding, const FOLD: bool> {
+                needle: &'a Needle<E>,
+                text: &'a [E::Unit],
+                from: usize,
+            }
+            impl<E: Ascii, const FOLD: bool> SimdTask for FindInBuffer<'_, E, FOLD> {
+                type Output = Option<usize>;
+
+                #[inline(always)]
+                fn run<S: Isa>(self, simd: S) -> Option<usize> {
+                    self.needle
+                        .find_in_buffer::<FOLD, S>(simd, self.text, self.from)
+                }
+            }
+            let tier = Tier::detect();
             for bytes in page.copies(E::bytes(&own)) {
                 let text = units_of::<E>(bytes);
                 assert_eq!(exact.find(text, from), expected);
-                assert_eq!(exact.find_in_buffer::<false>(text, from), expected);
+                assert_eq!(
+                    dispatch(
+                        tier,
+                        FindInBuffer::<E, false> { needle: &exact, text, from }
+                    ),
+                    expected
+                );
             }
             let upper = units::<E>(&text.to_ascii_uppercase());
             for bytes in page.copies(E::bytes(&upper)) {
                 let text = units_of::<E>(bytes);
                 assert_eq!(folded.find(text, from), expected);
-                assert_eq!(folded.find_in_buffer::<true>(text, from), expected);
+                assert_eq!(
+                    dispatch(
+                        tier,
+                        FindInBuffer::<E, true> { needle: &folded, text, from }
+                    ),
+                    expected
+                );
             }
         }
         let mut page = Guarded::new();

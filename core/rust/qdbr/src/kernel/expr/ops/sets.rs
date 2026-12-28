@@ -723,12 +723,6 @@ impl<E: Encoding> TextSet<E> {
     /// As for [`View::units`].
     #[inline(always)]
     pub unsafe fn is_one_of_few(&self, view: &View) -> bool {
-        let is_spelled = |string: &View| {
-            !view.is_null()
-                && !view.is_ascii()
-                // SAFETY: as below; the keys of such a set are VARCHARs.
-                && unsafe { equal_encodings(string.units::<Utf16>(), view.units::<Utf8>()) }
-        };
         let is_listed = self.few.iter().any(
             #[inline(always)]
             |text| {
@@ -741,7 +735,18 @@ impl<E: Encoding> TextSet<E> {
                         })
             },
         );
-        is_listed || self.spelled.as_ref().is_some_and(is_spelled)
+        if is_listed {
+            return true;
+        }
+        match &self.spelled {
+            Some(string) => {
+                !view.is_null()
+                    && !view.is_ascii()
+                    // SAFETY: as above; the keys of such a set are VARCHARs.
+                    && unsafe { equal_encodings(string.units::<Utf16>(), view.units::<Utf8>()) }
+            }
+            None => false,
+        }
     }
 
     /// The lanes of `views` that are elements.

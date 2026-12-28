@@ -422,7 +422,13 @@ mod tests {
             for len in (0..=73).chain([128, 511, 512, 513, 2048]) {
                 let mut rank = 7u64;
                 let mut out = vec![0u64; len];
-                dispatch(tier, Loop(|| dense_ranks(&words[..], &mut rank, &mut out)));
+                dispatch(
+                    tier,
+                    Loop(
+                        #[inline(always)]
+                        || dense_ranks(&words[..], &mut rank, &mut out),
+                    ),
+                );
                 let mut expected_rank = 7u64;
                 for (row, &actual) in out.iter().enumerate() {
                     let bit = (words[row / 64] >> (row % 64)) & 1;

@@ -43,8 +43,7 @@ use crate::kernel::row_store::{
     keep_error, Block, Failed, FailedCells, LeftTexts, RowArray, RowBatch, RowLayout, RowWriter,
     SharedTexts,
 };
-use crate::kernel::simd::{dispatch, Tier};
-use crate::kernel::sort::run::Loop;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::BATCH_ROWS;
 use std::hint::select_unpredictable;
 use std::slice;
@@ -681,8 +680,8 @@ impl KeptRows {
         batch: &mut RowBatch,
     ) -> KernelResult<()> {
         addresses.clear();
-        let rows = numbers.map(|number| self.row(number));
-        dispatch(self.tier, Loop(|| addresses.extend(rows)))?;
+        addresses.resize(numbers.len(), 0)?;
+        dispatch(self.tier, GatherFields { kept: self, numbers, addresses });
         let Self { layout, symbols, failed, .. } = self;
         // SAFETY: forwarded to the caller.
         unsafe { batch.gather(layout, fields, addresses, symbols, failed, false) }
@@ -709,6 +708,23 @@ impl KeptRows {
             unsafe { batch.keep_texts() }?;
         }
         Ok(())
+    }
+}
+
+struct GatherFields<'a, I> {
+    kept: &'a KeptRows,
+    numbers: I,
+    addresses: &'a mut [u64],
+}
+
+impl<I: Iterator<Item = u32>> SimdTask for GatherFields<'_, I> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        for (dst, number) in self.addresses.iter_mut().zip(self.numbers) {
+            *dst = self.kept.row(number);
+        }
     }
 }
 

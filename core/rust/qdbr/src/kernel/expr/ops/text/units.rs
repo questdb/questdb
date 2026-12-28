@@ -287,7 +287,7 @@ pub fn store_ascii<E: Units>(text: &[u8], arena: &mut Arena) -> KernelResult<Vie
 pub fn store<E: Units>(
     arena: &mut Arena,
     room: usize,
-    write: impl FnOnce(&mut [E::Unit]) -> (usize, bool),
+    mut write: impl FnMut(&mut [E::Unit]) -> (usize, bool),
 ) -> KernelResult<View> {
     let size = size_of::<E::Unit>();
     let (len, is_ascii) = write(E::of_bytes_mut(arena.reserve(room * size, 1)?));

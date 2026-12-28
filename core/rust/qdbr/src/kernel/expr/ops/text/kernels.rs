@@ -168,6 +168,68 @@ impl<'a, T: Value> Operand<'a, T> {
     }
 }
 
+/// Maps [`LANES`] views to a vector of results while inspecting the active SIMD tier.
+pub trait ViewMap1<R: Lane>: Copy {
+    fn apply<S: Isa>(self, simd: S, views: &Views) -> V<R>;
+}
+
+/// Applies `f`, which cannot fail, to the views of the selected rows with access to the active
+/// SIMD tier.
+pub fn map1_simd<R: Lane, F: ViewMap1<R>>(
+    cx: &Cx,
+    a: &Vector,
+    out: &mut Vector,
+    f: F,
+) -> KernelResult<()> {
+    let a = Operand::<View>::of(cx, a)?;
+    dispatch(cx.tier, Map1Simd { cx, out, a: &a, f, result: PhantomData })
+}
+
+struct Map1Simd<'a, 'c, R, F> {
+    cx: &'a Cx<'c>,
+    out: &'a mut Vector,
+    a: &'a Operand<'a, View>,
+    f: F,
+    result: PhantomData<R>,
+}
+
+impl<R: Lane, F: ViewMap1<R>> SimdTask for Map1Simd<'_, '_, R, F> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
+        let Self { cx, out, a, f, .. } = self;
+        if let Operand::Shared(a) = a {
+            return out.set_scalar(f.apply(simd, a).as_array()[0]);
+        }
+        let ys = out.dense::<R>(cx.rows)?;
+        match cx.sel {
+            Sel::All(rows) => {
+                let (chunks, tail) = ys.as_chunks_mut::<LANES>();
+                for (chunk, y) in chunks.iter_mut().enumerate() {
+                    if let Some(a) = a.chunk(chunk) {
+                        *y = f.apply(simd, a).to_array();
+                    }
+                }
+                if !tail.is_empty() {
+                    let from = rows - tail.len();
+                    let y = f.apply(simd, &a.pick(from..rows));
+                    y.store_select(tail, Mask::splat(true));
+                }
+            }
+            Sel::Rows(selected) => {
+                for chunk in selected.chunks(LANES) {
+                    let rows = chunk.iter().map(|&row| row as usize);
+                    let y = f.apply(simd, &a.pick(rows));
+                    let (rows, enable) = lanes(chunk);
+                    scatter(y, ys, rows, enable);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Applies `f`, which cannot fail, to the views of the selected rows.
 pub fn map1<R: Lane, F: Fn(&Views) -> V<R> + Copy>(
     cx: &Cx,
@@ -423,9 +485,11 @@ impl<F: RowView> SimdTask for Compute<'_, '_, F> {
             return out.share_first();
         };
         let views = out.dense::<View>(cx.rows)?;
-        cx.sel.try_for_each(|row| {
+        for index in 0..cx.sel.len() {
+            let row = cx.sel.row(index);
             views[row] = View::NULL;
-            failures.fail(row, error)
-        })
+            failures.fail(row, error)?;
+        }
+        Ok(())
     }
 }

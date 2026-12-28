@@ -150,7 +150,8 @@ pub fn split(
 ) -> KernelResult<FailedCells> {
     let mut own = FailedCells::new(failed.allocator());
     let has_failed = !failed.is_empty();
-    let moved = |from, to| {
+    let moved = #[inline(always)]
+    |from, to| {
         if has_failed {
             move_failed(failed, from, to, &mut own)
         } else {
@@ -163,7 +164,13 @@ pub fn split(
         Split::ByPlace(parts) => with_word!(form, W => {
             // SAFETY: the rows are written and start with their word.
             let part_of = |start, len, own: &mut _| unsafe {
-                dispatch(tier, Loop(|| parts.of_rows::<W>(start, stride, len, own)))
+                dispatch(
+                    tier,
+                    Loop(
+                        #[inline(always)]
+                        || parts.of_rows::<W>(start, stride, len, own),
+                    ),
+                )
             };
             rows.split_by(parts.count(), stride, tier, part_of, moved)?
         }),

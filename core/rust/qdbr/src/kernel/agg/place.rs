@@ -119,7 +119,8 @@ fn has_nearer<const IS_LAST: bool, S: IsaSimd>(simd: S, tokens: &[i64], kept: i6
         )
     } else {
         // any row comes before no row
-        let is_nearer = |tokens: Simd<i64, LANES>| tokens.simd_lt(Simd::splat(kept));
+        let is_nearer = #[inline(always)]
+        |tokens: Simd<i64, LANES>| tokens.simd_lt(Simd::splat(kept));
         !tokens.is_empty() && (kept == NO_TOKEN || any(simd, tokens, i64::MAX, is_nearer))
     }
 }
@@ -150,7 +151,13 @@ impl<const IS_LAST: bool> Choice for ByToken<IS_LAST> {
         (_, kept): (Self::Key, i64),
         _is_null: impl Fn(usize) -> bool,
     ) -> Option<usize> {
-        nearest::<IS_LAST, S>(simd, tokens, kept, |_| true)
+        nearest::<IS_LAST, S>(
+            simd,
+            tokens,
+            kept,
+            #[inline(always)]
+            |_| true,
+        )
     }
 }
 
@@ -169,10 +176,16 @@ fn nearest<const IS_LAST: bool, S: IsaSimd>(
     if !has_nearer::<IS_LAST, S>(simd, tokens, kept) {
         return None;
     }
-    let mut rows = 0..tokens.len();
     let is_at_end = (tokens.first() <= tokens.last()) == IS_LAST;
     let (near, has_better) = if is_at_end {
-        let near = rows.rfind(|&row| is_candidate(row))?;
+        let mut found = None;
+        for row in (0..tokens.len()).rev() {
+            if is_candidate(row) {
+                found = Some(row);
+                break;
+            }
+        }
+        let near = found?;
         // a row before it wins with the same token, too
         let past = if IS_LAST { -1 } else { 1 };
         let bound = tokens.get(near)?.wrapping_add(past);
@@ -181,7 +194,14 @@ fn nearest<const IS_LAST: bool, S: IsaSimd>(
             has_nearer::<IS_LAST, S>(simd, tokens.get(..near)?, bound),
         )
     } else {
-        let near = rows.find(|&row| is_candidate(row))?;
+        let mut found = None;
+        for row in 0..tokens.len() {
+            if is_candidate(row) {
+                found = Some(row);
+                break;
+            }
+        }
+        let near = found?;
         let others = tokens.get(near + 1..)?;
         (
             near,
@@ -190,14 +210,20 @@ fn nearest<const IS_LAST: bool, S: IsaSimd>(
     };
     let mut best = (near, *tokens.get(near)?);
     if has_better {
-        let mut candidates = (0..).zip(tokens).filter(|&(row, _)| is_candidate(row));
-        let (row, &token) = candidates.next()?;
-        best = (row, token);
-        for (row, &token) in candidates {
-            if is_nearer::<IS_LAST>(token, best.1) {
-                best = (row, token);
+        let mut chosen: Option<(usize, i64)> = None;
+        for (row, &token) in tokens.iter().enumerate() {
+            if !is_candidate(row) {
+                continue;
+            }
+            match chosen {
+                None => chosen = Some((row, token)),
+                Some((_, best_token)) if is_nearer::<IS_LAST>(token, best_token) => {
+                    chosen = Some((row, token));
+                }
+                Some(_) => {}
             }
         }
+        best = chosen?;
     }
     is_nearer::<IS_LAST>(best.1, kept).then_some(best.0)
 }
@@ -244,10 +270,30 @@ impl<const IS_LAST: bool> Choice for NotNull<IS_LAST> {
         is_null: impl Fn(usize) -> bool,
     ) -> Option<usize> {
         if is_kept_null == 0 {
-            return nearest::<IS_LAST, S>(simd, tokens, kept, |row| !is_null(row));
+            return nearest::<IS_LAST, S>(
+                simd,
+                tokens,
+                kept,
+                #[inline(always)]
+                |row| !is_null(row),
+            );
         }
-        nearest::<IS_LAST, S>(simd, tokens, NO_TOKEN, |row| !is_null(row))
-            .or_else(|| nearest::<false, S>(simd, tokens, kept, |_| true))
+        if let Some(row) = nearest::<IS_LAST, S>(
+            simd,
+            tokens,
+            NO_TOKEN,
+            #[inline(always)]
+            |row| !is_null(row),
+        ) {
+            return Some(row);
+        }
+        nearest::<false, S>(
+            simd,
+            tokens,
+            kept,
+            #[inline(always)]
+            |_| true,
+        )
     }
 }
 
@@ -323,7 +369,13 @@ impl<K: Ranked, const IS_MAX: bool> Choice for ByKey<K, IS_MAX> {
         } else {
             NO_TOKEN
         };
-        nearest::<false, S>(simd, tokens, kept_token, |row| keys.get(row) == Some(&key))
+        nearest::<false, S>(
+            simd,
+            tokens,
+            kept_token,
+            #[inline(always)]
+            |row| keys.get(row) == Some(&key),
+        )
     }
 }
 

@@ -554,7 +554,16 @@ impl ExactBitset {
         let words = &self.words[..self.active_words];
         dispatch(
             tier,
-            Loop(|| words.iter().map(|w| w.count_ones() as u64).sum()),
+            Loop(
+                #[inline(always)]
+                || {
+                    let mut sum = 0u64;
+                    for &w in words {
+                        sum += w.count_ones() as u64;
+                    }
+                    sum
+                },
+            ),
         )
     }
 
