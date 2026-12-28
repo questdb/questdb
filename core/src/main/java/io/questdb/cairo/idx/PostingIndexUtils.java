@@ -205,7 +205,9 @@ public final class PostingIndexUtils {
     public static final int GEN_DIR_OFFSET_TXN_AT_SEAL = 28;
     public static final int KEY_FILE_RESERVED = 8192;
     public static final int LONG_OFFSETS_FLAG = 0x4000_0000;
-    public static final int MAX_BLOCK_COUNT = 1_000_000; // corruption guard: 64M values at BLOCK_CAPACITY=64
+    // Structural maximum number of delta-FoR blocks for a single key (per-key value
+    // count is a signed int, so ceil(Integer.MAX_VALUE / BLOCK_CAPACITY) = 33_554_432).
+    public static final int MAX_DELTA_BLOCK_COUNT = (int) (((long) Integer.MAX_VALUE + BLOCK_CAPACITY - 1) / BLOCK_CAPACITY);
     // Maximum number of generations a single chain entry can carry before
     // the writer force-seals. Soft cap: trades seal frequency (lower with
     // a larger cap, better write throughput) against entry size (gen-dir
@@ -407,20 +409,38 @@ public final class PostingIndexUtils {
      * Used to pre-allocate encode buffers.
      */
     public static long computeMaxEncodedSize(int count) {
+        final int blockCount = deltaBlockCount(count);
         // EF worst case: header + 8-byte-aligned low bits (L=63) + high bits + ranked trailer.
         // One checkpoint per 64 values is a conservative bound: the actual directory uses one
         // checkpoint per eight high words (normally fewer than three high words per 64 values).
-        long efMax = EF_HEADER_SIZE
+        final long efMax = EF_HEADER_SIZE
                 + efLowBytesAligned(count, 63)
-                + (long) ((count + 63) / 64) * Long.BYTES
+                + (long) blockCount * Long.BYTES
                 + EF_RANK_TRAILER_HEADER_SIZE
-                + (long) (((count + 63) / 64) + 1) * EF_RANK_CHECKPOINT_ENTRY_SIZE;
-        // Delta-FoR worst case (for reading old data):
-        int blockCount = (count + BLOCK_CAPACITY - 1) / BLOCK_CAPACITY;
-        long totalDeltas = count - blockCount;
-        long packedOffsetsSize = blockCount > 1 ? (long) blockCount * Long.BYTES : 0;
-        long deltaMax = 4 + (long) blockCount * 18 + packedOffsetsSize + totalDeltas * 8;
+                + ((long) blockCount + 1) * EF_RANK_CHECKPOINT_ENTRY_SIZE;
+        // Delta-FoR worst case:
+        final long totalDeltas = (long) count - blockCount;
+        final long deltaMax = deltaHeaderSize(blockCount) + totalDeltas * Long.BYTES;
         return Math.max(efMax, deltaMax);
+    }
+
+    /**
+     * Overflow-safe delta-FoR block count for {@code valueCount} values.
+     */
+    public static int deltaBlockCount(int valueCount) {
+        return valueCount <= 0 ? 0 : (int) (((long) valueCount + BLOCK_CAPACITY - 1) / BLOCK_CAPACITY);
+    }
+
+    /**
+     * Byte size of a delta-FoR per-key header (everything before packed delta bytes).
+     */
+    public static long deltaHeaderSize(int blockCount) {
+        if (blockCount <= 0) {
+            return Integer.BYTES;
+        }
+        // blockCount(4B) + valueCounts(1B*N) + firstValues(8B*N) + minDeltas(8B*N)
+        // + bitWidths(1B*N) + packedOffsets(8B*N when N > 1)
+        return Integer.BYTES + (long) blockCount * (blockCount > 1 ? 26L : 18L);
     }
 
     public static LPSZ coverDataFileName(
@@ -472,8 +492,8 @@ public final class PostingIndexUtils {
 
     /**
      * Decodes all values for a key from delta-encoded data.
-     * Allocates temporary arrays per call — use the overload with DecodeContext
-     * on hot paths to avoid allocations.
+     * Allocates a 512-byte native scratch buffer per call — use the overload with
+     * {@link DecodeContext} on hot paths to avoid allocations.
      *
      * @param srcAddr address of the encoded data for this key
      * @param dest    destination array (must have room for totalCount values)
@@ -484,19 +504,19 @@ public final class PostingIndexUtils {
             decodeKeyEF(srcAddr, dest);
             return;
         }
-        if (firstWord < 0 || firstWord > MAX_BLOCK_COUNT) {
-            throw CairoException.critical(0).put("corrupt posting index: invalid blockCount [blockCount=").put(firstWord).put(']');
+        final long headerSize = validateDeltaBlob(srcAddr, firstWord, dest.length, Long.MAX_VALUE);
+        if (firstWord == 0) {
+            return;
         }
 
         // Per-block metadata is read directly from the encoded blob via the
         // pre-computed offsets below; no scratch arrays needed. blockDeltas
         // stays native because BitpackUtils.unpackAllValues writes there.
-        long valueCountsAddr = srcAddr + 4;
+        long valueCountsAddr = srcAddr + Integer.BYTES;
         long firstValuesAddr = valueCountsAddr + firstWord;
         long minDeltasAddr = firstValuesAddr + (long) firstWord * Long.BYTES;
         long bitWidthsAddr = minDeltasAddr + (long) firstWord * Long.BYTES;
-        long packedDataAddr = bitWidthsAddr + firstWord
-                + (firstWord > 1 ? (long) firstWord * Long.BYTES : 0);
+        long packedDataAddr = srcAddr + headerSize;
 
         long blockDeltasAddr = Unsafe.malloc((long) BLOCK_CAPACITY * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
         try {
@@ -504,15 +524,6 @@ public final class PostingIndexUtils {
             long pos = packedDataAddr;
             for (int b = 0; b < firstWord; b++) {
                 int count = Unsafe.getByte(valueCountsAddr + b) & 0xFF;
-                // A valid block holds at most BLOCK_CAPACITY values; the unpack below writes its
-                // count-1 deltas into the fixed BLOCK_CAPACITY-long blockDeltasAddr scratch, so a
-                // corrupt count above BLOCK_CAPACITY would overrun it (the decodeKeyToNative twin
-                // guards the same invariant). Reject before any write.
-                if (count > BLOCK_CAPACITY) {
-                    throw CairoException.critical(0)
-                            .put("corrupt posting index: block value count exceeds capacity [block=").put(b)
-                            .put(", count=").put(count).put(", max=").put(BLOCK_CAPACITY).put(']');
-                }
                 int bitWidth = Unsafe.getByte(bitWidthsAddr + b) & 0xFF;
                 int numDeltas = count - 1;
                 long firstValue = Unsafe.getLong(firstValuesAddr + (long) b * Long.BYTES);
@@ -791,98 +802,57 @@ public final class PostingIndexUtils {
 
     /**
      * Decodes all values for a key from delta-encoded data directly into native
-     * memory, using pre-allocated workspace arrays from the provided context.
+     * memory, using the reusable block-delta scratch buffer from the provided context.
      * <p>
      * {@code maxValues} caps the number of longs written to {@code destAddr}.
      * Each block carries its own value count, so a corrupt or mismatched gen
      * whose block-internal counts exceed the gen-dir count the caller sized its
-     * buffer to would otherwise overflow {@code destAddr}. This sums the
-     * block-internal counts and throws before any value is written when the
-     * total exceeds {@code maxValues}.
+     * buffer to would otherwise overflow {@code destAddr}. This validates all
+     * block headers before any value is written.
      *
      * @param srcAddr   address of the encoded data for this key
      * @param destAddr  native memory destination address (must have room for maxValues longs)
-     * @param ctx       reusable decode context (call ensureCapacity first)
+     * @param ctx       reusable decode context
      * @param maxValues cap on the number of longs written to destAddr
      */
     public static void decodeKeyToNative(long srcAddr, long destAddr, DecodeContext ctx, int maxValues) {
+        decodeKeyToNative(srcAddr, destAddr, ctx, maxValues, Long.MAX_VALUE);
+    }
+
+    /**
+     * Decodes all values for a key directly into native memory, bounding both the
+     * decoded value count ({@code maxValues}) and the bytes read from {@code srcAddr}
+     * ({@code encodedSize}).
+     */
+    public static void decodeKeyToNative(long srcAddr, long destAddr, DecodeContext ctx, int maxValues, long encodedSize) {
+        if (encodedSize < Integer.BYTES) {
+            throw CairoException.critical(0)
+                    .put("corrupt posting index: truncated key blob [encodedSize=").put(encodedSize).put(']');
+        }
         int firstWord = Unsafe.getInt(srcAddr);
         if (firstWord == EF_FORMAT_SENTINEL) {
             decodeKeyEFToNative(srcAddr, destAddr, maxValues);
             return;
         }
-        if (firstWord < 0 || firstWord > MAX_BLOCK_COUNT) {
-            throw CairoException.critical(0).put("corrupt posting index: invalid blockCount [blockCount=").put(firstWord).put(']');
-        }
-        long pos = srcAddr + 4;
-
-        ctx.ensureCapacity(firstWord);
-        long valueCountsAddr = ctx.valueCountsAddr;
-        long firstValuesAddr = ctx.firstValuesAddr;
-        long minDeltasAddr = ctx.minDeltasAddr;
-        long bitWidthsAddr = ctx.bitWidthsAddr;
-        long blockDeltasAddr = ctx.blockDeltasAddr;
-
-        long blockInternalTotal = 0;
-        for (int b = 0; b < firstWord; b++) {
-            int c = Unsafe.getByte(pos + b) & 0xFF;
-            // A valid block always holds at least its first value, so the encoder never emits a
-            // zero-count block. The decode loop below writes that first value unconditionally
-            // (firstValues[b]) regardless of count, so a crafted/corrupt block of zero-count
-            // entries would write one long per block while contributing 0 to blockInternalTotal,
-            // defeating the bound and overrunning a destination sized to blockInternalTotal. Reject
-            // it here so the checked total equals the number of longs actually written.
-            if (c == 0) {
-                throw CairoException.critical(0)
-                        .put("corrupt posting index: zero-count block [block=").put(b).put(']');
-            }
-            // The encoder splits a key into blocks of at most BLOCK_CAPACITY values, and the decode
-            // loop below unpacks each block's count-1 deltas into blockDeltasAddr -- a fixed
-            // BLOCK_CAPACITY-long scratch buffer that DecodeContext never grows (a valid block can
-            // never need more). The blockInternalTotal <= maxValues check below bounds destAddr but
-            // NOT that scratch, so a corrupt count above BLOCK_CAPACITY would overrun blockDeltasAddr
-            // (the bitWidth==0 arm writes count-1 longs unconditionally). Reject it here too.
-            if (c > BLOCK_CAPACITY) {
-                throw CairoException.critical(0)
-                        .put("corrupt posting index: block value count exceeds capacity [block=").put(b)
-                        .put(", count=").put(c).put(", max=").put(BLOCK_CAPACITY).put(']');
-            }
-            Unsafe.putInt(valueCountsAddr + (long) b * Integer.BYTES, c);
-            blockInternalTotal += c;
-        }
-        if (blockInternalTotal > maxValues) {
-            throw CairoException.critical(0)
-                    .put("corrupt posting index: decoded value count exceeds buffer [decoded=").put(blockInternalTotal)
-                    .put(", capacity=").put(maxValues).put(']');
-        }
-        pos += firstWord;
-
-        for (int b = 0; b < firstWord; b++) {
-            Unsafe.putLong(firstValuesAddr + (long) b * Long.BYTES,
-                    Unsafe.getLong(pos + (long) b * Long.BYTES));
-        }
-        pos += (long) firstWord * Long.BYTES;
-
-        for (int b = 0; b < firstWord; b++) {
-            Unsafe.putLong(minDeltasAddr + (long) b * Long.BYTES,
-                    Unsafe.getLong(pos + (long) b * Long.BYTES));
-        }
-        pos += (long) firstWord * Long.BYTES;
-
-        for (int b = 0; b < firstWord; b++) {
-            Unsafe.putInt(bitWidthsAddr + (long) b * Integer.BYTES, Unsafe.getByte(pos + b) & 0xFF);
-        }
-        pos += firstWord;
-
-        // Skip packedOffsets (only present for multi-block keys)
-        if (firstWord > 1) {
-            pos += (long) firstWord * Long.BYTES;
+        final long headerSize = validateDeltaBlob(srcAddr, firstWord, maxValues, encodedSize);
+        if (firstWord == 0) {
+            return;
         }
 
+        final long valueCountsAddr = srcAddr + Integer.BYTES;
+        final long firstValuesAddr = valueCountsAddr + firstWord;
+        final long minDeltasAddr = firstValuesAddr + (long) firstWord * Long.BYTES;
+        final long bitWidthsAddr = minDeltasAddr + (long) firstWord * Long.BYTES;
+        final long packedDataAddr = srcAddr + headerSize;
+
+        ctx.ensureBuffer();
+        final long blockDeltasAddr = ctx.blockDeltasAddr;
+
+        long pos = packedDataAddr;
         int destIdx = 0;
         for (int b = 0; b < firstWord; b++) {
-            int count = Unsafe.getInt(valueCountsAddr + (long) b * Integer.BYTES);
-            int bitWidth = Unsafe.getInt(bitWidthsAddr + (long) b * Integer.BYTES);
+            int count = Unsafe.getByte(valueCountsAddr + b) & 0xFF;
+            int bitWidth = Unsafe.getByte(bitWidthsAddr + b) & 0xFF;
             int numDeltas = count - 1;
 
             if (numDeltas > 0) {
@@ -956,7 +926,7 @@ public final class PostingIndexUtils {
             return 4;
         }
 
-        int blockCount = (count + BLOCK_CAPACITY - 1) / BLOCK_CAPACITY;
+        int blockCount = deltaBlockCount(count);
         long deltasAddr = ctx.deltasAddr;
         long valueCountsAddr = ctx.blockValueCountsAddr;
         long blockFirstValuesAddr = ctx.blockFirstValuesAddr;
@@ -1210,7 +1180,7 @@ public final class PostingIndexUtils {
             return encodeKeyNativeSingleBlock(srcAddr, count, destAddr, ctx);
         }
 
-        int blockCount = (count + BLOCK_CAPACITY - 1) / BLOCK_CAPACITY;
+        int blockCount = deltaBlockCount(count);
         long deltasAddr = ctx.deltasAddr;
         long valueCountsAddr = ctx.blockValueCountsAddr;
         long blockFirstValuesAddr = ctx.blockFirstValuesAddr;
@@ -2383,6 +2353,61 @@ public final class PostingIndexUtils {
         return Unsafe.getInt(checkpointAddress + Integer.BYTES) == expectedIntegrity ? rank : -1;
     }
 
+    private static long validateDeltaBlob(long srcAddr, int blockCount, int maxValues, long encodedSize) {
+        if (maxValues < 0 || blockCount < 0 || blockCount > maxValues || blockCount > MAX_DELTA_BLOCK_COUNT) {
+            throw CairoException.critical(0)
+                    .put("corrupt posting index: invalid blockCount [blockCount=").put(blockCount)
+                    .put(", maxValues=").put(maxValues).put(']');
+        }
+        final long headerSize = deltaHeaderSize(blockCount);
+        if (headerSize > encodedSize) {
+            throw CairoException.critical(0)
+                    .put("corrupt posting index: invalid blockCount [blockCount=").put(blockCount)
+                    .put(", headerSize=").put(headerSize)
+                    .put(", encodedSize=").put(encodedSize).put(']');
+        }
+        if (blockCount == 0) {
+            return headerSize;
+        }
+
+        final long valueCountsAddr = srcAddr + Integer.BYTES;
+        final long bitWidthsAddr = valueCountsAddr + blockCount + 2L * blockCount * Long.BYTES;
+        final long maxPackedBytes = encodedSize - headerSize;
+        long blockInternalTotal = 0;
+        long totalPackedBytes = 0;
+        for (int b = 0; b < blockCount; b++) {
+            int c = Unsafe.getByte(valueCountsAddr + b) & 0xFF;
+            if (c == 0) {
+                throw CairoException.critical(0)
+                        .put("corrupt posting index: zero-count block [block=").put(b).put(']');
+            }
+            if (c > BLOCK_CAPACITY) {
+                throw CairoException.critical(0)
+                        .put("corrupt posting index: block value count exceeds capacity [block=").put(b)
+                        .put(", count=").put(c).put(", max=").put(BLOCK_CAPACITY).put(']');
+            }
+            int bw = Unsafe.getByte(bitWidthsAddr + b) & 0xFF;
+            if (bw > 64) {
+                throw CairoException.critical(0)
+                        .put("corrupt posting index: invalid bit width [block=").put(b)
+                        .put(", bitWidth=").put(bw).put(']');
+            }
+            blockInternalTotal += c;
+            totalPackedBytes += BitpackUtils.packedDataSize(c - 1, bw);
+        }
+        if (blockInternalTotal > maxValues) {
+            throw CairoException.critical(0)
+                    .put("corrupt posting index: decoded value count exceeds buffer [decoded=").put(blockInternalTotal)
+                    .put(", capacity=").put(maxValues).put(']');
+        }
+        if (totalPackedBytes > maxPackedBytes) {
+            throw CairoException.critical(0)
+                    .put("corrupt posting index: encoded data exceeds blob size [required=").put(headerSize + totalPackedBytes)
+                    .put(", encodedSize=").put(encodedSize).put(']');
+        }
+        return headerSize;
+    }
+
     /**
      * Computes 8-byte-aligned size for the EF low bits region.
      */
@@ -2615,74 +2640,16 @@ public final class PostingIndexUtils {
      * Reusable workspace for decodeKey to avoid per-call allocations.
      */
     public static class DecodeContext implements QuietCloseable {
-        long bitWidthsAddr;
         long blockDeltasAddr;
-        long firstValuesAddr;
-        long minDeltasAddr;
-        long valueCountsAddr;
-        private int blockCapacity;
 
         public void close() {
-            if (firstValuesAddr != 0) {
-                Unsafe.free(firstValuesAddr, (long) blockCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                firstValuesAddr = 0;
-            }
-            if (minDeltasAddr != 0) {
-                Unsafe.free(minDeltasAddr, (long) blockCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                minDeltasAddr = 0;
-            }
-            if (valueCountsAddr != 0) {
-                Unsafe.free(valueCountsAddr, (long) blockCapacity * Integer.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                valueCountsAddr = 0;
-            }
-            if (bitWidthsAddr != 0) {
-                Unsafe.free(bitWidthsAddr, (long) blockCapacity * Integer.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                bitWidthsAddr = 0;
-            }
             if (blockDeltasAddr != 0) {
                 Unsafe.free(blockDeltasAddr, (long) BLOCK_CAPACITY * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
                 blockDeltasAddr = 0;
             }
-            blockCapacity = 0;
         }
 
-        public void ensureCapacity(int blockCount) {
-            if (blockCount > blockCapacity) {
-                int newCapacity = Math.max(blockCount, blockCapacity * 2);
-                long newFirstAddr = Unsafe.malloc((long) newCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                long newMinAddr;
-                try {
-                    newMinAddr = Unsafe.malloc((long) newCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                } catch (Throwable e) {
-                    Unsafe.free(newFirstAddr, (long) newCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                    throw e;
-                }
-                if (firstValuesAddr != 0) {
-                    Unsafe.free(firstValuesAddr, (long) blockCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                }
-                if (minDeltasAddr != 0) {
-                    Unsafe.free(minDeltasAddr, (long) blockCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                }
-                firstValuesAddr = newFirstAddr;
-                minDeltasAddr = newMinAddr;
-                long newValueCountsAddr = Unsafe.malloc((long) newCapacity * Integer.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                long newBitWidthsAddr;
-                try {
-                    newBitWidthsAddr = Unsafe.malloc((long) newCapacity * Integer.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                } catch (Throwable e) {
-                    Unsafe.free(newValueCountsAddr, (long) newCapacity * Integer.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                    throw e;
-                }
-                if (valueCountsAddr != 0) {
-                    Unsafe.free(valueCountsAddr, (long) blockCapacity * Integer.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                }
-                if (bitWidthsAddr != 0) {
-                    Unsafe.free(bitWidthsAddr, (long) blockCapacity * Integer.BYTES, MemoryTag.NATIVE_INDEX_READER);
-                }
-                valueCountsAddr = newValueCountsAddr;
-                bitWidthsAddr = newBitWidthsAddr;
-                blockCapacity = newCapacity;
-            }
+        void ensureBuffer() {
             if (blockDeltasAddr == 0) {
                 blockDeltasAddr = Unsafe.malloc((long) BLOCK_CAPACITY * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
             }
@@ -2774,7 +2741,7 @@ public final class PostingIndexUtils {
                 deltasAddr = newAddr;
                 deltaCapacity = newCapacity;
             }
-            int bc = (count + BLOCK_CAPACITY - 1) / BLOCK_CAPACITY;
+            int bc = deltaBlockCount(count);
             if (bc > blockCapacity) {
                 int newBc = Math.max(bc, blockCapacity * 2);
                 long newFirstAddr = Unsafe.malloc((long) newBc * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
