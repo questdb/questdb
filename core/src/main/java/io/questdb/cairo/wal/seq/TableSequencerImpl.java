@@ -473,8 +473,8 @@ public class TableSequencerImpl implements TableSequencer {
         // Writing to TableSequencer can happen from multiple threads, so we need to protect against concurrent writes.
         assert !closed;
         checkDropped();
-        checkHardSuspended();
         if (reservedTxn == 0) {
+            checkHardSuspended();
             checkNoDeltaPublication();
         } else if (deltaReservedTxn != reservedTxn || lastTxn() + 1 != reservedTxn || !tableToken.isDelta()
                 || metadata.getMetadataVersion() != expectedStructureVersion) {
@@ -952,7 +952,8 @@ public class TableSequencerImpl implements TableSequencer {
     long acceptDeltaPackTxn(long txn, long structureVersion, int walId, int segmentId, int segmentTxn, long timestamp, long minTimestamp, long maxTimestamp, long rowCount) {
         PackTransport.checkAppend(getPackStartTxn(), txn, walId, segmentId, segmentTxn);
         checkDropped();
-        checkHardSuspended();
+        // Suspension was already checked before staging (checkNotSuspended + reserveDeltaTxn);
+        // accepting without re-checking ensures a concurrent SUSPEND WAL cannot split a staged multi-table commit.
         // Reservations are admitted only for Delta tables; revalidate the mode with the publication fence.
         if (deltaReservedTxn != txn || lastTxn() + 1 != txn || !tableToken.isDelta()
                 || metadata.getMetadataVersion() != structureVersion) {

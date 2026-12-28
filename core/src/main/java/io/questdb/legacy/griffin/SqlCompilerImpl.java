@@ -171,7 +171,6 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
-import io.questdb.std.Os;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.CommonUtils;
@@ -1590,15 +1589,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     // returns number of copied rows
-    private static void commitCopyBatch(CairoEngine engine, TableWriterAPI writer, long o3MaxLag) {
-        if (writer.supportsMultipleWriters()) {
-            // WAL and Delta commits do not retain an O3 lag buffer.
-            writer.commitWithRoleFence(engine, false);
-        } else {
-            writer.ic(o3MaxLag);
-        }
-    }
-
     private static long copyOrderedBatched0(
             SqlExecutionContext context,
             TableWriterAPI writer,
@@ -1623,7 +1613,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag);
+                    writer.ic(o3MaxLag);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1637,7 +1627,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag);
+                    writer.ic(o3MaxLag);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1685,7 +1675,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag);
+                writer.ic(o3MaxLag);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -1720,7 +1710,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag);
+                writer.ic(o3MaxLag);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -2567,9 +2557,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
         if (!baseTableToken.isWal()) {
             throw SqlException.$(position, "base table has to be WAL enabled");
-        }
-        if (baseTableToken.isDelta()) {
-            throw SqlException.$(position, "Delta tables are not allowed as base tables [name=").put(baseTableToken.getTableName()).put(']');
         }
         if (Chars.equalsIgnoreCase(baseTableToken.getTableName(), matViewToken.getTableName())) {
             throw SqlException.$(position, "circular dependency detected for materialized view [view=")
@@ -5883,7 +5870,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 destinationWriterIndexes.add(writerMetadata.getColumnMetadata(index).getOriginalWriterIndex());
             }
             return new InsertAsSelectOperationImpl(engine, tableToken, factory, copier, destinationWriterIndexes,
-                    metadataVersion, timestampIndexFound, !model.isBatchExplicit(), false, model.getBatchSize(), model.getO3MaxLag());
+                    metadataVersion, timestampIndexFound, model.getBatchSize() < 0, false, model.getBatchSize(), model.getO3MaxLag());
         } catch (Throwable e) {
             Misc.free(factory);
             throw e;
@@ -7002,12 +6989,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         } else {
             rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, Long.MAX_VALUE, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
         }
-        if (writer.supportsMultipleWriters()) {
-            writer.commitWithRoleFence(context.getCairoEngine(), false);
-        } else {
-            // As in commitCopyBatch(): a non-WAL table is local to the node and commits unfenced.
-            writer.commit();
-        }
+        writer.commit();
         return rowCount;
     }
 
@@ -7380,18 +7362,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final SuspensionScope.CarrierScope suspensionScope = keepLock ? SuspensionScope.scope() : null;
                         final SuspensionScope.Mode previousMode = keepLock ? SuspensionScope.enterBlocking(suspensionScope) : null;
                         try {
-                            // Only a sequenced table replicates. A non-WAL one, such as a parquet export's
-                            // temporary table, is local to the node and is created on a read-only replica too.
-                            final boolean fenced = createTableOp.isWalEnabled();
                             final CreateTableResult result;
-                            final Lock creationLock = engine.getRoleSwitchReadLock();
-                            if (fenced) {
-                                creationLock.lock();
-                            }
                             try {
-                                if (fenced && engine.isReadOnlyMode()) {
-                                    throw CairoException.readOnlyAccess();
-                                }
                                 result = engine.createTable(
                                         executionContext.getSecurityContext(),
                                         mem,
@@ -7404,10 +7376,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 );
                             } catch (EntryUnavailableException e) {
                                 throw createTableUnavailableError(createTableOp, e);
-                            } finally {
-                                if (fenced) {
-                                    creationLock.unlock();
-                                }
                             }
 
                             final TableToken tableToken = result.tableToken();
@@ -7437,25 +7405,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         LOG.error().$("could not create table as select [message=").$safe(e instanceof FlyweightMessageContainer
                                                 ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                     }
-                                    if (fenced) {
-                                        engine.getDeltaTableCoordinator().runUnderRoleFence(
-                                                () -> {
-                                                    // A demotion between CTAS batches must not run cleanup DDL on the replica.
-                                                    // The created table and any accepted prefix remain; preserve the original error.
-                                                    if (!engine.isReadOnlyMode()) {
-                                                        engine.dropTableOrViewOrMatView(path, tableToken);
-                                                        engine.unlockTableName(tableToken);
-                                                    }
-                                                    return null;
-                                                },
-                                                // Error cleanup may run on an already-cancelled or disconnecting fiber;
-                                                // use a non-cancellable sleep so brief Delta publication does not abort cleanup.
-                                                () -> Os.sleep(1)
-                                        );
-                                    } else {
-                                        engine.dropTableOrViewOrMatView(path, tableToken);
-                                        engine.unlockTableName(tableToken);
-                                    }
+                                    engine.dropTableOrViewOrMatView(path, tableToken);
+                                    engine.unlockTableName(tableToken);
                                     throw e;
                                 }
                                 createTableOp.updateOperationFutureTableToken(tableToken);

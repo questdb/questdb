@@ -404,7 +404,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             try (Path path = new Path(); MemoryCMARW mem = Vm.getCMARWInstance()) {
                 path.of(configuration.getDbRoot()).concat(token).concat(TableUtils.META_FILE_NAME);
                 mem.smallFile(configuration.getFilesFacade(), path.$(), MemoryTag.MMAP_DEFAULT);
-                mem.putInt(TableUtils.META_OFFSET_WRITE_MODE, 987654);
+                mem.putInt(TableUtils.META_OFFSET_WRITE_MODE, 987_654);
                 TableUtils.validateMeta(path, mem, new LowerCaseCharSequenceIntHashMap(), ColumnType.VERSION);
                 Assert.assertEquals(TableWriteMode.WAL_SEGMENTS, TableUtils.getWriteMode(mem));
                 mem.putInt(TableUtils.META_OFFSET_VERSION, TableUtils.META_FORMAT_VERSION_DELTA);
@@ -808,7 +808,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 try (Path path = new Path(); MemoryCMARW mem = Vm.getCMARWInstance()) {
                     path.of(root).concat(token).concat(TableUtils.META_FILE_NAME);
                     mem.smallFile(configuration.getFilesFacade(), path.$(), MemoryTag.MMAP_DEFAULT);
-                    mem.putInt(TableUtils.META_OFFSET_WRITE_MODE, 987654);
+                    mem.putInt(TableUtils.META_OFFSET_WRITE_MODE, 987_654);
                 }
             }
             replaceRegistryFlags(token, 0);

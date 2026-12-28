@@ -61,7 +61,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     private long expiryCleanupIntervalMicros;
     private String expiryPredicate;
     private boolean ignoreIfExists = false;
-    private boolean isBatchExplicit;
     private ExpressionNode likeTableNameExpr;
     private int maxUncommittedRows;
     private long o3MaxLag = -1;
@@ -123,7 +122,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                     maxUncommittedRows,
                     o3MaxLag,
                     columnModels,
-                    isBatchExplicit,
                     batchSize,
                     batchO3MaxLag,
                     tableKind,
@@ -185,7 +183,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         columnNameIndexMap.clear();
         columnNames.clear();
         columnModels.clear();
-        isBatchExplicit = false;
         batchO3MaxLag = -1;
         batchSize = -1;
         dedupMode = TableUtils.DEDUP_MODE_UPSERT;
@@ -308,10 +305,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         } else {
             ShowCreateTableRecordCursorFactory.ttlToSink(ttlHoursOrMonths, sink);
         }
-    }
-
-    public void setBatchExplicit(boolean isBatchExplicit) {
-        this.isBatchExplicit = isBatchExplicit;
     }
 
     public void setBatchO3MaxLag(long batchO3MaxLag) {
