@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -1187,6 +1188,11 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 @Override
                 public boolean isBatchReadDirectIoEnabled() {
                     return configuration.isBatchReadDirectIoEnabled();
+                }
+
+                @Override
+                public ScanReadMode resolveBatchReadMode() {
+                    return configuration.resolveBatchReadMode();
                 }
             };
             TestUtils.execute(pool, (engine, compiler, context) -> test.run(engine, compiler, context, pool.getFiberRuntime()), isolatedConfig, LOG);

@@ -67,11 +67,26 @@ public final class ReadPathPolicy {
             boolean isFormatChangeTolerated,
             @Nullable PlanHints planHints
     ) {
-        this.defaultMode = ScanReadMode.fromConfiguration(configuration);
+        this.defaultMode = planHints != null
+                ? planHints.resolveDefaultReadMode(configuration)
+                : configuration.resolveBatchReadMode();
         this.isLateMaterializationEnabled = configuration.isBatchReadLateMaterializationEnabled();
         this.isPageFrameRead = isPageFrameRead;
         this.isFormatChangeTolerated = isFormatChangeTolerated;
         this.planHints = planHints != null && planHints.hasReadModeRules() ? planHints : null;
+    }
+
+    private ReadPathPolicy(
+            ScanReadMode defaultMode,
+            boolean isLateMaterializationEnabled,
+            boolean isPageFrameRead,
+            boolean isFormatChangeTolerated
+    ) {
+        this.defaultMode = defaultMode;
+        this.isLateMaterializationEnabled = isLateMaterializationEnabled;
+        this.isPageFrameRead = isPageFrameRead;
+        this.isFormatChangeTolerated = isFormatChangeTolerated;
+        this.planHints = null;
     }
 
     /**
@@ -160,6 +175,14 @@ public final class ReadPathPolicy {
         if (isPageFrameRead) {
             path.require(Reason.PAGE_FRAME_CONSUMER);
         }
+    }
+
+    /**
+     * Returns a hint-free policy reusing this policy's already resolved {@code defaultMode} and late-materialization
+     * setting, so fallback lowerings inside one compilation do not re-resolve the default read mode.
+     */
+    public ReadPathPolicy withoutHints(boolean isPageFrameRead, boolean isFormatChangeTolerated) {
+        return new ReadPathPolicy(defaultMode, isLateMaterializationEnabled, isPageFrameRead, isFormatChangeTolerated);
     }
 
     private static String describeFallback(Reason reason) {

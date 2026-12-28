@@ -32,8 +32,11 @@ import io.questdb.VolumeDefinitions;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -50,7 +53,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.Map;
 import java.util.function.ObjIntConsumer;
 
-public class CairoTestConfiguration extends CairoConfigurationWrapper {
+public class CairoTestConfiguration extends CairoConfigurationWrapper implements TestExecutionConfig {
     // Set only when a developer asked for a RAM-disk test root (ram-disk-test-root profile).
     private static final boolean RAM_DISK_TEST_ROOT = System.getenv("QDB_TEST_TMPDIR") != null;
     private final String dbRoot;
@@ -83,6 +86,14 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper {
     @Override
     public double getBatchReadLateFractionLimit() {
         return overrides.getBatchReadLateFractionLimit() > 0 ? overrides.getBatchReadLateFractionLimit() : super.getBatchReadLateFractionLimit();
+    }
+
+    @Override
+    public ColumnReadMode getBatchReadMode() {
+        if (overrides.isBatchReadModePinned()) {
+            return super.getBatchReadMode();
+        }
+        return TestExecutionMode.observeTestReadMode().isExplicit() ? ColumnReadMode.IO : ColumnReadMode.MMAP;
     }
 
     @Override
@@ -201,6 +212,14 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper {
     }
 
     @Override
+    public QueryEngine getSqlQueryEngine() {
+        if (overrides.isQueryEnginePinned()) {
+            return super.getSqlQueryEngine();
+        }
+        return TestExecutionMode.getTestQueryEngine();
+    }
+
+    @Override
     public @NotNull TelemetryConfiguration getTelemetryConfiguration() {
         return telemetryConfiguration;
     }
@@ -213,6 +232,24 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper {
     @Override
     public boolean isAdaptiveRecoveryRollForwardEnabled() {
         return overrides.isAdaptiveRecoveryRollForwardEnabled();
+    }
+
+    @Override
+    public boolean isBatchReadDirectIoEnabled() {
+        if (overrides.isBatchReadModePinned()) {
+            return super.isBatchReadDirectIoEnabled();
+        }
+        return TestExecutionMode.observeTestReadMode().isDirectIo();
+    }
+
+    @Override
+    public boolean isBatchReadModePinned() {
+        return overrides.isBatchReadModePinned();
+    }
+
+    @Override
+    public boolean isQueryEnginePinned() {
+        return overrides.isQueryEnginePinned();
     }
 
     @Override
@@ -243,6 +280,16 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper {
     @Override
     public boolean mangleTableDirNames() {
         return overrides.mangleTableDirNames();
+    }
+
+    @Override
+    public ScanReadMode resolveBatchReadMode() {
+        if (overrides.isBatchReadModePinned()) {
+            final ScanReadMode mode = ScanReadMode.fromConfiguration(this);
+            TestExecutionMode.recordActiveReadMode(mode);
+            return mode;
+        }
+        return TestExecutionMode.drawQueryReadMode();
     }
 
     @Override

@@ -26,6 +26,7 @@ package io.questdb.test.griffin.fuzz;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.std.Chars;
 import io.questdb.std.Hash;
 import io.questdb.std.Rnd;
 import io.questdb.test.cairo.Overrides;
@@ -72,13 +73,34 @@ public record ExplicitReadSettings(boolean isExplicitRead, int readWorkerCount, 
         // bits, which its next draws do not spread yet, so the picks draw from the state hashed
         final Rnd picks = new Rnd(Hash.hashLong64(rnd.getSeed0()), Hash.hashLong64(rnd.getSeed1()));
         final boolean isPickedExplicit = picks.nextBoolean();
+        final int readWorkerCount = READ_WORKER_COUNTS[picks.nextInt(READ_WORKER_COUNTS.length)];
+        final boolean isPickedDirectIo = picks.nextBoolean();
+        final long windowByteLimit = WINDOW_BYTE_LIMITS[picks.nextInt(WINDOW_BYTE_LIMITS.length)];
+        final double lateFractionLimit = LATE_FRACTION_LIMITS[picks.nextInt(LATE_FRACTION_LIMITS.length)];
+        final long lateGapBytes = LATE_GAP_BYTES[picks.nextInt(LATE_GAP_BYTES.length)];
+        final boolean isExplicitRead;
+        final boolean isDirectIo;
+        if (pinnedReadMode == null || Chars.equalsLowerCaseAscii(pinnedReadMode, "random")) {
+            isExplicitRead = isPickedExplicit;
+            isDirectIo = isPickedDirectIo;
+        } else if (Chars.equalsLowerCaseAscii(pinnedReadMode, "direct_io")) {
+            isExplicitRead = true;
+            isDirectIo = true;
+        } else {
+            final ColumnReadMode mode = ColumnReadMode.of(pinnedReadMode);
+            if (mode == null) {
+                throw new IllegalArgumentException("unknown batch read mode: " + pinnedReadMode);
+            }
+            isExplicitRead = mode == ColumnReadMode.IO;
+            isDirectIo = isPickedDirectIo;
+        }
         return new ExplicitReadSettings(
-                pinnedReadMode != null ? ColumnReadMode.of(pinnedReadMode) == ColumnReadMode.IO : isPickedExplicit,
-                READ_WORKER_COUNTS[picks.nextInt(READ_WORKER_COUNTS.length)],
-                picks.nextBoolean(),
-                WINDOW_BYTE_LIMITS[picks.nextInt(WINDOW_BYTE_LIMITS.length)],
-                LATE_FRACTION_LIMITS[picks.nextInt(LATE_FRACTION_LIMITS.length)],
-                LATE_GAP_BYTES[picks.nextInt(LATE_GAP_BYTES.length)]
+                isExplicitRead,
+                readWorkerCount,
+                isDirectIo,
+                windowByteLimit,
+                lateFractionLimit,
+                lateGapBytes
         );
     }
 

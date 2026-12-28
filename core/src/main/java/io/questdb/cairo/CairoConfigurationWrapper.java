@@ -32,6 +32,7 @@ import io.questdb.Metrics;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
 import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.PartitionFrameDecoder;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
@@ -2405,8 +2406,22 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
         return getDelegate().newTimestampFinder();
     }
 
+    @Override
+    public ScanReadMode resolveBatchReadMode() {
+        return getDelegate().resolveBatchReadMode();
+    }
+
+    @Override
+    public QueryEngine resolveSqlQueryEngine(QueryEngine current) {
+        return getDelegate().resolveSqlQueryEngine(current);
+    }
+
     public void setDelegate(CairoConfiguration delegate) {
         this.delegate.set(delegate);
+    }
+
+    public CairoConfiguration unwrapDelegate() {
+        return getDelegate();
     }
 
     @Override

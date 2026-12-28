@@ -67,17 +67,17 @@ public class Overrides {
 
     /**
      * SQL query engine every test runs under, unless it pins one itself. Defaults to {@code legacy};
-     * sweep the batch engine with {@code -Dquestdb.test.query.engine=batch}. Every path that builds
-     * a test configuration reads this: here, {@code DefaultTestCairoConfiguration},
-     * {@code AbstractBootstrapTest}'s server.conf, and {@code AbstractSqllogicTestRunner};
-     * {@code TestQueryEngineSwitchTest} fails if a path skips it.
+     * sweep the batch engine with {@code -Dquestdb.test.query.engine=batch} or randomize per test and per
+     * query with {@code -Dquestdb.test.query.engine=random}. Every path that builds a test configuration
+     * reads this: here, {@code DefaultTestCairoConfiguration}, {@code AbstractBootstrapTest}'s server.conf,
+     * and {@code AbstractSqllogicTestRunner}; {@code TestQueryEngineSwitchTest} fails if a path skips it.
      */
-    public static final String TEST_QUERY_ENGINE = System.getProperty("questdb.test.query.engine", "legacy");
+    public static final String TEST_QUERY_ENGINE = System.getProperty(TestExecutionMode.PROP_QUERY_ENGINE, "legacy");
 
     /**
      * Whether {@code questdb.test.query.engine} is set on the command line, as opposed to defaulted.
      */
-    public static final boolean TEST_QUERY_ENGINE_EXPLICIT = System.getProperty("questdb.test.query.engine") != null;
+    public static final boolean TEST_QUERY_ENGINE_EXPLICIT = System.getProperty(TestExecutionMode.PROP_QUERY_ENGINE) != null;
 
     /**
      * Commit mode every test runs under, unless it sets one itself. The suite runs ADAPTIVE while the shipped
@@ -94,16 +94,17 @@ public class Overrides {
 
     /**
      * How the batch engine reads the column files of native partitions in every test that does not set
-     * {@code cairo.sql.batch.read.mode} itself: {@code -Dquestdb.test.batch.read.mode=io} runs a suite with explicit
-     * reads. Both {@code DefaultTestCairoConfiguration} and the properties path read it.
+     * {@code cairo.sql.batch.read.mode} itself: {@code mmap}, {@code io}, {@code direct_io}, or {@code random}.
+     * All test configuration paths read it through {@link TestExecutionMode}.
      */
-    public static final String TEST_BATCH_READ_MODE = System.getProperty("questdb.test.batch.read.mode", "mmap");
+    public static final String TEST_BATCH_READ_MODE = System.getProperty(TestExecutionMode.PROP_BATCH_READ_MODE, "mmap");
 
     /**
      * Whether {@code questdb.test.batch.read.mode} is set on the command line, as opposed to defaulted. A test that
-     * draws the read mode of a run itself, as the query fuzzer does, keeps the mode the property names.
+     * draws the read mode of a run itself, as the query fuzzer does, keeps the mode the property names (unless
+     * {@code random}, which lets the fuzzer draw freely).
      */
-    public static final boolean TEST_BATCH_READ_MODE_EXPLICIT = System.getProperty("questdb.test.batch.read.mode") != null;
+    public static final boolean TEST_BATCH_READ_MODE_EXPLICIT = System.getProperty(TestExecutionMode.PROP_BATCH_READ_MODE) != null;
 
     /**
      * Whether {@code questdb.test.commit.mode} is set on the command line, as opposed to defaulted.
@@ -213,54 +214,75 @@ public class Overrides {
     }
 
     /**
-     * Skips the calling test unless the suite runs the batch query engine.
+     * Skips the calling test unless the suite (or the active random test draw) runs the batch query engine.
      */
     public static void assumeBatchEngine(String reason) {
+        TestExecutionMode.markEngineObserved();
+        final QueryEngine active = getTestQueryEngine();
         Assume.assumeTrue(
                 "requires batch query engine (" + reason + "), test runs " + TEST_QUERY_ENGINE
-                        + " (-Dquestdb.test.query.engine)",
-                getTestQueryEngine() == QueryEngine.BATCH
+                        + " [active=" + active.getName() + "] (-Dquestdb.test.query.engine)",
+                active == QueryEngine.BATCH
         );
     }
 
     /**
-     * Skips the calling test unless the suite runs the legacy query engine.
+     * Skips the calling test unless the suite (or the active random test draw) runs the legacy query engine.
      */
     public static void assumeLegacyEngine(String reason) {
+        TestExecutionMode.markEngineObserved();
+        final QueryEngine active = getTestQueryEngine();
         Assume.assumeTrue(
                 "requires legacy query engine (" + reason + "), test runs " + TEST_QUERY_ENGINE
-                        + " (-Dquestdb.test.query.engine)",
-                getTestQueryEngine() == QueryEngine.LEGACY
+                        + " [active=" + active.getName() + "] (-Dquestdb.test.query.engine)",
+                active == QueryEngine.LEGACY
         );
     }
 
     /**
-     * The SQL query engine configured for the test suite via {@code -Dquestdb.test.query.engine}.
-     * Fails fast with {@link IllegalArgumentException} when set to an unrecognized engine name.
+     * Returns the concrete {@code cairo.sql.batch.read.mode} property value ({@code mmap} or {@code io}) written
+     * into test default properties and {@code server.conf}.
      */
-    public static QueryEngine getTestQueryEngine() {
-        return parseTestQueryEngine(TEST_QUERY_ENGINE);
+    public static String getBootstrapBatchReadModeName() {
+        return TestExecutionMode.getBootstrapBatchReadModeName();
     }
 
     /**
-     * Whether the test suite is configured to run on the batch query engine.
+     * The SQL query engine active for the current test via {@code -Dquestdb.test.query.engine}.
+     * Under {@code random}, returns the deterministic per-test drawn engine.
+     */
+    public static QueryEngine getTestQueryEngine() {
+        return TestExecutionMode.getTestQueryEngine();
+    }
+
+    /**
+     * Whether the test suite (or the active random test draw) is running on the batch query engine.
+     * Under {@code random}, observing this pins subsequent per-query engine draws in the current test
+     * to match the observed answer.
      */
     public static boolean isBatchTestEngine() {
+        TestExecutionMode.markEngineObserved();
         return getTestQueryEngine() == QueryEngine.BATCH;
     }
 
     /**
-     * Parses a query engine name ({@code legacy} or {@code batch}) for {@code questdb.test.query.engine},
-     * throwing {@link IllegalArgumentException} if unrecognized.
+     * Whether {@code cairo.sql.batch.read.direct.io.enabled=true} is written into test default properties
+     * and {@code server.conf} (true when {@code -Dquestdb.test.batch.read.mode=direct_io}).
+     */
+    public static boolean isBootstrapDirectIoEnabled() {
+        return TestExecutionMode.isBootstrapDirectIoEnabled();
+    }
+
+    /**
+     * Parses a query engine mode ({@code legacy}, {@code batch}, or {@code random}) for
+     * {@code questdb.test.query.engine}, throwing {@link IllegalArgumentException} if unrecognized.
      */
     public static QueryEngine parseTestQueryEngine(String value) {
-        final QueryEngine engine = value != null ? QueryEngine.of(value) : null;
-        if (engine == null) {
-            throw new IllegalArgumentException(
-                    "questdb.test.query.engine must name a query engine (legacy or batch), was: " + value
-            );
-        }
-        return engine;
+        return switch (TestExecutionMode.parseEngineMode(value)) {
+            case LEGACY -> QueryEngine.LEGACY;
+            case BATCH -> QueryEngine.BATCH;
+            case RANDOM -> TestExecutionMode.getTestQueryEngine();
+        };
     }
 
     public static void setFuzzCommitMode(@Nullable String mode) {
@@ -389,6 +411,11 @@ public class Overrides {
         return adaptiveRecoveryRollForwardEnabled;
     }
 
+    public boolean isBatchReadModePinned() {
+        return isPropertySet(PropertyKey.CAIRO_SQL_BATCH_READ_MODE)
+                || isPropertySet(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED);
+    }
+
     public boolean isHidingTelemetryTable() {
         return isHiddenTelemetryTable;
     }
@@ -399,6 +426,10 @@ public class Overrides {
      */
     public boolean isPropertySet(ConfigPropertyKey key) {
         return properties.getProperty(key.getPropertyPath()) != null;
+    }
+
+    public boolean isQueryEnginePinned() {
+        return isPropertySet(PropertyKey.CAIRO_SQL_QUERY_ENGINE);
     }
 
     public boolean mangleTableDirNames() {
@@ -476,9 +507,12 @@ public class Overrides {
      */
     public void setProperty(ConfigPropertyKey propertyKey, String value) {
         String propertyPath = propertyKey.getPropertyPath();
+        final boolean isExecutionModePin = propertyKey == PropertyKey.CAIRO_SQL_QUERY_ENGINE
+                || propertyKey == PropertyKey.CAIRO_SQL_BATCH_READ_MODE
+                || propertyKey == PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED;
         if (value != null) {
             String existing = properties.getProperty(propertyPath);
-            if (existing == null) {
+            if (existing == null && !isExecutionModePin) {
                 if (value.equals(defaultProperties.get(propertyPath))) {
                     return;
                 }
@@ -562,8 +596,14 @@ public class Overrides {
         // DefaultTestCairoConfiguration, but a test that sets any property switches to
         // PropServerConfiguration and would inherit the shipped default instead of the suite's mode.
         properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath(), TEST_COMMIT_MODE);
-        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), TEST_BATCH_READ_MODE);
-        properties.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(), getTestQueryEngine().getName());
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), getBootstrapBatchReadModeName());
+        if (isBootstrapDirectIoEnabled()) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath(), "true");
+        }
+        properties.setProperty(
+                PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(),
+                TestExecutionMode.isRandomEngine() ? QueryEngine.LEGACY.getName() : getTestQueryEngine().getName()
+        );
         // The same trap for the epoch interval: the interface default is 1 s, the shipped default 60 s, so a test
         // that set an unrelated property would silently run on the shipped cadence. The suite's value is the
         // interface default; TestCommitModeSwitchTest pins both paths to it.

@@ -1,5 +1,7 @@
 package io.questdb.test;
 
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
@@ -38,13 +40,16 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.AbstractCharSequence;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
-import io.questdb.test.cairo.Overrides;
+import io.questdb.test.cairo.TestExecutionConfig;
+import io.questdb.test.cairo.TestExecutionMode;
+import io.questdb.test.cairo.TestSqlExecutionContext;
 import io.questdb.test.griffin.batch.PlanOrderOracle;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
@@ -99,6 +104,7 @@ public class QueryAssertion {
     private boolean fullFatJoins;
     private boolean isRandomAccessInferred;
     private boolean isRandomAccessProbeSkipped;
+    private boolean isRandomizedToBatch;
     private boolean isTimestampInferred;
     private boolean leakCheck = true;
     private long memoryUsage = -1;
@@ -106,6 +112,7 @@ public class QueryAssertion {
     // the query of the same rows that legacy runs, whose plan says which order the rows of a batch-only query have
     private @Nullable CharSequence orderQuery;
     private boolean overridden;
+    private @Nullable QueryEngine queryEngineOverride;
     private boolean sizeCanBeVariable;
     private boolean supportsRandomAccess = true;
 
@@ -141,16 +148,18 @@ public class QueryAssertion {
      */
     public void returnsOnce(CharSequence expected) throws Exception {
         requireSingleShotCompatible();
-        runPrepareHook();
-        if (leakCheck) {
-            assertMemoryLeak(() -> {
+        runWithQueryEngine(() -> {
+            runPrepareHook();
+            if (leakCheck) {
+                assertMemoryLeak(() -> {
+                    runDdl();
+                    assertSqlOnce(expected);
+                });
+            } else {
                 runDdl();
                 assertSqlOnce(expected);
-            });
-        } else {
-            runDdl();
-            assertSqlOnce(expected);
-        }
+            }
+        }, true);
     }
 
     public static boolean doubleEquals(double a, double b, double epsilon) {
@@ -184,12 +193,21 @@ public class QueryAssertion {
      */
     public void assertBinds(ObjList<BindVarTuple> cases) throws Exception {
         requireBindsCompatible();
-        runPrepareHook();
-        if (leakCheck) {
-            assertMemoryLeak(() -> runBinds(cases));
-        } else {
-            runBinds(cases);
+        boolean isRandomizable = true;
+        for (int i = 0, n = cases.size(); i < n; i++) {
+            if (cases.getQuick(i).getExecutionContext() != null) {
+                isRandomizable = false;
+                break;
+            }
         }
+        runWithQueryEngine(() -> {
+            runPrepareHook();
+            if (leakCheck) {
+                assertMemoryLeak(() -> runBinds(cases));
+            } else {
+                runBinds(cases);
+            }
+        }, isRandomizable);
     }
 
     /**
@@ -215,16 +233,18 @@ public class QueryAssertion {
      */
     public void assertsLogicalPlan(CharSequence expectedPlan) throws Exception {
         requireLogicalPlanCompatible();
-        runPrepareHook();
-        if (leakCheck) {
-            assertMemoryLeak(() -> {
+        runWithQueryEngine(() -> {
+            runPrepareHook();
+            if (leakCheck) {
+                assertMemoryLeak(() -> {
+                    runDdl();
+                    assertLogicalPlan(expectedPlan);
+                });
+            } else {
                 runDdl();
                 assertLogicalPlan(expectedPlan);
-            });
-        } else {
-            runDdl();
-            assertLogicalPlan(expectedPlan);
-        }
+            }
+        }, false);
     }
 
     /**
@@ -367,12 +387,14 @@ public class QueryAssertion {
         if (ddl != null && fullFatJoins) {
             throw new IllegalStateException("fullFatJoins() is not supported together with ddl() on the fails() path");
         }
-        final TestUtils.LeakProneCode body = () -> failsNoLeak(errorPos, contains);
-        if (leakCheck) {
-            assertMemoryLeak(body);
-        } else {
-            body.run();
-        }
+        runWithQueryEngine(() -> {
+            final TestUtils.LeakProneCode body = () -> failsNoLeak(errorPos, contains);
+            if (leakCheck) {
+                assertMemoryLeak(body);
+            } else {
+                body.run();
+            }
+        }, true);
     }
 
     /**
@@ -475,12 +497,14 @@ public class QueryAssertion {
      */
     public void mutateStepwise(ObjList<MutationStep> steps) throws Exception {
         requireMutateStepwiseCompatible();
-        runPrepareHook();
-        if (leakCheck) {
-            assertMemoryLeak(() -> runMutationSteps(steps));
-        } else {
-            runMutationSteps(steps);
-        }
+        runWithQueryEngine(() -> {
+            runPrepareHook();
+            if (leakCheck) {
+                assertMemoryLeak(() -> runMutationSteps(steps));
+            } else {
+                runMutationSteps(steps);
+            }
+        }, true);
     }
 
     /**
@@ -837,6 +861,15 @@ public class QueryAssertion {
     }
 
     /**
+     * Run this assertion on a specific {@link QueryEngine}, bypassing per-query engine randomization
+     * and restoring the execution context's previous engine once the terminal completes.
+     */
+    public QueryAssertion withQueryEngine(QueryEngine queryEngine) {
+        this.queryEngineOverride = queryEngine;
+        return this;
+    }
+
+    /**
      * The .returns() battery installs a {@link CountingSqlExecutionCircuitBreaker} as the context
      * breaker to verify that the cursor under test consults it on its own initiative (in
      * {@code hasNext()} / {@code getCursor()} / build), i.e. that the query is cancellable. The
@@ -968,6 +1001,193 @@ public class QueryAssertion {
         return SqlKeywords.isExplainKeyword(sql.subSequence(lo, hi));
     }
 
+    static CharSequence stripBatchReadDetails(CharSequence plan) {
+        if (!hasReadModeDetail(plan)) {
+            return plan;
+        }
+        final String str = Chars.toString(plan);
+        final String[] lines = str.split("\n", -1);
+        int tableEnd = -1;
+        boolean hasTableHeader = false;
+        for (int i = 0; i < lines.length; i++) {
+            final String line = lines[i];
+            if (!hasTableHeader && line.startsWith("|") && line.contains("Id |")) {
+                hasTableHeader = true;
+            } else if (hasTableHeader && isRuleLine(line)) {
+                tableEnd = i;
+            } else if (tableEnd >= 0 && line.isEmpty()) {
+                break;
+            }
+        }
+        if (tableEnd < 0 || tableEnd + 2 >= lines.length || !lines[tableEnd + 1].isEmpty()) {
+            return plan;
+        }
+        final int detailsStart = tableEnd + 2;
+        if (!isDetailSectionStart(lines[detailsStart])) {
+            return plan;
+        }
+        int detailsEnd = detailsStart;
+        while (detailsEnd < lines.length && !lines[detailsEnd].isEmpty()) {
+            detailsEnd++;
+        }
+        final StringBuilder out = new StringBuilder(str.length());
+        for (int i = 0; i <= tableEnd; i++) {
+            if (i > 0) {
+                out.append('\n');
+            }
+            out.append(lines[i]);
+        }
+        final StringBuilder keptDetails = new StringBuilder();
+        String pendingNodePrefix = null;
+        for (int i = detailsStart; i < detailsEnd; i++) {
+            final String line = lines[i];
+            final int dashIdx = findDetailDash(line);
+            final String detailBody;
+            if (dashIdx >= 0) {
+                pendingNodePrefix = line.substring(0, dashIdx + 3);
+                detailBody = line.substring(dashIdx + 3);
+            } else {
+                detailBody = line.substring(firstNonSpace(line));
+            }
+            if (isReadModeDetailBody(detailBody)) {
+                continue;
+            }
+            if (!keptDetails.isEmpty()) {
+                keptDetails.append('\n');
+            }
+            if (dashIdx >= 0) {
+                keptDetails.append(line);
+                pendingNodePrefix = null;
+            } else if (pendingNodePrefix != null) {
+                keptDetails.append(pendingNodePrefix).append(detailBody);
+                pendingNodePrefix = null;
+            } else {
+                keptDetails.append(line);
+            }
+        }
+        if (!keptDetails.isEmpty()) {
+            out.append("\n\n").append(keptDetails);
+        }
+        for (int i = detailsEnd; i < lines.length; i++) {
+            out.append('\n').append(lines[i]);
+        }
+        return out.toString();
+    }
+
+    private static int findDetailDash(String line) {
+        final int len = line.length();
+        if (len < 6 || line.charAt(0) != ' ' || line.charAt(1) != ' ') {
+            return -1;
+        }
+        int i = 2;
+        while (i < len && line.charAt(i) == ' ') {
+            i++;
+        }
+        final int digitsStart = i;
+        while (i < len && line.charAt(i) >= '0' && line.charAt(i) <= '9') {
+            i++;
+        }
+        if (i == digitsStart || i + 3 > len) {
+            return -1;
+        }
+        if (line.charAt(i) == ' ' && line.charAt(i + 1) == '-' && line.charAt(i + 2) == ' ') {
+            return i;
+        }
+        return -1;
+    }
+
+    private static int firstNonSpace(String line) {
+        int i = 0;
+        final int len = line.length();
+        while (i < len && line.charAt(i) == ' ') {
+            i++;
+        }
+        return i;
+    }
+
+    private static boolean hasReadModeDetail(@Nullable CharSequence text) {
+        if (text == null) {
+            return false;
+        }
+        return Chars.indexOf(text, 0, text.length(), "read: ") >= 0
+                || Chars.indexOf(text, 0, text.length(), "read after filter: ") >= 0;
+    }
+
+    private static boolean hasReadModeHint(@Nullable CharSequence sql) {
+        if (sql == null) {
+            return false;
+        }
+        final String needle = "read_mode";
+        final int needleLen = needle.length();
+        final int limit = sql.length() - needleLen;
+        outer:
+        for (int i = 0; i <= limit; i++) {
+            for (int j = 0; j < needleLen; j++) {
+                final char c = sql.charAt(i + j);
+                final char lower = (c >= 'A' && c <= 'Z') ? (char) (c + 32) : c;
+                if (lower != needle.charAt(j)) {
+                    continue outer;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isConfigurationQueryEnginePinned(@Nullable CairoConfiguration config) {
+        CairoConfiguration current = config;
+        while (current != null) {
+            if (current instanceof TestExecutionConfig execConfig && execConfig.isQueryEnginePinned()) {
+                return true;
+            }
+            current = current instanceof CairoConfigurationWrapper wrapper ? wrapper.unwrapDelegate() : null;
+        }
+        return false;
+    }
+
+    private static boolean isConfigurationReadModePinned(@Nullable CairoConfiguration config) {
+        CairoConfiguration current = config;
+        while (current != null) {
+            if (current instanceof TestExecutionConfig execConfig && execConfig.isBatchReadModePinned()) {
+                return true;
+            }
+            current = current instanceof CairoConfigurationWrapper wrapper ? wrapper.unwrapDelegate() : null;
+        }
+        return false;
+    }
+
+    private static boolean isDetailSectionStart(String line) {
+        return findDetailDash(line) >= 0;
+    }
+
+    private static boolean isReadModeDetailBody(String body) {
+        return body.equals("read: io") || body.equals("read: direct_io") || body.startsWith("read after filter: ");
+    }
+
+    private static boolean isRuleLine(String line) {
+        if (line.length() < 4) {
+            return false;
+        }
+        for (int i = 0, n = line.length(); i < n; i++) {
+            if (line.charAt(i) != '-') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static CharSequence jitText(CharSequence plan) {
+        return JitUtil.isJitSupported() ? plan : Chars.toString(plan).replace("Async JIT", "Async");
+    }
+
+    private static void setContextQueryEngine(SqlExecutionContext executionContext, QueryEngine queryEngine) {
+        if (executionContext instanceof TestSqlExecutionContext testContext) {
+            testContext.setQueryEngineUnpinned(queryEngine);
+        } else {
+            executionContext.setQueryEngine(queryEngine);
+        }
+    }
+
     private static int skipLeadingWhitespaceAndComments(CharSequence sql) {
         final int len = sql.length();
         int i = 0;
@@ -999,14 +1219,6 @@ public class QueryAssertion {
             }
         }
         return i;
-    }
-
-    private static boolean isBatchRelaxed(@Nullable SqlExecutionContext activeContext) {
-        return activeContext != null && activeContext.getQueryEngine() == QueryEngine.BATCH && Overrides.isBatchTestEngine();
-    }
-
-    private static CharSequence jitText(CharSequence plan) {
-        return JitUtil.isJitSupported() ? plan : Chars.toString(plan).replace("Async JIT", "Async");
     }
 
     private static CharSequence stripQueryPlanHeader(CharSequence text) {
@@ -1640,15 +1852,33 @@ public class QueryAssertion {
         if (plan.isEmpty()) {
             return;
         }
-        assertPlanChecks(plan, planOf(query), true);
+        if (plan.query != null) {
+            try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
+                assertPlanChecks(plan, planOf(query), true);
+            }
+        } else {
+            assertPlanChecks(plan, planOf(query), true);
+        }
     }
 
     private void assertPlanChecks(ExpectedPlan plan, CharSequence actual, boolean checkText) throws SqlException {
+        final boolean isBatchReadDetailsNormalized = isBatchReadDetailsNormalizable(plan);
+        final CharSequence normalizedActual = isBatchReadDetailsNormalized ? stripBatchReadDetails(actual) : actual;
         if (checkText && plan.text != null) {
-            TestUtils.assertEquals(jitText(stripQueryPlanHeader(plan.text)), actual);
+            final CharSequence expected = jitText(stripQueryPlanHeader(plan.text));
+            if (isBatchReadDetailsNormalized && !hasReadModeDetail(expected)) {
+                TestUtils.assertEquals(expected, normalizedActual);
+            } else {
+                TestUtils.assertEquals(expected, actual);
+            }
         }
         if (plan.query != null) {
-            TestUtils.assertEquals(planOf(plan.query), actual);
+            final CharSequence referencePlan = planOf(plan.query);
+            if (isBatchReadDetailsNormalized) {
+                TestUtils.assertEquals(stripBatchReadDetails(referencePlan), normalizedActual);
+            } else {
+                TestUtils.assertEquals(referencePlan, actual);
+            }
         }
         for (int i = 0, n = plan.fragments.size(); i < n; i++) {
             TestUtils.assertContains(actual, jitText(plan.fragments.getQuick(i)));
@@ -1665,16 +1895,18 @@ public class QueryAssertion {
     }
 
     private void assertPlanOnly() throws Exception {
-        runPrepareHook();
-        if (leakCheck) {
-            assertMemoryLeak(() -> {
+        runWithQueryEngine(() -> {
+            runPrepareHook();
+            if (leakCheck) {
+                assertMemoryLeak(() -> {
+                    runDdl();
+                    assertPlans();
+                });
+            } else {
                 runDdl();
                 assertPlans();
-            });
-        } else {
-            runDdl();
-            assertPlans();
-        }
+            }
+        }, !batchPlan.isEmpty());
     }
 
     /**
@@ -1820,46 +2052,48 @@ public class QueryAssertion {
     }
 
     private void assertReturnsRecords(Record[] expected, Record[] expected2) throws Exception {
-        runPrepareHook();
-        assertMemoryLeak(() -> {
-            runDdl();
-            snapshotMemoryUsage();
-            RecordCursorFactory factory = compileSelect();
-            try {
-                assertTimestamp(expectedTimestamp, expectedTimestampOrder, factory, context);
-                assertCursorRawRecords(expected, factory, context, expectSize);
-                // make sure we get the same outcome when we get factory to create new cursor
-                assertCursorRawRecords(expected, factory, context, expectSize);
-                assertVariableColumns(factory, context);
+        runWithQueryEngine(() -> {
+            runPrepareHook();
+            assertMemoryLeak(() -> {
+                runDdl();
+                snapshotMemoryUsage();
+                RecordCursorFactory factory = compileSelect();
+                try {
+                    assertTimestamp(expectedTimestamp, expectedTimestampOrder, factory, context);
+                    assertCursorRawRecords(expected, factory, context, expectSize);
+                    // make sure we get the same outcome when we get factory to create new cursor
+                    assertCursorRawRecords(expected, factory, context, expectSize);
+                    assertVariableColumns(factory, context);
 
-                if (ddl2 != null) {
-                    runMutations();
-                    if (engine.getConfiguration().getWalEnabledDefault()) {
-                        drainWalQueue(engine);
-                    }
-                    int count = 3;
-                    TableReferenceOutOfDateException lastError = null;
-                    while (count > 0) {
-                        try {
-                            assertCursorRawRecords(expected2, factory, context, expectSize);
-                            // and again
-                            assertCursorRawRecords(expected2, factory, context, expectSize);
-                            return;
-                        } catch (TableReferenceOutOfDateException e) {
-                            lastError = e;
-                            Misc.free(factory);
-                            factory = compileSelect();
-                            count--;
+                    if (ddl2 != null) {
+                        runMutations();
+                        if (engine.getConfiguration().getWalEnabledDefault()) {
+                            drainWalQueue(engine);
                         }
+                        int count = 3;
+                        TableReferenceOutOfDateException lastError = null;
+                        while (count > 0) {
+                            try {
+                                assertCursorRawRecords(expected2, factory, context, expectSize);
+                                // and again
+                                assertCursorRawRecords(expected2, factory, context, expectSize);
+                                return;
+                            } catch (TableReferenceOutOfDateException e) {
+                                lastError = e;
+                                Misc.free(factory);
+                                factory = compileSelect();
+                                count--;
+                            }
+                        }
+                        // Every attempt saw the table reference go stale, so expected2 was never asserted.
+                        // Fail loudly instead of silently returning success.
+                        throw new AssertionError("table reference still out of date after 3 attempts; expected2 was not asserted", lastError);
                     }
-                    // Every attempt saw the table reference go stale, so expected2 was never asserted.
-                    // Fail loudly instead of silently returning success.
-                    throw new AssertionError("table reference still out of date after 3 attempts; expected2 was not asserted", lastError);
+                } finally {
+                    Misc.free(factory);
                 }
-            } finally {
-                Misc.free(factory);
-            }
-        });
+            });
+        }, true);
     }
 
     /**
@@ -1872,6 +2106,11 @@ public class QueryAssertion {
                 ? orderQuery
                 : (isBatchRelaxed(activeContext) ? query : null);
         if (oracleQuery == null || isExplain(oracleQuery) || Chars.equals(expected, actual)) {
+            if (query != null && isExplain(query) && isBatchReadDetailsNormalizable(null)
+                    && !hasReadModeDetail(expected)) {
+                TestUtils.assertEquals(expected, stripBatchReadDetails(actual));
+                return;
+            }
             TestUtils.assertEquals(expected, actual);
             return;
         }
@@ -2149,10 +2388,9 @@ public class QueryAssertion {
             if (compiler != null || ddl != null || ddlMore != null || fullFatJoins || isPlanAsserted()) {
                 throw new IllegalStateException("external-factory mode supports only withContext()/withBaseFactoryClass()/columnType()/timestamp()/inferTimestamp()/noRandomAccess()/inferRandomAccess()/expectSize()/sizeMayVary()");
             }
-            assertExternalFactory(expected);
+            runWithQueryEngine(() -> assertExternalFactory(expected), false);
             return;
         }
-        runPrepareHook();
         if (isPlanAsserted() && compiler != null) {
             throw new IllegalStateException("withPlan(...)/withPlanOf(...)/withPlanContaining(...)/withPlanNotContaining(...)/withPlanMatching(...) cannot be combined with withCompiler()");
         }
@@ -2160,32 +2398,37 @@ public class QueryAssertion {
         if (isFactoryCursorAsserted && (ddl2 != null || sizeCanBeVariable)) {
             throw new IllegalStateException("fullFatJoins()/withCompiler() cannot be combined with mutateWith()/sizeMayVary()");
         }
-        final TestUtils.LeakProneCode body = () -> {
-            runDdl();
-            final boolean isBatch = context.getQueryEngine() == QueryEngine.BATCH;
-            final boolean isExplainQuery = isExplain(query);
-            if (isBatch && isExplainQuery && !batchPlan.isEmpty() && expected2 == null) {
-                if (batchPlan.text != null) {
-                    final CharSequence normalized = jitText(stripQueryPlanHeader(batchPlan.text));
-                    runQueryAssertion(isFactoryCursorAsserted, "QUERY PLAN\n" + normalized, null);
-                    assertPlanChecks(batchPlan, normalized, false);
-                } else {
-                    final CharSequence actualPlan = planOf(query);
-                    assertPlanChecks(batchPlan, actualPlan, false);
-                    runQueryAssertion(isFactoryCursorAsserted, "QUERY PLAN\n" + actualPlan, null);
+        runWithQueryEngine(() -> {
+            runPrepareHook();
+            final TestUtils.LeakProneCode body = () -> {
+                runDdl();
+                final boolean isBatch = context.getQueryEngine() == QueryEngine.BATCH;
+                final boolean isExplainQuery = isExplain(query);
+                if (isBatch && isExplainQuery && !batchPlan.isEmpty() && expected2 == null) {
+                    if (batchPlan.text != null) {
+                        final CharSequence normalized = jitText(stripQueryPlanHeader(batchPlan.text));
+                        runQueryAssertion(isFactoryCursorAsserted, "QUERY PLAN\n" + normalized, null);
+                        assertPlanChecks(batchPlan, normalized, false);
+                    } else {
+                        try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
+                            final CharSequence actualPlan = planOf(query);
+                            assertPlanChecks(batchPlan, actualPlan, false);
+                            runQueryAssertion(isFactoryCursorAsserted, "QUERY PLAN\n" + actualPlan, null);
+                        }
+                    }
+                    return;
                 }
-                return;
+                runQueryAssertion(isFactoryCursorAsserted, expected, expected2);
+                // selectPlanFactory() compiles the EXPLAIN with full-fat joins under fullFatJoins(), so the
+                // plan describes the factory that assertViaFactoryCursorBattery() asserted
+                assertPlans();
+            };
+            if (leakCheck) {
+                assertMemoryLeak(body);
+            } else {
+                body.run();
             }
-            runQueryAssertion(isFactoryCursorAsserted, expected, expected2);
-            // selectPlanFactory() compiles the EXPLAIN with full-fat joins under fullFatJoins(), so the
-            // plan describes the factory that assertViaFactoryCursorBattery() asserted
-            assertPlans();
-        };
-        if (leakCheck) {
-            assertMemoryLeak(body);
-        } else {
-            body.run();
-        }
+        }, true);
     }
 
     private void failsNoLeak(int errorPos, CharSequence contains) throws Exception {
@@ -2231,6 +2474,25 @@ public class QueryAssertion {
         return countingCircuitBreaker;
     }
 
+    private boolean isBatchReadDetailsNormalizable(@Nullable ExpectedPlan targetPlan) {
+        if (context == null || context.getQueryEngine() != QueryEngine.BATCH) {
+            return false;
+        }
+        if (TestExecutionMode.getReadMode() == TestExecutionMode.ReadMode.MMAP) {
+            return false;
+        }
+        if (TestExecutionMode.isReadModePinned() || TestExecutionMode.isReadModeObserved()) {
+            return false;
+        }
+        if (engine != null && isConfigurationReadModePinned(engine.getConfiguration())) {
+            return false;
+        }
+        if (hasReadModeHint(query)) {
+            return false;
+        }
+        return targetPlan == null || !targetPlan.hasReadModeCheck();
+    }
+
     /**
      * Whether legacy-only factory assertions ({@link #withBaseFactoryClass}, strict {@code supportsRandomAccess} and
      * {@link #expectSize}) are relaxed to follow the batch factory's own declarations: true only when the suite switch
@@ -2239,6 +2501,39 @@ public class QueryAssertion {
      */
     private boolean isBatchRelaxed() {
         return isBatchRelaxed(context);
+    }
+
+    private boolean isBatchRelaxed(@Nullable SqlExecutionContext activeContext) {
+        if (activeContext == null || activeContext.getQueryEngine() != QueryEngine.BATCH) {
+            return false;
+        }
+        if (queryEngineOverride != null) {
+            return false;
+        }
+        return isRandomizedToBatch || TestExecutionMode.isSuiteBatchRelaxed();
+    }
+
+    private boolean isContextEngineRandomizable() {
+        if (!TestExecutionMode.isRandomEngine() || TestExecutionMode.isEnginePinnedOrObserved()) {
+            return false;
+        }
+        if (factory != null || context == null || queryEngineOverride != null) {
+            return false;
+        }
+        if (engine != null && (engine.getConfiguration().isSqlLegacyPlannerEnabled()
+                || isConfigurationQueryEnginePinned(engine.getConfiguration()))) {
+            return false;
+        }
+        if (overridden && !(context instanceof TestSqlExecutionContext)) {
+            return false;
+        }
+        if (baseFactoryClass != null || orderQuery != null) {
+            return false;
+        }
+        if (!plan.isEmpty() && batchPlan.isEmpty()) {
+            return false;
+        }
+        return query == null || !isExplain(query) || !batchPlan.isEmpty();
     }
 
     private boolean isPlanAsserted() {
@@ -2451,6 +2746,48 @@ public class QueryAssertion {
         }
     }
 
+    private void runWithQueryEngine(TestUtils.LeakProneCode action, boolean isEngineRandomizable) throws Exception {
+        final SqlExecutionContext activeContext = context;
+        if (activeContext == null) {
+            try {
+                action.run();
+            } catch (AssertionError e) {
+                throw TestExecutionMode.annotateFailure(e);
+            }
+            return;
+        }
+        final QueryEngine previousEngine = activeContext.getQueryEngine();
+        final QueryEngine targetEngine;
+        final boolean isDrawnToBatch;
+        if (queryEngineOverride != null) {
+            targetEngine = queryEngineOverride;
+            isDrawnToBatch = false;
+        } else if (isEngineRandomizable && isContextEngineRandomizable()) {
+            targetEngine = TestExecutionMode.drawQueryEngine();
+            isDrawnToBatch = targetEngine == QueryEngine.BATCH;
+        } else {
+            targetEngine = previousEngine;
+            isDrawnToBatch = false;
+        }
+        TestExecutionMode.beginQueryContext(targetEngine);
+        final boolean isChanged = targetEngine != previousEngine;
+        final boolean isPreviouslyRandomized = this.isRandomizedToBatch;
+        this.isRandomizedToBatch = isDrawnToBatch;
+        if (isChanged) {
+            setContextQueryEngine(activeContext, targetEngine);
+        }
+        try {
+            action.run();
+        } catch (AssertionError e) {
+            throw TestExecutionMode.annotateFailure(e);
+        } finally {
+            this.isRandomizedToBatch = isPreviouslyRandomized;
+            if (isChanged) {
+                setContextQueryEngine(activeContext, previousEngine);
+            }
+        }
+    }
+
     /**
      * The factory that returns the plan of {@code sql}, or the plan that {@code sql} asks for where it is an EXPLAIN.
      */
@@ -2531,6 +2868,25 @@ public class QueryAssertion {
 
         private boolean isEmpty() {
             return text == null && query == null && fragments.size() == 0 && absentFragments.size() == 0 && patterns.size() == 0;
+        }
+
+        private boolean hasReadModeCheck() {
+            for (int i = 0, n = fragments.size(); i < n; i++) {
+                if (hasReadModeDetail(fragments.getQuick(i))) {
+                    return true;
+                }
+            }
+            for (int i = 0, n = absentFragments.size(); i < n; i++) {
+                if (hasReadModeDetail(absentFragments.getQuick(i))) {
+                    return true;
+                }
+            }
+            for (int i = 0, n = patterns.size(); i < n; i++) {
+                if (hasReadModeDetail(patterns.getQuick(i).pattern())) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

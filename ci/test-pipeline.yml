@@ -121,9 +121,9 @@ stages:
     jobs:
       - template: templates/self-hosted-batch-read-job.yml
     variables:
-      # the suites that branch on how the batch engine's scans read column files, and the query fuzzer, which
-      # otherwise draws the mode from its seed
-      includeTests: "**/griffin/batch/**,**/griffin/fuzz/QueryFuzzTest*,**/griffin/fuzz/IoScanShapeCoverageTest*,**/cutlass/pgwire/PGBatchPlanCacheTest*,**/cutlass/http/ExpParquetExportTest*,**/cutlass/parquet/HTTPSerialParquetExporterTest*,**/ServerMainTest*"
+      # The suites that branch on how the batch engine's scans read column files, the execution-mode
+      # switch suites, and the query fuzzer, which otherwise draws the mode from its seed.
+      includeTests: "**/griffin/batch/**,**/griffin/fuzz/QueryFuzzTest*,**/griffin/fuzz/IoScanShapeCoverageTest*,**/cutlass/pgwire/PGBatchPlanCacheTest*,**/cutlass/http/ExpParquetExportTest*,**/cutlass/parquet/HTTPSerialParquetExporterTest*,**/ServerMainTest*,**/cairo/TestExecutionModeTest*,**/cairo/TestQueryEngineSwitchTest*,**/cairo/BootstrapQueryEngineTest*,**/QueryAssertionQueryEngineTest*"
 
   - stage: SelfHostedRunTestsCoverageBranches
     displayName: "SelfHosted Running tests with cover"

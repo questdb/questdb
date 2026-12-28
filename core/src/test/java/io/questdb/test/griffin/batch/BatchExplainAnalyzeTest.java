@@ -40,8 +40,10 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.TestExecutionMode;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -298,9 +300,11 @@ public class BatchExplainAnalyzeTest extends AbstractCairoTest {
                     execute("CREATE TABLE \"analyze\" (a INT)");
                     // EXPLAIN of the implicit SELECT over the table, which runs nothing
                     for (String tail : new String[]{"", " WHERE a = 1", " LIMIT 1", " b", " AS b JOIN x ON b.a = x.a", " UNION ALL x"}) {
-                        final String plan = plan("EXPLAIN SELECT * FROM \"analyze\"" + tail);
-                        for (String name : new String[]{"analyze", "ANALYZE", "\"analyze\"", "/* c */ analyze"}) {
-                            TestUtils.assertEquals(plan, plan("EXPLAIN " + name + tail));
+                        try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
+                            final String plan = plan("EXPLAIN SELECT * FROM \"analyze\"" + tail);
+                            for (String name : new String[]{"analyze", "ANALYZE", "\"analyze\"", "/* c */ analyze"}) {
+                                TestUtils.assertEquals(plan, plan("EXPLAIN " + name + tail));
+                            }
                         }
                     }
                     // what opens a statement follows the keyword, whether the table exists or not

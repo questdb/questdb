@@ -34,6 +34,7 @@ import io.questdb.VolumeDefinitions;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.PartitionFrameDecoder;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
@@ -2021,6 +2022,22 @@ public interface CairoConfiguration {
     @Nullable
     default AbstractTimestampFinder newTimestampFinder() {
         return null;
+    }
+
+    /**
+     * Resolves the default {@link ScanReadMode} for a batch plan generation.
+     * Production configurations delegate directly to {@link ScanReadMode#fromConfiguration(CairoConfiguration)}.
+     */
+    default ScanReadMode resolveBatchReadMode() {
+        return ScanReadMode.fromConfiguration(this);
+    }
+
+    /**
+     * Resolves the {@link QueryEngine} for the next query when the session or request has not pinned one.
+     * Production configurations return {@code current} unchanged.
+     */
+    default QueryEngine resolveSqlQueryEngine(QueryEngine current) {
+        return current;
     }
 
     boolean useWithinLatestByOptimisation();

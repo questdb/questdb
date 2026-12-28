@@ -1,6 +1,9 @@
-# One job that runs the stage's tests with the batch engine's scans reading column files explicitly
-# (-Dquestdb.test.batch.read.mode=io), which the suites that branch on the read mode need besides the
-# jobs of self-hosted-jobs.yml, whose tests map the column files, the suite default.
+# Dedicated verification jobs for batch engine read modes and per-query randomized execution:
+# - linux_x64_batch_read_io pins explicit buffered I/O (-Dquestdb.test.batch.read.mode=io) so the
+#   suites that branch on the read mode always verify explicit reads deterministically.
+# - linux_x64_random_engine_and_read_mode sweeps random query engine (legacy/batch) and random batch
+#   read mode (mmap/io/direct_io) per query across PR builds without affecting JaCoCo diff-coverage
+#   stability on the PR coverage legs.
 jobs:
   - job: linux_x64_batch_read_io
     workspace:
@@ -29,3 +32,33 @@ jobs:
         parameters:
           prebuiltRustArtifact: qdbr-native-linux-x86-64
           testBatchReadMode: io
+
+  - job: linux_x64_random_engine_and_read_mode
+    workspace:
+      clean: all
+    displayName: "on linux-x64, random engine & read mode"
+    pool:
+      name: "hetzner-incus"
+    timeoutInMinutes: 60
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'true'))
+    variables:
+      SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.SOURCE_CODE_CHANGED']]
+      RUST_SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.RUST_SOURCE_CODE_CHANGED']]
+      CODE_COVERAGE_TOOL_OPTION: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.CODE_COVERAGE_TOOL_OPTION']]
+      DIFF_COVER_THRESHOLD_PCT: 50
+      ARCHIVED_CRASH_LOG: "$(Build.ArtifactStagingDirectory)/questdb-crash-$(Build.SourceBranchName)-$(Build.SourceVersion)-$(System.StageAttempt)-$(Agent.OS)-$(jdk).log"
+      testset: "all"
+      javadoc_step: ""
+      javadoc_profile: ""
+      jdk: "1.25"
+      os: Linux
+      JAVA_HOME_25_X64: "/usr/lib/jvm/java-25-openjdk-amd64"
+      JAVA_HOME: "/usr/lib/jvm/java-25-openjdk-amd64"
+      poolName: "hetzner-incus"
+    steps:
+      - template: steps.yml
+        parameters:
+          artifactNameSuffix: "-random"
+          prebuiltRustArtifact: qdbr-native-linux-x86-64
+          testBatchReadMode: random
+          testQueryEngine: random

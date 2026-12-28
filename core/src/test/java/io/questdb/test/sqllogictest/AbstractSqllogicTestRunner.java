@@ -37,6 +37,7 @@ import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.Sqllogictest;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.cairo.Overrides;
+import io.questdb.test.cairo.TestExecutionMode;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -97,7 +98,7 @@ public abstract class AbstractSqllogicTestRunner extends AbstractBootstrapTest {
                 path.of(testResourcePath).concat("test");
 
                 try {
-                    serverMain = startWithEnvVariables(
+                    final List<String> envs = new ArrayList<>(List.of(
                             PG_NET_BIND_TO.getEnvVarName(), "0.0.0.0:" + pgPort,
                             CAIRO_SQL_COPY_ROOT.getEnvVarName(), testResourcePath,
                             CONFIG_RELOAD_ENABLED.getEnvVarName(), "false",
@@ -105,10 +106,23 @@ public abstract class AbstractSqllogicTestRunner extends AbstractBootstrapTest {
                             HTTP_ENABLED.getEnvVarName(), "false",
                             LINE_TCP_ENABLED.getEnvVarName(), "false",
                             TELEMETRY_DISABLE_COMPLETELY.getEnvVarName(), "true",
-                            CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED.getEnvVarName(), String.valueOf(parallelReadParquet),
-                            // the suite's query engine switch controls which engine runs the sqllogictest files
-                            CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), Overrides.getTestQueryEngine().getName()
-                    );
+                            CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED.getEnvVarName(), String.valueOf(parallelReadParquet)
+                    ));
+                    if (!TestExecutionMode.isRandomEngine()) {
+                        // Fixed suite query engine (legacy or batch); under random, the bootstrap server
+                        // configuration draws legacy/batch per PGWire query via resolveSqlQueryEngine().
+                        envs.add(CAIRO_SQL_QUERY_ENGINE.getEnvVarName());
+                        envs.add(Overrides.getTestQueryEngine().getName());
+                    }
+                    if (!TestExecutionMode.isRandomReadMode()) {
+                        envs.add(CAIRO_SQL_BATCH_READ_MODE.getEnvVarName());
+                        envs.add(Overrides.getBootstrapBatchReadModeName());
+                        if (Overrides.isBootstrapDirectIoEnabled()) {
+                            envs.add(CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getEnvVarName());
+                            envs.add("true");
+                        }
+                    }
+                    serverMain = startWithEnvVariables(envs.toArray(new String[0]));
                     serverMain.start();
                     break;
                 } catch (NetworkError e) {

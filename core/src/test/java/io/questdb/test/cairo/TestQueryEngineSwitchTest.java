@@ -115,14 +115,44 @@ public class TestQueryEngineSwitchTest extends AbstractCairoTest {
         Assert.assertEquals(QueryEngine.BATCH, Overrides.parseTestQueryEngine("batch"));
         Assert.assertEquals(QueryEngine.BATCH, Overrides.parseTestQueryEngine("BATCH"));
         Assert.assertEquals(QueryEngine.BATCH, Overrides.parseTestQueryEngine("Batch"));
+        Assert.assertNotNull(Overrides.parseTestQueryEngine("random"));
+        Assert.assertNotNull(Overrides.parseTestQueryEngine("RANDOM"));
 
         for (String invalid : new String[]{null, "", "unknown", "rust", "both"}) {
             final IllegalArgumentException e = Assert.assertThrows(
                     IllegalArgumentException.class,
                     () -> Overrides.parseTestQueryEngine(invalid)
             );
-            TestUtils.assertContains(e.getMessage(), "questdb.test.query.engine must name a query engine (legacy or batch)");
+            TestUtils.assertContains(e.getMessage(), "questdb.test.query.engine must name a query engine (legacy, batch, or random)");
         }
+    }
+
+    @Test
+    public void testReadModeConfigurationPathsAgree() {
+        final DefaultTestCairoConfiguration directConfig = new DefaultTestCairoConfiguration(root);
+        Assert.assertEquals(
+                "DefaultTestCairoConfiguration and running test configuration must agree on batch read mode",
+                configuration.getBatchReadMode(),
+                directConfig.getBatchReadMode()
+        );
+        Assert.assertEquals(
+                "DefaultTestCairoConfiguration and running test configuration must agree on direct I/O flag",
+                configuration.isBatchReadDirectIoEnabled(),
+                directConfig.isBatchReadDirectIoEnabled()
+        );
+
+        node1.setProperty(PropertyKey.CAIRO_SQL_COPY_MODEL_POOL_CAPACITY, 17);
+        final CairoConfiguration viaProperties = engine.getConfiguration();
+        Assert.assertEquals(
+                "Overrides properties path must agree on batch read mode",
+                configuration.getBatchReadMode(),
+                viaProperties.getBatchReadMode()
+        );
+        Assert.assertEquals(
+                "Overrides properties path must agree on direct I/O flag",
+                configuration.isBatchReadDirectIoEnabled(),
+                viaProperties.isBatchReadDirectIoEnabled()
+        );
     }
 
     @Test

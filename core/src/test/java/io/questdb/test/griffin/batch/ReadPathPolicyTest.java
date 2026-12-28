@@ -47,6 +47,10 @@ import io.questdb.std.Chars;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.TestExecutionMode;
+import io.questdb.test.cairo.TestExecutionMode.EngineMode;
+import io.questdb.test.cairo.TestExecutionMode.ReadMode;
+import io.questdb.test.cairo.TestSqlExecutionContext;
 import io.questdb.test.griffin.CustomisableRunnable;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -104,6 +108,45 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
     public void testMappedReadModeMapsEveryScan() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         assertReadPaths(false);
+    }
+
+    @Test
+    public void testRandomReadModeDrawsAcrossAllModesAndHonorsHints() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE r AS (SELECT x a, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+            try (var ignored = TestExecutionMode.withModeForTesting(EngineMode.BATCH, ReadMode.RANDOM, 42L, "ReadPathPolicyRandom#test")) {
+                ((TestSqlExecutionContext) sqlExecutionContext).setQueryEngineUnpinned(QueryEngine.BATCH);
+                boolean hasMapped = false;
+                boolean hasIo = false;
+                boolean hasDirectIo = false;
+                for (int i = 0; i < 30; i++) {
+                    final StringSink explain = new StringSink();
+                    printSql("EXPLAIN SELECT sum(a) FROM r", explain);
+                    final String text = explain.toString();
+                    if (text.contains("read: direct_io")) {
+                        hasDirectIo = true;
+                    } else if (text.contains("read: io")) {
+                        hasIo = true;
+                    } else {
+                        hasMapped = true;
+                    }
+                }
+                Assert.assertTrue("expected mmap scan under random mode", hasMapped);
+                Assert.assertTrue("expected io scan under random mode", hasIo);
+                Assert.assertTrue("expected direct_io scan under random mode", hasDirectIo);
+
+                // Explicit read_mode hint always overrides the random default.
+                for (int i = 0; i < 10; i++) {
+                    final StringSink explainDirect = new StringSink();
+                    printSql("EXPLAIN SELECT /*+ read_mode(direct_io) */ sum(a) FROM r", explainDirect);
+                    TestUtils.assertContains(explainDirect, "read: direct_io");
+
+                    final StringSink explainMmap = new StringSink();
+                    printSql("EXPLAIN SELECT /*+ read_mode(mmap) */ sum(a) FROM r", explainMmap);
+                    TestUtils.assertNotContains(explainMmap, "read: ");
+                }
+            }
+        });
     }
 
     /**

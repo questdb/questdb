@@ -185,6 +185,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private int bufferRemainingSize = 0;
     private PGConnectionFiberTask fiberTask;
     private boolean freezeRecvBuffer;
+    private boolean isQueryEnginePinned;
     private int namedStatementLimit;
     // PG wire protocol has two phases:
     // phase 1 - fill up the pipeline. In this case the current entry is the entry being populated
@@ -345,8 +346,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         Misc.clear(responseUtf8Sink);
         Misc.clear(pendingWriters);
         Misc.clear(authenticator);
+        isQueryEnginePinned = false;
         if (sqlExecutionContext != null) {
-            setQueryEngine(engine.getConfiguration().getSqlQueryEngine());
+            sqlExecutionContext.setQueryEngine(engine.getConfiguration().getSqlQueryEngine());
         }
         Misc.clear(bindVariableService);
         bufferRemainingOffset = 0;
@@ -515,6 +517,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     @Override
     public void setQueryEngine(QueryEngine queryEngine) {
+        isQueryEnginePinned = true;
         sqlExecutionContext.setQueryEngine(queryEngine);
     }
 
@@ -1234,6 +1237,12 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         // If they are defined, the pipeline entry
         // will have the supplied parameter types.
 
+        if (!isQueryEnginePinned) {
+            sqlExecutionContext.setQueryEngine(
+                    engine.getConfiguration().resolveSqlQueryEngine(sqlExecutionContext.getQueryEngine())
+            );
+        }
+
         int cachedStatus = CACHE_MISS;
         final TypesAndInsert tai = taiCache.poll(insertCacheKey(pipelineCurrentEntry, utf16SqlText));
         if (tai != null) {
@@ -1311,6 +1320,11 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         sqlExecutionContext.initNow();
         if (!circuitBreaker.isTimerSet()) {
             circuitBreaker.resetTimer();
+        }
+        if (!isQueryEnginePinned) {
+            sqlExecutionContext.setQueryEngine(
+                    engine.getConfiguration().resolveSqlQueryEngine(sqlExecutionContext.getQueryEngine())
+            );
         }
         CharSequence activeSqlText = sqlTextCharacterStore.toImmutable();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {

@@ -119,6 +119,8 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.cairo.CairoTestConfiguration;
 import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cairo.TableModel;
+import io.questdb.test.cairo.TestExecutionMode;
+import io.questdb.test.cairo.TestSqlExecutionContext;
 import io.questdb.test.griffin.engine.join.AsOfJoinTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.griffin.CustomisableRunnable;
@@ -493,7 +495,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
         sqlExecutionContext.setJitMode(classJitMode);
         // SqlExecutionContextImpl.reset() does not reset queryEngine; restore the configured engine so a test
         // that switches engines and fails cannot leak its engine into subsequent tests in the same class.
-        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
+        setQueryEngineUnpinned(sqlExecutionContext, configuration.getSqlQueryEngine());
         sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
         sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
         sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
@@ -658,7 +660,8 @@ public abstract class AbstractCairoTest extends AbstractTest {
         final boolean hasPreviousLimit = staticOverrides.isPropertySet(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES);
         final long previousLimit = configuration.getQueryMemoryLimitBytes();
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        TestExecutionMode.enterPinnedEngineScope();
+        setQueryEngineUnpinned(sqlExecutionContext, QueryEngine.BATCH);
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
             final StringSink expected = new StringSink();
@@ -688,7 +691,8 @@ public abstract class AbstractCairoTest extends AbstractTest {
             } else {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, (String) null);
             }
-            sqlExecutionContext.setQueryEngine(previousEngine);
+            setQueryEngineUnpinned(sqlExecutionContext, previousEngine);
+            TestExecutionMode.exitPinnedEngineScope();
         }
     }
 
@@ -1655,6 +1659,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
     }
 
     protected static boolean isBatchEngine(SqlExecutionContext executionContext) {
+        TestExecutionMode.markEngineObserved();
         return executionContext.getQueryEngine() == QueryEngine.BATCH;
     }
 
@@ -1668,11 +1673,21 @@ public abstract class AbstractCairoTest extends AbstractTest {
             TestUtils.LeakProneCode action
     ) throws Exception {
         final QueryEngine previous = executionContext.getQueryEngine();
-        executionContext.setQueryEngine(queryEngine);
+        TestExecutionMode.enterPinnedEngineScope();
+        setQueryEngineUnpinned(executionContext, queryEngine);
         try {
             action.run();
         } finally {
-            executionContext.setQueryEngine(previous);
+            setQueryEngineUnpinned(executionContext, previous);
+            TestExecutionMode.exitPinnedEngineScope();
+        }
+    }
+
+    private static void setQueryEngineUnpinned(SqlExecutionContext executionContext, QueryEngine queryEngine) {
+        if (executionContext instanceof TestSqlExecutionContext testContext) {
+            testContext.setQueryEngineUnpinned(queryEngine);
+        } else {
+            executionContext.setQueryEngine(queryEngine);
         }
     }
 

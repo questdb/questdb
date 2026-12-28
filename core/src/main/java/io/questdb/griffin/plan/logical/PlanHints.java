@@ -88,6 +88,7 @@ public final class PlanHints implements Mutable {
      * Per entry, the plan the hint matches, null while it matches none.
      */
     private final ObjList<Object> targets = new ObjList<>();
+    private @Nullable ScanReadMode defaultReadMode;
     private CharSequence parallelHint;
     private CharSequence queryEngineHint;
     private CharSequence readModeHint;
@@ -132,6 +133,7 @@ public final class PlanHints implements Mutable {
         tmpTableSink.clear();
         reasons.clear();
         targets.clear();
+        defaultReadMode = null;
         parallelHint = null;
         queryEngineHint = null;
         readModeHint = null;
@@ -320,6 +322,19 @@ public final class PlanHints implements Mutable {
     }
 
     /**
+     * Resolves the query compilation's default {@link ScanReadMode} from {@code configuration} once and caches it
+     * until {@link #clear()}, so optimizer passes and {@code ReadPathPolicy} observe the same mode for the query.
+     */
+    public ScanReadMode resolveDefaultReadMode(CairoConfiguration configuration) {
+        ScanReadMode mode = defaultReadMode;
+        if (mode == null) {
+            mode = configuration.resolveBatchReadMode();
+            defaultReadMode = mode;
+        }
+        return mode;
+    }
+
+    /**
      * Resolves the effective {@link ScanReadMode} for a scan with {@code (bindingAlias, qbName)}, falling back to
      * {@code configuration} when no active {@code read_mode} rule matches.
      */
@@ -329,7 +344,7 @@ public final class PlanHints implements Mutable {
             CairoConfiguration configuration
     ) {
         final ReadModeRule rule = matchReadModeRule(bindingAlias, qbName);
-        return rule != null ? rule.mode : ScanReadMode.fromConfiguration(configuration);
+        return rule != null ? rule.mode : resolveDefaultReadMode(configuration);
     }
 
     /**

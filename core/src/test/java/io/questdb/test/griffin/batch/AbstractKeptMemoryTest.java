@@ -45,10 +45,12 @@ import io.questdb.std.KeptMemory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.TestExecutionMode;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -201,17 +203,19 @@ abstract class AbstractKeptMemoryTest extends AbstractCairoTest {
                 for (String sql : queries) {
                     for (long rows : new long[]{1, 1_000, 20_000}) {
                         final String expected = legacyRows(sql, rows, compiler, context);
-                        final long limit = leastLimit(sql, compiler, context);
-                        try (RecordCursorFactory factory = compile(sql, compiler, context)) {
-                            Assert.assertEquals(sql, expected, rows(factory, context));
-                            for (int i = 0; i < 3; i++) {
-                                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
-                                try {
-                                    Assert.assertEquals(sql, expected, rows(factory, context));
-                                } catch (CairoException e) {
-                                    throw new AssertionError(sql + ", rows=" + rows + ", limit=" + limit + ", execution=" + i, e);
-                                } finally {
-                                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        try (QuietCloseable ignored = TestExecutionMode.freezeReadMode()) {
+                            final long limit = leastLimit(sql, compiler, context);
+                            try (RecordCursorFactory factory = compile(sql, compiler, context)) {
+                                Assert.assertEquals(sql, expected, rows(factory, context));
+                                for (int i = 0; i < 3; i++) {
+                                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                                    try {
+                                        Assert.assertEquals(sql, expected, rows(factory, context));
+                                    } catch (CairoException e) {
+                                        throw new AssertionError(sql + ", rows=" + rows + ", limit=" + limit + ", execution=" + i, e);
+                                    } finally {
+                                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                                    }
                                 }
                             }
                         }

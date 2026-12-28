@@ -26,37 +26,15 @@ package io.questdb.test.cairo;
 
 import io.questdb.Metrics;
 import io.questdb.cairo.CommitMode;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.std.FilesFacade;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import org.jetbrains.annotations.NotNull;
 
 public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
-
-    @Override
-    public ColumnReadMode getBatchReadMode() {
-        final ColumnReadMode mode = ColumnReadMode.of(Overrides.TEST_BATCH_READ_MODE);
-        assert mode != null : "unknown questdb.test.batch.read.mode";
-        return mode;
-    }
-
-    /**
-     * The suite's commit mode, or a fuzz test class's own, not the shipped one. A test that never touches a
-     * property lands here rather than on {@code Overrides}, and the two must agree or coverage depends on whether
-     * a test happened to set something unrelated.
-     */
-    @Override
-    public int getCommitMode() {
-        return CommitMode.fromString(Overrides.getTestCommitMode());
-    }
-
-    @Override
-    public QueryEngine getSqlQueryEngine() {
-        return Overrides.getTestQueryEngine();
-    }
-
     private final Metrics metrics = Metrics.ENABLED;
 
     public DefaultTestCairoConfiguration(CharSequence dbRoot, CharSequence installRoot) {
@@ -75,6 +53,21 @@ public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
     @Override
     public boolean getAllowTableRegistrySharedWrite() {
         return true;
+    }
+
+    @Override
+    public ColumnReadMode getBatchReadMode() {
+        return TestExecutionMode.observeTestReadMode().isExplicit() ? ColumnReadMode.IO : ColumnReadMode.MMAP;
+    }
+
+    /**
+     * The suite's commit mode, or a fuzz test class's own, not the shipped one. A test that never touches a
+     * property lands here rather than on {@code Overrides}, and the two must agree or coverage depends on whether
+     * a test happened to set something unrelated.
+     */
+    @Override
+    public int getCommitMode() {
+        return CommitMode.fromString(Overrides.getTestCommitMode());
     }
 
     @Override
@@ -109,6 +102,11 @@ public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
     }
 
     @Override
+    public QueryEngine getSqlQueryEngine() {
+        return Overrides.getTestQueryEngine();
+    }
+
+    @Override
     public @NotNull CharSequence getSystemTableNamePrefix() {
         return "sys.";
     }
@@ -125,6 +123,11 @@ public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
     }
 
     @Override
+    public boolean isBatchReadDirectIoEnabled() {
+        return TestExecutionMode.observeTestReadMode().isDirectIo();
+    }
+
+    @Override
     public boolean isColumnAliasExpressionEnabled() {
         return false;
     }
@@ -137,5 +140,10 @@ public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
     @Override
     public boolean mangleTableDirNames() {
         return true;
+    }
+
+    @Override
+    public ScanReadMode resolveBatchReadMode() {
+        return TestExecutionMode.drawQueryReadMode();
     }
 }

@@ -51,6 +51,7 @@ import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.CompiledQueryImpl;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -702,6 +703,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             return transactionState;
         }
         sqlExecutionContext.containsSecret(sqlTextHasSecret);
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        final QueryEngine entryEngine = selectCacheKey.getQueryEngine();
+        final boolean isEngineSwitched = !empty && entryEngine != previousEngine;
+        if (isEngineSwitched) {
+            sqlExecutionContext.setQueryEngine(entryEngine);
+        }
         try {
             populateBindingServiceForExec(sqlExecutionContext, bindVariableCharacterStore, directUtf8String, binarySequenceParamsPool);
             // Read-only boundary gate (mirrors QwpIngressProcessorState): engine.isReadOnlyMode()
@@ -790,6 +797,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         } catch (Throwable th) {
             setExecuteError(th);
         } finally {
+            if (isEngineSwitched) {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
             // after execute is complete, bind variable values have been used and no longer needed in the cache
             bindVariableCharacterStore.clear();
         }
