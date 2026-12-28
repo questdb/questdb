@@ -37,7 +37,8 @@ public final class SuspensionScope {
     /**
      * Tells the Worker of this carrier that the Fiber this carrier has just unmounted waits a while for its next
      * grant, such as until its CPU budget refills. The Worker then naps as soon as it runs out of work, instead of
-     * spinning through its idle phase; the grant's publication wakes it. Does nothing off a carrier.
+     * spinning through its idle phase; the grant's publication wakes it. Work that this carrier does afterwards cancels
+     * the advice, because the wait may end meanwhile. Does nothing off a carrier.
      */
     public static void adviseCarrierNap() {
         final CarrierScope scope = SCOPE.getIfPresent();
