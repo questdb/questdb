@@ -209,6 +209,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 
 import static io.questdb.griffin.CompiledQuery.*;
@@ -312,6 +313,7 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     private static volatile Runnable roleSwitchMintObserver;
     protected final CairoConfiguration configuration;
+    private final ObjList<BooleanSupplier> allReleasers;
     private final AtomicLong asyncCommandCorrelationId = new AtomicLong();
     private final BackupSeqPartLock backupSeqPartLock = new BackupSeqPartLock();
     private final DatabaseCheckpointAgent checkpointAgent;
@@ -323,6 +325,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final DependentViewGraph dependentViewGraph;
     private final AtomicReference<DurabilityFailure> durabilityFailure = new AtomicReference<>();
     private final FunctionFactoryCache ffCache;
+    private final ObjList<BooleanSupplier> inactiveReleasers;
     private final LiveViewCheckpointPurgeState liveViewCheckpointPurgeState = new LiveViewCheckpointPurgeState();
     private final LiveViewRegistry liveViewRegistry = new LiveViewRegistry();
     // Bumped by every setLocalDurabilityPolicy(), after the new policy is published. A TableWriter compares it
@@ -507,6 +510,25 @@ public class CairoEngine implements Closeable, WriterSource {
             this.tableMetadataPool = new TableMetadataPool(configuration);
             this.walWriterPool = new WalWriterPool(configuration, this);
             this.viewWalWriterPool = new ViewWalWriterPool(configuration, this);
+            this.allReleasers = new ObjList<>(
+                    readerPool::releaseAll,
+                    writerPool::releaseAll,
+                    tableSequencerAPI::releaseAll,
+                    sequencerMetadataPool::releaseAll,
+                    walWriterPool::releaseAll,
+                    viewWalWriterPool::releaseAll,
+                    tableMetadataPool::releaseAll
+            );
+            this.inactiveReleasers = new ObjList<>(
+                    writerPool::releaseInactive,
+                    readerPool::releaseInactive,
+                    tableSequencerAPI::releaseInactive,
+                    sequencerMetadataPool::releaseInactive,
+                    tableMetadataPool::releaseInactive,
+                    walWriterPool::releaseInactive,
+                    viewWalWriterPool::releaseInactive,
+                    scoreboardPool::releaseInactive
+            );
             this.telemetry = createTelemetry(TelemetryTask.TELEMETRY, configuration);
             this.telemetryWal = createTelemetry(TelemetryWalTask.WAL_TELEMETRY, configuration);
             this.telemetryMatView = createTelemetry(TelemetryMatViewTask.MAT_VIEW_TELEMETRY, configuration);
@@ -1478,13 +1500,15 @@ public class CairoEngine implements Closeable, WriterSource {
         liveViewRegistry.clear();
         liveViewCheckpointPurgeState.clear();
         liveViewStateStore.clear();
-        boolean b1 = readerPool.releaseAll();
-        boolean b2 = writerPool.releaseAll();
-        boolean b3 = tableSequencerAPI.releaseAll();
-        boolean b4 = sequencerMetadataPool.releaseAll();
-        boolean b5 = walWriterPool.releaseAll();
-        boolean b6 = viewWalWriterPool.releaseAll();
-        boolean b7 = tableMetadataPool.releaseAll();
+        boolean allReleased = true;
+        Throwable failure = null;
+        for (int i = 0, n = allReleasers.size(); i < n; i++) {
+            try {
+                allReleased &= allReleasers.getQuick(i).getAsBoolean();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
+        }
         scoreboardPool.clear();
         symbolMapCachePool.clear();
         partitionCompactionRequestQueue.clear();
@@ -1495,7 +1519,8 @@ public class CairoEngine implements Closeable, WriterSource {
         // a previous test does not survive as a retained native block and
         // trip the test infrastructure's leak checker.
         Misc.clear(memoryTrackerProvider);
-        return b1 & b2 & b3 & b4 & b5 & b6 & b7;
+        CairoException.rethrowCleanupFailure(failure);
+        return allReleased;
     }
 
     @SuppressWarnings("unused")
@@ -1517,7 +1542,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 try {
                     timerShards.halt();
                 } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
                 }
             }
             // Return any base-table readers pinned by an in-flight seed sweep to the
@@ -1531,12 +1556,12 @@ public class CairoEngine implements Closeable, WriterSource {
             try {
                 liveViewRegistry.discardSuspendedRepairs();
             } catch (Throwable th) {
-                failure = Misc.foldCleanupFailure(failure, th);
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
             }
             try {
                 liveViewRegistry.freeSeedBaseReaders();
             } catch (Throwable th) {
-                failure = Misc.foldCleanupFailure(failure, th);
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
             }
             // Free the live-view state ABOVE the pools rather than below them. Every pooled handle a
             // live view can hold - base readers, live-view WAL writers - is returned by this free, so
@@ -1544,36 +1569,41 @@ public class CairoEngine implements Closeable, WriterSource {
             // hand-maintained pre-release calls above. clear() already sequences it this way; adding
             // one pooled handle to LiveViewInstance would otherwise turn the old order into a
             // use-after-free that no test catches.
-            failure = Misc.freeBestEffort(failure, liveViewRegistry);
+            failure = freeBestEffortPreferringError(failure, liveViewRegistry);
             try {
                 liveViewCheckpointPurgeState.clear();
             } catch (Throwable th) {
-                failure = Misc.foldCleanupFailure(failure, th);
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
             }
-            failure = Misc.freeBestEffort(failure, liveViewStateStore);
-            failure = Misc.freeBestEffort(failure, sqlCompilerPool);
+            failure = freeBestEffortPreferringError(failure, liveViewStateStore);
+            failure = freeBestEffortPreferringError(failure, sqlCompilerPool);
             // after the compilers, which return the legacy compilers they lease
-            failure = Misc.freeBestEffort(failure, legacyPlanner);
-            failure = Misc.freeBestEffort(failure, writerPool);
-            failure = Misc.freeBestEffort(failure, symbolMapCachePool);
-            failure = Misc.freeBestEffort(failure, readerPool);
-            failure = Misc.freeBestEffort(failure, sequencerMetadataPool);
-            failure = Misc.freeBestEffort(failure, tableMetadataPool);
-            failure = Misc.freeBestEffort(failure, walWriterPool);
-            failure = Misc.freeBestEffort(failure, viewWalWriterPool);
-            failure = Misc.freeBestEffort(failure, tableIdGenerator);
-            failure = Misc.freeBestEffort(failure, messageBus);
-            failure = Misc.freeBestEffort(failure, tableSequencerAPI);
-            failure = Misc.freeObjListBestEffort(failure, telemetries);
-            failure = Misc.freeBestEffort(failure, tableNameRegistry);
-            failure = Misc.freeBestEffort(failure, checkpointAgent);
-            failure = Misc.freeBestEffort(failure, metadataCache);
-            failure = Misc.freeBestEffort(failure, scoreboardPool);
-            failure = Misc.freeBestEffort(failure, matViewStateStore);
-            failure = Misc.freeBestEffort(failure, settingsStore);
-            failure = Misc.freeBestEffort(failure, frameFactory);
-            failure = Misc.freeBestEffort(failure, walLocker);
-            failure = Misc.freeBestEffort(failure, memoryTrackerProvider);
+            failure = freeBestEffortPreferringError(failure, legacyPlanner);
+            failure = freeBestEffortPreferringError(failure, writerPool);
+            failure = freeBestEffortPreferringError(failure, symbolMapCachePool);
+            failure = freeBestEffortPreferringError(failure, readerPool);
+            failure = freeBestEffortPreferringError(failure, sequencerMetadataPool);
+            failure = freeBestEffortPreferringError(failure, tableMetadataPool);
+            failure = freeBestEffortPreferringError(failure, walWriterPool);
+            failure = freeBestEffortPreferringError(failure, viewWalWriterPool);
+            failure = freeBestEffortPreferringError(failure, tableIdGenerator);
+            failure = freeBestEffortPreferringError(failure, messageBus);
+            failure = freeBestEffortPreferringError(failure, tableSequencerAPI);
+            if (telemetries != null) {
+                for (int i = 0, n = telemetries.size(); i < n; i++) {
+                    failure = freeBestEffortPreferringError(failure, telemetries.getQuick(i));
+                }
+                telemetries.clear();
+            }
+            failure = freeBestEffortPreferringError(failure, tableNameRegistry);
+            failure = freeBestEffortPreferringError(failure, checkpointAgent);
+            failure = freeBestEffortPreferringError(failure, metadataCache);
+            failure = freeBestEffortPreferringError(failure, scoreboardPool);
+            failure = freeBestEffortPreferringError(failure, matViewStateStore);
+            failure = freeBestEffortPreferringError(failure, settingsStore);
+            failure = freeBestEffortPreferringError(failure, frameFactory);
+            failure = freeBestEffortPreferringError(failure, walLocker);
+            failure = freeBestEffortPreferringError(failure, memoryTrackerProvider);
         } finally {
             // also when a free above throws, so a closed engine never hears a failure
             LIVE_ENGINES.remove(this);
@@ -4231,7 +4261,20 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     @TestOnly
     public int releaseCrashOrphanedWalWriters() {
-        return walWriterPool.releaseCrashOrphanedTenants() + viewWalWriterPool.releaseCrashOrphanedTenants();
+        int reclaimed = 0;
+        Throwable failure = null;
+        try {
+            reclaimed += walWriterPool.releaseCrashOrphanedTenants();
+        } catch (Throwable th) {
+            failure = th;
+        }
+        try {
+            reclaimed += viewWalWriterPool.releaseCrashOrphanedTenants();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
+        return reclaimed;
     }
 
     public boolean releaseIdleUnpoolableWalWriters() {
@@ -4256,22 +4299,31 @@ public class CairoEngine implements Closeable, WriterSource {
      * in use alone. A pooled WAL writer holds the lock of its WAL until it closes.
      */
     public void releaseIdleWalWriters() {
+        Throwable failure = null;
         try {
             walWriterPool.releaseIdle();
-        } finally {
-            viewWalWriterPool.releaseIdle();
+        } catch (Throwable th) {
+            failure = th;
         }
+        try {
+            viewWalWriterPool.releaseIdle();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public boolean releaseInactive() {
-        boolean useful = writerPool.releaseInactive();
-        useful |= readerPool.releaseInactive();
-        useful |= tableSequencerAPI.releaseInactive();
-        useful |= sequencerMetadataPool.releaseInactive();
-        useful |= tableMetadataPool.releaseInactive();
-        useful |= walWriterPool.releaseInactive();
-        useful |= viewWalWriterPool.releaseInactive();
-        useful |= scoreboardPool.releaseInactive();
+        boolean useful = false;
+        Throwable failure = null;
+        for (int i = 0, n = inactiveReleasers.size(); i < n; i++) {
+            try {
+                useful |= inactiveReleasers.getQuick(i).getAsBoolean();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
+        }
+        CairoException.rethrowCleanupFailure(failure);
         return useful;
     }
 
@@ -4283,8 +4335,11 @@ public class CairoEngine implements Closeable, WriterSource {
 
     @TestOnly
     public void releaseInactiveTableSequencers() {
-        walWriterPool.releaseInactive();
-        tableSequencerAPI.releaseInactive();
+        try {
+            walWriterPool.releaseInactive();
+        } finally {
+            tableSequencerAPI.releaseInactive();
+        }
     }
 
     @TestOnly
@@ -4933,6 +4988,15 @@ public class CairoEngine implements Closeable, WriterSource {
             throw ex;
         }
         return reader;
+    }
+
+    private static @Nullable Throwable freeBestEffortPreferringError(@Nullable Throwable primary, @Nullable Closeable object) {
+        try {
+            Misc.free(object);
+            return primary;
+        } catch (Throwable th) {
+            return Misc.foldCleanupFailurePreferringError(primary, th);
+        }
     }
 
     private static void freeCompiledQuery(CompiledQuery cq) {

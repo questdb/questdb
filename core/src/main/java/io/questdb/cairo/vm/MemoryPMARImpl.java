@@ -33,6 +33,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
 import org.jetbrains.annotations.Nullable;
@@ -86,6 +87,10 @@ public class MemoryPMARImpl extends MemoryPARWImpl implements MemoryMAR {
             releaseCurrentPage();
         } catch (Throwable th) {
             closeError = th;
+            if (CairoException.isDataSyncFailure(th)) {
+                // Skip truncating the file after its own msync failed and poisoned durability.
+                sz = -1L;
+            }
         }
         try {
             super.close();
@@ -97,9 +102,7 @@ public class MemoryPMARImpl extends MemoryPARWImpl implements MemoryMAR {
                 }
             }
         } catch (Throwable th) {
-            if (closeError == null) {
-                closeError = th;
-            }
+            closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
         }
         CairoException.rethrowCleanupFailure(closeError);
     }

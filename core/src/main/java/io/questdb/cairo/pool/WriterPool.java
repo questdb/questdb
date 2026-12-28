@@ -585,7 +585,7 @@ public class WriterPool extends AbstractPool {
                     .$(", reason=").$(PoolConstants.closeReasonText(reason))
                     .$(", error=").$(th)
                     .I$();
-            return Misc.foldCleanupFailure(closeFailure, th);
+            return Misc.foldCleanupFailurePreferringError(closeFailure, th);
         }
     }
 

@@ -74,11 +74,14 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
 
     @Override
     public void close() {
-        releaseIndexWriter();
-        if (buffer != 0) {
-            fd = -1;
-            Unsafe.free(buffer, bufferSize, MemoryTag.NATIVE_INDEX_READER);
-            buffer = 0;
+        try {
+            releaseIndexWriter();
+        } finally {
+            if (buffer != 0) {
+                fd = -1;
+                Unsafe.free(buffer, bufferSize, MemoryTag.NATIVE_INDEX_READER);
+                buffer = 0;
+            }
         }
     }
 

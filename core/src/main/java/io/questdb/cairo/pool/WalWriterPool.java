@@ -188,12 +188,10 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
 
         @Override
         public void refresh(@Nullable ResourcePoolSupervisor<WalWriterTenant> supervisor) {
-            try {
-                goActive();
-            } catch (Throwable ex) {
-                close();
-                throw ex;
-            }
+            // Do NOT close() here on failure: get0() owns disposal via goodbye() + close()
+            // while holding exclusive ownership of the slot. Closing here expels or returns
+            // the slot early so a concurrent get() can reuse it before get0()'s catch runs.
+            goActive();
         }
 
         @Override

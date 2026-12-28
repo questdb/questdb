@@ -73,6 +73,7 @@ import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.ColumnPurgeTask;
 import io.questdb.tasks.PostingSealPurgeTask;
@@ -1162,8 +1163,9 @@ public class CairoEngineTest extends AbstractCairoTest {
                 Misc.free(o3Writer);
             }
             Assert.assertEquals("all NATIVE_O3 buffers must be freed on close", 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_O3));
-            // Column 1 (ts.d) must NOT be truncated after column 0 poisoned the engine.
+            // Neither column 0 (whose msync failed) nor column 1 (ts.d) may be truncated after poison.
             for (String truncatedPath : postPoisonTruncatedPaths) {
+                Assert.assertFalse("column 0 must not be truncated after its own msync failed: " + truncatedPath, truncatedPath.endsWith("a.d"));
                 Assert.assertFalse("column 1 must not be truncated after poison: " + truncatedPath, truncatedPath.endsWith("ts.d"));
             }
             // Committed writer hitting fatal doClose freeColumns failure must retain .lock on disk for recovery.
@@ -1238,6 +1240,281 @@ public class CairoEngineTest extends AbstractCairoTest {
             try (Path lockPath = new Path()) {
                 lockPath.of(configuration.getDbRoot()).concat(pooledToken.getDirName()).put(".lock").$();
                 Assert.assertTrue("fatal rollback close must keep .lock file on disk", ff.exists(lockPath.$()));
+            }
+        });
+    }
+
+    @Test
+    public void testTableWriterDoCloseMergeAppendAndCompositePreCloseMsyncReleasesAllResources() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failFirstPreCloseMsync = new AtomicBoolean();
+        final AtomicInteger preCloseMsyncHits = new AtomicInteger();
+        final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                openFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public boolean closeRemove(long fd, LPSZ path) {
+                openFds.remove(fd);
+                return super.closeRemove(fd, path);
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && isCalledFrom("closeColumnsNoTruncate")) {
+                    preCloseMsyncHits.incrementAndGet();
+                    if (failFirstPreCloseMsync.compareAndSet(true, false)) {
+                        throw CairoException.dataSyncFailure(this, 5, "msync", "injected pre-close merge-append msync EIO");
+                    }
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            // Case 1: WAL TableWriter with open columns[] (including SYMBOL INDEX + VARCHAR secondary aux)
+            // when merge-append is enabled dynamically before doClose(true). Hitting fatal msync EIO on the
+            // first column in closeColumnsNoTruncate() must still poison durability, close all remaining columns,
+            // symbol maps, indexers, release the .lock fd (retaining .lock on disk), clear isOpen(), evict the
+            // writer from WriterPool, and leak zero fds or native memory.
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            execute("CREATE TABLE tw_ma_preclose (s SYMBOL INDEX, v VARCHAR, a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken maToken = engine.verifyTableName("tw_ma_preclose");
+            execute("INSERT INTO tw_ma_preclose VALUES ('sym1', 'hello-world-varchar-payload', 10, '2024-01-01T00:00:02.000000Z')");
+            drainWalQueue();
+            execute("INSERT INTO tw_ma_preclose VALUES ('sym2', 'o3-varchar-payload', 20, '2024-01-01T00:00:01.000000Z')");
+            drainWalQueue();
+
+            // Release the idle WAL writer first so openFds only reflects TableWriter fds for maToken.
+            engine.releaseAllWalWriters();
+
+            // Enable merge-append so doClose(true) enters the merge-append column pre-close branch.
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            failFirstPreCloseMsync.set(true);
+            try {
+                engine.releaseAllWriters();
+                Assert.fail("expected CairoError from TableWriter.doClose merge-append pre-close msync EIO");
+            } catch (CairoError expected) {
+                Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected pre-close merge-append msync EIO");
+                Assert.assertTrue(engine.isDurabilityFailed());
+            } finally {
+                failFirstPreCloseMsync.set(false);
+                engine.resetDurabilityFailure();
+            }
+            Assert.assertTrue("pre-close msync must have been reached for multiple columns", preCloseMsyncHits.get() >= 2);
+            Assert.assertEquals(0, engine.getWriterPoolEntries().size());
+            Assert.assertEquals("all NATIVE_O3 buffers must be freed", 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_O3));
+            Assert.assertEquals("all NATIVE_INDEX_READER buffers must be freed", 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+            for (String openPath : openFds.values()) {
+                Assert.assertFalse(
+                        "leaked TableWriter fd for merge-append table: " + openPath,
+                        openPath.contains(maToken.getDirName()) && !openPath.contains("txn_seq")
+                );
+            }
+            try (Path lockPath = new Path()) {
+                lockPath.of(configuration.getDbRoot()).concat(maToken.getDirName()).put(".lock").$();
+                Assert.assertTrue("fatal pre-close failure must retain .lock on disk", ff.exists(lockPath.$()));
+            }
+            // Re-acquiring a writer proves the OS .lock fd was released (no stranded lock fd).
+            try (TableWriter reopened = engine.getWriter(maToken, "verify-lock-fd-released")) {
+                Assert.assertTrue(reopened.isOpen());
+            }
+
+            // Case 2: pooled merge-append TableWriter alongside a sibling pooled writer during
+            // WriterPool.releaseAll(): EIO in pre-close on the merge-append writer must evict and fully
+            // close both writers with zero fd or native memory leaks.
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            execute("CREATE TABLE tw_ma_pooled (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE tw_ma_sibling (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final TableToken pooledToken = engine.verifyTableName("tw_ma_pooled");
+            final TableToken siblingToken = engine.verifyTableName("tw_ma_sibling");
+            execute("INSERT INTO tw_ma_pooled VALUES (7, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            engine.releaseAllWalWriters();
+            execute("INSERT INTO tw_ma_sibling VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            preCloseMsyncHits.set(0);
+            failFirstPreCloseMsync.set(true);
+            try {
+                engine.releaseAllWriters();
+                Assert.fail("expected CairoError from pooled merge-append pre-close msync EIO");
+            } catch (CairoError expected) {
+                Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                Assert.assertTrue(engine.isDurabilityFailed());
+            } finally {
+                failFirstPreCloseMsync.set(false);
+                engine.resetDurabilityFailure();
+            }
+            Assert.assertTrue("pooled merge-append pre-close msync must have fired", preCloseMsyncHits.get() >= 1);
+            Assert.assertEquals(0, engine.getWriterPoolEntries().size());
+            for (String openPath : openFds.values()) {
+                Assert.assertFalse(
+                        "leaked TableWriter fd for pooled merge-append table: " + openPath,
+                        openPath.contains(pooledToken.getDirName()) && !openPath.contains("txn_seq")
+                );
+                Assert.assertFalse("leaked fd for sibling pooled table: " + openPath, openPath.contains(siblingToken.getDirName()));
+            }
+        });
+    }
+
+    @Test
+    public void testTableWriterDoCloseAndWriterPoolIsolateNonColumnCloseFailuresAndPromoteError() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failSymbolMapClose = new AtomicBoolean();
+        final AtomicBoolean failIndexWriterClose = new AtomicBoolean();
+        final AtomicBoolean failIndexValueClose = new AtomicBoolean();
+        final AtomicBoolean failSecondWriterMsync = new AtomicBoolean();
+        final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                final String path = openFds.remove(fd);
+                final boolean closed = super.close(fd);
+                if (path != null) {
+                    if (failSymbolMapClose.get() && path.endsWith(".c")
+                            && isCalledFrom("freeSymbolMapWritersBestEffort")
+                            && failSymbolMapClose.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected symbol map close failure");
+                    }
+                    if (failIndexWriterClose.get() && path.endsWith(".k")
+                            && (isCalledFrom("freeIndexersOnClose") || isCalledFrom("freeIndexers"))
+                            && failIndexWriterClose.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected bitmap index close failure");
+                    }
+                    if (failIndexValueClose.get() && path.endsWith(".v")
+                            && (isCalledFrom("freeIndexersOnClose") || isCalledFrom("freeIndexers"))
+                            && failIndexValueClose.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected bitmap index value close failure");
+                    }
+                }
+                return closed;
+            }
+
+            @Override
+            public boolean closeRemove(long fd, LPSZ path) {
+                openFds.remove(fd);
+                return super.closeRemove(fd, path);
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && failSecondWriterMsync.get() && isCalledFrom("closeAppendMemoryTruncate")
+                        && failSecondWriterMsync.compareAndSet(true, false)) {
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected second writer msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            // Case 1: SymbolMapWriter.close() throwing during TableWriter.doClose() must still close indexers,
+            // txWriter, columns[], releaseLock, and all native buffers (including 4 MiB NATIVE_INDEX_READER).
+            execute("CREATE TABLE tw_sym_close (s SYMBOL INDEX, a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO tw_sym_close VALUES ('alpha', 1, '2024-01-01T00:00:00.000000Z')");
+            final TableToken symToken = engine.verifyTableName("tw_sym_close");
+            failSymbolMapClose.set(true);
+            try {
+                engine.releaseAllWriters();
+                Assert.fail("expected symbol map close CairoException");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected symbol map close failure");
+            } finally {
+                failSymbolMapClose.set(false);
+            }
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+            for (String openPath : openFds.values()) {
+                Assert.assertFalse("leaked fd after symbol close failure: " + openPath, openPath.contains(symToken.getDirName()));
+            }
+
+            // Case 2: BitmapIndexWriter.close() throwing inside SymbolColumnIndexer.close() must still free
+            // SymbolColumnIndexer's 4 MiB native buffer and complete TableWriter.doClose() teardown.
+            execute("INSERT INTO tw_sym_close VALUES ('beta', 2, '2024-01-01T00:00:01.000000Z')");
+            failIndexWriterClose.set(true);
+            try {
+                engine.releaseAllWriters();
+                Assert.fail("expected bitmap index close CairoException");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected bitmap index close failure");
+            } finally {
+                failIndexWriterClose.set(false);
+            }
+            Assert.assertEquals("SymbolColumnIndexer 4 MiB buffer must be freed in finally", 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+            for (String openPath : openFds.values()) {
+                Assert.assertFalse("leaked fd after index close failure: " + openPath, openPath.contains(symToken.getDirName()));
+            }
+
+            // Case 3: WriterPool.releaseAll() with one writer throwing non-Error CairoException and another throwing
+            // fatal msync CairoError must promote CairoError over the earlier CairoException and close both writers.
+            execute("CREATE TABLE tw_pool_err (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO tw_sym_close VALUES ('gamma', 3, '2024-01-01T00:00:02.000000Z')");
+            execute("INSERT INTO tw_pool_err VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            failSymbolMapClose.set(true);
+            failSecondWriterMsync.set(true);
+            try {
+                engine.releaseAllWriters();
+                Assert.fail("expected CairoError promoted over non-Error CairoException");
+            } catch (CairoError expected) {
+                Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected second writer msync EIO");
+                Assert.assertEquals("non-Error close failure must be attached as suppressed", 1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected symbol map close failure");
+            } finally {
+                failSymbolMapClose.set(false);
+                failSecondWriterMsync.set(false);
+                engine.resetDurabilityFailure();
+            }
+            Assert.assertEquals(0, engine.getWriterPoolEntries().size());
+
+            // Case 4: TableWriter.closeActivePartition(boolean) hitting msync EIO on column 0 AND throwing on
+            // BitmapIndexWriter.closeNoTruncate() (.k and .v) must still close remaining columns and indexers
+            // without leaking fds or native memory.
+            final TableToken activeToken = engine.verifyTableName("tw_sym_close");
+            try (TableWriter writer = engine.getWriter(activeToken, "active-partition-close-test")) {
+                TableWriter.Row r = writer.newRow(Micros.DAY_MICROS * 20_000L);
+                r.putSym(0, "delta");
+                r.putInt(1, 4);
+                r.append();
+                writer.commit();
+                failSecondWriterMsync.set(true);
+                failIndexWriterClose.set(true);
+                failIndexValueClose.set(true);
+                try {
+                    writer.closeActivePartition(true);
+                    Assert.fail("expected data-sync CairoException from closeActivePartition");
+                } catch (CairoException expected) {
+                    Assert.assertTrue(expected.isDataSyncFailure());
+                    Assert.assertTrue(engine.isDurabilityFailed());
+                    Assert.assertEquals(1, expected.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected bitmap index close failure");
+                } finally {
+                    failSecondWriterMsync.set(false);
+                    failIndexWriterClose.set(false);
+                    failIndexValueClose.set(false);
+                    engine.resetDurabilityFailure();
+                }
             }
         });
     }

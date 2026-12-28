@@ -269,7 +269,7 @@ public class CompositeFrameCache implements QuietCloseable {
                 try {
                     evictEntry(e, isTrimUnused && e.target != null);
                 } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
                 }
             }
         }
@@ -400,7 +400,7 @@ public class CompositeFrameCache implements QuietCloseable {
                 try {
                     target.resetReservation(isTrim && failure == null);
                 } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
                 }
                 failure = Misc.freeBestEffort(failure, target);
             }
