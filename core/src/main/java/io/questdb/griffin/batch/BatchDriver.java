@@ -307,6 +307,10 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         task.launchIfReady();
     }
 
+    void makeReadyWithoutLaunch() {
+        task.wakeWithoutLaunch();
+    }
+
     /**
      * Opens the driver's pipeline as steps of {@code open}, the open of its segment's execution.
      */
@@ -1408,7 +1412,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     segment.passMorsels();
                 }
                 segment.checkAlone();
-                if (yieldAt != Numbers.LONG_NULL && segment.isYieldDue(yieldAt)) {
+                if (yieldAt != Numbers.LONG_NULL && segment.isYieldDue(yieldAt, false)) {
                     segment.yieldToSink();
                 }
             }
@@ -1518,7 +1522,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     segment.signal();
                 }
                 // a driver whose consumer keeps up with it gives its worker back too, once the batch is delivered
-                if (segment.isYieldDue(runStart)) {
+                if (segment.isYieldDue(runStart, false)) {
                     return RunEnd.YIELDED;
                 }
             }
@@ -1531,7 +1535,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 if (finish == SegmentDelivery.Finish.DONE) {
                     return RunEnd.DONE;
                 }
-                if (segment.isYieldDue(runStart)) {
+                if (segment.isYieldDue(runStart, isConsumer)) {
                     return RunEnd.YIELDED;
                 }
                 continue;
@@ -1579,7 +1583,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 }
                 if (runStart == Numbers.LONG_NULL) {
                     runStart = segment.getTicks();
-                } else if (segment.isYieldDue(runStart)) {
+                } else if (segment.isYieldDue(runStart, isConsumer)) {
                     return RunEnd.YIELDED;
                 }
                 continue;
@@ -1627,7 +1631,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             if (progress == DriverPipeline.Step.NO_OUTPUT) {
                 if (runStart == Numbers.LONG_NULL) {
                     runStart = segment.getTicks();
-                } else if (segment.isYieldDue(runStart)) {
+                } else if (segment.isYieldDue(runStart, isConsumer)) {
                     return RunEnd.YIELDED;
                 }
                 continue;
@@ -1638,7 +1642,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             }
             if (runStart == Numbers.LONG_NULL) {
                 runStart = segment.getTicks();
-            } else if (segment.isYieldDue(runStart)) {
+            } else if (segment.isYieldDue(runStart, isConsumer)) {
                 return RunEnd.YIELDED;
             }
         }
@@ -1778,6 +1782,8 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                         stopIfSegmentStopped();
                     } else if (isConsumer) {
                         launchIfReady();
+                    } else {
+                        segment.signal();
                     }
                 }
                 default -> stopIfSegmentStopped();

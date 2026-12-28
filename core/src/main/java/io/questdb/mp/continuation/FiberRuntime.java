@@ -1610,12 +1610,13 @@ public final class FiberRuntime {
                     releaseFiber(fiber);
                     releaseTaskSlot(task instanceof ControlTask);
                 } else if (result == FiberTask.PARK_RELAUNCH) {
-                    if (dispatchSession == null) {
+                    final boolean isControl = task instanceof ControlTask;
+                    if (dispatchSession == null && (isControl ? waitingControlTasks : waitingTasks).isEmpty()) {
                         fiber.restageAndRequestRun(task);
                     } else {
                         hasFiberOwnership = false;
                         releaseFiber(fiber);
-                        releaseTaskSlot(task instanceof ControlTask);
+                        releaseTaskSlot(isControl);
                         if (acquireAdmission()) {
                             requestTaskDispatch(task, context);
                         } else {
@@ -1893,12 +1894,20 @@ public final class FiberRuntime {
     }
 
     /**
-     * Makes the global probe due once Fibers of other queues ran for long since the last one. The run of a Fiber of the
-     * global queue counts for nothing, so injected work that runs for long leaves every other turn to the local queue.
+     * Makes the global probe due once Fibers of other queues ran for {@link #GLOBAL_PROBE_RUN_NANOS}
+     * since the last probe, and keeps the global queue's turn open until global Fibers have consumed
+     * that same budget so dead or no-op global Fibers do not forfeit the turn to local queues.
      */
     private void onOwnedRun(Shard shard, long nanos) {
-        if (!shard.isGlobalSelection && (shard.runNanosSinceGlobalProbe += nanos) >= GLOBAL_PROBE_RUN_NANOS) {
+        if (!shard.isGlobalSelection) {
+            shard.globalRunNanos = 0;
+            if ((shard.runNanosSinceGlobalProbe += nanos) >= GLOBAL_PROBE_RUN_NANOS) {
+                shard.globalProbeCountdown = 0;
+            }
+        } else if ((shard.globalRunNanos += nanos) < GLOBAL_PROBE_RUN_NANOS) {
             shard.globalProbeCountdown = 0;
+        } else {
+            shard.globalRunNanos = 0;
         }
     }
 
@@ -2295,6 +2304,7 @@ public final class FiberRuntime {
             if (fiber != null) {
                 return fiber;
             }
+            ownerShard.globalRunNanos = 0;
         }
         if (ownerWorkerCount > 1 && orphanedCount.get() != 0) {
             fiber = tryDequeueAdvertisedOrphan(ownerShard);
@@ -2933,6 +2943,7 @@ public final class FiberRuntime {
         private final int workerId;
         private SuspensionScope.CarrierScope carrierScope;
         private int globalProbeCountdown;
+        private long globalRunNanos;
         // whether the owner took the Fiber it runs from the global queue
         private boolean isGlobalSelection;
         private long runNanosSinceGlobalProbe;

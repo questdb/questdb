@@ -101,6 +101,7 @@ import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.datetime.millitime.MillisecondClockImpl;
 import io.questdb.std.str.StringSink;
@@ -121,6 +122,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -1650,6 +1652,106 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                 Misc.free(tracker);
             }
         });
+    }
+
+    @Test(timeout = 30_000)
+    public void testDriver0LaunchDeferredWhileOwnerDrivesAndLaunchedOnOwnerLeave() throws Exception {
+        // Use a deterministic constant NanosecondClock so isYieldDue() never flakes under CI load or GC pauses.
+        final DefaultTestCairoConfiguration fixedClockCfg = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+            @Override
+            public @NotNull NanosecondClock getNanosecondClock() {
+                return () -> 1_000L;
+            }
+        };
+        assertMemoryLeak(() -> {
+            final int workers = 4;
+            final TestWorkerPool pool = new TestWorkerPool("batch-driver0-defer", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            TestUtils.execute(pool, (engine, compiler, context) -> {
+                // 200_000 rows exceeds LEAD_ROWS (131_072) so activeDriverCount == workers + 1 == 5 with !isLeading.
+                engine.execute("CREATE TABLE t AS (SELECT (x % 10)::INT k, x v FROM long_sequence(200_000))", context);
+                context.setQueryEngine(QueryEngine.BATCH);
+                final FiberRuntime runtime = pool.getFiberRuntime();
+                final CountDownLatch held = new CountDownLatch(workers);
+                final CountDownLatch release = new CountDownLatch(1);
+                for (int i = 0; i < workers; i++) {
+                    Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                        @Override
+                        protected boolean runStep() {
+                            held.countDown();
+                            try {
+                                Assert.assertTrue(release.await(20, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(e);
+                            }
+                            return true;
+                        }
+                    }));
+                }
+                Assert.assertTrue(held.await(10, TimeUnit.SECONDS));
+                try {
+                    // Part A: LocalSinks (GROUP BY / sum) -> owner drives driver 0 to DONE directly,
+                    // launching only drivers 1..4 (exactly workers launches, zero launch for driver 0).
+                    try (RecordCursorFactory factory = compiler.compile("SELECT count(*), sum(v) FROM t", context).getRecordCursorFactory()) {
+                        final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(200_000L, cursor.getRecord().getLong(0));
+                            Assert.assertEquals(20_000_100_000L, cursor.getRecord().getLong(1));
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                        final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED) - launchesBefore;
+                        Assert.assertEquals("driver 0 must not launch while owner drives it to completion", workers, launches);
+                    }
+
+                    // Part B: OrderedGather -> owner drives driver 0 until first batch yields, then launches driver 0
+                    // onto the worker pool cleanly when leaving it.
+                    try (RecordCursorFactory factory = compiler.compile("SELECT v FROM t WHERE v > 0", context).getRecordCursorFactory()) {
+                        final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(1L, cursor.getRecord().getLong(0));
+                            final long launchesAfterFirstBatch = runtime.getLaunchCount(LaunchResult.LAUNCHED) - launchesBefore;
+                            Assert.assertEquals("driver 0 must launch once owner leaves after first batch", workers + 1L, launchesAfterFirstBatch);
+                            release.countDown();
+                            long rows = 1;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(200_000L, rows);
+                        }
+                    }
+                } finally {
+                    release.countDown();
+                }
+            }, fixedClockCfg, LOG);
+        });
+    }
+
+    @Test(timeout = 30_000)
+    public void testMorselSchedulerBoundedWindowWakeupsAndFastPathFailure() throws Exception {
+        assertOnWorkers(4, (engine, compiler, context) ->
+                BatchTestHooks.verifyMorselSchedulerBoundedWindowWakeupsAndFastPathFailure(engine, context));
+    }
+
+    @Test(timeout = 30_000)
+    public void testWorkerDriverYieldSignalsOwner() throws Exception {
+        final AtomicLong clockTicks = new AtomicLong(1_000L);
+        final DefaultTestCairoConfiguration cfg = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+            @Override
+            public @NotNull NanosecondClock getNanosecondClock() {
+                return clockTicks::get;
+            }
+        };
+        assertMemoryLeak(() -> TestUtils.execute(
+                new TestWorkerPool("batch-yield-signal", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
+                (engine, compiler, context) -> {
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    BatchTestHooks.verifyWorkerDriverYieldSignalsOwner(engine, context, clockTicks);
+                },
+                cfg,
+                LOG
+        ));
     }
 
     private static DriverSegment findDriverSegment(BatchRecordCursorFactory factory) {

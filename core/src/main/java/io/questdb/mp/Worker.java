@@ -45,6 +45,8 @@ import java.util.concurrent.locks.LockSupport;
 public class Worker extends Thread {
     public static final int NO_THREAD_AFFINITY = -1;
     private static final CarrierLocal<Worker> CURRENT = new CarrierLocal<>();
+    // Bounded idle spin before parking for pure fiber-host workers without polling jobs.
+    private static final long FIBER_IDLE_SPIN_NANOS = 40_000L;
     private static final String UNKNOWN_JOB_NAME = "<unknown>";
     private final int affinity;
     // the CPUs the worker may run on, or null to use affinity
@@ -58,6 +60,8 @@ public class Worker extends Thread {
     private final FiberRuntime fiberRuntime;
     private final SOCountDownLatch haltLatch;
     private final boolean haltOnError;
+    private final AtomicLong idleTimedParkCount = new AtomicLong();
+    private final AtomicLong idleYieldCount = new AtomicLong();
     // job.toString() per job, parallel to jobs; see logUnhandledJobError()
     private final ObjList<String> jobNames;
     private final AtomicLong jobStartNanos = new AtomicLong(System.nanoTime());
@@ -334,7 +338,14 @@ public class Worker extends Thread {
     }
 
     private void loopFiberHost() {
+        // Pure fiber-host query workers receive explicit wakeups via WorkerWakeController.
+        // Bound their default idle spin (napThreshold == FIBER_QUERY_DEFAULT_NAP_THRESHOLD)
+        // to ~40 us of onSpinWait() before parking while honoring every explicit napThreshold override.
+        final boolean isTimedIdleSpin = jobs.size() == 0
+                && napThreshold == WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD
+                && sleepThreshold >= napThreshold;
         long ticker = 0L;
+        long idleSpinStartNanos = 0L;
         while (true) {
             // Preserve an interrupt for at least one complete Worker iteration. If it arrives
             // after this snapshot, parkFiberHost() refuses to sleep and the next iteration gives
@@ -360,6 +371,23 @@ public class Worker extends Thread {
                 ticker = 0;
                 continue;
             }
+            if (isTimedIdleSpin && ticker <= napThreshold) {
+                final long now = System.nanoTime();
+                if (ticker == 0L) {
+                    idleSpinStartNanos = now;
+                    ticker = 1L;
+                }
+                if (now - idleSpinStartNanos >= FIBER_IDLE_SPIN_NANOS) {
+                    ticker = napThreshold + 1;
+                    idleTimedParkCount.lazySet(idleTimedParkCount.get() + 1);
+                    if (parkFiberHost(1_000_000L, isInterruptedAtLoopStart)) {
+                        ticker = 0;
+                    }
+                } else {
+                    Thread.onSpinWait();
+                }
+                continue;
+            }
             ticker++;
             if (ticker > sleepThreshold) {
                 if (parkFiberHost(sleepNanos, isInterruptedAtLoopStart)) {
@@ -370,6 +398,7 @@ public class Worker extends Thread {
                     ticker = 0;
                 }
             } else if (ticker > yieldThreshold) {
+                idleYieldCount.lazySet(idleYieldCount.get() + 1);
                 Os.pause();
             }
         }
@@ -478,6 +507,14 @@ public class Worker extends Thread {
         } catch (Throwable ignore) {
             // nothing left to report to
         }
+    }
+
+    long getIdleTimedParkCount() {
+        return idleTimedParkCount.get();
+    }
+
+    long getIdleYieldCount() {
+        return idleYieldCount.get();
     }
 
     long getJobStartNanos() {

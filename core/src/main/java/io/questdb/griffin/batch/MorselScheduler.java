@@ -36,8 +36,8 @@ import org.jetbrains.annotations.Nullable;
  * read, so the driver that claims holds the claim, outside the lock, until its source claimed the next morsel. A driver
  * that finds the claim held while its holder computes spins for a short while, since a claim usually takes
  * microseconds and a park costs a round trip through the scheduler, and parks once the spin ends or at once while the
- * holder waits with saved state. A claim that ends wakes the driver that waited longest, and the consumer wakes all of
- * them as it takes batches, see {@link #resumeClaims}.
+ * holder waits with saved state. A claim that ends wakes the driver that waited longest, and the consumer wakes enough
+ * waiting drivers to match available window slots once the window opens, see {@link #resumeClaims}.
  * <p>
  * The drivers read the rows in phases, one after another, see {@link SegmentRows}. A driver that finds no morsel left in
  * a phase goes on with the next one while other drivers complete theirs, unless that phase waits: until every morsel of
@@ -90,19 +90,8 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     // the driver that alone reads the current phase, or null
     private @Nullable BatchDriver soloDriver;
     private int window;
-
-    /**
-     * Parks {@code driver} among {@code waiters} and returns {@code outcome}, or {@link #HOLDS_PAGES} as long as the driver
-     * holds the pages of its last morsel.
-     */
-    private static int park(ObjList<BatchDriver> waiters, BatchDriver driver, int outcome) {
-        if (driver.hasPages()) {
-            return HOLDS_PAGES;
-        }
-        driver.park();
-        waiters.add(driver);
-        return outcome;
-    }
+    // upper bound on the next ordinal already accounted for by previously woken waiters
+    private int wokenNext;
 
     int claim(BatchDriver driver, int maxRows) {
         while (true) {
@@ -181,19 +170,11 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     boolean complete(int consumed, @Nullable ObjList<BatchDriver> wakeups) {
         final boolean isPreparationDue;
         synchronized (this) {
-            final boolean isConsumedAdvanced = consumed > this.consumed;
-            if (isConsumedAdvanced) {
+            if (consumed > this.consumed) {
                 this.consumed = consumed;
             }
-            if (wakeups != null && (isConsumedAdvanced || window < Integer.MAX_VALUE) && (next >= end || !isWindowFull())) {
-                if (!isClaiming && claimWaitersHead < claimWaiters.size()) {
-                    drainWaiters(claimWaiters, claimWaitersHead, wakeups);
-                    claimWaitersHead = 0;
-                }
-                if (windowWaitersHead < windowWaiters.size()) {
-                    drainWaiters(windowWaiters, windowWaitersHead, wakeups);
-                    windowWaitersHead = 0;
-                }
+            if (wakeups != null) {
+                wakeEligibleClaimAndWindowWaiters(wakeups);
             }
             if (--inFlight > 0 || phaseWaitersHead == phaseWaiters.size()) {
                 return false;
@@ -393,7 +374,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         isClaiming = false;
         pendingClaim = null;
         soloDriver = null;
-        next = consumed = inFlight = 0;
+        next = consumed = inFlight = wokenNext = 0;
         end = errorOrdinal = Integer.MAX_VALUE;
         claimWaiters.clear();
         phaseWaiters.clear();
@@ -406,14 +387,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         if (consumed > this.consumed) {
             this.consumed = consumed;
         }
-        if (!isClaiming) {
-            drainWaiters(claimWaiters, claimWaitersHead, wakeups);
-            claimWaitersHead = 0;
-        }
-        if (next >= end || !isWindowFull()) {
-            drainWaiters(windowWaiters, windowWaitersHead, wakeups);
-            windowWaitersHead = 0;
-        }
+        wakeEligibleClaimAndWindowWaiters(wakeups);
     }
 
     /**
@@ -440,6 +414,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     void stopAlone() {
         isClaiming = false;
         pendingClaim = null;
+        wokenNext = 0;
         end = Math.min(end, next);
         error.clear();
     }
@@ -447,6 +422,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     synchronized void stop() {
         isClaiming = false;
         pendingClaim = null;
+        wokenNext = 0;
         claimWaiters.clear();
         phaseWaiters.clear();
         windowWaiters.clear();
@@ -593,6 +569,20 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         return ordinal;
     }
 
+    private int availableWindowSlots(int effectiveNext) {
+        if (window == Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        final int inWindow = effectiveNext - consumed;
+        if (inWindow >= window) {
+            return 0;
+        }
+        if (!delivery.canClaimAhead()) {
+            return inWindow <= 0 ? 1 : 0;
+        }
+        return window - inWindow;
+    }
+
     /**
      * Spins while another driver holds the claim outside the lock, and returns false when that takes long.
      */
@@ -687,6 +677,22 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         waiters.clear();
     }
 
+    /**
+     * Parks {@code driver} among {@code waiters} and returns {@code outcome}, or {@link #HOLDS_PAGES} as long as the driver
+     * holds the pages of its last morsel.
+     */
+    private int park(ObjList<BatchDriver> waiters, BatchDriver driver, int outcome) {
+        if (driver.hasPages()) {
+            return HOLDS_PAGES;
+        }
+        if (wokenNext > next) {
+            wokenNext--;
+        }
+        driver.park();
+        waiters.add(driver);
+        return outcome;
+    }
+
     private BatchDriver pollClaimWaiter() {
         final BatchDriver waiter = claimWaiters.getQuick(claimWaitersHead);
         claimWaiters.setQuick(claimWaitersHead++, null);
@@ -724,7 +730,11 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         if (isClaiming || claimWaitersHead == claimWaiters.size() || isWindowFull()) {
             return null;
         }
-        return pollClaimWaiter();
+        final BatchDriver waiter = pollClaimWaiter();
+        if (window < Integer.MAX_VALUE) {
+            wokenNext = Math.max(wokenNext, next + 1);
+        }
+        return waiter;
     }
 
     private void startPhase(int phase) {
@@ -733,6 +743,60 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         isPhaseBarred = rows.waitsForEarlierPhases(phase);
         isPhaseSolo = rows.isSolo(phase);
         soloDriver = null;
+    }
+
+    /**
+     * Wakes at most as many claim/window waiters as free slots in the claim window once at least a quarter of the
+     * window opens (or immediately when the consumer caught up to {@code next} or input is exhausted).
+     */
+    private void wakeEligibleClaimAndWindowWaiters(ObjList<BatchDriver> wakeups) {
+        final boolean hasClaimWaiters = !isClaiming && claimWaitersHead < claimWaiters.size();
+        final boolean hasWindowWaiters = windowWaitersHead < windowWaiters.size();
+        if (!hasClaimWaiters && !hasWindowWaiters) {
+            return;
+        }
+        if (next >= end) {
+            if (hasClaimWaiters) {
+                drainWaiters(claimWaiters, claimWaitersHead, wakeups);
+                claimWaitersHead = 0;
+            }
+            if (hasWindowWaiters) {
+                drainWaiters(windowWaiters, windowWaitersHead, wakeups);
+                windowWaitersHead = 0;
+            }
+            return;
+        }
+        final int effectiveNext = Math.max(next, wokenNext);
+        final int freeSlots = availableWindowSlots(effectiveNext);
+        if (freeSlots <= 0) {
+            return;
+        }
+        if (window < Integer.MAX_VALUE && next > consumed) {
+            final int wakeThreshold = Math.max(1, window >>> 2);
+            if (freeSlots < wakeThreshold) {
+                return;
+            }
+        }
+        final int budget = isClaiming && freeSlots < Integer.MAX_VALUE ? freeSlots - 1 : freeSlots;
+        if (budget <= 0) {
+            return;
+        }
+        int woken = 0;
+        if (hasClaimWaiters) {
+            while (woken < budget && claimWaitersHead < claimWaiters.size()) {
+                wakeups.add(pollClaimWaiter());
+                woken++;
+            }
+        }
+        if (hasWindowWaiters) {
+            while (woken < budget && windowWaitersHead < windowWaiters.size()) {
+                wakeups.add(pollWindowWaiter());
+                woken++;
+            }
+        }
+        if (woken > 0 && window < Integer.MAX_VALUE) {
+            wokenNext = effectiveNext + woken;
+        }
     }
 
     /**
@@ -764,7 +828,16 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     }
 }
 
-abstract class MorselSchedulerReadMostly {
+@SuppressWarnings("unused")
+abstract class MorselSchedulerHeaderPadding {
+    // Plug the 4-byte gap after a 12-byte compressed-OOP header and pad 128 bytes beyond it
+    // so HotSpot cannot backfill read-mostly fields onto cache line 0 with the object header.
+    int hI0;
+    long h00, h01, h02, h03, h04, h05, h06, h07;
+    long h08, h09, h10, h11, h12, h13, h14, h15;
+}
+
+abstract class MorselSchedulerReadMostly extends MorselSchedulerHeaderPadding {
     volatile int end;
     // whether a driver ended the input at once, see MorselScheduler#endInput()
     volatile boolean hasInputEnded;
@@ -772,6 +845,11 @@ abstract class MorselSchedulerReadMostly {
 
 @SuppressWarnings("unused")
 abstract class MorselSchedulerPadding extends MorselSchedulerReadMostly {
+    // Plug up to 7 bytes of superclass alignment gap before 8-byte longs so HotSpot cannot
+    // backfill claim-hot fields onto the read-mostly cache line.
+    byte pB0;
+    short pS0;
+    int pI0;
     long p00, p01, p02, p03, p04, p05, p06, p07;
     long p08, p09, p10, p11, p12, p13, p14, p15;
 }
@@ -785,6 +863,11 @@ abstract class MorselSchedulerClaimHot extends MorselSchedulerPadding {
 
 @SuppressWarnings("unused")
 abstract class MorselSchedulerTrailingPadding extends MorselSchedulerClaimHot {
+    // Plug superclass alignment gap before 8-byte longs so MorselScheduler fields cannot
+    // backfill onto the claim-hot cache line.
+    byte tB0;
+    short tS0;
+    int tI0;
     long p16, p17, p18, p19, p20, p21, p22, p23;
     long p24, p25, p26, p27, p28, p29, p30, p31;
 }

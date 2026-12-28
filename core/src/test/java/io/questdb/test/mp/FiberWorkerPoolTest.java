@@ -825,6 +825,192 @@ public class FiberWorkerPoolTest {
     }
 
     @Test
+    public void testPureFiberHostParksAfterBoundedSpinWithoutYieldStorm() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TestWorkerPool pool = new TestWorkerPool(new WorkerPoolConfiguration() {
+                @Override
+                public long getNapThreshold() {
+                    return WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD;
+                }
+
+                @Override
+                public String getPoolName() {
+                    return "fiber-timed-idle-spin-test";
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return 1;
+                }
+
+                @Override
+                public WorkerPoolMode getWorkerPoolMode() {
+                    return WorkerPoolMode.FIBER_HOST;
+                }
+            });
+            final FiberRuntime runtime = pool.getFiberRuntime();
+            pool.start();
+            try {
+                final CountDownLatch firstDone = new CountDownLatch(1);
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                    @Override
+                    protected boolean runStep() {
+                        firstDone.countDown();
+                        return true;
+                    }
+                }));
+                Assert.assertTrue(firstDone.await(10, TimeUnit.SECONDS));
+
+                // Pure FIBER_HOST query workers using FIBER_QUERY_DEFAULT_NAP_THRESHOLD (50) must park
+                // after bounded onSpinWait() without entering the Thread.yield() spin loop.
+                TestUtils.assertEventually(() -> Assert.assertTrue(pool.getIdleTimedParkCountForTesting() >= 1));
+                Assert.assertEquals(0L, pool.getIdleYieldCountForTesting());
+
+                final CountDownLatch secondDone = new CountDownLatch(1);
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                    @Override
+                    protected boolean runStep() {
+                        secondDone.countDown();
+                        return true;
+                    }
+                }));
+                Assert.assertTrue(secondDone.await(10, TimeUnit.SECONDS));
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
+    public void testFiberHostExplicitNapThresholdOverrideIsHonored() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // Explicit napThreshold = 0 and 1 (<= yieldThreshold = 1) park on the tick-threshold path
+            // with zero yields and zero timed parks.
+            for (long shortNap : new long[]{0L, 1L}) {
+                final TestWorkerPool shortNapPool = new TestWorkerPool(new WorkerPoolConfiguration() {
+                    @Override
+                    public long getNapThreshold() {
+                        return shortNap;
+                    }
+
+                    @Override
+                    public String getPoolName() {
+                        return "fiber-explicit-nap-" + shortNap;
+                    }
+
+                    @Override
+                    public long getSleepThreshold() {
+                        return 10_000L;
+                    }
+
+                    @Override
+                    public int getWorkerCount() {
+                        return 1;
+                    }
+
+                    @Override
+                    public WorkerPoolMode getWorkerPoolMode() {
+                        return WorkerPoolMode.FIBER_HOST;
+                    }
+
+                    @Override
+                    public long getYieldThreshold() {
+                        return 1L;
+                    }
+                });
+                shortNapPool.start();
+                try {
+                    final CountDownLatch done = new CountDownLatch(1);
+                    Assert.assertEquals(LaunchResult.LAUNCHED, shortNapPool.getFiberRuntime().launch(new FiberTask() {
+                        @Override
+                        protected boolean runStep() {
+                            done.countDown();
+                            return true;
+                        }
+                    }));
+                    Assert.assertTrue(done.await(10, TimeUnit.SECONDS));
+                    TestUtils.assertEventually(() -> Assert.assertEquals(1, shortNapPool.getReadyWorkerCountForTesting()));
+                    Assert.assertEquals(0L, shortNapPool.getIdleTimedParkCountForTesting());
+                    Assert.assertEquals(0L, shortNapPool.getIdleYieldCountForTesting());
+                } finally {
+                    shortNapPool.halt();
+                }
+            }
+
+            // Explicit napThreshold overrides (2, 200, 7_000, Long.MAX_VALUE) honor the tick-threshold yield path
+            // and never hijack into the 40 us timed-spin path.
+            final long[] explicitThresholds = {2L, 200L, WorkerPoolConfiguration.DEFAULT_NAP_THRESHOLD, Long.MAX_VALUE};
+            for (long threshold : explicitThresholds) {
+                final TestWorkerPool pool = new TestWorkerPool(new WorkerPoolConfiguration() {
+                    @Override
+                    public long getNapThreshold() {
+                        return threshold;
+                    }
+
+                    @Override
+                    public String getPoolName() {
+                        return "fiber-explicit-nap-" + threshold;
+                    }
+
+                    @Override
+                    public long getSleepThreshold() {
+                        return threshold == Long.MAX_VALUE ? Long.MAX_VALUE : 10_000L;
+                    }
+
+                    @Override
+                    public int getWorkerCount() {
+                        return 1;
+                    }
+
+                    @Override
+                    public WorkerPoolMode getWorkerPoolMode() {
+                        return WorkerPoolMode.FIBER_HOST;
+                    }
+
+                    @Override
+                    public long getYieldThreshold() {
+                        return 1L;
+                    }
+                });
+                pool.start();
+                try {
+                    TestUtils.assertEventually(() -> Assert.assertTrue(
+                            "expected yield path for explicit napThreshold=" + threshold,
+                            pool.getIdleYieldCountForTesting() > 0
+                    ));
+                    Assert.assertEquals(
+                            "explicit napThreshold=" + threshold + " must not use timed idle park",
+                            0L,
+                            pool.getIdleTimedParkCountForTesting()
+                    );
+                } finally {
+                    pool.halt();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLegacyPoolIdleLoopUntouched() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final CountDownLatch ran = new CountDownLatch(1);
+            final TestWorkerPool pool = new TestWorkerPool("legacy-idle-untouched-test", 1, Metrics.DISABLED, WorkerPoolMode.LEGACY);
+            pool.assign(workerContext -> {
+                ran.countDown();
+                return false;
+            });
+            pool.start();
+            try {
+                Assert.assertTrue(ran.await(10, TimeUnit.SECONDS));
+                Assert.assertEquals(0L, pool.getIdleTimedParkCountForTesting());
+                Assert.assertEquals(0L, pool.getIdleYieldCountForTesting());
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
     public void testWorkerPoolConfigurationInterfaceDefaultsToLegacy() {
         final WorkerPoolConfiguration configuration = () -> 1;
         Assert.assertEquals(WorkerPoolMode.LEGACY, configuration.getWorkerPoolMode());

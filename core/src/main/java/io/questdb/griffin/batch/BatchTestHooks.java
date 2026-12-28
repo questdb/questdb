@@ -89,6 +89,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
@@ -4235,6 +4236,497 @@ public final class BatchTestHooks {
     @TestOnly
     public static boolean tryClaimDriverIdle(DriverSegment segment, int driverIndex) {
         return segment.getDriverForTesting(driverIndex).getTask().tryClaim(QueryTaskGroup.Task.IDLE);
+    }
+
+    @TestOnly
+    public static void verifyMorselSchedulerBoundedWindowWakeupsAndFastPathFailure(
+            CairoEngine engine,
+            SqlExecutionContext context
+    ) throws Exception {
+        // Verify HotSpot field layout isolates read-mostly fields from the object header and from claim-hot fields,
+        // and isolates claim-hot fields from MorselScheduler instance fields (no superclass alignment-gap backfill).
+        final long endOffset = Unsafe.getFieldOffset(MorselSchedulerReadMostly.class, "end");
+        final long hasInputEndedOffset = Unsafe.getFieldOffset(MorselSchedulerReadMostly.class, "hasInputEnded");
+        final long isClaimingOffset = Unsafe.getFieldOffset(MorselSchedulerClaimHot.class, "isClaiming");
+        final long pendingClaimOffset = Unsafe.getFieldOffset(MorselSchedulerClaimHot.class, "pendingClaim");
+        final long nextOffset = Unsafe.getFieldOffset(MorselScheduler.class, "next");
+        if (endOffset < 128L || hasInputEndedOffset < 128L) {
+            throw new AssertionError(
+                    "read-mostly fields share header cache line [endOffset=" + endOffset
+                            + ", hasInputEndedOffset=" + hasInputEndedOffset + ']'
+            );
+        }
+        if (isClaimingOffset - endOffset < 128L || isClaimingOffset - hasInputEndedOffset < 128L
+                || pendingClaimOffset - endOffset < 128L || pendingClaimOffset - hasInputEndedOffset < 128L) {
+            throw new AssertionError(
+                    "claim-hot fields share read-mostly cache line [endOffset=" + endOffset
+                            + ", hasInputEndedOffset=" + hasInputEndedOffset
+                            + ", isClaimingOffset=" + isClaimingOffset
+                            + ", pendingClaimOffset=" + pendingClaimOffset + ']'
+            );
+        }
+        if (nextOffset - isClaimingOffset < 128L || nextOffset - pendingClaimOffset < 128L) {
+            throw new AssertionError(
+                    "scheduler fields share claim-hot cache line [isClaimingOffset=" + isClaimingOffset
+                            + ", pendingClaimOffset=" + pendingClaimOffset
+                            + ", nextOffset=" + nextOffset + ']'
+            );
+        }
+
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
+        final int driverCount = 8;
+        final AtomicInteger remainingMorsels = new AtomicInteger(100);
+        final AtomicBoolean isFastClaim = new AtomicBoolean(true);
+        final AtomicInteger failOnClaim = new AtomicInteger(-1);
+        final AtomicInteger claimCounter = new AtomicInteger();
+        final SegmentInput input = new SegmentInput() {
+            @Override
+            public void beginOpen(BatchOpen open) {
+            }
+
+            @Override
+            public long calculateSize() {
+                return -1;
+            }
+
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public DriverSource newDriverSource(int driver) {
+                return new DriverSource() {
+                    @Override
+                    public void beginOpen(BatchOpen open) {
+                    }
+
+                    @Override
+                    public boolean canClaimAtOnce(int phase) {
+                        return isFastClaim.get();
+                    }
+
+                    @Override
+                    public boolean claimNext(int phase, int maxRows) {
+                        final int call = claimCounter.getAndIncrement();
+                        if (failOnClaim.get() == call) {
+                            throw CairoException.nonCritical().put("fast claim boom");
+                        }
+                        return remainingMorsels.getAndDecrement() > 0;
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public @Nullable BatchView next() {
+                        return null;
+                    }
+
+                    @Override
+                    public @Nullable Throwable release(@Nullable Throwable failure) {
+                        return failure;
+                    }
+                };
+            }
+
+            @Override
+            public @Nullable Throwable release(@Nullable Throwable failure) {
+                return failure;
+            }
+
+            @Override
+            public long reportedSize() {
+                return -1;
+            }
+
+            @Override
+            public void stop() {
+            }
+        };
+        final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(driverCount);
+        for (int i = 0; i < driverCount; i++) {
+            stages.add(new ObjList<>());
+        }
+        final SegmentRows segRows = new SegmentRows(input, stages, ChainTraits.ofOperators(new ObjList<>(), 0), new SegmentSpec(), null);
+        final DriverSegment segment = new DriverSegment(engine.getConfiguration(), segRows, metadata, BatchDelivery.RESULT, false);
+        final ObjList<BatchDriver> wakeups = new ObjList<>();
+        try {
+            try (BatchOpen open = new BatchOpen(context)) {
+                segment.beginOpen(open);
+                open.finish();
+            }
+            segment.unbind();
+            final MorselScheduler scheduler = segment.scheduler();
+            final AtomicBoolean canClaimAhead = new AtomicBoolean(true);
+            final AtomicInteger claimWindow = new AtomicInteger(16);
+            final SegmentDelivery delivery = new SegmentDelivery.Headless(scheduler, false) {
+                @Override
+                public boolean canClaimAhead() {
+                    return canClaimAhead.get();
+                }
+
+                @Override
+                public int claimWindow() {
+                    return claimWindow.get();
+                }
+
+                @Override
+                public int getBatchWriterCount() {
+                    return driverCount;
+                }
+
+                @Override
+                public boolean isArrivalFailure() {
+                    return false;
+                }
+
+                @Override
+                public boolean isEnded() {
+                    return false;
+                }
+
+                @Override
+                public int publish(BatchLease lease) {
+                    return PUBLISH_ACCEPTED;
+                }
+
+                @Override
+                public @Nullable Throwable release(@Nullable Throwable failure) {
+                    return failure;
+                }
+
+                @Override
+                public void stop() {
+                }
+
+                @Override
+                public @Nullable BatchLease take(ObjList<BatchDriver> w) {
+                    return null;
+                }
+            };
+            final ObjList<BatchDriver> drivers = new ObjList<>(driverCount);
+            for (int i = 0; i < driverCount; i++) {
+                drivers.add(segment.getDriver(i));
+            }
+
+            // Part A: 1/4 window hysteresis + bounded waking + wokenNext anti-storm.
+            scheduler.reset(delivery, segRows);
+            scheduler.openPhases(1, wakeups);
+            wakeups.clear();
+            for (int i = 0; i < driverCount; i++) {
+                drivers.getQuick(i).renewTask();
+                drivers.getQuick(i).getTask().wakeIfParked();
+            }
+            for (int m = 0; m < 16; m++) {
+                final int ord = scheduler.claim(drivers.getQuick(0), 2048);
+                if (ord != m) {
+                    throw new AssertionError("expected ordinal " + m + ", got " + ord);
+                }
+            }
+            for (int i = 0; i < driverCount; i++) {
+                final int outcome = scheduler.claim(drivers.getQuick(i), 2048);
+                if (outcome != MorselScheduler.WAIT || drivers.getQuick(i).getTask().isBusy()) {
+                    throw new AssertionError("expected driver " + i + " parked in windowWaiters");
+                }
+            }
+            // Free slots 1..3 stay below window/4 (= 4): no driver wakes yet.
+            for (int c = 1; c <= 3; c++) {
+                wakeups.clear();
+                scheduler.resumeClaims(c, wakeups);
+                if (wakeups.size() != 0) {
+                    throw new AssertionError("expected 0 wakeups below 1/4 window [consumed=" + c + ", woke=" + wakeups.size() + ']');
+                }
+            }
+            // Free slots == 4 (window/4): wake exactly 4 drivers, leaving 4 parked.
+            wakeups.clear();
+            scheduler.resumeClaims(4, wakeups);
+            if (wakeups.size() != 4) {
+                throw new AssertionError("expected 4 wakeups at 1/4 window, got " + wakeups.size());
+            }
+            for (int i = 0; i < 4; i++) {
+                if (wakeups.getQuick(i) != drivers.getQuick(i)) {
+                    throw new AssertionError("expected FIFO wakeup order at index " + i);
+                }
+            }
+            // Consecutive resumeClaims before woken drivers claim must not wake additional drivers.
+            wakeups.clear();
+            scheduler.resumeClaims(4, wakeups);
+            scheduler.resumeClaims(5, wakeups);
+            if (wakeups.size() != 0) {
+                throw new AssertionError("wokenNext failed to suppress duplicate wakeups, got " + wakeups.size());
+            }
+            // If a woken driver re-parks without claiming (e.g. window full via !canClaimAhead),
+            // park() must decrement wokenNext so subsequent wakeups are not stranded.
+            canClaimAhead.set(false);
+            drivers.getQuick(0).getTask().wakeWithoutLaunch();
+            if (scheduler.claim(drivers.getQuick(0), 2048) != MorselScheduler.WAIT) {
+                throw new AssertionError("expected re-parked driver 0 to wait when !canClaimAhead");
+            }
+            canClaimAhead.set(true);
+            // wokenNext dropped from 20 to 19; at consumed=7, freeSlots = 16 - (19 - 7) = 4 >= 4 -> wakes 4 drivers.
+            wakeups.clear();
+            scheduler.resumeClaims(7, wakeups);
+            if (wakeups.size() != 4) {
+                throw new AssertionError("expected 4 wakeups after park() decremented wokenNext, got " + wakeups.size());
+            }
+            // Also verify complete(consumed, wakeups) applies the same bounded waking without storming.
+            wakeups.clear();
+            scheduler.complete(8, wakeups);
+            if (wakeups.size() != 0) {
+                throw new AssertionError("complete() must respect wokenNext and 1/4 window hysteresis, got " + wakeups.size());
+            }
+            wakeups.clear();
+            scheduler.complete(11, wakeups);
+            if (wakeups.size() != 1 || wakeups.getQuick(0) != drivers.getQuick(0)) {
+                throw new AssertionError("expected complete(11) to wake remaining re-parked driver 0, got " + wakeups.size());
+            }
+
+            // Part B: !canClaimAhead() wakes at most 1 driver when consumer catches up to next.
+            canClaimAhead.set(false);
+            scheduler.reset(delivery, segRows);
+            scheduler.openPhases(1, wakeups);
+            wakeups.clear();
+            for (int i = 0; i < 4; i++) {
+                drivers.getQuick(i).renewTask();
+                drivers.getQuick(i).getTask().wakeIfParked();
+            }
+            if (scheduler.claim(drivers.getQuick(0), 2048) != 0) {
+                throw new AssertionError("expected head ordinal 0");
+            }
+            for (int i = 0; i < 4; i++) {
+                if (scheduler.claim(drivers.getQuick(i), 2048) != MorselScheduler.WAIT) {
+                    throw new AssertionError("expected driver " + i + " parked while !canClaimAhead");
+                }
+            }
+            wakeups.clear();
+            scheduler.resumeClaims(0, wakeups);
+            if (wakeups.size() != 0) {
+                throw new AssertionError("expected 0 wakeups before head consumed");
+            }
+            wakeups.clear();
+            scheduler.resumeClaims(1, wakeups);
+            if (wakeups.size() != 1 || wakeups.getQuick(0) != drivers.getQuick(0)) {
+                throw new AssertionError("expected exactly 1 head wakeup when !canClaimAhead, got " + wakeups.size());
+            }
+            wakeups.clear();
+            scheduler.resumeClaims(1, wakeups);
+            if (wakeups.size() != 0) {
+                throw new AssertionError("expected 0 duplicate head wakeups before driver 0 claims");
+            }
+
+            // Part C: endInput() wakes all parked windowWaiters immediately regardless of window fill.
+            canClaimAhead.set(true);
+            claimWindow.set(1);
+            scheduler.reset(delivery, segRows);
+            scheduler.openPhases(1, wakeups);
+            wakeups.clear();
+            for (int i = 0; i < 4; i++) {
+                drivers.getQuick(i).renewTask();
+                drivers.getQuick(i).getTask().wakeIfParked();
+            }
+            if (scheduler.claim(drivers.getQuick(0), 2048) != 0) {
+                throw new AssertionError("expected ordinal 0");
+            }
+            for (int i = 1; i < 4; i++) {
+                if (scheduler.claim(drivers.getQuick(i), 2048) != MorselScheduler.WAIT) {
+                    throw new AssertionError("expected driver " + i + " parked in windowWaiters");
+                }
+            }
+            scheduler.endInput();
+            for (int i = 1; i < 4; i++) {
+                if (!drivers.getQuick(i).getTask().isBusy()) {
+                    throw new AssertionError("endInput() must wake parked windowWaiter " + i);
+                }
+            }
+
+            // Part D (C3): fast-path claim exception records failure, sets end=next, wakes all waiters, and respects endInput(ordinal).
+            claimWindow.set(1);
+            remainingMorsels.set(10);
+            isFastClaim.set(true);
+            claimCounter.set(0);
+            failOnClaim.set(1);
+            scheduler.reset(delivery, segRows);
+            scheduler.openPhases(1, wakeups);
+            wakeups.clear();
+            for (int i = 0; i < 4; i++) {
+                drivers.getQuick(i).renewTask();
+                drivers.getQuick(i).getTask().wakeIfParked();
+            }
+            if (scheduler.claim(drivers.getQuick(0), 2048) != 0) {
+                throw new AssertionError("expected ordinal 0 before fast-path failure");
+            }
+            for (int i = 1; i < 4; i++) {
+                if (scheduler.claim(drivers.getQuick(i), 2048) != MorselScheduler.WAIT) {
+                    throw new AssertionError("expected driver " + i + " parked while window=1 full");
+                }
+            }
+            // Advance consumed without waking d1..d3 via wakeDrivers() so they remain parked when d0 hits fastFailure.
+            scheduler.resumeClaims(1, wakeups);
+            // Re-park d1 so at least one windowWaiter stays parked across d0's fast-path failure.
+            if (wakeups.size() != 1) {
+                throw new AssertionError("expected 1 wakeup for window=1, got " + wakeups.size());
+            }
+            final int failOutcome = scheduler.claim(drivers.getQuick(0), 2048);
+            if (failOutcome != MorselScheduler.EXHAUSTED) {
+                throw new AssertionError("expected EXHAUSTED on fast-path failure, got " + failOutcome);
+            }
+            if (scheduler.end() != 1) {
+                throw new AssertionError("expected end=1 after fast-path failure at ordinal 1, got " + scheduler.end());
+            }
+            if (scheduler.getFailedMorsel() != 1) {
+                throw new AssertionError("expected failedMorsel=1, got " + scheduler.getFailedMorsel());
+            }
+            for (int i = 2; i < 4; i++) {
+                if (!drivers.getQuick(i).getTask().isBusy()) {
+                    throw new AssertionError("fast-path claim failure must wake remaining windowWaiter " + i);
+                }
+            }
+            boolean hasThrown = false;
+            try {
+                scheduler.throwIfFailed();
+            } catch (CairoException e) {
+                hasThrown = e.getFlyweightMessage().toString().contains("fast claim boom");
+            }
+            if (!hasThrown) {
+                throw new AssertionError("expected fast claim boom from throwIfFailed()");
+            }
+            scheduler.endInput(1);
+            if (scheduler.getFailedMorsel() != -1) {
+                throw new AssertionError("endInput(1) must clear failure recorded at ordinal 1");
+            }
+        } finally {
+            CairoException.rethrowCleanupFailure(segment.release(null));
+            Misc.free(segment);
+        }
+    }
+
+    @TestOnly
+    public static void verifyWorkerDriverYieldSignalsOwner(
+            CairoEngine engine,
+            SqlExecutionContext context,
+            AtomicLong clockTicks
+    ) throws Exception {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
+        final AtomicInteger morselsRemaining = new AtomicInteger(3);
+        final SegmentInput input = new SegmentInput() {
+            @Override
+            public void beginOpen(BatchOpen open) {
+            }
+
+            @Override
+            public long calculateSize() {
+                return -1;
+            }
+
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public DriverSource newDriverSource(int driver) {
+                return new DriverSource() {
+                    private boolean isClaimed;
+
+                    @Override
+                    public void beginOpen(BatchOpen open) {
+                    }
+
+                    @Override
+                    public boolean canClaimAtOnce(int phase) {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean claimNext(int phase, int maxRows) {
+                        if (morselsRemaining.getAndDecrement() > 0) {
+                            isClaimed = true;
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public @Nullable BatchView next() {
+                        if (isClaimed) {
+                            isClaimed = false;
+                            // Advance the clock past SLICE_NANOS so the worker-run driver yields on morsel completion.
+                            clockTicks.addAndGet(QueryTaskGroup.SLICE_NANOS + 1L);
+                        }
+                        return null;
+                    }
+
+                    @Override
+                    public @Nullable Throwable release(@Nullable Throwable failure) {
+                        return failure;
+                    }
+                };
+            }
+
+            @Override
+            public @Nullable Throwable release(@Nullable Throwable failure) {
+                return failure;
+            }
+
+            @Override
+            public long reportedSize() {
+                return -1;
+            }
+
+            @Override
+            public void stop() {
+            }
+        };
+        final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(2);
+        stages.add(new ObjList<>());
+        stages.add(new ObjList<>());
+        final SegmentRows segRows = new SegmentRows(input, stages, ChainTraits.ofOperators(new ObjList<>(), 0), new SegmentSpec(), null);
+        final DriverSegment segment = new DriverSegment(engine.getConfiguration(), segRows, metadata, BatchDelivery.RESULT, false);
+        final BatchTestHooks hooks = engine.getBatchTestHooks();
+        hooks.setSmallDataShared(true);
+        boolean isOpen = false;
+        try {
+            try (BatchOpen open = new BatchOpen(context)) {
+                segment.beginOpen(open);
+                isOpen = true;
+                open.finish();
+            }
+            segment.openPhasesForTesting();
+            segment.runOnOwner();
+            final BatchDriver workerDriver = segment.getDriver(1);
+            workerDriver.renewTask();
+            workerDriver.getTask().wakeWithoutLaunch();
+            // First morsel claim calls segment.signal() at claim time, then completes and yields because
+            // clockTicks jumped past SLICE_NANOS. Verify Task.run(false) case YIELDED signals progress again.
+            final long versionBefore = segment.getProgressVersionForTesting();
+            if (!workerDriver.getTask().tryRun(false)) {
+                throw new AssertionError("expected worker driver task to run");
+            }
+            final long versionAfter = segment.getProgressVersionForTesting();
+            // Claim emits 1 signal and case YIELDED emits a second signal (delta >= 2).
+            if (versionAfter - versionBefore < 2L) {
+                throw new AssertionError(
+                        "expected worker driver YIELDED to signal owner progress [before="
+                                + versionBefore + ", after=" + versionAfter + ']'
+                );
+            }
+            if (!workerDriver.getTask().isBusy() || workerDriver.getTask().hasEnded()) {
+                throw new AssertionError("expected yielded worker driver to stay READY");
+            }
+        } finally {
+            hooks.setSmallDataShared(false);
+            if (isOpen) {
+                segment.stop();
+                CairoException.rethrowCleanupFailure(segment.release(null));
+            }
+            Misc.free(segment);
+        }
     }
 
     @TestOnly

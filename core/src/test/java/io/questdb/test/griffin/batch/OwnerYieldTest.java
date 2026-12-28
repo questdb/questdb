@@ -37,8 +37,14 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.Fiber;
+import io.questdb.mp.continuation.FiberDispatchController;
+import io.questdb.mp.continuation.FiberDispatchRequest;
+import io.questdb.mp.continuation.FiberDispatchSession;
+import io.questdb.mp.continuation.FiberDispatchTicket;
+import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SuspensionScope;
@@ -215,6 +221,207 @@ public class OwnerYieldTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOwnerDoesNotDoubleYieldAcrossDispatchPreemption() throws Exception {
+        // Exercises both halves of Fiber.carrySliceAcrossPreemption() through QueryTaskGroup.yieldIfDue()
+        // with a sibling fiber queued on the network worker (1 ms owner slice):
+        // 1. Partial slice carry: 0.6 ms before preemption + 20 ms off-carrier suspension leaves 0.4 ms
+        //    remaining, so +0.3 ms after remount does not yield while +0.4 ms yields cooperatively.
+        // 2. RG grant preemption (>= sliceNanos): 2.0 ms before preemption + 20 ms off-carrier suspension
+        //    starts a fresh 1 ms slice at remount, so remount does not double-yield, +0.9 ms does not
+        //    yield, and +1.0 ms yields cooperatively.
+        final AtomicLong ticks = new AtomicLong(1_000_000L);
+        final AtomicLong prePreemptStepNanos = new AtomicLong();
+        final AtomicLong offCarrierJumpNanos = new AtomicLong(20_000_000L);
+        final AtomicLong postRemountSubSliceNanos = new AtomicLong();
+        final AtomicLong postRemountFinishNanos = new AtomicLong();
+        final AtomicLong pollCount = new AtomicLong();
+        final AtomicLong preemptCount = new AtomicLong();
+        final AtomicLong siblingTurns = new AtomicLong();
+        final AtomicLong siblingTurnsAtPoll3 = new AtomicLong(-1);
+        final AtomicLong siblingTurnsAtPoll4 = new AtomicLong(-1);
+        final AtomicLong siblingTurnsAtPoll5 = new AtomicLong(-1);
+        final AtomicLong siblingTurnsAtPoll6 = new AtomicLong(-1);
+        final FiberDispatchController controller = new FiberDispatchController() {
+            private final FiberDispatchTicket ticket = new FiberDispatchTicket() {
+                @Override
+                public void onCooperativePoll() {
+                    final long n = pollCount.incrementAndGet();
+                    if (n == 1) {
+                        // Poll #1 already read now = T and will start the slice at T.
+                        ticks.addAndGet(prePreemptStepNanos.get());
+                    } else if (n == 2) {
+                        // Poll #2 already read now = T + prePreemptStepNanos; simulate off-carrier preemption.
+                        preemptCount.incrementAndGet();
+                        ticks.addAndGet(offCarrierJumpNanos.get());
+                        Fiber.yieldForPreemption();
+                    } else if (n == 3) {
+                        siblingTurnsAtPoll3.set(siblingTurns.get());
+                        ticks.addAndGet(postRemountSubSliceNanos.get());
+                    } else if (n == 4) {
+                        siblingTurnsAtPoll4.set(siblingTurns.get());
+                        ticks.addAndGet(postRemountFinishNanos.get());
+                    } else if (n == 5) {
+                        siblingTurnsAtPoll5.set(siblingTurns.get());
+                    } else if (n == 6) {
+                        siblingTurnsAtPoll6.set(siblingTurns.get());
+                    }
+                }
+
+                @Override
+                public void onMount(FiberDispatchRequest request) {
+                }
+
+                @Override
+                public void onUnmount(FiberDispatchRequest request, boolean wasMounted) {
+                }
+            };
+            private final FiberDispatchSession session = new FiberDispatchSession() {
+                private boolean isQuiescing;
+
+                @Override
+                public void beginQuiesce() {
+                    isQuiescing = true;
+                }
+
+                @Override
+                public boolean isQuiesced() {
+                    return isQuiescing;
+                }
+
+                @Override
+                public void progressQuiesce() {
+                }
+
+                @Override
+                public void requestDispatch(FiberDispatchRequest request) {
+                    request.grant(request.getDispatchEpoch(), ticket);
+                }
+
+                @Override
+                public FiberDispatchTicket tryDispatchDirect(FiberDispatchRequest request) {
+                    return null;
+                }
+            };
+
+            @Override
+            public FiberDispatchSession openSession(FiberRuntime runtime) {
+                return session;
+            }
+        };
+        final DefaultTestCairoConfiguration cfg = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+            @Override
+            public @NotNull NanosecondClock getNanosecondClock() {
+                return ticks::get;
+            }
+        };
+        final TestWorkerPool query = new TestWorkerPool("preempt-query", QUERY_WORKERS, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+        final TestWorkerPool network = new TestWorkerPool(new WorkerPoolConfiguration() {
+            @Override
+            public FiberDispatchController getFiberDispatchController() {
+                return controller;
+            }
+
+            @Override
+            public Metrics getMetrics() {
+                return Metrics.DISABLED;
+            }
+
+            @Override
+            public String getPoolName() {
+                return "preempt-network";
+            }
+
+            @Override
+            public int getWorkerCount() {
+                return 1;
+            }
+
+            @Override
+            public WorkerPoolMode getWorkerPoolMode() {
+                return WorkerPoolMode.FIBER_HOST;
+            }
+        });
+        assertMemoryLeak(() -> TestUtils.execute(query, (engine, compiler, ignored) -> {
+            engine.execute("CREATE TABLE t AS (SELECT x v, (x % 10)::INT k FROM long_sequence(40_000))", ignored);
+            final CountDownLatch held = new CountDownLatch(QUERY_WORKERS);
+            final CountDownLatch release = new CountDownLatch(1);
+            for (int i = 0; i < QUERY_WORKERS; i++) {
+                launch(query, () -> {
+                    held.countDown();
+                    release.await();
+                });
+            }
+            network.start(LOG);
+            engine.getBatchTestHooks().setSmallDataShared(true);
+            try (
+                    SqlExecutionContextImpl context = newContext(engine);
+                    RecordCursorFactory factory = engine.select("SELECT v FROM t", context)
+            ) {
+                Assert.assertTrue(held.await(10, TimeUnit.SECONDS));
+                final long[][] scenarios = {
+                        // Part 1: partial slice carry (0.6 ms + 0.3 ms < 1 ms, then +0.1 ms reaches 1 ms).
+                        {600_000L, 300_000L, 100_000L},
+                        // Part 2: RG preemption at 2.0 ms (>= 1 ms) starts fresh 1 ms slice (+0.9 ms < 1 ms, +0.1 ms = 1 ms).
+                        {2_000_000L, 900_000L, 100_000L},
+                };
+                for (long[] scenario : scenarios) {
+                    pollCount.set(0);
+                    preemptCount.set(0);
+                    siblingTurns.set(0);
+                    siblingTurnsAtPoll3.set(-1);
+                    siblingTurnsAtPoll4.set(-1);
+                    siblingTurnsAtPoll5.set(-1);
+                    siblingTurnsAtPoll6.set(-1);
+                    prePreemptStepNanos.set(scenario[0]);
+                    postRemountSubSliceNanos.set(scenario[1]);
+                    postRemountFinishNanos.set(scenario[2]);
+                    final AtomicBoolean isSiblingStopped = new AtomicBoolean();
+                    final CountDownLatch siblingFinished = new CountDownLatch(1);
+                    runOnFiber(engine, network, () -> {
+                        Assert.assertSame(LaunchResult.LAUNCHED, network.getFiberRuntime().launch(new FiberTask() {
+                            @Override
+                            protected void onDone() {
+                                siblingFinished.countDown();
+                            }
+
+                            @Override
+                            protected boolean runStep() {
+                                while (!isSiblingStopped.get()) {
+                                    siblingTurns.incrementAndGet();
+                                    Fiber.yieldCooperatively();
+                                }
+                                return true;
+                            }
+                        }));
+                        try {
+                            long rows = 0;
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                            }
+                            Assert.assertEquals(40_000L, rows);
+                        } finally {
+                            isSiblingStopped.set(true);
+                        }
+                    });
+                    Assert.assertTrue(siblingFinished.await(10, TimeUnit.SECONDS));
+                    Assert.assertEquals("expected exactly one dispatch preemption", 1L, preemptCount.get());
+                    Assert.assertTrue("expected at least 6 cooperative polls, got " + pollCount.get(), pollCount.get() >= 6L);
+                    Assert.assertEquals("remount must not immediately double-yield", 1L, siblingTurnsAtPoll3.get());
+                    Assert.assertEquals("remaining slice must still be active at poll #4", 1L, siblingTurnsAtPoll4.get());
+                    Assert.assertEquals("poll #5 observes pre-yield turn count before cooperative yield", 1L, siblingTurnsAtPoll5.get());
+                    Assert.assertEquals("cooperative yield must fire once remaining slice completes at poll #5", 2L, siblingTurnsAtPoll6.get());
+                }
+            } finally {
+                engine.getBatchTestHooks().setSmallDataShared(false);
+                release.countDown();
+                network.halt();
+            }
+        }, cfg, LOG));
+    }
+
+    @Test
     public void testOwnerHandsItsClaimToAWorker() throws Exception {
         assertClaimHandedOver("SELECT * FROM t WHERE rnd_long(0, 1, 0) < 2 AND test_latched_counter()", "Filter");
     }
@@ -236,6 +443,49 @@ public class OwnerYieldTest extends AbstractCairoTest {
         // the branches of the UNION ALL build the tables of their joins beside each other
         final String branch = "SELECT a.k FROM t a JOIN t b ON a.v = b.v";
         assertClaimHandedOver("SELECT * FROM (" + branch + " UNION ALL " + branch + ") WHERE rnd_long(0, 1, 0) < 2 AND test_latched_counter()", "Hash Build");
+    }
+
+    @Test
+    public void testOwnerYieldsAtOneMillisecondWhenSiblingWorkIsQueued() throws Exception {
+        // Each clock read advances 0.25 ms. Without sibling work on the network worker, the owner keeps its
+        // full 10 ms slice; with a sibling fiber queued on the same worker, the owner yields at 1 ms.
+        final AtomicLong ticks = new AtomicLong();
+        final long stepNanos = 250_000L;
+        runOnHeldWorkers(ticks, stepNanos, (engine, network, context, held) -> {
+            final String sql = "SELECT sum(v) FROM t";
+            assertWorkers(engine, context, sql, "Partial Group By", QUERY_WORKERS);
+            try (RecordCursorFactory factory = engine.select(sql, context)) {
+                // Run 1: no sibling fiber queued -> stays on 10 ms slice.
+                runOnFiber(engine, network, () -> {
+                    final long start = ticks.get();
+                    final long mountsBefore = network.getFiberRuntime().getMountCount();
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(80_000_200_000L, cursor.getRecord().getLong(0));
+                    }
+                    final long elapsed = ticks.get() - start;
+                    final long yields = network.getFiberRuntime().getMountCount() - mountsBefore;
+                    Assert.assertTrue("expected elapsed >= 2ms for comparison, got " + elapsed, elapsed >= 2_000_000L);
+                    Assert.assertTrue("without sibling work owner must not yield at 1 ms [yields=" + yields + ", elapsed=" + elapsed + ']',
+                            yields <= elapsed / SLICE_NANOS + 1);
+                });
+
+                // Run 2: sibling fiber queued on the same network worker -> yields at 1 ms.
+                runOnFiber(engine, network, () -> {
+                    final long start = ticks.get();
+                    final AtomicLong siblingObservedElapsed = new AtomicLong(-1);
+                    launch(network, () -> siblingObservedElapsed.set(ticks.get() - start));
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(80_000_200_000L, cursor.getRecord().getLong(0));
+                    }
+                    Assert.assertTrue(
+                            "sibling fiber must run well before 10 ms slice [elapsed=" + siblingObservedElapsed.get() + ']',
+                            siblingObservedElapsed.get() >= 0 && siblingObservedElapsed.get() < SLICE_NANOS / 2
+                    );
+                });
+            }
+        });
     }
 
     @Test

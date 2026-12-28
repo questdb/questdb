@@ -321,6 +321,64 @@ public class FiberRuntimeTest {
     }
 
     @Test
+    public void testCarrySliceAcrossPreemption() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final FiberRuntime runtime = new FiberRuntime(1);
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final FiberTask task = new FiberTask() {
+                @Override
+                protected void onError(Throwable th) {
+                    error.set(th);
+                }
+
+                @Override
+                protected boolean runStep() {
+                    final Fiber fiber = Objects.requireNonNull(Fiber.current());
+                    final long sliceNanos = 1_000_000L;
+                    // Start a slice at t=10_000_000 on mount v1.
+                    final long mount1 = fiber.getMountVersion();
+                    Assert.assertFalse(fiber.isSliceOver(10_000_000L, sliceNanos));
+
+                    // Preempt at +0.4ms, spend 20ms off-carrier, remount on mount v2.
+                    Assert.assertTrue(Fiber.yieldCooperatively());
+                    final long mount2 = fiber.getMountVersion();
+                    Assert.assertNotEquals(mount1, mount2);
+                    fiber.carrySliceAcrossPreemption(mount1, 10_400_000L, 30_400_000L, sliceNanos);
+                    // Remaining slice is 0.6ms: not over at +0.5ms, over at +0.6ms.
+                    Assert.assertFalse(fiber.isSliceOver(30_900_000L, sliceNanos));
+                    Assert.assertTrue(fiber.isSliceOver(31_000_000L, sliceNanos));
+
+                    // Reset slice at t=40_000_000 on mount v2, then preempt after 2.0ms (>= sliceNanos, simulating RG grant).
+                    fiber.beginSlice(40_000_000L);
+                    Assert.assertTrue(Fiber.yieldCooperatively());
+                    final long mount3 = fiber.getMountVersion();
+                    Assert.assertNotEquals(mount2, mount3);
+                    fiber.carrySliceAcrossPreemption(mount2, 42_000_000L, 47_000_000L, sliceNanos);
+                    // Full slice already elapsed before preemption: must start fresh at resumedAt without duplicate yield.
+                    Assert.assertFalse(fiber.isSliceOver(47_000_000L, sliceNanos));
+                    Assert.assertFalse(fiber.isSliceOver(47_999_999L, sliceNanos));
+                    Assert.assertTrue(fiber.isSliceOver(48_000_000L, sliceNanos));
+
+                    // Stale previousMountVersion is ignored cleanly.
+                    fiber.beginSlice(50_000_000L);
+                    fiber.carrySliceAcrossPreemption(mount1, 50_500_000L, 60_500_000L, sliceNanos);
+                    Assert.assertFalse(fiber.isSliceOver(50_500_000L, sliceNanos));
+                    Assert.assertTrue(fiber.isSliceOver(51_000_000L, sliceNanos));
+                    return true;
+                }
+            };
+            try (RuntimeGuard ignored = new RuntimeGuard(runtime)) {
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(task));
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertNull(error.get());
+                Assert.assertTrue(task.isDone());
+            }
+        });
+    }
+
+    @Test
     public void testConcurrentLaunchAndDrainReusesOutcomeSafely() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final int cycleCount = 50_000;
@@ -1272,6 +1330,79 @@ public class FiberRuntimeTest {
                     runtime.setAfterReservationReleaseForTesting(null);
                     runtime.releaseReservedFiber(fiber, reservationEpoch);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testRelaunchYieldsSlotToWaitingTasks() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final FiberRuntime runtime = new FiberRuntime(1);
+            final StringBuilder order = new StringBuilder();
+            final AtomicInteger longCapacityWaits = new AtomicInteger();
+            final AtomicInteger waitingCapacityWaits = new AtomicInteger();
+            final FiberTask longTask = new FiberTask() {
+                private int runs;
+
+                @Override
+                protected void onCapacityWait() {
+                    longCapacityWaits.incrementAndGet();
+                }
+
+                @Override
+                protected void onParked() {
+                    if (runs < 3) {
+                        Assert.assertTrue(signalAxisA(SIGNAL_READY));
+                    }
+                }
+
+                @Override
+                protected boolean runStep() {
+                    runs++;
+                    if (order.length() > 0) {
+                        order.append(',');
+                    }
+                    order.append('L').append(runs);
+                    return runs == 3;
+                }
+            };
+            final FiberTask waitingTask = new FiberTask() {
+                @Override
+                protected void onCapacityWait() {
+                    waitingCapacityWaits.incrementAndGet();
+                }
+
+                @Override
+                protected boolean runStep() {
+                    if (order.length() > 0) {
+                        order.append(',');
+                    }
+                    order.append('W');
+                    return true;
+                }
+            };
+            try (RuntimeGuard ignored = new RuntimeGuard(runtime)) {
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(longTask));
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launchQueued(waitingTask, null));
+                Assert.assertEquals(1, waitingCapacityWaits.get());
+
+                // Run 1 of longTask parks with PARK_RELAUNCH; because waitingTasks is non-empty,
+                // it releases its slot to waitingTask instead of starving it.
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertEquals("L1", order.toString());
+                Assert.assertEquals(1, longCapacityWaits.get());
+
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertEquals("L1,W", order.toString());
+                Assert.assertTrue(waitingTask.isDone());
+
+                // With waitingTasks empty, longTask finishes its remaining two turns reusing the single fiber.
+                Assert.assertEquals(2, runtime.drain(8));
+                Assert.assertEquals("L1,W,L2,L3", order.toString());
+                Assert.assertTrue(longTask.isDone());
+                Assert.assertEquals(1, longCapacityWaits.get());
+                Assert.assertEquals(1, runtime.getCreatedFiberCount());
+                Assert.assertEquals(0, runtime.getOutstandingTaskCount());
             }
         });
     }

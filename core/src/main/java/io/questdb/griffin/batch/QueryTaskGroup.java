@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.async.QueryParallelOwnerLoop;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberDispatchContext;
+import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
@@ -40,6 +41,7 @@ import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.Misc;
 import io.questdb.std.datetime.NanosecondClock;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -52,6 +54,8 @@ import java.lang.invoke.VarHandle;
  * {@link #help}, and waits for their progress through one {@link ProgressWait}.
  */
 abstract class QueryTaskGroup {
+    // how long a fiber owner keeps its worker when sibling work waits on the same worker
+    static final long OWNER_YIELD_INTERVAL_NANOS = 1_000_000L;
     // how long a task, or an owner that is a fiber, keeps its worker before it yields to the others that wait for it
     static final long SLICE_NANOS = 10_000_000L;
     // brief spin before parking in stopTasks() to catch drivers already exiting Task.leave()
@@ -84,7 +88,14 @@ abstract class QueryTaskGroup {
         final CairoEngine engine = context.getCairoEngine();
         final QueryParallelFiberDispatcher dispatcher = engine.getMessageBus().getQueryParallelFiberDispatcher();
         return dispatcher != null && dispatcher.isOwnerParkable() && canHandOver()
-                && Fiber.current().isSliceOver(engine.getConfiguration().getNanosecondClock().getTicks(), SLICE_NANOS);
+                && Fiber.current().isSliceOver(engine.getConfiguration().getNanosecondClock().getTicks(), ownerSlice());
+    }
+
+    static long ownerSlice() {
+        final FiberRuntime runtime = Fiber.currentRuntime();
+        return runtime != null && runtime.hasQueuedWorkForCurrentOwner()
+                ? OWNER_YIELD_INTERVAL_NANOS
+                : SLICE_NANOS;
     }
 
     /**
@@ -213,6 +224,11 @@ abstract class QueryTaskGroup {
         return dispatcher.getDriverLimit() + 1;
     }
 
+    @TestOnly
+    final long getProgressVersionForTesting() {
+        return progressState.getVersion();
+    }
+
     abstract Task getTask(int index);
 
     /**
@@ -222,6 +238,10 @@ abstract class QueryTaskGroup {
 
     final boolean hasWorkers() {
         return hasWorkers;
+    }
+
+    final boolean isDispatcherQuiescing() {
+        return dispatcher != null && dispatcher.isQuiescing();
     }
 
     /**
@@ -268,6 +288,12 @@ abstract class QueryTaskGroup {
     final void observe() {
         progress.observe();
         ownerLoop.observeProgress();
+    }
+
+    /**
+     * Subclasses override this hook to flush deferred work before {@link #yieldIfDue()} yields or hands over the owner fiber.
+     */
+    void onBeforeOwnerYield() {
     }
 
     /**
@@ -351,8 +377,9 @@ abstract class QueryTaskGroup {
     }
 
     /**
-     * Lets an owner that is a fiber yield, once the fiber kept its worker for {@link #SLICE_NANOS}, to the others that
-     * share the worker, such as the connections of a server: an execution whose owner delivers no row for long, as it helps
+     * Lets an owner that is a fiber yield, once the fiber kept its worker for {@link #OWNER_YIELD_INTERVAL_NANOS}
+     * (when sibling work waits on the same worker) or {@link #SLICE_NANOS} otherwise, to the others that share the
+     * worker, such as the connections of a server: an execution whose owner delivers no row for long, as it helps
      * or reads a long input, would keep the worker from all of them otherwise. The executions that the fiber owns share the
      * slice, see {@link Fiber#isSliceOver}. Call it where the owner could wait as well. An owner on a thread of its own has
      * no one to yield to.
@@ -369,17 +396,27 @@ abstract class QueryTaskGroup {
         }
         final int caller = analysis != null ? analysis.enterWait() : 0;
         try {
-            Fiber.pollMountedDispatchTicket();
             final Fiber fiber = Fiber.current();
+            long now = nanoClock.getTicks();
+            final long mountVersion = fiber.getMountVersion();
+            Fiber.pollMountedDispatchTicket();
+            final long sliceNanos = ownerSlice();
+            if (fiber.getMountVersion() != mountVersion) {
+                final long resumedAt = nanoClock.getTicks();
+                fiber.carrySliceAcrossPreemption(mountVersion, now, resumedAt, sliceNanos);
+                now = resumedAt;
+            }
             final boolean isResumed = hasHandedOver;
             hasHandedOver = false;
-            if (!fiber.isSliceOver(nanoClock.getTicks(), SLICE_NANOS)) {
+            if (!fiber.isSliceOver(now, sliceNanos)) {
                 return;
             }
             if (!canHandOver()) {
+                onBeforeOwnerYield();
                 Fiber.yieldCooperatively();
                 fiber.beginSlice(nanoClock.getTicks());
             } else if (!isResumed) {
+                onBeforeOwnerYield();
                 hasHandedOver = true;
                 yieldToSink();
             }
@@ -622,6 +659,14 @@ abstract class QueryTaskGroup {
          */
         final boolean wakeIfWaiting() {
             return !STATE.compareAndSet(this, ARMING, WOKEN) && wake(WAITING);
+        }
+
+        /**
+         * Transitions a parked task to {@link #READY} without launching a fiber so the owner thread
+         * drives it directly on entry and defers worker dispatch until the owner leaves it.
+         */
+        final boolean wakeWithoutLaunch() {
+            return STATE.compareAndSet(this, IDLE, READY);
         }
 
         /**
