@@ -162,10 +162,11 @@ public final class LiveViewCheckpointRepairSession implements QuietCloseable {
      * as a crashed repair to the next startup sweep.
      * <p>
      * close() attempts every release whatever the ones ahead of it raised. This is
-     * the last chance any of them gets: the callers that reach here have already detached
-     * the session, so a handle left behind is held by nothing and reclaimed only by a
-     * restart. The first failure still propagates, carrying the later ones as
-     * suppressed exceptions.
+     * the last chance any of them gets: every caller detaches the session
+     * unconditionally (either before freeing or in finally even when close() throws),
+     * so a handle left behind is held by nothing and reclaimed only by a restart.
+     * The first failure still propagates, carrying the later ones as suppressed
+     * exceptions.
      */
     @Override
     public void close() {
@@ -202,11 +203,11 @@ public final class LiveViewCheckpointRepairSession implements QuietCloseable {
         // the pinned reader with "double close". Everything that releases memory sits
         // below them - the pinned base snapshot, the descriptor's mapping and its three
         // Paths, the overlay's window-state copy charged to the view's MemoryTracker and the
-        // carryover's state buffers - and a strand there is permanent: close() runs from
-        // paths that have already detached the session, so nothing in the process still
-        // holds it and only a restart reclaims what it kept. discard() is in the chain for
-        // the same reason: a descriptor left on disk reads as a crashed repair to the next
-        // startup sweep.
+        // carryover's state buffers - and a strand there is permanent: every caller
+        // detaches the session unconditionally (either before freeing or in finally), so
+        // nothing in the process still holds it and only a restart reclaims what it kept.
+        // discard() is in the chain for the same reason: a descriptor left on disk reads
+        // as a crashed repair to the next startup sweep.
         Throwable failure = Misc.freeBestEffort(null, keyedReplay);
         keyedReplay = null;
         failure = Misc.freeBestEffort(failure, capture);

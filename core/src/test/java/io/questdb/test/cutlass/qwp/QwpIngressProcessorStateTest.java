@@ -85,6 +85,7 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.std.SyncAttributingFilesFacade;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
@@ -96,6 +97,8 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.util.HashMap;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
@@ -1556,12 +1559,12 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
         // and the suite runs either mode, so pin one whose msync failure does not stop the engine.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "async");
         final AtomicBoolean isMsyncFailing = new AtomicBoolean();
-        final AtomicInteger failedMsyncCount = new AtomicInteger();
-        ff = new TestFilesFacadeImpl() {
+        final Set<String> failedMsyncPaths = ConcurrentHashMap.newKeySet();
+        ff = new SyncAttributingFilesFacade() {
             @Override
             public void msync(long addr, long len, boolean async) {
                 if (isMsyncFailing.get()) {
-                    failedMsyncCount.incrementAndGet();
+                    failedMsyncPaths.add(pathOfAddress(addr));
                     throw CairoException.critical(5).put("could not msync");
                 }
                 super.msync(addr, len, async);
@@ -1589,7 +1592,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                     }
                     try (QwpTudCache cache = new QwpTudCache(engine, true, false, defaultColumnTypes, PartitionBy.DAY)) {
                         final ObjList<WeakReference<Object>> freed = openAndFreeAll(
-                                row, cache, prefix, tableCount, isDistressedClear, isWriterCloseFailing, isMsyncFailing, failedMsyncCount);
+                                row, cache, prefix, tableCount, isDistressedClear, isWriterCloseFailing, isMsyncFailing, failedMsyncPaths);
                         assertUnreachable(row + ": freed entries (and closed writers) still reachable", freed);
 
                         // The cache goes on serving tables. Using it here also keeps it reachable
@@ -8293,15 +8296,17 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
             boolean isDistressedClear,
             boolean isWriterCloseFailing,
             AtomicBoolean isMsyncFailing,
-            AtomicInteger failedMsyncCount
+            Set<String> failedMsyncPaths
     ) throws SqlException {
         final ObjList<WalTableUpdateDetails> tuds = new ObjList<>();
+        final ObjList<String> tableDirNames = new ObjList<>();
         final ObjList<WeakReference<Object>> refs = new ObjList<>();
         for (int t = 0; t < tableCount; t++) {
             final WalTableUpdateDetails tud = cache.getTableUpdateDetails(
                     AllowAllSecurityContext.INSTANCE, new Utf8String(prefix + t), null, null, 1_000);
             Assert.assertNotNull(row, tud);
             tuds.add(tud);
+            tableDirNames.add(tud.getTableToken().getDirName());
             refs.add(new WeakReference<>(tud));
             if (isWriterCloseFailing) {
                 refs.add(new WeakReference<>(tud.getWriter()));
@@ -8316,7 +8321,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 execute("DROP TABLE " + prefix + t);
             }
             drainWalQueue();
-            failedMsyncCount.set(0);
+            failedMsyncPaths.clear();
             isMsyncFailing.set(true);
         }
         try {
@@ -8334,10 +8339,18 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
             Assert.assertNull(row, cache.getCachedTableUpdateDetails(new Utf8String(prefix + t)));
         }
         if (isWriterCloseFailing) {
-            Assert.assertTrue(row + ": the writer close must fail", failedMsyncCount.get() > 0);
             for (int t = 0; t < tableCount; t++) {
-                // closeNoLock() keeps the writer when closing it throws.
-                Assert.assertNotNull(row + ": the writer close of " + prefix + t + " must fail", tuds.getQuick(t).getWriter());
+                // closeNoLock() always clears writerAPI in finally, even when closing it throws.
+                Assert.assertNull(row + ": the writer of " + prefix + t + " must be cleared", tuds.getQuick(t).getWriter());
+                final String dirSegment = '/' + tableDirNames.getQuick(t) + '/';
+                boolean hasFailedMsync = false;
+                for (String path : failedMsyncPaths) {
+                    if (path.contains(dirSegment)) {
+                        hasFailedMsync = true;
+                        break;
+                    }
+                }
+                Assert.assertTrue(row + ": the writer close of " + prefix + t + " must fail", hasFailedMsync);
             }
         }
         return refs;

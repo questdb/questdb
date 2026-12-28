@@ -124,11 +124,11 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
 
     @Test
     public void testACloseWhoseWriterFreeThrowsStillReleasesEverythingBelowIt() throws Exception {
-        // close() is the last chance every resource a parked repair holds ever gets. Each of its
-        // callers has already detached the session by the time the free runs - endRepairSession
-        // clears instance.suspendedRepair first, and discardSuspendedRepair nulls the field before
-        // it frees - so a handle the chain skips is held by nothing in the process and comes back
-        // only on a restart.
+        // close() is the last chance every resource a parked repair holds ever gets. Every
+        // caller detaches the session unconditionally - endRepairSession clears
+        // instance.suspendedRepair before freeing, and discardSuspendedRepair clears it in
+        // finally even when close() throws - so a handle the chain skips is held by nothing
+        // in the process and comes back only on a restart.
         //
         // The chain's throw-prone statements sit at its head and everything that releases memory
         // sits below them: the pinned base snapshot, the descriptor's three Paths and its mapping,
@@ -276,6 +276,7 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                             new LiveViewCheckpointRepairRoute()
                     );
                     instance1.setSuspendedRepair(session1);
+                    Assert.assertEquals(1L, instance1.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]);
                     instance1.setSeedBaseReader(engine.getReader(baseToken));
 
                     Assert.assertNotNull(engine.poisonOnDataSyncFailure(
@@ -293,6 +294,11 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                     }
                     Assert.assertTrue("repair wal close msync EIO must have fired", msyncFired.get());
                     Assert.assertNull("discardSuspendedRepair() must null suspendedRepair even when close throws", instance1.getSuspendedRepair());
+                    Assert.assertEquals(
+                            "discardSuspendedRepair() must clear checkpointRepair even when close throws",
+                            0L,
+                            instance1.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]
+                    );
                     Assert.assertEquals("all readers including seedBaseReader must be returned on close()", 0, engine.getBusyReaderCount());
                     Assert.assertEquals("all wal writers must be closed on close()", 0, engine.getBusyWalWriterCount());
 
@@ -323,6 +329,7 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                             new LiveViewCheckpointRepairRoute()
                     );
                     instance2.setSuspendedRepair(session2);
+                    Assert.assertEquals(1L, instance2.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]);
                     instance2.setSeedBaseReader(engine.getReader(baseToken));
                     instance2.markAsDropped();
 
@@ -341,6 +348,7 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                     }
                     Assert.assertTrue("tryCloseIfDropped repair wal close msync EIO must have fired", msyncFired.get());
                     Assert.assertNull(instance2.getSuspendedRepair());
+                    Assert.assertEquals(0L, instance2.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]);
                     Assert.assertEquals("tryCloseIfDropped() must still free seedBaseReader on throw", 0, engine.getBusyReaderCount());
                     Assert.assertEquals(0, engine.getBusyWalWriterCount());
 
@@ -371,6 +379,7 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                             new LiveViewCheckpointRepairRoute()
                     );
                     instance3.setSuspendedRepair(session3);
+                    Assert.assertEquals(1L, instance3.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]);
                     instance3.setSeedBaseReader(engine.getReader(baseToken));
                     instance3.markInvalid("test invalid", 1_000L);
 
@@ -389,6 +398,7 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                     }
                     Assert.assertTrue("tryFreeRuntimeStateIfInvalid repair wal close msync EIO must have fired", msyncFired.get());
                     Assert.assertNull(instance3.getSuspendedRepair());
+                    Assert.assertEquals(0L, instance3.getCheckpointRepair()[LiveViewInstance.CHECKPOINT_REPAIR_IN_PROGRESS]);
                     Assert.assertEquals("tryFreeRuntimeStateIfInvalid() must still free seedBaseReader on throw", 0, engine.getBusyReaderCount());
                     Assert.assertEquals(0, engine.getBusyWalWriterCount());
                     instance3.close();

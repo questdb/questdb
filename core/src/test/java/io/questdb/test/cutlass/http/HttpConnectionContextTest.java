@@ -106,8 +106,7 @@ public class HttpConnectionContextTest extends AbstractOomSweepTest {
             // strictly precedes tracking slots in the 0..31 iteration order.
             final LocalValue<FailingLocalEntry> failingKey1 = new LocalValue<>();
             final LocalValue<FailingLocalEntry> failingKey2 = new LocalValue<>();
-            @SuppressWarnings("unchecked")
-            final LocalValue<TrackingLocalEntry>[] siblingKeys = new LocalValue[30];
+            @SuppressWarnings("unchecked") final LocalValue<TrackingLocalEntry>[] siblingKeys = new LocalValue[30];
             for (int i = 0; i < siblingKeys.length; i++) {
                 siblingKeys[i] = new LocalValue<>();
             }

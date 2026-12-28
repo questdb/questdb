@@ -1256,9 +1256,12 @@ public class LiveViewInstance implements QuietCloseable {
      */
     public void discardSuspendedRepair() {
         final LiveViewCheckpointRepairSession repair = suspendedRepair;
-        suspendedRepair = null;
-        checkpointRepair = EMPTY_CHECKPOINT_REPAIR;
-        Misc.free(repair);
+        try {
+            Misc.free(repair);
+        } finally {
+            suspendedRepair = null;
+            checkpointRepair = EMPTY_CHECKPOINT_REPAIR;
+        }
     }
 
     /**

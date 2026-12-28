@@ -203,12 +203,14 @@ public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
                 } catch (Throwable closeEx) {
                     closeFailure = closeEx;
                 }
-                final CairoError fatal = engine.poisonOnDataSyncFailure(th);
-                if (fatal != null) {
-                    if (closeFailure != null) {
-                        Misc.foldCleanupFailurePreferringError(fatal, closeFailure);
+                if (engine.isDataSyncFailureFatal(th)) {
+                    final CairoError fatal = engine.poisonOnDataSyncFailure(th);
+                    if (fatal != null) {
+                        if (closeFailure != null) {
+                            Misc.foldCleanupFailurePreferringError(fatal, closeFailure);
+                        }
+                        throw fatal;
                     }
-                    throw fatal;
                 }
                 CairoException.rethrowCleanupFailure(closeFailure);
             }

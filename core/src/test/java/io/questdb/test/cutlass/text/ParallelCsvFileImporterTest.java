@@ -203,9 +203,12 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                                     postPoisonPhasesStarted.incrementAndGet();
                                 }
                                 final boolean trigger = switch (poisonPoint) {
-                                    case 0 -> phase == CopyImportTask.PHASE_ANALYZE_FILE_STRUCTURE && status == CopyImportTask.STATUS_FINISHED;
-                                    case 1 -> phase == CopyImportTask.PHASE_PARTITION_IMPORT && status == CopyImportTask.STATUS_STARTED;
-                                    case 2 -> phase == CopyImportTask.PHASE_PARTITION_IMPORT && status == CopyImportTask.STATUS_FINISHED;
+                                    case 0 ->
+                                            phase == CopyImportTask.PHASE_ANALYZE_FILE_STRUCTURE && status == CopyImportTask.STATUS_FINISHED;
+                                    case 1 ->
+                                            phase == CopyImportTask.PHASE_PARTITION_IMPORT && status == CopyImportTask.STATUS_STARTED;
+                                    case 2 ->
+                                            phase == CopyImportTask.PHASE_PARTITION_IMPORT && status == CopyImportTask.STATUS_FINISHED;
                                     default -> false;
                                 };
                                 if (trigger && poisonedOnce.compareAndSet(false, true)) {
@@ -1015,6 +1018,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         final AtomicBoolean failStatusCommit = new AtomicBoolean();
         final AtomicBoolean failStatusCommitNoRollback = new AtomicBoolean();
         final AtomicBoolean failStatusCommitFatal = new AtomicBoolean();
+        final AtomicBoolean failStatusCommitFatalCleanClose = new AtomicBoolean();
         final AtomicBoolean fatalCommitMsyncFired = new AtomicBoolean();
         final AtomicBoolean failStatusRollbackMsync = new AtomicBoolean();
         final AtomicBoolean rollbackMsyncFired = new AtomicBoolean();
@@ -1039,6 +1043,11 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             fatalCommitMsyncFired.set(true);
                             failStatusRollbackMsync.set(true);
                             throw CairoException.dataSyncFailure(this, 5, "msync", "injected fatal status commit msync EIO");
+                        }
+                        if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "commit".equals(f.getMethodName())))
+                                && failStatusCommitFatalCleanClose.compareAndSet(true, false)) {
+                            fatalCommitMsyncFired.set(true);
+                            throw CairoException.dataSyncFailure(this, 5, "msync", "injected fatal status commit msync EIO with clean close");
                         }
                         if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
                                 && failStatusRollbackMsync.compareAndSet(true, false)) {
@@ -1129,6 +1138,35 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                         }
                         Assert.assertTrue("fatal status commit msync EIO must have fired", fatalCommitMsyncFired.get());
                         Assert.assertTrue("secondary status close msync EIO must have fired", rollbackMsyncFired.get());
+                        Assert.assertEquals("status writer must be closed after fatal commit failure", 0, engine.getBusyWriterCount());
+                    }
+
+                    // Case 1d: Fatal data-sync failure in updateStatus() -> writer.commit() with a clean
+                    // Misc.free(writerToClose) (closeFailure == null) must fail closed with CairoError
+                    // and no suppressed exception.
+                    fatalCommitMsyncFired.set(false);
+                    try (CopyImportRequestJob fatalCleanCloseJob = new CopyImportRequestJob(engine, 1)) {
+                        final CompiledQuery cqFatalClean = compiler.compile(
+                                "COPY tab_job_status_fatal_clean FROM 'does-not-exist.csv' WITH HEADER true",
+                                sqlExecutionContext
+                        );
+                        try (var factory = cqFatalClean.getRecordCursorFactory();
+                             var cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                        }
+                        failStatusCommitFatalCleanClose.set(true);
+                        try {
+                            fatalCleanCloseJob.run(Job.RUNNING_STATUS);
+                            Assert.fail("expected CairoError from fatal commit failure with clean close");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                            Assert.assertEquals("clean writer close must add no suppressed failure", 0, expected.getSuppressed().length);
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failStatusCommitFatalCleanClose.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                        Assert.assertTrue("fatal status commit msync EIO must have fired", fatalCommitMsyncFired.get());
                         Assert.assertEquals("status writer must be closed after fatal commit failure", 0, engine.getBusyWriterCount());
                     }
 
