@@ -38,10 +38,17 @@ pub struct LevelPosition {
 
 /// A place in the encoded values of a page where its decoder can start: byte `offset`, behind
 /// `values` values.
+///
+/// Where the page packs deltas, the place is a pack of them, and `offset` is where its block starts.
+/// Only such pages use the other fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ValuePosition {
     pub values: usize,
     pub offset: usize,
+    /// The number that the first delta of the pack adds to.
+    pub last: i64,
+    /// Where the next value starts, if the numbers are the lengths of the values.
+    pub bytes: usize,
 }
 
 impl DataPage<'_> {

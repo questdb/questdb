@@ -1244,7 +1244,8 @@ impl<'a> SimdRleStream<'a> {
         }
         *decoder = Decoder::new(rest, self.num_bits);
         self.run = SimdRleRun::Rle { value: 0, remaining: 0 };
-        self.run_start = ValuePosition { values, offset: self.payload_len - rest.len() };
+        self.run_start.values = values;
+        self.run_start.offset = self.payload_len - rest.len();
         self.run_values = 0;
         count
     }
@@ -2438,7 +2439,7 @@ mod tests {
     fn a_stream_does_not_resume_outside_its_payload() {
         let mut stream = SimdRleStream::new(&[3 << 1, 7], 5, 0, 32);
         let error = stream
-            .resume(ValuePosition { values: 9, offset: 3 })
+            .resume(ValuePosition { values: 9, offset: 3, ..Default::default() })
             .unwrap_err();
         assert!(
             error

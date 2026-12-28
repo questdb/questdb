@@ -46,6 +46,7 @@ use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
 use crate::parquet::error::{fmt_err, ParquetErrorExt, ParquetResult};
 use crate::parquet::qdb_metadata::QdbMetaCol;
 use crate::parquet_read::column_chunk::ColumnChunk;
+use crate::parquet_read::column_sink::rows::{push_nulls, Varchar, VarcharSlice};
 use crate::parquet_read::column_sink::var::fixup_varchar_slice_spill_pointers;
 use crate::parquet_read::decode::{
     copy_page, decode_dict_codes_page, decode_dict_codes_page_filtered, decode_page,
@@ -65,7 +66,6 @@ use crate::parquet_read::row_groups::{
 use crate::parquet_read::PageBufferPool;
 use crate::parquet_read::{ColumnChunkBuffers, DecodeContext};
 use crate::parquet_write::decimal::{DECIMAL128_NULL, DECIMAL16_NULL, DECIMAL256_NULL};
-use crate::parquet_write::varchar::{append_varchar_nulls, append_varchar_slice_nulls};
 
 /// A window points into a decompressed page of a query with a memory limit when this many such pages
 /// fit the limit, and copies its rows out of the page otherwise: they may wait for their consumer
@@ -2747,11 +2747,11 @@ fn try_fill_empty_filter_nulls(
     ];
     match col_type.tag() {
         ColumnTypeTag::VarcharSlice => {
-            append_varchar_slice_nulls(&mut bufs.aux_vec, count)?;
+            push_nulls(VarcharSlice { is_ascii: false }, bufs, count)?;
             Ok(true)
         }
         ColumnTypeTag::Varchar => {
-            append_varchar_nulls(&mut bufs.aux_vec, &bufs.data_vec, count)?;
+            push_nulls(Varchar, bufs, count)?;
             Ok(true)
         }
         ColumnTypeTag::Boolean | ColumnTypeTag::Byte => {

@@ -4,8 +4,9 @@ pub mod rle;
 mod tests;
 
 use crate::allocator::{AcVec, AllocFailure};
-use crate::parquet::error::{fmt_err, ParquetResult};
-use crate::parquet_read::decoders::MiniblockIterator;
+use crate::kernel::simd::Tier;
+use crate::parquet::error::{fmt_err, ParquetError, ParquetResult};
+use crate::parquet_read::decoders::{DeltaLengthValues, MiniblockIterator};
 use crate::parquet_read::page::ValuePosition;
 use parquet2::encoding::delta_bitpacked;
 
@@ -78,7 +79,17 @@ pub trait DataPageSlicer {
     }
     fn skip(&mut self, count: usize) -> ParquetResult<()>;
     fn count(&self) -> usize;
-    fn data_size(&self) -> usize;
+    /// How many bytes the values have that are left, about.
+    fn data_size(&mut self) -> ParquetResult<usize>;
+
+    /// Returns the unread tail of the buffer starting at the next value, together with the byte
+    /// length of that value (`len <= tail.len()`). Callers may read up to `tail.len()` bytes
+    /// starting at `tail.as_ptr()` for SIMD fast paths without violating slice provenance.
+    #[inline(always)]
+    fn next_tail(&mut self) -> ParquetResult<(&[u8], usize)> {
+        let value = self.next()?;
+        Ok((value, value.len()))
+    }
 
     /// See `Pushable::position`.
     fn position(&self, _read: usize) -> ValuePosition {
@@ -157,8 +168,8 @@ impl<const N: usize> DataPageSlicer for DataPageFixedSlicer<'_, N> {
         self.sliced_row_count
     }
 
-    fn data_size(&self) -> usize {
-        self.sliced_row_count * N
+    fn data_size(&mut self) -> ParquetResult<usize> {
+        Ok(self.sliced_row_count * N)
     }
 }
 
@@ -221,7 +232,7 @@ fn collect_checked_lengths<E>(
 /// Returns the byte length of a DELTA_BINARY_PACKED length stream, i.e. the
 /// offset at which the concatenated value bytes that follow it begin.
 ///
-/// The slicers must skip the WHOLE length stream to reach the data region.
+/// A DELTA_BYTE_ARRAY slicer must skip the WHOLE length stream to reach what follows it.
 /// Deriving the offset from `delta_bitpacked::Decoder::consumed_bytes()` after a
 /// `take(row_count)` is wrong for a partial range read (`row_count` below the
 /// page's value count): `take` stops before entering the later delta blocks, so
@@ -234,7 +245,7 @@ fn collect_checked_lengths<E>(
 /// caller later reads. The walk is bounded by the buffer size -- every block
 /// consumes at least its header bytes -- not by the attacker-controlled declared
 /// value count, so it cannot be amplified into an unbounded loop by a foreign
-/// page. This is the same primitive the VarcharSlice decoder uses to locate its
+/// page. This is the same primitive that [`DeltaLengthValues`] uses to locate its
 /// data region.
 ///
 /// `MiniblockIterator` enforces the parquet spec's stricter miniblock granularity
@@ -249,52 +260,21 @@ fn delta_stream_byte_len(data: &[u8]) -> ParquetResult<usize> {
     Ok(end as usize - data.as_ptr() as usize)
 }
 
+/// The values of a DELTA_LENGTH_BYTE_ARRAY page, see [`DeltaLengthValues`].
 pub struct DeltaLengthArraySlicer<'a> {
-    data: &'a [u8],
+    values: DeltaLengthValues<'a, { i32::MAX as u32 }>,
     sliced_row_count: usize,
-    index: usize,
-    lengths: Vec<i32>,
-    pos: usize,
 }
 
 impl DataPageSlicer for DeltaLengthArraySlicer<'_> {
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> ParquetResult<&[u8]> {
-        // Bounds-check the length index: an empty-buffer page (lengths is empty)
-        // or a page whose definition levels over-claim non-nulls would otherwise
-        // index out of bounds and panic, aborting the JVM on foreign input.
-        let len = self
-            .lengths
-            .get(self.index)
-            .copied()
-            .ok_or_else(|| fmt_err!(Layout, "not enough length values to iterate"))?
-            as usize;
-        // Bounds-check the slice: a length that exceeds the remaining values
-        // buffer (a corrupt/foreign page) must not index out of bounds and panic.
-        let res = self
-            .data
-            .get(self.pos..self.pos + len)
-            .ok_or_else(|| fmt_err!(Layout, "delta length exceeds values buffer"))?;
-        self.pos += len;
-        self.index += 1;
-        Ok(res)
+        self.values.next()
     }
 
     #[inline]
     fn next_into<S: ByteSink>(&mut self, dest: &mut S) -> ParquetResult<()> {
-        let len = self
-            .lengths
-            .get(self.index)
-            .copied()
-            .ok_or_else(|| fmt_err!(Layout, "not enough length values to iterate"))?
-            as usize;
-        let res = self
-            .data
-            .get(self.pos..self.pos + len)
-            .ok_or_else(|| fmt_err!(Layout, "delta length exceeds values buffer"))?;
-        self.pos += len;
-        self.index += 1;
-        dest.extend_from_slice(res)
+        dest.extend_from_slice(self.values.next()?)
     }
 
     #[inline]
@@ -307,73 +287,35 @@ impl DataPageSlicer for DeltaLengthArraySlicer<'_> {
 
     #[inline]
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
-        let skip_bytes: usize = self
-            .lengths
-            .get(self.index..self.index + count)
-            .ok_or_else(|| fmt_err!(Layout, "not enough length values to skip"))?
-            .iter()
-            .map(|&len| len as usize)
-            .sum();
-        self.pos += skip_bytes;
-        self.index += count;
-        Ok(())
+        self.values.skip(count)
     }
 
     fn count(&self) -> usize {
         self.sliced_row_count
     }
 
-    fn data_size(&self) -> usize {
-        self.data.len()
+    fn data_size(&mut self) -> ParquetResult<usize> {
+        self.values.data_size()
+    }
+
+    #[inline(always)]
+    fn next_tail(&mut self) -> ParquetResult<(&[u8], usize)> {
+        self.values.next_tail()
+    }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        self.values.position(read)
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.values.resume(at)
     }
 }
 
 impl<'a> DeltaLengthArraySlicer<'a> {
-    pub fn try_new(
-        data: &'a [u8],
-        row_count: usize,
-        sliced_row_count: usize,
-    ) -> ParquetResult<Self> {
-        if data.is_empty() {
-            // An all-null DELTA_LENGTH_BYTE_ARRAY page can arrive with an empty
-            // values buffer (no delta header) from a foreign encoder via
-            // read_parquet(). There are no lengths to decode; the page's
-            // definition levels drive push_null, so next() is never called.
-            // Constructing the vendored parquet2 delta decoder on an empty buffer
-            // instead divides block_size/num_mini_blocks = 0/0 and panics, which
-            // aborts the JVM across the JNI boundary, so short-circuit here. This
-            // mirrors MiniblockIterator::try_new's empty-buffer branch.
-            return Ok(Self {
-                data,
-                sliced_row_count,
-                index: 0,
-                lengths: Vec::new(),
-                pos: 0,
-            });
-        }
-        let mut decoder = delta_bitpacked::Decoder::try_new(data)?;
-        let lengths = collect_checked_lengths(decoder.by_ref(), row_count, "length")?;
-
-        // Locate the value bytes that follow the entire length stream. On a full
-        // read the decoder consumed every block, so its own byte count is exact
-        // and O(1) -- the same decoder that produced the lengths also reports
-        // where they end, with no separate structural walk. Only a partial range
-        // read needs delta_stream_byte_len: take(row_count) stopped before the
-        // later blocks, so consumed_bytes() would under-count the un-entered
-        // blocks and start the data slice inside the length stream. A 0 lower
-        // size_hint means the take exhausted the decoder (a full read).
-        let data_offset = if decoder.size_hint().0 == 0 {
-            decoder.consumed_bytes()
-        } else {
-            delta_stream_byte_len(data)?
-        };
-        Ok(Self {
-            data: &data[data_offset..],
-            sliced_row_count,
-            index: 0,
-            lengths,
-            pos: 0,
-        })
+    pub fn try_new(data: &'a [u8], sliced_row_count: usize) -> ParquetResult<Self> {
+        let values = DeltaLengthValues::try_new(data, Tier::detect())?;
+        Ok(Self { values, sliced_row_count })
     }
 }
 
@@ -450,8 +392,8 @@ impl<'a> DataPageSlicer for DeltaBytesArraySlicer<'a> {
         self.sliced_row_count
     }
 
-    fn data_size(&self) -> usize {
-        self.data.len()
+    fn data_size(&mut self) -> ParquetResult<usize> {
+        Ok(self.data.len())
     }
 }
 
@@ -523,40 +465,39 @@ pub struct PlainVarSlicer<'a> {
 }
 
 impl DataPageSlicer for PlainVarSlicer<'_> {
-    #[inline]
-    fn next(&mut self) -> ParquetResult<&[u8]> {
-        if self.pos + size_of::<u32>() > self.data.len() {
-            return Err(fmt_err!(Layout, "not enough data to read length prefix"));
+    #[inline(always)]
+    fn next_tail(&mut self) -> ParquetResult<(&[u8], usize)> {
+        if self.data.len() - self.pos < size_of::<u32>() {
+            return Err(no_length_prefix());
         }
-        // SAFETY: the check above guarantees self.pos + 4 <= self.data.len().
-        let len =
-            unsafe { ptr::read_unaligned(self.data.as_ptr().add(self.pos) as *const u32) } as usize;
-        self.pos += size_of::<u32>();
-        // Bounds-check the slice: an oversized length (a corrupt/foreign page)
-        // must not index out of bounds and panic.
-        let res = self
-            .data
-            .get(self.pos..self.pos + len)
-            .ok_or_else(|| fmt_err!(Layout, "plain length exceeds values buffer"))?;
-        self.pos += len;
-        Ok(res)
+        let from = self.pos + size_of::<u32>();
+        // SAFETY: the check above guarantees `self.pos + 4 <= self.data.len()`.
+        let len = unsafe {
+            self.data
+                .as_ptr()
+                .add(self.pos)
+                .cast::<u32>()
+                .read_unaligned()
+        } as usize;
+        // an oversized length (a corrupt/foreign page) must not index out of bounds or overflow
+        if len > self.data.len() - from {
+            return Err(value_past_the_page());
+        }
+        self.pos = from + len;
+        // SAFETY: `from + len <= self.data.len()`, so `from <= self.data.len()` and `len <= tail.len()`.
+        Ok((unsafe { self.data.get_unchecked(from..) }, len))
+    }
+
+    #[inline(always)]
+    fn next(&mut self) -> ParquetResult<&[u8]> {
+        let (tail, len) = self.next_tail()?;
+        // SAFETY: `next_tail` guarantees `len <= tail.len()`.
+        Ok(unsafe { tail.get_unchecked(..len) })
     }
 
     #[inline]
     fn next_into<S: ByteSink>(&mut self, dest: &mut S) -> ParquetResult<()> {
-        if self.pos + size_of::<u32>() > self.data.len() {
-            return Err(fmt_err!(Layout, "not enough data to read length prefix"));
-        }
-        // SAFETY: the check above guarantees self.pos + 4 <= self.data.len().
-        let len =
-            unsafe { ptr::read_unaligned(self.data.as_ptr().add(self.pos) as *const u32) } as usize;
-        self.pos += size_of::<u32>();
-        let res = self
-            .data
-            .get(self.pos..self.pos + len)
-            .ok_or_else(|| fmt_err!(Layout, "plain length exceeds values buffer"))?;
-        self.pos += len;
-        dest.extend_from_slice(res)
+        dest.extend_from_slice(self.next()?)
     }
 
     #[inline]
@@ -570,13 +511,22 @@ impl DataPageSlicer for PlainVarSlicer<'_> {
     #[inline]
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
         for _ in 0..count {
-            if self.pos + size_of::<u32>() > self.data.len() {
-                return Err(fmt_err!(Layout, "not enough data to read length prefix"));
+            if self.data.len() - self.pos < size_of::<u32>() {
+                return Err(no_length_prefix());
             }
-            // SAFETY: the check above guarantees self.pos + 4 <= self.data.len().
-            let len =
-                unsafe { ptr::read_unaligned(self.data.as_ptr().add(self.pos) as *const u32) };
-            self.pos += len as usize + size_of::<u32>();
+            let from = self.pos + size_of::<u32>();
+            // SAFETY: the check above guarantees `self.pos + 4 <= self.data.len()`.
+            let len = unsafe {
+                self.data
+                    .as_ptr()
+                    .add(self.pos)
+                    .cast::<u32>()
+                    .read_unaligned()
+            } as usize;
+            if len > self.data.len() - from {
+                return Err(value_past_the_page());
+            }
+            self.pos = from + len;
         }
         Ok(())
     }
@@ -587,18 +537,35 @@ impl DataPageSlicer for PlainVarSlicer<'_> {
     }
 
     #[inline]
-    fn data_size(&self) -> usize {
-        self.data.len()
+    fn data_size(&mut self) -> ParquetResult<usize> {
+        Ok(self.data.len().saturating_sub(self.pos))
     }
 
     fn position(&self, read: usize) -> ValuePosition {
-        ValuePosition { values: read, offset: self.pos }
+        ValuePosition {
+            values: read,
+            offset: self.pos,
+            ..Default::default()
+        }
     }
 
     fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        if at.offset > self.data.len() {
+            return Err(value_past_the_page());
+        }
         self.pos = at.offset;
         Ok(())
     }
+}
+
+#[cold]
+fn no_length_prefix() -> ParquetError {
+    fmt_err!(Layout, "not enough data to read length prefix")
+}
+
+#[cold]
+fn value_past_the_page() -> ParquetError {
+    fmt_err!(Layout, "plain length exceeds values buffer")
 }
 
 impl<'a> PlainVarSlicer<'a> {

@@ -27,6 +27,12 @@ impl ByteSink for TestSink {
     }
 }
 
+/// The first values of a DELTA_LENGTH_BYTE_ARRAY page.
+fn read_texts(data: &[u8], count: usize) -> ParquetResult<Vec<Vec<u8>>> {
+    let mut slicer = DeltaLengthArraySlicer::try_new(data, count)?;
+    (0..count).map(|_| Ok(slicer.next()?.to_vec())).collect()
+}
+
 #[test]
 fn test_delta_slicers_empty_buffer_construct_without_panic() {
     // An all-null DELTA varlen page can arrive with an empty values buffer (no
@@ -35,7 +41,7 @@ fn test_delta_slicers_empty_buffer_construct_without_panic() {
     // Without the empty-buffer guard the vendored parquet2 delta decoder divides
     // block_size/num_mini_blocks = 0/0 and panics, which aborts the JVM across the
     // JNI boundary (that panic would fail this test).
-    assert!(DeltaLengthArraySlicer::try_new(&[], 10, 10).is_ok());
+    assert!(DeltaLengthArraySlicer::try_new(&[], 10).is_ok());
     assert!(DeltaBytesArraySlicer::try_new(&[], 10, 10).is_ok());
 }
 
@@ -44,7 +50,7 @@ fn test_delta_slicers_empty_buffer_value_request_errors() {
     // If a value IS requested from an empty-buffer slicer (a corrupt page whose
     // definition levels claim a non-null), both slicers must return a clean error
     // rather than indexing out of bounds and aborting the JVM.
-    let mut length_slicer = DeltaLengthArraySlicer::try_new(&[], 10, 10).unwrap();
+    let mut length_slicer = DeltaLengthArraySlicer::try_new(&[], 10).unwrap();
     assert!(length_slicer.next().is_err());
     let mut bytes_slicer = DeltaBytesArraySlicer::try_new(&[], 10, 10).unwrap();
     assert!(bytes_slicer.next().is_err());
@@ -63,10 +69,10 @@ fn test_delta_length_array_slicer_oversized_length_errors() {
     );
     encoded.truncate(encoded.len() - 4);
 
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 1, 1).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 1).unwrap();
     assert!(slicer.next().is_err());
 
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 1, 1).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 1).unwrap();
     let mut sink = TestSink::new();
     assert!(slicer.next_into(&mut sink).is_err());
 }
@@ -93,7 +99,7 @@ fn test_delta_length_array_slicer_negative_length_errors() {
     // Hand-crafted DELTA_LENGTH header: block_size=128, mini_blocks=1, count=1,
     // first_value=zigzag(1)=-1. A negative byte length must be rejected at decode.
     let data = [128u8, 1, 1, 1, 1];
-    assert!(DeltaLengthArraySlicer::try_new(&data, 1, 1).is_err());
+    assert!(read_texts(&data, 1).is_err());
 }
 
 #[test]
@@ -102,7 +108,11 @@ fn test_delta_length_array_slicer_out_of_range_length_errors() {
     // zigzag(2^31) = 2^32 -> uleb128 [0x80, 0x80, 0x80, 0x80, 0x10]. A length that
     // does not fit i32 must be rejected at decode rather than wrapping.
     let data = [128u8, 1, 1, 1, 0x80, 0x80, 0x80, 0x80, 0x10];
-    assert!(DeltaLengthArraySlicer::try_new(&data, 1, 1).is_err());
+    assert!(read_texts(&data, 1).is_err());
+
+    // first_value = 2^32 (zigzag = 2^33) would wrap to 0u32 if cast directly.
+    let data_2_32 = [128u8, 1, 1, 1, 0x80, 0x80, 0x80, 0x80, 0x20];
+    assert!(read_texts(&data_2_32, 1).is_err());
 }
 
 #[test]
@@ -162,6 +172,18 @@ fn test_plain_var_slicer_oversized_length_errors() {
     let mut slicer = PlainVarSlicer::new(&data, 1);
     let mut sink = TestSink::new();
     assert!(slicer.next_into(&mut sink).is_err());
+
+    let mut slicer = PlainVarSlicer::new(&data, 1);
+    assert!(slicer.skip(1).is_err());
+
+    let mut slicer = PlainVarSlicer::new(&data, 1);
+    assert!(slicer
+        .resume(ValuePosition {
+            values: 1,
+            offset: data.len() + 1,
+            ..Default::default()
+        })
+        .is_err());
 }
 
 #[test]
@@ -340,7 +362,7 @@ fn test_delta_length_array_slicer_next_into() {
         &mut encoded,
     );
 
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 4, 4).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 4).unwrap();
 
     for expected in &strings {
         let mut sink = TestSink::new();
@@ -357,7 +379,7 @@ fn test_delta_length_array_slicer_next_slice_into() {
         strings.iter().map(|s| s.as_bytes()),
         &mut encoded,
     );
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 4, 4).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 4).unwrap();
 
     let mut sink = TestSink::new();
     slicer.next_slice_into(2, &mut sink).unwrap();
@@ -377,7 +399,7 @@ fn test_delta_length_array_slicer_skip() {
         &mut encoded,
     );
 
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 5, 5).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 5).unwrap();
     slicer.skip(2).unwrap();
     let mut sink = TestSink::new();
     slicer.next_into(&mut sink).unwrap();
@@ -404,7 +426,7 @@ fn test_delta_length_array_slicer_partial_row_count_skip() {
         &mut encoded,
     );
 
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 10, 10).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 10).unwrap();
     slicer.skip(7).unwrap();
     assert_eq!(slicer.next().unwrap(), strings[7].as_bytes());
     assert_eq!(slicer.next().unwrap(), strings[8].as_bytes());
@@ -429,7 +451,7 @@ fn test_delta_length_array_slicer_partial_truncated_tail_block_errors() {
     let lengths_end = decoder.consumed_bytes();
     encoded.truncate(lengths_end - 10);
 
-    assert!(DeltaLengthArraySlicer::try_new(&encoded, 5, 5).is_err());
+    assert!(read_texts(&encoded, 5).is_err());
 }
 
 #[test]
@@ -489,7 +511,7 @@ fn test_delta_slicers_zero_row_count_construct_and_count() {
         length_strings.iter().map(|s| s.as_bytes()),
         &mut length_encoded,
     );
-    let length_slicer = DeltaLengthArraySlicer::try_new(&length_encoded, 0, 0).unwrap();
+    let length_slicer = DeltaLengthArraySlicer::try_new(&length_encoded, 0).unwrap();
     assert_eq!(length_slicer.count(), 0);
 
     let bytes_strings: Vec<&[u8]> = vec![b"alpha", b"alpine", b"beta"];
@@ -533,7 +555,7 @@ fn test_delta_length_array_slicer_partial_range_constant_len() {
         &mut encoded,
     );
 
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 100, 100).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 100).unwrap();
     for expected in strings.iter().take(100) {
         assert_eq!(slicer.next().unwrap(), expected.as_bytes());
     }
@@ -552,7 +574,7 @@ fn test_delta_length_array_slicer_partial_range_varying_len() {
         &mut encoded,
     );
 
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 130, 130).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 130).unwrap();
     for expected in strings.iter().take(130) {
         assert_eq!(slicer.next().unwrap(), expected.as_bytes());
     }
@@ -597,7 +619,7 @@ fn test_delta_length_array_slicer_partial_range_multi_miniblock() {
     // shift is visible.
     data.extend_from_slice(b"ABCDEFGHIJ");
 
-    let mut slicer = DeltaLengthArraySlicer::try_new(&data, 5, 5).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&data, 5).unwrap();
     assert_eq!(slicer.next().unwrap(), &b""[..]); // length 0
     assert_eq!(slicer.next().unwrap(), &b"A"[..]); // length 1: [0..1]
     assert_eq!(slicer.next().unwrap(), &b"BC"[..]); // length 2: [1..3]
@@ -621,7 +643,7 @@ fn test_delta_length_array_slicer_full_range_multi_block() {
         &mut encoded,
     );
 
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 300, 300).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 300).unwrap();
     for expected in &strings {
         assert_eq!(slicer.next().unwrap(), expected.as_bytes());
     }
@@ -851,21 +873,21 @@ fn test_delta_length_slicer_block_size_not_mult_128_errors() {
     // block_size=1 (not a multiple of 128): foreign/corrupt header. Must return a
     // clean error rather than panicking in parquet2 (decoder.rs:141) and aborting
     // the JVM over JNI.
-    assert!(DeltaLengthArraySlicer::try_new(&[1, 1, 1, 0], 1, 1).is_err());
+    assert!(DeltaLengthArraySlicer::try_new(&[1, 1, 1, 0], 1).is_err());
 }
 
 #[test]
 fn test_delta_length_slicer_vpmb_not_mult_8_errors() {
     // block_size=128, mini_blocks=3 -> values_per_mini_block=42 (not a multiple of
     // 8): parquet2 decoder.rs:156. Must error, not panic.
-    assert!(DeltaLengthArraySlicer::try_new(&[128, 1, 3, 1, 0], 1, 1).is_err());
+    assert!(DeltaLengthArraySlicer::try_new(&[128, 1, 3, 1, 0], 1).is_err());
 }
 
 #[test]
 fn test_delta_length_slicer_zero_miniblocks_errors() {
     // block_size=0 (passes %128), mini_blocks=0 -> 0/0 divide at parquet2
     // decoder.rs:155. Must error, not panic.
-    assert!(DeltaLengthArraySlicer::try_new(&[0, 0, 1, 0], 1, 1).is_err());
+    assert!(DeltaLengthArraySlicer::try_new(&[0, 0, 1, 0], 1).is_err());
 }
 
 #[test]
@@ -915,12 +937,12 @@ fn delta_oversized_block_size_page() -> Vec<u8> {
 
 #[test]
 fn test_delta_length_slicer_miniblock_bitwidth_over_64_errors() {
-    assert!(DeltaLengthArraySlicer::try_new(&delta_bitwidth_over_64_page(), 2, 2).is_err());
+    assert!(read_texts(&delta_bitwidth_over_64_page(), 2).is_err());
 }
 
 #[test]
 fn test_delta_length_slicer_oversized_block_size_errors() {
-    assert!(DeltaLengthArraySlicer::try_new(&delta_oversized_block_size_page(), 2, 2).is_err());
+    assert!(read_texts(&delta_oversized_block_size_page(), 2).is_err());
 }
 
 #[test]
@@ -949,40 +971,39 @@ fn test_delta_bytes_slicer_suffix_bitwidth_over_64_errors() {
 
 #[test]
 fn test_delta_length_array_slicer_skip_beyond_lengths_errors() {
-    // skip() must reject a count that runs past the decoded lengths via its
-    // .get(index..index + count) bound, rather than panicking on the slice.
+    // skip() must reject a count that runs past the last value of the page, rather than pass over
+    // what the last pack of lengths holds behind it.
     let strings = ["aa", "bb"];
     let mut encoded = Vec::new();
     parquet2::encoding::delta_length_byte_array::encode(
         strings.iter().map(|s| s.as_bytes()),
         &mut encoded,
     );
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 2, 2).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 2).unwrap();
     let err = slicer.skip(3).unwrap_err();
     assert!(
-        format!("{err}").contains("not enough length values to skip"),
+        format!("{err}").contains("not enough values to iterate"),
         "got: {err}"
     );
 }
 
 #[test]
 fn test_delta_length_array_slicer_next_into_beyond_lengths_errors() {
-    // next_into()'s length-index bound must reject a request past the decoded
-    // lengths rather than indexing out of bounds. (next() covers this via the
-    // empty-buffer test; next_into has its own duplicate bound.)
+    // next_into() must reject a request past the last value of the page: the last pack of lengths
+    // goes on behind it, here with a length of 2 and no bytes.
     let strings = ["aa", "bb"];
     let mut encoded = Vec::new();
     parquet2::encoding::delta_length_byte_array::encode(
         strings.iter().map(|s| s.as_bytes()),
         &mut encoded,
     );
-    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 2, 2).unwrap();
+    let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, 2).unwrap();
     let mut sink = TestSink::new();
     slicer.next_into(&mut sink).unwrap(); // "aa"
     slicer.next_into(&mut sink).unwrap(); // "bb"
     let err = slicer.next_into(&mut sink).unwrap_err();
     assert!(
-        format!("{err}").contains("not enough length values to iterate"),
+        format!("{err}").contains("not enough values to iterate"),
         "got: {err}"
     );
 }
@@ -1082,7 +1103,7 @@ fn test_delta_length_array_slicer_partial_window() {
     );
 
     for row_count in [1, 7, 33, 130, 1000] {
-        let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, row_count, row_count).unwrap();
+        let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, row_count).unwrap();
         for s in strings.iter().take(row_count) {
             assert_eq!(slicer.next().unwrap(), s.as_bytes());
         }
@@ -1125,8 +1146,7 @@ fn test_delta_length_array_slicer_window_with_row_lo() {
     );
 
     for (row_lo, row_hi) in [(130usize, 200usize), (1, 1000), (500, 700)] {
-        let mut slicer =
-            DeltaLengthArraySlicer::try_new(&encoded, row_hi, row_hi - row_lo).unwrap();
+        let mut slicer = DeltaLengthArraySlicer::try_new(&encoded, row_hi - row_lo).unwrap();
         slicer.skip(row_lo).unwrap();
         for s in strings.iter().take(row_hi).skip(row_lo) {
             assert_eq!(slicer.next().unwrap(), s.as_bytes());

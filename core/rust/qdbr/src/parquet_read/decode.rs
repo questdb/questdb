@@ -3,10 +3,10 @@ use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
 use crate::parquet_read::array_levels::LevelRuns;
-use crate::parquet_read::column_sink::var::{
-    BinaryColumnSink, RawArrayColumnSink, StringColumnSink, VarcharColumnSink,
-    VarcharSliceColumnSink, VarcharSliceSpillSink,
+use crate::parquet_read::column_sink::rows::{
+    Binary, RawArray, SpilledVarcharSlice, Utf16, Varchar, VarcharSlice,
 };
+use crate::parquet_read::column_sink::var::VarColumnSink;
 use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
 use crate::parquet_read::decode::decimal::{
     decode_byte_array_decimal_dict_mode, decode_byte_array_decimal_mode,
@@ -1920,24 +1920,23 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
         | ColumnTypeTag::VarcharSlice
         | ColumnTypeTag::Symbol => {
             let encoding = page.encoding();
+            let is_ascii = col_info.ascii.unwrap_or(false);
             match (encoding, dict, column_type.tag()) {
                 (Encoding::DeltaLengthByteArray, _, ColumnTypeTag::String) => {
-                    let mut slicer =
-                        DeltaLengthArraySlicer::try_new(values_buffer, row_hi, row_count)?;
+                    let mut slicer = DeltaLengthArraySlicer::try_new(values_buffer, row_count)?;
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut StringColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, Utf16),
                     )?;
                     Ok(true)
                 }
                 (Encoding::DeltaLengthByteArray, _, ColumnTypeTag::Varchar) => {
-                    let mut slicer =
-                        DeltaLengthArraySlicer::try_new(values_buffer, row_hi, row_count)?;
+                    let mut slicer = DeltaLengthArraySlicer::try_new(values_buffer, row_count)?;
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut VarcharColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, Varchar),
                     )?;
                     Ok(true)
                 }
@@ -1956,7 +1955,7 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut VarcharColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, Varchar),
                     )?;
                     Ok(true)
                 }
@@ -1981,7 +1980,7 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut StringColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, Utf16),
                     )?;
                     Ok(true)
                 }
@@ -1990,7 +1989,7 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut StringColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, Utf16),
                     )?;
                     Ok(true)
                 }
@@ -1999,7 +1998,7 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut VarcharColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, Varchar),
                     )?;
                     Ok(true)
                 }
@@ -2009,7 +2008,7 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut VarcharColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, Varchar),
                     )?;
                     Ok(true)
                 }
@@ -2017,11 +2016,7 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut DeltaLAVarcharSliceDecoder::try_new(
-                            values_buffer,
-                            bufs,
-                            col_info.ascii.unwrap_or(false),
-                        )?,
+                        &mut DeltaLAVarcharSliceDecoder::try_new(values_buffer, bufs, is_ascii)?,
                     )?;
                     Ok(true)
                 }
@@ -2037,7 +2032,7 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                             values_buffer,
                             dict_page,
                             bufs,
-                            col_info.ascii.unwrap_or(false),
+                            is_ascii,
                         )?,
                     )?;
                     Ok(true)
@@ -2047,24 +2042,21 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut VarcharSliceColumnSink::new(
-                            &mut slicer,
-                            bufs,
-                            col_info.ascii.unwrap_or(false),
-                        ),
+                        &mut VarColumnSink::new(&mut slicer, bufs, VarcharSlice { is_ascii }),
                     )?;
                     Ok(true)
                 }
                 (Encoding::DeltaByteArray, _, ColumnTypeTag::VarcharSlice) => {
                     let mut slicer =
                         DeltaBytesArraySlicer::try_new(values_buffer, row_hi, row_count)?;
-                    let mut spill_sink = VarcharSliceSpillSink::new(
-                        &mut slicer,
-                        bufs,
-                        col_info.ascii.unwrap_or(false),
-                    );
-                    decode_page0_mode::<_, FILTERED, FILL_NULLS>(page, mode, &mut spill_sink)?;
-                    // fixup_pointers deferred to end-of-chunk (see decode_column_chunk)
+                    let layout = SpilledVarcharSlice(VarcharSlice { is_ascii });
+                    decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                        page,
+                        mode,
+                        &mut VarColumnSink::new(&mut slicer, bufs, layout),
+                    )?;
+                    // the end of the chunk turns the places into addresses, see
+                    // `fixup_varchar_slice_spill_pointers`
                     Ok(true)
                 }
                 (Encoding::RleDictionary, Some(dict_page), ColumnTypeTag::Symbol) => {
@@ -2099,17 +2091,16 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut BinaryColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, Binary),
                     )?;
                     Ok(true)
                 }
                 (Encoding::DeltaLengthByteArray, _, ColumnTypeTag::Binary) => {
-                    let mut slicer =
-                        DeltaLengthArraySlicer::try_new(values_buffer, row_hi, row_count)?;
+                    let mut slicer = DeltaLengthArraySlicer::try_new(values_buffer, row_count)?;
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut BinaryColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, Binary),
                     )?;
                     Ok(true)
                 }
@@ -2128,7 +2119,7 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut BinaryColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, Binary),
                     )?;
                     Ok(true)
                 }
@@ -2138,17 +2129,16 @@ fn decode_byte_array_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut RawArrayColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, RawArray),
                     )?;
                     Ok(true)
                 }
                 (Encoding::DeltaLengthByteArray, _, ColumnTypeTag::Array) => {
-                    let mut slicer =
-                        DeltaLengthArraySlicer::try_new(values_buffer, row_hi, row_count)?;
+                    let mut slicer = DeltaLengthArraySlicer::try_new(values_buffer, row_count)?;
                     decode_page0_mode::<_, FILTERED, FILL_NULLS>(
                         page,
                         mode,
-                        &mut RawArrayColumnSink::new(&mut slicer, bufs),
+                        &mut VarColumnSink::new(&mut slicer, bufs, RawArray),
                     )?;
                     Ok(true)
                 }
@@ -2789,9 +2779,9 @@ pub(super) fn decode_page0<T: Pushable>(
     row_hi: usize,
     sink: &mut T,
 ) -> ParquetResult<()> {
-    sink.reserve(row_hi - row_lo)?;
     let start = page.start(row_lo);
     sink.resume(start.values)?;
+    sink.reserve(row_hi - row_lo)?;
     // the values that the sink is behind
     let mut read = start.values.values;
     let Some(levels) = definition_levels(page)? else {
@@ -3451,10 +3441,10 @@ fn pack_page_rows<T: Pushable>(
     if sign < 0 || first < first_row || last >= page_end {
         check_rows(rows, first_row, page_end)?;
     }
-    sink.reserve(rows.len())?;
     let row_hi = (last - first_row) as usize + 1;
     let start = page.start((first - first_row) as usize);
     sink.resume(start.values)?;
+    sink.reserve(rows.len())?;
     // the values that the sink is behind
     let mut read = start.values.values;
     let Some(levels) = definition_levels(page)? else {
@@ -4003,6 +3993,8 @@ mod tests {
     use crate::parquet::error::{ParquetErrorReason, ParquetResult};
     use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
     use crate::parquet::tests::ColumnTypeTagExt;
+    use crate::parquet_read::column_sink::rows::tests::Reference;
+    use crate::parquet_read::column_sink::rows::Varchar;
     use crate::parquet_read::page::{DataPage, DictPage, PagePosition};
     use crate::parquet_read::room_tests::values;
     use crate::parquet_read::{
@@ -4014,7 +4006,6 @@ mod tests {
     };
     use crate::parquet_write::file::ParquetWriter;
     use crate::parquet_write::schema::{Column, Partition};
-    use crate::parquet_write::varchar::{append_varchar, append_varchar_null};
     use arrow::datatypes::ToByteSlice;
     use parquet2::compression::{compress, Compression, CompressionOptions};
     use parquet2::encoding::hybrid_rle::encode_u32;
@@ -5062,17 +5053,16 @@ mod tests {
                 .unwrap();
 
             let str_value = &str_values[i % distinct_values];
-            append_varchar(
+            Varchar.append(
                 &mut expected_aux_buff,
                 &mut expected_data_buff,
-                str_value.as_bytes(),
-            )
-            .unwrap();
+                Some(str_value.as_bytes()),
+            );
             i += 1;
 
             if i < row_count {
                 symbol_data_buff.extend_from_slice(&null_sym_value).unwrap();
-                append_varchar_null(&mut expected_aux_buff, &expected_data_buff).unwrap();
+                Varchar.append(&mut expected_aux_buff, &mut expected_data_buff, None);
                 i += 1;
             }
         }
@@ -5127,11 +5117,11 @@ mod tests {
         let mut i = 0;
         while i < row_count {
             let str_value = &str_values[i % distinct_values];
-            append_varchar(&mut aux_buff, &mut data_buff, str_value.as_bytes()).unwrap();
+            Varchar.append(&mut aux_buff, &mut data_buff, Some(str_value.as_bytes()));
             i += 1;
 
             if i < row_count {
-                append_varchar_null(&mut aux_buff, &data_buff).unwrap();
+                Varchar.append(&mut aux_buff, &mut data_buff, None);
                 i += 1;
             }
         }
@@ -6247,7 +6237,7 @@ mod tests {
         let err = decode_page(&page, None, &mut bufs, col_info, 0, n, None)
             .expect_err("a non-null claim over an empty values buffer must be a decode error");
         assert!(
-            err.to_string().contains("not enough length values"),
+            err.to_string().contains("not enough values to iterate"),
             "unexpected error: {err}"
         );
     }
@@ -8526,6 +8516,70 @@ mod tests {
         Dict(usize),
         /// As `Dict`, and decoded to the indexes.
         Codes(usize),
+        /// Numbers, or the lengths of texts, as deltas in blocks of so many miniblocks of so many
+        /// values.
+        Delta(usize, usize),
+    }
+
+    /// Appends numbers as deltas, see [`Stored::Delta`]. Returns the bytes that a decode which starts
+    /// behind some of the values does not need, each with how many values these are.
+    fn push_deltas(
+        rng: &mut StdRng,
+        buffer: &mut Vec<u8>,
+        (miniblocks, size): (usize, usize),
+        numbers: &[i64],
+    ) -> Vec<(Range<usize>, usize)> {
+        fn push_varint(buffer: &mut Vec<u8>, value: u64) {
+            let mut varint = [0; 10];
+            let len = uleb128::encode(value, &mut varint);
+            buffer.extend_from_slice(&varint[..len]);
+        }
+        let zigzag = |value: i64| ((value << 1) ^ (value >> 63)) as u64;
+        push_varint(buffer, (miniblocks * size) as u64);
+        push_varint(buffer, miniblocks as u64);
+        push_varint(buffer, numbers.len() as u64);
+        push_varint(buffer, zigzag(numbers.first().copied().unwrap_or(0)));
+        let mut reads = Vec::new();
+        let deltas: Vec<i64> = numbers
+            .array_windows()
+            .map(|[a, b]| b.wrapping_sub(*a))
+            .collect();
+        for (block, deltas) in deltas.chunks(miniblocks * size).enumerate() {
+            let start = buffer.len();
+            let min = *deltas.iter().min().unwrap();
+            push_varint(buffer, zigzag(min));
+            let widths = buffer.len();
+            // the widths of miniblocks without a value may be anything
+            buffer.extend((0..miniblocks).map(|_| rng.random_range(0..64)));
+            let before = 1 + block * miniblocks * size;
+            if block > 0 {
+                // that of the first block is read with the header of the page
+                reads.push((start..buffer.len(), before + miniblocks * size));
+            }
+            for (at, deltas) in deltas.chunks(size).enumerate() {
+                let bits = |delta: i64| 64 - (delta.wrapping_sub(min) as u64).leading_zeros();
+                let width = deltas.iter().copied().map(bits).max().unwrap() as usize;
+                buffer[widths + at] = width as u8;
+                let body = buffer.len();
+                buffer.resize(body + size * width / 8, 0);
+                for (i, delta) in deltas.iter().enumerate() {
+                    let delta = delta.wrapping_sub(min) as u64;
+                    for bit in (0..width).filter(|bit| delta >> bit & 1 == 1) {
+                        let bit = i * width + bit;
+                        buffer[body + bit / 8] |= 1 << (bit % 8);
+                    }
+                }
+                let packs = (0..size / 32).map(|pack| {
+                    let first = body + pack * 4 * width;
+                    (
+                        first..first + 4 * width,
+                        before + at * size + 32 * (pack + 1),
+                    )
+                });
+                reads.extend(packs);
+            }
+        }
+        reads
     }
 
     /// A page whose runs the test lays out, so that it knows which bytes a window is done with.
@@ -8596,7 +8650,10 @@ mod tests {
                 .collect();
 
             let value = |number: usize| match tag {
-                ColumnTypeTag::Long => (number as i64 * 1_000_003).to_le_bytes().to_vec(),
+                // they do not ascend, and are not equally far apart
+                ColumnTypeTag::Long => ((number as i64 * 1_000_003) ^ (number as i64 % 5) << 33)
+                    .to_le_bytes()
+                    .to_vec(),
                 _ => format!("value-{number:09}-{}", "x".repeat(number % 13)).into_bytes(),
             };
             let encode = |values: &[Vec<u8>]| match tag {
@@ -8644,6 +8701,22 @@ mod tests {
                     };
                     (Some(dict), values)
                 }
+                Stored::Delta(miniblocks, size) => {
+                    let values: Vec<_> = (0..count).map(value).collect();
+                    let is_long = tag == ColumnTypeTag::Long;
+                    let number = |value: &Vec<u8>| match is_long {
+                        true => i64::from_le_bytes(value[..].try_into().unwrap()),
+                        false => value.len() as i64,
+                    };
+                    let numbers: Vec<_> = values.iter().map(number).collect();
+                    reads = push_deltas(rng, &mut buffer, (miniblocks, size), &numbers);
+                    for (i, text) in values.iter().enumerate().filter(|_| !is_long) {
+                        let start = buffer.len();
+                        buffer.extend_from_slice(text);
+                        reads.push((start..buffer.len(), i + 1));
+                    }
+                    (None, values)
+                }
             };
             // these decoders go over the runs from the first one on
             let is_sliced = matches!(stored, Stored::Dict(_))
@@ -8661,7 +8734,9 @@ mod tests {
             };
             let encoding = match stored {
                 Stored::Plain => Encoding::Plain,
-                _ => Encoding::RleDictionary,
+                Stored::Delta(..) if tag == ColumnTypeTag::Long => Encoding::DeltaBinaryPacked,
+                Stored::Delta(..) => Encoding::DeltaLengthByteArray,
+                Stored::Dict(_) | Stored::Codes(_) => Encoding::RleDictionary,
             };
             let mut page = make_required_page(primitive_type, encoding, buffer, rows.len());
             if is_optional {
@@ -8779,6 +8854,13 @@ mod tests {
         cases
             .extend([Varchar, VarcharSlice, String, Binary, Array].map(|tag| (tag, Stored::Plain)));
         cases.extend([Varchar, String, Binary].map(|tag| (tag, Stored::Dict(9))));
+        // as QuestDB, parquet-java and DuckDB write them, and a block of two packs a miniblock
+        for blocks in [(1, 128), (4, 32), (8, 256), (2, 64)] {
+            cases.extend(
+                [Long, Varchar, VarcharSlice, String, Binary, Array]
+                    .map(|tag| (tag, Stored::Delta(blocks.0, blocks.1))),
+            );
+        }
         for width in [0, 1, 3, 8, 9, 16, 17, 32] {
             cases.push((Long, Stored::Dict(width)));
             cases.push((VarcharSlice, Stored::Dict(width)));

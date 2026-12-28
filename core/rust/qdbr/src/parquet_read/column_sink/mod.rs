@@ -2,6 +2,7 @@ use crate::parquet::error::ParquetResult;
 use crate::parquet_read::decode::rows_at;
 use crate::parquet_read::page::ValuePosition;
 
+pub mod rows;
 pub mod var;
 
 /// Rows some of which have a value: those whose bits are set in `bits`, from bit `offset` on.

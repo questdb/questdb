@@ -127,8 +127,8 @@ impl<T: VarDictDecoder> DataPageSlicer for RleDictionarySlicer<'_, T> {
         self.inner.count()
     }
 
-    fn data_size(&self) -> usize {
-        (self.inner.sliced_row_count as f32 * self.dict.avg_key_len()) as usize
+    fn data_size(&mut self) -> ParquetResult<usize> {
+        Ok((self.inner.sliced_row_count as f32 * self.dict.avg_key_len()) as usize)
     }
 }
 
