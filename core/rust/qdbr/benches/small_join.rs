@@ -58,6 +58,7 @@ fn count(bytes: usize) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn instructions() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     // SAFETY: the call fills a `rusage_info_v4`, of which zeros are a value too.
@@ -69,6 +70,11 @@ fn instructions() -> u64 {
         );
         usage.assume_init().ri_instructions
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn instructions() -> u64 {
+    0
 }
 // SAFETY: forwards to the allocator of the system.
 unsafe impl GlobalAlloc for Counting {

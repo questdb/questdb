@@ -662,6 +662,8 @@ fn run_lt_long<const NEGATED: bool>(cx: &Cx, args: &Args, out: &mut Vector) -> K
             );
         }
         Isa::Sse2 => {}
+        #[cfg(test)]
+        Isa::Scalar => {}
     }
     run_map2::<i64, i64, u8, _, _, true>(
         cx,
