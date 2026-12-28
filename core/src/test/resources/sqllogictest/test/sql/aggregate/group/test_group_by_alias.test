@@ -15,10 +15,11 @@ statement ok
 INSERT INTO integers VALUES (1), (2), (3), (NULL)
 
 # use alias in HAVING clause
-# QuestDB differs from DuckDB: like PostgreSQL, it reads the columns of the source in HAVING, not the aliases
-# of the SELECT list
-statement error Invalid column: k
+# CONTROVERSIAL: this query DOES NOT work in PostgreSQL
+query IR
 SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY k HAVING k>0;
+----
+1	4
 
 # this is identical to this query
 # CONTROVERSIAL: this query does not work in MonetDB
@@ -34,8 +35,16 @@ SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY 1 HAVING i%
 1	4
 
 # constant out of range
-statement error GROUP BY position 42 is not in select list
+statement error
 SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY 42 HAVING i%2>0;
+----
+db error: ERROR: GROUP BY position 42 is not in select list
+
+# a column that is neither grouped nor aggregated
+statement error
+SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY k HAVING i>0;
+----
+db error: ERROR: column must appear in GROUP BY clause or aggregate function
 
 # QuestDB also rejects this
 # entry in GROUP BY should refer to base column

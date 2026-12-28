@@ -215,8 +215,8 @@ public class HavingTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute(DDL);
             execute(ROWS);
-            assertExceptionNoLeakCheck("SELECT ts, sum(v) s FROM t SAMPLE BY 1d FILL(NULL) HAVING sum(v) > 1", 51, "HAVING cannot be used with SAMPLE BY FILL");
-            assertExceptionNoLeakCheck("SELECT ts, sum(v) s FROM t SAMPLE BY 1d FILL(LINEAR) HAVING sum(v) > 1", 53, "HAVING cannot be used with SAMPLE BY FILL");
+            assertExceptionNoLeakCheck("SELECT ts, sum(v) s FROM t SAMPLE BY 1d FILL(NULL) HAVING sum(v) > 1", 51, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
+            assertExceptionNoLeakCheck("SELECT ts, sum(v) s FROM t SAMPLE BY 1d FILL(LINEAR) HAVING sum(v) > 1", 53, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
         });
     }
 
@@ -226,7 +226,7 @@ public class HavingTest extends AbstractCairoTest {
             execute(DDL);
             execute(ROWS);
             // an unquoted HAVING starts the clause, so it no longer reads as a table alias
-            assertExceptionNoLeakCheck("SELECT k FROM t having", 22, "Expression expected");
+            assertExceptionNoLeakCheck("SELECT k FROM t having", 16, "empty having clause");
             assertQuery("SELECT \"having\".k FROM t \"having\" WHERE v = 10")
                     .noLeakCheck()
                     .returns("""
@@ -298,13 +298,28 @@ public class HavingTest extends AbstractCairoTest {
             assertExceptionNoLeakCheck("SELECT k, sum(v) FROM t GROUP BY k HAVING v > 1", 42, "column must appear in GROUP BY clause or aggregate function");
             assertExceptionNoLeakCheck("SELECT k, sum(v) FROM t GROUP BY k HAVING sum(v)", 42, "boolean expression expected");
             assertExceptionNoLeakCheck("SELECT k, sum(v) FROM t GROUP BY k HAVING NULL", 42, "boolean expression expected");
-            // HAVING reads the columns of the source, as in PostgreSQL, not the aliases of the SELECT list
-            assertExceptionNoLeakCheck("SELECT k, sum(v) total FROM t GROUP BY k HAVING total > 5", 48, "Invalid column: total");
-            assertExceptionNoLeakCheck("SELECT k, sum(v) s FROM t GROUP BY k HAVING s > 5", 44, "column must appear in GROUP BY clause or aggregate function");
+            // HAVING reads aliases of the SELECT list when the name is not a grouping key
+            assertQuery("SELECT k, sum(v) total FROM t GROUP BY k HAVING total > 5 ORDER BY k NULLS FIRST")
+                    .noLeakCheck()
+                    .returns("""
+                            k\ttotal
+                            \t7
+                            b\t10
+                            c\t11
+                            """);
+            assertQuery("SELECT k, sum(v) s FROM t GROUP BY k HAVING s > 5 ORDER BY k NULLS FIRST")
+                    .noLeakCheck()
+                    .returns("""
+                            k\ts
+                            \t7
+                            b\t10
+                            c\t11
+                            """);
             assertExceptionNoLeakCheck("SELECT count() FROM t HAVING k = 'a'", 29, "column must appear in GROUP BY clause or aggregate function");
-            assertExceptionNoLeakCheck("SELECT k FROM t GROUP BY k HAVING", 33, "Expression expected");
-            assertExceptionNoLeakCheck("SELECT k FROM t GROUP BY k HAVING count() > 1 HAVING count() > 2", 46, "unexpected token [HAVING]");
-            assertExceptionNoLeakCheck("SELECT k FROM t HAVING count() > 1 GROUP BY k", 35, "unexpected token [GROUP]");
+            assertExceptionNoLeakCheck("SELECT k FROM t GROUP BY k HAVING", 27, "empty having clause");
+            assertExceptionNoLeakCheck("SELECT k FROM t GROUP BY k HAVING count() > 1 HAVING count() > 2", 46, "duplicate HAVING clause");
+            assertExceptionNoLeakCheck("SELECT k FROM t HAVING count() > 1 GROUP BY k", 35,
+                    "unexpected token [GROUP] - HAVING must be placed after the WHERE, LATEST ON, PIVOT, SAMPLE BY and GROUP BY clauses");
         });
     }
 
@@ -336,7 +351,7 @@ public class HavingTest extends AbstractCairoTest {
                           0 - filter: s > 5
                           1 - keys: [k]
                               values: [sum(v) AS s]
-                          2 - filter: k <> 'c'
+                          2 - filter: k != 'c'
                         """)
                 .assertsPlan("""
                         Filter filter: 5<s

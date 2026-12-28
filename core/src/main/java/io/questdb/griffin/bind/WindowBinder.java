@@ -1469,7 +1469,7 @@ final class WindowBinder implements Mutable {
     }
 
     boolean isAggregationFree(QueryModel model, QueryModel source) {
-        if (hasBlockGrouping(model, source)) {
+        if (hasBlockGrouping(model, source) || ctx.hasAggregate(groupingBlock(model, source).getHavingClause())) {
             return false;
         }
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
@@ -1672,6 +1672,7 @@ final class WindowBinder implements Mutable {
     void validateWindowClauses(QueryModel model) throws SqlException {
         validateWindowClause(model.getWhereClause(), "WHERE");
         validateWindowClause(model.getJoinCriteria(), "JOIN ON");
+        validateWindowClause(model.getHavingClause(), "HAVING");
     }
 
     void validateWindowOrder(QueryModel model, QueryModel source) throws SqlException {

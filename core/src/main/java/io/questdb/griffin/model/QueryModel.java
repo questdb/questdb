@@ -153,12 +153,11 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     private boolean explicitTimestamp;
     private boolean isCommaJoin;
     private int groupByPosition;
-    // the HAVING condition of the query block, on the model that holds its GROUP BY, null for none
-    private ExpressionNode havingClause;
-    private int havingPosition;
     // Each IntList contains indices into groupBy for columns active in that grouping set.
     // Empty IntList = empty set () = grand total. Null means no GROUPING SETS syntax.
     private ObjList<IntList> groupingSets;
+    private ExpressionNode havingClause;
+    private int havingPosition;
     private boolean isComputedSetOrderWrapper;
     private boolean isCteModel;
     private boolean isUpdateModel;
@@ -468,22 +467,16 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         return groupByPosition;
     }
 
-    /**
-     * The HAVING condition of the query block, which filters the groups its aggregation produces; null for none.
-     */
+    public ObjList<IntList> getGroupingSets() {
+        return groupingSets;
+    }
+
     public ExpressionNode getHavingClause() {
         return havingClause;
     }
 
-    /**
-     * The position of the HAVING keyword, meaningful while {@link #getHavingClause()} is not null.
-     */
     public int getHavingPosition() {
         return havingPosition;
-    }
-
-    public ObjList<IntList> getGroupingSets() {
-        return groupingSets;
     }
 
     @NotNull
@@ -906,9 +899,9 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         this.groupByPosition = groupByPosition;
     }
 
-    public void setHavingClause(ExpressionNode havingClause, int havingPosition) {
+    public void setHavingClause(ExpressionNode havingClause, int position) {
         this.havingClause = havingClause;
-        this.havingPosition = havingPosition;
+        this.havingPosition = position;
     }
 
     public void setIsCteModel(boolean isCteModel) {

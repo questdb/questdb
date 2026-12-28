@@ -66,7 +66,8 @@ public class SubsampleErrorMessageTest extends AbstractCairoTest {
             assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^LATEST ON ts PARTITION BY k", "unexpected token [LATEST] - " + CLAUSE_ORDER_HINT);
             assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^SAMPLE BY 1h", "unexpected token [SAMPLE] - " + CLAUSE_ORDER_HINT);
             assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^GROUP BY ts, v", "unexpected token [GROUP] - " + CLAUSE_ORDER_HINT);
-            assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^HAVING count() > 1", "unexpected token [HAVING] - " + CLAUSE_ORDER_HINT);
+            assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^HAVING count() > 1",
+                    "HAVING must be placed before the WINDOW, SUBSAMPLE, ORDER BY and LIMIT clauses");
             assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^WINDOW w AS (ORDER BY ts)", "unexpected token [WINDOW] - " + CLAUSE_ORDER_HINT);
             assertError("SELECT * FROM (SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^WHERE v > 0)", "unexpected token [WHERE] - " + CLAUSE_ORDER_HINT);
             assertError("SELECT ts, v FROM t ^SUBSAMPLE lttb(v, 3) UNION SELECT ts, v FROM t", "unexpected token 'subsample'");

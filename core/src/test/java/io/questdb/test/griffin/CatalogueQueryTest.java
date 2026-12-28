@@ -1210,6 +1210,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         from		false	\t
                         grant		false	\t
                         group		false	\t
+                        having		false	\t
                         header		false	\t
                         if		false	\t
                         in		false	\t
@@ -1303,6 +1304,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         from		false	\t
                         grant		false	\t
                         group		false	\t
+                        having		false	\t
                         header		false	\t
                         if		false	\t
                         in		false	\t
@@ -1399,6 +1401,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         from		false	\t
                         grant		false	\t
                         group		false	\t
+                        having		false	\t
                         header		false	\t
                         if		false	\t
                         in		false	\t
@@ -1492,6 +1495,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         from		false	\t
                         grant		false	\t
                         group		false	\t
+                        having		false	\t
                         header		false	\t
                         if		false	\t
                         in		false	\t
@@ -1610,6 +1614,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         from
                         grant
                         group
+                        having
                         header
                         if
                         in
@@ -1703,6 +1708,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         from
                         grant
                         group
+                        having
                         header
                         if
                         in

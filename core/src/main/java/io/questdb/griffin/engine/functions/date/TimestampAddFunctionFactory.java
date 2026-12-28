@@ -130,6 +130,14 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
     }
 
     @Override
+    public long getTimestampShift(FunctionExpression call, ConstantArguments arguments) throws SqlException {
+        return constantShift(
+                addMethod(arguments.constant(call.argumentAt(0)).getChar(null), call.getDataType(), call.argumentAt(0).getPosition()),
+                constantStride(arguments.constant(call.argumentAt(1)), call.argumentAt(1).getPosition())
+        );
+    }
+
+    @Override
     public int invertTimestampInterval(FunctionExpression call, Interval io, boolean isTimestampArgMonotonic, ConstantArguments arguments) throws SqlException {
         final char period = arguments.constant(call.argumentAt(0)).getChar(null);
         final int timestampType = call.getDataType();
@@ -167,14 +175,6 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
     }
 
     @Override
-    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) throws SqlException {
-        final char period = arguments.constant(call.argumentAt(0)).getChar(null);
-        final long width = addMethod(period, call.getDataType(), call.argumentAt(0).getPosition()).add(0, 1);
-        final long shift = Math.multiplyExact(width, constantStride(arguments.constant(call.argumentAt(1)), call.argumentAt(1).getPosition()));
-        return MonotonicTimestampFunctionFactory.mapShiftRange(range, shift, shift);
-    }
-
-    @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) throws SqlException {
         if (getTimestampArgumentIndex(call, arguments) < 0) {
             return false;
@@ -199,6 +199,16 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
             throw SqlException.$(position, "`null` is not a valid stride");
         }
         return stride;
+    }
+
+    /**
+     * What adding {@code stride} periods of a fixed duration adds to every timestamp; throws an
+     * {@link ArithmeticException} when that exceeds a LONG.
+     */
+    static long constantShift(TimestampDriver.TimestampAddMethod periodAddFunction, int stride) {
+        final long width = periodAddFunction.add(0, 1);
+        // one nanosecond adds nothing to a microsecond timestamp, while many of them do
+        return width == 0 ? periodAddFunction.add(0, stride) : Math.multiplyExact(width, stride);
     }
 
     /**

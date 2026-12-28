@@ -2,8 +2,8 @@
 # description: HAVING filters the groups of an aggregation
 # group: [group]
 #
-# The expected rows come from DuckDB. QuestDB differs from it in two places, each noted below:
-# NULL <> 'c' holds in QuestDB, and HAVING does not read the aliases of the SELECT list.
+# The expected rows come from DuckDB. QuestDB differs from it in one place, noted below:
+# NULL <> 'c' holds in QuestDB.
 
 statement ok
 CREATE TABLE t (k VARCHAR, v INT);
@@ -111,6 +111,10 @@ SELECT k, sum(v) FROM t GROUP BY k HAVING v > 1
 statement error boolean expression expected
 SELECT k, sum(v) FROM t GROUP BY k HAVING sum(v)
 
-# QuestDB differs from DuckDB: like PostgreSQL, HAVING does not read the aliases of the SELECT list
-statement error Invalid column: total
-SELECT k, sum(v) total FROM t GROUP BY k HAVING total > 5
+# HAVING reads aliases of the SELECT list
+query TI
+SELECT k, sum(v) total FROM t GROUP BY k HAVING total > 5 ORDER BY k NULLS FIRST
+----
+NULL	7
+b	10
+c	11

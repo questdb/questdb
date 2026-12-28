@@ -34,13 +34,14 @@ import io.questdb.test.griffin.fuzz.GeneratedQuery;
 import io.questdb.test.griffin.fuzz.PredicateGenerator;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
+import io.questdb.test.griffin.fuzz.expr.ComparisonExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 
 /**
- * {@code SELECT keyExpr [, keyExpr2], aggExpr FROM t [WHERE p]
- * [GROUP BY ...] [LIMIT N]}.
+ * {@code SELECT [DISTINCT] keyExpr [, keyExpr2], aggExpr FROM t [WHERE p]
+ * [GROUP BY ...] [HAVING c] [ORDER BY ...] [LIMIT N]}.
  * <p>
  * Key slots are {@link FuzzExpr}s of a groupable kind; the aggregate
  * operates on an expression of a kind compatible with the chosen
@@ -55,6 +56,13 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * {@code GROUP BY} clause is emitted on roughly half the queries and
  * either references projection aliases or re-emits the expression,
  * which exercises different parser paths.
+ * <p>
+ * A third of the queries filter their groups with {@code HAVING}, in one of three forms: an
+ * aggregate that only HAVING reads, the select list's aggregate by alias or re-emitted, and a key
+ * by alias or re-emitted next to an aggregate. A BOOLEAN key, which is never NULL, is the condition
+ * itself, also under NOT and as the condition of a CASE, and a re-emitted one may spell {@code <>}
+ * as {@code !=}. Each carries a reference query that reads the same grouping as a derived table and
+ * filters it with {@code WHERE}.
  */
 public final class GroupByClause {
 
@@ -73,9 +81,16 @@ public final class GroupByClause {
     private static final String[] ARG_VALUE_TYPES = {"DOUBLE", "LONG", "VARCHAR"};
     private static final String[] BIT_AGGREGATES = {"bit_and", "bit_or", "bit_xor"};
     private static final String[] BOOL_AGGREGATES = {"bool_and", "bool_or"};
+    private static final String[] COMPARISON_OPERATORS = {"=", "<>", ">"};
     private static final String[] CONVERTED_TYPES = {"BYTE", "SHORT", "INT", "FLOAT"};
     private static final String[] CONVERTING_AGGREGATES = {"sum", "avg", "min", "max", "count"};
     private static final String[] FLOATING_AGGREGATES = {"ksum", "nsum", "geomean"};
+    private static final int HAVING_AGGREGATE = 1;
+    private static final int HAVING_COUNT = 0;
+    // The fuzz tables hold up to 150 rows, so these sizes leave groups on both sides of the test.
+    private static final int[] HAVING_COUNTS = {0, 1, 2, 3, 5, 10, 25};
+    private static final String[] HAVING_COUNT_OPERATORS = {" > ", " < ", " = "};
+    private static final int HAVING_KEY = 2;
     private static final String[] INTEGER_TYPES = {"BYTE", "SHORT", "INT", "LONG"};
     // The kinds mode() reads: BOOLEAN, LONG and DOUBLE, which the narrower
     // numbers widen to, and the text types.
@@ -113,26 +128,31 @@ public final class GroupByClause {
         if (rnd.nextBoolean()) {
             int nKeys = 1 + rnd.nextInt(2);
             for (int i = 0; i < nKeys; i++) {
-                keys.add(exprGen.generateOfKind(pickGroupableKind(rnd, exprGen)));
+                keys.add(rnd.nextInt(3) == 0 ? generateComparison(rnd, exprGen) : exprGen.generateOfKind(pickGroupableKind(rnd, exprGen)));
             }
         }
         Aggregate agg = pickAggregate(rnd, exprGen, table.getColumns(), qualifier);
 
+        final String select = rnd.nextInt(4) == 0 ? "SELECT DISTINCT " : "SELECT ";
         StringSink sql = new StringSink();
         sql.put(source.getPrefixSql());
-        sql.put("SELECT ");
+        sql.put(select);
+        final int selectListLo = sql.length();
+        final ObjList<String> keySqls = new ObjList<>();
         boolean hasGroupingKey = false;
         for (int i = 0, n = keys.size(); i < n; i++) {
-            FuzzExpr key = keys.getQuick(i);
+            final int keyLo = sql.length();
+            final FuzzExpr key = keys.getQuick(i);
             hasGroupingKey |= !key.isConstant();
             key.appendSql(sql, ctx);
+            keySqls.add(sql.subSequence(keyLo, sql.length()).toString());
             sql.put(" AS e").put(i);
             sql.put(", ");
         }
         final int aggregateStart = sql.length();
         agg.appendSql(sql, ctx);
         sql.put(" AS a0");
-        final int fromStart = sql.length();
+        final int selectListHi = sql.length();
 
         sql.put(" FROM ").put(source.getFromSqlWithGarble(rnd));
         if (useAlias) {
@@ -179,6 +199,14 @@ public final class GroupByClause {
             }
         }
 
+        final StringSink reference = rnd.nextInt(3) == 0 ? new StringSink() : null;
+        if (reference != null) {
+            // which groups an order-dependent aggregate over an unordered source keeps changes between runs
+            final boolean isAggregateStable = !agg.isOrderDependent() || source.isOrderStable();
+            appendHaving(sql, reference, rnd, ctx, keys, keySqls, agg, isAggregateStable, source.getPrefixSql() + select, selectListLo, selectListHi);
+        }
+        final int tailLo = sql.length();
+
         // ORDER BY over the aggregate result set. Every projection slot
         // (keys and aggregate) has a stable alias, so we just pick from
         // {e0..eN-1, a0} and attach ASC/DESC.
@@ -197,17 +225,21 @@ public final class GroupByClause {
         // filter may read each index key in turn on either storage layout, changing the aggregate's input order.
         boolean isIndexOrdered = !hasGroupingKey && agg.followsInputOrder() && source.canFilterByIndex(hasWhere);
         boolean deterministic = !hasLimit && !agg.hasTies() && (!agg.isOrderDependent() || source.isOrderStable()) && !isIndexOrdered;
-        final GeneratedQuery query = new GeneratedQuery(sql.toString(), deterministic);
+        GeneratedQuery query = new GeneratedQuery(sql.toString(), deterministic);
+        if (reference != null) {
+            reference.put(sql, tailLo, sql.length());
+            query = query.withReference(reference.toString());
+        }
         final boolean covariance = deterministic && (agg.name.equals("covar_pop") || agg.name.equals("covar_samp"));
         final GeneratedQuery.ScalarCheck scalarCheck = keys.size() == 0 ? switch (agg.name) {
             case "regr_slope" -> GeneratedQuery.ScalarCheck.SLOPE;
             case "percentile_disc" -> GeneratedQuery.ScalarCheck.DISCRETE_PERCENTILE;
             default -> null;
         } : null;
-        if (!injectFaultFn && (covariance || scalarCheck != null || agg.name.startsWith("skewness"))) {
+        if (!injectFaultFn && reference == null && (covariance || scalarCheck != null || agg.name.startsWith("skewness"))) {
             // Project the same keys and filtered rows before grouping. The operands are generated column references.
             final StringSink pairs = new StringSink();
-            pairs.put(sql, 0, aggregateStart);
+            pairs.put(source.getPrefixSql()).put("SELECT ").put(sql, selectListLo, aggregateStart);
             for (int i = 0; i < agg.args.size(); i++) {
                 if (i > 0) {
                     pairs.put(", ");
@@ -219,7 +251,7 @@ public final class GroupByClause {
             if (scalarCheck == GeneratedQuery.ScalarCheck.DISCRETE_PERCENTILE) {
                 pairs.put(", cast(").put(agg.constants).put(" as double) AS operand1");
             }
-            pairs.put(sql, fromStart, whereEnd);
+            pairs.put(sql, selectListHi, whereEnd);
             return query.withMomentInputs(new GeneratedQuery.MomentInputs(pairs.toString(), scalarCheck == null ? agg.args.size() : 2, scalarCheck));
         }
         return query;
@@ -254,6 +286,104 @@ public final class GroupByClause {
         return kind != null ? kind : exprGen.pickIdentifierKind();
     }
 
+    /**
+     * Appends a test of {@code count()} to {@code sql} and the same test of {@code h0}, the column that holds it in the
+     * derived table, to {@code reference}.
+     */
+    static void appendCountTest(StringSink sql, StringSink reference, Rnd rnd) {
+        final String operator = HAVING_COUNT_OPERATORS[rnd.nextInt(HAVING_COUNT_OPERATORS.length)];
+        final int count = HAVING_COUNTS[rnd.nextInt(HAVING_COUNTS.length)];
+        sql.put("count()").put(operator).put(count);
+        reference.put("h0").put(operator).put(count);
+    }
+
+    /**
+     * Appends a HAVING clause to {@code sql}, which holds the query up to its GROUP BY, and writes
+     * the reference into {@code reference}: the same select list and FROM, WHERE and GROUP BY in a
+     * derived table, which an outer WHERE filters on the derived table's columns. The derived
+     * table adds {@code count() AS h0} when the condition reads count(). The caller appends the
+     * query's ORDER BY and LIMIT to both.
+     */
+    private static void appendHaving(
+            StringSink sql,
+            StringSink reference,
+            Rnd rnd,
+            BindContext ctx,
+            ObjList<FuzzExpr> keys,
+            ObjList<String> keySqls,
+            Aggregate agg,
+            boolean isAggregateStable,
+            String referenceLo,
+            int selectListLo,
+            int selectListHi
+    ) {
+        final int keyCount = keys.size();
+        // half of the conditions over a keyed grouping read a key, which has the most spellings
+        final int drawnForm = Math.min(rnd.nextInt(keyCount > 0 ? 4 : 2), HAVING_KEY);
+        final int form = drawnForm == HAVING_AGGREGATE && !isAggregateStable ? HAVING_COUNT : drawnForm;
+        final int fromLo = sql.length();
+        reference.put(referenceLo);
+        for (int i = 0; i < keyCount; i++) {
+            reference.put('e').put(i).put(", ");
+        }
+        reference.put("a0 FROM (SELECT ").put(sql, selectListLo, selectListHi);
+        if (form != HAVING_AGGREGATE) {
+            reference.put(", count() AS h0");
+        }
+        reference.put(sql, selectListHi, fromLo).put(") WHERE ");
+        sql.put(" HAVING ");
+        switch (form) {
+            case HAVING_COUNT -> appendCountTest(sql, reference, rnd);
+            case HAVING_AGGREGATE -> {
+                // mode() reads as a BOOLEAN, which the condition tests; any other aggregate is
+                // tested for NULL
+                final boolean isNegated = rnd.nextBoolean();
+                final String lo = agg.isNullCheck ? (isNegated ? "NOT (" : "(") : "";
+                final String hi = agg.isNullCheck ? ")" : (isNegated ? " IS NULL" : " IS NOT NULL");
+                sql.put(lo);
+                if (rnd.nextBoolean()) {
+                    sql.put("a0");
+                } else {
+                    agg.appendSql(sql, ctx);
+                }
+                sql.put(hi);
+                reference.put(lo).put("a0").put(hi);
+            }
+            case HAVING_KEY -> {
+                int key = rnd.nextInt(keyCount);
+                for (int i = 0; i < keyCount; i++) {
+                    if (keys.getQuick(i).getKind() == ColumnKind.BOOLEAN) {
+                        key = i;
+                    }
+                }
+                final boolean isCondition = keys.getQuick(key).getKind() == ColumnKind.BOOLEAN;
+                final boolean isCase = isCondition && rnd.nextInt(3) == 0;
+                final boolean isNegated = rnd.nextBoolean();
+                final String lo = (isCase ? "CASE WHEN " : "") + (isCondition && isNegated ? "NOT " : "");
+                final String hi = isCondition ? "" : (isNegated ? " IS NULL" : " IS NOT NULL");
+                final String operator = isCase ? " THEN " : rnd.nextBoolean() ? " AND " : " OR ";
+                sql.put(lo);
+                if (rnd.nextBoolean()) {
+                    sql.put('e').put(key);
+                } else {
+                    // the text of the select list, whose bind variables a second appendSql() would not repeat
+                    final String keySql = keySqls.getQuick(key);
+                    sql.put('(').put(rnd.nextBoolean() ? keySql.replace(" <> ", " != ") : keySql).put(')');
+                }
+                sql.put(hi).put(operator);
+                reference.put(lo).put('e').put(key).put(hi).put(operator);
+                appendCountTest(sql, reference, rnd);
+                if (isCase) {
+                    sql.put(" ELSE ");
+                    reference.put(" ELSE ");
+                    appendCountTest(sql, reference, rnd);
+                    sql.put(" END");
+                    reference.put(" END");
+                }
+            }
+        }
+    }
+
     private static void appendOrderBy(StringSink sink, Rnd rnd, int numKeys) {
         int total = numKeys + 1; // eN keys + a0
         int picks = 1 + rnd.nextInt(Math.min(2, total));
@@ -276,6 +406,18 @@ public final class GroupByClause {
             }
             SimpleClause.appendNullsPlacement(sink, rnd);
         }
+    }
+
+    /**
+     * A comparison of numbers as a BOOLEAN key: the binder rewrites one under NOT, so a HAVING that repeats the key
+     * under NOT matches it only when the key stays whole.
+     */
+    private static FuzzExpr generateComparison(Rnd rnd, ExpressionGenerator exprGen) {
+        return new ComparisonExpr(
+                exprGen.generateOfKind(ColumnKind.NUMERIC),
+                COMPARISON_OPERATORS[rnd.nextInt(COMPARISON_OPERATORS.length)],
+                exprGen.generateOfKind(ColumnKind.NUMERIC)
+        );
     }
 
     private static boolean isBareIntegerLiteral(CharSequence s) {
@@ -306,8 +448,8 @@ public final class GroupByClause {
     private static Aggregate pickAggregate(Rnd rnd, ExpressionGenerator gen, ObjList<FuzzColumn> columns, String qualifier) {
         int pick = rnd.nextInt(22);
         return switch (pick) {
-            case 0 -> Aggregate.noArg("count");
-            case 1 -> Aggregate.withArg("count", gen.generateAnyKind());
+            case 0 -> Aggregate.noArg("count").addingOne(rnd.nextInt(4) == 0);
+            case 1 -> Aggregate.withArg("count", gen.generateAnyKind()).addingOne(rnd.nextInt(4) == 0);
             // sum() and avg() over a DECIMAL and sum() over a LONG256 run on the kernels of those types
             case 2 -> {
                 final boolean isSum = rnd.nextBoolean();
@@ -316,7 +458,8 @@ public final class GroupByClause {
                     case 1 -> isSum ? ColumnKind.LONG256 : ColumnKind.NUMERIC;
                     default -> ColumnKind.NUMERIC;
                 };
-                yield Aggregate.withArg(isSum ? "sum" : "avg", gen.generateOfKind(kind));
+                yield Aggregate.withArg(isSum ? "sum" : "avg", gen.generateOfKind(kind))
+                        .addingOne(kind == ColumnKind.NUMERIC && rnd.nextInt(4) == 0);
             }
             case 3 -> Aggregate.withArg(rnd.nextBoolean() ? "min" : "max", gen.generateAnyKind());
             case 4 -> Aggregate.withArg(rnd.nextBoolean() ? "first" : "last", gen.generateAnyKind());
@@ -410,6 +553,8 @@ public final class GroupByClause {
         private final boolean isKeyedValue;
         private final boolean isNullCheck;
         private final String name;
+        // When set, the select list computes the aggregate plus one.
+        private boolean isOneAdded;
 
         private Aggregate(
                 String name,
@@ -478,6 +623,11 @@ public final class GroupByClause {
             return new Aggregate(name, valueType, true, null, null, null, false, key);
         }
 
+        Aggregate addingOne(boolean isOneAdded) {
+            this.isOneAdded = isOneAdded;
+            return this;
+        }
+
         void appendSql(StringSink sink, BindContext ctx) {
             sink.put(name).put('(');
             if (guard != null) {
@@ -514,6 +664,9 @@ public final class GroupByClause {
                 sink.put(", ").put(constants);
             }
             sink.put(')');
+            if (isOneAdded) {
+                sink.put(" + 1");
+            }
             if (isNullCheck) {
                 sink.put(" IS NULL");
             }

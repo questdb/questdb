@@ -85,6 +85,11 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory, Mono
     }
 
     @Override
+    public long getTimestampShift(FunctionExpression call, ConstantArguments arguments) throws SqlException {
+        return constantZoneOffset(arguments.constant(call.argumentAt(1)).getStrA(null), call.argumentAt(1).getPosition(), call.getDataType());
+    }
+
+    @Override
     public TimestampPrecisionUse getTimestampPrecisionUse(BoundExpression firstArgument) {
         return TimestampPrecisionUse.PRESERVING;
     }
@@ -136,10 +141,20 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory, Mono
         if (getTimestampArgumentIndex(call, arguments) < 0) {
             return false;
         }
-        final CharSequence tz = arguments.constant(call.argumentAt(1)).getStrA(null);
-        final int type = call.getDataType();
-        return constantZoneRules(tz, call.argumentAt(1).getPosition(), type) == null
-                && OffsetTimestampFunction.preservesOrder(call.argumentAt(0).getDataType(), type, fixedOffset(tz, type));
+        final long offset = getTimestampShift(call, arguments);
+        return offset != Numbers.LONG_NULL && OffsetTimestampFunction.preservesOrder(call.argumentAt(0).getDataType(), call.getDataType(), offset);
+    }
+
+    /**
+     * The UTC offset of the time zone a constant spells, {@link Numbers#LONG_NULL} for one whose offset changes;
+     * raises the errors for a NULL or unknown time zone.
+     */
+    static long constantZoneOffset(@Nullable CharSequence tz, int timezonePos, int timestampType) throws SqlException {
+        final TimeZoneRules rules = constantZoneRules(tz, timezonePos, timestampType);
+        if (rules == null) {
+            return fixedOffset(tz, timestampType);
+        }
+        return rules.hasFixedOffset() ? rules.getOffset(0) : Numbers.LONG_NULL;
     }
 
     /**
@@ -220,6 +235,11 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory, Mono
         @Override
         public int invertTimestampInterval(Interval io) {
             return MonotonicTimestampFunction.invertZoneOffsetShift(io, tzRules, timestampDriver, -1);
+        }
+
+        @Override
+        public boolean preservesTimestampOrder() {
+            return tzRules.hasFixedOffset() && OffsetTimestampFunction.preservesOrder(timestampFunc.getType(), getType(), tzRules.getOffset(0));
         }
     }
 

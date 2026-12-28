@@ -119,15 +119,13 @@ public class SqlKeywordsTest {
         Assert.assertTrue(isHavingKeyword("having"));
         Assert.assertTrue(isHavingKeyword("HAVING"));
         Assert.assertTrue(isHavingKeyword("HaViNg"));
-        // each position, the length and the first letter reject a near miss
-        Assert.assertFalse(isHavingKeyword("xaving"));
-        Assert.assertFalse(isHavingKeyword("hxving"));
-        Assert.assertFalse(isHavingKeyword("haxing"));
-        Assert.assertFalse(isHavingKeyword("havxng"));
-        Assert.assertFalse(isHavingKeyword("havixg"));
-        Assert.assertFalse(isHavingKeyword("havinx"));
         Assert.assertFalse(isHavingKeyword("havin"));
         Assert.assertFalse(isHavingKeyword("havings"));
+        for (int i = 0; i < "having".length(); i++) {
+            final StringBuilder misspelt = new StringBuilder("having");
+            misspelt.setCharAt(i, 'x');
+            Assert.assertFalse(misspelt.toString(), isHavingKeyword(misspelt));
+        }
     }
 
     @Test

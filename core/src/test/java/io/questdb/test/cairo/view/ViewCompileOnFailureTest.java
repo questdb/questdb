@@ -29,6 +29,7 @@ import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.view.ViewCompilerTask;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.view.ViewGraph;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -220,7 +221,7 @@ public class ViewCompileOnFailureTest extends AbstractViewTest {
             createFixture();
             for (Shape shape : SHAPES) {
                 final String sql = shape.prefix() + FAILING_SELECT_PREFIX + nest(shape.wrap(), shape.innermost(), DEPTH) + ")";
-                if ("EXISTS".equals(shape.name())) {
+                if ("EXISTS".equals(shape.name()) && sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
                     assertExceptionNoLeakCheck(sql, sql.lastIndexOf("EXISTS"), "unknown function name: EXISTS(CURSOR)");
                 } else if ("LIMIT".equals(shape.name())) {
                     assertExceptionNoLeakCheck(sql, sql.lastIndexOf("LIMIT (") + "LIMIT (".length(), "LIMIT expressions must be convertible to INT");

@@ -40,7 +40,11 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
 
 /**
  * SELECT [keyExpr,] aggExpr, ts FROM t [WHERE p]
- * SAMPLE BY N[s|m|h|d] [FILL(mode)] [ALIGN TO CALENDAR | FIRST OBSERVATION]
+ * SAMPLE BY N[s|m|h|d] [FILL(mode)] [ALIGN TO CALENDAR | FIRST OBSERVATION] [HAVING c]
+ * <p>
+ * A quarter of the queries filter their groups with {@code HAVING count() ...}, which FILL excludes. The select list of
+ * such a query may leave out the aggregate, and under DISTINCT the timestamp. It carries a reference query that reads
+ * the same buckets as a derived table and filters them with {@code WHERE}.
  * <p>
  * Key slot and aggregate argument are {@link FuzzExpr}s. Table alias is
  * skipped here because SAMPLE BY interacts oddly with a qualified
@@ -73,7 +77,10 @@ public final class SampleByClause {
 
     public static GeneratedQuery generate(Rnd rnd, FuzzSource source, BindContext ctx, boolean injectFaultFn, FuzzConfig config) {
         FuzzTable table = source.getTable();
-        boolean useColAliases = rnd.nextBoolean();
+        final boolean hasHaving = rnd.nextInt(4) == 0;
+        final boolean isDistinct = hasHaving && rnd.nextInt(3) == 0;
+        // the reference query reads the columns by their aliases
+        boolean useColAliases = rnd.nextBoolean() || hasHaving;
         ExpressionGenerator exprGen = new ExpressionGenerator(rnd, table.getColumns(), null, 2);
         // Alias slot names in SELECT order. When aliases are off the
         // slots are unnamed, but their 1-based position is still a valid
@@ -83,7 +90,8 @@ public final class SampleByClause {
 
         StringSink sql = new StringSink();
         sql.put(source.getPrefixSql());
-        sql.put("SELECT ");
+        sql.put(isDistinct ? "SELECT DISTINCT " : "SELECT ");
+        final int selectListLo = sql.length();
         if (rnd.nextBoolean()) {
             FuzzExpr key = exprGen.generateOfKind(pickGroupableKind(rnd, exprGen));
             key.appendSql(sql, ctx);
@@ -92,34 +100,45 @@ public final class SampleByClause {
                 aliasNames[slots] = "k_a";
             }
             slots++;
-            sql.put(", ");
         }
-        if (rnd.nextBoolean()) {
-            sql.put(AGGREGATES[rnd.nextInt(AGGREGATES.length)]).put('(');
-            exprGen.generateOfKind(ColumnKind.NUMERIC).appendSql(sql, ctx);
-            sql.put(')');
-        } else {
-            sql.put("count()");
+        if (!hasHaving || rnd.nextInt(3) > 0) {
+            if (slots > 0) {
+                sql.put(", ");
+            }
+            if (rnd.nextBoolean()) {
+                sql.put(AGGREGATES[rnd.nextInt(AGGREGATES.length)]).put('(');
+                exprGen.generateOfKind(ColumnKind.NUMERIC).appendSql(sql, ctx);
+                sql.put(')');
+            } else {
+                sql.put("count()");
+            }
+            if (useColAliases) {
+                sql.put(" AS agg_a");
+                aliasNames[slots] = "agg_a";
+            }
+            slots++;
         }
-        if (useColAliases) {
-            sql.put(" AS agg_a");
-            aliasNames[slots] = "agg_a";
+        if (!isDistinct || slots == 0 || rnd.nextBoolean()) {
+            if (slots > 0) {
+                sql.put(", ");
+            }
+            sql.put(FuzzNames.column(rnd, table.getTsColumnName()));
+            if (useColAliases) {
+                sql.put(" AS ts_a");
+                aliasNames[slots] = "ts_a";
+            }
+            slots++;
         }
-        slots++;
-        sql.put(", ").put(FuzzNames.column(rnd, table.getTsColumnName()));
-        if (useColAliases) {
-            sql.put(" AS ts_a");
-            aliasNames[slots] = "ts_a";
-        }
-        slots++;
+        final int selectListHi = sql.length();
 
         sql.put(" FROM ").put(source.getFromSqlWithGarble(rnd));
 
         PredicateGenerator.appendWhere(sql, rnd, table.getColumns(), null, 1, ctx, injectFaultFn);
 
         int interval = rnd.nextInt(INTERVALS.length);
-        final int fillMode = rnd.nextInt(5);
-        if (slots == 3 && fillMode < 4) {
+        // FILL only applies to a few modes and breaks FROM-TO. Keep simple.
+        final int fillMode = hasHaving ? -1 : rnd.nextInt(5);
+        if (slots == 3 && fillMode >= 0 && fillMode < 4) {
             // A filled bucket may contain every key. A composite partition adds at most three backdated rows.
             final long maxKeys = config.getRowsPerTable() + 3L;
             final long span = (config.getRowsPerTable() - 1L) * config.getStepMicros();
@@ -145,6 +164,19 @@ public final class SampleByClause {
             sql.put(" ALIGN TO FIRST OBSERVATION");
         }
 
+        final StringSink reference = hasHaving ? new StringSink() : null;
+        if (hasHaving) {
+            reference.put(source.getPrefixSql()).put(isDistinct ? "SELECT DISTINCT " : "SELECT ");
+            for (int i = 0; i < slots; i++) {
+                reference.put(i > 0 ? ", " : "").put(aliasNames[i]);
+            }
+            reference.put(" FROM (SELECT ").put(sql, selectListLo, selectListHi).put(", count() AS h0")
+                    .put(sql, selectListHi, sql.length()).put(") WHERE ");
+            sql.put(" HAVING ");
+            GroupByClause.appendCountTest(sql, reference, rnd);
+        }
+        final int tailLo = sql.length();
+
         if (rnd.nextBoolean()) {
             int picks = 1 + rnd.nextInt(Math.min(2, slots));
             sql.put(" ORDER BY ");
@@ -168,7 +200,12 @@ public final class SampleByClause {
 
         // SampleByClause never emits LIMIT, so the result multiset is stable
         // across runs.
-        return new GeneratedQuery(sql.toString(), true);
+        final GeneratedQuery query = new GeneratedQuery(sql.toString(), true);
+        if (!hasHaving) {
+            return query;
+        }
+        reference.put(sql, tailLo, sql.length());
+        return query.withReference(reference.toString());
     }
 
     /**
