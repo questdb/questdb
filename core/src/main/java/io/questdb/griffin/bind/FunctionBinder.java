@@ -94,6 +94,7 @@ import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.RetainedCapacity;
 import org.jetbrains.annotations.Nullable;
@@ -414,6 +415,22 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     /**
+     * {@link #bindPredicate(ExpressionNode, OutputSchema, CharSequence, SqlExecutionContext)} with the subtree
+     * replacements of {@link #bind(ExpressionNode, OutputSchema, CharSequence, ObjList, ObjList, SqlExecutionContext)}.
+     */
+    public BoundExpression bindPredicate(
+            ExpressionNode node,
+            OutputSchema input,
+            CharSequence inputAlias,
+            ObjList<ExpressionNode> replacementNodes,
+            ObjList<? extends BoundExpression> replacementColumns,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return bind(node, BindingRole.PREDICATE, input, inputAlias, node.type == ExpressionNode.BIND_VARIABLE ? ColumnType.BOOLEAN : ColumnType.UNDEFINED,
+                replacementNodes, replacementColumns, null, executionContext);
+    }
+
+    /**
      * Binds a cursor call that a FROM clause or a SELECT list reads rows from, see {@link BindingRole#TABLE_FUNCTION}:
      * its arguments bind, fold and convert as those of any other call, except a sub-query, which compiles, see
      * {@link #createCompiledCursor}. A call of a SELECT list passes the columns of the input of the SELECT as
@@ -605,14 +622,10 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     @Override
     public boolean descend(ExpressionNode node) throws SqlException {
-        final ObjList<ExpressionNode> replacementNodes = frame.replacementNodes;
-        if (replacementNodes != null) {
-            for (int i = 0, n = replacementNodes.size(); i < n; i++) {
-                if (replacementNodes.getQuick(i) == node) {
-                    pushExpression(pushReplacement(frame.replacementColumns.getQuick(i), node.position), node.position);
-                    return false;
-                }
-            }
+        final int replacementIndex = frame.replacementIndex(node);
+        if (replacementIndex > -1) {
+            pushExpression(pushReplacement(frame.replacementColumns.getQuick(replacementIndex), node.position), node.position);
+            return false;
         }
         validateNode(node);
         return true;
@@ -1033,8 +1046,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     ) throws SqlException {
         assert replacementNodes == null || replacementNodes.size() == replacementColumns.size();
         enterFrame(role, input, inputAlias, executionContext);
-        frame.replacementNodes = replacementNodes;
-        frame.replacementColumns = replacementColumns;
+        frame.setReplacements(replacementNodes, replacementColumns);
         frame.nativeTimestampIds = nativeTimestampIds;
         try {
             return bindRoot(node, null, 0, null, 0, 0, preferredType);
@@ -2589,6 +2601,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      * The state of one root the binder binds: its role, its input, and what the rewrites of its role record.
      */
     static final class ExpressionFrame implements Mutable {
+        // the longest list of replacements that replacementIndex() scans at each node of the root
+        private static final int MAX_SCANNED_REPLACEMENTS = 16;
         /**
          * The timestamp column references of the root's and_offset predicates: each reads as dateadd of the unit and
          * stride at the same index over the column, and a reference listed more than once nests those calls, the one
@@ -2611,6 +2625,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         // null for a call over bound arguments
         BindingRole role;
         ExpressionNode root;
+        // the index of each replacement node in a list too long to scan, null for a shorter one
+        private ObjIntHashMap<ExpressionNode> replacementIndexes;
 
         @Override
         public void clear() {
@@ -2625,6 +2641,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             nativeTimestampIds = null;
             nestedWindowPosition = -1;
             replacementColumns = null;
+            replacementIndexes = null;
             replacementNodes = null;
             role = null;
             root = null;
@@ -2637,6 +2654,35 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             this.executionContext = executionContext;
             this.nestedWindowPosition = -1;
             return this;
+        }
+
+        /**
+         * The index of the first replacement of the node itself, not of an equal one; -1 when there is none.
+         */
+        int replacementIndex(ExpressionNode node) {
+            if (replacementIndexes != null) {
+                return replacementIndexes.get(node);
+            }
+            if (replacementNodes != null) {
+                for (int i = 0, n = replacementNodes.size(); i < n; i++) {
+                    if (replacementNodes.getQuick(i) == node) {
+                        return i;
+                    }
+                }
+            }
+            return -1;
+        }
+
+        void setReplacements(ObjList<ExpressionNode> replacementNodes, ObjList<? extends BoundExpression> replacementColumns) {
+            this.replacementNodes = replacementNodes;
+            this.replacementColumns = replacementColumns;
+            final int count = replacementNodes == null ? 0 : replacementNodes.size();
+            if (count > MAX_SCANNED_REPLACEMENTS) {
+                replacementIndexes = new ObjIntHashMap<>(count, 0.5, -1);
+                for (int i = 0; i < count; i++) {
+                    replacementIndexes.putIfAbsent(replacementNodes.getQuick(i), i);
+                }
+            }
         }
     }
 }
