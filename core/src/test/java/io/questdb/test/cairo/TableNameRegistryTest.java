@@ -851,7 +851,9 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                 // The rename has reserved the new name here and still holds the old one.
                 if (Utf8s.endsWithAscii(name, TableUtils.TABLE_NAME_FILE) && isArmed.compareAndSet(true, false)) {
                     renameStarted.countDown();
-                    dropFinished.await();
+                    if (!dropFinished.await(TimeUnit.SECONDS.toNanos(30))) {
+                        throw new AssertionError("drop never finished");
+                    }
                 }
                 return super.openRW(name, opts);
             }
@@ -866,17 +868,29 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                 execute("DROP TABLE a");
             } finally {
                 dropFinished.countDown();
-                renamer.join();
+                renamer.join(TimeUnit.SECONDS.toMillis(30));
             }
+            Assert.assertFalse("the rename did not finish", renamer.isAlive());
 
             // A name that stays locked makes CREATE TABLE IF NOT EXISTS spin until a restart.
             for (String name : new String[]{"a", "b"}) {
+                Assert.assertFalse(
+                        "the name is still locked [name=" + name + ']',
+                        TableNameRegistry.isLocked(engine.getTableNameRegistry().getTableToken(name))
+                );
                 final Thread creator = executeInThread(
                         "CREATE TABLE IF NOT EXISTS " + name + " (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL",
                         failure
                 );
-                creator.join(TimeUnit.SECONDS.toMillis(30));
-                Assert.assertFalse("the name is still locked [name=" + name + ']', creator.isAlive());
+                try {
+                    creator.join(TimeUnit.SECONDS.toMillis(30));
+                    Assert.assertFalse("the name is still locked [name=" + name + ']', creator.isAlive());
+                } finally {
+                    if (creator.isAlive()) {
+                        creator.interrupt();
+                        creator.join(TimeUnit.SECONDS.toMillis(5));
+                    }
+                }
             }
             if (failure.get() != null) {
                 throw new AssertionError(failure.get());

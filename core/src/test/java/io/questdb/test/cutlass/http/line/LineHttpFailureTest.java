@@ -51,11 +51,13 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -597,16 +599,19 @@ public class LineHttpFailureTest extends AbstractBootstrapTest {
 
     @Test
     public void testNullArrayCannotCreateTable() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
+        assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startWithEnvVariables()) {
                 // A null array names its element type, which no column can have.
                 final byte[] nullArray = "fresh,s=a x=1i,c==?? 1577836800000000000\n".getBytes(StandardCharsets.UTF_8);
                 nullArray[18] = LineTcpParser.ENTITY_TYPE_ARRAY;
                 nullArray[19] = (byte) ColumnType.NULL;
 
-                try (java.net.http.HttpClient client = java.net.http.HttpClient.newHttpClient()) {
+                try (java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
+                        .connectTimeout(Duration.ofSeconds(30))
+                        .build()) {
                     final HttpResponse<String> response = client.send(
-                            HttpRequest.newBuilder(URI.create("http://localhost:" + serverMain.getHttpServerPort() + "/write"))
+                            HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + serverMain.getHttpServerPort() + "/write"))
+                                    .timeout(Duration.ofSeconds(30))
                                     .POST(HttpRequest.BodyPublishers.ofByteArray(nullArray))
                                     .build(),
                             HttpResponse.BodyHandlers.ofString()
@@ -616,7 +621,8 @@ public class LineHttpFailureTest extends AbstractBootstrapTest {
                 }
                 Assert.assertNull(serverMain.getEngine().getTableTokenIfExists("fresh"));
 
-                try (Socket socket = new Socket("localhost", serverMain.getConfiguration().getLineTcpReceiverConfiguration().getBindPort())) {
+                try (Socket socket = new Socket()) {
+                    socket.connect(new InetSocketAddress("127.0.0.1", serverMain.getConfiguration().getLineTcpReceiverConfiguration().getBindPort()), 30_000);
                     socket.setSoTimeout(30_000);
                     socket.getOutputStream().write(nullArray);
                     // The server closes the connection after it refused the line.

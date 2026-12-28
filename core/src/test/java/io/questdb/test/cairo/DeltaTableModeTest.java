@@ -133,7 +133,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
     @Test
     public void testDropTableRefusedBeforeNotifyDroppedWhenDeltaPublicationPending() throws Exception {
         assertMemoryLeak(() -> {
-            node1.setProperty(PropertyKey.CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, 50);
+            node1.setProperty(PropertyKey.CAIRO_WRITER_ALTER_MAX_WAIT_TIMEOUT, 50);
             TableToken delta = createDelta();
             TableSequencerAPI api = engine.getTableSequencerAPI();
 
@@ -596,7 +596,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
         assertMemoryLeak(new TestFilesFacadeImpl() {
             @Override
             public long openRO(LPSZ name) {
-                Assert.assertFalse("unexpected metadata open: " + name, reject.get() && Utf8s.endsWithAscii(name, "/_meta"));
+                Assert.assertFalse("unexpected metadata open: " + name, reject.get() && Utf8s.endsWithAscii(name, io.questdb.std.Files.SEPARATOR + TableUtils.META_FILE_NAME));
                 return super.openRO(name);
             }
         }, () -> {
@@ -797,7 +797,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
         assertMemoryLeak(new TestFilesFacadeImpl() {
             @Override
             public long openRO(LPSZ name) {
-                Assert.assertFalse("modern registry reopened metadata: " + name, reject.get() && Utf8s.endsWithAscii(name, "/_meta"));
+                Assert.assertFalse("modern registry reopened metadata: " + name, reject.get() && Utf8s.endsWithAscii(name, io.questdb.std.Files.SEPARATOR + TableUtils.META_FILE_NAME));
                 return super.openRO(name);
             }
         }, () -> {

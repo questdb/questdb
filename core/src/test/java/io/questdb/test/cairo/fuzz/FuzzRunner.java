@@ -2823,6 +2823,10 @@ public class FuzzRunner {
                         }
                     }
 
+                    if (!errors.isEmpty()) {
+                        return;
+                    }
+
                     TableWriterAPI writer;
                     synchronized (writers) {
                         writer = writers.get(writerIndex);
@@ -2834,9 +2838,14 @@ public class FuzzRunner {
                         // Delta schema transactions wait for prior writers. Reopen a stale handle
                         // only at the next transaction boundary, with no buffered rows to lose.
                         synchronized (writers) {
+                            final TableToken currentToken = engine.getTableTokenByDirName(writer.getTableToken().getDirName());
+                            if (currentToken == null) {
+                                throw new IllegalStateException("table is missing on schema reopen [table=" + tableName + "]");
+                            }
+                            updatedTableName = currentToken.getTableName();
                             writer.close();
                             writers.setQuick(writerIndex, null);
-                            writer = engine.getTableWriterAPI(updatedTableName, "apply trans test");
+                            writer = engine.getTableWriterAPI(currentToken, "apply trans test");
                             writers.setQuick(writerIndex, writer);
                         }
                     }
@@ -2867,8 +2876,9 @@ public class FuzzRunner {
                     if (transaction.reopenTable) {
                         synchronized (writers) {
                             for (int ii = 0; ii < writers.size(); ii++) {
-                                if (writers.get(ii).getTableToken().getDirName().equals(writerDirName)) {
-                                    writers.get(ii).close();
+                                final TableWriterAPI existing = writers.get(ii);
+                                if (existing != null && existing.getTableToken().getDirName().equals(writerDirName)) {
+                                    existing.close();
                                     writers.setQuick(ii, null);
                                     writers.setQuick(ii, engine.getTableWriterAPI(updatedTableName, "apply trans test"));
                                 }
