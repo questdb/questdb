@@ -3956,6 +3956,82 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompileRetriesStatementWhenItsTableIsReplaced() throws Exception {
+        // The table is dropped and created again right after each statement resolved it: compile() and compileBatch()
+        // resolve it again, and never throw TableReferenceOutOfDateException.
+        assertMemoryLeak(() -> {
+            final String[] statements = {
+                    "ALTER TABLE t ADD COLUMN y INT",
+                    "ALTER TABLE t DROP COLUMN x",
+                    "ALTER TABLE t RENAME COLUMN x TO z",
+                    "ALTER TABLE t ALTER COLUMN x TYPE LONG",
+                    "ALTER TABLE t ALTER COLUMN s ADD INDEX",
+                    "ALTER TABLE t DROP PARTITION LIST '2020-01-01'",
+                    "ALTER TABLE t SET PARAM maxUncommittedRows = 10",
+                    "ALTER TABLE t SET TTL 1 DAY",
+                    "TRUNCATE TABLE t",
+                    "VACUUM TABLE t",
+                    "INSERT INTO t VALUES (1, 'a', 0)",
+                    "INSERT INTO t SELECT * FROM t",
+                    "UPDATE t SET x = 1",
+                    "SELECT * FROM t",
+                    "EXPLAIN SELECT * FROM t",
+            };
+            final StringSink failures = new StringSink();
+            for (String statement : statements) {
+                for (int i = 0; i < 4; i++) {
+                    final boolean isBatch = (i & 1) == 1;
+                    final String wal = i < 2 ? " WAL" : " BYPASS WAL";
+                    final String createSql = "CREATE TABLE t (x INT, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + wal;
+                    execute(createSql);
+                    final AtomicInteger resolveCount = new AtomicInteger();
+                    try (
+                            SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                                @Override
+                                public TableToken getTableTokenIfExists(CharSequence tableName) {
+                                    final TableToken token = super.getTableTokenIfExists(tableName);
+                                    if (token != null && Chars.equals(tableName, "t") && resolveCount.getAndIncrement() == 0) {
+                                        try {
+                                            execute("DROP TABLE t");
+                                            execute(createSql);
+                                        } catch (SqlException e) {
+                                            throw new AssertionError(e);
+                                        }
+                                    }
+                                    return token;
+                                }
+                            };
+                            SqlCompiler compiler = engine.getSqlCompiler()
+                    ) {
+                        context.with(sqlExecutionContext.getSecurityContext());
+                        if (isBatch) {
+                            compiler.compileBatch(statement + ";", context, new BatchCallback() {
+                                @Override
+                                public void postCompile(SqlCompiler compiler, CompiledQuery cq, CharSequence text) {
+                                    freeCompiled(cq);
+                                }
+
+                                @Override
+                                public boolean preCompile(SqlCompiler compiler, CharSequence sqlText) {
+                                    return true;
+                                }
+                            });
+                        } else {
+                            freeCompiled(compiler.compile(statement + ";", context));
+                        }
+                        Assert.assertTrue(statement, resolveCount.get() > 0);
+                    } catch (TableReferenceOutOfDateException | SqlException | CairoException e) {
+                        failures.put('\n').put(statement).put(isBatch ? " [batch," : " [single,").put(wal).put("]: ")
+                                .put(e.getClass().getSimpleName()).put(": ").put(((FlyweightMessageContainer) e).getFlyweightMessage());
+                    }
+                    execute("DROP TABLE t");
+                }
+            }
+            TestUtils.assertEquals("", failures);
+        });
+    }
+
+    @Test
     public void testCreateAsSelectGeoHashBitsLiteralTooManyBits() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("select geohash from geohash")
@@ -7896,6 +7972,12 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
         execute("CREATE TABLE tab (a LONG, ts TIMESTAMP, b LONG) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
         execute("INSERT INTO tab SELECT x, timestamp_sequence('2022-02-24', 1_000_000L), x * 1_000 FROM long_sequence(10)");
         drainWalQueue();
+    }
+
+    private static void freeCompiled(CompiledQuery cq) {
+        Misc.free(cq.getRecordCursorFactory());
+        Misc.free(cq.getOperation());
+        cq.closeAllButSelect();
     }
 
     private void addColumnAndAssertType(String alterSql, String expectedIndexType) throws Exception {

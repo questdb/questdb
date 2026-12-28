@@ -597,8 +597,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * {@inheritDoc}
      * <p>
      * The compile runs in view-SQL compile mode, which reports whether the SQL relies on generated column names, binds
-     * the SQL under the rules of CREATE MATERIALIZED VIEW, see {@link #compileMatViewQuery}, and compiles it again while
-     * a table it reads goes out of date.
+     * the SQL under the rules of CREATE MATERIALIZED VIEW, see {@link #compileMatViewQuery}. A table out of date reaches
+     * {@link #compileInner}, since the validator holds the base table that the statement resolved.
      */
     @Override
     public void compileMatViewSql(
@@ -613,32 +613,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final MatViewPlanCheck planCheck = (root, positions) -> validator.validatePlan(root, executionContext);
         executionContext.setViewSqlCompile(true);
         try {
-            for (int attempt = 0; ; attempt++) {
-                // The parser reports only on a query; anything else counts as relying on generated names.
-                executionContext.setViewSqlGeneratedColumnNames(true);
-                RecordCursorFactory factory = null;
-                try {
-                    // The view has a designated timestamp, which the query must produce as its own.
-                    compileMatViewQuery(executionContext, matViewName, sql, sqlPosition, true, planCheck);
-                    factory = compiledQuery.getRecordCursorFactory();
-                    final boolean hasGeneratedColumnNames = executionContext.hasViewSqlGeneratedColumnNames();
-                    // As in CREATE MATERIALIZED VIEW, the cursor's open checks SELECT on every table the SQL reads, and
-                    // the cursor closes with no row read.
-                    final boolean wasMetadataProbe = executionContext.isMetadataProbe();
-                    executionContext.setMetadataProbe(true);
-                    try (RecordCursor ignore = factory.getCursor(executionContext)) {
-                        validator.validateMetadata(factory.getMetadata(), hasGeneratedColumnNames);
-                    } finally {
-                        executionContext.setMetadataProbe(wasMetadataProbe);
-                    }
-                    return;
-                } catch (TableReferenceOutOfDateException e) {
-                    if (attempt >= maxRecompileAttempts) {
-                        throw tooManyRetries(sqlPosition, e);
-                    }
-                    LOG.info().$("retrying materialized view SQL [view=").$(matViewName).I$();
+            // The parser reports only on a query; anything else counts as relying on generated names.
+            executionContext.setViewSqlGeneratedColumnNames(true);
+            // The view has a designated timestamp, which the query must produce as its own.
+            compileMatViewQuery(executionContext, matViewName, sql, sqlPosition, true, planCheck);
+            try (RecordCursorFactory factory = compiledQuery.getRecordCursorFactory()) {
+                final boolean hasGeneratedColumnNames = executionContext.hasViewSqlGeneratedColumnNames();
+                // As in CREATE MATERIALIZED VIEW, the cursor's open checks SELECT on every table the SQL reads, and
+                // the cursor closes with no row read.
+                final boolean wasMetadataProbe = executionContext.isMetadataProbe();
+                executionContext.setMetadataProbe(true);
+                try (RecordCursor ignore = factory.getCursor(executionContext)) {
+                    validator.validateMetadata(factory.getMetadata(), hasGeneratedColumnNames);
                 } finally {
-                    Misc.free(factory);
+                    executionContext.setMetadataProbe(wasMetadataProbe);
                 }
             }
         } finally {
@@ -5413,7 +5401,38 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
+    // Compiles the statement the lexer stands at. While a table that the statement resolved goes out of date, compiles the
+    // statement again from its start, so that it resolves every table anew. An executor that writes during the compile
+    // must not throw TableReferenceOutOfDateException after a write that a second run would repeat, see compileTruncate().
     private void compileInner(
+            @NotNull SqlExecutionContext executionContext,
+            CharSequence sqlText,
+            boolean generateProgressLogger
+    ) throws SqlException {
+        for (int attempt = 0; ; attempt++) {
+            final long beginNanos = configuration.getNanosecondClock().getTicks();
+            try {
+                compileInnerOneShot(executionContext, sqlText, generateProgressLogger);
+                return;
+            } catch (TableReferenceOutOfDateException e) {
+                // The WAL apply maps the statement to the table's new token before it compiles again, and a caller that
+                // rejects row-expiry policies reads the policy again first.
+                final boolean isRetriedByCaller = executionContext.isWalApplication() || e instanceof ExpiryPolicyVersionChangedException;
+                if (isRetriedByCaller || attempt >= maxRecompileAttempts) {
+                    QueryProgress.logError(e, -1, this.sqlText, executionContext, beginNanos);
+                    if (isRetriedByCaller) {
+                        throw e;
+                    }
+                    throw tooManyRetries(0, e);
+                }
+                LOG.info().$("retrying statement [reason=").$safe(e.getFlyweightMessage()).I$();
+                clear();
+                lexer.restart();
+            }
+        }
+    }
+
+    private void compileInnerOneShot(
             @NotNull SqlExecutionContext executionContext,
             CharSequence sqlText,
             boolean generateProgressLogger
@@ -5454,7 +5473,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // that before parsing secrets the executor will notify the execution context. In that, even if
                 // executor fails, the secret SQL text must not be logged
                 this.sqlText = executionContext.containsSecret() ? "** redacted for privacy** " : sqlText;
-                QueryProgress.logError(th, -1, this.sqlText, executionContext, beginNanos);
+                // compileInner() retries on a table out of date, and logs the error once it gives up
+                if (!(th instanceof TableReferenceOutOfDateException)) {
+                    QueryProgress.logError(th, -1, this.sqlText, executionContext, beginNanos);
+                }
                 throw th;
             }
         } else {
@@ -6426,6 +6448,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     } catch (CairoException | CairoError e) {
                         LOG.error().$("could not truncate [table=").$(writer.getTableToken()).$(", e=").$((Sinkable) e).I$();
                         throw e;
+                    } catch (TableReferenceOutOfDateException e) {
+                        if (i == 0) {
+                            throw e;
+                        }
+                        // A retry of the statement would truncate the tables before this one again, along with the rows
+                        // written to them since.
+                        throw SqlException.$(0, "table was renamed while TRUNCATE ran, the tables listed before it are truncated [table=")
+                                .put(writer.getTableToken().getTableName()).put(']');
                     }
                 }
             } finally {
@@ -6653,7 +6683,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             // unregister query on error
             queryRegistry.unregister(sqlId, executionContext);
 
-            QueryProgress.logError(th, sqlId, sqlText, executionContext, beginNanos);
+            // compileInner() retries on a table out of date, and logs the error once it gives up
+            if (!(th instanceof TableReferenceOutOfDateException)) {
+                QueryProgress.logError(th, sqlId, sqlText, executionContext, beginNanos);
+            }
             throw th;
         }
     }

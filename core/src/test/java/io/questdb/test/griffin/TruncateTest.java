@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Record;
@@ -40,6 +41,7 @@ import org.junit.Test;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.questdb.griffin.CompiledQuery.TRUNCATE;
 
@@ -851,6 +853,26 @@ public class TruncateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTruncateRetriesWhenFirstTableIsReplaced() throws Exception {
+        // a is renamed and c takes its name before the statement truncated anything: the statement truncates the new a
+        // and b, and leaves the renamed table alone.
+        assertTruncateWithTableReplaced(1, "a", null, "x\n", "x\n1\n");
+    }
+
+    @Test
+    public void testTruncateStopsWhenLaterTableIsReplaced() throws Exception {
+        // b is renamed and c takes its name after the statement truncated a: a retry would truncate a again, and lose the
+        // row written to it since.
+        assertTruncateWithTableReplaced(
+                2,
+                "b",
+                "table was renamed while TRUNCATE ran, the tables listed before it are truncated [table=b]",
+                "x\n2\n",
+                "x\n1\n"
+        );
+    }
+
+    @Test
     public void testTruncateSymbolIndexRestoresCapacity() throws Exception {
         assertMemoryLeak(() -> {
             execute(
@@ -1015,6 +1037,62 @@ public class TruncateTest extends AbstractCairoTest {
     }
 
     // the number of symbols in the symbol map of the first column of the table
+    // Runs TRUNCATE TABLE a, b. Right before the statement truncates its table number truncateIndex, a row is written to a,
+    // the replaced table is renamed to old, and the table c takes its name.
+    private void assertTruncateWithTableReplaced(
+            int truncateIndex,
+            String replaced,
+            String expectedError,
+            String expectedRowsOfA,
+            String expectedRowsOfOld
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < 2; i++) {
+                for (String table : new String[]{"a", "b", "c"}) {
+                    execute("CREATE TABLE " + table + " (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + table + " VALUES (1, 0)");
+                }
+                drainWalQueue();
+                final AtomicInteger truncateCount = new AtomicInteger();
+                CairoEngine.setRoleSwitchMintObserver(() -> {
+                    if (truncateCount.incrementAndGet() == truncateIndex) {
+                        CairoEngine.setRoleSwitchMintObserver(null);
+                        try {
+                            if (truncateIndex > 1) {
+                                execute("INSERT INTO a VALUES (2, 0)");
+                            }
+                            execute("RENAME TABLE " + replaced + " TO old");
+                            execute("RENAME TABLE c TO " + replaced);
+                        } catch (SqlException e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                });
+                String error = null;
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    if (i == 0) {
+                        compiler.compile("TRUNCATE TABLE a, b", sqlExecutionContext);
+                    } else {
+                        execute("TRUNCATE TABLE a, b");
+                    }
+                } catch (SqlException e) {
+                    error = e.getFlyweightMessage().toString();
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                }
+                Assert.assertEquals(expectedError, error);
+                drainWalQueue();
+                assertQuery("SELECT x FROM a").noLeakCheck().expectSize().returns(expectedRowsOfA);
+                assertQuery("SELECT x FROM b").noLeakCheck().expectSize().returns(expectedError == null ? "x\n" : "x\n1\n");
+                assertQuery("SELECT x FROM old").noLeakCheck().expectSize().returns(expectedRowsOfOld);
+                execute("DROP TABLE a");
+                execute("DROP TABLE b");
+                execute("DROP TABLE old");
+                drainWalQueue();
+            }
+        });
+    }
+
     private static void assertSymbolCount(String table, int expected) {
         try (TableReader reader = getReader(table)) {
             Assert.assertEquals(expected, reader.getSymbolMapReader(0).getSymbolCount());

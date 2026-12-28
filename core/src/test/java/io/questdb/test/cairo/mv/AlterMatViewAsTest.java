@@ -3259,6 +3259,59 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBaseReplacedDuringCompile() throws Exception {
+        // The base table is dropped and created again after the statement resolved it: the statement resolves it again.
+        assertMemoryLeak(() -> {
+            createBaseWithRefreshedView("IMMEDIATE");
+            createBase2WithRow();
+            // the check reads the semicolon before the retry
+            assertAlterWithBaseReplacedDuringCompile("AS (" + TEN_TIMES_MAX_SQL + ");", "base", 1);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(TEN_TIMES_MAX_SQL, viewDefinition().getMatViewSql());
+
+            // the retry parses the CTE again
+            final String cteSql = "WITH b AS (SELECT ts, sym, price FROM base) SELECT ts, sym, max(price) AS price FROM b SAMPLE BY 1h";
+            assertAlterWithBaseReplacedDuringCompile("AS (" + cteSql + ")", "base", 1);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(cteSql, viewDefinition().getMatViewSql());
+
+            assertAlterWithBaseReplacedDuringCompile("WITH BASE base2 AS (" + BASE2_SQL + ")", "base2", 1);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals("base2", viewDefinition().getBaseTableName());
+            Assert.assertEquals(BASE2_SQL, viewDefinition().getMatViewSql());
+
+            // the view refreshes from the table that replaced base2
+            execute("INSERT INTO base2 VALUES ('d', 7.0, 1.0, '2024-01-03T00:10:00.000000Z')");
+            drainWalQueue();
+            execute(RESUME_SKIP_SQL);
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            assertViewStatus("valid", "");
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-03T00:00:00.000000Z\td\t7.0
+                    """);
+        });
+    }
+
+    @Test
+    public void testBaseReplacedDuringEveryCompileIsRefused() throws Exception {
+        // The retries are bounded, and the refused statement writes nothing to the view's WAL.
+        assertMemoryLeak(() -> {
+            createBaseWithRefreshedView("MANUAL");
+            final long viewSeqTxn = viewSeqTxn();
+            try {
+                assertAlterWithBaseReplacedDuringCompile("AS (" + TEN_TIMES_MAX_SQL + ")", "base", Integer.MAX_VALUE);
+                Assert.fail();
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "too many cached query plan cannot be used because table schema has changed [table=base");
+            }
+            Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+            Assert.assertEquals(VIEW_SQL, viewDefinition().getMatViewSql());
+        });
+    }
+
+    @Test
     public void testBaseReplacedByRegularViewWithoutWithBaseIsRefusedAtViewReference() throws Exception {
         // Without WITH BASE the view keeps its base table's name. When a regular view took the name, the parse expands
         // it, so the SQL reads the view's own tables; the statement refuses the view as CREATE does, at the SQL's first
@@ -5793,6 +5846,32 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             drainWalQueue();
         });
         return isWaitSeen;
+    }
+
+    // Runs the ALTER while the first replaceCount compiles of its SQL each start with the table dropped and created again.
+    private void assertAlterWithBaseReplacedDuringCompile(String alter, String tableName, int replaceCount) throws Exception {
+        final AtomicInteger compileCount = new AtomicInteger();
+        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+            @Override
+            public void setViewSqlCompile(boolean isViewSqlCompile) {
+                super.setViewSqlCompile(isViewSqlCompile);
+                if (isViewSqlCompile && compileCount.getAndIncrement() < replaceCount) {
+                    try {
+                        execute("DROP TABLE " + tableName);
+                        createBase(tableName);
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            }
+        }) {
+            context.with(sqlExecutionContext.getSecurityContext());
+            // compile(), which HTTP and PG call, not CairoEngine.execute(), which retries the statement as well
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.compile(ALTER_PREFIX + alter, context);
+            }
+        }
+        Assert.assertEquals(replaceCount + 1, compileCount.get());
     }
 
     // Fails ALTER MATERIALIZED VIEW ... AS (query) on the valid view with the aggregating timestamp rule, see
