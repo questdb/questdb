@@ -2319,15 +2319,16 @@ public class CairoEngine implements Closeable, WriterSource {
         // the refresh worker is fenced: a listener can take the role-switch read lock at the start of the pair and
         // keep it to the end, and a refresh turn commits under that lock, which it takes afresh, behind a pending role
         // switch. Waiting for the turn under it would make the drop, the turn and the role switch wait for each other.
+        final String tableName = token.getTableName();
         final DdlListener startListener = getDdlListener(token);
-        startListener.onTableOrViewOrMatViewDropStarted(name);
+        startListener.onTableOrViewOrMatViewDropStarted(tableName);
         try {
             dropFencedLiveView(name, token, instance);
             // Re-fetch the live listener: a role switch can replace the engine's DdlListener
             // while an unfenced DROP LIVE VIEW is in flight between DropStarted and drop completion.
             getDdlListener(token).onTableOrViewOrMatViewDropped(token);
         } finally {
-            startListener.onTableOrViewOrMatViewDropFinished(name);
+            startListener.onTableOrViewOrMatViewDropFinished(tableName);
         }
     }
 
@@ -2421,29 +2422,47 @@ public class CairoEngine implements Closeable, WriterSource {
     ) {
         final DdlListener startListener = getDdlListener(tableToken);
         final String tableName = tableToken.getTableName();
+        boolean isInterrupted = Thread.interrupted();
         boolean isDropStarted = false;
         try {
-            startListener.onTableOrViewOrMatViewDropStarted(tableName);
-            isDropStarted = true;
-        } catch (Throwable th) {
-            createFailure.addSuppressed(th);
-        }
-        try {
-            dropTableOrViewOrMatViewForFailedCreate(path, tableToken, !isDropStarted);
-            try {
-                // Re-fetch the live listener: a role switch can replace the engine's DdlListener
-                // while an unfenced failed CREATE drop is in flight between DropStarted and rollback.
-                getDdlListener(tableToken).onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
-            } catch (Throwable th) {
-                createFailure.addSuppressed(th);
-            }
-        } finally {
-            if (isDropStarted) {
+            // Acquire the drop fence uninterruptibly: skipping the fence on Thread.interrupt() would let
+            // failed-CREATE cleanup drop a snapshotted table mid-migration or race a concurrent CREATE's
+            // owner grants. Non-interrupt listener failures still attach as suppressed and fall back.
+            while (true) {
                 try {
-                    startListener.onTableOrViewOrMatViewDropFinished(tableName);
+                    startListener.onTableOrViewOrMatViewDropStarted(tableName);
+                    isDropStarted = true;
+                    break;
+                } catch (Throwable th) {
+                    if (Thread.interrupted()) {
+                        isInterrupted = true;
+                        continue;
+                    }
+                    createFailure.addSuppressed(th);
+                    break;
+                }
+            }
+            try {
+                dropTableOrViewOrMatViewForFailedCreate(path, tableToken, !isDropStarted);
+                try {
+                    // Re-fetch the live listener: a role switch can replace the engine's DdlListener
+                    // while an unfenced failed CREATE drop is in flight between DropStarted and rollback.
+                    getDdlListener(tableToken).onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
                 } catch (Throwable th) {
                     createFailure.addSuppressed(th);
                 }
+            } finally {
+                if (isDropStarted) {
+                    try {
+                        startListener.onTableOrViewOrMatViewDropFinished(tableName);
+                    } catch (Throwable th) {
+                        createFailure.addSuppressed(th);
+                    }
+                }
+            }
+        } finally {
+            if (isInterrupted) {
+                Thread.currentThread().interrupt();
             }
         }
     }

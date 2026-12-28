@@ -836,6 +836,73 @@ public class DdlListenerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDdlListenerDefaultToLiveSwapFencesDrop() throws Exception {
+        // When GenericDropOperation starts while DefaultDdlListener.INSTANCE is installed (e.g. before a
+        // replica-to-primary promotion) and a live listener is installed before compiler.execute(),
+        // GenericDropOperation must bracket both the drop and onTableOrViewOrMatViewDropped() with
+        // DropStarted/DropFinished on the newly installed live listener.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            final DefaultDdlListener liveListener = new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("live:finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("live:started ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    calls.put("live:dropped ").put(tableToken.getTableName()).put('\n');
+                }
+            };
+
+            final CairoEngine swapEngine = new CairoEngine(
+                    new DefaultTestCairoConfiguration(temp.newFolder("swap_ddl_listener").getAbsolutePath())
+            ) {
+                private boolean isArmed;
+
+                @Override
+                public DdlListener getDdlListener(String tableName) {
+                    final DdlListener listener = super.getDdlListener(tableName);
+                    if (isArmed && listener == DefaultDdlListener.INSTANCE) {
+                        isArmed = false;
+                        setDdlListener(liveListener);
+                    }
+                    return listener;
+                }
+
+                @Override
+                public void setDdlListener(DdlListener ddlListener) {
+                    super.setDdlListener(ddlListener);
+                    if (ddlListener == DefaultDdlListener.INSTANCE) {
+                        isArmed = true;
+                    }
+                }
+            };
+            try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(swapEngine)) {
+                swapEngine.execute("CREATE TABLE tab_swap (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                swapEngine.setDdlListener(DefaultDdlListener.INSTANCE);
+                swapEngine.execute("DROP TABLE tab_swap", ctx);
+            } finally {
+                swapEngine.close();
+            }
+
+            assertEquals(
+                    """
+                            live:started tab_swap
+                            live:dropped tab_swap
+                            live:finished tab_swap
+                            """,
+                    calls
+            );
+        });
+    }
+
+    @Test
     public void testDdlListenerReplacesListenerMidDrop() throws Exception {
         // A DROP statement can run across a listener replacement (for example, a role switch that replaces the
         // engine's DDL listener between onTableOrViewOrMatViewDropStarted() and completion of the drop). The

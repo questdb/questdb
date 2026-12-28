@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.OperationCodes;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.sql.InsertOperation;
@@ -70,6 +71,8 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlTimeoutException;
+import io.questdb.griffin.engine.ops.DropAllOperation;
+import io.questdb.griffin.engine.ops.GenericDropOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -1005,6 +1008,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * PSEUDO_SELECT} only when the compiler produced a cursor (it returns null
      * for synchronous variants like certain {@code COPY} forms).
      */
+    private static boolean isLiveViewRefreshFencingDrop(int sqlType, Operation op) {
+        if (sqlType != CompiledQuery.DROP) {
+            return false;
+        }
+        return op instanceof DropAllOperation
+                || (op instanceof GenericDropOperation drop && drop.getOperationCode() == OperationCodes.DROP_LIVE_VIEW);
+    }
+
     private static boolean isStreamingType(short type, CompiledQuery cq) {
         if (type == CompiledQuery.SELECT || type == CompiledQuery.EXPLAIN) {
             return true;
@@ -1230,6 +1241,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * Fences CREATE/DROP operations against a concurrent role switch with the same read-lock and
      * {@link ReadOnlyStatementGate} predicate as {@code JsonQueryProcessor.executeDdlFenced}. The read
      * lock is released before awaiting the returned future so demote does not deadlock on an async wait.
+     * <p>
+     * {@code DROP LIVE VIEW} and {@code DROP ALL} execute without holding the role-switch read lock across
+     * {@code op.execute()}: {@code CairoEngine.dropLiveView()} waits in {@code LiveViewInstance.fenceRefresh()}
+     * for an in-flight refresh turn that acquires the read lock afresh, so holding the read lock across that
+     * wait would form a 3-way circular wait with a pending role switch. Each underlying drop fences itself
+     * once the refresh worker is quiesced.
      */
     private void executeDdlFenced(
             SqlExecutionContextImpl sqlCtx,
@@ -1241,17 +1258,21 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
             throw CairoException.readOnlyAccess();
         }
-        final Lock lock = engine.getRoleSwitchReadLock();
         final OperationFuture fut;
-        lock.lock();
-        try {
-            if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
-                throw CairoException.readOnlyAccess();
-            }
+        if (isLiveViewRefreshFencingDrop(sqlType, op)) {
             fut = op.execute(sqlCtx, eventSubSequence);
-        } finally {
-            lock.unlock();
+        } else {
+            final Lock lock = engine.getRoleSwitchReadLock();
+            lock.lock();
+            try {
+                if (engine.isReadOnlyMode()
+                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
+                    throw CairoException.readOnlyAccess();
+                }
+                fut = op.execute(sqlCtx, eventSubSequence);
+            } finally {
+                lock.unlock();
+            }
         }
         try (fut) {
             awaitOperation(fut);
