@@ -324,7 +324,7 @@ public final class ProfilerEvents {
             try {
                 final MemorySegment error = (MemorySegment) emitHandle.invokeExact(eventTypeId, buf.segment, (long) buf.pos);
                 if (error.equals(MemorySegment.NULL)) {
-                    ProfilerSpans.onUserEvent();
+                    ProfilerSpans.onUserEvent(eventName);
                 }
             } catch (Throwable ignored) {
                 // Never fail database operations because of profiling emission.

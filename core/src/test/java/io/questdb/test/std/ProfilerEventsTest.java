@@ -70,9 +70,13 @@ public class ProfilerEventsTest extends AbstractTest {
 
         final String jfrOut = printRecording(jfrFile);
         Assert.assertTrue("missing apply span in:\n" + jfrOut, jfrOut.contains("tag = \"wal:7:10:apply\""));
-        Assert.assertTrue(jfrOut, jfrOut.contains("tag = \"q:42:first\""));
         Assert.assertTrue(jfrOut, jfrOut.contains("type = \"questdb.page_faults\""));
-        Assert.assertTrue(jfrOut, jfrOut.lines().anyMatch(line -> line.trim().matches("data = \"span=q:42:first minor=[1-9][0-9]* major=[0-9]+ user_us=[0-9]+ sys_us=[0-9]+\"")));
+        for (String tag : List.of("q:42:first", "q:42:reduce")) {
+            Assert.assertTrue(jfrOut, jfrOut.contains("tag = \"" + tag + "\""));
+            final String payload = "data = \"span=" + tag + " minor=[1-9][0-9]* major=[0-9]+ user_us=[0-9]+ sys_us=[0-9]+\"";
+            Assert.assertTrue(jfrOut, jfrOut.lines().anyMatch(line -> line.trim().matches(payload)));
+        }
+        Assert.assertFalse(jfrOut, jfrOut.contains("span=q:42:open"));
         Assert.assertFalse(jfrOut, jfrOut.contains("span=wal:"));
         Assert.assertTrue("expected questdb.mmap in:\n" + jfrOut, jfrOut.contains("type = \"" + ProfilerEvents.EVENT_NAME_MMAP + "\""));
         Assert.assertTrue("expected questdb.mremap in:\n" + jfrOut, jfrOut.contains("type = \"" + ProfilerEvents.EVENT_NAME_MREMAP + "\""));
@@ -307,7 +311,7 @@ public class ProfilerEventsTest extends AbstractTest {
     }
 
     @Test
-    public void testUnsampledTaskWithUserEventKeepsItsSpan() throws Exception {
+    public void testUnsampledMappingKeepsItsSpan() throws Exception {
         Assume.assumeTrue(Os.isLinux());
         final File lib = findBundledAsyncProfilerLib();
         Assume.assumeNotNull(lib);
@@ -316,9 +320,13 @@ public class ProfilerEventsTest extends AbstractTest {
                 UnsampledTaskMain.class, "");
         final String events = printRecording(file);
         Assert.assertTrue(events, events.contains("type = \"questdb.mmap\""));
+        Assert.assertTrue(events, events.contains("tag = \"wal:7:10:apply\""));
         Assert.assertTrue(events, events.contains("tag = \"wal:7:10:copy\""));
         Assert.assertFalse(events, events.contains("wal:7:10:open"));
         Assert.assertFalse(events, events.contains("wal:7:11:partition"));
+        Assert.assertTrue(events, events.contains("tag = \"q:41:open\""));
+        Assert.assertTrue(events, events.contains("data = \"id=42 table=trades table_id=7 txn=15 seq_txn=10 rows=500 partitions=1\""));
+        Assert.assertFalse(events, events.contains("q:42:open"));
     }
 
     private static int countEvents(List<String> events, String eventName) {
@@ -455,18 +463,22 @@ public class ProfilerEventsTest extends AbstractTest {
             }
             try (Path p = new Path().of(f.getAbsolutePath())) {
                 final long fd = Files.openRW(p.$());
-                final long addr = Files.mmap(fd, Files.PAGE_SIZE, 0, Files.MAP_RW, MemoryTag.MMAP_TABLE_WRITER);
-                final long addr2 = Files.mremap(fd, addr, Files.PAGE_SIZE, 2 * Files.PAGE_SIZE, 0, Files.MAP_RW, MemoryTag.MMAP_TABLE_WRITER);
-                // The write populated the page cache. The first read through this
-                // mapping must still fault to establish a page table entry.
-                final String outer = ProfilerSpans.switchTo("q:42:first");
                 try {
-                    Assert.assertEquals(0, Unsafe.getByte(addr2));
+                    // Each phase touches a fresh mapping of the same cached page, causing a minor fault.
+                    for (String tag : List.of("q:42:open", "q:42:first", "q:42:reduce")) {
+                        final long addr = Files.mmap(fd, Files.PAGE_SIZE, 0, Files.MAP_RW, MemoryTag.MMAP_TABLE_WRITER);
+                        final long addr2 = Files.mremap(fd, addr, Files.PAGE_SIZE, 2 * Files.PAGE_SIZE, 0, Files.MAP_RW, MemoryTag.MMAP_TABLE_WRITER);
+                        final String outer = ProfilerSpans.switchTo(tag);
+                        try {
+                            Assert.assertEquals(0, Unsafe.getByte(addr2));
+                        } finally {
+                            ProfilerSpans.switchTo(outer);
+                            Files.munmap(addr2, 2 * Files.PAGE_SIZE, MemoryTag.MMAP_TABLE_WRITER);
+                        }
+                    }
                 } finally {
-                    ProfilerSpans.switchTo(outer);
+                    Files.close(fd);
                 }
-                Files.munmap(addr2, 2 * Files.PAGE_SIZE, MemoryTag.MMAP_TABLE_WRITER);
-                Files.close(fd);
             }
             final String previous = ProfilerSpans.switchTo("wal:7:10:apply");
             try {
@@ -480,11 +492,20 @@ public class ProfilerEventsTest extends AbstractTest {
 
     public static final class UnsampledTaskMain {
         public static void main(String[] args) {
-            final String idle = ProfilerSpans.switchTo("wal:7:10:open");
+            final String idle = ProfilerSpans.switchTo("wal:7:10:apply");
+            final String apply = ProfilerSpans.switchTo("wal:7:10:open");
             final String open = ProfilerSpans.switchTo("wal:7:10:copy");
             ProfilerEvents.emitMmap(MemoryTag.MMAP_TABLE_WRITER, 4096, 0, Files.MAP_RW, 1, 0, 100);
             ProfilerSpans.switchTo(open);
+            ProfilerSpans.switchTo(apply);
             ProfilerSpans.switchTo("wal:7:11:partition");
+            ProfilerSpans.switchTo(idle);
+
+            ProfilerSpans.switchTo("q:41:open");
+            ProfilerEvents.emitMmap(MemoryTag.MMAP_TABLE_READER, 4096, 0, Files.MAP_RO, 1, 0, 100);
+            ProfilerEvents.emitReader(41, "trades", 7, 15, 10, 500, 1);
+            ProfilerSpans.switchTo("q:42:open");
+            ProfilerEvents.emitReader(42, "trades", 7, 15, 10, 500, 1);
             ProfilerSpans.switchTo(idle);
         }
     }

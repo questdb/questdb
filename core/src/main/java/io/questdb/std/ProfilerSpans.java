@@ -34,7 +34,7 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class ProfilerSpans {
     private static final CarrierLocal<ProfilerSpans> CURRENT = new CarrierLocal<>(ProfilerSpans::new);
-    private boolean hasUserEvent;
+    private boolean hasEventRequiringSpan;
     private long majorFaults;
     private long minorFaults;
     private int session;
@@ -54,14 +54,29 @@ public final class ProfilerSpans {
     public static @Nullable String switchTo(@Nullable String next) {
         final ProfilerEvents.EventListener listener = ProfilerEvents.getTestListener();
         final int session = Recording.session();
-        if (listener == null) {
-            if (session == Recording.UNAVAILABLE) {
-                return null;
-            }
-            if (session == Recording.STOPPED) {
-                next = null;
-            }
+        if (listener == null && session <= Recording.STOPPED) {
+            return null;
         }
+        return switchActive(next, listener, session);
+    }
+
+    // async-profiler excludes UserEvent from the sample counter used by endIfProfiled.
+    static void onUserEvent(String eventName) {
+        // Reader snapshots already identify the query. A mapping still needs its enclosing span.
+        if (ProfilerEvents.EVENT_NAME_READER.equals(eventName)) {
+            return;
+        }
+        final ProfilerSpans current = CURRENT.getIfPresent();
+        if (current != null && current.tag != null) {
+            current.hasEventRequiringSpan = true;
+        }
+    }
+
+    private static @Nullable String switchActive(
+            @Nullable String next,
+            @Nullable ProfilerEvents.EventListener listener,
+            int session
+    ) {
         final ProfilerSpans current = next == null ? CURRENT.getIfPresent() : CURRENT.get();
         if (current == null) {
             return null;
@@ -69,7 +84,7 @@ public final class ProfilerSpans {
         // The entire stop/start cycle may have happened inside one task.
         if (current.session != session) {
             current.session = session;
-            current.hasUserEvent = false;
+            current.hasEventRequiringSpan = false;
             current.start = 0;
             current.tag = null;
         }
@@ -81,14 +96,14 @@ public final class ProfilerSpans {
                 }
                 if (current.start != 0 && session == Recording.session()) {
                     current.emitPageFaults();
-                    if (current.hasUserEvent || previous.endsWith(":apply")) {
+                    if (current.hasEventRequiringSpan || previous.endsWith(":apply")) {
                         Span.end(current.start, previous);
                     } else {
                         Span.endIfProfiled(current.start, previous);
                     }
                 }
             }
-            current.hasUserEvent = false;
+            current.hasEventRequiringSpan = false;
             current.tag = next;
             current.start = next == null ? 0 : Span.start();
             if (current.start != 0) {
@@ -98,18 +113,10 @@ public final class ProfilerSpans {
         return previous;
     }
 
-    // async-profiler excludes UserEvent from the sample counter used by endIfProfiled.
-    static void onUserEvent() {
-        final ProfilerSpans current = CURRENT.getIfPresent();
-        if (current != null && current.tag != null) {
-            current.hasUserEvent = true;
-        }
-    }
-
-    // Sample the OS thread at both ends of each interval. Subtracting at
-    // cursor close would include stolen work and could cross carriers.
+    // Sample each first-fetch and reduction interval on its own carrier. A cursor can
+    // switch carriers or run stolen work. Skip two getrusage calls per cursor open.
     private void beginPageFaults() {
-        final Os.ThreadUsage usage = tag.startsWith("q:") ? Os.getThreadUsage() : null;
+        final Os.ThreadUsage usage = tag.startsWith("q:") && !tag.endsWith(":open") ? Os.getThreadUsage() : null;
         minorFaults = usage != null ? usage.minorFaults() : -1;
         if (usage != null) {
             majorFaults = usage.majorFaults();

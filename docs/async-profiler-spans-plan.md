@@ -64,8 +64,9 @@ WAL batch at a time. Production code has to handle all three constraints.
 
 Use the query event or log for latency. A query may have no reduction
 spans because it ran serially, started before attachment or received no
-samples or user events during reductions. QuestDB keeps any interval
-that contains a user event, so span filters also work with sparse sampling.
+samples or user events during reductions. Mapping events keep their spans
+even without samples. Reader snapshots carry the query ID, so a snapshot
+alone does not keep a cursor setup span.
 
 ## 3. Extend attribution to WAL and O3
 
