@@ -135,7 +135,7 @@ final class HashGroupsInput extends ResultInput implements RowRetention {
         private Reader(boolean isKept) {
             super(groups.getSpec().getMetadata().getColumnCount());
             this.reader = new HashGroupsReader(groups, isKept);
-            this.hasCopies = !groups.getSpec().hasVarSizeColumns();
+            this.hasCopies = !groups.getSpec().hasReadVarSizeColumns();
         }
 
         @Override

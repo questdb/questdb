@@ -374,7 +374,7 @@ public final class BatchAggregatePlanner {
     RecordMetadata aggregateMorsels(AggregatePlan plan, RecordMetadata base, ObjList<PhysicalOperator<?>> stages, int drivers) throws SqlException {
         final GroupSpec spec = GroupSpec.of(plan, base);
         spec.addProjection(stages, state.scope());
-        add(stages, new PhysicalHashGroupBy(new PhysicalHashGroups(spec), null));
+        add(stages, PhysicalHashGroupBy.ofMorsels(new PhysicalHashGroups(spec)));
         stages.getLast().show(generator.explainer.explain(plan).workers(drivers).note("finds each group in one part of its input"));
         return spec.getMetadata();
     }

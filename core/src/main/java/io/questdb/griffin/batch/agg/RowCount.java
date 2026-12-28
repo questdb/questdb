@@ -38,8 +38,10 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlException;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
@@ -52,6 +54,7 @@ final class RowCount implements BatchOperator {
     static final BatchTraits TRAITS = BatchTraits.BLOCKING.earlyEnd();
     private final int columnCount;
     private final Counts counts = new Counts();
+    private final @Nullable HashGroups groups;
     private final @Nullable DriverSegment segment;
     private SqlExecutionCircuitBreaker circuitBreaker;
     private boolean isFinished;
@@ -65,17 +68,35 @@ final class RowCount implements BatchOperator {
      * their rows, or null.
      */
     RowCount(int columnCount, @Nullable DriverSegment segment, @Nullable ExecutionMemory memory) {
+        this(columnCount, segment, null, memory);
+    }
+
+    /**
+     * {@code groups}: count-only groups whose merged group count supplies the result, or null to count input rows.
+     */
+    RowCount(int columnCount, @Nullable DriverSegment segment, @Nullable HashGroups groups, @Nullable ExecutionMemory memory) {
         this.columnCount = columnCount;
         this.segment = segment;
+        this.groups = groups;
         this.result = new KeptBlock(memory);
     }
 
     @Override
-    public void beginOpen(SymbolTableSource input, long inputSize, BatchOpen open) {
+    public void beginOpen(SymbolTableSource input, long inputSize, BatchOpen open) throws SqlException {
         circuitBreaker = open.getExecutionContext().getCircuitBreaker();
         tracker = open.getExecutionContext().getMemoryTracker();
-        counts.open(PlanAnalysis.of(open.getExecutionContext()), segment != null ? segment.getActiveDriverCount() : 1);
         isFinished = false;
+        if (groups != null) {
+            isInputNeeded = true;
+            if (segment != null) {
+                groups.open(open, segment.getActiveDriverCount(), segment.retainsNativePages());
+                segment.deliverLocally(groups);
+            } else {
+                groups.open(open, 1, open.retainsInputPages());
+            }
+            return;
+        }
+        counts.open(PlanAnalysis.of(open.getExecutionContext()), segment != null ? segment.getActiveDriverCount() : 1);
         isInputNeeded = segment != null || inputSize < 0;
         if (segment != null) {
             segment.deliverLocally(counts);
@@ -88,12 +109,17 @@ final class RowCount implements BatchOperator {
     public void close() {
         CairoException.rethrowCleanupFailure(release(null));
         result.destroy();
+        Misc.free(groups);
     }
 
     @Override
     public Progress execute(BatchView input, BatchView output) {
         assert segment == null : "the drivers of a segment count its rows";
-        counts.add(0, input.getRowCount());
+        if (groups != null) {
+            groups.push(0, 0, input);
+        } else {
+            counts.add(0, input.getRowCount());
+        }
         output.setRowCount(0);
         return Progress.NEED_INPUT;
     }
@@ -104,8 +130,17 @@ final class RowCount implements BatchOperator {
         output.setRowCount(isFinished ? 0 : 1);
         if (!isFinished) {
             isFinished = true;
+            final long total;
+            if (groups != null) {
+                if (segment == null) {
+                    groups.complete(circuitBreaker);
+                }
+                total = groups.getGroupCount();
+            } else {
+                total = counts.sum();
+            }
             final long address = result.get(Long.BYTES, tracker);
-            Unsafe.putLong(address, counts.sum());
+            Unsafe.putLong(address, total);
             for (int i = 0; i < columnCount; i++) {
                 final ColumnView column = output.getColumn(i);
                 column.of(ColumnView.LAYOUT_FIXED, address, Long.BYTES, 0, 0, null);
@@ -133,7 +168,7 @@ final class RowCount implements BatchOperator {
 
     @Override
     public boolean isInputSizeCalculated() {
-        return segment == null;
+        return segment == null && groups == null;
     }
 
     @Override
@@ -155,7 +190,10 @@ final class RowCount implements BatchOperator {
     public @Nullable Throwable release(@Nullable Throwable failure) {
         result.release();
         tracker = null;
-        return segment != null ? segment.release(failure) : failure;
+        if (segment != null) {
+            failure = segment.release(failure);
+        }
+        return groups != null ? groups.release(failure) : failure;
     }
 
     @Override

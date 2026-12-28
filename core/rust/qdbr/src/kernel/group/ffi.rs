@@ -278,6 +278,30 @@ pub extern "C" fn qdb_group_create(
     call(CONTEXT, run)
 }
 
+/// See [`Grouping::new_count_only`].
+#[no_mangle]
+pub extern "C" fn qdb_group_create_count_only(
+    spec: *const Shared<GroupSpec>,
+    allocator: *const QdbAllocator,
+    drivers: i32,
+    expected_groups: i64,
+    prior_bits: i32,
+) -> i64 {
+    // SAFETY: see `qdb_group_create`.
+    let run = || unsafe {
+        make(spec, allocator, |spec, allocator| {
+            Grouping::new_count_only(
+                Arc::clone(&spec.value),
+                size(drivers as i64, "driver count")?,
+                non_negative(expected_groups, "expected groups")?,
+                non_negative(prior_bits as i64, "prior bits")? as u32,
+                allocator,
+            )
+        })
+    };
+    call(CONTEXT, run)
+}
+
 #[no_mangle]
 pub extern "C" fn qdb_group_destroy(grouping: *mut Held<Grouping>) {
     // SAFETY: see `qdb_group_destroy_spec`.
@@ -381,6 +405,14 @@ pub extern "C" fn qdb_group_merge(
             .value
             .merge(driver, size(task, "task")?)
     };
+    call(CONTEXT, run)
+}
+
+/// The total number of distinct groups in the result, once it is ready.
+#[no_mangle]
+pub extern "C" fn qdb_group_count(grouping: *const Held<Grouping>) -> i64 {
+    // SAFETY: Java passes a live grouping.
+    let run = || unsafe { live(grouping, "grouping") }.and_then(|it| it.value.count());
     call(CONTEXT, run)
 }
 
@@ -498,6 +530,21 @@ pub extern "C" fn qdb_group_reader_begin(reader: *mut Held<GroupReader>, part: i
     let run = || unsafe {
         let reader = &mut live_mut(reader, "reader")?.value;
         reader.begin(size(part, "part")?);
+        Ok(())
+    };
+    call(CONTEXT, run)
+}
+
+/// Configures whether output batches copy external VARCHAR texts into their own arena.
+#[no_mangle]
+pub extern "C" fn qdb_group_reader_keep_texts(
+    reader: *mut Held<GroupReader>,
+    keep_texts: i32,
+) -> i64 {
+    // SAFETY: the thread owns the reader.
+    let run = || unsafe {
+        let reader = &mut live_mut(reader, "reader")?.value;
+        reader.set_keep_texts(keep_texts != 0);
         Ok(())
     };
     call(CONTEXT, run)

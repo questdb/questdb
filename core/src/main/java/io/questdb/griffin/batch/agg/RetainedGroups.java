@@ -77,7 +77,7 @@ final class RetainedGroups implements RetainedRows {
                    RowRetention.Publishing publishing) {
         this.groups = groups;
         this.input = input;
-        this.earlyColumns = earlyColumns;
+        this.earlyColumns = intersectReadColumns(groups.getSpec(), earlyColumns);
         this.publishing = publishing;
         if (columns != null) {
             this.columns = columns;
@@ -183,13 +183,32 @@ final class RetainedGroups implements RetainedRows {
     public void revisit(long maxCachedBytes) {
     }
 
+    private static @Nullable IntHashSet intersectReadColumns(GroupSpec spec, @Nullable IntHashSet earlyColumns) {
+        final IntHashSet readColumns = spec.getReadColumns();
+        if (readColumns == null) {
+            return earlyColumns;
+        }
+        if (earlyColumns == null) {
+            return readColumns;
+        }
+        final IntHashSet intersection = new IntHashSet(Math.min(earlyColumns.size(), readColumns.size()));
+        for (int i = 0, n = earlyColumns.size(); i < n; i++) {
+            final int col = earlyColumns.get(i);
+            if (readColumns.contains(col)) {
+                intersection.add(col);
+            }
+        }
+        return intersection;
+    }
+
     /**
      * Whether the consumer copies the values of {@code column} of the groups, which it reads once as it orders them. Texts may
      * take as much memory as all values of the groups, which a query with a limit does without.
      */
     private boolean isCopied(int column, @Nullable MemoryTracker tracker) {
         final GroupSpec spec = groups.getSpec();
-        return publishing == RowRetention.Publishing.SORTED && earlyColumns != null && earlyColumns.contains(column) && spec.isCostly(column)
+        return spec.isColumnRead(column) && publishing == RowRetention.Publishing.SORTED && earlyColumns != null
+                && earlyColumns.contains(column) && spec.isCostly(column)
                 && (!ColumnType.isVarSize(spec.getMetadata().getColumnType(column)) || tracker == null || !tracker.hasLimit());
     }
 
@@ -199,7 +218,7 @@ final class RetainedGroups implements RetainedRows {
         private final FetchedRows rows;
 
         private Fetch(boolean isAppending, @Nullable ExecutionMemory memory) {
-            read.addAll(located);
+            populateReadColumns();
             this.reader = new HashGroupsReader(groups, read, memory != null);
             this.rows = new FetchedRows(isAppending, memory);
         }
@@ -244,24 +263,56 @@ final class RetainedGroups implements RetainedRows {
 
         @Override
         public void publish(int c, ColumnView column) {
-            rows.publish(c, reader.getPlace(columns.getQuick(c)), column);
+            final int place = reader.getPlace(columns.getQuick(c));
+            if (place < 0) {
+                column.ofAbsent();
+            } else {
+                rows.publish(c, place, column);
+            }
+        }
+
+        private void populateReadColumns() {
+            read.clear();
+            final GroupSpec spec = groups.getSpec();
+            for (int i = 0, n = located.size(); i < n; i++) {
+                final int col = located.get(i);
+                if (spec.isColumnRead(col)) {
+                    read.add(col);
+                }
+            }
+        }
+
+        private boolean hasMatchingReadColumns() {
+            final GroupSpec spec = groups.getSpec();
+            int expected = 0;
+            for (int i = 0, n = located.size(); i < n; i++) {
+                final int col = located.get(i);
+                if (spec.isColumnRead(col)) {
+                    if (!read.contains(col)) {
+                        return false;
+                    }
+                    expected++;
+                }
+            }
+            return expected == read.size();
         }
 
         private void open(@Nullable MemoryTracker tracker) {
-            // one of the two has the other
-            if (read.size() != located.size()) {
-                read.clear();
-                read.addAll(located);
+            if (!hasMatchingReadColumns()) {
+                populateReadColumns();
                 reader.setColumns(read);
             }
             reader.open(input);
             rows.open(tracker, null, false);
-            final RecordMetadata metadata = groups.getSpec().getMetadata();
+            final GroupSpec spec = groups.getSpec();
+            final RecordMetadata metadata = spec.getMetadata();
             for (int i = 0, n = columns.size(); i < n; i++) {
                 if (isLocated(i)) {
                     final int source = columns.getQuick(i);
-                    final int type = metadata.getColumnType(source);
-                    rows.addColumn(i, source, type, ColumnType.isSymbol(type) ? reader.getSymbolTable(source) : null);
+                    if (spec.isColumnRead(source)) {
+                        final int type = metadata.getColumnType(source);
+                        rows.addColumn(i, source, type, ColumnType.isSymbol(type) ? reader.getSymbolTable(source) : null);
+                    }
                 }
             }
         }

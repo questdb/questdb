@@ -35,11 +35,14 @@ import io.questdb.std.ObjectFactory;
 public final class AggregatePlan extends GroupingPlan {
     public static final ObjectFactory<AggregatePlan> FACTORY = AggregatePlan::new;
     private final ObjList<IntList> groupingSets = new ObjList<>();
+    // output column indexes actually read by upstream operators in batch mode, when fewer than all outputs are read
+    private final IntList readOutputColumns = new IntList();
     // per output column the most digits of its value, empty until derived, see addValueDigits()
     private final IntList valueDigits = new IntList();
     private Algorithm algorithm;
     private PlanToFactoryRules.AggregateFactory factory;
     private HashJoinAggregation hashJoin;
+    private boolean hasReadOutputColumns;
     private boolean isInputOrderKept;
     private boolean isStreamBackward;
     private boolean isStreamInputReversed;
@@ -56,10 +59,12 @@ public final class AggregatePlan extends GroupingPlan {
     public void clear() {
         super.clear();
         groupingSets.clear();
+        readOutputColumns.clear();
         valueDigits.clear();
         algorithm = null;
         factory = null;
         hashJoin = null;
+        hasReadOutputColumns = false;
         isInputOrderKept = false;
         isStreamBackward = false;
         isStreamInputReversed = false;
@@ -71,6 +76,32 @@ public final class AggregatePlan extends GroupingPlan {
         sharedConsumerCount = 0;
         sourceReadCount = 0;
         streamKeyIndex = -1;
+    }
+
+    /**
+     * Records one output column index that an upstream operator reads in batch mode.
+     */
+    public void addReadOutputColumn(int index) {
+        readOutputColumns.add(index);
+    }
+
+    /**
+     * Resets the tracked read output columns before recording a fresh set.
+     */
+    public void clearReadOutputColumns() {
+        readOutputColumns.clear();
+        hasReadOutputColumns = false;
+    }
+
+    /**
+     * Copies the tracked read output columns from {@code other}.
+     */
+    public void copyReadOutputColumnsFrom(AggregatePlan other) {
+        readOutputColumns.clear();
+        hasReadOutputColumns = other.hasReadOutputColumns;
+        if (hasReadOutputColumns) {
+            readOutputColumns.addAll(other.readOutputColumns);
+        }
     }
 
     /**
@@ -202,6 +233,24 @@ public final class AggregatePlan extends GroupingPlan {
     public int getValueDigits(int index) {
         assert hasValueDigits();
         return valueDigits.getQuick(index);
+    }
+
+    /**
+     * Output column indexes read by upstream operators when {@link #hasReadOutputColumns()} is true.
+     */
+    public IntList getReadOutputColumns() {
+        return readOutputColumns;
+    }
+
+    /**
+     * Whether {@code ColumnPruning} recorded a strict subset of output columns read by upstream operators.
+     */
+    public boolean hasReadOutputColumns() {
+        return hasReadOutputColumns;
+    }
+
+    public void setHasReadOutputColumns(boolean hasReadOutputColumns) {
+        this.hasReadOutputColumns = hasReadOutputColumns;
     }
 
     @Override
@@ -348,6 +397,8 @@ public final class AggregatePlan extends GroupingPlan {
         visitor.fact("algorithm", algorithm);
         visitor.fact("factory", factory);
         visitor.reference("hashJoin", hashJoin);
+        visitor.fact("hasReadOutputColumns", hasReadOutputColumns);
+        visitor.facts("readOutputColumns", readOutputColumns);
         visitor.fact("isInputOrderKept", isInputOrderKept);
         visitor.fact("isStreamBackward", isStreamBackward);
         visitor.fact("isStreamInputReversed", isStreamInputReversed);

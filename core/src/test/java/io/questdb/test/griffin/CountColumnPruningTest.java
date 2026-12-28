@@ -148,17 +148,15 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         Frame forward scan on: t
                             """,
                     """
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |  2 |   └─Table Scan | t     |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
 
                               0 - values: [count()]
-                              1 - keys: [x % 3 AS k]
-                                  values: []
+                                  keys: [x % 3 AS k]
                             """,
                     3
             );
@@ -176,17 +174,15 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                         Frame forward scan on: t
                             """,
                     """
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |  2 |   └─Table Scan | t     |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |  1 | └─Table Scan | t     |       1 |
+                            ---------------------------------------
 
                               0 - values: [count()]
-                              1 - keys: [x % 3 AS k, y + 1 AS z]
-                                  values: []
+                                  keys: [x % 3 AS k, y + 1 AS z]
                             """,
                     10
             );
@@ -583,23 +579,21 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                             Frame forward scan on: u
                             """,
                     """
-                            ---------------------------------------------
-                            | Id | Operation          | Table | Workers |
-                            ---------------------------------------------
-                            |  0 | Group By           |       |       1 |
-                            |  1 | └─Group By         |       |       1 |
-                            |  2 |   └─Union All      |       |       1 |
-                            |  3 |     ├─Projection   |       |       1 |
-                            |  4 |     │ └─Table Scan | t     |       1 |
-                            |  5 |     └─Projection   |       |       1 |
-                            |  6 |       └─Table Scan | u     |       1 |
-                            ---------------------------------------------
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Union All      |       |       1 |
+                            |  2 |   ├─Projection   |       |       1 |
+                            |  3 |   │ └─Table Scan | t     |       1 |
+                            |  4 |   └─Projection   |       |       1 |
+                            |  5 |     └─Table Scan | u     |       1 |
+                            -------------------------------------------
 
                               0 - values: [count()]
-                              1 - keys: [x, z]
-                                  values: []
-                              3 - columns: [x, y + 1 AS z]
-                              5 - columns: [x, z + 1 AS column]
+                                  keys: [x, z]
+                              2 - columns: [x, y + 1 AS z]
+                              4 - columns: [x, z + 1 AS column]
                             """,
                     20
             );
@@ -621,28 +615,26 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                                 Frame forward scan on: u
                             """,
                     """
-                            -----------------------------------------------
-                            | Id | Operation            | Table | Workers |
-                            -----------------------------------------------
-                            |  0 | Group By             |       |       1 |
-                            |  1 | └─Group By           |       |       1 |
-                            |* 2 |   └─Hash Semi Join   |       |       1 |
-                            |  3 |     ├─Projection     |       |       1 |
-                            |  4 |     │ └─Table Scan   | t     |       1 |
-                            |  5 |     └─Hash Build     |       |       1 |
-                            |  6 |       └─Projection   |       |       1 |
-                            |  7 |         └─Table Scan | u     |       1 |
-                            -----------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |* 1 | └─Hash Semi Join   |       |       1 |
+                            |  2 |   ├─Projection     |       |       1 |
+                            |  3 |   │ └─Table Scan   | t     |       1 |
+                            |  4 |   └─Hash Build     |       |       1 |
+                            |  5 |     └─Projection   |       |       1 |
+                            |  6 |       └─Table Scan | u     |       1 |
+                            ---------------------------------------------
 
                               0 - values: [count()]
-                              1 - keys: [x, z]
-                                  values: []
-                              2 - condition: x = right.x AND z = right.column
-                              3 - columns: [x, y + 1 AS z]
-                              6 - columns: [x, 2 * x + 1 AS column]
+                                  keys: [x, z]
+                              1 - condition: x = right.x AND z = right.column
+                              2 - columns: [x, y + 1 AS z]
+                              5 - columns: [x, 2 * x + 1 AS column]
 
                             Note
-                              - operation 5 keeps the keys of its rows
+                              - operation 4 keeps the keys of its rows
                             """,
                     8
             );
@@ -664,28 +656,26 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                                 Frame forward scan on: u
                             """,
                     """
-                            -----------------------------------------------
-                            | Id | Operation            | Table | Workers |
-                            -----------------------------------------------
-                            |  0 | Group By             |       |       1 |
-                            |  1 | └─Group By           |       |       1 |
-                            |* 2 |   └─Hash Anti Join   |       |       1 |
-                            |  3 |     ├─Projection     |       |       1 |
-                            |  4 |     │ └─Table Scan   | t     |       1 |
-                            |  5 |     └─Hash Build     |       |       1 |
-                            |  6 |       └─Projection   |       |       1 |
-                            |  7 |         └─Table Scan | u     |       1 |
-                            -----------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Group By           |       |       1 |
+                            |* 1 | └─Hash Anti Join   |       |       1 |
+                            |  2 |   ├─Projection     |       |       1 |
+                            |  3 |   │ └─Table Scan   | t     |       1 |
+                            |  4 |   └─Hash Build     |       |       1 |
+                            |  5 |     └─Projection   |       |       1 |
+                            |  6 |       └─Table Scan | u     |       1 |
+                            ---------------------------------------------
 
                               0 - values: [count()]
-                              1 - keys: [x, z]
-                                  values: []
-                              2 - condition: x = right.x AND z = right.column
-                              3 - columns: [x, y + 1 AS z]
-                              6 - columns: [x, 2 * x + 1 AS column]
+                                  keys: [x, z]
+                              1 - condition: x = right.x AND z = right.column
+                              2 - columns: [x, y + 1 AS z]
+                              5 - columns: [x, 2 * x + 1 AS column]
 
                             Note
-                              - operation 5 keeps the keys of its rows
+                              - operation 4 keeps the keys of its rows
                             """,
                     2
             );

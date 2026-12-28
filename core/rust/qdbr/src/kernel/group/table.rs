@@ -225,6 +225,15 @@ impl Groups {
         self.states.len()
     }
 
+    /// Drops all groups while keeping the index and key array allocations for reuse.
+    pub fn clear(&mut self) {
+        self.states.clear();
+        self.map.clear();
+        if let Some(cache) = &mut self.dict_cache {
+            cache.invalidate();
+        }
+    }
+
     /// Makes room for `groups` groups, those it has included.
     pub fn reserve(&mut self, groups: usize) -> KernelResult<()> {
         self.states.reserve(groups)?;

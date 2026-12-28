@@ -30,6 +30,7 @@ import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.window.RowPartitioning;
 import io.questdb.cairo.CairoException;
@@ -47,12 +48,14 @@ import org.jetbrains.annotations.Nullable;
  */
 final class HashGroupBy implements BatchOperator {
     private final HashGroups groups;
-    // no batch refers to the memory of the groups
-    private final boolean hasCopies;
     private final HashGroupsReader reader;
     private final @Nullable DriverSegment segment;
     private final GroupSpec spec;
     private SqlExecutionCircuitBreaker circuitBreaker;
+    // no batch refers to the memory of the groups
+    private boolean hasCopies;
+    // per-morsel execution restarts groups on the next morsel, so batches must own their VARCHAR texts
+    private boolean isKeepingTexts;
     // the upstream source whose morsel ordinals delimit single-driver morsel-ordered accumulation, or null
     private @Nullable BatchSource morselSource;
     private int part;
@@ -63,11 +66,32 @@ final class HashGroupBy implements BatchOperator {
      * {@code segment}: the segment whose drivers group the rows, or null. Takes {@code groups}.
      */
     HashGroupBy(HashGroups groups, @Nullable DriverSegment segment) {
+        this(groups, segment, false);
+    }
+
+    /**
+     * {@code isKeepingTexts}: when true (per-morsel execution), each emitted batch copies external VARCHAR
+     * texts into its own arena so restarting {@code groups} for the next morsel cannot overwrite leased texts.
+     */
+    HashGroupBy(HashGroups groups, @Nullable DriverSegment segment, boolean isKeepingTexts) {
         this.groups = groups;
         this.segment = segment;
         this.spec = groups.getSpec();
-        this.hasCopies = !spec.hasVarSizeColumns();
-        this.reader = new HashGroupsReader(groups);
+        this.isKeepingTexts = isKeepingTexts;
+        this.hasCopies = isKeepingTexts || !spec.hasReadVarSizeColumns();
+        this.reader = new HashGroupsReader(groups, spec.getReadColumns(), true, isKeepingTexts);
+    }
+
+    private static boolean hasVarcharSlice(BatchView output) {
+        if (output.getRowCount() == 0) {
+            return false;
+        }
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (output.getColumn(i).getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -98,7 +122,9 @@ final class HashGroupBy implements BatchOperator {
      */
     @Override
     public Progress endMorsel(BatchView output) {
-        return finish(output) == Progress.HAVE_MORE_OUTPUT ? Progress.HAVE_MORE_OUTPUT : Progress.NEED_INPUT;
+        final Progress progress = finish(output);
+        assert isKeepingTexts || !hasVarcharSlice(output) : "per-morsel HashGroupBy emitted unowned VARCHAR slice";
+        return progress == Progress.HAVE_MORE_OUTPUT ? Progress.HAVE_MORE_OUTPUT : Progress.NEED_INPUT;
     }
 
     @Override
@@ -155,6 +181,11 @@ final class HashGroupBy implements BatchOperator {
 
     @Override
     public void openMorsel(int ordinal) {
+        if (!isKeepingTexts) {
+            isKeepingTexts = true;
+            hasCopies = true;
+            reader.setKeepTexts(true);
+        }
         if (partCount >= 0) {
             groups.restart();
             partCount = -1;

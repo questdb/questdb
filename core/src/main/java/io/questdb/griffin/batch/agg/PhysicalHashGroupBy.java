@@ -41,7 +41,9 @@ import org.jetbrains.annotations.Nullable;
  * than the number of the rows. Owns that of its groups.
  */
 public final class PhysicalHashGroupBy extends PhysicalOperator<BatchOperator> {
+    private final int countColumnCount;
     private final PhysicalHashGroups groups;
+    private final boolean isKeepingTexts;
     private final @Nullable Handle<DriverSegment> segment;
 
     /**
@@ -49,16 +51,46 @@ public final class PhysicalHashGroupBy extends PhysicalOperator<BatchOperator> {
      * {@code groups}.
      */
     public PhysicalHashGroupBy(PhysicalHashGroups groups, @Nullable Handle<DriverSegment> segment) {
-        super(groups.getSpec().isRowCount() ? RowCount.TRAITS : BatchTraits.BLOCKING);
+        this(groups, 0, segment, false);
+    }
+
+    private PhysicalHashGroupBy(PhysicalHashGroups groups, int countColumnCount, @Nullable Handle<DriverSegment> segment, boolean isKeepingTexts) {
+        super(countColumnCount > 0 || groups.getSpec().isRowCount() || groups.getSpec().isSymbolDistinctCount()
+                ? RowCount.TRAITS : BatchTraits.BLOCKING);
         this.groups = groups;
+        this.countColumnCount = countColumnCount;
         this.segment = segment;
+        this.isKeepingTexts = isKeepingTexts;
+    }
+
+    /**
+     * Builds a single-worker {@link RowCount} over count-only {@code groups} that emits {@code columnCount} count columns.
+     */
+    public static PhysicalHashGroupBy ofGroupCount(PhysicalHashGroups groups, int columnCount, @Nullable Handle<DriverSegment> segment) {
+        assert groups.getSpec().isCountOnly() && columnCount > 0;
+        return new PhysicalHashGroupBy(groups, columnCount, segment, false);
+    }
+
+    /**
+     * Builds a per-morsel {@link HashGroupBy} whose output batches own their VARCHAR texts across morsel restarts.
+     */
+    public static PhysicalHashGroupBy ofMorsels(PhysicalHashGroups groups) {
+        return new PhysicalHashGroupBy(groups, 0, null, true);
     }
 
     @Override
     protected BatchOperator build(ExecutionScope scope, int driver) throws SqlException {
         final DriverSegment rows = segment != null ? scope.get(segment) : null;
+        if (countColumnCount > 0) {
+            return new RowCount(countColumnCount, rows, (HashGroups) groups.newInstance(scope, driver), scope.getMemory());
+        }
+        if (groups.getSpec().isSymbolDistinctCount()) {
+            final CountDistinctSymbol count = new CountDistinctSymbol(groups.getSpec(), rows, scope.getMemory());
+            scope.onBuild(groups, count.getSink());
+            return count;
+        }
         if (!groups.getSpec().isRowCount()) {
-            return new HashGroupBy((HashGroups) groups.newInstance(scope, driver), rows);
+            return new HashGroupBy((HashGroups) groups.newInstance(scope, driver), rows, isKeepingTexts);
         }
         final RowCount count = new RowCount(groups.getSpec().getMetadata().getColumnCount(), rows, scope.getMemory());
         scope.onBuild(groups, count.getCounts());

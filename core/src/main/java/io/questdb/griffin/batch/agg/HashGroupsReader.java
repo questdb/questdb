@@ -53,20 +53,21 @@ final class HashGroupsReader implements FetchedRows.GroupFetcher {
     private final boolean isKept;
     // read the keys of numbered groups in the kernel, see HashGroups#addNumberedReaders
     private final LongList numberedHandles = new LongList();
+    private boolean isKeepingTexts;
     private int set;
 
     /**
-     * A reader of every column of the groups. {@code groups}: owns what the reader has in the kernel.
+     * A reader of the read columns of the groups. {@code groups}: owns what the reader has in the kernel.
      */
     HashGroupsReader(HashGroups groups) {
-        this(groups, null, true);
+        this(groups, groups.getSpec().getReadColumns(), true, false);
     }
 
     /**
-     * A reader of every column of the groups, kept between executions when {@code isKept}.
+     * A reader of the read columns of the groups, kept between executions when {@code isKept}.
      */
     HashGroupsReader(HashGroups groups, boolean isKept) {
-        this(groups, null, isKept);
+        this(groups, groups.getSpec().getReadColumns(), isKept, false);
     }
 
     /**
@@ -74,8 +75,13 @@ final class HashGroupsReader implements FetchedRows.GroupFetcher {
      * {@code isKept}: whether the reader stays for the next execution.
      */
     HashGroupsReader(HashGroups groups, @Nullable IntHashSet columns, boolean isKept) {
+        this(groups, columns, isKept, false);
+    }
+
+    HashGroupsReader(HashGroups groups, @Nullable IntHashSet columns, boolean isKept, boolean isKeepingTexts) {
         this.groups = groups;
         this.isKept = isKept;
+        this.isKeepingTexts = isKeepingTexts;
         setColumns(columns);
         groups.addReader(this);
         this.groupOutput = new GroupOutput(groups.getSpec());
@@ -182,6 +188,16 @@ final class HashGroupsReader implements FetchedRows.GroupFetcher {
         }
     }
 
+    void setKeepTexts(boolean isKeepingTexts) {
+        this.isKeepingTexts = isKeepingTexts;
+        for (int i = 0, n = handles.size(); i < n; i++) {
+            final long handle = handles.getQuick(i);
+            if (handle != 0) {
+                NativeGroups.setKeepTexts(handle, isKeepingTexts);
+            }
+        }
+    }
+
     /**
      * Has the reader read groups of set {@code set}.
      */
@@ -191,7 +207,11 @@ final class HashGroupsReader implements FetchedRows.GroupFetcher {
             handles.setAll(groups.getSpec().getSetCount(), 0);
         }
         if (handles.getQuick(set) == 0) {
-            handles.setQuick(set, groups.createReader(set, columns.getQuick(set).getPicked()));
+            final long handle = groups.createReader(set, columns.getQuick(set).getPicked());
+            handles.setQuick(set, handle);
+            if (isKeepingTexts) {
+                NativeGroups.setKeepTexts(handle, true);
+            }
         }
         if (groups.isNumbered() && numberedHandles.size() == 0) {
             groups.addNumberedReaders(columns.getQuick(set), numberedHandles);

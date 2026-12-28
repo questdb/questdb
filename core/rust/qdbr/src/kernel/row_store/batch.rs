@@ -870,6 +870,26 @@ impl RowBatch {
         Ok(())
     }
 
+    /// Returns whether every non-empty VARCHAR view in `self.buffers` points inside its own arena.
+    pub fn owns_all_varchar_texts(&self) -> bool {
+        for buffer in self.buffers.iter().take(self.used_buffers) {
+            if buffer.ty != SqlType::VARCHAR {
+                continue;
+            }
+            let Ok(views) = buffer.vector.values::<View>() else {
+                return false;
+            };
+            let arena = buffer.vector.arena();
+            let mut near = 0;
+            for view in views {
+                if !view.is_null() && !view.is_empty() && !arena.holds(view.address(), &mut near) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Shares the backing memory of the variable-width column described by `desc` when this
     /// [`RowBatch`] owns it and the live values for `rows` fill at least half of its buffer.
     ///

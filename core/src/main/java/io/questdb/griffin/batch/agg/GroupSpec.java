@@ -96,9 +96,11 @@ public final class GroupSpec {
     private final IntList guardColumns = new IntList();
     // the rows with the conditions that the first projection computes, which the second one reads
     private final RecordMetadata input;
+    private final boolean isCountOnly;
     private final boolean isMorselOrdered;
     private final boolean isRowCount;
     private final boolean isStream;
+    private final boolean isSymbolDistinctCount;
     private final GenericRecordMetadata metadata = new GenericRecordMetadata();
     // the columns of the groups whose values a read computes from all values of the group
     private final IntHashSet costlyColumns = new IntHashSet();
@@ -107,6 +109,8 @@ public final class GroupSpec {
     // what the numbers lead to, or null
     private final @Nullable BuildRowNumbers numbers;
     private final GroupingPlan plan;
+    // output columns read by upstream operators, or null when every output column is read
+    private @Nullable IntHashSet readColumns;
     private final InputProjection rows;
     private final OutputSchema schema;
     // the stream key that the kernel computes from the column that the rows have for it, or null
@@ -121,7 +125,7 @@ public final class GroupSpec {
     private final IntList tupleColumns = new IntList();
 
     private GroupSpec(GroupingPlan plan, RecordMetadata input, @Nullable BuildRowNumbers numbers, boolean isStream, boolean isMorselOrdered,
-                      boolean isRowCount) {
+                      boolean isRowCount, boolean isCountOnly, boolean isSymbolDistinctCount) {
         this.plan = plan;
         this.numberColumn = numbers != null ? numbers.columnBelow(plan) : -1;
         this.numbers = numberColumn > -1 ? numbers : null;
@@ -134,6 +138,8 @@ public final class GroupSpec {
         this.isStream = isStream;
         this.isMorselOrdered = isMorselOrdered;
         this.isRowCount = isRowCount;
+        this.isCountOnly = isCountOnly;
+        this.isSymbolDistinctCount = isSymbolDistinctCount;
     }
 
     /**
@@ -182,11 +188,23 @@ public final class GroupSpec {
      * The grouping of {@code plan} over rows of {@code input}, which have {@code numbers}, unless null.
      */
     public static GroupSpec of(AggregatePlan plan, RecordMetadata input, @Nullable BuildRowNumbers numbers) throws SqlException {
-        final GroupSpec spec = new GroupSpec(plan, input, numbers, false, isMorselOrdered(plan), BatchAggregateCompiler.isRowCountOnly(plan));
+        final boolean isRowCount = BatchAggregateCompiler.isRowCountOnly(plan);
+        final boolean isSymbolDistinctCount = !isRowCount && BatchAggregateCompiler.isSymbolDistinctCountOnly(plan);
+        final GroupSpec spec = new GroupSpec(plan, input, numbers, false, isMorselOrdered(plan), isRowCount, false, isSymbolDistinctCount);
         spec.group(plan, -1);
         if (spec.numbers != null) {
             spec.numbers.take();
         }
+        return spec;
+    }
+
+    /**
+     * A count-only grouping of {@code plan} (keyed, no aggregates) whose consumer reads only the total group count.
+     */
+    public static GroupSpec ofCountOnly(AggregatePlan plan, RecordMetadata input) throws SqlException {
+        assert !plan.isSingleGroup() && !plan.hasGroupingSets() && plan.getAggregates().size() == 0;
+        final GroupSpec spec = new GroupSpec(plan, input, null, false, false, false, true, false);
+        spec.group(plan, -1);
         return spec;
     }
 
@@ -197,7 +215,7 @@ public final class GroupSpec {
      */
     static GroupSpec ofStream(AggregatePlan plan, RecordMetadata input, ExpressionPlanData planData, ExecutionScope scope) throws SqlException {
         assert plan.getStreamKeyIndex() >= 0 : "a stream GROUP BY without its key";
-        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false);
+        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false, false, false);
         final BoundExpression key = plan.getGroupingExpressions().getQuick(plan.getStreamKeyIndex());
         final int column = spec.streamKeyInput(key, planData, scope);
         if (column >= 0) {
@@ -223,7 +241,7 @@ public final class GroupSpec {
      * the buckets, by which they arrive in order, of the timestamps in column {@code timestampColumn}.
      */
     public static GroupSpec ofSampleBy(SampleByPlan plan, RecordMetadata input, int timestampColumn, int bucketColumn) throws SqlException {
-        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false);
+        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false, false, false);
         final OutputSchema schema = plan.getChild().getOutput();
         final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
         final KeySet set = new KeySet();
@@ -513,6 +531,46 @@ public final class GroupSpec {
     }
 
     /**
+     * Whether this keyed grouping only counts distinct groups without retaining partitions.
+     */
+    public boolean isCountOnly() {
+        return isCountOnly;
+    }
+
+    /**
+     * See {@link #isMorselOrdered(AggregatePlan)}.
+     */
+    public boolean isMorselOrdered() {
+        return isMorselOrdered;
+    }
+
+    /**
+     * The columns of the input holding the arguments of the aggregate calls, in call order.
+     */
+    IntList getArgumentColumns() {
+        return argumentColumns;
+    }
+
+    /**
+     * The output columns read by upstream operators, or null when every output column is read.
+     */
+    @Nullable IntHashSet getReadColumns() {
+        return readColumns;
+    }
+
+    /**
+     * Whether any read column of the groups has values of a varying size, which a batch may leave where the groups have them.
+     */
+    boolean hasReadVarSizeColumns() {
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (isColumnRead(i) && ColumnType.isVarSize(metadata.getColumnType(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether a column of the groups has values of a varying size, which a batch may leave where the groups have them.
      */
     boolean hasVarSizeColumns() {
@@ -533,10 +591,10 @@ public final class GroupSpec {
     }
 
     /**
-     * See {@link #isMorselOrdered(AggregatePlan)}.
+     * Whether output column {@code column} is read by an upstream operator.
      */
-    public boolean isMorselOrdered() {
-        return isMorselOrdered;
+    boolean isColumnRead(int column) {
+        return readColumns == null || readColumns.contains(column);
     }
 
     /**
@@ -544,6 +602,14 @@ public final class GroupSpec {
      */
     boolean isRowCount() {
         return isRowCount;
+    }
+
+    /**
+     * Whether this single-group aggregate consists solely of unfiltered {@code count_distinct(sym)} over static
+     * {@code SYMBOL} input columns, see {@link CountDistinctSymbol}.
+     */
+    boolean isSymbolDistinctCount() {
+        return isSymbolDistinctCount;
     }
 
     /**
@@ -804,6 +870,19 @@ public final class GroupSpec {
             sets.getQuick(NUMBER_SET).placeNumbers(numbers, calls.size());
         }
         metadata.setTimestampIndex(PhysicalProperties.timestampIndex(plan));
+        if (!isStream && !isCountOnly && plan.hasReadOutputColumns()) {
+            final IntList read = plan.getReadOutputColumns();
+            final IntHashSet readSet = new IntHashSet(read.size());
+            for (int i = 0, n = read.size(); i < n; i++) {
+                readSet.add(read.getQuick(i));
+            }
+            if (plan.getStreamKeyIndex() >= 0) {
+                readSet.add(plan.getStreamKeyIndex());
+            }
+            if (readSet.size() < metadata.getColumnCount()) {
+                this.readColumns = readSet;
+            }
+        }
         return this;
     }
 

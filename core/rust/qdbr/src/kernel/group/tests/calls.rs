@@ -36,7 +36,7 @@ use crate::kernel::row_store::RowBatch;
 use crate::kernel::sample_by::ffi::*;
 use rand::SeedableRng;
 use std::mem::MaybeUninit;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use std::slice;
 
 const HAS_OUTPUT: i64 = 1;
@@ -679,5 +679,151 @@ fn part_bytes_and_free_part_run_through_the_entry_points() {
         qdb_group_destroy_spec(spec);
     }
 
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn count_only_runs_through_the_entry_points() {
+    let mut rng = StdRng::seed_from_u64(42);
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let allocator: *const QdbAllocator = &allocator;
+
+    // Validation errors: null spec, spec with aggregates, spec without keys.
+    assert_eq!(
+        qdb_group_create_count_only(null(), allocator, 2, 0, 0),
+        FAILED_CALL
+    );
+    assert_eq!(qdb_group_count(null()), FAILED_CALL);
+    {
+        let calls = calls();
+        let desc_with_calls = description(&calls);
+        let spec_with_calls = address(qdb_group_create_spec(&desc_with_calls, allocator));
+        assert_eq!(
+            qdb_group_create_count_only(spec_with_calls, allocator, 2, 0, 0),
+            FAILED_CALL
+        );
+        qdb_group_destroy_spec(spec_with_calls);
+
+        let desc_no_keys = SpecDesc {
+            keys: null(),
+            key_count: 0,
+            ordered_count: 0,
+            calls: null(),
+            call_count: 0,
+            is_backward: 0,
+        };
+        let spec_no_keys = address(qdb_group_create_spec(&desc_no_keys, allocator));
+        assert_eq!(
+            qdb_group_create_count_only(spec_no_keys, allocator, 2, 0, 0),
+            FAILED_CALL
+        );
+        qdb_group_destroy_spec(spec_no_keys);
+    }
+
+    // Valid count-only grouping: empty (bits == 0), then renew -> partitioned (bits > 0).
+    let keys = [TypedColumn { column: 0, ty: SqlType::LONG.code() }];
+    let desc = SpecDesc {
+        keys: keys.as_ptr(),
+        key_count: 1,
+        ordered_count: 0,
+        calls: null(),
+        call_count: 0,
+        is_backward: 0,
+    };
+    let spec = address(qdb_group_create_spec(&desc, allocator));
+    let grouping = address(qdb_group_create_count_only(spec, allocator, 2, 1 << 20, 0));
+    let drivers = [
+        address(qdb_group_create_driver(spec, allocator)),
+        address(qdb_group_create_driver(spec, allocator)),
+    ];
+
+    // Before finish/next_round, count fails.
+    assert_eq!(qdb_group_count(grouping), FAILED_CALL);
+
+    // Run 1: empty (0 rows) -> count == 0.
+    for &driver in &drivers {
+        assert_eq!(qdb_group_finish(grouping, driver), 0);
+    }
+    assert_eq!(qdb_group_next_round(grouping), 0);
+    assert_eq!(qdb_group_count(grouping), 0);
+    assert_eq!(qdb_group_parts(grouping), 0);
+    assert_eq!(qdb_group_part_bytes(grouping), 0);
+
+    // Renew -> Run 2: 2 drivers x 20,000 keys with 5,000 overlap -> 35,000 distinct keys (partitioned).
+    assert_eq!(qdb_group_renew(grouping, 2, 0), 0);
+    for &driver in &drivers {
+        assert_eq!(qdb_group_renew_driver(driver, grouping, 0), 0);
+    }
+    for (idx, &driver) in drivers.iter().enumerate() {
+        let base = (idx as i64) * 15_000;
+        let rows: Vec<_> = (base..base + 20_000).map(|k| vec![long(k)]).collect();
+        let relation = Relation::new(vec![SqlType::LONG], rows, 1, &mut rng);
+        let batch = relation.batch(&relation.rows, &mut rng);
+        let input = InputDesc {
+            columns: batch.descs.as_ptr(),
+            column_count: 1,
+            rows: relation.rows.len() as i64,
+            tokens: null(),
+            first_token: 0,
+            lasting: null(),
+        };
+        assert_eq!(qdb_group_push(grouping, driver, &input), NEEDS_INPUT);
+        assert_eq!(qdb_group_finish(grouping, driver), 20_000);
+        batch.end();
+    }
+    let mut saw_round = false;
+    loop {
+        let tasks = qdb_group_next_round(grouping);
+        assert!(tasks >= 0, "{}", failure_message());
+        if tasks == 0 {
+            break;
+        }
+        saw_round = true;
+        assert_eq!(qdb_group_count(grouping), FAILED_CALL);
+        for task in 0..tasks {
+            assert_eq!(
+                qdb_group_merge(grouping, drivers[(task as usize) % drivers.len()], task),
+                0,
+                "{}",
+                failure_message()
+            );
+        }
+    }
+    assert!(saw_round);
+    assert_eq!(qdb_group_count(grouping), 35_000);
+    assert_eq!(qdb_group_parts(grouping), 0);
+    assert_eq!(qdb_group_part_bytes(grouping), 0);
+
+    for driver in drivers {
+        qdb_group_destroy_driver(driver);
+    }
+    qdb_group_destroy(grouping);
+    qdb_group_destroy_spec(spec);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn group_reader_keep_texts_entry_point() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let allocator: *const QdbAllocator = &allocator;
+
+    assert_eq!(qdb_group_reader_keep_texts(null_mut(), 1), FAILED_CALL);
+    let keys = [TypedColumn { column: 0, ty: SqlType::VARCHAR.code() }];
+    let desc = SpecDesc {
+        keys: keys.as_ptr(),
+        key_count: 1,
+        ordered_count: 0,
+        calls: null(),
+        call_count: 0,
+        is_backward: 0,
+    };
+    let spec = address(qdb_group_create_spec(&desc, allocator));
+    let reader = address(qdb_group_create_reader(spec, null(), 0, allocator));
+    assert_eq!(qdb_group_reader_keep_texts(reader, 1), 0);
+    assert_eq!(qdb_group_reader_keep_texts(reader, 0), 0);
+    qdb_group_destroy_reader(reader);
+    qdb_group_destroy_spec(spec);
     assert_eq!(tas.rss_mem_used(), 0);
 }

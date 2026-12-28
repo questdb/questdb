@@ -152,7 +152,7 @@ public final class BatchAggregateCompiler {
      * {@code count(*)} without a filter, whose kernel counts the rows of a batch from their number alone, so that the
      * aggregate need not read an input that reports its size.
      */
-    static boolean isRowCountOnly(AggregatePlan plan) {
+    public static boolean isRowCountOnly(AggregatePlan plan) {
         final ObjList<FunctionExpression> calls = plan.getAggregates();
         if (!plan.isSingleGroup() || calls.size() == 0) {
             return false;
@@ -160,6 +160,36 @@ public final class BatchAggregateCompiler {
         for (int i = 0, n = calls.size(); i < n; i++) {
             final FunctionFactoryDescriptor overload = calls.getQuick(i).getOverload();
             if (overload.getImplementation() instanceof FilteredAggregateFactory || overload.getAggregateLowering() != AggregateLowering.Family.COUNT_STAR) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether every call of {@code plan}, a single-group aggregate, is an unfiltered {@code count_distinct(sym)}
+     * over a direct static {@code SYMBOL} input column, eligible for early-exit symbol distinct counting.
+     */
+    public static boolean isSymbolDistinctCountOnly(AggregatePlan plan) {
+        final ObjList<FunctionExpression> calls = plan.getAggregates();
+        if (!plan.isSingleGroup() || calls.size() == 0) {
+            return false;
+        }
+        final OutputSchema input = plan.getChild().getOutput();
+        for (int i = 0, n = calls.size(); i < n; i++) {
+            final FunctionExpression call = calls.getQuick(i);
+            final FunctionFactoryDescriptor overload = call.getOverload();
+            if (overload.getImplementation() instanceof FilteredAggregateFactory
+                    || overload.getAggregateLowering() != AggregateLowering.Family.COUNT_DISTINCT
+                    || call.getArgumentCount() != 1) {
+                return false;
+            }
+            final BoundExpression arg = call.argumentAt(0);
+            if (!(arg instanceof ColumnExpression col) || col.isCast() || !ColumnType.isSymbol(col.getDataType())) {
+                return false;
+            }
+            final int inputIdx = input.getColumnIndexById(col.getColumnId());
+            if (inputIdx < 0 || !input.isSymbolTableStatic(inputIdx)) {
                 return false;
             }
         }

@@ -123,6 +123,9 @@ pub struct GroupReader {
     states: AcVec<u64>,
     /// The part, and the groups of it that a batch returned.
     part: Option<(usize, usize)>,
+    /// When true, copy external VARCHAR texts into each output batch so batches stay valid after
+    /// the grouping is renewed or restarted per morsel.
+    keeps_texts: bool,
 }
 
 impl Renew for GroupReader {
@@ -147,7 +150,13 @@ impl GroupReader {
             keys: AcVec::new_in(allocator.clone()),
             states: AcVec::new_in(allocator.clone()),
             part: None,
+            keeps_texts: false,
         })
+    }
+
+    /// Configures whether output batches copy external VARCHAR texts into their own arena.
+    pub fn set_keep_texts(&mut self, keeps_texts: bool) {
+        self.keeps_texts = keeps_texts;
     }
 
     /// Begins the part `part` of a result.
@@ -206,18 +215,24 @@ impl GroupReader {
             .ok_or_else(|| KernelError::invalid("a reader of groups without a part"))?;
         let rows = BATCH_ROWS.min(part.groups - from.min(part.groups));
         let (groups, first) = (part.run, part.first + from);
-        if self.spec.keys.is_some() {
+        if self.spec.keys.is_some() && !self.columns.keys.is_empty() {
             self.keys.resize(rows, 0)?;
+            address_run(groups.key(first), groups.key_stride, &mut self.keys);
         }
-        self.states.resize(rows, 0)?;
-        address_run(groups.key(first), groups.key_stride, &mut self.keys);
-        address_run(groups.state(first), groups.state_stride, &mut self.states);
+        if !self.columns.calls.is_empty() {
+            self.states.resize(rows, 0)?;
+            address_run(groups.state(first), groups.state_stride, &mut self.states);
+        }
         batch.clear();
         // SAFETY: the groups are complete; the rest is forwarded to the caller.
         unsafe {
             self.columns
-                .write(&self.spec, &self.keys, &self.states, false, batch)
-        }?;
+                .write(&self.spec, &self.keys, &self.states, false, batch)?;
+            if self.keeps_texts {
+                batch.keep_texts()?;
+                debug_assert!(batch.owns_all_varchar_texts());
+            }
+        }
         batch.end(rows, None)?;
         self.part = Some((index, from + rows));
         Ok(if from + rows < part.groups {
@@ -241,11 +256,18 @@ impl GroupReader {
         if !Arc::ptr_eq(&self.spec, &grouping.spec) {
             return Err(KernelError::invalid("a reader of another GROUP BY"));
         }
-        let Self { spec, columns, keys, states, .. } = self;
+        let Self { spec, columns, keys, states, keeps_texts, .. } = self;
+        let keeps_texts = *keeps_texts;
         fetch.read_with(batch, |ids, batch| {
-            keys.resize(ids.len(), 0)?;
-            states.resize(ids.len(), 0)?;
-            for ((&id, key), state) in ids.iter().zip(keys.iter_mut()).zip(states.iter_mut()) {
+            let reads_keys = !columns.keys.is_empty();
+            let reads_calls = !columns.calls.is_empty();
+            if reads_keys {
+                keys.resize(ids.len(), 0)?;
+            }
+            if reads_calls {
+                states.resize(ids.len(), 0)?;
+            }
+            for (at, &id) in ids.iter().enumerate() {
                 let (part, group) = split_id(id);
                 let part = grouping.part(part)?;
                 if group >= part.groups {
@@ -254,12 +276,24 @@ impl GroupReader {
                         part.groups
                     )));
                 }
-                *key = part.run.key(part.first + group);
-                *state = part.run.state(part.first + group);
-                prefetch_read(*state as *const u8);
+                if reads_keys {
+                    keys[at] = part.run.key(part.first + group);
+                }
+                if reads_calls {
+                    let state = part.run.state(part.first + group);
+                    states[at] = state;
+                    prefetch_read(state as *const u8);
+                }
             }
             // SAFETY: the groups are complete; the rest is forwarded to the caller.
-            unsafe { columns.write(spec, keys, states, true, batch) }
+            unsafe {
+                columns.write(spec, keys, states, true, batch)?;
+                if keeps_texts {
+                    batch.keep_texts()?;
+                    debug_assert!(batch.owns_all_varchar_texts());
+                }
+            }
+            Ok(())
         })
     }
 }

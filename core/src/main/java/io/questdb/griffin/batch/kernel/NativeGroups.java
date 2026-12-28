@@ -71,7 +71,9 @@ public final class NativeGroups {
     public static final int SPEC_SIZE = 48;
     private static final MethodHandle BEGIN = NativeCalls.bind("qdb_group_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BEGIN_PART = NativeCalls.bindGetter("qdb_group_reader_begin", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle COUNT = NativeCalls.bindGetter("qdb_group_count", JAVA_LONG);
     private static final MethodHandle CREATE = NativeCalls.bind("qdb_group_create", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle CREATE_COUNT_ONLY = NativeCalls.bind("qdb_group_create_count_only", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CREATE_DRIVER = NativeCalls.bind("qdb_group_create_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE_READER = NativeCalls.bind("qdb_group_create_reader", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE_SPEC = NativeCalls.bind("qdb_group_create_spec", JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -83,6 +85,7 @@ public final class NativeGroups {
     private static final MethodHandle FETCH = NativeCalls.bind("qdb_group_reader_fetch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FINISH = NativeCalls.bind("qdb_group_finish", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FREE_PART = NativeCalls.bind("qdb_group_free_part", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle KEEP_TEXTS = NativeCalls.bind("qdb_group_reader_keep_texts", JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle MERGE = NativeCalls.bind("qdb_group_merge", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT = NativeCalls.bind("qdb_group_reader_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT_ROUND = NativeCalls.bind("qdb_group_next_round", JAVA_LONG, JAVA_LONG);
@@ -119,12 +122,34 @@ public final class NativeGroups {
     }
 
     /**
+     * The total number of distinct groups in {@code grouping}, once every merge round ended.
+     */
+    public static long count(long grouping) {
+        try {
+            return NativeCalls.check((long) COUNT.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
      * {@code expectedGroups}: the groups there may be, or 0; {@code priorBits}: the bits of the hash that all of the rows
      * share.
      */
     public static long create(long spec, long allocator, int driverCount, long expectedGroups, int priorBits) {
         try {
             return NativeCalls.check((long) CREATE.invokeExact(spec, allocator, driverCount, expectedGroups, priorBits));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Creates a count-only grouping (keys without aggregates) that counts distinct groups without retaining partitions.
+     */
+    public static long createCountOnly(long spec, long allocator, int driverCount, long expectedGroups, int priorBits) {
+        try {
+            return NativeCalls.check((long) CREATE_COUNT_ONLY.invokeExact(spec, allocator, driverCount, expectedGroups, priorBits));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
@@ -329,6 +354,15 @@ public final class NativeGroups {
     public static void renewReader(long reader, long excess) {
         try {
             NativeCalls.check((long) RENEW_READER.invokeExact(reader, excess));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Configures whether {@code reader} copies external VARCHAR texts into each output batch. */
+    public static void setKeepTexts(long reader, boolean isKeepingTexts) {
+        try {
+            NativeCalls.check((long) KEEP_TEXTS.invokeExact(reader, isKeepingTexts ? 1 : 0));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
