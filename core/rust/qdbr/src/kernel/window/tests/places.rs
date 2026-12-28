@@ -87,6 +87,7 @@ impl Window {
             times: Some(self.layout.cells::<i64>(3)),
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         }
     }
 }

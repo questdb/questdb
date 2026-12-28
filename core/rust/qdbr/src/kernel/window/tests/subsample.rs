@@ -124,6 +124,7 @@ impl Input {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         // SAFETY: the layout has a value of each type for each row.
         let function = unsafe {

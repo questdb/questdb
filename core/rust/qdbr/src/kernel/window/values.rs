@@ -111,6 +111,19 @@ pub enum Pick {
     Last(Frame),
 }
 
+/// Steady `ROWS` fast-copy descriptor for `first_value`/`nth_value`/`last_value` without
+/// `IGNORE NULLS` or `EXCLUDE CURRENT ROW`.
+#[derive(Copy, Clone)]
+enum SteadyRows {
+    /// `Pick::Nth(number, frame)` with `lo <= 0`, `hi >= 0`, `lo <= hi`.
+    Nth {
+        number: usize,
+        d_lo: usize,
+        d_hi: usize,
+    },
+    /// `Pick::Last(frame)` with `hi > 0`, `lo <= hi`.
+    Last { lo: i64, d_hi: usize },
+}
 /// What a row gets when no other row has a value for it, unless it has a default.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Missing {
@@ -239,6 +252,151 @@ impl Values {
             Pick::Last(frame) if frame.hi == 0 => Some(0),
             _ => None,
         }
+    }
+
+    /// Returns a steady `ROWS` fast-copy descriptor when `first_value`/`nth_value`/`last_value`
+    /// can copy contiguous slices directly without per-row bounds or `finder.sources`.
+    #[inline(always)]
+    fn steady_rows(&self) -> Option<SteadyRows> {
+        if self.present.is_some() {
+            return None;
+        }
+        match self.pick {
+            Pick::Nth(number, frame)
+                if !frame.is_range
+                    && !frame.is_excluding_current
+                    && frame.lo != UNBOUNDED_PRECEDING
+                    && frame.lo <= 0
+                    && frame.hi >= 0 =>
+            {
+                let d_lo = usize::try_from(frame.lo.unsigned_abs()).ok()?;
+                let d_hi = usize::try_from(frame.hi).ok()?;
+                Some(SteadyRows::Nth { number, d_lo, d_hi })
+            }
+            Pick::Last(frame)
+                if !frame.is_range
+                    && !frame.is_excluding_current
+                    && frame.hi > 0
+                    && frame.lo <= frame.hi =>
+            {
+                let d_hi = usize::try_from(frame.hi).ok()?;
+                Some(SteadyRows::Last { lo: frame.lo, d_hi })
+            }
+            _ => None,
+        }
+    }
+
+    /// Writes `first_value`/`nth_value`/`last_value` over steady bounded `ROWS` frames via
+    /// contiguous slice copies and fills instead of per-row bounds and branches.
+    #[inline(always)]
+    fn write_steady_rows<T: Value>(
+        &self,
+        rows: &Rows,
+        piece: &Range<usize>,
+        steady: SteadyRows,
+        buffer: &mut Buffer,
+        out: &mut [T],
+    ) -> KernelResult<()> {
+        let is_plain_null = self.default.is_none() && self.missing == Missing::Null;
+        // SAFETY: a value has at most 32 bytes, and any bits make one.
+        let null_val: T = unsafe { (self.null.as_ptr() as *const T).read_unaligned() };
+        let fill_missing = #[inline(always)]
+        |dst: &mut [T], start: usize, range: Range<usize>| {
+            if range.is_empty() {
+                return;
+            }
+            if is_plain_null {
+                dst.fill(null_val);
+            } else {
+                for (pos, slot) in range.zip(dst.iter_mut()) {
+                    *slot = self.missing(rows, start, pos);
+                }
+            }
+        };
+        rows.partitions.for_each_run(
+            piece.clone(),
+            #[inline(always)]
+            |run| {
+                let dst = &mut out[run.lo - piece.start..run.hi - piece.start];
+                match steady {
+                    SteadyRows::Nth { number, d_lo, d_hi } => {
+                        let clamp_end = run.start.saturating_add(d_lo).clamp(run.lo, run.hi);
+                        if run.lo < clamp_end {
+                            let pre_dst = &mut dst[..clamp_end - run.lo];
+                            if let Some(nth) =
+                                run.start.checked_add(number).filter(|&n| n < run.end)
+                            {
+                                let valid_start = nth.saturating_sub(d_hi).clamp(run.lo, clamp_end);
+                                fill_missing(
+                                    &mut pre_dst[..valid_start - run.lo],
+                                    run.start,
+                                    run.lo..valid_start,
+                                );
+                                if valid_start < clamp_end {
+                                    // SAFETY: `new` asked for readable values for all rows.
+                                    let val: T = unsafe { self.values.read(rows.order.row(nth)) };
+                                    pre_dst[valid_start - run.lo..].fill(val);
+                                }
+                            } else {
+                                fill_missing(pre_dst, run.start, run.lo..clamp_end);
+                            }
+                        }
+                        if clamp_end < run.hi {
+                            let body_dst = &mut dst[clamp_end - run.lo..];
+                            if number > d_lo.saturating_add(d_hi) {
+                                fill_missing(body_dst, run.start, clamp_end..run.hi);
+                            } else if number <= d_lo {
+                                let shift_back = d_lo - number;
+                                let src = (clamp_end - shift_back)..(run.hi - shift_back);
+                                // SAFETY: `new` asked for readable values.
+                                let vals =
+                                    unsafe { self.values.values::<T>(rows.order, src, buffer) }?;
+                                body_dst.copy_from_slice(vals);
+                            } else {
+                                let shift_fwd = number - d_lo;
+                                let copy_end =
+                                    run.end.saturating_sub(shift_fwd).clamp(clamp_end, run.hi);
+                                if clamp_end < copy_end {
+                                    let src = (clamp_end + shift_fwd)..(copy_end + shift_fwd);
+                                    // SAFETY: `new` asked for readable values.
+                                    let vals = unsafe {
+                                        self.values.values::<T>(rows.order, src, buffer)
+                                    }?;
+                                    body_dst[..copy_end - clamp_end].copy_from_slice(vals);
+                                }
+                                fill_missing(
+                                    &mut body_dst[copy_end - clamp_end..],
+                                    run.start,
+                                    copy_end..run.hi,
+                                );
+                            }
+                        }
+                    }
+                    SteadyRows::Last { lo, d_hi } => {
+                        let valid_end = if lo <= 0 {
+                            run.hi
+                        } else {
+                            let skip = usize::try_from(lo).unwrap_or(usize::MAX);
+                            run.end.saturating_sub(skip).clamp(run.lo, run.hi)
+                        };
+                        let copy_end = run.end.saturating_sub(d_hi).clamp(run.lo, valid_end);
+                        if run.lo < copy_end {
+                            let src = (run.lo + d_hi)..(copy_end + d_hi);
+                            // SAFETY: `new` asked for readable values.
+                            let vals = unsafe { self.values.values::<T>(rows.order, src, buffer) }?;
+                            dst[..copy_end - run.lo].copy_from_slice(vals);
+                        }
+                        if copy_end < valid_end {
+                            // SAFETY: `valid_end > copy_end >= run.lo >= run.start`, so `run.end > 0`.
+                            let val: T = unsafe { self.values.read(rows.order.row(run.end - 1)) };
+                            dst[copy_end - run.lo..valid_end - run.lo].fill(val);
+                        }
+                        fill_missing(&mut dst[valid_end - run.lo..], run.start, valid_end..run.hi);
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Returns `Some((is_last, is_excluding_current))` for `first_value`/`last_value IGNORE NULLS`
@@ -393,7 +551,7 @@ impl Values {
         // SAFETY: `new` asked for a cell per result, and a position is in one task.
         unsafe {
             self.results.write_all::<T>(
-                rows.order,
+                rows.output_order(),
                 piece.clone(),
                 buffer,
                 #[inline(always)]
@@ -404,6 +562,17 @@ impl Values {
                     }
                     if let Some((is_last, is_excl)) = self.whole_ignoring_nulls() {
                         return self.write_whole_ignoring_nulls(rows, piece, is_last, is_excl, out);
+                    }
+                    if rows.failed.is_none() {
+                        if let Some(steady) = self.steady_rows() {
+                            return self.write_steady_rows(
+                                rows,
+                                piece,
+                                steady,
+                                &mut finder.values,
+                                out,
+                            );
+                        }
                     }
                     finder.start(self, piece)?;
                     rows.partitions.for_each_run(
@@ -635,7 +804,9 @@ impl Function for Values {
         Ok(Some(Box::new(move |piece, frames| {
             let bounds = match self.pick {
                 Pick::Nth(_, frame) | Pick::Last(frame)
-                    if self.shift().is_none() && self.whole_ignoring_nulls().is_none() =>
+                    if self.shift().is_none()
+                        && self.whole_ignoring_nulls().is_none()
+                        && (rows.failed.is_some() || self.steady_rows().is_none()) =>
                 {
                     // SAFETY: `new` asked for timestamps.
                     unsafe { frames.of(frame, piece) }?

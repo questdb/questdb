@@ -55,7 +55,7 @@ pub const UNBOUNDED_PRECEDING: i64 = i64::MIN;
 pub const UNBOUNDED_FOLLOWING: i64 = i64::MAX;
 
 /// QuestDB's sentinel for SQL NULL in `TIMESTAMP`, `DATE`, and `LONG` columns.
-const NULL_TIME: i64 = i64::MIN;
+pub(super) const NULL_TIME: i64 = i64::MIN;
 
 /// The frame of a window function: `lo` and `hi` say how far its first and last row are
 /// from the current one, before it when negative. `lo` is the smaller one: the planner knows the
@@ -130,13 +130,71 @@ const CLOSE: usize = 64;
 type Times = Simd<i64, LANES>;
 type TimeMask = Mask<i64, LANES>;
 
+/// Shared loaded argument stretches across multiple functions evaluating the same piece.
+pub struct ArgCache {
+    entries: AcVec<(Cells, usize, Stretch)>,
+}
+
+impl ArgCache {
+    pub fn new(allocator: &QdbAllocator) -> Self {
+        Self { entries: AcVec::new_in(allocator.clone()) }
+    }
+
+    /// Ensures `(cells, width)` is loaded in the cache for `positions` and returns the index of
+    /// its entry. Only call for non-contiguous orders (`Order::Narrow` / `Order::Wide`).
+    ///
+    /// # Safety
+    /// Every row of `order` at `positions` has a readable value of `width` bytes in `cells`.
+    #[inline(always)]
+    pub unsafe fn ensure(
+        &mut self,
+        cells: Cells,
+        width: usize,
+        order: Order,
+        positions: Range<usize>,
+    ) -> KernelResult<usize> {
+        let index = match self
+            .entries
+            .iter()
+            .position(|(c, w, _)| *c == cells && *w == width)
+        {
+            Some(index) => index,
+            None => {
+                let allocator = self.entries.allocator().clone();
+                self.entries
+                    .push((cells, width, Stretch::new(cells, &allocator)?))?;
+                self.entries.len() - 1
+            }
+        };
+        let stretch = &mut self.entries[index].2;
+        if !stretch.has(&positions) {
+            // SAFETY: forwarded to the caller.
+            crate::kernel::window::memory::with_width!(width, T => unsafe {
+                stretch.load::<T>(order, positions)
+            })?;
+        }
+        Ok(index)
+    }
+
+    /// Returns the loaded stretch at `index` previously returned by [`ArgCache::ensure`].
+    #[inline(always)]
+    pub fn get(&self, index: usize) -> &Stretch {
+        &self.entries[index].2
+    }
+}
+
 /// The frames that the functions over an order have, for one piece after another of a task.
 pub struct Frames<'a> {
     rows: &'a Rows<'a>,
     tier: Tier,
     /// The bounds of each frame that differs from the others.
     bounds: AcVec<Bounds>,
+    /// Loaded argument stretches shared across functions on the same piece.
+    args: ArgCache,
 }
+
+/// Frame bounds slice pair `(from, to)`.
+pub type FrameBounds<'a> = (&'a [usize], &'a [usize]);
 
 impl<'a> Frames<'a> {
     pub fn new(rows: &'a Rows<'a>, tier: Tier, allocator: &QdbAllocator) -> Self {
@@ -144,6 +202,7 @@ impl<'a> Frames<'a> {
             rows,
             tier,
             bounds: AcVec::new_in(allocator.clone()),
+            args: ArgCache::new(allocator),
         }
     }
 
@@ -158,6 +217,24 @@ impl<'a> Frames<'a> {
         frame: Frame,
         piece: &Range<usize>,
     ) -> KernelResult<(&[usize], &[usize])> {
+        // SAFETY: forwarded to the caller.
+        let (bounds, _) = unsafe { self.of_with_args(Some(frame), piece) }?;
+        Ok(bounds)
+    }
+
+    /// Computes or reuses frame bounds when `frame` is `Some`, and returns both the bounds and
+    /// the shared per-piece argument cache.
+    ///
+    /// # Safety
+    /// Every row has a readable timestamp when `frame` is `Some` and counts time.
+    pub unsafe fn of_with_args(
+        &mut self,
+        frame: Option<Frame>,
+        piece: &Range<usize>,
+    ) -> KernelResult<(FrameBounds<'_>, &mut ArgCache)> {
+        let Some(frame) = frame else {
+            return Ok(((&[][..], &[][..]), &mut self.args));
+        };
         let known = self.bounds.iter().position(|bounds| {
             let other = bounds.frame;
             (other.is_range, other.lo, other.hi) == (frame.is_range, frame.lo, frame.hi)
@@ -177,7 +254,7 @@ impl<'a> Frames<'a> {
             // SAFETY: forwarded to the caller.
             dispatch(self.tier, Fill { bounds, rows: self.rows })?;
         }
-        Ok((&bounds.from, &bounds.to))
+        Ok(((&bounds.from, &bounds.to), &mut self.args))
     }
 }
 
@@ -264,7 +341,7 @@ pub(super) fn count_rows(frame: Frame, run: Run, from: &mut [usize], to: &mut [u
 }
 
 /// The bounds of a RANGE frame.
-struct RangeEdges {
+pub(super) struct RangeEdges {
     /// Where the rows start that are near enough, unless all are.
     first: Option<Edge>,
     /// Where those start that are too near, unless none is.
@@ -284,7 +361,7 @@ struct Edge {
 }
 
 impl RangeEdges {
-    fn new(frame: Frame, times: Cells, allocator: &QdbAllocator) -> KernelResult<Self> {
+    pub(super) fn new(frame: Frame, times: Cells, allocator: &QdbAllocator) -> KernelResult<Self> {
         let edge = |distance| -> KernelResult<Edge> {
             Ok(Edge {
                 distance,
@@ -305,12 +382,42 @@ impl RangeEdges {
         })
     }
 
+    /// Updates the backing timestamp cells while preserving edge cursor positions across stream
+    /// batches.
+    pub(super) fn set_times(&mut self, times: Cells) {
+        self.near.set_cells(times);
+        if let Some(edge) = &mut self.first {
+            edge.times.set_cells(times);
+        }
+        if let Some(edge) = &mut self.after {
+            edge.times.set_cells(times);
+        }
+    }
+
+    /// Resets edge cursors and cached stretches for a new partition or stream.
+    pub(super) fn clear(&mut self) {
+        self.near.positions = 0..0;
+        if let Some(edge) = &mut self.first {
+            edge.next = None;
+            edge.times.positions = 0..0;
+        }
+        if let Some(edge) = &mut self.after {
+            edge.next = None;
+            edge.times.positions = 0..0;
+        }
+    }
+
+    /// Earliest position that future RANGE edge advances may still inspect.
+    pub(super) fn first_pos(&self) -> usize {
+        self.first.as_ref().and_then(|edge| edge.next).unwrap_or(0)
+    }
+
     /// Loads the timestamps of `piece`.
     ///
     /// # Safety
     /// As for [`Frames::of`].
     #[inline(always)]
-    unsafe fn load(&mut self, order: Order, piece: &Range<usize>) -> KernelResult<()> {
+    pub(super) unsafe fn load(&mut self, order: Order, piece: &Range<usize>) -> KernelResult<()> {
         let edges = [&self.first, &self.after];
         let starts = edges
             .into_iter()
@@ -328,7 +435,7 @@ impl RangeEdges {
     /// # Safety
     /// As for [`Frames::of`].
     #[inline(always)]
-    unsafe fn fill<S: IsaSimd>(
+    pub(super) unsafe fn fill<S: IsaSimd>(
         &mut self,
         simd: S,
         order: Order,

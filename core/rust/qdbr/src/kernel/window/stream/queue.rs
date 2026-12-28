@@ -90,6 +90,29 @@ impl<T: Copy> Queue<T> {
         unsafe { self.grow(taken, heap) }
     }
 
+    /// Allocates room for at least `count` entries in a queue that currently holds none.
+    ///
+    /// # Safety
+    /// The queue currently holds no live entries and any previous buffer belongs to `heap`.
+    pub unsafe fn reserve_empty(&mut self, count: u64, heap: &mut Heap) -> KernelResult<()> {
+        if count <= self.room {
+            return Ok(());
+        }
+        let room = count.next_power_of_two().max(MIN_ROOM);
+        let bytes = (room as usize)
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| KernelError::invalid("a frame of too many rows"))?;
+        let entries = heap.allocate(bytes)?.cast();
+        if !self.entries.is_null() {
+            if let Some(old_bytes) = (self.room as usize).checked_mul(size_of::<T>()) {
+                // SAFETY: forwarded to the caller.
+                unsafe { heap.free(self.entries.cast(), old_bytes) };
+            }
+        }
+        *self = Self { entries, room };
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     unsafe fn grow(&mut self, taken: Range<u64>, heap: &mut Heap) -> KernelResult<()> {

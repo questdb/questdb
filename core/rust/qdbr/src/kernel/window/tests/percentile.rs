@@ -150,6 +150,7 @@ fn check_parallel_percentile_f64<const IS_CONT: bool>(
         times: None,
         is_time_descending: None,
         failed: None,
+        is_output_staged: false,
     };
     let percentiles = Percentiles::new(params, out_ty, &allocator).unwrap();
     let is_bad = percentiles.has_failure();
@@ -280,6 +281,7 @@ fn check_parallel_percentile_i64(
         times: None,
         is_time_descending: None,
         failed: None,
+        is_output_staged: false,
     };
     let percentiles = Percentiles::new(params, out_ty, &allocator).unwrap();
     let is_bad = percentiles.has_failure();
@@ -747,6 +749,7 @@ fn parallel_whole_partition_spanning_direct_and_deferred_union() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let agg = Box::new(Distinct::<i64>::new(Tier::detect()));
         // SAFETY: layout holds column 0 (i64) and result column 1 (i64).
@@ -931,6 +934,7 @@ fn parallel_whole_partition_spanning_direct_and_deferred_union() {
                 times: None,
                 is_time_descending: None,
                 failed: None,
+                is_output_staged: false,
             };
             let agg = Box::new(ExpandDistinct {
                 inner: Distinct::<i64>::new(Tier::detect()),
@@ -1001,6 +1005,7 @@ fn parallel_whole_partition_spanning_direct_and_deferred_union() {
                 times: None,
                 is_time_descending: None,
                 failed: None,
+                is_output_staged: false,
             };
             breach_everywhere(|state| {
                 let alloc = state.allocator();
@@ -1050,6 +1055,7 @@ fn parallel_whole_partition_spanning_direct_and_deferred_union() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let pct_params = [POS, 0, 0.5f64.to_bits() as i64];
         let pct = Percentiles::new(&pct_params, SqlType::DOUBLE, &allocator).unwrap();
@@ -1113,6 +1119,7 @@ fn parallel_percentile_and_whole_partition_oom_zero_leaks() {
                 times: None,
                 is_time_descending: None,
                 failed: None,
+                is_output_staged: false,
             };
             let percentiles = Percentiles::new(&list_params, SqlType::double_array(1), &allocator)?;
             // SAFETY: layout holds column 0 (f64) and result column 1 (View).
@@ -1148,6 +1155,7 @@ fn parallel_percentile_and_whole_partition_oom_zero_leaks() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let agg = Box::new(Distinct::<i64>::new(Tier::detect()));
         // SAFETY: layout holds column 0 (i64) and result column 1 (i64).
@@ -1383,6 +1391,7 @@ fn parallel_percentile_multi_round_refine_and_union_oom_and_errors() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let percentiles = Percentiles::new(&multi_params, SqlType::double_array(1), &allocator)?;
         // SAFETY: layout holds column 0 (f64) and result column 1 (View).
@@ -1418,6 +1427,7 @@ fn parallel_percentile_multi_round_refine_and_union_oom_and_errors() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let agg = Box::new(Distinct::<i64>::new(Tier::detect()));
         // SAFETY: layout holds column 0 (i64) and result column 1 (i64).
@@ -1456,6 +1466,7 @@ fn parallel_percentile_multi_round_refine_and_union_oom_and_errors() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let list_ty = SqlType::double_array(1);
         let ok_params = [
@@ -1515,6 +1526,7 @@ fn parallel_percentile_multi_round_refine_and_union_oom_and_errors() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let bad_params = [POS, 0, 1.5f64.to_bits() as i64];
         let pct = Percentiles::new(&bad_params, SqlType::DOUBLE, &allocator).unwrap();
@@ -1604,6 +1616,7 @@ fn narrow_range_and_multi_level_multi_percentile_refined_gathers() {
                     times: None,
                     is_time_descending: None,
                     failed: None,
+                    is_output_staged: false,
                 };
                 let list_ty = SqlType::double_array(1);
                 let mut params = Vec::with_capacity(2 + ps.len());

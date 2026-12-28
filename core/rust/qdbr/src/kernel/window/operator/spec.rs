@@ -203,6 +203,9 @@ pub struct WindowSpec {
     pub(super) first_result: usize,
     /// Whether each driver adds its rows up, as all calls are [totals](Call::is_total).
     pub(super) is_total: bool,
+    /// Whether this partitioned stored window delivers every used order in input order, allowing
+    /// dense counting-sort grouping into columnar storage up to `MAX_COUNTED_KEYS` partitions.
+    pub(super) is_counted_eligible: bool,
     pub(super) kept: AcVec<OwnKept>,
     pub(super) orders: AcVec<OwnOrder>,
     /// Execution schedule of orders: every non-shared host order followed immediately by the guest
@@ -468,11 +471,20 @@ impl WindowSpec {
             types.push((call.result, None))?;
         }
         let layout = RowLayout::new(head, types.iter().copied(), allocator)?;
+        let is_counted_eligible = keys.is_some()
+            && !is_total
+            && sorted_keys.is_empty()
+            && !own_calls.is_empty()
+            && order_runs.iter().all(|&order| {
+                let own = &own_orders[order];
+                own.is_presorted() || own.keys.is_empty()
+            });
         Ok(Self {
             keys,
             sorted_keys,
             first_result,
             is_total,
+            is_counted_eligible,
             kept: own_kept,
             orders: own_orders,
             order_runs,

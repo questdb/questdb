@@ -44,13 +44,20 @@
 //! tolerance from row to row have many of these.
 
 use crate::allocator::{AcVec, QdbAllocator};
-use crate::kernel::agg::extreme::Extremal;
-use crate::kernel::agg::fold::{Fold, RUN};
+use crate::kernel::agg::extreme::{Extremal, Largest};
+use crate::kernel::agg::fold::{Column, Fold, RUN};
 use crate::kernel::error::KernelResult;
-use crate::kernel::simd::Simd;
-use crate::kernel::window::aggregate::{PlainFront, WindowFold};
+use crate::kernel::simd::Simd as IsaSimd;
+use crate::kernel::window::aggregate::{FrontStates, WindowFold};
 use crate::kernel::window::memory::{Cells, Order};
+use crate::kernel::window::running::{one_by_one, one_by_one_after, one_by_one_back};
 use crate::kernel::window::{task_positions, Function, Pass, Rows};
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::num::SimdFloat;
+use std::simd::{simd_swizzle, Select, Simd};
+
+/// The vector registers of the tier without AVX2.
+const SSE2_BYTES: usize = 16 * 16;
 
 /// Doubles that differ by no more are equal.
 pub const TOLERANCE: f64 = 1e-10;
@@ -71,6 +78,83 @@ fn lower(value: f64, than: f64) -> f64 {
     }
 }
 
+/// Structure-of-arrays front stack for [`Least`], allowing contiguous 8-lane SIMD loads and
+/// stores in [`Least::sliding`] and [`Least::back`].
+pub struct LeastFront {
+    leasts: AcVec<f64>,
+    lasts: AcVec<f64>,
+}
+
+impl FrontStates<LeastState> for LeastFront {
+    fn new_in(allocator: QdbAllocator) -> Self {
+        Self {
+            leasts: AcVec::new_in(allocator.clone()),
+            lasts: AcVec::new_in(allocator),
+        }
+    }
+
+    #[inline(always)]
+    fn resize_to(&mut self, len: usize, empty: LeastState) -> KernelResult<()> {
+        let prev = self.leasts.len();
+        if prev < len {
+            self.leasts.resize(len, empty.least)?;
+            if let Err(err) = self.lasts.resize(len, empty.last) {
+                self.leasts.truncate(prev);
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> LeastState {
+        LeastState {
+            least: self.leasts[index],
+            last: self.lasts[index],
+            kept: f64::NAN,
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, index: usize, value: LeastState) {
+        self.leasts[index] = value.least;
+        self.lasts[index] = value.last;
+    }
+}
+
+/// The smaller finite lane of `a` and `b`, treating `f64::NONE` (all 1-bits NaN) as absent.
+#[inline(always)]
+fn smaller_lanes(a: Simd<f64, 8>, b: Simd<f64, 8>) -> Simd<f64, 8> {
+    if cfg!(target_arch = "aarch64") {
+        // FMINNM ignores quiet NaN (including f64::NONE) and orders zeros.
+        return a.simd_min(b);
+    }
+    // On x86, VMINPD returns its second operand on NaN or equal zeros.
+    // With f64::NONE = !0 (all 1-bits), bitwise AND recovers the finite lane.
+    let first = a.simd_lt(b).select(a, b);
+    let second = b.simd_lt(a).select(b, a);
+    Simd::from_bits(first.to_bits() & second.to_bits())
+}
+
+/// Normalizes any NaN or infinity to `f64::NONE` (all 1-bits) for [`smaller_lanes`].
+#[inline(always)]
+fn keep_none(value: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        f64::NONE
+    }
+}
+
+/// Normalizes any NaN back to canonical `f64::NAN`.
+#[inline(always)]
+fn canonical_nan(value: f64) -> f64 {
+    if value.is_nan() {
+        f64::NAN
+    } else {
+        value
+    }
+}
 /// The least value of frames that slide, or of frames that start with their partition.
 #[derive(Copy, Clone)]
 pub struct Least<const IS_SLIDING: bool>;
@@ -119,7 +203,7 @@ impl<const IS_SLIDING: bool> Fold for Least<IS_SLIDING> {
 
     /// Skips the values that replace nothing.
     #[inline(always)]
-    fn add_run<S: Simd>(self, simd: S, mut state: LeastState, values: &[f64]) -> LeastState {
+    fn add_run<S: IsaSimd>(self, simd: S, mut state: LeastState, values: &[f64]) -> LeastState {
         for values in values.chunks(RUN) {
             let least = f64::out::<false>(f64::best::<false, _>(simd, values));
             // a value that is lower than the least one is lower than the kept one
@@ -154,16 +238,14 @@ impl<const IS_SLIDING: bool> Fold for Least<IS_SLIDING> {
 
     #[inline(always)]
     fn finish(self, state: LeastState) -> f64 {
-        if IS_SLIDING {
-            state.last
-        } else {
-            state.kept
-        }
+        canonical_nan(if IS_SLIDING { state.last } else { state.kept })
     }
 }
 
 impl<const IS_SLIDING: bool> WindowFold for Least<IS_SLIDING> {
-    type Front = PlainFront<Self::State>;
+    type Front = LeastFront;
+
+    const SLIDES_BY_PIECE: bool = IS_SLIDING;
 
     #[inline(always)]
     fn merges(self, into: LeastState, from: LeastState) -> bool {
@@ -173,6 +255,205 @@ impl<const IS_SLIDING: bool> WindowFold for Least<IS_SLIDING> {
     #[inline(always)]
     fn add_before(self, state: LeastState, value: f64) -> LeastState {
         self.merge(self.add(self.empty(), value), state)
+    }
+
+    #[inline(always)]
+    unsafe fn running<S: IsaSimd>(
+        self,
+        simd: S,
+        mut state: LeastState,
+        columns: &Column<f64>,
+        first: usize,
+        out: &mut [f64],
+    ) -> LeastState {
+        if IS_SLIDING {
+            // SAFETY: forwarded to the caller.
+            return unsafe { one_by_one(self, state, columns, first, out) };
+        }
+        let values = columns
+            .dense()
+            .and_then(|values| values.get(first..first + out.len()))
+            .unwrap_or(&[]);
+        let (chunks, _) = values.as_chunks::<8>();
+        let done = 8 * chunks.len();
+        let tol = Simd::splat(TOLERANCE);
+        let mut kept = state.kept;
+        for (chunk, dst) in chunks.iter().zip(out.as_chunks_mut::<8>().0) {
+            let w = Simd::from_array(*chunk);
+            let k = Simd::splat(kept);
+            if (simd.is_finite_f64(w) & !(k - w).simd_le(tol)).any() {
+                for i in 0..8 {
+                    kept = lower(chunk[i], kept);
+                    dst[i] = kept;
+                }
+            } else {
+                *dst = k.to_array();
+            }
+        }
+        state.kept = kept;
+        // SAFETY: forwarded to the caller.
+        unsafe { one_by_one(self, state, columns, first + done, &mut out[done..]) }
+    }
+
+    #[inline(always)]
+    unsafe fn sliding<S: IsaSimd>(
+        self,
+        simd: S,
+        state: LeastState,
+        columns: &Column<f64>,
+        first: usize,
+        front: &LeastFront,
+        front_start: usize,
+        out: &mut [f64],
+    ) -> LeastState {
+        if !IS_SLIDING || S::REGISTER_BYTES <= SSE2_BYTES {
+            // SAFETY: forwarded to the caller.
+            return unsafe {
+                one_by_one_after(self, state, columns, first, front, front_start, out)
+            };
+        }
+        let values = columns
+            .dense()
+            .and_then(|values| values.get(first..first + out.len()))
+            .unwrap_or(&[])
+            .as_chunks::<8>()
+            .0;
+        let done = 8 * values.len();
+        let f_leasts = &front.leasts[front_start..front_start + out.len()];
+        let f_lasts = &front.lasts[front_start..front_start + out.len()];
+        let fronts = f_leasts
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(f_lasts.as_chunks::<8>().0);
+        let tol = Simd::splat(TOLERANCE);
+        let nan = Simd::splat(f64::NAN);
+        let mut kept_least = keep_none(state.least);
+        let mut kept_last = keep_none(state.last);
+        for ((v, (fl, fa)), dst) in values.iter().zip(fronts).zip(out.as_chunks_mut::<8>().0) {
+            let w = f64::finite_lanes(Simd::from_array(*v));
+            let b = smaller_lanes(w, simd_swizzle!(w, [0, 0, 2, 2, 4, 4, 6, 6]));
+            let b = smaller_lanes(b, simd_swizzle!(b, [0, 1, 1, 1, 4, 5, 5, 5]));
+            let b = smaller_lanes(b, simd_swizzle!(b, [0, 1, 2, 3, 3, 3, 3, 3]));
+            let kl_v = Simd::splat(kept_least);
+            let b_min = smaller_lanes(b, kl_v);
+            let prev = simd_swizzle!(kl_v, b_min, [0, 8, 9, 10, 11, 12, 13, 14]);
+            let is_kept_same = kept_last.to_bits() == kept_least.to_bits();
+            let is_plain = is_kept_same
+                && (b_min.to_bits().simd_eq(prev.to_bits()) | !(prev - w).simd_le(tol)).all();
+            let b_last = if is_plain {
+                kept_least = b_min[7];
+                kept_last = b_min[7];
+                b_min
+            } else {
+                let mut s = LeastState {
+                    least: canonical_nan(kept_least),
+                    last: canonical_nan(kept_last),
+                    kept: f64::NAN,
+                };
+                let mut bl = [f64::NAN; 8];
+                for i in 0..8 {
+                    s = self.add(s, v[i]);
+                    bl[i] = s.last;
+                }
+                kept_least = keep_none(s.least);
+                kept_last = keep_none(s.last);
+                Simd::from_array(bl)
+            };
+            let f_least = Simd::from_array(*fl);
+            let f_last = Simd::from_array(*fa);
+            let take_back = simd.is_finite_f64(b_last) & !(f_least - b_last).simd_le(tol);
+            let res = take_back.select(b_last, f_last);
+            *dst = res.is_nan().select(nan, res).to_array();
+        }
+        let next_state = LeastState {
+            least: canonical_nan(kept_least),
+            last: canonical_nan(kept_last),
+            kept: f64::NAN,
+        };
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            one_by_one_after(
+                self,
+                next_state,
+                columns,
+                first + done,
+                front,
+                front_start + done,
+                &mut out[done..],
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn back<S: IsaSimd>(
+        self,
+        _simd: S,
+        state: LeastState,
+        columns: &Column<f64>,
+        first: usize,
+        states: &mut LeastFront,
+        len: usize,
+    ) {
+        if !IS_SLIDING || S::REGISTER_BYTES <= SSE2_BYTES {
+            // SAFETY: forwarded to the caller.
+            unsafe { one_by_one_back(self, state, columns, first, states, len) };
+            return;
+        }
+        let values = columns
+            .dense()
+            .and_then(|values| values.get(first..first + len))
+            .unwrap_or(&[])
+            .as_rchunks::<8>()
+            .1;
+        let left_len = len - 8 * values.len();
+        let leasts_last = &mut states.leasts[left_len..len];
+        let lasts_last = &mut states.lasts[left_len..len];
+        let dsts = leasts_last
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(lasts_last.as_chunks_mut::<8>().0);
+        let tol = Simd::splat(TOLERANCE);
+        let mut kept_least = keep_none(state.least);
+        let mut kept_last = keep_none(state.last);
+        for (v, (dst_least, dst_last)) in values.iter().zip(dsts).rev() {
+            let w = f64::finite_lanes(Simd::from_array(*v));
+            let m = smaller_lanes(w, simd_swizzle!(w, [1, 1, 3, 3, 5, 5, 7, 7]));
+            let m = smaller_lanes(m, simd_swizzle!(m, [2, 2, 2, 3, 6, 6, 6, 7]));
+            let m = smaller_lanes(m, simd_swizzle!(m, [4, 4, 4, 4, 4, 5, 6, 7]));
+            let m = smaller_lanes(m, Simd::splat(kept_least));
+            let is_kept_same = kept_last.to_bits() == kept_least.to_bits();
+            let is_plain = is_kept_same
+                && (w.is_nan() | w.to_bits().simd_eq(m.to_bits()) | !(w - m).simd_le(tol)).all();
+            if is_plain {
+                let arr = m.to_array();
+                *dst_least = arr;
+                *dst_last = arr;
+                kept_least = arr[0];
+                kept_last = arr[0];
+            } else {
+                let mut s = LeastState {
+                    least: canonical_nan(kept_least),
+                    last: canonical_nan(kept_last),
+                    kept: f64::NAN,
+                };
+                for i in (0..8).rev() {
+                    s = self.add_before(s, v[i]);
+                    dst_least[i] = keep_none(s.least);
+                    dst_last[i] = keep_none(s.last);
+                }
+                kept_least = dst_least[0];
+                kept_last = dst_last[0];
+            }
+        }
+        let next_state = LeastState {
+            least: canonical_nan(kept_least),
+            last: canonical_nan(kept_last),
+            kept: f64::NAN,
+        };
+        // SAFETY: forwarded to the caller.
+        unsafe { one_by_one_back(self, next_state, columns, first, states, left_len) };
     }
 }
 
@@ -196,12 +477,13 @@ impl LeastOfOthers {
 
     fn partition(
         &self,
-        order: Order,
+        read_order: Order,
+        write_order: Order,
         positions: std::ops::Range<usize>,
         before: &mut AcVec<f64>,
     ) -> KernelResult<()> {
         // SAFETY: `new` asked for the values, here and below.
-        let value = |position| unsafe { self.values.read::<f64>(order.row(position)) };
+        let value = |position| unsafe { self.values.read::<f64>(read_order.row(position)) };
         before.clear();
         before.reserve(positions.len())?;
         let mut kept = f64::NAN;
@@ -213,7 +495,7 @@ impl LeastOfOthers {
         for (position, &before) in positions.zip(before.iter()).rev() {
             let result = lower(kept, before);
             // SAFETY: as above, for the results; a partition is in one task.
-            unsafe { self.results.write(order.row(position), result) };
+            unsafe { self.results.write(write_order.row(position), result) };
             kept = lower(value(position), kept);
         }
         Ok(())
@@ -227,7 +509,7 @@ impl Function for LeastOfOthers {
         let mut start = rows.partitions.next(positions.start);
         while start < positions.end {
             let end = rows.partitions.next(start + 1).min(rows.len());
-            self.partition(rows.order, start..end, &mut before)?;
+            self.partition(rows.order, rows.output_order(), start..end, &mut before)?;
             start = end;
         }
         Ok(None)

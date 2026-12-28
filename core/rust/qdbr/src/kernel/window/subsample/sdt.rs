@@ -87,21 +87,23 @@ impl Sdt {
         let deviation = self.deviation;
         let is_ignoring_nulls = self.is_ignoring_nulls;
         let (times, values, flags) = (self.series.times, self.series.values, self.flags);
+        let out_order = rows.output_order();
         with_rows!(rows.order, next..stop, all => {
-            for row in all {
+            for (pos, row) in (next..stop).zip(all) {
+                let out_row = out_order.row(pos);
                 // SAFETY: `new` asked for the values and the room, here and below.
                 let (time, value) = unsafe {
                     (times.read::<i64>(row), values.read::<f64>(row))
                 };
                 if time.is_null() | value.is_null() {
-                    unsafe { flags.write(row, (!is_ignoring_nulls) as u8) };
+                    unsafe { flags.write(out_row, (!is_ignoring_nulls) as u8) };
                     if !is_ignoring_nulls {
                         door = None;
                     }
                     continue;
                 }
-                unsafe { flags.write(row, 1u8) };
-                let point = Point { row, time, value };
+                unsafe { flags.write(out_row, 1u8) };
+                let point = Point { row: out_row, time, value };
                 if let Some(ref mut current) = door {
                     if let Some(inner) = current.accept(point, deviation) {
                         unsafe { flags.write(inner, 0u8) };

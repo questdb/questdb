@@ -38,6 +38,7 @@ use crate::kernel::window::create::create_step;
 use crate::kernel::window::memory::Cells;
 use crate::kernel::window::operator::arrived::{Arrived, Partitions, MOST_LANES};
 use crate::kernel::window::operator::spec::WindowSpec;
+use crate::kernel::window::shared::{DoubleOp, SharedSingleDoubles, StreamMember};
 use crate::kernel::window::stream::{Batch, States, Step};
 use crate::kernel::BATCH_ROWS;
 use std::ops::Range;
@@ -50,6 +51,7 @@ pub const FAR_BYTES: usize = 1 << 20;
 struct Call {
     step: Box<dyn Step>,
     offset: usize,
+    call_index: usize,
 }
 
 /// The partitions of a lane that has a share of them.
@@ -97,6 +99,11 @@ impl Shares {
 /// those of its share of the partitions, see [`Arrived::piece`].
 pub(super) struct Lane {
     calls: AcVec<Call>,
+    /// Shared unpartitioned `Single` groups combining 2+ DOUBLE sliding aggregates on the same
+    /// `(frame, argument)`.
+    shared_singles: AcVec<SharedSingleDoubles>,
+    /// Scratch result cells for the active `SharedSingleDoubles` group.
+    shared_results: AcVec<Cells>,
     /// The cells of the arguments of the call that runs.
     arguments: AcVec<Cells>,
     /// The states of a partition without rows, and those of the partitions of the lane. The
@@ -123,12 +130,57 @@ impl Lane {
     pub fn new(spec: &WindowSpec, tier: Tier, allocator: &QdbAllocator) -> KernelResult<Self> {
         let new_words = || AcVec::new_in(allocator.clone());
         let mut calls = AcVec::new_in(allocator.clone());
+        let mut shared_singles = AcVec::new_in(allocator.clone());
+        let mut handled = AcVec::new_in(allocator.clone());
+        handled.resize(spec.calls.len(), false)?;
+        let mut shared_members = AcVec::new_in(allocator.clone());
         let mut size = 0;
         for index in 0..spec.calls.len() {
+            if handled[index] {
+                continue;
+            }
+            if spec.keys.is_none() {
+                let call = spec.call(index);
+                if let Some(op) = DoubleOp::from_call(&call)
+                    .filter(|_| SharedSingleDoubles::is_eligible(call.frame))
+                {
+                    let arg_col = spec.calls[index].args[0];
+                    shared_members.clear();
+                    shared_members.push(StreamMember { call_index: index, op })?;
+                    for other in index + 1..spec.calls.len() {
+                        if handled[other] {
+                            continue;
+                        }
+                        let other_call = spec.call(other);
+                        if other_call.frame != call.frame
+                            || spec.calls[other].args.first() != Some(&arg_col)
+                        {
+                            continue;
+                        }
+                        if let Some(other_op) = DoubleOp::from_call(&other_call) {
+                            shared_members
+                                .push(StreamMember { call_index: other, op: other_op })?;
+                        }
+                    }
+                    if shared_members.len() >= 2 {
+                        for m in shared_members.iter() {
+                            handled[m.call_index] = true;
+                        }
+                        shared_singles.push(SharedSingleDoubles::new(
+                            call.frame,
+                            arg_col,
+                            &shared_members,
+                            tier,
+                            allocator,
+                        )?)?;
+                        continue;
+                    }
+                }
+            }
             let step = create_step(spec.call(index), spec.has_order(0), tier, allocator)?;
             let offset = size;
             size += step.state_size();
-            calls.push(Call { step, offset })?;
+            calls.push(Call { step, offset, call_index: index })?;
         }
         let mut last_keys = AcVec::new_in(allocator.clone());
         if spec.has_peers(0) {
@@ -148,6 +200,8 @@ impl Lane {
         }
         Ok(Self {
             calls,
+            shared_singles,
+            shared_results: AcVec::new_in(allocator.clone()),
             arguments: AcVec::new_in(allocator.clone()),
             states: RowList::new(8 * empty.len(), 1, allocator),
             empty,
@@ -250,6 +304,9 @@ impl Lane {
     pub fn clear(&mut self) {
         self.states.clear();
         self.calls.iter_mut().for_each(|call| call.step.clear());
+        self.shared_singles
+            .iter_mut()
+            .for_each(SharedSingleDoubles::clear);
     }
 
     /// Frees the states, but not what the functions keep beside them.
@@ -346,9 +403,9 @@ impl Lane {
         }
         let times = spec.times(cells)?;
         let mut has_failed = false;
-        for (index, call) in self.calls.iter_mut().enumerate() {
+        for call in self.calls.iter_mut() {
             self.arguments.clear();
-            for argument in spec.arguments(index, cells) {
+            for argument in spec.arguments(call.call_index, cells) {
                 self.arguments.push(argument?)?;
             }
             let own = Batch {
@@ -357,7 +414,7 @@ impl Lane {
                 is_first_peer: &self.is_first_peer,
                 times,
                 arguments: &self.arguments,
-                results: batch.results(index)?.from(start),
+                results: batch.results(call.call_index)?.from(start),
                 failed: batch.failed(),
             };
             // SAFETY: the batch has a value of each argument and room for a result for every row,
@@ -371,6 +428,17 @@ impl Lane {
                 // SAFETY: the step has the data of the error.
                 unsafe { batch.fail(start + rows, &failed.error) }?;
             }
+        }
+        for shared in self.shared_singles.iter_mut() {
+            let field = spec.field_of_kept(shared.arg_column() as usize)?;
+            let arg_cells = cells(field)?;
+            self.shared_results.clear();
+            for member in shared.members() {
+                self.shared_results
+                    .push(batch.results(member.call_index)?.from(start))?;
+            }
+            // SAFETY: `arg_cells` holds `rows` readable values and each result slice is disjoint.
+            unsafe { shared.run(rows, arg_cells, &self.shared_results) }?;
         }
         Ok(has_failed)
     }

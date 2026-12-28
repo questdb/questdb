@@ -32,12 +32,14 @@ use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::output::{HeldOutput, Values};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::held::Held;
-use crate::kernel::key_columns::{KeyForm, KeyReader, SymbolKeys};
+use crate::kernel::key_columns::{hash_rows, KeyForm, KeyReader, SymbolKeys};
+use crate::kernel::key_map::KeyMap;
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::partition::Partitioning;
 use crate::kernel::progress::Progress;
-use crate::kernel::row_store::{ColumnReader, FailedCells, RowBatch, RowBuffer};
-use crate::kernel::simd::Tier;
+use crate::kernel::row_store::{ColumnReader, FailedCells, RowArray, RowBatch, RowBuffer};
+use crate::kernel::simd::{Tier, CHUNK};
+use crate::kernel::window::memory::with_width;
 use crate::kernel::window::operator::batches::{copy_index, is_run, is_stored, Batch};
 use crate::kernel::window::operator::execution::WindowExecution;
 use crate::kernel::window::operator::group::WindowWorker;
@@ -46,6 +48,10 @@ use crate::kernel::window::operator::spec::{OwnKept, WindowSpec};
 use crate::kernel::window::operator::totals::Adder;
 use crate::kernel::BATCH_ROWS;
 use std::sync::Arc;
+
+/// Maximum distinct partition keys handled by dense counting-sort grouping before spilling to
+/// hash-spread row storage.
+pub(super) const MAX_COUNTED_KEYS: usize = 100_000;
 
 /// A batch of rows.
 #[derive(Copy, Clone)]
@@ -183,8 +189,15 @@ impl WindowInput<'_> {
 
 /// The rows of one driver.
 pub(super) struct Collected {
-    /// With a PARTITION BY, what the calls read of the rows. Else they read the batches.
+    /// With a PARTITION BY in row-store mode, what the calls read of the rows. Else they read
+    /// the batches (unpartitioned or counted mode).
     pub store: Option<OwnRows>,
+    /// Whether this driver stayed in counted mode (`batch.numbers` populated, `store` is `None`).
+    pub is_counted: bool,
+    /// Distinct driver-local partition keys when `is_counted` is true (handed over at `finish`).
+    pub local_keys: Option<RowArray>,
+    /// Copied variable-width texts referenced by `local_keys` (and by spilled rows in `store`).
+    pub key_texts: Option<Arena>,
     pub rows: usize,
     pub batches: AcVec<Batch>,
     /// The first row of the last stretch of rows without others between them.
@@ -208,13 +221,17 @@ unsafe impl Sync for Collected {}
 
 impl Collected {
     pub fn new(spec: &WindowSpec, allocator: &QdbAllocator) -> KernelResult<Self> {
-        let keys = spec.keys.as_ref();
+        let is_counted = spec.is_counted_eligible;
+        let has_store = spec.keys.is_some() && !is_counted;
         let mut arena = Arena::new(allocator.clone());
         if let Some(limit) = allocator.query_limit() {
             arena.limit_chunks(if limit <= 4 << 20 { 1 << 8 } else { limit / 64 });
         }
         Ok(Self {
-            store: keys.map(|_| OwnRows::new(allocator)).transpose()?,
+            store: has_store.then(|| OwnRows::new(allocator)).transpose()?,
+            is_counted,
+            local_keys: None,
+            key_texts: None,
             rows: 0,
             batches: AcVec::new_in(allocator.clone()),
             stretch: 0,
@@ -224,6 +241,140 @@ impl Collected {
             failed: FailedCells::new(allocator),
             errors: CellErrors::new(allocator.clone()),
         })
+    }
+
+    /// Spills all counted batches of this driver into hash-spread row storage (`OwnRows`),
+    /// releasing `local_keys` while keeping `key_texts` alive for variable-width key views copied
+    /// into the row store.
+    pub fn spill_to_store(
+        &mut self,
+        spec: &WindowSpec,
+        partitioning: Partitioning,
+        tier: Tier,
+    ) -> KernelResult<()> {
+        if !self.is_counted {
+            return Ok(());
+        }
+        let allocator = self.batches.allocator().clone();
+        let Some(own) = &spec.keys else {
+            self.is_counted = false;
+            return Ok(());
+        };
+        let mut store = OwnRows::new(&allocator)?;
+        if self.rows == 0 {
+            self.store = Some(store);
+            self.local_keys = None;
+            self.key_texts = None;
+            self.is_counted = false;
+            return Ok(());
+        }
+        let local_keys = self
+            .local_keys
+            .as_ref()
+            .ok_or_else(|| KernelError::invalid("counted driver without local keys"))?;
+        let key_count = local_keys.len();
+        let key_stride = local_keys.stride();
+        let mut key_hashes = AcVec::new_in(allocator.clone());
+        key_hashes.resize(key_count, 0u64)?;
+        let mut hash_buf = [0u64; CHUNK];
+        for chunk_start in (0..key_count).step_by(CHUNK) {
+            let chunk_len = CHUNK.min(key_count - chunk_start);
+            // SAFETY: `local_keys` holds `key_count` valid key rows whose texts live in
+            // `self.key_texts` or lasting input memory.
+            unsafe {
+                hash_rows(
+                    own.shape.form(),
+                    tier,
+                    local_keys.row(chunk_start),
+                    key_stride,
+                    chunk_len,
+                    &mut hash_buf,
+                );
+            }
+            key_hashes[chunk_start..chunk_start + chunk_len]
+                .copy_from_slice(&hash_buf[..chunk_len]);
+        }
+        let stride = spec.layout.stride();
+        let token_field = spec
+            .token()
+            .ok_or_else(|| KernelError::invalid("a row of an input without tokens"))?;
+        let token_offset = spec.layout.field(token_field)?.offset;
+        let mut field_info = AcVec::new_in(allocator.clone());
+        for (at, kept) in spec.kept.iter().enumerate() {
+            if let Some(field) = kept.field {
+                let f = spec.layout.field(field)?;
+                field_info.push((at, f.offset, f.width))?;
+            }
+        }
+        let mut hashes = AcVec::new_in(allocator);
+        hashes.resize(BATCH_ROWS, 0u64)?;
+        for batch in self.batches.iter_mut() {
+            let rows = batch.rows;
+            if rows == 0 {
+                batch.clear_numbers();
+                continue;
+            }
+            // SAFETY: `batch.numbers` lives in `self.arena`, whose existing chunks never move.
+            let nums_slice = unsafe { batch.numbers() };
+            if nums_slice.len() != rows {
+                return Err(KernelError::invalid(
+                    "counted batch numbers disagree with row count",
+                ));
+            }
+            let nums_ptr = nums_slice.as_ptr();
+            // SAFETY: exclusive access while spilling; `self.arena` never relocates `nums_ptr`,
+            // and `nums_slice.len() == rows` was checked above.
+            let addrs = unsafe { batch.alloc_addresses(&mut self.arena) }?;
+            let nums = unsafe { std::slice::from_raw_parts(nums_ptr, rows) };
+            let mut offset = 0;
+            while offset < rows {
+                let len = BATCH_ROWS.min(rows - offset);
+                for i in 0..len {
+                    hashes[i] = key_hashes[nums[offset + i] as usize];
+                }
+                store.spread.place(
+                    partitioning,
+                    &hashes[..len],
+                    stride,
+                    &mut addrs[offset..offset + len],
+                )?;
+                for i in 0..len {
+                    let dst = addrs[offset + i] as *mut u8;
+                    let key_src = local_keys.row(nums[offset + i] as usize) as *const u8;
+                    let token = batch.first_token + (offset + i) as u64;
+                    // SAFETY: `dst` has `stride` bytes (`key_stride <= stride`,
+                    // `token_offset + 8 <= stride`).
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(key_src, dst, key_stride);
+                        (dst.add(token_offset) as *mut u64).write_unaligned(token);
+                    }
+                }
+                offset += len;
+            }
+            for &(kept_idx, field_offset, width) in field_info.iter() {
+                // SAFETY: kept column with a field has readable values in `batch`.
+                let src_base = unsafe { batch.address(kept_idx, width) }
+                    .ok_or_else(|| KernelError::invalid("a counted batch without values"))?;
+                with_width!(width, V => {
+                    let src = src_base as *const V;
+                    for (r, &addr) in addrs.iter().enumerate() {
+                        // SAFETY: `addr + field_offset` has room for `V`, and `src + r` is valid.
+                        unsafe {
+                            let val = src.add(r).read_unaligned();
+                            ((addr as usize + field_offset) as *mut V).write_unaligned(val);
+                        }
+                    }
+                });
+            }
+            batch.clear_numbers();
+        }
+        if store.spread.is_due(partitioning) {
+            store.split(spec, partitioning, tier, &self.batches)?;
+        }
+        self.store = Some(store);
+        self.local_keys = None;
+        self.is_counted = false;
+        Ok(())
     }
 
     /// The rows of the row store, or all without one.
@@ -238,8 +389,10 @@ impl Collected {
             own.spread.allocated_bytes() + own.entries.capacity() * size_of::<u64>()
         });
         let shared_bytes: usize = self.shared.iter().map(|s| s.allocated_bytes()).sum();
+        let key_text_bytes = self.key_texts.as_ref().map_or(0, Arena::allocated);
         store_bytes
             + self.arena.allocated()
+            + key_text_bytes
             + shared_bytes
             + self.batches.capacity() * size_of::<Batch>()
     }
@@ -248,6 +401,9 @@ impl Collected {
     pub fn free(&mut self) {
         let allocator = self.batches.allocator().clone();
         self.store = None;
+        self.is_counted = false;
+        self.local_keys = None;
+        self.key_texts = None;
         self.rows = 0;
         self.batches = AcVec::new_in(allocator.clone());
         self.arena = Arena::new(allocator.clone());
@@ -396,12 +552,42 @@ unsafe fn keep_texts(
     Ok(())
 }
 
+/// Marks lasting variable-width key columns on `keys` using only bit 0 of `input.lasting`,
+/// because [`KeyReader::leave_texts`] treats any non-zero byte as lasting.
+fn set_lasting_key_texts(
+    keys: &mut KeyReader,
+    own: &KeySpec,
+    input: &WindowInput,
+    allocator: &QdbAllocator,
+) -> KernelResult<()> {
+    if own.shape.form() != KeyForm::Hash {
+        return Ok(());
+    }
+    let mut stack = [0u8; 64];
+    let mut heap;
+    let masked: &[u8] = if input.lasting.len() <= stack.len() {
+        for (dst, &byte) in stack.iter_mut().zip(input.lasting) {
+            *dst = byte & 1;
+        }
+        &stack[..input.lasting.len()]
+    } else {
+        heap = AcVec::with_capacity_in(input.lasting.len(), allocator.clone())?;
+        for &byte in input.lasting {
+            heap.push(byte & 1)?;
+        }
+        &heap
+    };
+    keys.leave_texts(&own.columns, masked)
+}
+
 /// What a thread needs: it takes batches and keeps their rows, and has the memory for the
 /// calls of the rounds.
 pub struct WindowDriver {
     spec: Arc<WindowSpec, QdbAllocator>,
     pub(super) tier: Tier,
     keys: Option<KeyReader>,
+    /// Driver-local partition key map active while `collected.is_counted` is true.
+    local_map: Option<KeyMap>,
     columns: AcVec<ColumnReader>,
     /// For a window of totals.
     adder: Option<Adder>,
@@ -426,6 +612,7 @@ impl WindowDriver {
         Ok(Self {
             tier: Tier::detect(),
             keys: None,
+            local_map: None,
             columns: AcVec::new_in(allocator.clone()),
             adder: None,
             collected: Collected::new(&spec, allocator)?,
@@ -442,6 +629,7 @@ impl WindowDriver {
     fn ensure_readers(&mut self) -> KernelResult<()> {
         if self.columns.len() == self.spec.kept.len()
             && self.keys.is_some() == self.spec.keys.is_some()
+            && (self.local_map.is_some() || !self.collected.is_counted)
         {
             return Ok(());
         }
@@ -459,6 +647,18 @@ impl WindowDriver {
                 if self.spec.is_total {
                     self.adder = Some(Adder::new(&self.spec, own, self.tier, &allocator)?);
                 }
+            }
+        }
+        if self.local_map.is_none() && self.collected.is_counted {
+            if let Some(own) = self.spec.keys.as_ref() {
+                let mut map = KeyMap::new(&own.shape, self.tier, &allocator)?;
+                if allocator
+                    .query_limit()
+                    .is_some_and(|limit| limit <= 4 << 20)
+                {
+                    map.grow_little();
+                }
+                self.local_map = Some(map);
             }
         }
         Ok(())
@@ -512,6 +712,7 @@ impl WindowDriver {
             spec,
             tier,
             keys,
+            local_map,
             columns: readers,
             adder,
             collected,
@@ -523,22 +724,45 @@ impl WindowDriver {
         let mut addresses: &[u64] = &[];
         if let (Some(keys), Some(own)) = (keys.as_mut(), &spec.keys) {
             let KeySpec { shape, columns: own_columns, .. } = own;
-            // SAFETY: forwarded to the caller, in all calls.
-            let failed =
-                unsafe { keys.read(shape, columns, own_columns, rows, SymbolKeys::Own, tier) }?;
-            if let Some(error) = failed {
-                return unsafe { fail(spec, tier, input, readers, error, 0, failure) };
-            }
-            if !spec.is_total {
-                keys.hash(tier)?;
-                unsafe { keep_texts(keys, own, input, collected) }?;
-            }
-            if let Some(store) = collected.store.as_mut().filter(|_| !spec.is_total) {
-                // SAFETY: the batch has room for the rows, and the driver is the only one to use
-                // it.
-                let to = unsafe { batch.next_addresses(rows, &mut collected.arena) }?;
-                unsafe { store.add(spec, own, partitioning, keys, first_token, to) }?;
-                addresses = to;
+            if collected.is_counted {
+                let map = local_map
+                    .as_mut()
+                    .ok_or_else(|| KernelError::invalid("counted driver without local map"))?;
+                // SAFETY: forwarded to the caller, in all calls.
+                let failed = unsafe { keys.read_columns(shape, columns, own_columns, rows, tier) }?;
+                if let Some(error) = failed {
+                    return unsafe { fail(spec, tier, input, readers, error, 0, failure) };
+                }
+                let nums = unsafe { batch.next_numbers(rows, &mut collected.arena) }?;
+                let is_found = keys
+                    .integers()
+                    .is_some_and(|integers| map.find_integers(integers, nums));
+                if !is_found {
+                    keys.fill_words(rows, SymbolKeys::Own, tier)?;
+                    set_lasting_key_texts(keys, own, input, collected.batches.allocator())?;
+                    let before = map.texts().taken();
+                    // SAFETY: forwarded to the caller.
+                    unsafe { map.number(keys, nums) }?;
+                    collected.text_bytes += map.texts().taken().saturating_sub(before);
+                }
+            } else {
+                // SAFETY: forwarded to the caller, in all calls.
+                let failed =
+                    unsafe { keys.read(shape, columns, own_columns, rows, SymbolKeys::Own, tier) }?;
+                if let Some(error) = failed {
+                    return unsafe { fail(spec, tier, input, readers, error, 0, failure) };
+                }
+                if !spec.is_total {
+                    keys.hash(tier)?;
+                    unsafe { keep_texts(keys, own, input, collected) }?;
+                }
+                if let Some(store) = collected.store.as_mut().filter(|_| !spec.is_total) {
+                    // SAFETY: the batch has room for the rows, and the driver is the only one to
+                    // use it.
+                    let to = unsafe { batch.next_addresses(rows, &mut collected.arena) }?;
+                    unsafe { store.add(spec, own, partitioning, keys, first_token, to) }?;
+                    addresses = to;
+                }
             }
         }
         let mut copied_indexes = [(0u64, 0u64); 4];
@@ -656,6 +880,18 @@ impl WindowDriver {
         batch.rows += rows;
         collected.rows += rows;
         collected.batches.push(batch)?;
+        if collected.is_counted
+            && local_map
+                .as_ref()
+                .is_some_and(|map| map.len() > MAX_COUNTED_KEYS)
+        {
+            if let Some(map) = local_map.take() {
+                let (local_keys, key_texts) = map.into_keys();
+                collected.local_keys = Some(local_keys);
+                collected.key_texts = Some(key_texts);
+            }
+            collected.spill_to_store(spec, partitioning, tier)?;
+        }
         let is_due = |own: &OwnRows| own.spread.is_due(partitioning);
         if collected.store.as_ref().is_some_and(is_due) {
             collected.split(spec, partitioning, tier)?;
@@ -671,6 +907,13 @@ impl WindowDriver {
             ));
         }
         let allocator = self.columns.allocator().clone();
+        if let Some(map) = self.local_map.take() {
+            if self.collected.is_counted && self.collected.rows > 0 {
+                let (local_keys, key_texts) = map.into_keys();
+                self.collected.local_keys = Some(local_keys);
+                self.collected.key_texts = Some(key_texts);
+            }
+        }
         self.collected.failed.sort();
         let empty = Collected::new(&self.spec, &allocator)?;
         let collected = std::mem::replace(&mut self.collected, empty);

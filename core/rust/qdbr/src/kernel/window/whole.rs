@@ -307,7 +307,7 @@ impl WholePartition {
         // SAFETY: `new` asked for a cell per result, and a position is in one task.
         unsafe {
             self.results
-                .write_all(rows.order, piece.clone(), buffer, fill)
+                .write_all(rows.output_order(), piece.clone(), buffer, fill)
         }
     }
 

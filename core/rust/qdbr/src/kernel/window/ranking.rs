@@ -113,7 +113,7 @@ impl Ranking {
         // SAFETY: `new` asked for a cell per result, and a position is in one task.
         unsafe {
             self.results.write_all(
-                rows.order,
+                rows.output_order(),
                 piece.clone(),
                 buffer,
                 #[inline(always)]

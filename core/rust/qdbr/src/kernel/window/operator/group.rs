@@ -28,11 +28,11 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::row_store::{FailedCells, RowBatch, RowBuffer};
-use crate::kernel::simd::{dispatch, Tier};
+use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use crate::kernel::sort::run::Loop;
 use crate::kernel::window::create::{create_for_workers, create_total};
 use crate::kernel::window::marks::Marks;
-use crate::kernel::window::memory::{Cells, Order, Shared};
+use crate::kernel::window::memory::{with_width, Cells, Order, Shared};
 use crate::kernel::window::operator::number::{Numberer, Numbering};
 use crate::kernel::window::operator::order::{Sorted, Sorting, Sources, Storage, Unsorted};
 use crate::kernel::window::operator::reorder::{
@@ -40,9 +40,357 @@ use crate::kernel::window::operator::reorder::{
     LargeRun, LargeRunSort, PermOut, PrefixScratch,
 };
 use crate::kernel::window::operator::spec::WindowSpec;
+use crate::kernel::window::shared::{DoubleOp, SharedMember, SharedSlidingDoubles};
+use crate::kernel::window::sums::after;
 use crate::kernel::window::totals::MergedStates;
-use crate::kernel::window::{evaluate, tasks_of, Function, Rows, TASK};
+use crate::kernel::window::{evaluate, task_positions, tasks_of, Function, Rows, TASK};
+use alloc_checked::claim::Claim;
+use std::simd::num::SimdUint;
+use std::simd::Simd;
 use std::sync::{Mutex, PoisonError};
+
+/// Row count threshold above which `Order::Narrow` columnar result scatters stage outputs
+/// sequentially and scatter through L2-resident radix buckets to avoid TLB/cache thrashing.
+pub(crate) const RADIX_SCATTER_ROWS: usize = if cfg!(test) { 2048 } else { 4_000_000 };
+
+/// Result column metadata for [`RadixScatter`].
+#[derive(Copy, Clone)]
+struct StagedColumn {
+    cells: Cells,
+    width: usize,
+}
+
+impl Claim for StagedColumn {}
+
+/// Two-pass parallel radix scatter replacing random `Order::Narrow` result writes above
+/// [`RADIX_SCATTER_ROWS`].
+struct RadixScatter {
+    rows: usize,
+    tasks: usize,
+    shift: u32,
+    buckets: usize,
+    columns: AcVec<StagedColumn>,
+    col_index: usize,
+    /// Per-task bucket counts before prefix sum; per-task bucket write offsets after.
+    offsets: Shared<u32>,
+    /// Global start offset of each bucket (`buckets + 1` entries).
+    bucket_starts: AcVec<u32>,
+    /// Bucketed destination row indices (`rows` entries), populated once during column 0.
+    bucket_idx: Shared<u32>,
+    /// Bucketed result values (`ceil(rows * max_width / 8)` u64 words), reused across columns.
+    bucket_val: Shared<u64>,
+}
+
+impl RadixScatter {
+    /// Allocates staging buffers for `order` if `storage` is columnar, `perm` is `Order::Narrow`
+    /// with at least [`RADIX_SCATTER_ROWS`] rows, and memory fits comfortably in the query budget.
+    fn try_new(
+        spec: &WindowSpec,
+        order_index: usize,
+        storage: Storage,
+        perm: Option<&OrderPerm>,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Option<Self>> {
+        if !matches!(storage, Storage::Columns(_)) || spec.is_total {
+            return Ok(None);
+        }
+        let rows = match perm.map(OrderPerm::order) {
+            Some(Order::Narrow(rows)) if rows.len() >= RADIX_SCATTER_ROWS => rows.len(),
+            _ => return Ok(None),
+        };
+        let mut columns = AcVec::new_in(allocator.clone());
+        let mut max_width = 0usize;
+        for index in 0..spec.calls.len() {
+            if spec.calls[index].order != order_index {
+                continue;
+            }
+            let field = spec.field_of_result(index);
+            let width = spec.layout.field(field)?.width;
+            let cells = storage.cells(spec, field)?;
+            max_width = max_width.max(width);
+            columns.push(StagedColumn { cells, width })?;
+        }
+        if columns.is_empty() || max_width == 0 {
+            return Ok(None);
+        }
+        let min_shift: u32 = if cfg!(test) { 8 } else { 17 };
+        let mut shift = min_shift;
+        while ((rows - 1) >> shift) >= 256 {
+            shift += 1;
+        }
+        let buckets = ((rows - 1) >> shift) + 1;
+        if buckets <= 1 {
+            return Ok(None);
+        }
+        let tasks = tasks_of(rows);
+        let val_words = (rows * max_width).div_ceil(8);
+        let extra_bytes = tasks * buckets * size_of::<u32>()
+            + rows * size_of::<u32>()
+            + val_words * size_of::<u64>();
+        if extra_bytes > allocator.free_share(4) {
+            return Ok(None);
+        }
+        let Ok(offsets) = Shared::new(tasks * buckets, allocator) else {
+            return Ok(None);
+        };
+        let Ok(bucket_idx) = Shared::new(rows, allocator) else {
+            return Ok(None);
+        };
+        let Ok(bucket_val) = Shared::new(val_words, allocator) else {
+            return Ok(None);
+        };
+        let mut bucket_starts = AcVec::new_in(allocator.clone());
+        if bucket_starts.resize(buckets + 1, 0u32).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            rows,
+            tasks,
+            shift,
+            buckets,
+            columns,
+            col_index: 0,
+            offsets,
+            bucket_starts,
+            bucket_idx,
+            bucket_val,
+        }))
+    }
+
+    /// Counts destination buckets for task `task` with 4-way/2-way unrolled histograms and SIMD
+    /// combine to avoid store-to-load forwarding stalls on repeated buckets.
+    ///
+    /// # Safety
+    /// No other call runs `task`; `perm.len() == self.rows`.
+    unsafe fn count_task(&self, perm: &[u32], task: usize) -> KernelResult<()> {
+        let base = task * self.buckets;
+        // SAFETY: tasks own disjoint slices of `self.offsets`.
+        let hist = unsafe { self.offsets.write(base..base + self.buckets) }?;
+        let shift = self.shift;
+        let range = task_positions(task, self.rows);
+        let slice = &perm[range];
+        if self.buckets <= 64 {
+            let mut h0 = [0u32; 64];
+            let mut h1 = [0u32; 64];
+            let mut h2 = [0u32; 64];
+            let mut h3 = [0u32; 64];
+            let (quads, rest) = slice.as_chunks::<4>();
+            for &[a, b, c, d] in quads {
+                h0[(a >> shift) as usize] += 1;
+                h1[(b >> shift) as usize] += 1;
+                h2[(c >> shift) as usize] += 1;
+                h3[(d >> shift) as usize] += 1;
+            }
+            for &row in rest {
+                h0[(row >> shift) as usize] += 1;
+            }
+            let mut i = 0;
+            while i + 8 <= self.buckets {
+                let s = Simd::<u32, 8>::from_slice(&h0[i..i + 8])
+                    + Simd::<u32, 8>::from_slice(&h1[i..i + 8])
+                    + Simd::<u32, 8>::from_slice(&h2[i..i + 8])
+                    + Simd::<u32, 8>::from_slice(&h3[i..i + 8]);
+                hist[i..i + 8].copy_from_slice(&s.to_array());
+                i += 8;
+            }
+            while i < self.buckets {
+                hist[i] = h0[i] + h1[i] + h2[i] + h3[i];
+                i += 1;
+            }
+            return Ok(());
+        }
+        let mut h0 = [0u32; 256];
+        let mut h1 = [0u32; 256];
+        let (pairs, rest) = slice.as_chunks::<2>();
+        for &[a, b] in pairs {
+            h0[(a >> shift) as usize] += 1;
+            h1[(b >> shift) as usize] += 1;
+        }
+        for &row in rest {
+            h0[(row >> shift) as usize] += 1;
+        }
+        let mut i = 0;
+        while i + 8 <= self.buckets {
+            let s = Simd::<u32, 8>::from_slice(&h0[i..i + 8])
+                + Simd::<u32, 8>::from_slice(&h1[i..i + 8]);
+            hist[i..i + 8].copy_from_slice(&s.to_array());
+            i += 8;
+        }
+        while i < self.buckets {
+            hist[i] = h0[i] + h1[i];
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Converts per-task bucket counts into disjoint per-task write offsets using 8-bucket SIMD
+    /// prefix sums.
+    ///
+    /// # Safety
+    /// All [`RadixScatter::count_task`] calls have completed and no other thread accesses `offsets`.
+    unsafe fn prefix_sum(&mut self, tier: Tier) -> KernelResult<()> {
+        // SAFETY: caller ensures exclusive access between rounds.
+        let offsets = unsafe { self.offsets.write(0..self.tasks * self.buckets) }?;
+        let cursor = dispatch(
+            tier,
+            RadixPrefixSumTask {
+                offsets,
+                bucket_starts: &mut self.bucket_starts,
+                buckets: self.buckets,
+                tasks: self.tasks,
+            },
+        );
+        self.bucket_starts[self.buckets] = cursor;
+        Ok(())
+    }
+
+    /// Buckets the current result column for task `task` (and records destination row indices
+    /// during column 0).
+    ///
+    /// # Safety
+    /// All evaluations (or prior column scatters) finished; no other call runs `task`.
+    unsafe fn bucket_task(&self, perm: &[u32], task: usize) -> KernelResult<()> {
+        let col = *self
+            .columns
+            .get(self.col_index)
+            .ok_or_else(|| KernelError::invalid("radix bucket column out of bounds"))?;
+        let base = task * self.buckets;
+        // SAFETY: `prefix_sum` finished and `offsets` is read-only during `RadixBucket`.
+        let all_offsets = unsafe { self.offsets.read() };
+        let src_offsets = all_offsets
+            .get(base..base + self.buckets)
+            .ok_or_else(|| KernelError::invalid("radix bucket task out of bounds"))?;
+        let mut local = [0u32; 256];
+        local[..self.buckets].copy_from_slice(src_offsets);
+        let shift = self.shift;
+        let range = task_positions(task, self.rows);
+        let perm_slice = perm
+            .get(range.clone())
+            .ok_or_else(|| KernelError::invalid("radix bucket permutation out of bounds"))?;
+        let is_writing_idx = self.col_index == 0;
+        let val_base = self.bucket_val.address() as *mut u8;
+        with_width!(col.width, V => {
+            let val_ptr = val_base as *mut V;
+            for (pos, &row) in range.zip(perm_slice) {
+                let b = (row >> shift) as usize;
+                let dst = local[b] as usize;
+                local[b] = (dst + 1) as u32;
+                // SAFETY: per-task bucket ranges are strictly disjoint across tasks and within
+                // `0..self.rows`; `col.cells` holds staged output at `pos`.
+                unsafe {
+                    if is_writing_idx {
+                        self.bucket_idx.put(dst, row);
+                    }
+                    let val = col.cells.read::<V>(pos);
+                    val_ptr.add(dst).write_unaligned(val);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Scatters bucket `bucket` of the current result column into its final L2-resident slice.
+    ///
+    /// # Safety
+    /// All [`RadixScatter::bucket_task`] calls for `col_index` finished; no other call runs
+    /// `bucket`.
+    unsafe fn scatter_bucket(&self, bucket: usize) -> KernelResult<()> {
+        let col = *self
+            .columns
+            .get(self.col_index)
+            .ok_or_else(|| KernelError::invalid("radix scatter column out of bounds"))?;
+        let start = *self
+            .bucket_starts
+            .get(bucket)
+            .ok_or_else(|| KernelError::invalid("radix scatter bucket start out of bounds"))?
+            as usize;
+        let end = *self
+            .bucket_starts
+            .get(bucket + 1)
+            .ok_or_else(|| KernelError::invalid("radix scatter bucket end out of bounds"))?
+            as usize;
+        if start == end {
+            return Ok(());
+        }
+        // SAFETY: `bucket_idx` and `bucket_val` are read-only during `RadixScatter`.
+        let idxs = unsafe { self.bucket_idx.read() }
+            .get(start..end)
+            .ok_or_else(|| KernelError::invalid("radix scatter bucket range out of bounds"))?;
+        let val_base = self.bucket_val.address() as *const u8;
+        with_width!(col.width, V => {
+            let val_ptr = (val_base as *const V).wrapping_add(start);
+            for (k, &row) in idxs.iter().enumerate() {
+                // SAFETY: every `row` in `bucket` satisfies `(row >> shift) == bucket`, so
+                // target ranges are strictly disjoint across parallel buckets.
+                unsafe {
+                    let val = val_ptr.add(k).read_unaligned();
+                    col.cells.write::<V>(row as usize, val);
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+/// 8-bucket SIMD prefix sum over per-task radix histograms.
+struct RadixPrefixSumTask<'a> {
+    offsets: &'a mut [u32],
+    bucket_starts: &'a mut [u32],
+    buckets: usize,
+    tasks: usize,
+}
+
+impl SimdTask for RadixPrefixSumTask<'_> {
+    type Output = u32;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) -> u32 {
+        let Self { offsets, bucket_starts, buckets, tasks } = self;
+        let mut cursor = 0u32;
+        let mut b = 0usize;
+        while b + 8 <= buckets {
+            let mut total = Simd::<u32, 8>::splat(0);
+            for t in 0..tasks {
+                total += Simd::<u32, 8>::from_slice(&offsets[t * buckets + b..t * buckets + b + 8]);
+            }
+            let mut base = (after(total, 0) - total) + Simd::splat(cursor);
+            cursor += total.reduce_sum();
+            bucket_starts[b..b + 8].copy_from_slice(&base.to_array());
+            for t in 0..tasks {
+                let slice = &mut offsets[t * buckets + b..t * buckets + b + 8];
+                let cnt = Simd::<u32, 8>::from_slice(slice);
+                slice.copy_from_slice(&base.to_array());
+                base += cnt;
+            }
+            b += 8;
+        }
+        while b < buckets {
+            bucket_starts[b] = cursor;
+            for t in 0..tasks {
+                let slot = &mut offsets[t * buckets + b];
+                let count = *slot;
+                *slot = cursor;
+                cursor += count;
+            }
+            b += 1;
+        }
+        cursor
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn radix_prefix_sum_with_tier(
+    tier: Tier,
+    offsets: &mut [u32],
+    bucket_starts: &mut [u32],
+    buckets: usize,
+    tasks: usize,
+) -> u32 {
+    dispatch(
+        tier,
+        RadixPrefixSumTask { offsets, bucket_starts, buckets, tasks },
+    )
+}
 
 /// The rows of a group that is small in any window: a round has one task for them, but for the
 /// sort. Splitting that for 30,000 or 60,000 rows gains nothing on 4 threads, as the rounds
@@ -149,6 +497,12 @@ enum Round {
     Evaluate,
     /// Go on with partitions that one thread takes from their first row to their last.
     GoOn,
+    /// Count destination radix buckets for `Order::Narrow` staged outputs.
+    RadixCount,
+    /// Partition staged result column into L2-sized radix buckets.
+    RadixBucket,
+    /// Scatter each radix bucket into its final L2-resident output slice.
+    RadixScatter,
 }
 
 /// The functions over an order, each with the index of its call.
@@ -226,6 +580,8 @@ pub(super) struct Group {
     rests: AcVec<usize>,
     /// Those of earlier orders whose results or errors point into memory of theirs.
     kept: AcVec<Functions>,
+    /// Active radix scatter state when results of `self.order` are staged sequentially.
+    radix: Option<RadixScatter>,
     pub failed: FailedCells,
 }
 
@@ -281,8 +637,17 @@ impl Group {
             functions: AcVec::new_in(allocator.clone()),
             rests: AcVec::new_in(allocator.clone()),
             kept: AcVec::new_in(allocator.clone()),
+            radix: None,
             failed: FailedCells::new(allocator),
         }
+    }
+
+    /// Creates a group whose partitions are already grouped contiguously in a columnar `Table`
+    /// (`Order::Same`), skipping numbering and placement rounds.
+    pub fn with_partitions(sources: Sources, partitions: Marks, allocator: &QdbAllocator) -> Self {
+        let mut group = Self::new(sources, AcVec::new_in(allocator.clone()), allocator);
+        group.partitions = Some(partitions);
+        group
     }
 
     pub fn len(&self) -> usize {
@@ -304,6 +669,7 @@ impl Group {
         self.perm = None;
         self.prefix_borders = None;
         self.perm_out = None;
+        self.radix = None;
         *self
             .large_runs
             .get_mut()
@@ -352,6 +718,7 @@ impl Group {
                 .times(|field| context.storage.cells(context.spec, field))?,
             is_time_descending: context.spec.is_time_descending(self.order),
             failed: Some(context.failed).filter(|failed| !failed.is_empty()),
+            is_output_staged: self.radix.is_some(),
         })
     }
 
@@ -370,6 +737,7 @@ impl Group {
         loop {
             match self.round {
                 Round::Begin if tasks == 0 => return Ok(0),
+                Round::Begin if self.partitions.is_some() => self.round = Round::Start,
                 Round::Begin if self.sources.len() == 1 => {
                     let first = std::iter::once(0);
                     self.partitions = Some(Marks::of(1, first, self.allocator())?);
@@ -424,7 +792,7 @@ impl Group {
                     }
                     self.order = spec.order_runs[self.run_index];
                     if self.sources.len() == 1 {
-                        if spec.keys.is_some() && self.perm.is_none() {
+                        if matches!(context.storage, Storage::Rows) && self.perm.is_none() {
                             if let Some(addr) = self.sources.first_row() {
                                 let buf = Shared::<u64>::new(1, self.allocator())?;
                                 // SAFETY: `buf` has room for 1 element and no other thread reads it.
@@ -576,6 +944,13 @@ impl Group {
                     {
                         self.partitions.iter_mut().for_each(Marks::link);
                     }
+                    self.radix = RadixScatter::try_new(
+                        spec,
+                        self.order,
+                        context.storage,
+                        self.perm.as_ref(),
+                        self.allocator(),
+                    )?;
                     // SAFETY: forwarded to the caller. The rows are in the order.
                     unsafe { self.create(context, workers) }?;
                     self.round = Round::Prepare;
@@ -613,27 +988,76 @@ impl Group {
                     if calls > 0 {
                         return Ok(calls);
                     }
-                    self.end_order(spec)?;
-                    let host = spec.orders[self.order].shared_with.unwrap_or(self.order);
-                    let next_shares_host = spec
-                        .order_runs
-                        .get(self.run_index + 1)
-                        .is_some_and(|&next| spec.orders[next].shared_with == Some(host));
-                    self.peers = None;
-                    if !next_shares_host {
-                        if let (Some(worker), Some(OrderPerm::Sorted(sort))) =
-                            (worker.as_mut(), self.perm.take())
-                        {
-                            worker.sorts[host] = Some(sort);
-                        }
-                        self.perm = None;
-                        self.prefix_borders = None;
+                    if self.radix.is_some() {
+                        self.round = Round::RadixCount;
+                        return Ok(tasks);
                     }
-                    self.run_index += 1;
-                    self.round = Round::Start;
+                    self.finish_order(spec, &mut worker)?;
+                }
+                Round::RadixCount => {
+                    let radix = self
+                        .radix
+                        .as_mut()
+                        .ok_or_else(|| KernelError::invalid("missing radix scatter"))?;
+                    // SAFETY: all `RadixCount` tasks finished before `advance`.
+                    unsafe { radix.prefix_sum(context.tier) }?;
+                    radix.col_index = 0;
+                    self.round = Round::RadixBucket;
+                    return Ok(radix.tasks);
+                }
+                Round::RadixBucket => {
+                    let buckets = self
+                        .radix
+                        .as_ref()
+                        .ok_or_else(|| KernelError::invalid("missing radix scatter"))?
+                        .buckets;
+                    self.round = Round::RadixScatter;
+                    return Ok(buckets);
+                }
+                Round::RadixScatter => {
+                    let next_tasks = {
+                        let radix = self
+                            .radix
+                            .as_mut()
+                            .ok_or_else(|| KernelError::invalid("missing radix scatter"))?;
+                        radix.col_index += 1;
+                        (radix.col_index < radix.columns.len()).then_some(radix.tasks)
+                    };
+                    if let Some(next_tasks) = next_tasks {
+                        self.round = Round::RadixBucket;
+                        return Ok(next_tasks);
+                    }
+                    self.radix = None;
+                    self.finish_order(spec, &mut worker)?;
                 }
             }
         }
+    }
+
+    fn finish_order(
+        &mut self,
+        spec: &WindowSpec,
+        worker: &mut Option<&mut WindowWorker>,
+    ) -> KernelResult<()> {
+        self.end_order(spec)?;
+        let host = spec.orders[self.order].shared_with.unwrap_or(self.order);
+        let next_shares_host = spec
+            .order_runs
+            .get(self.run_index + 1)
+            .is_some_and(|&next| spec.orders[next].shared_with == Some(host));
+        self.peers = None;
+        if !next_shares_host {
+            if let (Some(worker), Some(OrderPerm::Sorted(sort))) =
+                (worker.as_mut(), self.perm.take())
+            {
+                worker.sorts[host] = Some(sort);
+            }
+            self.perm = None;
+            self.prefix_borders = None;
+        }
+        self.run_index += 1;
+        self.round = Round::Start;
+        Ok(())
     }
 
     fn pop_large_run(&mut self) -> Option<LargeRun> {
@@ -666,8 +1090,11 @@ impl Group {
         let mut functions = AcVec::new_in(self.allocator().clone());
         // SAFETY: forwarded to the caller.
         let rows = unsafe { self.rows(context) }?;
+        let mut handled = AcVec::new_in(self.allocator().clone());
+        handled.resize(spec.calls.len(), false)?;
+        let mut shared_members = AcVec::new_in(self.allocator().clone());
         for index in 0..spec.calls.len() {
-            if spec.calls[index].order != self.order {
+            if spec.calls[index].order != self.order || handled[index] {
                 continue;
             }
             let call = spec.call(index);
@@ -678,6 +1105,55 @@ impl Group {
                 let merged = unsafe { MergedStates::new(total, state, results, self.allocator()) };
                 functions.push((index, Box::new(merged) as Box<dyn Function>))?;
                 continue;
+            }
+            if let Some(op) = DoubleOp::from_call(&call) {
+                let arg_col = spec.calls[index].args[0];
+                shared_members.clear();
+                shared_members.push(SharedMember { op, results })?;
+                for other in index + 1..spec.calls.len() {
+                    if spec.calls[other].order != self.order || handled[other] {
+                        continue;
+                    }
+                    let other_call = spec.call(other);
+                    if other_call.frame != call.frame
+                        || spec.calls[other].args.first() != Some(&arg_col)
+                    {
+                        continue;
+                    }
+                    if let Some(other_op) = DoubleOp::from_call(&other_call) {
+                        let other_res = storage.cells(spec, spec.field_of_result(other))?;
+                        shared_members.push(SharedMember { op: other_op, results: other_res })?;
+                    }
+                }
+                if shared_members.len() >= 2 {
+                    handled[index] = true;
+                    for other in index + 1..spec.calls.len() {
+                        if spec.calls[other].order != self.order || handled[other] {
+                            continue;
+                        }
+                        let other_call = spec.call(other);
+                        if other_call.frame == call.frame
+                            && spec.calls[other].args.first() == Some(&arg_col)
+                            && DoubleOp::from_call(&other_call).is_some()
+                        {
+                            handled[other] = true;
+                        }
+                    }
+                    let arg_cells = storage.cells(spec, spec.field_of_kept(arg_col as usize)?)?;
+                    // SAFETY: the rows have readable DOUBLE values and writable result cells.
+                    let shared = unsafe {
+                        SharedSlidingDoubles::new(
+                            call.frame,
+                            arg_cells,
+                            &shared_members,
+                            &rows,
+                            context.tier,
+                            self.allocator(),
+                        )
+                    }?;
+                    functions.push((index, Box::new(shared) as Box<dyn Function>))?;
+                    continue;
+                }
             }
             let arg_count = spec.calls[index].args.len();
             let mut stack_args = [Cells::NONE; 4];
@@ -893,6 +1369,36 @@ impl Group {
                 let index = self.rests.partition_point(|&end| end <= at);
                 let before = index.checked_sub(1).map_or(0, |last| self.rests[last]);
                 self.functions[index].1.go_on(&rows, at - before)
+            }
+            Round::RadixCount => {
+                let radix = self
+                    .radix
+                    .as_ref()
+                    .ok_or_else(|| KernelError::invalid("missing radix scatter"))?;
+                let Some(Order::Narrow(perm)) = self.perm.as_ref().map(OrderPerm::order) else {
+                    return Err(KernelError::invalid("radix scatter without narrow order"));
+                };
+                // SAFETY: tasks own disjoint offset slices.
+                unsafe { radix.count_task(perm, at) }
+            }
+            Round::RadixBucket => {
+                let radix = self
+                    .radix
+                    .as_ref()
+                    .ok_or_else(|| KernelError::invalid("missing radix scatter"))?;
+                let Some(Order::Narrow(perm)) = self.perm.as_ref().map(OrderPerm::order) else {
+                    return Err(KernelError::invalid("radix scatter without narrow order"));
+                };
+                // SAFETY: tasks write disjoint bucket sub-ranges.
+                unsafe { radix.bucket_task(perm, at) }
+            }
+            Round::RadixScatter => {
+                let radix = self
+                    .radix
+                    .as_ref()
+                    .ok_or_else(|| KernelError::invalid("missing radix scatter"))?;
+                // SAFETY: buckets write strictly disjoint target slices.
+                unsafe { radix.scatter_bucket(at) }
             }
         }
     }

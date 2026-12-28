@@ -493,7 +493,7 @@ impl<V: Measure> Lttb<V> {
     #[inline(always)]
     unsafe fn keep(&self, rows: &Rows, position: usize) {
         // SAFETY: forwarded to the caller.
-        unsafe { self.flags.write(rows.order.row(position), 1u8) };
+        unsafe { self.flags.write(rows.output_order().row(position), 1u8) };
     }
 
     /// Counts the points of the partitions that go on beyond the task `task`.
@@ -509,7 +509,7 @@ impl<V: Measure> Lttb<V> {
                 // SAFETY: `new` asked for the room and the values. No other call of the step
                 // writes these flags.
                 unsafe {
-                    self.flags.fill(rows.order, run.lo..run.hi, 0u8);
+                    self.flags.fill(rows.output_order(), run.lo..run.hi, 0u8);
                     points.load::<V>(self.series, rows.order, run.lo..run.hi)?;
                 }
                 let part = &mut parts[(run.start == run.lo) as usize];
@@ -614,7 +614,7 @@ impl<V: Measure> Lttb<V> {
     fn pick<S: Simd>(&self, simd: S, rows: &Rows, run: &Run, own: &mut Own) -> KernelResult<()> {
         // SAFETY: `new` asked for the room, and nothing else uses the flags of the partition, here
         // and below.
-        unsafe { self.flags.fill(rows.order, run.lo..run.hi, 0u8) };
+        unsafe { self.flags.fill(rows.output_order(), run.lo..run.hi, 0u8) };
         let Own { points, doubles, line, seen } = own;
         let (times, line) = (points.times(), line);
         if is_falling(times) {

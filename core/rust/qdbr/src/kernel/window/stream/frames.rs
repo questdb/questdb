@@ -293,48 +293,42 @@ impl<E, S: Copy> Clone for Sliding<E, S> {
 
 type EntryOf<F, D> = Entry<<D as Distance>::Mark, Value<<F as Fold>::Row, <F as Fold>::State>>;
 
-/// An aggregate over frames that lose rows, or end before the current row.
-pub struct Slid<F, R, D> {
+/// Execution state of [`Slid`] without its result writer, reusable inside [`AdaptiveRange`].
+pub(super) struct SlidCore<F, D> {
     fold: F,
     span: Span,
     loaded: Loaded,
-    results: R,
     buffer: Buffer,
     heap: Heap,
     distance: PhantomData<D>,
 }
 
-impl<F: WindowFold, R, D> Slid<F, R, D> {
-    /// `widths` are those of the values that `F` reads.
-    pub fn new(
+impl<F: WindowFold, D: Distance> SlidCore<F, D> {
+    pub(super) fn new(
         fold: F,
         span: Span,
         widths: &[usize],
-        results: R,
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
         Ok(Self {
             fold,
             span,
             loaded: Loaded::of_widths(widths, allocator)?,
-            results,
             buffer: Buffer::new(allocator.clone()),
             heap: Heap::new(allocator.clone()),
             distance: PhantomData,
         })
     }
-}
 
-impl<F: WindowFold, R: Results<F::Out>, D: Distance> Step for Slid<F, R, D> {
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.heap.clear(true);
     }
 
-    fn state_size(&self) -> usize {
+    pub(super) fn state_size(&self) -> usize {
         size_of_state::<Sliding<EntryOf<F, D>, F::State>>()
     }
 
-    unsafe fn begin(&self, state: *mut u8) {
+    pub(super) unsafe fn begin(&self, state: *mut u8) {
         let back = self.fold.empty();
         let queue = Queue::<EntryOf<F, D>>::EMPTY;
         // SAFETY: forwarded to the caller.
@@ -346,8 +340,16 @@ impl<F: WindowFold, R: Results<F::Out>, D: Distance> Step for Slid<F, R, D> {
         };
     }
 
-    unsafe fn run(&mut self, batch: &Batch) -> KernelResult<()> {
-        let Self { fold, span, loaded, results, buffer, heap, .. } = self;
+    /// Runs `batch` and writes outputs through `results`.
+    ///
+    /// # Safety
+    /// As for [`Step::run`].
+    pub(super) unsafe fn run_with<R: Results<F::Out>>(
+        &mut self,
+        batch: &Batch,
+        results: &R,
+    ) -> KernelResult<()> {
+        let Self { fold, span, loaded, buffer, heap, .. } = self;
         let rows = batch.rows;
         // SAFETY: forwarded to the caller.
         unsafe {
@@ -386,6 +388,99 @@ impl<F: WindowFold, R: Results<F::Out>, D: Distance> Step for Slid<F, R, D> {
                 },
             )
         }
+    }
+}
+
+impl<F: WindowFold> SlidCore<F, InTime> {
+    /// Populates a fresh `Sliding` state from the trailing rows `first..rows` retained by
+    /// `SingleCore` when an adaptive RANGE stream switches to queue-based sliding.
+    ///
+    /// # Safety
+    /// `state_ptr` points to an initialized empty `Sliding` state for this fold; `times` holds
+    /// `rows - first` timestamps for `first..rows`; each column in `arg_cells` holds `rows - first`
+    /// contiguous values for `first..rows`; `first <= end <= rows`.
+    pub(super) unsafe fn seed_from_single(
+        &mut self,
+        state_ptr: *mut u8,
+        rows: usize,
+        first: usize,
+        end: usize,
+        times: &[i64],
+        arg_cells: &[crate::kernel::window::memory::Cells],
+    ) -> KernelResult<()> {
+        let total = rows - first;
+        // SAFETY: forwarded to the caller.
+        let state = unsafe { &mut *(state_ptr as *mut SlidingOf<F, InTime>) };
+        let mut queue = Queue::EMPTY;
+        let mut back = self.fold.empty();
+        if total > 0 {
+            // SAFETY: `arg_cells` holds `total` readable values per argument.
+            unsafe { self.loaded.load_columns(arg_cells, total) }?;
+            let columns = self.loaded.columns::<F::Row>()?;
+            // SAFETY: the state's queue is empty on handoff.
+            unsafe { queue.reserve_empty(total as u64, &mut self.heap) }?;
+            for (i, &mark) in times.iter().enumerate() {
+                // SAFETY: `columns` has `total` readable rows, and `queue` has room.
+                let row = unsafe { F::Row::get(&columns, i) };
+                let entry = Entry { mark, value: Value { row } };
+                unsafe { queue.write((first + i) as u64, entry) };
+            }
+            for i in 0..(end - first) {
+                // SAFETY: `end - first <= total`.
+                back = self.fold.add(back, unsafe { F::Row::get(&columns, i) });
+            }
+        }
+        *state = Sliding {
+            queue,
+            first: first as u64,
+            middle: first as u64,
+            end: end as u64,
+            rows: rows as u64,
+            back,
+        };
+        Ok(())
+    }
+}
+
+/// An aggregate over frames that lose rows, or end before the current row.
+pub struct Slid<F, R, D> {
+    core: SlidCore<F, D>,
+    results: R,
+}
+
+impl<F: WindowFold, R, D: Distance> Slid<F, R, D> {
+    /// `widths` are those of the values that `F` reads.
+    pub fn new(
+        fold: F,
+        span: Span,
+        widths: &[usize],
+        results: R,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        Ok(Self {
+            core: SlidCore::new(fold, span, widths, allocator)?,
+            results,
+        })
+    }
+}
+
+impl<F: WindowFold, R: Results<F::Out>, D: Distance> Step for Slid<F, R, D> {
+    fn clear(&mut self) {
+        self.core.clear();
+    }
+
+    fn state_size(&self) -> usize {
+        self.core.state_size()
+    }
+
+    unsafe fn begin(&self, state: *mut u8) {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.core.begin(state) }
+    }
+
+    unsafe fn run(&mut self, batch: &Batch) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.core.run_with(batch, &self.results) }
     }
 
     fn failures(&mut self) -> Option<&mut Failures> {

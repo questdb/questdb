@@ -316,6 +316,7 @@ fn range_frame_simd_and_c7_direction_nulls_and_extremes() {
                     times: Some(cells),
                     is_time_descending: explicit_dir,
                     failed: None,
+                    is_output_staged: false,
                 };
                 for tier in tiers {
                     let mut got_from = vec![0usize; len];
@@ -394,6 +395,7 @@ fn values_ignore_nulls_whole_and_sliding_byte_lut() {
             times: Some(time_cells),
             is_time_descending: Some(false),
             failed: None,
+            is_output_staged: false,
         };
         for frame in frames {
             for pick in [Pick::Nth(0, frame), Pick::Last(frame)] {
@@ -457,6 +459,7 @@ fn s8_fixes_c1_c2_h6_m6_l2_l4() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let bad_arg = Call {
             family: Family::Ema,
@@ -599,6 +602,7 @@ fn s8_fixes_c1_c2_h6_m6_l2_l4() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let mut ord = unsafe {
             Ordinals::new(
@@ -634,6 +638,7 @@ fn s8_fixes_c1_c2_h6_m6_l2_l4() {
             times: Some(time_cells),
             is_time_descending: Some(false),
             failed: None,
+            is_output_staged: false,
         };
         let mut ma = unsafe {
             MovingAverage::new(
@@ -673,6 +678,7 @@ fn s8_fixes_c1_c2_h6_m6_l2_l4() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let mut maw = unsafe {
             MovingAverage::new(
@@ -709,6 +715,7 @@ fn s8_fixes_c1_c2_h6_m6_l2_l4() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let mut ma2 = unsafe {
             MovingAverage::new(
@@ -843,6 +850,7 @@ fn review_a_h1_percentile_type_validation_and_a_h2_moving_alpha_gt_1() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let scalar_p = [0i64, 0, 0.5f64.to_bits() as i64];
         let list_p = [0i64, 1, 0.5f64.to_bits() as i64];
@@ -1040,6 +1048,7 @@ fn review_a_h1_percentile_type_validation_and_a_h2_moving_alpha_gt_1() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let mut ma = unsafe {
             MovingAverage::new(
@@ -1114,6 +1123,7 @@ fn review_a_h1_percentile_type_validation_and_a_h2_moving_alpha_gt_1() {
                 times: None,
                 is_time_descending: None,
                 failed: None,
+                is_output_staged: false,
             };
             let mut ma = unsafe {
                 MovingAverage::new(
@@ -1182,6 +1192,7 @@ fn review_a_h1_percentile_type_validation_and_a_h2_moving_alpha_gt_1() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         for bad_alpha in [f64::INFINITY, f64::NEG_INFINITY] {
             let call = Call {
@@ -1373,6 +1384,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
             times: Some(time_cells),
             is_time_descending: Some(false),
             failed: None,
+            is_output_staged: false,
         };
         let mut exp_from = vec![0usize; times.len()];
         let mut exp_to = vec![0usize; times.len()];
@@ -1440,6 +1452,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                         times: Some(tc),
                         is_time_descending: Some(is_desc),
                         failed: None,
+                        is_output_staged: false,
                     };
                     let mut scalar_from = vec![0usize; sz];
                     let mut scalar_to = vec![0usize; sz];
@@ -1491,6 +1504,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                     times: None,
                     is_time_descending: None,
                     failed: None,
+                    is_output_staged: false,
                 };
                 // Test BOTH PRECEDING and FOLLOWING (hi > 0)!
                 let f = Frame::new(false, -3, 5, false).unwrap();
@@ -1549,6 +1563,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                     times: None,
                     is_time_descending: None,
                     failed: None,
+                    is_output_staged: false,
                 };
                 let f = Frame::new(false, 0, 7, false).unwrap();
                 let mut func = unsafe {
@@ -1592,6 +1607,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 times: None,
                 is_time_descending: None,
                 failed: None,
+                is_output_staged: false,
             };
             let mut f8 = unsafe {
                 Values::new(
@@ -1626,6 +1642,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 times: None,
                 is_time_descending: None,
                 failed: None,
+                is_output_staged: false,
             };
             let mut f16 = unsafe {
                 Values::new(
@@ -1666,6 +1683,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 times: None,
                 is_time_descending: None,
                 failed: None,
+                is_output_staged: false,
             };
             let mut f128 = unsafe {
                 Values::new(
@@ -1705,6 +1723,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 times: None,
                 is_time_descending: None,
                 failed: None,
+                is_output_staged: false,
             };
             let mut f256 = unsafe {
                 Values::new(
@@ -1759,6 +1778,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 times: None,
                 is_time_descending: None,
                 failed: Some(&failed),
+                is_output_staged: false,
             };
             // Failed cell at pos 5 must be marked non-null in Marks and propagate to rows 5..80!
             let mut f_err = unsafe {
@@ -1798,6 +1818,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 times: None,
                 is_time_descending: None,
                 failed: None,
+                is_output_staged: false,
             };
             for missing in [Missing::Own, Missing::OwnAfterFirst] {
                 let mut fm = unsafe {
@@ -2034,6 +2055,7 @@ fn c1_window_stream_vs_stored_range_null_time_parity() {
                     times: Some(time_cells),
                     is_time_descending: Some(*is_desc),
                     failed: None,
+                    is_output_staged: false,
                 };
                 let mut func = unsafe {
                     create(
@@ -2141,6 +2163,7 @@ fn m2_count_char_excludes_zero_nulls_everywhere() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let call = Call {
             family: Family::Count,
@@ -2272,6 +2295,7 @@ fn m3_m4_hostile_input_validation_and_explicit_tier_threading() {
         times: None,
         is_time_descending: None,
         failed: None,
+        is_output_staged: false,
     };
     assert!(unsafe {
         Values::new(
@@ -2434,6 +2458,7 @@ fn l3_decimal8_and_decimal16_ignore_nulls_end_to_end() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let mut func = unsafe {
             Values::new(
@@ -2475,6 +2500,7 @@ fn l3_decimal8_and_decimal16_ignore_nulls_end_to_end() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let mut func = unsafe {
             Values::new(

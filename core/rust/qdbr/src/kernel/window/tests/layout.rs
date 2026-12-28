@@ -111,6 +111,7 @@ fn frames_hold_the_rows_that_a_scan_finds() {
             times: Some(cells),
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         for task in 0..tasks_of(len) {
             for tier in tiers() {
@@ -159,6 +160,7 @@ fn frames_that_do_not_exist_fail() {
         times: None,
         is_time_descending: None,
         failed: None,
+        is_output_staged: false,
     };
     let mut frames = Frames::new(&rows, Tier::detect(), &layout.allocator);
     // SAFETY: there is no row.

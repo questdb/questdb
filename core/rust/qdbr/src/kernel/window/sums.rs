@@ -38,20 +38,25 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::fold::{Column, Fold, Row};
 use crate::kernel::agg::runs::{reduce, LANES};
 use crate::kernel::error::KernelResult;
+use crate::kernel::expr::vector::Value;
 use crate::kernel::simd::Simd as IsaSimd;
 use crate::kernel::window::aggregate::{Counted, FrontStates, PlainFront, WindowFold};
 use crate::kernel::window::running::{one_by_one_after, one_by_one_back};
 use std::ops::{Add, Range};
-use std::simd::cmp::SimdPartialEq;
-use std::simd::num::{SimdFloat, SimdInt};
-use std::simd::{simd_swizzle, Select, Simd, SimdElement};
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::num::{SimdFloat, SimdInt, SimdUint};
+use std::simd::{simd_swizzle, Select, Simd, SimdElement, StdFloat};
 
 /// The sum of the finite values of a frame, and their number.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
 pub struct SumState {
-    sum: f64,
-    count: i64,
+    pub(crate) sum: f64,
+    pub(crate) count: i64,
 }
+
+// SAFETY: `SumState` is a `#[repr(C)]` pair of `f64` and `i64` with no padding or invalid bit patterns.
+unsafe impl Value for SumState {}
 
 /// Structure-of-arrays front stack for [`FiniteSum`], allowing contiguous 8-lane SIMD loads and
 /// stores in [`FiniteSum::sliding`] and [`FiniteSum::back`] without AoS deinterleave shuffles.
@@ -266,6 +271,33 @@ impl<const IS_MEAN: bool> Counted for FiniteSum<IS_MEAN> {
     }
 
     #[inline(always)]
+    unsafe fn has_values_slice<S: IsaSimd>(
+        simd: S,
+        columns: &Column<f64>,
+        range: Range<usize>,
+    ) -> bool {
+        if let Some(slice) = columns.dense().and_then(|v| v.get(range.clone())) {
+            let (chunks, tail) = slice.as_chunks::<8>();
+            let mut ok = std::simd::Mask::<i64, 8>::splat(true);
+            for c in chunks {
+                ok &= simd.is_finite_f64(Simd::from_array(*c));
+            }
+            if !ok.all() {
+                return false;
+            }
+            return tail.iter().fold(true, |all, &v| all & v.is_finite());
+        }
+        range.fold(
+            true,
+            #[inline(always)]
+            |all, position| {
+                // SAFETY: forwarded to the caller.
+                all & unsafe { f64::get(columns, position) }.is_finite()
+            },
+        )
+    }
+
+    #[inline(always)]
     fn nothing() -> f64 {
         -0.0
     }
@@ -279,11 +311,366 @@ impl<const IS_MEAN: bool> Counted for FiniteSum<IS_MEAN> {
             result
         }
     }
+
+    #[inline(always)]
+    fn finish_sums_slice<S: IsaSimd>(
+        self,
+        simd: S,
+        sums: &[f64],
+        partition_start: usize,
+        bounds: (&[usize], &[usize]),
+        is_constant_count: bool,
+        out: &mut [f64],
+    ) {
+        finish_finite_sums::<S, IS_MEAN>(
+            simd,
+            sums,
+            partition_start,
+            bounds,
+            is_constant_count,
+            -0.0,
+            -0.0,
+            out,
+        );
+    }
+}
+
+/// Largest constant frame count for which the single-FMA reciprocal refinement is proven
+/// IEEE-754 bit-exact across `[MIN_SAFE_SUM, MAX_SAFE_SUM]`.
+pub(crate) const MAX_FMA_COUNT: usize = 1 << 40;
+/// `2^-850`: ensures `q0`, `q0 * c`, `rem = x - q0 * c`, and `rem * r` stay strictly normal
+/// for all `c <= MAX_FMA_COUNT`.
+const MIN_SAFE_SUM: f64 = f64::from_bits(0x0AD0_0000_0000_0000);
+/// `2^1000`: ensures `q0 * c` never overflows `f64::MAX`.
+const MAX_SAFE_SUM: f64 = f64::from_bits(0x7E70_0000_0000_0000);
+
+/// Divides 8 sums by constant `c_f64` (with `inv = 1.0 / c_f64`) and adds `zero`, using
+/// IEEE-754 exact single-FMA reciprocal refinement when `S::HAS_FMA` and all lanes lie in range.
+#[inline(always)]
+fn div_const_lanes<S: IsaSimd>(
+    sums: Simd<f64, 8>,
+    c_f64: f64,
+    inv: f64,
+    zero: f64,
+    is_preserving_neg_zero: bool,
+) -> Simd<f64, 8> {
+    let is_zero_bias = zero == 0.0;
+    if S::HAS_FMA && is_zero_bias {
+        let abs = sums.abs();
+        let in_range =
+            abs.simd_ge(Simd::splat(MIN_SAFE_SUM)) & abs.simd_le(Simd::splat(MAX_SAFE_SUM));
+        let zero_ok = if is_preserving_neg_zero {
+            sums.to_bits().simd_eq(Simd::splat(0))
+        } else {
+            abs.simd_eq(Simd::splat(0.0))
+        };
+        if (in_range | zero_ok).all() {
+            let c_v = Simd::splat(c_f64);
+            let inv_v = Simd::splat(inv);
+            let q0 = sums * inv_v;
+            let rem = (-q0).mul_add(c_v, sums);
+            return rem.mul_add(inv_v, q0);
+        }
+    }
+    let q = sums / Simd::splat(c_f64);
+    if is_preserving_neg_zero {
+        q
+    } else {
+        q + Simd::splat(zero)
+    }
+}
+
+/// Divides 8 lanes by positive constant `c_f64` (with `inv = 1.0 / c_f64`), matching IEEE-754
+/// `x / c_f64` bit-for-bit using single-FMA reciprocal refinement when `S::HAS_FMA`,
+/// `1.0 <= c_f64 <= MAX_FMA_COUNT as f64`, and all lanes lie in `[MIN_SAFE_SUM, MAX_SAFE_SUM]` or
+/// are `+0.0`.
+#[inline(always)]
+pub(crate) fn div_const_exact<S: IsaSimd>(x: Simd<f64, 8>, c_f64: f64, inv: f64) -> Simd<f64, 8> {
+    if S::HAS_FMA && c_f64 >= 1.0 && c_f64 <= MAX_FMA_COUNT as f64 {
+        div_const_lanes::<S>(x, c_f64, inv, -0.0, true)
+    } else {
+        x / Simd::splat(c_f64)
+    }
+}
+
+/// Finishes a slice of finite sums with a single uniform zero bias (`zero`), for `sum` or `avg`.
+#[inline(always)]
+fn finish_uniform<S: IsaSimd, const IS_MEAN: bool>(
+    _simd: S,
+    sums: &[f64],
+    (from, to): (&[usize], &[usize]),
+    is_constant_count: bool,
+    zero: f64,
+    out: &mut [f64],
+) {
+    if out.is_empty() {
+        return;
+    }
+    let is_neg_zero = zero.to_bits() == (-0.0f64).to_bits();
+    let zero_v = Simd::<f64, 8>::splat(zero);
+    let nan_v = Simd::<f64, 8>::splat(f64::NAN);
+
+    if !IS_MEAN {
+        if is_constant_count {
+            if to[0] == from[0] {
+                out.fill(f64::NAN);
+                return;
+            }
+            if is_neg_zero {
+                out.copy_from_slice(sums);
+                return;
+            }
+            let (s_chunks, s_tail) = sums.as_chunks::<8>();
+            let (o_chunks, o_tail) = out.as_chunks_mut::<8>();
+            for (s, o) in s_chunks.iter().zip(o_chunks) {
+                *o = (Simd::from_array(*s) + zero_v).to_array();
+            }
+            for (&s, o) in s_tail.iter().zip(o_tail) {
+                *o = s + zero;
+            }
+            return;
+        }
+        let (s_chunks, s_tail) = sums.as_chunks::<8>();
+        let (f_chunks, f_tail) = from.as_chunks::<8>();
+        let (t_chunks, t_tail) = to.as_chunks::<8>();
+        let (o_chunks, o_tail) = out.as_chunks_mut::<8>();
+        for (((s, f), t), o) in s_chunks.iter().zip(f_chunks).zip(t_chunks).zip(o_chunks) {
+            let sv = Simd::from_array(*s);
+            let val = if is_neg_zero { sv } else { sv + zero_v };
+            let is_empty = Simd::from_array(*f).simd_eq(Simd::from_array(*t));
+            *o = is_empty.select(nan_v, val).to_array();
+        }
+        for (((&s, &f), &t), o) in s_tail.iter().zip(f_tail).zip(t_tail).zip(o_tail) {
+            *o = if t == f { f64::NAN } else { s + zero };
+        }
+        return;
+    }
+
+    // IS_MEAN == true (`avg`).
+    if is_constant_count {
+        let c0 = to[0] - from[0];
+        if c0 == 0 {
+            out.fill(f64::NAN);
+            return;
+        }
+        let c_f64 = c0 as f64;
+        let inv = 1.0 / c_f64;
+        let is_fma_ready = S::HAS_FMA && c0 <= MAX_FMA_COUNT;
+        let (s_chunks, s_tail) = sums.as_chunks::<8>();
+        let (o_chunks, o_tail) = out.as_chunks_mut::<8>();
+        if is_fma_ready {
+            for (s, o) in s_chunks.iter().zip(o_chunks) {
+                *o = div_const_lanes::<S>(Simd::from_array(*s), c_f64, inv, zero, is_neg_zero)
+                    .to_array();
+            }
+        } else {
+            let c_v = Simd::splat(c_f64);
+            for (s, o) in s_chunks.iter().zip(o_chunks) {
+                let q = Simd::from_array(*s) / c_v;
+                *o = if is_neg_zero { q } else { q + zero_v }.to_array();
+            }
+        }
+        for (&s, o) in s_tail.iter().zip(o_tail) {
+            *o = s / c_f64 + zero;
+        }
+        return;
+    }
+
+    let (s_chunks, s_tail) = sums.as_chunks::<8>();
+    let (f_chunks, f_tail) = from.as_chunks::<8>();
+    let (t_chunks, t_tail) = to.as_chunks::<8>();
+    let (o_chunks, o_tail) = out.as_chunks_mut::<8>();
+    let mut cached_c = 0usize;
+    let mut cached_cf = 0.0f64;
+    let mut cached_inv = 0.0f64;
+    for (((s, f), t), o) in s_chunks.iter().zip(f_chunks).zip(t_chunks).zip(o_chunks) {
+        let sv = Simd::from_array(*s);
+        let cnt = Simd::<usize, 8>::from_array(*t) - Simd::<usize, 8>::from_array(*f);
+        let c0 = cnt[0];
+        if S::HAS_FMA && c0 > 0 && c0 <= MAX_FMA_COUNT && cnt.simd_eq(Simd::splat(c0)).all() {
+            if c0 != cached_c {
+                cached_c = c0;
+                cached_cf = c0 as f64;
+                cached_inv = 1.0 / cached_cf;
+            }
+            *o = div_const_lanes::<S>(sv, cached_cf, cached_inv, zero, is_neg_zero).to_array();
+        } else {
+            let cf: Simd<f64, 8> = cnt.cast();
+            let q = sv / cf;
+            let q = if is_neg_zero { q } else { q + zero_v };
+            let is_empty = cnt.simd_eq(Simd::splat(0));
+            *o = is_empty.select(nan_v, q).to_array();
+        }
+    }
+    for (((&s, &f), &t), o) in s_tail.iter().zip(f_tail).zip(t_tail).zip(o_tail) {
+        *o = if t == f {
+            f64::NAN
+        } else {
+            s / (t - f) as f64 + zero
+        };
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_finite_sums<S: IsaSimd, const IS_MEAN: bool>(
+    simd: S,
+    sums: &[f64],
+    partition_start: usize,
+    (from, to): (&[usize], &[usize]),
+    is_constant_count: bool,
+    start_zero: f64,
+    later_zero: f64,
+    out: &mut [f64],
+) {
+    if out.is_empty() {
+        return;
+    }
+    if start_zero.to_bits() == later_zero.to_bits() {
+        finish_uniform::<S, IS_MEAN>(simd, sums, (from, to), is_constant_count, later_zero, out);
+        return;
+    }
+    let first_later = if from[from.len() - 1] == partition_start {
+        out.len()
+    } else if from[0] == partition_start {
+        from.partition_point(|&f| f == partition_start)
+    } else {
+        0
+    };
+    if first_later > 0 {
+        finish_uniform::<S, IS_MEAN>(
+            simd,
+            &sums[..first_later],
+            (&from[..first_later], &to[..first_later]),
+            is_constant_count,
+            start_zero,
+            &mut out[..first_later],
+        );
+    }
+    if first_later < out.len() {
+        finish_uniform::<S, IS_MEAN>(
+            simd,
+            &sums[first_later..],
+            (&from[first_later..], &to[first_later..]),
+            is_constant_count,
+            later_zero,
+            &mut out[first_later..],
+        );
+    }
 }
 
 /// The sum of values that are all finite.
 #[derive(Copy, Clone)]
 pub struct PlainSum;
+
+/// Unfinished finite sum + count fold used when multiple `sum`/`avg` calls share one sliding pass.
+#[derive(Copy, Clone)]
+pub(crate) struct RawFiniteSum;
+
+impl Fold for RawFiniteSum {
+    type State = SumState;
+    type Row = f64;
+    type Out = SumState;
+
+    const HAS_RUNS: bool = true;
+
+    fn empty(self) -> SumState {
+        FiniteSum::<false>.empty()
+    }
+
+    #[inline(always)]
+    fn add(self, state: SumState, value: f64) -> SumState {
+        FiniteSum::<false>.add(state, value)
+    }
+
+    #[inline(always)]
+    fn add_run<S: IsaSimd>(self, simd: S, state: SumState, values: &[f64]) -> SumState {
+        FiniteSum::<false>.add_run(simd, state, values)
+    }
+
+    #[inline(always)]
+    fn merge(self, into: SumState, from: SumState) -> SumState {
+        FiniteSum::<false>.merge(into, from)
+    }
+
+    #[inline(always)]
+    fn finish(self, state: SumState) -> SumState {
+        state
+    }
+}
+
+impl WindowFold for RawFiniteSum {
+    type Front = SumsFront;
+
+    const SLIDES_BY_PIECE: bool = true;
+
+    #[inline(always)]
+    unsafe fn sliding<S: IsaSimd>(
+        self,
+        simd: S,
+        state: SumState,
+        columns: &Column<f64>,
+        first: usize,
+        front: &SumsFront,
+        front_start: usize,
+        out: &mut [SumState],
+    ) -> SumState {
+        let values = neighbours(columns, first..first + out.len()).as_chunks().0;
+        let done = 8 * values.len();
+        let front_sums = &front.sums[front_start..front_start + out.len()];
+        let front_counts = &front.counts[front_start..front_start + out.len()];
+        let mut kept = Sums::splat(state);
+        for (i, (values, out)) in values.iter().zip(out.as_chunks_mut::<8>().0).enumerate() {
+            let base = i * 8;
+            let front_chunk = Sums {
+                sum: Simd::from_slice(&front_sums[base..base + 8]),
+                count: Simd::from_slice(&front_counts[base..base + 8]),
+            };
+            let chunk = Sums::of_values(simd, values);
+            let sums = Sums {
+                sum: after(chunk.sum, -0.0) + kept.sum,
+                count: after(chunk.count, 0) + kept.count,
+            };
+            kept = Sums {
+                sum: Simd::splat(sums.sum[7]),
+                count: Simd::splat(sums.count[7]),
+            };
+            let total = front_chunk.plus(sums);
+            let s = total.sum.to_array();
+            let c = total.count.to_array();
+            for lane in 0..8 {
+                out[lane] = SumState { sum: s[lane], count: c[lane] };
+            }
+        }
+        let next = kept.first();
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            one_by_one_after(
+                self,
+                next,
+                columns,
+                first + done,
+                front,
+                front_start + done,
+                &mut out[done..],
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn back<S: IsaSimd>(
+        self,
+        simd: S,
+        state: SumState,
+        columns: &Column<f64>,
+        first: usize,
+        states: &mut SumsFront,
+        len: usize,
+    ) {
+        // SAFETY: forwarded to the caller.
+        unsafe { FiniteSum::<false>.back(simd, state, columns, first, states, len) };
+    }
+}
 
 impl Fold for PlainSum {
     type State = f64;
@@ -394,7 +781,7 @@ impl WindowFold for PlainSum {
 
 /// Each lane with those before it added. `none` leaves a sum as it is.
 #[inline(always)]
-fn after<T: SimdElement>(lanes: Simd<T, 8>, none: T) -> Simd<T, 8>
+pub(crate) fn after<T: SimdElement>(lanes: Simd<T, 8>, none: T) -> Simd<T, 8>
 where
     Simd<T, 8>: Add<Output = Simd<T, 8>>,
 {
@@ -406,7 +793,7 @@ where
 
 /// Each lane with those behind it added, as [`after`].
 #[inline(always)]
-fn before<T: SimdElement>(lanes: Simd<T, 8>, none: T) -> Simd<T, 8>
+pub(crate) fn before<T: SimdElement>(lanes: Simd<T, 8>, none: T) -> Simd<T, 8>
 where
     Simd<T, 8>: Add<Output = Simd<T, 8>>,
 {
@@ -563,28 +950,50 @@ impl<F: WindowFold + Fold<Out = f64>> WindowFold for StartingAt<F> {
     }
 }
 
-impl<F: Counted + Fold<Out = f64>> Counted for StartingAt<F> {
-    type Sums = F::Sums;
+impl<const IS_MEAN: bool> Counted for StartingAt<FiniteSum<IS_MEAN>> {
+    type Sums = PlainSum;
 
     #[inline(always)]
-    fn sums(self) -> F::Sums {
+    fn sums(self) -> PlainSum {
         self.sum.sums()
     }
 
     #[inline(always)]
-    fn has_value(row: F::Row) -> bool {
-        F::has_value(row)
+    fn has_value(row: f64) -> bool {
+        FiniteSum::<IS_MEAN>::has_value(row)
     }
 
     #[inline(always)]
-    fn nothing() -> F::Row {
-        F::nothing()
+    fn nothing() -> f64 {
+        FiniteSum::<IS_MEAN>::nothing()
     }
 
     #[inline(always)]
-    fn finish_sums(self, sums: <F::Sums as Fold>::Out, count: f64, is_first: bool) -> f64 {
+    fn finish_sums(self, sums: f64, count: f64, is_first: bool) -> f64 {
         let zero = if is_first { self.start } else { self.later };
         self.sum.finish_sums(sums, count, is_first) + zero
+    }
+
+    #[inline(always)]
+    fn finish_sums_slice<S: IsaSimd>(
+        self,
+        simd: S,
+        sums: &[f64],
+        partition_start: usize,
+        bounds: (&[usize], &[usize]),
+        is_constant_count: bool,
+        out: &mut [f64],
+    ) {
+        finish_finite_sums::<S, IS_MEAN>(
+            simd,
+            sums,
+            partition_start,
+            bounds,
+            is_constant_count,
+            self.start,
+            self.later,
+            out,
+        );
     }
 }
 

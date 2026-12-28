@@ -86,6 +86,8 @@ pub(super) struct Batch {
     addresses: *mut u64,
     /// The number of the entry of each row, or null without entries.
     entries: *mut u32,
+    /// Per-row driver-local partition number in counted mode, or null otherwise.
+    numbers: *mut u32,
 }
 
 // SAFETY: the driver that made a batch owns the memory, and once it ended nobody changes what
@@ -118,6 +120,7 @@ impl Batch {
             values,
             addresses: null_mut(),
             entries: null_mut(),
+            numbers: null_mut(),
         })
     }
 
@@ -171,6 +174,51 @@ impl Batch {
         }
         // SAFETY: forwarded to the caller.
         Ok(unsafe { slice::from_raw_parts_mut(self.entries.add(self.rows), rows) })
+    }
+
+    /// Room for the local partition numbers of the next `rows` rows in counted mode.
+    ///
+    /// # Safety
+    /// As for [`Batch::next_addresses`].
+    pub unsafe fn next_numbers<'a>(
+        &mut self,
+        rows: usize,
+        arena: &mut Arena,
+    ) -> KernelResult<&'a mut [u32]> {
+        if self.numbers.is_null() {
+            self.numbers = room_for(self.room, arena)?;
+        }
+        // SAFETY: forwarded to the caller.
+        Ok(unsafe { slice::from_raw_parts_mut(self.numbers.add(self.rows), rows) })
+    }
+
+    /// Driver-local partition numbers of the rows in this batch, or empty if not in counted mode.
+    ///
+    /// # Safety
+    /// All `self.rows` numbers were written and nothing mutates them any more.
+    pub unsafe fn numbers(&self) -> &[u32] {
+        if self.numbers.is_null() {
+            return &[];
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { slice::from_raw_parts(self.numbers, self.rows) }
+    }
+
+    /// Allocates row-store addresses for all `self.rows` rows when spilling a counted batch into
+    /// `OwnRows`, sealing `room` so later pushes never append onto this batch.
+    ///
+    /// # Safety
+    /// Nothing else accesses the batch while spilling.
+    pub unsafe fn alloc_addresses<'a>(&mut self, arena: &mut Arena) -> KernelResult<&'a mut [u64]> {
+        self.room = self.rows;
+        self.addresses = room_for(self.rows, arena)?;
+        // SAFETY: `self.addresses` has room for `self.rows` `u64` entries.
+        Ok(unsafe { slice::from_raw_parts_mut(self.addresses, self.rows) })
+    }
+
+    /// Clears the counted partition-number pointer after spilling this batch into `OwnRows`.
+    pub fn clear_numbers(&mut self) {
+        self.numbers = null_mut();
     }
 
     /// The addresses of the rows, to change, of which a batch without them has none.

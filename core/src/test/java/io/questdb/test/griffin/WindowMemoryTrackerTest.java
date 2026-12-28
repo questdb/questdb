@@ -163,6 +163,11 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, "true");
             execute("CREATE TABLE tab AS (SELECT x AS k, x::double AS v FROM long_sequence(2_000))");
             drainWalQueue();
+            if (isBatchEngine()) {
+                // Counting-sort grouping avoids the row store and fits 2,000 partitions inside
+                // 256 KiB; tighten to 64 KiB so BATCH still exercises per-query limit breach.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64 * 1024L);
+            }
             final String[] functions = {
                     "percentile_disc(v, 0.5)",
                     "percentile_cont(v, 0.5)",
@@ -576,6 +581,11 @@ public class WindowMemoryTrackerTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab AS (SELECT x AS k, x::double AS v FROM long_sequence(2_000))");
             drainWalQueue();
+            if (isBatchEngine()) {
+                // Counting-sort grouping avoids the row store and fits 2,000 partitions inside
+                // 256 KiB; tighten to 64 KiB so BATCH still exercises per-query limit breach.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64 * 1024L);
+            }
             final String[] functions = {
                     "percentile_disc(v, 0.5)",
                     "percentile_cont(v, 0.5)",

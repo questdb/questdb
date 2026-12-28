@@ -226,29 +226,35 @@ unsafe fn eight_by_eight_back<S: IsaSimd, T: Row + SimdElement, F: Eights<T>>(
 /// The vector registers of the tier without AVX2.
 const SSE2_BYTES: usize = 16 * 16;
 
-impl<const IS_MAX: bool> Eights<i64> for Extreme<i64, IS_MAX>
-where
-    Self: WindowFold<State = i64, Row = i64, Out = i64, Front = PlainFront<i64>>,
-{
-    #[inline(always)]
-    fn keep(values: Eight<i64>) -> Eight<i64> {
-        values - Simd::splat(!IS_MAX as i64)
-    }
+macro_rules! eights_integer {
+    ($($ty:ty),*) => {$(
+        impl<const IS_MAX: bool> Eights<$ty> for Extreme<$ty, IS_MAX>
+        where
+            Self: WindowFold<State = $ty, Row = $ty, Out = $ty, Front = PlainFront<$ty>>,
+        {
+            #[inline(always)]
+            fn keep(values: Eight<$ty>) -> Eight<$ty> {
+                values - Simd::splat(!IS_MAX as $ty)
+            }
 
-    #[inline(always)]
-    fn better(a: Eight<i64>, b: Eight<i64>) -> Eight<i64> {
-        if IS_MAX {
-            a.simd_max(b)
-        } else {
-            a.simd_min(b)
+            #[inline(always)]
+            fn better(a: Eight<$ty>, b: Eight<$ty>) -> Eight<$ty> {
+                if IS_MAX {
+                    a.simd_max(b)
+                } else {
+                    a.simd_min(b)
+                }
+            }
+
+            #[inline(always)]
+            fn out(kept: Eight<$ty>) -> Eight<$ty> {
+                kept + Simd::splat(!IS_MAX as $ty)
+            }
         }
-    }
-
-    #[inline(always)]
-    fn out(kept: Eight<i64>) -> Eight<i64> {
-        kept + Simd::splat(!IS_MAX as i64)
-    }
+    )*};
 }
+
+eights_integer!(i8, i16, i32, i64);
 
 impl Eights<f64> for Max<f64> {
     #[inline(always)]
@@ -329,7 +335,17 @@ macro_rules! eight_by_eight {
     )*};
 }
 
-eight_by_eight!(Max<i64>, Min<i64>, Max<f64>);
+eight_by_eight!(
+    Max<i8>,
+    Min<i8>,
+    Max<i16>,
+    Min<i16>,
+    Max<i32>,
+    Min<i32>,
+    Max<i64>,
+    Min<i64>,
+    Max<f64>
+);
 
 macro_rules! one_by_one {
     ($($ty:ty),*) => {$(
@@ -342,4 +358,4 @@ macro_rules! one_by_one {
     )*};
 }
 
-one_by_one!(i8, i16, i32, Decimal128, Decimal256);
+one_by_one!(Decimal128, Decimal256);

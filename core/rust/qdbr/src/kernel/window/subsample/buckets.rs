@@ -224,7 +224,7 @@ impl<V: Measure, const IS_M4: bool> Buckets<V, IS_M4> {
                 // SAFETY: `new` asked for the room and the values. No other call of the step
                 // writes these flags.
                 unsafe {
-                    self.flags.fill(rows.order, run.lo..run.hi, 0u8);
+                    self.flags.fill(rows.output_order(), run.lo..run.hi, 0u8);
                     points.load::<V>(self.series, rows.order, run.lo..run.hi)?;
                 }
                 let sum = Sum::of(points.times());
@@ -299,7 +299,7 @@ impl<V: Measure, const IS_M4: bool> Buckets<V, IS_M4> {
                 } else {
                     // SAFETY: `new` asked for the room, and nothing else uses the rows of a
                     // partition within the task.
-                    unsafe { self.flags.fill(rows.order, run.lo..run.hi, 0u8) };
+                    unsafe { self.flags.fill(rows.output_order(), run.lo..run.hi, 0u8) };
                     (Sum::of(&points.times()[own.clone()]), None)
                 };
                 if all.is_falling {
@@ -356,6 +356,7 @@ impl<V: Measure, const IS_M4: bool> Buckets<V, IS_M4> {
     }
 
     /// Adds the points of the bucket `spans` that lie in the tasks after `run`.
+    #[inline(always)]
     fn go_on<S: Simd>(
         &self,
         simd: S,
@@ -388,6 +389,7 @@ impl<V: Measure, const IS_M4: bool> Buckets<V, IS_M4> {
     }
 
     /// Adds the points of the bucket `spans` at the first of `positions`.
+    #[inline(always)]
     fn add_points<S: Simd>(
         &self,
         simd: S,
@@ -440,7 +442,7 @@ impl<V: Measure, const IS_M4: bool> Buckets<V, IS_M4> {
     #[inline(always)]
     fn keep(&self, rows: &Rows, position: usize) {
         // SAFETY: `new` asked for the room. A point is in one bucket, and in one task.
-        unsafe { self.flags.write(rows.order.row(position), 1u8) };
+        unsafe { self.flags.write(rows.output_order().row(position), 1u8) };
     }
 }
 

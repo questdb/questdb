@@ -51,6 +51,7 @@ mod pillar2_and_s8;
 mod places;
 mod single;
 pub(super) mod subsample;
+mod wave5b;
 
 /// Where the values of a test lie.
 #[derive(Copy, Clone, Debug, PartialEq)]

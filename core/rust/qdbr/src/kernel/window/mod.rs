@@ -168,6 +168,7 @@ mod operator;
 pub(crate) mod percentile;
 mod ranking;
 mod running;
+mod shared;
 pub(crate) mod stream;
 mod subsample;
 mod sums;
@@ -247,15 +248,29 @@ pub struct Rows<'a> {
     /// The values that failed, for a call that [takes](create::Call::takes) them, if there
     /// are any, see [`Cells::error`].
     pub failed: Option<&'a FailedCells>,
+    /// Whether functions write results contiguously by position (`Order::Same`) for a subsequent
+    /// radix pre-scatter pass over an `Order::Narrow` permutation.
+    pub is_output_staged: bool,
 }
 
-impl Rows<'_> {
+impl<'a> Rows<'a> {
     pub fn len(&self) -> usize {
         self.order.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+
+    /// Order used when writing function outputs: contiguous `Order::Same` while staged for radix
+    /// scatter, else [`Self::order`].
+    #[inline(always)]
+    pub fn output_order(&self) -> Order<'a> {
+        if self.is_output_staged {
+            Order::Same(self.order.len())
+        } else {
+            self.order
+        }
     }
 }
 

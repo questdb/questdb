@@ -51,17 +51,89 @@ use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::window::aggregate::{Follow, Results, WindowFold};
 use crate::kernel::window::arguments::Argument;
 use crate::kernel::window::failures::Failures;
-use crate::kernel::window::frame::{count_rows, Frame};
+use crate::kernel::window::frame::{count_rows, Frame, RangeEdges, NULL_TIME};
 use crate::kernel::window::memory::{with_width, Buffer, Cells, Order};
-use crate::kernel::window::stream::{Batch, Step};
-use crate::kernel::window::{pieces, Run};
+use crate::kernel::window::stream::frames::{InTime, SlidCore, Span};
+use crate::kernel::window::stream::{Batch, States, Step};
+use crate::kernel::window::{pieces, Run, PIECE};
 use std::marker::PhantomData;
 
-/// An aggregate of the only partition, whose state is the function's own.
-pub struct Single<F, R, S> {
+/// Trailing timestamp and frame-length state for an unpartitioned RANGE frame running in `Single`.
+struct RangeState {
+    edges: RangeEdges,
+    times: Tail,
+    first_non_null: Option<i64>,
+    is_descending: Option<bool>,
+    last_from: usize,
+    last_to: usize,
+    slid_rows: u64,
+    slid_frame_sum: u64,
+    max_frame: usize,
+}
+
+impl RangeState {
+    fn new(frame: Frame, allocator: &QdbAllocator) -> KernelResult<Self> {
+        Ok(Self {
+            edges: RangeEdges::new(frame, Cells::NONE, allocator)?,
+            times: Tail::new(size_of::<i64>(), allocator),
+            first_non_null: None,
+            is_descending: None,
+            last_from: 0,
+            last_to: 0,
+            slid_rows: 0,
+            slid_frame_sum: 0,
+            max_frame: 0,
+        })
+    }
+
+    fn clear(&mut self) {
+        self.edges.clear();
+        self.times.clear();
+        self.first_non_null = None;
+        self.is_descending = None;
+        self.last_from = 0;
+        self.last_to = 0;
+        self.slid_rows = 0;
+        self.slid_frame_sum = 0;
+        self.max_frame = 0;
+    }
+
+    fn drop_buffers(&mut self) {
+        self.edges.clear();
+        self.times.drop_buffer();
+    }
+
+    /// Detects ascending vs descending timestamp order once two distinct non-NULL timestamps arrive.
+    ///
+    /// # Safety
+    /// `times` holds `rows` readable `i64` timestamps.
+    #[inline(always)]
+    unsafe fn detect_direction(&mut self, times: Cells, rows: usize) {
+        if self.is_descending.is_some() {
+            return;
+        }
+        for row in 0..rows {
+            // SAFETY: forwarded to the caller.
+            let t = unsafe { times.read::<i64>(row) };
+            if t == NULL_TIME {
+                continue;
+            }
+            match self.first_non_null {
+                None => self.first_non_null = Some(t),
+                Some(first) if t != first => {
+                    self.is_descending = Some(t < first);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Core piece-by-piece stream runner shared by [`Single`] and [`AdaptiveRange`].
+struct SingleCore<F, S> {
     frame: Frame,
     scan: S,
-    results: R,
     buffer: Buffer,
     /// By argument: the values that frames read, and where the scan finds them.
     arguments: AcVec<Tail>,
@@ -69,10 +141,126 @@ pub struct Single<F, R, S> {
     /// The frames of a piece.
     from: AcVec<usize>,
     to: AcVec<usize>,
+    /// Present only for bounded RANGE frames driven by [`AdaptiveRange`].
+    range: Option<RangeState>,
     /// The rows so far.
     rows: usize,
     tier: Tier,
     fold: PhantomData<F>,
+}
+
+impl<F: WindowFold, S: Follow<F>> SingleCore<F, S> {
+    fn new(
+        frame: Frame,
+        scan: S,
+        arguments: &AcVec<Argument>,
+        range: Option<RangeState>,
+        tier: Tier,
+    ) -> KernelResult<Self> {
+        let allocator = arguments.allocator();
+        let mut tails = AcVec::new_in(allocator.clone());
+        for argument in arguments.iter() {
+            tails.push(Tail::new(argument.width, allocator))?;
+        }
+        Ok(Self {
+            frame,
+            scan,
+            buffer: Buffer::new(allocator.clone()),
+            arguments: tails,
+            cells: AcVec::new_in(allocator.clone()),
+            from: AcVec::new_in(allocator.clone()),
+            to: AcVec::new_in(allocator.clone()),
+            range,
+            rows: 0,
+            tier,
+            fold: PhantomData,
+        })
+    }
+
+    fn clear(&mut self) {
+        self.rows = 0;
+        self.scan.clear();
+        self.arguments.iter_mut().for_each(Tail::clear);
+        if let Some(range) = &mut self.range {
+            range.clear();
+        }
+    }
+
+    fn drop_buffers(&mut self) {
+        let allocator = self.arguments.allocator().clone();
+        self.scan.clear();
+        self.arguments.iter_mut().for_each(Tail::drop_buffer);
+        self.from = AcVec::new_in(allocator.clone());
+        self.to = AcVec::new_in(allocator.clone());
+        self.buffer = Buffer::new(allocator);
+        if let Some(range) = &mut self.range {
+            range.drop_buffers();
+        }
+    }
+
+    unsafe fn run_with<R: Results<F::Out>>(
+        &mut self,
+        batch: &Batch,
+        results: &R,
+    ) -> KernelResult<()> {
+        if batch.rows == 0 {
+            return Ok(());
+        }
+        dispatch(self.tier, SingleBatch { core: self, batch, results })
+    }
+
+    fn is_switching_to_slid(&self) -> bool {
+        let Some(range) = &self.range else {
+            return false;
+        };
+        (!F::HAS_UNDO && range.max_frame > 2 * PIECE)
+            || (range.slid_rows >= 256 && range.slid_frame_sum < range.slid_rows * 16)
+    }
+
+    /// Transfers trailing rows `last_from..rows` into `slid`'s queue and releases `SingleCore`'s
+    /// tail buffers.
+    ///
+    /// # Safety
+    /// `state_ptr` points to an initialized empty `Sliding` state for `F` over `InTime`.
+    unsafe fn handoff_to_slid(
+        &mut self,
+        slid: &mut SlidCore<F, InTime>,
+        state_ptr: *mut u8,
+    ) -> KernelResult<()> {
+        let Some(range) = &self.range else {
+            return Ok(());
+        };
+        let (first, end, rows) = (range.last_from, range.last_to, self.rows);
+        let total = rows - first;
+        let times = if total == 0 {
+            &[]
+        } else {
+            let offset = first - range.times.first;
+            // SAFETY: `range.times` retained rows from `range.times.first..rows`, and
+            // `range.times.first <= first <= rows`.
+            unsafe {
+                std::slice::from_raw_parts(
+                    (range.times.values.as_ptr() as *const i64).add(offset),
+                    total,
+                )
+            }
+        };
+        self.cells.clear();
+        for tail in self.arguments.iter() {
+            self.cells.push(tail.cells().from(first))?;
+        }
+        // SAFETY: `self.cells` points at `total` contiguous argument values per argument, and
+        // `first <= end <= rows`.
+        unsafe { slid.seed_from_single(state_ptr, rows, first, end, times, &self.cells) }?;
+        self.drop_buffers();
+        Ok(())
+    }
+}
+
+/// An aggregate of the only partition, whose state is the function's own.
+pub struct Single<F, R, S> {
+    core: SingleCore<F, S>,
+    results: R,
 }
 
 impl<F: WindowFold, R, S: Follow<F>> Single<F, R, S> {
@@ -87,23 +275,9 @@ impl<F: WindowFold, R, S: Follow<F>> Single<F, R, S> {
         if frame.is_range {
             return Err(KernelError::invalid("a RANGE frame in Single"));
         }
-        let allocator = arguments.allocator();
-        let mut tails = AcVec::new_in(allocator.clone());
-        for argument in arguments.iter() {
-            tails.push(Tail::new(argument.width, allocator))?;
-        }
         Ok(Self {
-            frame,
-            scan,
+            core: SingleCore::new(frame, scan, arguments, None, tier)?,
             results,
-            buffer: Buffer::new(allocator.clone()),
-            arguments: tails,
-            cells: AcVec::new_in(allocator.clone()),
-            from: AcVec::new_in(allocator.clone()),
-            to: AcVec::new_in(allocator.clone()),
-            rows: 0,
-            tier,
-            fold: PhantomData,
         })
     }
 }
@@ -116,7 +290,8 @@ impl<F: WindowFold, R: Results<F::Out>, S: Follow<F>> Step for Single<F, R, S> {
     unsafe fn begin(&self, _state: *mut u8) {}
 
     unsafe fn run(&mut self, batch: &Batch) -> KernelResult<()> {
-        dispatch(self.tier, SingleBatch { single: self, batch })
+        // SAFETY: forwarded to the caller.
+        unsafe { self.core.run_with(batch, &self.results) }
     }
 
     fn failures(&mut self) -> Option<&mut Failures> {
@@ -124,16 +299,105 @@ impl<F: WindowFold, R: Results<F::Out>, S: Follow<F>> Step for Single<F, R, S> {
     }
 
     fn clear(&mut self) {
-        self.rows = 0;
-        self.scan.clear();
-        self.arguments.iter_mut().for_each(|tail| tail.first = 0);
+        self.core.clear();
+    }
+}
+
+/// Adaptive runner for unpartitioned bounded RANGE frames: starts in vectorized piece-by-piece
+/// [`SingleCore`] and hands off seamlessly to queue-based [`SlidCore`] if frames stay short
+/// (`< 16` rows) or exceed `2 * PIECE` for folds without undo.
+pub struct AdaptiveRange<F, R, P> {
+    single: SingleCore<F, P>,
+    slid: SlidCore<F, InTime>,
+    results: R,
+    is_slid: bool,
+}
+
+impl<F: WindowFold, R, P: Follow<F>> AdaptiveRange<F, R, P> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        fold: F,
+        frame: Frame,
+        span: Span,
+        scan: P,
+        arguments: &AcVec<Argument>,
+        widths: &[usize],
+        results: R,
+        tier: Tier,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        if !frame.is_range || span.is_open {
+            return Err(KernelError::invalid(
+                "AdaptiveRange requires a bounded RANGE frame",
+            ));
+        }
+        let range = RangeState::new(frame, allocator)?;
+        let single = SingleCore::new(frame, scan, arguments, Some(range), tier)?;
+        let slid = SlidCore::new(fold, span, widths, allocator)?;
+        Ok(Self { single, slid, results, is_slid: false })
+    }
+}
+
+impl<F: WindowFold, R: Results<F::Out>, P: Follow<F>> Step for AdaptiveRange<F, R, P> {
+    fn state_size(&self) -> usize {
+        self.slid.state_size()
+    }
+
+    unsafe fn begin(&self, state: *mut u8) {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.slid.begin(state) }
+    }
+
+    unsafe fn run(&mut self, batch: &Batch) -> KernelResult<()> {
+        if batch.rows == 0 {
+            return Ok(());
+        }
+        if self.is_slid {
+            // SAFETY: forwarded to the caller.
+            return unsafe { self.slid.run_with(batch, &self.results) };
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { self.single.run_with(batch, &self.results) }?;
+        if self.single.is_switching_to_slid() {
+            let state_addr = match batch.states {
+                States::One(addr) => addr,
+                States::Each(addrs, offset)
+                    if !addrs.is_empty() && addrs.iter().all(|&a| a == addrs[0]) =>
+                {
+                    addrs[0] as usize + offset
+                }
+                _ => {
+                    return Err(KernelError::invalid(
+                        "an adaptive RANGE frame with multiple partitions",
+                    ));
+                }
+            };
+            // SAFETY: `state_addr` holds an initialized empty `Sliding` state from `begin`.
+            unsafe {
+                self.single
+                    .handoff_to_slid(&mut self.slid, state_addr as *mut u8)
+            }?;
+            self.is_slid = true;
+        }
+        Ok(())
+    }
+
+    fn failures(&mut self) -> Option<&mut Failures> {
+        self.results.failures()
+    }
+
+    fn clear(&mut self) {
+        self.is_slid = false;
+        self.single.clear();
+        self.slid.clear();
     }
 }
 
 /// A batch, compiled for the CPU's SIMD tier.
 struct SingleBatch<'a, F, R, S> {
-    single: &'a mut Single<F, R, S>,
+    core: &'a mut SingleCore<F, S>,
     batch: &'a Batch<'a>,
+    results: &'a R,
 }
 
 impl<F: WindowFold, R: Results<F::Out>, P: Follow<F>> SimdTask for SingleBatch<'_, F, R, P> {
@@ -141,27 +405,47 @@ impl<F: WindowFold, R: Results<F::Out>, P: Follow<F>> SimdTask for SingleBatch<'
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
-        let Single {
+        let SingleCore {
             frame,
             scan,
-            results,
             buffer,
             arguments,
             cells,
             from,
             to,
+            range,
             rows,
             ..
-        } = self.single;
+        } = self.core;
         let batch = self.batch;
-        let start = std::mem::replace(rows, *rows + batch.rows);
-        let end = *rows;
+        let results = self.results;
+        let start = *rows;
+        let end = start + batch.rows;
+        let keep_first = match range {
+            Some(range) => scan
+                .first()
+                .min(range.edges.first_pos())
+                .min(range.last_from),
+            None => scan.first(),
+        };
+        if let Some(range) = range.as_mut() {
+            let times = batch
+                .times
+                .ok_or_else(|| KernelError::invalid("a RANGE frame without timestamps"))?;
+            // SAFETY: the batch has a timestamp for each row.
+            unsafe {
+                range.detect_direction(times, batch.rows);
+                range.times.add(times, batch.rows, keep_first, start)?;
+            }
+            range.edges.set_times(range.times.cells());
+        }
         cells.clear();
         for (tail, &own) in arguments.iter_mut().zip(batch.arguments) {
             // SAFETY: the batch has a value of the argument for each row.
-            unsafe { tail.add(own, batch.rows, scan.first(), start) }?;
+            unsafe { tail.add(own, batch.rows, keep_first, start) }?;
             cells.push(tail.cells())?;
         }
+        *rows = end;
         scan.follow(cells, end)?;
         // SAFETY: the batch has a cell for each result, which nothing else uses.
         unsafe {
@@ -176,7 +460,36 @@ impl<F: WindowFold, R: Results<F::Out>, P: Follow<F>> SimdTask for SingleBatch<'
                         let run = Run { start: 0, end, lo: piece.start, hi: piece.end };
                         from.resize(piece.len(), 0)?;
                         to.resize(piece.len(), 0)?;
-                        count_rows(*frame, run, from, to);
+                        match range.as_mut() {
+                            Some(range) => {
+                                let is_desc = range.is_descending.unwrap_or(false);
+                                range.edges.load(Order::Same(end), &piece)?;
+                                range.edges.fill(
+                                    simd,
+                                    Order::Same(end),
+                                    Some(is_desc),
+                                    run,
+                                    from,
+                                    to,
+                                )?;
+                                let last = piece.len() - 1;
+                                range.last_from = from[last];
+                                range.last_to = to[last];
+                                let span_hi = (to[0] - from[0]).max(to[last] - from[last]);
+                                if span_hi > range.max_frame {
+                                    range.max_frame = span_hi;
+                                }
+                                if range.slid_rows < 1024 {
+                                    for (&f, &t) in from.iter().zip(to.iter()) {
+                                        if f > 0 {
+                                            range.slid_rows += 1;
+                                            range.slid_frame_sum += (t - f) as u64;
+                                        }
+                                    }
+                                }
+                            }
+                            None => count_rows(*frame, run, from, to),
+                        }
                         let out = &mut out[piece.start - start..piece.end - start];
                         scan.run(simd, &piece, run, (from, to), out)?;
                     }
@@ -188,7 +501,7 @@ impl<F: WindowFold, R: Results<F::Out>, P: Follow<F>> SimdTask for SingleBatch<'
 }
 
 /// The last values of a column of the stream, one after another.
-struct Tail {
+pub(crate) struct Tail {
     /// The bytes of a value.
     width: usize,
     values: AcVec<u64>,
@@ -197,7 +510,7 @@ struct Tail {
 }
 
 impl Tail {
-    fn new(width: usize, allocator: &QdbAllocator) -> Self {
+    pub(crate) fn new(width: usize, allocator: &QdbAllocator) -> Self {
         Self {
             width,
             values: AcVec::new_in(allocator.clone()),
@@ -205,8 +518,18 @@ impl Tail {
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.first = 0;
+    }
+
+    pub(crate) fn drop_buffer(&mut self) {
+        let allocator = self.values.allocator().clone();
+        self.values = AcVec::new_in(allocator);
+        self.first = 0;
+    }
+
     /// The cells of the values, by position.
-    fn cells(&self) -> Cells {
+    pub(crate) fn cells(&self) -> Cells {
         let before = (self.first * self.width) as u64;
         Cells::column(
             (self.values.as_ptr() as u64).wrapping_sub(before),
@@ -220,7 +543,7 @@ impl Tail {
     /// # Safety
     /// The rows have a readable value.
     #[inline(always)]
-    unsafe fn add(
+    pub(crate) unsafe fn add(
         &mut self,
         cells: Cells,
         rows: usize,

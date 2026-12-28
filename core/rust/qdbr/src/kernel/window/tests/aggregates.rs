@@ -42,7 +42,9 @@ use crate::kernel::window::aggregate::{
 };
 use crate::kernel::window::arguments::Argument;
 use crate::kernel::window::decimal::{DecimalSum, Finished, Mean, Sum};
-use crate::kernel::window::folds::{OfAll, OfPairs, OfSquares, Powers};
+use crate::kernel::window::folds::{
+    Corr, CountLanes, CovarPop, CovarSamp, OfAll, OfPairs, OfSquares, Powers,
+};
 use crate::kernel::window::sums::FiniteSum;
 use crate::kernel::window::tree::{BLOCK, FANOUT};
 use crate::kernel::window::{Function, TASK};
@@ -264,6 +266,7 @@ impl Case<'_> {
             times: Some(time_cells),
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let (cells, results) = (layout.cells::<O>(2), results(&allocator));
         let mut own_arguments = AcVec::new_in(allocator.clone());
@@ -358,7 +361,7 @@ fn counts() {
         case.check(CountRows, 0, plain, |count, rows: &[(i8, i8)], _| {
             assert_eq!(count, rows.len() as i64)
         });
-        fn check<T: Sample + Nullable + Send + Sync>(case: &mut Case) {
+        fn check<T: Sample + Nullable + CountLanes + Send + Sync>(case: &mut Case) {
             case.check(
                 Count::<T>::default(),
                 1,
@@ -588,7 +591,7 @@ fn squares_without_a_double_have_no_deviation() {
         assert!(!of(&[1e200, -1e200, 7.0], result).is_finite());
         assert_eq!(of(&[3.0, 3.0], result), 0.0);
     }
-    let fold = Powers::new(OfAll, OfAll::corr);
+    let fold = Powers::new(OfAll, Corr);
     let rows = [[f64::MAX, 1.0], [0.0, 2.0], [1.0, 3.0]];
     let state = rows
         .iter()
@@ -613,7 +616,7 @@ fn covariances_and_correlation() {
             plain,
             |out, rows, _| assert_close(out, covariance(rows, 0.0), rows.len()),
         );
-        case.check_counted(Powers::new(OfPairs, OfPairs::covar_pop), 2, |out, rows| {
+        case.check_counted(Powers::new(OfPairs, CovarPop), 2, |out, rows| {
             assert_close(out, covariance(rows, 0.0), rows.len())
         });
         case.check(
@@ -622,7 +625,7 @@ fn covariances_and_correlation() {
             plain,
             |out, rows, _| assert_close(out, covariance(rows, 1.0), rows.len()),
         );
-        case.check_counted(Powers::new(OfPairs, OfPairs::covar_samp), 2, |out, rows| {
+        case.check_counted(Powers::new(OfPairs, CovarSamp), 2, |out, rows| {
             assert_close(out, covariance(rows, 1.0), rows.len())
         });
         let correlation = |rows: &[(f64, f64)]| {
@@ -640,7 +643,7 @@ fn covariances_and_correlation() {
             plain,
             |out, rows, _| assert_close(out, correlation(rows), rows.len()),
         );
-        case.check_counted(Powers::new(OfAll, OfAll::corr), 2, |out, rows| {
+        case.check_counted(Powers::new(OfAll, Corr), 2, |out, rows| {
             assert_close(out, correlation(rows), rows.len())
         });
     });
@@ -795,6 +798,7 @@ fn rows_that_fail_together_share_their_error() {
         times: None,
         is_time_descending: None,
         failed: None,
+        is_output_staged: false,
     };
     let mut arguments = AcVec::new_in(allocator.clone());
     arguments.push(column).unwrap();
@@ -891,6 +895,7 @@ fn decimal_sliding_undo_recovers_after_overflow_and_streams_across_batches() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let mut arguments = AcVec::new_in(allocator.clone());
         arguments.push(column).unwrap();
@@ -1030,6 +1035,7 @@ fn decimal_sliding_undo_recovers_after_overflow_and_streams_across_batches() {
                 times: None,
                 is_time_descending: None,
                 failed: None,
+                is_output_staged: false,
             };
             let mut arguments = AcVec::new_in(allocator.clone());
             arguments.push(column).unwrap();

@@ -251,6 +251,7 @@ fn an_open_range_frame_with_many_rows_joining_at_once() {
         times: Some(Cells::column(times.as_ptr() as u64, 8)),
         is_time_descending: None,
         failed: None,
+        is_output_staged: false,
     };
     let mut arguments = AcVec::new_in(allocator.clone());
     arguments

@@ -61,6 +61,7 @@ mod arrived;
 mod batches;
 mod collect;
 mod columns;
+mod counted;
 mod execution;
 mod group;
 mod lane;
@@ -76,7 +77,11 @@ mod tests;
 mod totals;
 
 pub use collect::{WindowDriver, WindowInput};
+#[cfg(test)]
+pub(crate) use counted::prefix_sum_with_tier;
 pub use execution::{WindowExecution, WindowReader};
+#[cfg(test)]
+pub(crate) use group::radix_prefix_sum_with_tier;
 pub use lane::FAR_BYTES;
 pub use spec::{CallOver, Kept, Order, WindowSpec};
 pub use stream::WindowStream;

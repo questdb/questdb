@@ -801,6 +801,7 @@ fn totals_have_the_results_of_whole_partitions() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         let results = Cells::field(STATE);
         // SAFETY: each row has a state and room for the result.
@@ -877,6 +878,7 @@ fn a_total_that_fails_does_so_in_each_row_of_its_partition() {
             times: None,
             is_time_descending: None,
             failed: None,
+            is_output_staged: false,
         };
         // SAFETY: each row has a state and room for the result.
         let mut function = unsafe { MergedStates::new(total, 0, Cells::field(80), &allocator) };
@@ -1322,6 +1324,7 @@ fn whole_partition_writes_contiguous_values_of_every_width() {
         times: None,
         is_time_descending: None,
         failed: None,
+        is_output_staged: false,
     };
 
     // 1 B: BOOL_OR (BOOLEAN)

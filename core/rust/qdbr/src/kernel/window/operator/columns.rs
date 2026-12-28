@@ -34,8 +34,9 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::types::SqlType;
+use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::{FailedCells, RowBatch};
-use crate::kernel::window::memory::{Cells, Shared};
+use crate::kernel::window::memory::{with_width, Cells, Shared};
 use crate::kernel::window::operator::batches::Batches;
 use crate::kernel::window::operator::spec::WindowSpec;
 use crate::kernel::window::{task_positions, tasks_of};
@@ -44,18 +45,21 @@ use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::ptr::copy_nonoverlapping;
 
+/// Byte threshold above which `Table::read_gathered` prefetches ahead to hide cache misses.
+const GATHER_FAR_BYTES: usize = 1 << 21;
+
 /// The values of a kept column or of the results of a call.
 #[derive(Copy, Clone)]
-struct Column {
-    address: u64,
-    width: usize,
+pub(super) struct Column {
+    pub address: u64,
+    pub width: usize,
 }
 
 /// A kept column whose values the threads copy together.
 #[derive(Copy, Clone)]
-struct Scattered {
-    kept: usize,
-    column: Column,
+pub(super) struct Scattered {
+    pub kept: usize,
+    pub column: Column,
 }
 
 impl Claim for Column {}
@@ -108,6 +112,35 @@ impl Table {
             table.add_column(field.width, allocator)?;
         }
         Ok(table)
+    }
+
+    /// Allocates dense columns for every read kept column and every result in counted mode, where
+    /// [`Counted::scatter`](super::counted::Counted::scatter) permutes input rows by partition.
+    pub fn new_counted(spec: &WindowSpec, batches: &Batches) -> KernelResult<Self> {
+        let allocator = batches.allocator();
+        let mut table = Self {
+            rows: batches.rows(),
+            columns: AcVec::new_in(allocator.clone()),
+            memory: AcVec::new_in(allocator.clone()),
+            scattered: AcVec::new_in(allocator.clone()),
+        };
+        for (at, kept) in spec.kept.iter().enumerate() {
+            if kept.field.is_none() {
+                continue;
+            }
+            let width = spec.layout.field(spec.field_of_kept(at)?)?.width;
+            let column = table.add_column(width, allocator)?;
+            table.scattered.push(Scattered { kept: at, column })?;
+        }
+        for call in 0..spec.calls.len() {
+            let field = spec.layout.field(spec.field_of_result(call))?;
+            table.add_column(field.width, allocator)?;
+        }
+        Ok(table)
+    }
+
+    pub fn scattered(&self) -> &[Scattered] {
+        &self.scattered
     }
 
     /// Room for the values of a column.
@@ -217,6 +250,56 @@ impl Table {
                 if let Some(error) = failed.find(row as u64, field) {
                     // SAFETY: the data of an error lasts as long as the rows.
                     unsafe { errors.push(CellError { row: at as u32, ..*error }) }?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Gathers values of column `index` at sorted positions `places` into `batch`, propagating
+    /// any cell errors recorded in `failed` at those sorted positions.
+    ///
+    /// # Safety
+    /// Every entry in `places` is `< self.rows`; the column values are written and stay live as
+    /// long as `batch`.
+    pub unsafe fn read_gathered(
+        &self,
+        index: usize,
+        places: &[u32],
+        (ty, symbols): (SqlType, u64),
+        (failed, field): (&FailedCells, u32),
+        batch: &mut RowBatch,
+    ) -> KernelResult<()> {
+        let Column { address, width } = *self.column(index)?;
+        let rows = places.len();
+        let is_far = self.rows * width > GATHER_FAR_BYTES;
+        batch.compute(ty, symbols, |values, errors| {
+            with_width!(width, V => {
+                let out = values.dense::<V>(rows)?;
+                let src = address as *const V;
+                if is_far {
+                    const PREFETCH: usize = 8;
+                    for (i, dst) in out.iter_mut().enumerate() {
+                        if let Some(&ahead) = places.get(i + PREFETCH) {
+                            prefetch_read(src.wrapping_add(ahead as usize) as *const u8);
+                        }
+                        let pos = places[i] as usize;
+                        // SAFETY: `pos < self.rows` and `address` holds `self.rows` values of `V`.
+                        *dst = unsafe { src.add(pos).read_unaligned() };
+                    }
+                } else {
+                    for (dst, &pos) in out.iter_mut().zip(places) {
+                        // SAFETY: `pos < self.rows` and `address` holds `self.rows` values of `V`.
+                        *dst = unsafe { src.add(pos as usize).read_unaligned() };
+                    }
+                }
+            });
+            if !failed.is_empty() {
+                for (at, &pos) in places.iter().enumerate() {
+                    if let Some(error) = failed.find(pos as u64, field) {
+                        // SAFETY: the data of an error lasts as long as the rows.
+                        unsafe { errors.push(CellError { row: at as u32, ..*error }) }?;
+                    }
                 }
             }
             Ok(())

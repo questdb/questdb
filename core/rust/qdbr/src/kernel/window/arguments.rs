@@ -28,6 +28,7 @@ use crate::allocator::QdbAllocator;
 use crate::kernel::agg::fold::Row;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::vector::{Sel, Vector};
+use crate::kernel::window::frame::ArgCache;
 use crate::kernel::window::memory::{with_width, Cells, Order, Stretch};
 use alloc_checked::claim::Claim;
 use std::ops::Range;
@@ -137,6 +138,60 @@ impl Loaded {
         }
         self.positions = positions;
         Ok(())
+    }
+
+    /// Loads `positions` through the per-piece `cache` when `order` is non-contiguous so multiple
+    /// functions reading the same column share one gather.
+    ///
+    /// # Safety
+    /// As for [`Loaded::load`]. The caller must not mutate `cache` while the vectors borrowed from
+    /// `self` remain in use, and must call [`Loaded::detach`] before returning to another pass.
+    #[inline(always)]
+    pub unsafe fn load_cached(
+        &mut self,
+        order: Order,
+        positions: Range<usize>,
+        cache: &mut ArgCache,
+    ) -> KernelResult<()> {
+        if matches!(order, Order::Same(_)) {
+            // SAFETY: forwarded to the caller.
+            return unsafe { self.load(order, positions) };
+        }
+        let mut indices = [0usize; ARGUMENTS];
+        for (i, (stretch, vector)) in self
+            .stretches
+            .iter()
+            .zip(&self.vectors)
+            .take(self.count)
+            .enumerate()
+        {
+            // SAFETY: forwarded to the caller.
+            indices[i] =
+                unsafe { cache.ensure(stretch.cells(), vector.width(), order, positions.clone()) }?;
+        }
+        for (i, vector) in self.vectors.iter_mut().take(self.count).enumerate() {
+            let stretch = cache.get(indices[i]);
+            let offset = positions.start - stretch.positions.start;
+            // SAFETY: `stretch` covers `positions` and stays live until `cache` is mutated.
+            unsafe {
+                let ptr = stretch.address().add(offset * vector.width());
+                vector.borrow(ptr, positions.len(), false);
+            }
+        }
+        self.positions = positions;
+        Ok(())
+    }
+
+    /// Drops transient `ArgCache` borrows so future loads never dereference stale pointers.
+    #[inline(always)]
+    pub fn detach(&mut self) {
+        for vector in &mut self.vectors {
+            vector.clear();
+        }
+        for part in &mut self.parts {
+            part.clear();
+        }
+        self.positions = 0..0;
     }
 
     #[inline(always)]

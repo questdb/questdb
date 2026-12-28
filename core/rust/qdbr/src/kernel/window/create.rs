@@ -31,7 +31,6 @@ use crate::kernel::agg::count::{Count, CountRows};
 use crate::kernel::agg::create as groups;
 use crate::kernel::agg::decimal::{Decimal, DecimalMean, StoredTotal};
 use crate::kernel::agg::extreme::{Extremal, Max, Min};
-use crate::kernel::agg::fold::Fold;
 use crate::kernel::agg::percentile::Percentiles;
 use crate::kernel::agg::statistics::{Bivariate, Covariance, Statistic, Variance};
 use crate::kernel::agg::sum::{Kahan, SumCompensated};
@@ -47,8 +46,11 @@ use crate::kernel::window::aggregate::{
     Aggregate, AggregateOfSums, Counted, Plain, Results, Sliding, SlidingSums, WindowFold,
 };
 use crate::kernel::window::arguments::Argument;
-use crate::kernel::window::decimal::{DecimalSum, Finished, Mean, Sum};
-use crate::kernel::window::folds::{OfAll, OfPairs, OfSquares, Powers};
+use crate::kernel::window::decimal::{DecimalSum, DecimalUndo, Finished, Mean, Sum};
+use crate::kernel::window::folds::{
+    Corr, CovarPop, CovarSamp, OfAll, OfPairs, OfSquares, Powers, StddevPop, StddevSamp, VarPop,
+    VarSamp,
+};
 use crate::kernel::window::frame::{Frame, UNBOUNDED_PRECEDING};
 use crate::kernel::window::least::{Least, LeastOfOthers};
 use crate::kernel::window::memory::{Buffer, Cells};
@@ -59,7 +61,7 @@ use crate::kernel::window::stream::frames::{InRows, InTime, Running, Slid, Span}
 use crate::kernel::window::stream::limit::TextLimit;
 use crate::kernel::window::stream::near::{Apart, Near, Together};
 use crate::kernel::window::stream::places::Places;
-use crate::kernel::window::stream::single::Single;
+use crate::kernel::window::stream::single::{AdaptiveRange, Single};
 use crate::kernel::window::stream::values::Earlier;
 use crate::kernel::window::stream::Step;
 use crate::kernel::window::subsample::buckets::Buckets;
@@ -511,6 +513,12 @@ impl OverStream<'_> {
             && !span.is_open
             && (16..=2 * PIECE as u64).contains(&span.farthest)
     }
+
+    /// Whether `frame` of `F` starts in piece-by-piece `Single` and switches adaptively to `Slid`
+    /// based on observed RANGE frame length.
+    fn is_adaptive_range<F: WindowFold>(&self, frame: Frame, span: Span) -> bool {
+        !self.is_partitioned && F::SLIDES_BY_PIECE && frame.is_range && !span.is_open
+    }
 }
 
 impl Target for OverStream<'_> {
@@ -535,6 +543,14 @@ impl Target for OverStream<'_> {
             let scan = Sliding::of_stream(fold, frame, &arguments)?;
             let single = Single::new(frame, scan, &arguments, results, self.tier)?;
             return Ok(Box::new(single));
+        }
+        if self.is_adaptive_range::<F>(frame, span) {
+            let arguments = self.arguments(widths)?;
+            let scan = Sliding::of_stream(fold, frame, &arguments)?;
+            let adaptive = AdaptiveRange::new(
+                fold, frame, span, scan, &arguments, widths, results, self.tier, allocator,
+            )?;
+            return Ok(Box::new(adaptive));
         }
         Ok(match frame.is_range {
             true => Box::new(Slid::<_, _, InTime>::new(
@@ -562,6 +578,22 @@ impl Target for OverStream<'_> {
                 let scan = SlidingSums::of_stream(fold, frame, &arguments)?;
                 let single = Single::new(frame, scan, &arguments, Plain, self.tier)?;
                 return Ok(Box::new(single));
+            }
+            if self.is_adaptive_range::<F>(frame, span) {
+                let arguments = self.arguments(widths)?;
+                let scan = SlidingSums::of_stream(fold, frame, &arguments)?;
+                let adaptive = AdaptiveRange::new(
+                    fold,
+                    frame,
+                    span,
+                    scan,
+                    &arguments,
+                    widths,
+                    Plain,
+                    self.tier,
+                    self.allocator,
+                )?;
+                return Ok(Box::new(adaptive));
             }
             if !frame.is_range && Near::<Apart<F>, ()>::holds(span) {
                 let near = Near::new(Apart(fold), span, widths, Plain, self.allocator)?;
@@ -775,9 +807,9 @@ impl<T: Target> Creation<'_, T> {
         // a frame that only grows needs no sums that it can merge fast
         let slides = !frame.is_running() && !frame.is_whole();
         macro_rules! statistic {
-            ($family:ident, $result:ident, $products:ident, $of_powers:ident, $arguments:expr) => {
+            ($family:ident, $result:ident, $products:ident, $of_powers:expr, $arguments:expr) => {
                 if slides {
-                    self.counted(Powers::new($products, $products::$of_powers), $arguments)
+                    self.counted(Powers::new($products, $of_powers), $arguments)
                 } else {
                     self.aggregate(Statistic::new($family, $family::$result), $arguments)
                 }
@@ -837,17 +869,17 @@ impl<T: Target> Creation<'_, T> {
                     tag::DECIMAL256 => self.extreme::<Decimal256>(false),
                     _ => Err(self.unsupported()),
                 },
-                Family::VarPop => statistic!(Variance, population, OfSquares, var_pop, 1),
-                Family::VarSamp => statistic!(Variance, sample, OfSquares, var_samp, 1),
+                Family::VarPop => statistic!(Variance, population, OfSquares, VarPop, 1),
+                Family::VarSamp => statistic!(Variance, sample, OfSquares, VarSamp, 1),
                 Family::StddevPop => {
-                    statistic!(Variance, population_deviation, OfSquares, stddev_pop, 1)
+                    statistic!(Variance, population_deviation, OfSquares, StddevPop, 1)
                 }
                 Family::StddevSamp => {
-                    statistic!(Variance, sample_deviation, OfSquares, stddev_samp, 1)
+                    statistic!(Variance, sample_deviation, OfSquares, StddevSamp, 1)
                 }
-                Family::CovarPop => statistic!(Covariance, population, OfPairs, covar_pop, 2),
-                Family::CovarSamp => statistic!(Covariance, sample, OfPairs, covar_samp, 2),
-                Family::Corr => statistic!(Bivariate, correlation, OfAll, corr, 2),
+                Family::CovarPop => statistic!(Covariance, population, OfPairs, CovarPop, 2),
+                Family::CovarSamp => statistic!(Covariance, sample, OfPairs, CovarSamp, 2),
+                Family::Corr => statistic!(Bivariate, correlation, OfAll, Corr, 2),
                 Family::FirstValue => self.value(Pick::Nth(0, frame)),
                 Family::Group => self.group(),
                 Family::LastValue => self.value(Pick::Last(frame)),
@@ -1017,7 +1049,7 @@ impl<T: Target> Creation<'_, T> {
 
     /// A sum of the first argument, or its mean. That of the current row alone is its value, an
     /// infinity too.
-    unsafe fn finite_sum<F: Counted + Fold<Out = f64>>(&self, sum: F) -> Created<T> {
+    unsafe fn finite_sum<const IS_MEAN: bool>(&self, sum: FiniteSum<IS_MEAN>) -> Created<T> {
         // SAFETY: forwarded to the caller.
         unsafe {
             if self.call.frame.is_current_row() {
@@ -1103,7 +1135,7 @@ impl<T: Target> Creation<'_, T> {
     /// The `sum` of decimals of up to 128 bits.
     unsafe fn sum<D>(&self) -> Created<T>
     where
-        D: Decimal<Total: StoredTotal<Out: Value>>,
+        D: Decimal<Total: StoredTotal<Out: Value>> + DecimalUndo,
     {
         // SAFETY: forwarded to the caller.
         unsafe { self.aggregate(DecimalSum::<D, Sum>::default(), 1) }
@@ -1119,7 +1151,7 @@ impl<T: Target> Creation<'_, T> {
 
     unsafe fn mean<D>(&self) -> Created<T>
     where
-        D: Decimal,
+        D: Decimal + DecimalUndo,
         DecimalMean<D::Total>: Value,
     {
         let Self {

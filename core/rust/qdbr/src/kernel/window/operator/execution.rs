@@ -33,9 +33,12 @@ use crate::kernel::progress::Progress;
 use crate::kernel::rounds::{Next, Round, Rounds};
 use crate::kernel::row_store::{FailedCells, RowBatch, RowRun};
 use crate::kernel::simd::Tier;
+use crate::kernel::window::marks::Marks;
+use crate::kernel::window::memory::Shared;
 use crate::kernel::window::operator::batches::{Batches, Placed};
 use crate::kernel::window::operator::collect::{Collected, WindowDriver};
 use crate::kernel::window::operator::columns::Table;
+use crate::kernel::window::operator::counted::{Counted, CountedPlan};
 use crate::kernel::window::operator::group::{small_rows, Context, Group, OrderPlan, WindowWorker};
 use crate::kernel::window::operator::order::{Sorting, Sources, Storage};
 use crate::kernel::window::operator::reorder::FastSuffix;
@@ -64,42 +67,72 @@ struct Spreading {
     partitioning: Partitioning,
     /// Whether the rows of each group are in the order of the input, or merge into it.
     is_rising: bool,
+    /// Counted-mode grouping plan when all drivers stayed within `MAX_COUNTED_KEYS`, else `Spill`.
+    counted_plan: Option<CountedPlan>,
     collected: AcVec<Collected>,
     /// The rows of such drivers, with their number.
     round: Round<(usize, Collected), (usize, Collected)>,
 }
 
 impl Spreading {
-    fn new(partitioning: Partitioning, collected: AcVec<Collected>) -> Self {
+    /// # Safety
+    /// Lasting key texts referenced by `collected` remain readable while planning counted merge.
+    unsafe fn new(
+        spec: &WindowSpec,
+        partitioning: Partitioning,
+        mut collected: AcVec<Collected>,
+    ) -> KernelResult<Self> {
+        let allocator = collected.allocator().clone();
+        let workers = collected.len().max(1);
+        let tier = Tier::detect();
+        // SAFETY: forwarded to the caller.
+        let plan = unsafe { Counted::plan(spec, &mut collected, workers, tier, &allocator) }?;
+        let counted_plan = match plan {
+            CountedPlan::Spill => None,
+            other => Some(other),
+        };
         let partitioning = partitioning.for_rows(collected.iter().map(Collected::stored).sum());
-        Self {
+        Ok(Self {
             partitioning,
             is_rising: collected.iter().all(|own| own.is_rising(partitioning)),
-            round: Round::new(collected.allocator()),
+            counted_plan,
+            round: Round::new(&allocator),
             collected,
-        }
+        })
     }
 
     /// Ends a round, and returns the tasks of the next one, or 0 once all rows are spread.
     fn advance(&mut self, spec: &WindowSpec) -> KernelResult<usize> {
-        let Self { partitioning, collected, round, .. } = self;
+        if self.counted_plan.is_some() {
+            return Ok(0);
+        }
+        let Self { partitioning, is_rising, collected, round, .. } = self;
         let allocator = &collected.allocator().clone();
         round.end(|(driver, own)| {
             collected[driver] = own;
             Ok(())
         })?;
         for (driver, own) in collected.iter_mut().enumerate() {
-            if own.is_in_one_buffer(*partitioning) {
+            if own.is_counted || own.is_in_one_buffer(*partitioning) {
                 let rows = std::mem::replace(own, Collected::new(spec, allocator)?);
                 round.push((driver, rows))?;
             }
         }
-        Ok(round.tasks())
+        let tasks = round.tasks();
+        if tasks == 0 {
+            *is_rising = collected.iter().all(|own| own.is_rising(*partitioning));
+        }
+        Ok(tasks)
     }
 
     fn run(&self, spec: &WindowSpec, tier: Tier, at: usize) -> KernelResult<()> {
         self.round.run(at, |(driver, mut own)| {
-            own.split(spec, self.partitioning, tier)?;
+            if own.is_counted {
+                own.spill_to_store(spec, self.partitioning, tier)?;
+            }
+            if own.is_in_one_buffer(self.partitioning) {
+                own.split(spec, self.partitioning, tier)?;
+            }
             Ok((driver, own))
         })
     }
@@ -109,6 +142,10 @@ impl Spreading {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Phase {
     Begin,
+    /// Build per-chunk partition histograms in counted mode.
+    CountHist,
+    /// Scatter read arguments into dense columnar storage and build `places` in counted mode.
+    CountScatter,
     /// Copy the values that the calls read together.
     Copy,
     Groups,
@@ -141,8 +178,12 @@ struct Evaluation {
     /// By kept column, likewise.
     kept_symbols: AcVec<u64>,
     batches: Batches,
-    /// What the calls read and write, without a PARTITION BY.
+    /// What the calls read and write, without a PARTITION BY or in counted mode.
     table: Option<Table>,
+    /// Active counting-sort state during `CountHist` and `CountScatter`, dropped right after.
+    counted: Option<Counted>,
+    /// By global input row index: sorted destination position in `table` for counted mode.
+    places: Option<Shared<u32>>,
     is_rising: bool,
     /// By order, once the values are in place: how each order is obtained.
     plans: AcVec<OrderPlan>,
@@ -159,24 +200,64 @@ impl Evaluation {
     /// # Safety
     /// As for [`WindowExecution::next_round`].
     unsafe fn new(spec: &WindowSpec, spread: Spreading, symbols: &[u64]) -> KernelResult<Self> {
-        let Spreading { partitioning, is_rising, mut collected, .. } = spread;
+        let Spreading {
+            partitioning,
+            is_rising,
+            counted_plan,
+            mut collected,
+            ..
+        } = spread;
         let allocator = &collected.allocator().clone();
         let workers = collected.len().max(1);
         let rows = collected.iter().map(Collected::stored).sum();
         let mut groups = AcVec::new_in(allocator.clone());
-        if spec.keys.is_none() {
-            // the rows are their numbers
-            let mut sources = Sources::new(1, allocator);
-            sources.add_run(RowRun { start: null(), rows })?;
-            let buffers = AcVec::new_in(allocator.clone());
-            groups.push(RwLock::new(Group::new(sources, buffers, allocator)))?;
-        } else {
-            groups = groups_of(spec, partitioning, &mut collected)?;
+        let mut counted = None;
+        let batches;
+        let table;
+        match counted_plan {
+            Some(CountedPlan::Empty) => {
+                let mut sources = Sources::new(1, allocator);
+                sources.add_run(RowRun { start: null(), rows: 0 })?;
+                groups.push(RwLock::new(Group::new(
+                    sources,
+                    AcVec::new_in(allocator.clone()),
+                    allocator,
+                )))?;
+                batches = Batches::new(collected)?;
+                table = Some(Table::new(spec, &batches)?);
+            }
+            Some(CountedPlan::SinglePartition) => {
+                let mut sources = Sources::new(1, allocator);
+                sources.add_run(RowRun { start: null(), rows })?;
+                let partitions = Marks::of(rows, std::iter::once(0), allocator)?;
+                groups.push(RwLock::new(Group::with_partitions(
+                    sources, partitions, allocator,
+                )))?;
+                batches = Batches::new(collected)?;
+                table = Some(Table::new(spec, &batches)?);
+            }
+            Some(CountedPlan::Sort(own_counted)) => {
+                batches = Batches::new(collected)?;
+                table = Some(Table::new_counted(spec, &batches)?);
+                counted = Some(own_counted);
+            }
+            Some(CountedPlan::Spill) | None => {
+                if spec.keys.is_none() {
+                    // the rows are their numbers
+                    let mut sources = Sources::new(1, allocator);
+                    sources.add_run(RowRun { start: null(), rows })?;
+                    let buffers = AcVec::new_in(allocator.clone());
+                    groups.push(RwLock::new(Group::new(sources, buffers, allocator)))?;
+                } else {
+                    groups = groups_of(spec, partitioning, &mut collected)?;
+                }
+                batches = Batches::new(collected)?;
+                let is_in_columns = spec.keys.is_none();
+                let new_table = || Table::new(spec, &batches);
+                table = is_in_columns.then(new_table).transpose()?;
+            }
         }
-        let batches = Batches::new(collected)?;
-        let is_in_columns = spec.keys.is_none();
-        let new_table = || Table::new(spec, &batches);
-        let table = is_in_columns.then(new_table).transpose()?;
+        let is_in_columns = table.is_some();
 
         let mut by_field = AcVec::new_in(allocator.clone());
         by_field.resize(spec.layout.fields().len(), 0)?;
@@ -197,6 +278,8 @@ impl Evaluation {
             kept_symbols: copied(symbols, allocator)?,
             batches,
             table,
+            counted,
+            places: None,
             // no total depends on the order
             is_rising: is_rising || is_in_columns || spec.is_total,
             plans: AcVec::new_in(allocator.clone()),
@@ -219,11 +302,38 @@ impl Evaluation {
     unsafe fn advance(&mut self, spec: &WindowSpec) -> KernelResult<usize> {
         let is_first = self.phase != Phase::Groups;
         if self.phase == Phase::Begin {
+            if let Some(counted) = &self.counted {
+                self.phase = Phase::CountHist;
+                return Ok(counted.chunks());
+            }
             self.phase = Phase::Copy;
             let copies = self.table.as_ref().map_or(0, Table::copies);
             if copies > 0 {
                 return Ok(copies);
             }
+        }
+        if self.phase == Phase::CountHist {
+            let allocator = self.symbols.allocator().clone();
+            let counted = self
+                .counted
+                .as_mut()
+                .ok_or_else(|| KernelError::invalid("missing counted state"))?;
+            // SAFETY: all `CountHist` tasks finished before `advance`.
+            let partitions = unsafe { counted.prefix_sum(self.tier, &allocator) }?;
+            let mut sources = Sources::new(1, &allocator);
+            sources.add_run(RowRun { start: null(), rows: self.rows })?;
+            self.groups.push(RwLock::new(Group::with_partitions(
+                sources, partitions, &allocator,
+            )))?;
+            self.phase = Phase::CountScatter;
+            return Ok(counted.chunks());
+        }
+        if self.phase == Phase::CountScatter {
+            let counted = self
+                .counted
+                .take()
+                .ok_or_else(|| KernelError::invalid("missing counted state"))?;
+            self.places = Some(counted.into_places());
         }
         if is_first {
             self.phase = Phase::Groups;
@@ -251,6 +361,8 @@ impl Evaluation {
     /// Finds the cells that failed, which the drivers kept, where the calls read them.
     fn find_failed(&mut self, spec: &WindowSpec) -> KernelResult<()> {
         let storage = self.table.as_ref().map_or(Storage::Rows, Storage::Columns);
+        // SAFETY: `Phase::CountScatter` populated `places` before `find_failed` runs.
+        let places = self.places.as_ref().map(|p| unsafe { p.read() });
         for placed in self.batches.iter() {
             for (row, cell) in self.batches.failed(placed) {
                 let Some(field) = spec
@@ -260,8 +372,10 @@ impl Evaluation {
                 else {
                     continue;
                 };
+                let target_row = places.map_or(row, |places| places[row] as usize);
                 let cells = storage.cells(spec, field)?;
-                self.failed_arguments.push(cells.failed(row, cell.error))?;
+                self.failed_arguments
+                    .push(cells.failed(target_row, cell.error))?;
             }
         }
         self.failed_arguments.sort();
@@ -409,8 +523,22 @@ impl Evaluation {
         let id = worker.id;
         // SAFETY: forwarded to the caller, in all calls.
         match (self.phase, &self.table) {
+            (Phase::CountHist, Some(_)) => {
+                let counted = self
+                    .counted
+                    .as_ref()
+                    .ok_or_else(|| KernelError::invalid("missing counted state"))?;
+                unsafe { counted.count_hist(&self.batches, at) }
+            }
+            (Phase::CountScatter, Some(table)) => {
+                let counted = self
+                    .counted
+                    .as_ref()
+                    .ok_or_else(|| KernelError::invalid("missing counted state"))?;
+                unsafe { counted.scatter(&self.batches, table, at, self.symbols.allocator()) }
+            }
             (Phase::Copy, Some(table)) => unsafe { table.copy(&self.batches, at) },
-            (Phase::Begin | Phase::Copy, _) => {
+            (Phase::Begin | Phase::CountHist | Phase::CountScatter | Phase::Copy, _) => {
                 Err(KernelError::invalid("a call outside of a round"))
             }
             (Phase::Groups, _) => {
@@ -474,12 +602,22 @@ impl Evaluation {
             };
         };
         let rows = placed.first..placed.first + placed.batch.rows;
+        // SAFETY: `Phase::CountScatter` populated `places` and nothing writes it during reading.
+        let batch_places = self
+            .places
+            .as_ref()
+            .map(|places| unsafe { &places.read()[rows.clone()] });
         for &field in fields {
             let column = field as usize - spec.first_field();
             let symbols = symbols.get(field as usize).copied().unwrap_or(0);
             let vector = (spec.layout.field(field as usize)?.ty, symbols);
-            // SAFETY: as above.
-            unsafe { table.read(column, rows.clone(), vector, (failed, field), output) }?;
+            if let Some(places) = batch_places {
+                // SAFETY: `places` holds valid sorted positions `< self.rows`.
+                unsafe { table.read_gathered(column, places, vector, (failed, field), output) }?;
+            } else {
+                // SAFETY: as above.
+                unsafe { table.read(column, rows.clone(), vector, (failed, field), output) }?;
+            }
         }
         Ok(())
     }
@@ -562,7 +700,12 @@ impl WindowExecution {
     pub unsafe fn next_round(&self, symbols: &[u64]) -> KernelResult<usize> {
         let spec = &self.spec;
         self.rounds.next(
-            |collected| Ok(Merge::Spread(Spreading::new(self.partitioning, collected))),
+            // SAFETY: forwarded to the caller.
+            |collected| {
+                Ok(Merge::Spread(unsafe {
+                    Spreading::new(spec, self.partitioning, collected)
+                }?))
+            },
             |merge| {
                 let mut evaluation = match merge {
                     Merge::Spread(mut spreading) => match spreading.advance(spec)? {

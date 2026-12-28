@@ -1232,7 +1232,7 @@ impl<T: RadixKey, const IS_CONTINUOUS: bool> ParallelPercentile<T, IS_CONTINUOUS
         // SAFETY: `new` guarantees a cell per result, and a position is in one task.
         unsafe {
             self.results
-                .write_all(rows.order, piece.clone(), buffer, fill)
+                .write_all(rows.output_order(), piece.clone(), buffer, fill)
         }
     }
 

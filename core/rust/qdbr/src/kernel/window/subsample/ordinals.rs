@@ -99,10 +99,14 @@ impl Function for Ordinals {
                     Rule::Uniform { target } => run.end - run.start <= target,
                 };
                 // SAFETY: `new` asked for the room, and a position is in one task.
-                unsafe { self.flags.fill(rows.order, run.lo..run.hi, is_every as u8) };
+                unsafe {
+                    self.flags
+                        .fill(rows.output_order(), run.lo..run.hi, is_every as u8)
+                };
                 if !is_every {
+                    let out_order = rows.output_order();
                     self.for_each_kept(&run, |number| {
-                        let row = rows.order.row(run.start + number);
+                        let row = out_order.row(run.start + number);
                         // SAFETY: as above.
                         unsafe { self.flags.write(row, 1u8) };
                     });

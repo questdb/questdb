@@ -157,7 +157,7 @@ macro_rules! with_width {
 pub(crate) use with_width;
 
 /// One value of every row: that of row `r` lies at `base + r * step`.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Cells {
     base: usize,
     step: usize,
@@ -223,7 +223,7 @@ impl Cells {
     }
 
     /// The values of the rows at `positions` when they lie one after another.
-    fn run<T: Value>(self, order: Order, positions: &Range<usize>) -> Option<*mut T> {
+    pub(crate) fn run<T: Value>(self, order: Order, positions: &Range<usize>) -> Option<*mut T> {
         let start = self.address(positions.start);
         let is_run = matches!(order, Order::Same(_))
             && self.step == size_of::<T>()
