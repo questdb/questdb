@@ -1013,6 +1013,8 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         // Case 2: CopyImportRequestJob.close() hits msync EIO closing this.writer on a poisoned engine;
         // it must still free sqlExecutionContext and path without leaking native memory.
         final AtomicBoolean failStatusCommit = new AtomicBoolean();
+        final AtomicBoolean failStatusCommitFatal = new AtomicBoolean();
+        final AtomicBoolean fatalCommitMsyncFired = new AtomicBoolean();
         final AtomicBoolean failStatusRollbackMsync = new AtomicBoolean();
         final AtomicBoolean rollbackMsyncFired = new AtomicBoolean();
         final AtomicBoolean failStatusCloseMsync = new AtomicBoolean();
@@ -1026,6 +1028,11 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                                 && failStatusCommit.compareAndSet(true, false)) {
                             failStatusRollbackMsync.set(true);
                             throw CairoException.nonCritical().put("injected status commit failure");
+                        }
+                        if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "commit".equals(f.getMethodName())))
+                                && failStatusCommitFatal.compareAndSet(true, false)) {
+                            fatalCommitMsyncFired.set(true);
+                            throw CairoException.dataSyncFailure(this, 5, "msync", "injected fatal status commit msync EIO");
                         }
                         if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
                                 && failStatusRollbackMsync.compareAndSet(true, false)) {
@@ -1082,6 +1089,35 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             Assert.assertTrue(cursor.hasNext());
                         }
                         Assert.assertTrue("second job run must complete without dereferencing closed writer", job.run(Job.RUNNING_STATUS));
+                        // If updateStatus() retained the closed writer instead of nulling it before Misc.free(),
+                        // cq2 would trip AssertionError on the closed writer, catch it, and reopen sys.text_import_log.
+                        Assert.assertEquals("updateStatus() must keep writer null after close failure", 0, engine.getBusyWriterCount());
+                    }
+
+                    // Case 1b: Fatal data-sync failure in updateStatus() -> writer.commit() where Misc.free(writerToClose)
+                    // succeeds cleanly must still fail closed with CairoError rather than being swallowed.
+                    try (CopyImportRequestJob fatalCommitJob = new CopyImportRequestJob(engine, 1)) {
+                        final CompiledQuery cqFatal = compiler.compile(
+                                "COPY tab_job_status_fatal FROM 'does-not-exist.csv' WITH HEADER true",
+                                sqlExecutionContext
+                        );
+                        try (var factory = cqFatal.getRecordCursorFactory();
+                             var cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                        }
+                        failStatusCommitFatal.set(true);
+                        try {
+                            fatalCommitJob.run(Job.RUNNING_STATUS);
+                            Assert.fail("expected CairoError from fatal commit failure in updateStatus()");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failStatusCommitFatal.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                        Assert.assertTrue("fatal status commit msync EIO must have fired", fatalCommitMsyncFired.get());
+                        Assert.assertEquals("status writer must be closed after fatal commit failure", 0, engine.getBusyWriterCount());
                     }
 
                     // Case 2: CopyImportRequestJob.close() frees sqlExecutionContext and path even when writer.close() throws.

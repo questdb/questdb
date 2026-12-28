@@ -1228,13 +1228,16 @@ public class LiveViewInstance implements QuietCloseable {
 
     @Override
     public void close() {
-        // Shutdown path only — called from CairoEngine.close after all workers stopped.
+        // Shutdown path only -- called from CairoEngine.close after all workers stopped.
         dropped = true;
         if (!isClosed) {
             isClosed = true;
-            discardSuspendedRepair();
-            freeSeedBaseReader();
-            freeCachedRefreshState();
+            try {
+                discardSuspendedRepair();
+            } finally {
+                freeSeedBaseReader();
+                freeCachedRefreshState();
+            }
         }
     }
 
@@ -1252,8 +1255,10 @@ public class LiveViewInstance implements QuietCloseable {
      * driving those same window functions.
      */
     public void discardSuspendedRepair() {
-        suspendedRepair = Misc.free(suspendedRepair);
+        final LiveViewCheckpointRepairSession repair = suspendedRepair;
+        suspendedRepair = null;
         checkpointRepair = EMPTY_CHECKPOINT_REPAIR;
+        Misc.free(repair);
     }
 
     /**

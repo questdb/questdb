@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.PartitionBy;
@@ -60,6 +61,42 @@ import java.util.function.BooleanSupplier;
  * inside the gap in both of its branches - no test-only hook is added to production code.
  */
 public class LiveViewRegistryRenameSnapshotTest {
+
+    @Test
+    public void testClearAndDiscardSuspendedRepairsContinueWhenViewThrows() {
+        // When one LiveViewInstance throws CairoError during discardSuspendedRepairs() or clear(),
+        // LiveViewRegistry must still process every remaining view and clear its maps before rethrowing.
+        final LiveViewRegistry registry = new LiveViewRegistry();
+        final TestInstance first = new TestInstance(definitionOf("lv_throw_1", "base_a"), tokenOf("lv_throw_1", 101), null);
+        final TestInstance second = new TestInstance(definitionOf("lv_throw_2", "base_b"), tokenOf("lv_throw_2", 102), null);
+        first.throwOnDiscard = true;
+        first.throwOnClose = true;
+        registry.registerView(first);
+        registry.registerView(second);
+
+        try {
+            registry.discardSuspendedRepairs();
+            Assert.fail("expected CairoError from discardSuspendedRepairs()");
+        } catch (CairoError expected) {
+            Assert.assertTrue(expected.getMessage().contains("injected discard failure"));
+        }
+        Assert.assertTrue("first view discard must have run", first.hasBeenDiscarded);
+        Assert.assertTrue("second view discard must still run after first throws", second.hasBeenDiscarded);
+
+        try {
+            registry.clear();
+            Assert.fail("expected CairoError from clear()");
+        } catch (CairoError expected) {
+            Assert.assertTrue(expected.getMessage().contains("injected close failure"));
+        }
+        Assert.assertTrue("first view close must have run", first.hasBeenClosed());
+        Assert.assertTrue("second view close must still run after first throws", second.hasBeenClosed());
+        Assert.assertNull("viewsByName must be cleared even when a view close throws", registry.getViewInstance("lv_throw_1"));
+        Assert.assertNull("viewsByName must be cleared even when a view close throws", registry.getViewInstance("lv_throw_2"));
+        final ObjList<LiveViewInstance> remaining = new ObjList<>();
+        registry.getViews(remaining);
+        Assert.assertEquals("allViews snapshot must be empty after clear()", 0, remaining.size());
+    }
 
     @Test
     public void testConcurrentRegisterDuringRenameGapKeepsViewInSnapshot() throws Exception {
@@ -602,7 +639,10 @@ public class LiveViewRegistryRenameSnapshotTest {
         private volatile boolean dropOnNextGetDefinition;
         private volatile boolean getDefinitionCalled;
         private volatile boolean hasBeenClosed;
+        private volatile boolean hasBeenDiscarded;
         private volatile boolean hasHookFired;
+        private volatile boolean throwOnClose;
+        private volatile boolean throwOnDiscard;
 
         private TestInstance(LiveViewDefinition definition, TableToken token, Runnable inGapHook) {
             super(definition, token, token.getTableId(), false, LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN);
@@ -620,6 +660,17 @@ public class LiveViewRegistryRenameSnapshotTest {
             // refresh state, and what the test needs to observe is only whether clear() reached
             // this instance at all.
             hasBeenClosed = true;
+            if (throwOnClose) {
+                throw new CairoError("injected close failure");
+            }
+        }
+
+        @Override
+        public void discardSuspendedRepair() {
+            hasBeenDiscarded = true;
+            if (throwOnDiscard) {
+                throw new CairoError("injected discard failure");
+            }
         }
 
         @Override

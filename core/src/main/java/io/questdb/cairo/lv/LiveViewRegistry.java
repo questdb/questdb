@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.lv;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.Misc;
@@ -72,20 +73,25 @@ public class LiveViewRegistry implements QuietCloseable {
     }
 
     public void clear() {
-        final ObjList<LiveViewInstance> views = allViews;
-        for (int i = 0, n = views.size(); i < n; i++) {
-            Misc.free(views.getQuick(i));
-        }
-        viewsByName.clear();
-        republishViews();
-        for (DepList list : viewsByBaseTable.values()) {
-            ObjList<LiveViewInstance> baseViews = list.lockForWrite();
-            try {
-                baseViews.clear();
-            } finally {
-                list.unlockAfterWrite();
+        Throwable failure = null;
+        try {
+            final ObjList<LiveViewInstance> views = allViews;
+            for (int i = 0, n = views.size(); i < n; i++) {
+                failure = Misc.freeBestEffort(failure, views.getQuick(i));
+            }
+        } finally {
+            viewsByName.clear();
+            republishViews();
+            for (DepList list : viewsByBaseTable.values()) {
+                ObjList<LiveViewInstance> baseViews = list.lockForWrite();
+                try {
+                    baseViews.clear();
+                } finally {
+                    list.unlockAfterWrite();
+                }
             }
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**
@@ -97,10 +103,16 @@ public class LiveViewRegistry implements QuietCloseable {
      * (no concurrent turn can resume it).
      */
     public void discardSuspendedRepairs() {
+        Throwable failure = null;
         final ObjList<LiveViewInstance> views = allViews;
         for (int i = 0, n = views.size(); i < n; i++) {
-            views.getQuick(i).discardSuspendedRepair();
+            try {
+                views.getQuick(i).discardSuspendedRepair();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**

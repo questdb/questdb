@@ -26,6 +26,7 @@ package io.questdb.test;
 
 import io.questdb.BuildInformation;
 import io.questdb.DefaultTelemetryConfiguration;
+import io.questdb.PropertyKey;
 import io.questdb.Telemetry;
 import io.questdb.TelemetryConfigLogger;
 import io.questdb.TelemetryConfiguration;
@@ -35,6 +36,8 @@ import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -65,6 +68,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.HashSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.TelemetryEvent.SYSTEM_DB_SIZE_CLASS_BASE;
@@ -74,6 +78,59 @@ import static io.questdb.test.TelemetryTest.DBSizeTestType.*;
 public class TelemetryTest extends AbstractCairoTest {
     private static final FilesFacade FF = TestFilesFacadeImpl.INSTANCE;
     private static final String TELEMETRY = TelemetryTask.TABLE_NAME;
+
+    @Test
+    public void testTelemetryClearAndJobCloseCleanUpAllTelemetriesWhenWriterCloseThrows() throws Exception {
+        // When the 1st Telemetry.clear() hits fatal msync EIO closing its TableWriter under SYNC,
+        // Telemetry.clear() must null writer and clear lastEventTimestamps, and TelemetryJob.close()
+        // must still clear all remaining telemetries and free telemetryConfigLogger before rethrowing.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failTelemetryCloseMsync = new AtomicBoolean();
+        final AtomicBoolean msyncFired = new AtomicBoolean();
+        final FilesFacade customFf = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "Telemetry".equals(f.getClassName().substring(f.getClassName().lastIndexOf('.') + 1)) && "clear".equals(f.getMethodName())))
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
+                        && failTelemetryCloseMsync.compareAndSet(true, false)) {
+                    msyncFired.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected telemetry close msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+        };
+        try {
+            assertMemoryLeak(customFf, () -> {
+                final TelemetryJob telemetryJob = new TelemetryJob(engine);
+                Assert.assertTrue("expected multiple enabled telemetries", engine.getTelemetries().size() >= 2);
+                Assert.assertTrue("expected multiple open telemetry writers", engine.getBusyWriterCount() >= 2);
+                Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                        CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before telemetry close")
+                ));
+                failTelemetryCloseMsync.set(true);
+                try {
+                    telemetryJob.close();
+                    Assert.fail("expected CairoError from TelemetryJob.close()");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                    Assert.assertTrue("close msync EIO must be folded as suppressed", expected.getSuppressed().length >= 1);
+                    Assert.assertTrue(CairoException.isDataSyncFailure(expected.getSuppressed()[0]));
+                } finally {
+                    failTelemetryCloseMsync.set(false);
+                    engine.resetDurabilityFailure();
+                }
+                Assert.assertTrue("telemetry close msync EIO must have fired", msyncFired.get());
+                Assert.assertEquals("all remaining telemetry writers must be closed", 0, engine.getBusyWriterCount());
+                // Subsequent clear() (as CairoEngine.close() invokes) must not dereference the closed writer.
+                for (int i = 0, n = engine.getTelemetries().size(); i < n; i++) {
+                    engine.getTelemetries().getQuick(i).clear();
+                }
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        }
+    }
 
     @Test
     public void testTelemetryConfigUpgrade() throws Exception {

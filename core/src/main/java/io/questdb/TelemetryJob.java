@@ -25,6 +25,7 @@
 package io.questdb;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -77,10 +78,16 @@ public class TelemetryJob extends SynchronizedJob implements Closeable {
 
     @Override
     public void close() {
+        Throwable failure = null;
         for (int i = 0, n = telemetries.size(); i < n; i++) {
-            telemetries.getQuick(i).clear();
+            try {
+                telemetries.getQuick(i).clear();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
         }
-        Misc.free(telemetryConfigLogger);
+        failure = Misc.freeBestEffort(failure, telemetryConfigLogger);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override

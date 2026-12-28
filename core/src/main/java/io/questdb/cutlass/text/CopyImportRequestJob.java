@@ -26,6 +26,7 @@ package io.questdb.cutlass.text;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
@@ -196,7 +197,20 @@ public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
                         .I$();
                 final TableWriter writerToClose = writer;
                 writer = null;
-                Misc.free(writerToClose);
+                Throwable closeFailure = null;
+                try {
+                    Misc.free(writerToClose);
+                } catch (Throwable closeEx) {
+                    closeFailure = closeEx;
+                }
+                if (engine.isDataSyncFailureFatal(th)) {
+                    final CairoError fatal = engine.poisonOnDataSyncFailure(th);
+                    if (closeFailure != null) {
+                        Misc.foldCleanupFailurePreferringError(fatal, closeFailure);
+                    }
+                    throw fatal;
+                }
+                CairoException.rethrowCleanupFailure(closeFailure);
             }
 
             // if we closed the writer, we need to reopen it again

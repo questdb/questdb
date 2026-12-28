@@ -113,12 +113,28 @@ public class Telemetry<T extends AbstractTelemetryTask> implements Closeable {
     }
 
     public void clear() {
-        if (writer != null) {
-            consumeAll();
-            telemetryType.logStatus(writer, TelemetryEvent.SYSTEM_DOWN, clock.getTicks());
-            writer = Misc.free(writer);
+        Throwable failure = null;
+        try {
+            if (writer != null) {
+                try {
+                    consumeAll();
+                    telemetryType.logStatus(writer, TelemetryEvent.SYSTEM_DOWN, clock.getTicks());
+                } catch (Throwable th) {
+                    failure = th;
+                } finally {
+                    final TableWriter writerToClose = writer;
+                    writer = null;
+                    try {
+                        Misc.free(writerToClose);
+                    } catch (Throwable closeEx) {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, closeEx);
+                    }
+                }
+            }
+        } finally {
+            Misc.clear(lastEventTimestamps);
         }
-        Misc.clear(lastEventTimestamps);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override

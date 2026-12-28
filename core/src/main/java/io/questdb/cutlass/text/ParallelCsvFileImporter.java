@@ -861,8 +861,10 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     }
 
     private void closeWriter() {
-        writer = Misc.free(writer);
+        final TableWriter writerToClose = writer;
+        writer = null;
         metadata = null;
+        Misc.free(writerToClose);
     }
 
     private int collect(int queuedCount, Consumer<CopyImportTask> consumer) {

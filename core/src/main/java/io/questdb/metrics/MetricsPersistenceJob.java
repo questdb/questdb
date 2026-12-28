@@ -200,7 +200,9 @@ public class MetricsPersistenceJob extends SynchronizedJob implements Closeable 
     @Override
     public void close() {
         isEnabled = false;
-        writer = Misc.free(writer);
+        final TableWriter writerToClose = writer;
+        writer = null;
+        Misc.free(writerToClose);
     }
 
     public String getTableName() {
@@ -380,9 +382,11 @@ public class MetricsPersistenceJob extends SynchronizedJob implements Closeable 
     }
 
     private void disable(Throwable th) {
-        writer = Misc.free(writer);
+        final TableWriter writerToClose = writer;
+        writer = null;
         isEnabled = false;
         LOG.error().$("metrics persistence disabled [error=").$(th).$(']').$();
+        Misc.free(writerToClose);
     }
 
     private void dropTable(SqlCompiler compiler, SqlExecutionContextImpl context) throws Exception {
