@@ -1119,20 +1119,78 @@ impl Evaluator {
         &self,
         frame: Frame,
         rest: (Option<u16>, SelId),
-        hits: impl Iterator<Item = (KernelResult<u16>, SelId)>,
+        hits: impl Iterator<Item = (KernelResult<u16>, SelId)> + Clone,
         ty: SqlType,
         rows: usize,
         memory: &mut Memory,
     ) -> KernelResult<()> {
         let (before, out) = split_at(&mut memory.registers.vectors, frame.instr)?;
+        let (value, rest_sel_id) = rest;
+        let rest_sel = self.sel(rest_sel_id, rows)?;
+        if matches!(ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
+            out.clear_compact();
+            let mut is_all_compact = out.is_compactable();
+            if is_all_compact && !rest_sel.is_empty() {
+                if let Some(v) = value {
+                    is_all_compact &= rows::is_compact_decimal_source(vector(before, v)?, ty)?;
+                }
+            }
+            if is_all_compact {
+                for (v, sel_id) in hits.clone() {
+                    let sel = self.sel(sel_id, rows)?;
+                    if !sel.is_empty() {
+                        is_all_compact &= rows::is_compact_decimal_source(vector(before, v?)?, ty)?;
+                        if !is_all_compact {
+                            break;
+                        }
+                    }
+                }
+            }
+            if is_all_compact {
+                out.force_compact();
+                out.dense_bytes(rows)?;
+                match value {
+                    _ if rest_sel.is_empty() => {}
+                    Some(v) => {
+                        rows::scatter_decimal(self.tier, out, ty, vector(before, v)?, rest_sel)?
+                    }
+                    None => rows::fill(
+                        self.tier,
+                        out,
+                        size_of::<i64>(),
+                        &i64::MIN.to_ne_bytes(),
+                        rest_sel,
+                    )?,
+                }
+                for (v, sel_id) in hits {
+                    let sel = self.sel(sel_id, rows)?;
+                    if !sel.is_empty() {
+                        rows::scatter_decimal(self.tier, out, ty, vector(before, v?)?, sel)?;
+                    }
+                }
+                return Ok(());
+            }
+            let width = out.width();
+            out.dense_bytes(rows)?;
+            match value {
+                _ if rest_sel.is_empty() => {}
+                Some(v) => rows::scatter_decimal(self.tier, out, ty, vector(before, v)?, rest_sel)?,
+                None => rows::fill(self.tier, out, width, &null_of(ty)?[..width], rest_sel)?,
+            }
+            for (v, sel_id) in hits {
+                let sel = self.sel(sel_id, rows)?;
+                if !sel.is_empty() {
+                    rows::scatter_decimal(self.tier, out, ty, vector(before, v?)?, sel)?;
+                }
+            }
+            return Ok(());
+        }
         let width = out.width();
         out.dense_bytes(rows)?;
-        let (value, sel) = rest;
-        let sel = self.sel(sel, rows)?;
         match value {
-            _ if sel.is_empty() => {}
-            Some(value) => rows::scatter(self.tier, out, width, vector(before, value)?, sel)?,
-            None => rows::fill(self.tier, out, width, &null_of(ty)?[..width], sel)?,
+            _ if rest_sel.is_empty() => {}
+            Some(value) => rows::scatter(self.tier, out, width, vector(before, value)?, rest_sel)?,
+            None => rows::fill(self.tier, out, width, &null_of(ty)?[..width], rest_sel)?,
         }
         for (value, sel) in hits {
             let sel = self.sel(sel, rows)?;
@@ -1189,10 +1247,45 @@ impl Evaluator {
         }
         // merge: the last value where no other is present, then each other
         let (before, out) = split_at(&mut memory.registers.vectors, frame.instr)?;
-        let width = out.width();
-        out.dense_bytes(rows)?;
         let last = vector(before, arg_at(args, n - 1)?)?;
         let rest = self.sel(remaining(n - 1), rows)?;
+        if matches!(ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
+            out.clear_compact();
+            let mut is_all_compact = out.is_compactable();
+            if is_all_compact && !rest.is_empty() {
+                is_all_compact &= rows::is_compact_decimal_source(last, ty)?;
+            }
+            if is_all_compact {
+                for k in 0..n - 1 {
+                    let present = self.sel(SelId::Pool(frame.mark + 2 * k as u32), rows)?;
+                    if !present.is_empty() {
+                        let v = vector(before, arg_at(args, k)?)?;
+                        is_all_compact &= rows::is_compact_decimal_source(v, ty)?;
+                        if !is_all_compact {
+                            break;
+                        }
+                    }
+                }
+            }
+            if is_all_compact {
+                out.force_compact();
+            }
+            out.dense_bytes(rows)?;
+            if !rest.is_empty() {
+                rows::scatter_decimal(self.tier, out, ty, last, rest)?;
+            }
+            for k in 0..n - 1 {
+                let present = self.sel(SelId::Pool(frame.mark + 2 * k as u32), rows)?;
+                if !present.is_empty() {
+                    let value = vector(before, arg_at(args, k)?)?;
+                    rows::scatter_decimal(self.tier, out, ty, value, present)?;
+                }
+            }
+            self.selections.truncate(frame.mark);
+            return Ok(());
+        }
+        let width = out.width();
+        out.dense_bytes(rows)?;
         rows::scatter(self.tier, out, width, last, rest)?;
         if n > 2 {
             match ty.tag() {

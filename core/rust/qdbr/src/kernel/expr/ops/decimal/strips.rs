@@ -671,7 +671,9 @@ fn watch<const N: usize, const W: usize>(
     f: impl Fn([V<i64>; N]) -> (V<i64>, [V<i64>; W]) + Copy,
     holds: impl Fn([i64; W]) -> bool + Copy,
 ) -> KernelResult<bool> {
-    let (tier, selected) = (cx.tier, sparse(cx.sel, cx.rows));
+    // Only inspect selected rows so inactive/unwritten lanes in sparse branches cannot trip
+    // false overflow checks and force unnecessary wide fallback.
+    let (tier, selected) = (cx.tier, selected(cx.sel));
     run::<i64, i64, N>(cx, operands, out, selected, &mut |strip, _| {
         Ok(dispatch(tier, Watched { strip, f, holds }))
     })

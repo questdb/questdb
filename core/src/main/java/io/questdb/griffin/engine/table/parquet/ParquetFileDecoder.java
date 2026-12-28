@@ -264,11 +264,26 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             @Nullable ParquetDecodeProgress progress,
             boolean allowBorrowedData
     ) {
+        decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi, progress, allowBorrowedData, false);
+    }
+
+    @Override
+    public void decodeRowGroup(
+            RowGroupBuffers rowGroupBuffers,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            boolean allowUnalignedBorrowedData
+    ) {
         assert ptr != 0;
         if (decodeContextPtr == 0) {
             decodeContextPtr = createDecodeContext(fileAddr, fileSize);
         }
         final long context = decodeContextPtr;
+        final boolean isUnalignedEnabled = allowBorrowedData && allowUnalignedBorrowedData;
         if (progress != null) {
             progress.bind(context);
         }
@@ -276,8 +291,14 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             if (allowBorrowedData) {
                 ParquetPartitionDecoder.setAllowBorrowedData(context, true);
             }
+            if (isUnalignedEnabled) {
+                ParquetPartitionDecoder.setAllowUnalignedBorrowedData(context, true);
+            }
             decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi);
         } finally {
+            if (isUnalignedEnabled) {
+                ParquetPartitionDecoder.setAllowUnalignedBorrowedData(context, false);
+            }
             if (allowBorrowedData) {
                 ParquetPartitionDecoder.setAllowBorrowedData(context, false);
             }

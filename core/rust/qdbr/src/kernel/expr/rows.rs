@@ -571,6 +571,166 @@ pub fn logic(
     }
 }
 
+/// Widens a compact 64-bit decimal into the big-endian word layout of DECIMAL128.
+#[inline(always)]
+pub fn widen_compact_128(value: i64) -> [u64; 2] {
+    if value == i64::MIN {
+        [i64::MIN as u64, 0]
+    } else {
+        [(value >> 63) as u64, value as u64]
+    }
+}
+
+/// Widens a compact 64-bit decimal into the big-endian word layout of DECIMAL256.
+#[inline(always)]
+pub fn widen_compact_256(value: i64) -> [u64; 4] {
+    if value == i64::MIN {
+        [i64::MIN as u64, 0, 0, 0]
+    } else {
+        let sign = (value >> 63) as u64;
+        [sign, sign, sign, value as u64]
+    }
+}
+
+/// Extracts a compact 64-bit decimal value from a scalar `DECIMAL128` or `DECIMAL256` vector
+/// if its value is NULL or fits in `i64::MIN + 1..=i64::MAX`. Returns `None` for non-scalar
+/// vectors or scalar values that require more than 64 signed bits (including non-NULL `-2^63`).
+#[inline]
+pub fn try_compact_decimal_scalar(source: &Vector, ty: SqlType) -> KernelResult<Option<i64>> {
+    if !source.is_scalar() {
+        return Ok(None);
+    }
+    if source.is_compact() {
+        return Ok(Some(source.first::<i64>()?));
+    }
+    match ty.tag() {
+        tag::DECIMAL128 => {
+            let [hi, lo] = source.first::<[u64; 2]>()?;
+            if hi == i64::MIN as u64 && lo == 0 {
+                return Ok(Some(i64::MIN));
+            }
+            let lo_i = lo as i64;
+            if hi == (lo_i >> 63) as u64 && lo_i != i64::MIN {
+                return Ok(Some(lo_i));
+            }
+            Ok(None)
+        }
+        tag::DECIMAL256 => {
+            let [w0, w1, w2, w3] = source.first::<[u64; 4]>()?;
+            if w0 == i64::MIN as u64 && w1 == 0 && w2 == 0 && w3 == 0 {
+                return Ok(Some(i64::MIN));
+            }
+            let lo_i = w3 as i64;
+            let sign = (lo_i >> 63) as u64;
+            if w0 == sign && w1 == sign && w2 == sign && lo_i != i64::MIN {
+                return Ok(Some(lo_i));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Returns whether `source` (of wide decimal type `ty`) can be read in compact 64-bit form:
+/// either it is already compact, or it is a scalar whose value fits in compact 64-bit form.
+#[inline]
+pub fn is_compact_decimal_source(source: &Vector, ty: SqlType) -> KernelResult<bool> {
+    Ok(source.is_compact() || try_compact_decimal_scalar(source, ty)?.is_some())
+}
+
+/// Scatters a `DECIMAL128` or `DECIMAL256` source (compact or wide) into `out` (compact or wide),
+/// narrowing compact-fitting wide scalars or widening compact 64-bit lanes on the fly as needed.
+pub fn scatter_decimal(
+    tier: Tier,
+    out: &mut Vector,
+    ty: SqlType,
+    source: &Vector,
+    sel: Sel,
+) -> KernelResult<()> {
+    if out.is_compact() {
+        if source.is_compact() {
+            return scatter(tier, out, size_of::<i64>(), source, sel);
+        }
+        if let Some(value) = try_compact_decimal_scalar(source, ty)? {
+            return fill(tier, out, size_of::<i64>(), &value.to_ne_bytes(), sel);
+        }
+        return Err(KernelError::invalid(
+            "wide decimal source cannot scatter into compact output",
+        ));
+    }
+    let width = out.width();
+    if !source.is_compact() {
+        return scatter(tier, out, width, source, sel);
+    }
+    match width {
+        16 => scatter_widened(out, source, sel, widen_compact_128),
+        32 => scatter_widened(out, source, sel, widen_compact_256),
+        _ => Err(KernelError::invalid(format!(
+            "unexpected wide decimal width {width}"
+        ))),
+    }
+}
+
+/// Widens compact 64-bit decimal rows from `source` into wide `T` slots of `out` for `sel`.
+fn scatter_widened<T: Value>(
+    out: &mut Vector,
+    source: &Vector,
+    sel: Sel,
+    widen: impl Fn(i64) -> T + Copy,
+) -> KernelResult<()> {
+    let rows = out.rows();
+    let values = source.values::<i64>()?;
+    let is_scalar = source.is_scalar();
+    let target = out.dense::<T>(rows)?;
+    if is_scalar {
+        let Some(&v) = values.first() else {
+            return Err(KernelError::invalid("an empty scalar compact decimal"));
+        };
+        let wide_val = widen(v);
+        match sel {
+            Sel::All(count) => {
+                let target = target
+                    .get_mut(..count)
+                    .ok_or_else(|| KernelError::invalid("a merge past the batch"))?;
+                target.fill(wide_val);
+                return Ok(());
+            }
+            Sel::Rows(selected) => {
+                for &row in selected {
+                    let slot = target.get_mut(row as usize).ok_or_else(|| {
+                        KernelError::invalid(format!("row {row} outside the batch"))
+                    })?;
+                    *slot = wide_val;
+                }
+                return Ok(());
+            }
+        }
+    }
+    match sel {
+        Sel::All(count) => {
+            let src = values
+                .get(..count)
+                .ok_or_else(|| KernelError::invalid("a merge past the operand"))?;
+            let dst = target
+                .get_mut(..count)
+                .ok_or_else(|| KernelError::invalid("a merge past the batch"))?;
+            for (slot, &v) in dst.iter_mut().zip(src) {
+                *slot = widen(v);
+            }
+        }
+        Sel::Rows(selected) => {
+            for &row in selected {
+                let row = row as usize;
+                match (values.get(row), target.get_mut(row)) {
+                    (Some(&v), Some(slot)) => *slot = widen(v),
+                    _ => return Err(KernelError::invalid(format!("row {row} outside the batch"))),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes the value of `source` at each row of `sel` of `out`, a dense
 /// vector of `width`-byte values: the merge of an operand of CASE or
 /// COALESCE at the rows that read it.

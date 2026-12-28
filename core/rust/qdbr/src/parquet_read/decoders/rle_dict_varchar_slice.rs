@@ -481,6 +481,7 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
         // aborting the JVM via an infallible Vec::with_capacity.
         let mut dict_aux: Vec<[u64; 2]> =
             try_reserve_dict_values(dict_decoder.dict_values.len(), "dictionary aux entries")?;
+        let tier = tier_override.unwrap_or_else(crate::kernel::simd::Tier::detect);
         for &value in &dict_decoder.dict_values {
             if value.len() >= (1usize << 28) {
                 return Err(fmt_err!(
@@ -490,7 +491,9 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
                 ));
             }
             let len = value.len() as u32;
-            let header: u32 = (len << 4) | if ascii || len == 0 { 3 } else { 1 };
+            let is_ascii = ascii
+                || crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(value, tier);
+            let header: u32 = (len << 4) | if is_ascii { 3 } else { 1 };
             let ptr = value.as_ptr() as u64;
             dict_aux.push([header as u64, ptr]);
         }
@@ -1534,44 +1537,47 @@ mod tests {
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
 
-        let dict_strings: &[&[u8]] = &[b"hello"];
+        // Mixed dictionary: pure ASCII, 2-byte UTF-8, 3-byte UTF-8, 4-byte UTF-8, and an unused
+        // non-ASCII entry.
+        let dict_strings: &[&[u8]] = &[
+            b"hello",
+            "caf\u{00e9}".as_bytes(),
+            "\u{2603}snow".as_bytes(),
+            "hi\u{1f600}".as_bytes(),
+            "unused\u{00ff}".as_bytes(),
+        ];
         let dict_buf = build_dict_page_buffer(dict_strings);
 
-        // ASCII mode
+        // Metadata ascii=true marks all entries ASCII without scanning payload bytes.
         let dict_page = make_dict_page(&dict_buf, dict_strings.len());
         let mut buffers_ascii = create_test_buffers(&allocator);
-        let encoded: Vec<u8> = vec![0];
+        let encoded = encode_rle_data(&[0, 1, 2, 3], 3);
         let mut dec_ascii =
             RleDictVarcharSliceDecoder::try_new(&encoded, &dict_page, &mut buffers_ascii, true)
                 .unwrap();
-        dec_ascii.reserve(1).unwrap();
-        dec_ascii.push().unwrap();
+        dec_ascii.reserve(4).unwrap();
+        dec_ascii.push_slice(4).unwrap();
 
-        // Non-ASCII mode
+        // Metadata ascii=false detects per-entry ASCII accurately.
         let dict_page = make_dict_page(&dict_buf, dict_strings.len());
-        let mut buffers_non_ascii = create_test_buffers(&allocator);
-        let encoded: Vec<u8> = vec![0];
-        let mut dec_non_ascii = RleDictVarcharSliceDecoder::try_new(
-            &encoded,
-            &dict_page,
-            &mut buffers_non_ascii,
-            false,
-        )
-        .unwrap();
-        dec_non_ascii.reserve(1).unwrap();
-        dec_non_ascii.push().unwrap();
+        let mut buffers_detected = create_test_buffers(&allocator);
+        let mut dec_detected =
+            RleDictVarcharSliceDecoder::try_new(&encoded, &dict_page, &mut buffers_detected, false)
+                .unwrap();
+        dec_detected.reserve(4).unwrap();
+        dec_detected.push_slice(4).unwrap();
 
         let ascii_entries = read_aux_entries(&buffers_ascii);
-        let non_ascii_entries = read_aux_entries(&buffers_non_ascii);
+        let detected_entries = read_aux_entries(&buffers_detected);
 
-        // ASCII: flags = 3 (bits 0,1), non-ASCII: flags = 1 (bit 0 only)
-        assert_eq!(ascii_entries[0][0], expected_header(b"hello", true));
-        assert_eq!(non_ascii_entries[0][0], expected_header(b"hello", false));
-        assert_ne!(ascii_entries[0][0], non_ascii_entries[0][0]);
-
-        // len=5, ascii header = (5<<4)|3 = 83, non-ascii header = (5<<4)|1 = 81
-        assert_eq!(ascii_entries[0][0], 83);
-        assert_eq!(non_ascii_entries[0][0], 81);
+        for (i, &s) in dict_strings[..4].iter().enumerate() {
+            assert_eq!(ascii_entries[i][0], expected_header(s, true));
+            assert_eq!(detected_entries[i][0], expected_header(s, s.is_ascii()));
+        }
+        // "hello" has len=5 and ASCII bytes: (5<<4)|3 = 83 even when metadata ascii=false.
+        assert_eq!(detected_entries[0][0], 83);
+        // "caf\xc3\xa9" has len=5 and non-ASCII bytes: (5<<4)|1 = 81.
+        assert_eq!(detected_entries[1][0], 81);
     }
 
     #[test]
@@ -1580,23 +1586,28 @@ mod tests {
         let allocator = tas.allocator();
         let mut buffers = create_test_buffers(&allocator);
 
-        let dict_strings: &[&[u8]] = &[b"", b"abc"];
+        let dict_strings: &[&[u8]] = &[b"", b"abc", "a\u{00e9}".as_bytes()];
         let dict_buf = build_dict_page_buffer(dict_strings);
         let dict_page = make_dict_page(&dict_buf, dict_strings.len());
 
-        let encoded = encode_rle_data(&[0, 1], 1);
+        let encoded = encode_rle_data(&[0, 1, 2], 2);
 
-        // ascii=false, but empty string should still get flags=3
+        // ascii=false: empty and ASCII entries get flags=3, non-ASCII gets flags=1.
         let mut decoder =
             RleDictVarcharSliceDecoder::try_new(&encoded, &dict_page, &mut buffers, false).unwrap();
-        decoder.reserve(2).unwrap();
-        decoder.push_slice(2).unwrap();
+        decoder.reserve(3).unwrap();
+        decoder.push_slice(3).unwrap();
 
         let entries = read_aux_entries(&buffers);
         // Empty string: (0 << 4) | 3 = 3
         assert_eq!(entries[0][0], 3);
-        // Non-empty, non-ascii: (3 << 4) | 1 = 49
-        assert_eq!(entries[1][0], expected_header(b"abc", false));
+        // ASCII entry: (3 << 4) | 3 = 51
+        assert_eq!(entries[1][0], expected_header(b"abc", true));
+        // Non-ASCII entry: (3 << 4) | 1 = 49
+        assert_eq!(
+            entries[2][0],
+            expected_header("a\u{00e9}".as_bytes(), false)
+        );
     }
 
     #[test]
@@ -2487,7 +2498,10 @@ mod tests {
                 let encoded = encode_bitpacked_with_poison_tail(&indices, width);
                 let expected_headers: Vec<u64> = indices
                     .iter()
-                    .map(|&idx| expected_header(dict_refs[idx as usize], false))
+                    .map(|&idx| {
+                        let s = dict_refs[idx as usize];
+                        expected_header(s, s.is_ascii())
+                    })
                     .collect();
 
                 for &tier in &tiers {

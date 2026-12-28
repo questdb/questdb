@@ -3422,9 +3422,9 @@ public class ParquetTest extends AbstractCairoTest {
                             ts\tv2\tlen\tup
                             2022-02-25T00:14:00.000000Z\tü15\t3\tÜ15
                             """);
-            // rows 1-12, 13-24 and 25-30 make the row groups, and each is flagged by its own values: v2 holds a
-            // non-ASCII value in the second only
-            assertAsciiFlaggedValueCounts("SELECT v1, v2 FROM x WHERE ts < '2022-02-26'", 30, 18);
+            // rows 1-12, 13-24 and 25-30 make the row groups; v2 holds one non-ASCII value (row 15),
+            // and decode-time per-value ASCII detection flags all 29 ASCII values without flagging 'ü15'
+            assertAsciiFlaggedValueCounts("SELECT v1, v2 FROM x WHERE ts < '2022-02-26'", 30, 29);
         });
     }
 
@@ -3599,6 +3599,9 @@ public class ParquetTest extends AbstractCairoTest {
                 for (int i = 0; i < counts.length; i++) {
                     final Utf8Sequence value = record.getVarcharA(i);
                     if (value != null && value.isAscii()) {
+                        for (int j = 0, m = value.size(); j < m; j++) {
+                            Assert.assertEquals("non-ASCII byte flagged as ASCII", 0, value.byteAt(j) & 0x80);
+                        }
                         counts[i]++;
                     }
                 }

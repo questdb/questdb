@@ -1240,6 +1240,19 @@ unsafe fn read_fixed(
             let value = unsafe { slice::from_raw_parts(data.add(row * width), width) };
             out.set_scalar_bytes(value)
         }
+        Mapping::Run { start, step: 1 } if let Sel::All(count) = sel => {
+            let bytes = out.dense_bytes(count)?;
+            // SAFETY: `Mapping::of` proved `start >= 0` and `start + count <= physical_rows`,
+            // and `bytes` is a newly-selected disjoint buffer of `count * width` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.add((start as usize) * width),
+                    bytes.as_mut_ptr(),
+                    count * width,
+                );
+            }
+            Ok(())
+        }
         // SAFETY: the physical row of every selected row is in the column's
         // data, here and below.
         Mapping::Index(index) if let Sel::All(count) = sel => unsafe {
@@ -2368,9 +2381,16 @@ fn finalize_varchar_lengths<const CHARS: bool, T: LengthOut>(
     Some(T::from_i32(lens))
 }
 
-/// Reads lengths directly from a native `VARCHAR` column's 4-byte aux headers.
-/// Fast-path rows (NULL, empty, ASCII, or `CHARS == false`) skip out-of-line `data` buffer touches;
-/// see [`load_lengths_cached`].
+/// Mask covering the sign bits of the 7 inline bytes stored in `low` (bytes 1..8) of a native
+/// `VARCHAR` aux entry.
+const INLINE_LOW_HIGH_BITS: u64 = 0x8080_8080_8080_8000;
+/// Mask covering the sign bits of the 2 inline bytes stored in `high` (bytes 0..2) of a native
+/// `VARCHAR` aux entry.
+const INLINE_HIGH_HIGH_BITS: u64 = 0x8080;
+
+/// Reads lengths directly from a native `VARCHAR` column's aux entries.
+/// Fast-path rows (NULL, empty, ASCII flag, inlined ASCII without flag, or `CHARS == false`)
+/// skip out-of-line `data` buffer touches and scalar UTF-8 counting; see [`load_lengths_cached`].
 ///
 /// # Safety
 /// As for [`load`].
@@ -2383,23 +2403,45 @@ unsafe fn read_varchar_lengths<const CHARS: bool, T: LengthOut>(
     // SAFETY: forwarded to the caller.
     let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
     let one = |physical: usize| -> Option<i64> {
-        // SAFETY: `mapping` guarantees `physical` lies in `entries`.
-        let first = unsafe { read_at::<u32>(entries.aux, physical * VarcharEntries::SIZE) };
-        if first & VARCHAR_NULL as u32 != 0 {
-            return Some(-1);
-        }
-        let is_inlined = first & VARCHAR_INLINED as u32 != 0;
-        let size = if is_inlined {
-            (first >> 4) & 0xF
+        if CHARS {
+            // SAFETY: `mapping` guarantees `physical` lies in `entries`.
+            let [low, high] =
+                unsafe { read_at::<[u64; 2]>(entries.aux, physical * VarcharEntries::SIZE) };
+            if low & VARCHAR_NULL != 0 {
+                return Some(-1);
+            }
+            let is_inlined = low & VARCHAR_INLINED != 0;
+            let size = if is_inlined {
+                ((low >> 4) & 0xF) as u32
+            } else {
+                (low as u32) >> 4
+            };
+            if size == 0 || low & VARCHAR_ASCII != 0 {
+                return Some(size as i64);
+            }
+            if is_inlined
+                && size <= 9
+                && ((low & INLINE_LOW_HIGH_BITS) | (high & INLINE_HIGH_HIGH_BITS)) == 0
+            {
+                return Some(size as i64);
+            }
+            // SAFETY: as above.
+            let (bytes, _) = unsafe { entries.text(physical) }?;
+            Some(count_chars(bytes) as i64)
         } else {
-            first >> 4
-        };
-        if !CHARS || size == 0 || first & VARCHAR_ASCII as u32 != 0 {
-            return Some(size as i64);
+            // SAFETY: `mapping` guarantees `physical` lies in `entries`.
+            let first = unsafe { read_at::<u32>(entries.aux, physical * VarcharEntries::SIZE) };
+            if first & VARCHAR_NULL as u32 != 0 {
+                return Some(-1);
+            }
+            let is_inlined = first & VARCHAR_INLINED as u32 != 0;
+            let size = if is_inlined {
+                (first >> 4) & 0xF
+            } else {
+                first >> 4
+            };
+            Some(size as i64)
         }
-        // SAFETY: as above.
-        let (bytes, _) = unsafe { entries.text(physical) }?;
-        Some(count_chars(bytes) as i64)
     };
     run_lengths(
         desc,
@@ -2409,27 +2451,49 @@ unsafe fn read_varchar_lengths<const CHARS: bool, T: LengthOut>(
         out,
         #[inline(always)]
         |rows| {
-            let mut firsts = [0u32; LANES];
-            for (word, &row) in firsts.iter_mut().zip(rows) {
-                // SAFETY: `mapping` guarantees `row` lies in `entries`.
-                *word = unsafe { read_at::<u32>(entries.aux, row * VarcharEntries::SIZE) };
+            if CHARS {
+                let mut raw_entries = [[0u64; 2]; LANES];
+                for (entry, &row) in raw_entries.iter_mut().zip(rows) {
+                    // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                    *entry =
+                        unsafe { read_at::<[u64; 2]>(entries.aux, row * VarcharEntries::SIZE) };
+                }
+                let (a, b) = raw_entries.as_flattened().split_at(LANES);
+                let (low, high) = V::from_slice(a).deinterleave(V::from_slice(b));
+                let first = low.cast::<u32>();
+                let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+                let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
+                let raw = first >> splat(4);
+                let size = is_inlined.select(raw & splat(0xF), raw);
+                let high_bits =
+                    (low & splat(INLINE_LOW_HIGH_BITS)) | (high & splat(INLINE_HIGH_HIGH_BITS));
+                let is_inlined_ascii =
+                    is_inlined & size.simd_le(splat(9)) & high_bits.simd_eq(splat(0)).cast::<i32>();
+                let flags = first | is_inlined_ascii.select(splat(VARCHAR_ASCII as u32), splat(0));
+                finalize_varchar_lengths::<CHARS, T>(
+                    flags,
+                    is_null,
+                    size,
+                    #[inline(always)]
+                    |lane| {
+                        // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`.
+                        let (bytes, _) = unsafe { entries.text(rows[lane]) }?;
+                        Some(count_chars(bytes) as i32)
+                    },
+                )
+            } else {
+                let mut firsts = [0u32; LANES];
+                for (word, &row) in firsts.iter_mut().zip(rows) {
+                    // SAFETY: `mapping` guarantees `row` lies in `entries`.
+                    *word = unsafe { read_at::<u32>(entries.aux, row * VarcharEntries::SIZE) };
+                }
+                let first = V::from_array(firsts);
+                let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+                let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
+                let raw = first >> splat(4);
+                let size = is_inlined.select(raw & splat(0xF), raw);
+                finalize_varchar_lengths::<CHARS, T>(first, is_null, size, |_| None)
             }
-            let first = V::from_array(firsts);
-            let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
-            let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
-            let raw = first >> splat(4);
-            let size = is_inlined.select(raw & splat(0xF), raw);
-            finalize_varchar_lengths::<CHARS, T>(
-                first,
-                is_null,
-                size,
-                #[inline(always)]
-                |lane| {
-                    // SAFETY: `mapping` guarantees `rows[lane]` lies in `entries`.
-                    let (bytes, _) = unsafe { entries.text(rows[lane]) }?;
-                    Some(count_chars(bytes) as i32)
-                },
-            )
         },
         one,
     )
@@ -4758,6 +4822,9 @@ impl Entries for VarcharEntries {
         let is_ascii = low & VARCHAR_ASCII != 0;
         if low & VARCHAR_INLINED != 0 {
             let size = (low >> 4 & 0xF) as usize;
+            let is_ascii = is_ascii
+                || (size <= 9
+                    && ((low & INLINE_LOW_HIGH_BITS) | (high & INLINE_HIGH_HIGH_BITS)) == 0);
             let address = self.aux + (row * Self::SIZE) as u64 + 1;
             return Some(View::from_parts(
                 size,
@@ -4807,12 +4874,17 @@ impl Entries for VarcharEntries {
         let inlined_size = size & splat(0xF);
         let inlined_text = first >> splat(8) | second << splat(24);
         let inlined_address = V::from_array(addresses) + splat(1);
+        let high_bits = (low & splat(INLINE_LOW_HIGH_BITS)) | (high & splat(INLINE_HIGH_HIGH_BITS));
+        let is_inlined_ascii =
+            is_inlined & inlined_size.simd_le(splat(9)) & high_bits.simd_eq(splat(0)).cast::<i32>();
+        let ascii_flag = (first & splat(VARCHAR_ASCII as u32))
+            | is_inlined_ascii.select(splat(VARCHAR_ASCII as u32), splat(0));
         let views =
             |size: V<u32>, text: V<u32>, address: V<u64>, has_no_address: Mask<i32, LANES>| {
                 // a shift by 32 bits or more wraps
                 let start = (splat::<u32, LANES>(1) << (size << splat(3))) - splat(1);
                 let prefix = text & size.simd_ge(splat(4)).select(splat(u32::MAX), start);
-                let ascii = (first & splat(VARCHAR_ASCII as u32)) << splat(ASCII_SHIFT as u32);
+                let ascii = ascii_flag << splat(ASCII_SHIFT as u32);
                 let start = is_null.select(splat(NULL_HEAD as u32), size | ascii);
                 let end = is_null.select(splat(0), prefix);
                 View::of_words(

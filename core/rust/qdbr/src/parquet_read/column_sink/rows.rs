@@ -153,11 +153,10 @@ pub struct VarcharSlice {
 impl VarcharSlice {
     /// The first 8 bytes of the entry of a value.
     #[inline(always)]
-    fn header(self, size: usize) -> ParquetResult<u64> {
+    fn header(is_ascii: bool, size: usize) -> ParquetResult<u64> {
         if size >= LENGTH_LIMIT_BYTES {
             return Err(too_long(size));
         }
-        let is_ascii = self.is_ascii || size == 0;
         let flags = HEADER_FLAG_INLINED | if is_ascii { HEADER_FLAG_ASCII } else { 0 };
         Ok((size as u64) << HEADER_FLAGS_WIDTH | flags as u64)
     }
@@ -184,7 +183,13 @@ impl VarLayout for VarcharSlice {
         size: usize,
     ) -> ParquetResult<()> {
         debug_assert!(size <= tail.len());
-        let header = self.header(size)?;
+        if size >= LENGTH_LIMIT_BYTES {
+            return Err(too_long(size));
+        }
+        // SAFETY: caller guarantees `size <= tail.len()`.
+        let value = unsafe { tail.get_unchecked(..size) };
+        let is_ascii = self.is_ascii || crate::parquet_read::decoders::ascii::is_ascii_bytes(value);
+        let header = Self::header(is_ascii, size)?;
         // SAFETY: the caller counts the rows.
         unsafe { rows.push_entry([header, tail.as_ptr() as u64]) };
         Ok(())
@@ -215,16 +220,36 @@ impl VarLayout for SpilledVarcharSlice {
         size: usize,
     ) -> ParquetResult<()> {
         debug_assert!(size <= tail.len());
-        let header = self.0.header(size)?;
-        // an empty value has no place, and no mark
-        let mut entry = [header, 0];
-        if size > 0 {
-            entry = [header | SPILL_MARKER, rows.data_len as u64];
-            // SAFETY: caller guarantees `size <= tail.len()`.
-            rows.push_bytes::<Self>(unsafe { tail.get_unchecked(..size) })?;
+        if size >= LENGTH_LIMIT_BYTES {
+            return Err(too_long(size));
         }
+        // an empty value has no place, and no mark
+        if size == 0 {
+            let header = VarcharSlice::header(true, 0)?;
+            // SAFETY: the caller counts the rows.
+            unsafe { rows.push_entry([header, 0]) };
+            return Ok(());
+        }
+        // SAFETY: caller guarantees `size <= tail.len()`.
+        let value = unsafe { tail.get_unchecked(..size) };
+        let offset = rows.data_len as u64;
+        let is_ascii = if self.0.is_ascii {
+            rows.push_bytes::<Self>(value)?;
+            true
+        } else if size >= 8 {
+            let to = rows.place::<Self>(size)?;
+            // SAFETY: `to` has room for `size` bytes, does not overlap `value`, and `size >= 8`.
+            let flag = unsafe { copy_value(value, to) };
+            rows.data_len += size;
+            flag != 0
+        } else {
+            let is_ascii = crate::parquet_read::decoders::ascii::is_ascii_short(value);
+            rows.push_bytes::<Self>(value)?;
+            is_ascii
+        };
+        let header = VarcharSlice::header(is_ascii, size)?;
         // SAFETY: the caller counts the rows.
-        unsafe { rows.push_entry(entry) };
+        unsafe { rows.push_entry([header | SPILL_MARKER, offset]) };
         Ok(())
     }
 
@@ -762,7 +787,7 @@ pub(crate) mod tests {
             let Some(value) = value else {
                 return append_words(aux, [4, 0], 0);
             };
-            let ascii = u32::from(self.is_ascii || value.is_empty()) << 1;
+            let ascii = u32::from(self.is_ascii || value.is_ascii()) << 1;
             let header = (value.len() as u32) << 4 | ascii | 1;
             append_words(aux, [header, 0], value.as_ptr() as u64);
         }
@@ -775,7 +800,8 @@ pub(crate) mod tests {
                 Some([]) => return append_words(aux, [3, 0], 0),
                 Some(value) => value,
             };
-            let header = (value.len() as u32) << 4 | u32::from(self.0.is_ascii) << 1 | 1;
+            let ascii = u32::from(self.0.is_ascii || value.is_ascii()) << 1;
+            let header = (value.len() as u32) << 4 | ascii | 1;
             append_words(aux, [header, 1 << 31], data.len() as u64);
             data.extend_from_slice(value).unwrap();
         }

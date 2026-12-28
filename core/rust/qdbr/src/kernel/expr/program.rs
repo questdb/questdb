@@ -284,13 +284,21 @@ impl Program {
         // the readers of a value come after it
         for at in (0..instrs.len()).rev() {
             let (op, is_compactable) = (instrs[at].op, instrs[at].is_compactable);
-            for (index, &arg) in args_of(args, &instrs[at]).iter().enumerate() {
+            let instr_args = args_of(args, &instrs[at]);
+            let arg_count = instr_args.len();
+            for (index, &arg) in instr_args.iter().enumerate() {
                 instrs[arg as usize].is_compactable &= match op {
                     Op::Kernel(kernel) | Op::Guarded { kernel, .. } => kernel.takes_compact,
                     // its value is that of the argument
                     Op::Ref => is_compactable,
                     // the first argument is the value that every REF names
                     Op::Let => index == 0 || is_compactable,
+                    // CASE, CHOOSE and COALESCE accept compact and wide decimal arms alike:
+                    // they write compact when compactable and every active arm fits in 64 bits,
+                    // and widen compact arms on the fly otherwise.
+                    Op::Case { has_else } => index % 2 == 1 || (has_else && index + 1 == arg_count),
+                    Op::Choose { .. } => index >= 1,
+                    Op::Coalesce => true,
                     _ => false,
                 };
             }

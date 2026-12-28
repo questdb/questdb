@@ -273,7 +273,7 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
         try {
             resolver.openParquet(frame.getParquetDecoder(), columns);
             openBuffers();
-            buffers.decode(frame.getParquetRowGroup(), decodeLo, decodeHi, decodeLo - frame.getParquetRowGroupLo(), progress, allowBorrowedData);
+            buffers.decode(frame.getParquetRowGroup(), decodeLo, decodeHi, decodeLo - frame.getParquetRowGroupLo(), progress, allowBorrowedData, allowBorrowedData);
         } catch (Throwable th) {
             fail(th);
             throw th;

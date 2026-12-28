@@ -3,6 +3,10 @@
 //! These modules translate Parquet page payloads into QuestDB column buffers and
 //! share small conversion/iteration utilities used across decode paths.
 
+/// Fast SIMD ASCII checks shared by Parquet `VARCHAR_SLICE` decoders.
+pub(crate) mod ascii;
+/// Byte-stream-split floating-point decoder (`BYTE_STREAM_SPLIT`).
+mod byte_stream_split;
 /// Physical-to-logical value converters shared by primitive decoders.
 mod converters;
 /// Delta-binary-packed primitive decoder (`DELTA_BINARY_PACKED`).
@@ -35,6 +39,7 @@ pub use self::dictionary::{
     BasePrimitiveDictDecoder, BaseVarDictDecoder, ConvertablePrimitiveDictDecoder,
     FixedDictDecoder, PrimitiveDictDecoder, RleLocalIsGlobalSymbolDictDecoder, VarDictDecoder,
 };
+pub use byte_stream_split::ByteStreamSplitDecoder;
 pub use converters::*;
 pub use delta_binary_packed::DeltaBinaryPackedDecoder;
 pub(crate) use delta_binary_packed::MiniblockIterator;

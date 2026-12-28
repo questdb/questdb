@@ -67,6 +67,12 @@ pub struct DecodeContext {
     /// that pin the backing storage with a `BufferOwner` for the lifetime of the
     /// decoded `RowGroupBuffers`.
     pub allow_borrowed_data: bool,
+    /// Whether borrowed fixed-width PLAIN slices may have arbitrary byte alignment
+    /// (skipping the `width.min(8)` natural-alignment requirement). Set ONLY by BATCH
+    /// scan callers whose downstream Rust kernels handle unaligned pointers safely;
+    /// legacy C++ vectorized aggregations, `FrameReader` time joins, and Parquet export
+    /// require natural alignment (`false`).
+    pub allow_unaligned_borrowed_data: bool,
     /// Per-slot bitset (little-endian `u64` words) indicating which slots in the
     /// current decode call request `LAYOUT_DICT` code output for eligible
     /// `RLE_DICTIONARY` `VARCHAR_SLICE` columns. Non-owning pointer valid only
@@ -94,6 +100,7 @@ impl DecodeContext {
             missing: Vec::new(),
             page_index: std::ptr::null(),
             allow_borrowed_data: false,
+            allow_unaligned_borrowed_data: false,
             dict_columns_ptr: std::ptr::null(),
             dict_columns_words: 0,
             zstd_dctx: None,

@@ -76,7 +76,8 @@ pub(crate) const fn is_eligible_dict_len(num_values: usize) -> bool {
 }
 
 /// Parses `dict_page` into `VarcharSlice` `[header, ptr]` aux entries matching the
-/// `kernel::expr::input::layout::DICT` contract without touching string payload bytes.
+/// `kernel::expr::input::layout::DICT` contract. When `ascii` is false, inspects each
+/// dictionary entry once with SIMD to set the per-entry ASCII flag bit.
 pub(crate) fn build_dict_aux_entries(
     dict_page: &DictPage<'_>,
     ascii: bool,
@@ -107,6 +108,7 @@ pub(crate) fn build_dict_aux_entries(
             "cannot allocate {dict_len} dictionary aux entries"
         )
     })?;
+    let tier = crate::kernel::simd::Tier::detect();
     for &value in &dict_decoder.dict_values {
         if value.len() >= (1usize << 28) {
             return Err(fmt_err!(
@@ -116,7 +118,9 @@ pub(crate) fn build_dict_aux_entries(
             ));
         }
         let len = value.len() as u32;
-        let header: u32 = (len << 4) | if ascii || len == 0 { 3 } else { 1 };
+        let is_ascii =
+            ascii || crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(value, tier);
+        let header: u32 = (len << 4) | if is_ascii { 3 } else { 1 };
         let ptr = value.as_ptr() as u64;
         out.push([header as u64, ptr]);
     }
@@ -1826,6 +1830,43 @@ mod tests {
             );
             assert!(full_res.is_err());
             assert_eq!(bufs.dict_id, 0);
+        }
+    }
+
+    #[test]
+    fn build_dict_aux_entries_sets_per_entry_ascii_flags() {
+        let entries: &[&[u8]] = &[
+            b"",
+            b"short",
+            b"https://example.com/longer-ascii-url-crossing-32-and-64-byte-boundaries/item/12345",
+            "caf\u{00e9}".as_bytes(),
+            "\u{2603}snow".as_bytes(),
+            "emoji\u{1f600}".as_bytes(),
+            "trailing_high_bit_after_64_bytes_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{00ff}".as_bytes(),
+        ];
+        let mut dict_buf = Vec::new();
+        for &s in entries {
+            dict_buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            dict_buf.extend_from_slice(s);
+        }
+        let dict_page = DictPage {
+            buffer: &dict_buf,
+            num_values: entries.len(),
+            is_sorted: false,
+        };
+        let mut out = Vec::new();
+        let len = build_dict_aux_entries(&dict_page, false, &mut out).unwrap();
+        assert_eq!(len as usize, entries.len());
+        for (i, &s) in entries.iter().enumerate() {
+            let expected_flags = if s.is_ascii() { 3u64 } else { 1u64 };
+            let expected_header = ((s.len() as u64) << 4) | expected_flags;
+            assert_eq!(out[i][0], expected_header, "entry {i} ({s:?})");
+        }
+        // Metadata ascii=true marks all entries ASCII without scanning payload bytes.
+        let mut out_ascii = Vec::new();
+        build_dict_aux_entries(&dict_page, true, &mut out_ascii).unwrap();
+        for (i, &s) in entries.iter().enumerate() {
+            assert_eq!(out_ascii[i][0], ((s.len() as u64) << 4) | 3u64);
         }
     }
 }

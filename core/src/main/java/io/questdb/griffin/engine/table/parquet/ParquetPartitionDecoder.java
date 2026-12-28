@@ -212,9 +212,24 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             @Nullable ParquetDecodeProgress progress,
             boolean allowBorrowedData
     ) {
+        decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi, progress, allowBorrowedData, false);
+    }
+
+    @Override
+    public void decodeRowGroup(
+            RowGroupBuffers rowGroupBuffers,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            boolean allowUnalignedBorrowedData
+    ) {
         ensureDecodeContext();
         final long context = decodeContextPtr;
         final boolean isBorrowEnabled = allowBorrowedData && isLocal();
+        final boolean isUnalignedEnabled = isBorrowEnabled && allowUnalignedBorrowedData;
         if (progress != null) {
             progress.bind(context);
         }
@@ -222,8 +237,14 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             if (isBorrowEnabled) {
                 setAllowBorrowedData(context, true);
             }
+            if (isUnalignedEnabled) {
+                setAllowUnalignedBorrowedData(context, true);
+            }
             decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi);
         } finally {
+            if (isUnalignedEnabled) {
+                setAllowUnalignedBorrowedData(context, false);
+            }
             if (isBorrowEnabled) {
                 setAllowBorrowedData(context, false);
             }
@@ -1289,6 +1310,8 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     }
 
     public static native void setAllowBorrowedData(long decodeContextPtr, boolean allow);
+
+    public static native void setAllowUnalignedBorrowedData(long decodeContextPtr, boolean allow);
 
     public static native void setDictColumns(long decodeContextPtr, long wordsAddr, int wordCount);
 

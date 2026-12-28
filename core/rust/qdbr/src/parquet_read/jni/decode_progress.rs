@@ -107,7 +107,25 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
     allow: jni::sys::jboolean,
 ) {
     if let Some(ctx) = unsafe { ctx.as_mut() } {
-        ctx.allow_borrowed_data = allow != 0;
+        let is_allowed = allow != 0;
+        ctx.allow_borrowed_data = is_allowed;
+        if !is_allowed {
+            ctx.allow_unaligned_borrowed_data = false;
+        }
+    }
+}
+
+/// Sets whether borrowed fixed-width PLAIN slices through `ctx` may omit the `width.min(8)`
+/// natural-alignment check, see `DecodeContext::allow_unaligned_borrowed_data`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_setAllowUnalignedBorrowedData(
+    _env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    allow: jni::sys::jboolean,
+) {
+    if let Some(ctx) = unsafe { ctx.as_mut() } {
+        ctx.allow_unaligned_borrowed_data = allow != 0;
     }
 }
 

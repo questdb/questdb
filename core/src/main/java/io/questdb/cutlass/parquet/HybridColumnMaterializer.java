@@ -425,6 +425,15 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
             return false;
         }
         final long rowLo = (long) stagedRows.position() + column.getIdentityStart();
+        if (!absent && !ColumnType.isVarSize(type) && count > 0) {
+            final int shift = ColumnType.pow2SizeOf(type);
+            final long alignMask = Math.min(1L << shift, 8L) - 1L;
+            if (((column.getDataAddress() + (rowLo << shift)) & alignMask) != 0) {
+                // Fall back to the aligned staging buffer so Rust parquet export never receives an
+                // unaligned typed slice pointer from a borrowed PLAIN page.
+                return false;
+            }
+        }
         if (!absent && ColumnType.isSymbol(type) && count > 0) {
             final long dataAddress = column.getDataAddress();
             if (dataAddress == 0 || !areSymbolKeysInRange(dataAddress + (rowLo << 2), count, getBatchSymbolMap(i).getSymbolCount())) {

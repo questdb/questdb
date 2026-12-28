@@ -17,10 +17,10 @@ use crate::parquet_read::decoders::int128::Int128ToUuidConverter;
 use crate::parquet_read::decoders::int96::{Int96Timestamp, Int96ToTimestampConverter};
 use crate::parquet_read::decoders::{
     int32::DayToMillisConverter, int32::Int32ToDoubleConverter, BasePrimitiveDictDecoder,
-    BaseVarDictDecoder, ConvertablePrimitiveDictDecoder, DeltaBinaryPackedDecoder,
-    DeltaLAVarcharSliceDecoder, FixedDictDecoder, FloatToIntRangeCheckConverter,
-    PlainBooleanDecoder, PlainPrimitiveDecoder, PrimitiveConverter, RleBooleanDecoder,
-    RleDictCodesDecoder, RleDictVarcharSliceDecoder, RleDictionaryDecoder,
+    BaseVarDictDecoder, ByteStreamSplitDecoder, ConvertablePrimitiveDictDecoder,
+    DeltaBinaryPackedDecoder, DeltaLAVarcharSliceDecoder, FixedDictDecoder,
+    FloatToIntRangeCheckConverter, PlainBooleanDecoder, PlainPrimitiveDecoder, PrimitiveConverter,
+    RleBooleanDecoder, RleDictCodesDecoder, RleDictVarcharSliceDecoder, RleDictionaryDecoder,
     RleLocalIsGlobalSymbolDictDecoder, F32_MAX_SAFE_FOR_I32, F32_MAX_SAFE_FOR_I64,
     F64_MAX_SAFE_FOR_I64,
 };
@@ -836,6 +836,18 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             )?;
             Ok(true)
         }
+        (Encoding::DeltaBinaryPacked, _, ColumnTypeTag::Decimal8) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut DeltaBinaryPackedDecoder::<i8, i32>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::DECIMAL8,
+                )?,
+            )?;
+            Ok(true)
+        }
         (
             Encoding::RleDictionary | Encoding::PlainDictionary,
             Some(dict_page),
@@ -950,6 +962,18 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                     values_buffer,
                     bufs,
                     nulls::GEOHASH_SHORT,
+                )?,
+            )?;
+            Ok(true)
+        }
+        (Encoding::DeltaBinaryPacked, _, ColumnTypeTag::Decimal16) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut DeltaBinaryPackedDecoder::<i16, i32>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::DECIMAL16,
                 )?,
             )?;
             Ok(true)
@@ -1082,6 +1106,18 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             )?;
             Ok(true)
         }
+        (Encoding::DeltaBinaryPacked, _, ColumnTypeTag::Decimal32) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut DeltaBinaryPackedDecoder::<i32, i32>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::DECIMAL32,
+                )?,
+            )?;
+            Ok(true)
+        }
         (
             Encoding::RleDictionary | Encoding::PlainDictionary,
             Some(dict_page),
@@ -1184,6 +1220,36 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             )?;
             Ok(true)
         }
+        (Encoding::DeltaBinaryPacked, _, ColumnTypeTag::Date)
+            if matches!(logical_type, Some(PrimitiveLogicalType::Date))
+                || matches!(converted_type, Some(PrimitiveConvertedType::Date)) =>
+        {
+            // Parquet-native DATE column encoded with DELTA_BINARY_PACKED: Int32 days -> millis.
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut DeltaBinaryPackedDecoder::<i64, i32, DayToMillisConverter>::try_new_with(
+                    values_buffer,
+                    bufs,
+                    nulls::TIMESTAMP,
+                    DayToMillisConverter::new(),
+                )?,
+            )?;
+            Ok(true)
+        }
+        (Encoding::DeltaBinaryPacked, _, ColumnTypeTag::Date) => {
+            // Type conversion (e.g. INT to DATE) with DELTA_BINARY_PACKED: plain i32->i64 widening.
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut DeltaBinaryPackedDecoder::<i64, i32>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::TIMESTAMP,
+                )?,
+            )?;
+            Ok(true)
+        }
         (Encoding::RleDictionary | Encoding::PlainDictionary, Some(_), ColumnTypeTag::Date)
             if matches!(logical_type, Some(PrimitiveLogicalType::Date))
                 || matches!(converted_type, Some(PrimitiveConvertedType::Date)) =>
@@ -1266,6 +1332,19 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                             nulls::DOUBLE,
                             Int32ToDoubleConverter::try_new(scale)?,
                         ),
+                    )?;
+                    Ok(true)
+                }
+                (Encoding::DeltaBinaryPacked, _) => {
+                    decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                        page,
+                        mode,
+                        &mut DeltaBinaryPackedDecoder::<f64, i32, _>::try_new_with(
+                            values_buffer,
+                            bufs,
+                            nulls::DOUBLE,
+                            Int32ToDoubleConverter::try_new(scale)?,
+                        )?,
                     )?;
                     Ok(true)
                 }
@@ -2222,6 +2301,16 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             )?;
             Ok(true)
         }
+        (Encoding::ByteStreamSplit, _, ColumnTypeTag::Double) => {
+            clear_aux_buffers(bufs);
+
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::<f64>::try_new(values_buffer, bufs, f64::NAN)?,
+            )?;
+            Ok(true)
+        }
         (
             Encoding::RleDictionary | Encoding::PlainDictionary,
             Some(dict_page),
@@ -2272,6 +2361,19 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                 page,
                 mode,
                 &mut PlainPrimitiveDecoder::<f64, f32>::new(values_buffer, bufs, nulls::FLOAT),
+            )?;
+            Ok(true)
+        }
+        (Encoding::ByteStreamSplit, _, ColumnTypeTag::Float) => {
+            clear_aux_buffers(bufs);
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::<f64, f32>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::FLOAT,
+                )?,
             )?;
             Ok(true)
         }
@@ -2484,6 +2586,82 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             )?;
             Ok(true)
         }
+        (
+            Encoding::ByteStreamSplit,
+            _,
+            ColumnTypeTag::Long | ColumnTypeTag::Date | ColumnTypeTag::Timestamp,
+        ) => {
+            clear_aux_buffers(bufs);
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::try_new_with(
+                    values_buffer,
+                    bufs,
+                    nulls::LONG,
+                    FloatToIntRangeCheckConverter::<f64, i64, true>::new(
+                        nulls::LONG,
+                        F64_MAX_SAFE_FOR_I64,
+                        i64::MIN as f64,
+                    ),
+                )?,
+            )?;
+            Ok(true)
+        }
+        (Encoding::ByteStreamSplit, _, ColumnTypeTag::Int) => {
+            clear_aux_buffers(bufs);
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::try_new_with(
+                    values_buffer,
+                    bufs,
+                    nulls::INT,
+                    FloatToIntRangeCheckConverter::<f64, i32, true>::new(
+                        nulls::INT,
+                        i32::MAX as f64,
+                        i32::MIN as f64,
+                    ),
+                )?,
+            )?;
+            Ok(true)
+        }
+        (Encoding::ByteStreamSplit, _, ColumnTypeTag::Short) => {
+            clear_aux_buffers(bufs);
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::try_new_with(
+                    values_buffer,
+                    bufs,
+                    nulls::SHORT,
+                    FloatToIntRangeCheckConverter::<f64, i16>::new(
+                        nulls::SHORT,
+                        i16::MAX as f64,
+                        i16::MIN as f64,
+                    ),
+                )?,
+            )?;
+            Ok(true)
+        }
+        (Encoding::ByteStreamSplit, _, ColumnTypeTag::Byte | ColumnTypeTag::Boolean) => {
+            clear_aux_buffers(bufs);
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::try_new_with(
+                    values_buffer,
+                    bufs,
+                    nulls::BYTE,
+                    FloatToIntRangeCheckConverter::<f64, i8>::new(
+                        nulls::BYTE,
+                        i8::MAX as f64,
+                        i8::MIN as f64,
+                    ),
+                )?,
+            )?;
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
@@ -2530,6 +2708,14 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             )?;
             Ok(true)
         }
+        (Encoding::ByteStreamSplit, _, PhysicalType::Float, ColumnTypeTag::Float) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::<f32>::try_new(values_buffer, bufs, f32::NAN)?,
+            )?;
+            Ok(true)
+        }
         (Encoding::Plain, _, PhysicalType::Boolean, ColumnTypeTag::Boolean) => {
             let first_row = bufs.data_vec.len();
             decode_page0_top_rows::<_, FILTERED, FILL_NULLS>(
@@ -2558,6 +2744,96 @@ fn decode_other_fixed_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                 page,
                 mode,
                 &mut PlainPrimitiveDecoder::<f32, f64>::new(values_buffer, bufs, nulls::DOUBLE),
+            )?;
+            Ok(true)
+        }
+        (Encoding::ByteStreamSplit, _, PhysicalType::Float, ColumnTypeTag::Double) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::<f32, f64>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::DOUBLE,
+                )?,
+            )?;
+            Ok(true)
+        }
+        (Encoding::ByteStreamSplit, _, PhysicalType::Float, ColumnTypeTag::Int) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::try_new_with(
+                    values_buffer,
+                    bufs,
+                    nulls::INT,
+                    FloatToIntRangeCheckConverter::<f32, i32, true>::new(
+                        nulls::INT,
+                        F32_MAX_SAFE_FOR_I32,
+                        i32::MIN as f32,
+                    ),
+                )?,
+            )?;
+            Ok(true)
+        }
+        (
+            Encoding::ByteStreamSplit,
+            _,
+            PhysicalType::Float,
+            ColumnTypeTag::Long | ColumnTypeTag::Date | ColumnTypeTag::Timestamp,
+        ) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::try_new_with(
+                    values_buffer,
+                    bufs,
+                    nulls::LONG,
+                    FloatToIntRangeCheckConverter::<f32, i64, true>::new(
+                        nulls::LONG,
+                        F32_MAX_SAFE_FOR_I64,
+                        i64::MIN as f32,
+                    ),
+                )?,
+            )?;
+            Ok(true)
+        }
+        (Encoding::ByteStreamSplit, _, PhysicalType::Float, ColumnTypeTag::Short) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::try_new_with(
+                    values_buffer,
+                    bufs,
+                    nulls::SHORT,
+                    FloatToIntRangeCheckConverter::<f32, i16>::new(
+                        nulls::SHORT,
+                        i16::MAX as f32,
+                        i16::MIN as f32,
+                    ),
+                )?,
+            )?;
+            Ok(true)
+        }
+        (
+            Encoding::ByteStreamSplit,
+            _,
+            PhysicalType::Float,
+            ColumnTypeTag::Byte | ColumnTypeTag::Boolean,
+        ) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut ByteStreamSplitDecoder::try_new_with(
+                    values_buffer,
+                    bufs,
+                    nulls::BYTE,
+                    FloatToIntRangeCheckConverter::<f32, i8>::new(
+                        nulls::BYTE,
+                        i8::MAX as f32,
+                        i8::MIN as f32,
+                    ),
+                )?,
             )?;
             Ok(true)
         }
@@ -9338,6 +9614,841 @@ mod tests {
                 format!("{err}").contains("out of ascending page bounds"),
                 "bad={bad:?}, err={err}"
             );
+        }
+    }
+
+    fn make_optional_v1_page(
+        primitive_type: PrimitiveType,
+        encoding: Encoding,
+        def_levels: &[u32],
+        values_bytes: &[u8],
+    ) -> TestDataPage {
+        let mut def_buf = Vec::new();
+        encode_u32(
+            &mut def_buf,
+            def_levels.iter().copied(),
+            def_levels.len(),
+            1,
+        )
+        .unwrap();
+        let mut buffer = Vec::with_capacity(4 + def_buf.len() + values_bytes.len());
+        buffer.extend_from_slice(&(def_buf.len() as u32).to_le_bytes());
+        buffer.extend_from_slice(&def_buf);
+        buffer.extend_from_slice(values_bytes);
+        TestDataPage {
+            header: DataPageHeader::V1(DataPageHeaderV1 {
+                num_values: def_levels.len() as i32,
+                encoding: encoding.into(),
+                definition_level_encoding: Encoding::Rle.into(),
+                repetition_level_encoding: Encoding::Rle.into(),
+                statistics: None,
+            }),
+            descriptor: Descriptor { primitive_type, max_def_level: 1, max_rep_level: 0 },
+            buffer,
+        }
+    }
+
+    fn encode_bss_bytes<const W: usize>(values: &[[u8; W]]) -> Vec<u8> {
+        let n = values.len();
+        let mut out = vec![0u8; n * W];
+        for (i, v) in values.iter().enumerate() {
+            for b in 0..W {
+                out[b * n + i] = v[b];
+            }
+        }
+        out
+    }
+
+    fn encode_delta_i64_raw(values: &[i64]) -> Vec<u8> {
+        fn write_uleb(buf: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let mut byte = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                buf.push(byte);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn write_zigzag(buf: &mut Vec<u8>, v: i64) {
+            write_uleb(buf, ((v << 1) ^ (v >> 63)) as u64);
+        }
+        let block_size = 128usize;
+        let miniblocks = 4usize;
+        let mb_size = block_size / miniblocks;
+        let mut buf = Vec::new();
+        write_uleb(&mut buf, block_size as u64);
+        write_uleb(&mut buf, miniblocks as u64);
+        write_uleb(&mut buf, values.len() as u64);
+        if values.is_empty() {
+            write_zigzag(&mut buf, 0);
+            return buf;
+        }
+        write_zigzag(&mut buf, values[0]);
+        if values.len() <= 1 {
+            return buf;
+        }
+        let deltas: Vec<i64> = values.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect();
+        for chunk in deltas.chunks(block_size) {
+            let min_delta = *chunk.iter().min().unwrap();
+            write_zigzag(&mut buf, min_delta);
+            let mut rel: Vec<u64> = chunk
+                .iter()
+                .map(|&d| d.wrapping_sub(min_delta) as u64)
+                .collect();
+            rel.resize(block_size, 0);
+            let mut bws = [0u8; 4];
+            for (mb, bw_slot) in bws.iter_mut().enumerate() {
+                let max_v = *rel[mb * mb_size..(mb + 1) * mb_size].iter().max().unwrap();
+                *bw_slot = if max_v == 0 {
+                    0
+                } else {
+                    (64 - max_v.leading_zeros()) as u8
+                };
+            }
+            buf.extend_from_slice(&bws);
+            for (mb, &bw) in bws.iter().enumerate() {
+                if bw == 0 {
+                    continue;
+                }
+                let bw_usize = bw as usize;
+                let total_bits = mb_size * bw_usize;
+                let mut packed = vec![0u8; total_bits.div_ceil(8)];
+                let mut bit_pos = 0usize;
+                for &v in &rel[mb * mb_size..(mb + 1) * mb_size] {
+                    for b in 0..bw_usize {
+                        if (v >> b) & 1 != 0 {
+                            packed[bit_pos / 8] |= 1 << (bit_pos % 8);
+                        }
+                        bit_pos += 1;
+                    }
+                }
+                buf.extend_from_slice(&packed);
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn test_decode_byte_stream_split_end_to_end() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let make_prim = |phys: PhysicalType| PrimitiveType {
+            field_info: FieldInfo {
+                name: "bss_col".to_string(),
+                repetition: Repetition::Optional,
+                id: None,
+            },
+            logical_type: None,
+            converted_type: None,
+            physical_type: phys,
+        };
+
+        // 1. FLOAT with NULLs, specials (-0.0, NaN, +/-Inf, MIN_POSITIVE, MAX), multi-page,
+        //    target conversions (Float, Double, Int), and filtered push_sparse (fill/no-fill).
+        let f32_page1_opts: Vec<Option<f32>> = vec![
+            Some(0.0),
+            None,
+            Some(-0.0),
+            Some(f32::INFINITY),
+            Some(f32::NEG_INFINITY),
+            Some(f32::NAN),
+            Some(f32::MIN_POSITIVE),
+            Some(42.75),
+            None,
+            Some(-100.25),
+            Some(f32::MAX),
+            Some(1e20),
+        ];
+        let f32_page2_opts: Vec<Option<f32>> = (0..20)
+            .map(|i| (i % 4 != 0).then_some(i as f32 * 1.5 - 10.0))
+            .collect();
+        let make_f32_page = |opts: &[Option<f32>]| {
+            let defs: Vec<u32> = opts.iter().map(|v| u32::from(v.is_some())).collect();
+            let raw: Vec<[u8; 4]> = opts
+                .iter()
+                .filter_map(|&v| v.map(f32::to_le_bytes))
+                .collect();
+            make_optional_v1_page(
+                make_prim(PhysicalType::Float),
+                Encoding::ByteStreamSplit,
+                &defs,
+                &encode_bss_bytes(&raw),
+            )
+        };
+        let p1 = make_f32_page(&f32_page1_opts);
+        let p2 = make_f32_page(&f32_page2_opts);
+
+        // Multi-page FLOAT -> Float identity
+        {
+            let mut bufs = ColumnChunkBuffers::new(allocator.clone());
+            let col = QdbMetaCol {
+                column_type: ColumnTypeTag::Float.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            decode_page(
+                &p1.as_page(),
+                None,
+                &mut bufs,
+                col,
+                0,
+                f32_page1_opts.len(),
+                None,
+            )
+            .unwrap();
+            decode_page(
+                &p2.as_page(),
+                None,
+                &mut bufs,
+                col,
+                0,
+                f32_page2_opts.len(),
+                None,
+            )
+            .unwrap();
+            let got: Vec<f32> = bufs
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            let expected: Vec<Option<f32>> = f32_page1_opts
+                .iter()
+                .chain(f32_page2_opts.iter())
+                .copied()
+                .collect();
+            assert_eq!(got.len(), expected.len());
+            for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                match e {
+                    None => assert!(g.is_nan(), "f32 multi-page null at {i}"),
+                    Some(v) if v.is_nan() => assert!(g.is_nan(), "f32 multi-page NaN at {i}"),
+                    Some(v) => assert_eq!(g.to_bits(), v.to_bits(), "f32 multi-page row {i}"),
+                }
+            }
+        }
+
+        // FLOAT -> Double & FLOAT -> Int conversions (unfiltered + filtered push_sparse)
+        {
+            let mut bufs = ColumnChunkBuffers::new(allocator.clone());
+            let col_dbl = QdbMetaCol {
+                column_type: ColumnTypeTag::Double.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            decode_page(
+                &p1.as_page(),
+                None,
+                &mut bufs,
+                col_dbl,
+                0,
+                f32_page1_opts.len(),
+                None,
+            )
+            .unwrap();
+            let got: Vec<f64> = bufs
+                .data_vec
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect();
+            for (i, (&g, &e)) in got.iter().zip(f32_page1_opts.iter()).enumerate() {
+                match e {
+                    None => assert!(g.is_nan(), "f32->f64 null at {i}"),
+                    Some(v) if v.is_nan() => assert!(g.is_nan(), "f32->f64 NaN at {i}"),
+                    Some(v) => assert_eq!(g.to_bits(), (v as f64).to_bits(), "f32->f64 row {i}"),
+                }
+            }
+
+            let mut bufs_int = ColumnChunkBuffers::new(allocator.clone());
+            let col_int = QdbMetaCol {
+                column_type: ColumnTypeTag::Int.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            decode_page(
+                &p1.as_page(),
+                None,
+                &mut bufs_int,
+                col_int,
+                0,
+                f32_page1_opts.len(),
+                None,
+            )
+            .unwrap();
+            let got_int: Vec<i32> = bufs_int
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect();
+            assert_eq!(
+                got_int,
+                vec![
+                    0,
+                    i32::MIN,
+                    0,
+                    i32::MIN,
+                    i32::MIN,
+                    i32::MIN,
+                    0,
+                    42,
+                    i32::MIN,
+                    -100,
+                    i32::MIN,
+                    i32::MIN,
+                ]
+            );
+
+            // Filtered decode_page_filtered::<false> and <true> (push_sparse path)
+            let filter = [0i64, 1, 2, 7, 9, 10];
+            let mut bufs_nf = ColumnChunkBuffers::new(allocator.clone());
+            let col_flt = QdbMetaCol {
+                column_type: ColumnTypeTag::Float.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            decode_page_filtered::<false>(
+                &p1.as_page(),
+                None,
+                &mut bufs_nf,
+                col_flt,
+                0,
+                f32_page1_opts.len(),
+                0,
+                0,
+                f32_page1_opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let got_nf: Vec<f32> = bufs_nf
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            assert_eq!(got_nf.len(), filter.len());
+            for (slot, &row) in filter.iter().enumerate() {
+                match f32_page1_opts[row as usize] {
+                    None => assert!(got_nf[slot].is_nan()),
+                    Some(v) => assert_eq!(got_nf[slot].to_bits(), v.to_bits()),
+                }
+            }
+
+            let mut bufs_fn = ColumnChunkBuffers::new(allocator.clone());
+            decode_page_filtered::<true>(
+                &p1.as_page(),
+                None,
+                &mut bufs_fn,
+                col_flt,
+                0,
+                f32_page1_opts.len(),
+                0,
+                0,
+                f32_page1_opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let got_fn: Vec<f32> = bufs_fn
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            assert_eq!(got_fn.len(), f32_page1_opts.len());
+            for (row, &g) in got_fn.iter().enumerate() {
+                if filter.contains(&(row as i64)) {
+                    match f32_page1_opts[row] {
+                        None => assert!(g.is_nan()),
+                        Some(v) => assert_eq!(g.to_bits(), v.to_bits()),
+                    }
+                } else {
+                    assert!(g.is_nan(), "unfiltered row {row} must be NaN");
+                }
+            }
+        }
+
+        // 2. DOUBLE -> Double, Float, Long with NULLs and filtered decode_page_filtered.
+        let f64_opts: Vec<Option<f64>> = vec![
+            Some(-0.0),
+            None,
+            Some(f64::MIN_POSITIVE),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::NAN),
+            Some(123_456_789.5),
+            Some(-987_654_321.25),
+            None,
+            Some(1e30),
+        ];
+        let defs: Vec<u32> = f64_opts.iter().map(|v| u32::from(v.is_some())).collect();
+        let raw64: Vec<[u8; 8]> = f64_opts
+            .iter()
+            .filter_map(|&v| v.map(f64::to_le_bytes))
+            .collect();
+        let p64 = make_optional_v1_page(
+            make_prim(PhysicalType::Double),
+            Encoding::ByteStreamSplit,
+            &defs,
+            &encode_bss_bytes(&raw64),
+        );
+        for tag in [
+            ColumnTypeTag::Double,
+            ColumnTypeTag::Float,
+            ColumnTypeTag::Long,
+        ] {
+            let mut bufs = ColumnChunkBuffers::new(allocator.clone());
+            let col = QdbMetaCol {
+                column_type: tag.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            decode_page(
+                &p64.as_page(),
+                None,
+                &mut bufs,
+                col,
+                0,
+                f64_opts.len(),
+                None,
+            )
+            .unwrap();
+            match tag {
+                ColumnTypeTag::Double => {
+                    let got: Vec<f64> = bufs
+                        .data_vec
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&c| f64::from_le_bytes(c))
+                        .collect();
+                    for (i, (&g, &e)) in got.iter().zip(f64_opts.iter()).enumerate() {
+                        match e {
+                            None => assert!(g.is_nan(), "f64 null at {i}"),
+                            Some(v) if v.is_nan() => assert!(g.is_nan(), "f64 NaN at {i}"),
+                            Some(v) => assert_eq!(g.to_bits(), v.to_bits(), "f64 row {i}"),
+                        }
+                    }
+                }
+                ColumnTypeTag::Float => {
+                    let got: Vec<f32> = bufs
+                        .data_vec
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect();
+                    assert_eq!(got.len(), f64_opts.len());
+                    assert_eq!(got[0].to_bits(), (-0.0f32).to_bits());
+                    assert!(got[1].is_nan());
+                    assert!(got[3].is_infinite() && got[3].is_sign_positive());
+                    assert!(got[4].is_infinite() && got[4].is_sign_negative());
+                    assert!(got[5].is_nan());
+                }
+                ColumnTypeTag::Long => {
+                    let got: Vec<i64> = bufs
+                        .data_vec
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&c| i64::from_le_bytes(c))
+                        .collect();
+                    assert_eq!(
+                        got,
+                        vec![
+                            0,
+                            i64::MIN,
+                            0,
+                            i64::MIN,
+                            i64::MIN,
+                            i64::MIN,
+                            123_456_789,
+                            -987_654_321,
+                            i64::MIN,
+                            i64::MIN,
+                        ]
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+        // Filtered DOUBLE
+        let mut bufs_f64 = ColumnChunkBuffers::new(allocator);
+        let col_d = QdbMetaCol {
+            column_type: ColumnTypeTag::Double.into_type(),
+            column_top: 0,
+            format: None,
+            ascii: None,
+            id: None,
+        };
+        let filter64 = [0i64, 1, 6, 7, 8];
+        decode_page_filtered::<false>(
+            &p64.as_page(),
+            None,
+            &mut bufs_f64,
+            col_d,
+            0,
+            f64_opts.len(),
+            0,
+            0,
+            f64_opts.len(),
+            &filter64,
+            None,
+        )
+        .unwrap();
+        let got_f64: Vec<f64> = bufs_f64
+            .data_vec
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| f64::from_le_bytes(c))
+            .collect();
+        assert_eq!(got_f64[0].to_bits(), (-0.0f64).to_bits());
+        assert!(got_f64[1].is_nan());
+        assert_eq!(got_f64[2], 123_456_789.5);
+        assert_eq!(got_f64[3], -987_654_321.25);
+        assert!(got_f64[4].is_nan());
+    }
+
+    #[test]
+    fn test_decode_delta_binary_packed_v2_date_decimal_and_wrapping_int32() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        // 1. DATE (pre-1970 negative days, epoch, positive days, NULLs), unfiltered & filtered.
+        {
+            let days_opts: Vec<Option<i32>> = vec![
+                Some(-719_162), // 0001-01-01
+                None,
+                Some(-365), // 1969-01-01
+                Some(-1),   // 1969-12-31
+                Some(0),    // 1970-01-01
+                Some(1),
+                None,
+                Some(20_000),
+            ];
+            let defs: Vec<u32> = days_opts.iter().map(|v| u32::from(v.is_some())).collect();
+            let non_null: Vec<i64> = days_opts.iter().filter_map(|&v| v.map(i64::from)).collect();
+            let page = make_optional_v1_page(
+                make_date_type(),
+                Encoding::DeltaBinaryPacked,
+                &defs,
+                &encode_delta_i64_raw(&non_null),
+            );
+            let col = QdbMetaCol {
+                column_type: ColumnTypeTag::Date.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+
+            let mut bufs = ColumnChunkBuffers::new(allocator.clone());
+            decode_page(
+                &page.as_page(),
+                None,
+                &mut bufs,
+                col,
+                0,
+                days_opts.len(),
+                None,
+            )
+            .unwrap();
+            let expected: Vec<u8> = days_opts
+                .iter()
+                .flat_map(|&d| match d {
+                    Some(v) => ((v as i64) * MILLIS_PER_DAY).to_le_bytes(),
+                    None => DATE_NULL,
+                })
+                .collect();
+            assert_eq!(bufs.data_vec.as_slice(), expected.as_slice());
+
+            let filter = [0i64, 1, 3, 4, 7];
+            let mut bufs_f = ColumnChunkBuffers::new(allocator.clone());
+            decode_page_filtered::<false>(
+                &page.as_page(),
+                None,
+                &mut bufs_f,
+                col,
+                0,
+                days_opts.len(),
+                0,
+                0,
+                days_opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let expected_f: Vec<u8> = filter
+                .iter()
+                .flat_map(|&r| match days_opts[r as usize] {
+                    Some(v) => ((v as i64) * MILLIS_PER_DAY).to_le_bytes(),
+                    None => DATE_NULL,
+                })
+                .collect();
+            assert_eq!(bufs_f.data_vec.as_slice(), expected_f.as_slice());
+
+            let mut bufs_fn = ColumnChunkBuffers::new(allocator.clone());
+            decode_page_filtered::<true>(
+                &page.as_page(),
+                None,
+                &mut bufs_fn,
+                col,
+                0,
+                days_opts.len(),
+                0,
+                0,
+                days_opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let expected_fn: Vec<u8> = days_opts
+                .iter()
+                .enumerate()
+                .flat_map(|(r, &d)| {
+                    if filter.contains(&(r as i64)) {
+                        match d {
+                            Some(v) => ((v as i64) * MILLIS_PER_DAY).to_le_bytes(),
+                            None => DATE_NULL,
+                        }
+                    } else {
+                        DATE_NULL
+                    }
+                })
+                .collect();
+            assert_eq!(bufs_fn.data_vec.as_slice(), expected_fn.as_slice());
+        }
+
+        // 2. DECIMAL8 / DECIMAL16 / DECIMAL32 stored as INT32 DELTA_BINARY_PACKED, + INT32->DOUBLE with scale.
+        {
+            let vals_opts: Vec<Option<i32>> =
+                vec![Some(-50), None, Some(0), Some(25), Some(99), None, Some(-1)];
+            let defs: Vec<u32> = vals_opts.iter().map(|v| u32::from(v.is_some())).collect();
+            let non_null: Vec<i64> = vals_opts.iter().filter_map(|&v| v.map(i64::from)).collect();
+            let dec_prim = PrimitiveType {
+                field_info: FieldInfo {
+                    name: "dec_i32".to_string(),
+                    repetition: Repetition::Optional,
+                    id: None,
+                },
+                logical_type: Some(PrimitiveLogicalType::Decimal(9, 2)),
+                converted_type: None,
+                physical_type: PhysicalType::Int32,
+            };
+            let page = make_optional_v1_page(
+                dec_prim,
+                Encoding::DeltaBinaryPacked,
+                &defs,
+                &encode_delta_i64_raw(&non_null),
+            );
+            let filter = [0i64, 1, 3, 6];
+
+            for (tag, width, null_bytes) in [
+                (ColumnTypeTag::Decimal8, 1usize, DECIMAL8_NULL.as_slice()),
+                (ColumnTypeTag::Decimal16, 2usize, DECIMAL16_NULL.as_slice()),
+                (ColumnTypeTag::Decimal32, 4usize, DECIMAL32_NULL.as_slice()),
+            ] {
+                let col = QdbMetaCol {
+                    column_type: ColumnType::new(tag, 0),
+                    column_top: 0,
+                    format: None,
+                    ascii: None,
+                    id: None,
+                };
+                let mut bufs = ColumnChunkBuffers::new(allocator.clone());
+                decode_page(
+                    &page.as_page(),
+                    None,
+                    &mut bufs,
+                    col,
+                    0,
+                    vals_opts.len(),
+                    None,
+                )
+                .unwrap();
+                let mut exp = Vec::new();
+                for &v in &vals_opts {
+                    match v {
+                        Some(x) => exp.extend_from_slice(&x.to_le_bytes()[..width]),
+                        None => exp.extend_from_slice(&null_bytes[..width]),
+                    }
+                }
+                assert_eq!(bufs.data_vec.as_slice(), exp.as_slice(), "tag={tag:?}");
+
+                let mut bufs_f = ColumnChunkBuffers::new(allocator.clone());
+                decode_page_filtered::<false>(
+                    &page.as_page(),
+                    None,
+                    &mut bufs_f,
+                    col,
+                    0,
+                    vals_opts.len(),
+                    0,
+                    0,
+                    vals_opts.len(),
+                    &filter,
+                    None,
+                )
+                .unwrap();
+                let mut exp_f = Vec::new();
+                for &r in &filter {
+                    match vals_opts[r as usize] {
+                        Some(x) => exp_f.extend_from_slice(&x.to_le_bytes()[..width]),
+                        None => exp_f.extend_from_slice(&null_bytes[..width]),
+                    }
+                }
+                assert_eq!(
+                    bufs_f.data_vec.as_slice(),
+                    exp_f.as_slice(),
+                    "filtered tag={tag:?}"
+                );
+            }
+
+            // INT32 Decimal(9, 2) -> DOUBLE with scale 10^-2 (unfiltered & filtered)
+            let col_dbl = QdbMetaCol {
+                column_type: ColumnTypeTag::Double.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            let mut bufs_d = ColumnChunkBuffers::new(allocator.clone());
+            decode_page(
+                &page.as_page(),
+                None,
+                &mut bufs_d,
+                col_dbl,
+                0,
+                vals_opts.len(),
+                None,
+            )
+            .unwrap();
+            let got_d: Vec<f64> = bufs_d
+                .data_vec
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect();
+            for (i, (&g, &e)) in got_d.iter().zip(vals_opts.iter()).enumerate() {
+                match e {
+                    Some(v) => assert!((g - (v as f64) / 100.0).abs() < 1e-12, "row {i}: {g}"),
+                    None => assert!(g.is_nan(), "expected NaN at row {i}"),
+                }
+            }
+        }
+
+        // 3. DuckDB Parquet v2 33-bit wrapping INT32 deltas (with NULLs, unfiltered & filtered).
+        {
+            let wrap_opts: Vec<Option<i32>> = vec![
+                Some(i32::MAX),
+                None,
+                Some(i32::MIN + 1), // delta = -4_294_967_294 (33-bit signed!)
+                Some(i32::MAX - 3), // delta = +4_294_967_291 (33-bit signed!)
+                Some(i32::MIN + 7),
+                Some(0),
+                None,
+                Some(i32::MAX),
+                Some(i32::MIN + 1),
+            ];
+            let defs: Vec<u32> = wrap_opts.iter().map(|v| u32::from(v.is_some())).collect();
+            // Encode exact 64-bit deltas (requiring 33-bit relative deltas, just like DuckDB v2).
+            let non_null_i64: Vec<i64> =
+                wrap_opts.iter().filter_map(|&v| v.map(i64::from)).collect();
+            let int32_opt = PrimitiveType {
+                field_info: FieldInfo {
+                    name: "wrap_i32".to_string(),
+                    repetition: Repetition::Optional,
+                    id: None,
+                },
+                logical_type: None,
+                converted_type: None,
+                physical_type: PhysicalType::Int32,
+            };
+            let page = make_optional_v1_page(
+                int32_opt,
+                Encoding::DeltaBinaryPacked,
+                &defs,
+                &encode_delta_i64_raw(&non_null_i64),
+            );
+            let col = QdbMetaCol {
+                column_type: ColumnTypeTag::Int.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            };
+            let mut bufs = ColumnChunkBuffers::new(allocator.clone());
+            decode_page(
+                &page.as_page(),
+                None,
+                &mut bufs,
+                col,
+                0,
+                wrap_opts.len(),
+                None,
+            )
+            .unwrap();
+            let got: Vec<i32> = bufs
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect();
+            let exp: Vec<i32> = wrap_opts.iter().map(|v| v.unwrap_or(i32::MIN)).collect();
+            assert_eq!(got, exp);
+
+            let filter = [0i64, 1, 2, 3, 7, 8];
+            let mut bufs_f = ColumnChunkBuffers::new(allocator);
+            decode_page_filtered::<false>(
+                &page.as_page(),
+                None,
+                &mut bufs_f,
+                col,
+                0,
+                wrap_opts.len(),
+                0,
+                0,
+                wrap_opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let got_f: Vec<i32> = bufs_f
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect();
+            let exp_f: Vec<i32> = filter
+                .iter()
+                .map(|&r| wrap_opts[r as usize].unwrap_or(i32::MIN))
+                .collect();
+            assert_eq!(got_f, exp_f);
         }
     }
 }

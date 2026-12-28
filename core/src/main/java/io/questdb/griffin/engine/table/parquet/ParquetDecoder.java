@@ -126,6 +126,26 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     }
 
     /**
+     * Decodes the specified row range like
+     * {@link #decodeRowGroup(RowGroupBuffers, DirectIntList, int, int, int, ParquetDecodeProgress, boolean)},
+     * optionally permitting unaligned borrowed fixed-width PLAIN slices when {@code allowUnalignedBorrowedData}
+     * is true. Callers MUST set {@code allowUnalignedBorrowedData} only when every downstream consumer handles
+     * unaligned pointers safely.
+     */
+    default void decodeRowGroup(
+            RowGroupBuffers buffers,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            boolean allowUnalignedBorrowedData
+    ) {
+        decodeRowGroup(buffers, columns, rowGroup, rowLo, rowHi, progress, allowBorrowedData);
+    }
+
+    /**
      * The bytes of the decompressed pages that a decode of rows {@code [rowLo, rowHi)} of the columns through
      * {@code progress} would hold, which a reader reserves before the decode: the decode, as
      * {@link #decodeRowGroup(RowGroupBuffers, DirectIntList, int, int, int, ParquetDecodeProgress)} or a decode of rows a

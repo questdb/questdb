@@ -220,9 +220,12 @@ fn length_varchar(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()
         |views| {
             let heads = heads(views);
             let sizes = lengths(heads).cast::<i64>();
-            // NULL and the empty text have nothing to count
-            let is_known = is_null(heads) | sizes.simd_eq(splat(0));
-            if (is_known | is_ascii(heads)).all() {
+            // NULL, empty, flagged ASCII, and <= 4-byte views whose inline prefix is ASCII need no scan.
+            let is_short_ascii = sizes.simd_le(splat(4))
+                & (heads & splat(0x8080_8080_0000_0000u64)).simd_eq(splat(0));
+            let is_known =
+                is_null(heads) | sizes.simd_eq(splat(0)) | is_ascii(heads) | is_short_ascii;
+            if is_known.all() {
                 return is_null(heads).select(splat(NULL_LEN), sizes);
             }
             let mut out = [NULL_LEN; LANES];

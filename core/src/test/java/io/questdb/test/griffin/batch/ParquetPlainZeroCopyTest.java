@@ -39,6 +39,8 @@ import io.questdb.cairo.sql.ParquetFrameBuffers;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cutlass.parquet.CopyExportRequestJob;
+import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
@@ -65,10 +67,12 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.io.File;
 import java.util.Arrays;
 import java.util.Collection;
 
@@ -95,10 +99,20 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
         });
     }
 
+    @BeforeClass
+    public static void setUpStatic() throws Exception {
+        exportRoot = TestUtils.unchecked(() -> temp.newFolder("zc_export").getAbsolutePath());
+        inputRoot = exportRoot;
+        staticOverrides.setProperty(PropertyKey.CAIRO_SQL_COPY_ROOT, exportRoot);
+        staticOverrides.setProperty(PropertyKey.CAIRO_SQL_COPY_EXPORT_ROOT, exportRoot);
+        AbstractCairoTest.setUpStatic();
+    }
+
     @Override
     @Before
     public void setUp() {
         super.setUp();
+        node1.setProperty(PropertyKey.CAIRO_SQL_COPY_EXPORT_ROOT, exportRoot);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
@@ -1142,6 +1156,161 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
                     Assert.assertFalse("0-col decodeRowFiltered must clear mmap_referenced", pfb.isMmapReferenced());
                     Assert.assertEquals("0-col decodeRowFiltered must clear rowBytes", 0L, pfb.getRowBytes());
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testMisalignedPlainParquetExportTimeJoinsLegacyAndBatch() throws Exception {
+        // Ensure a 1 MB data page so each column fits in one uncompressed PLAIN page; leading
+        // odd-length 1-byte columns force misaligned 4-byte / 8-byte PLAIN page offsets mod 8.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 1_048_576);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE zc_misaligned (
+                        b0 BYTE PARQUET(PLAIN, UNCOMPRESSED),
+                        flag BOOLEAN PARQUET(PLAIN, UNCOMPRESSED),
+                        k INT PARQUET(PLAIN, UNCOMPRESSED),
+                        l0 LONG PARQUET(PLAIN, UNCOMPRESSED),
+                        d0 DOUBLE PARQUET(PLAIN, UNCOMPRESSED),
+                        dec64 DECIMAL(18,3) PARQUET(PLAIN, UNCOMPRESSED),
+                        ts TIMESTAMP PARQUET(PLAIN, UNCOMPRESSED)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+            execute("""
+                    INSERT INTO zc_misaligned
+                    SELECT
+                        (x % 7)::BYTE,
+                        (x % 2 = 0),
+                        (x * 3 - 500)::INT,
+                        (x * 101L - 999L),
+                        x * 1.25,
+                        cast((x * 2.5) as DECIMAL(18,3)),
+                        ('2024-05-01'::TIMESTAMP + x * 10_000L)
+                    FROM long_sequence(513)""");
+            execute("INSERT INTO zc_misaligned (b0, flag, k, l0, d0, dec64, ts) VALUES (1, true, 1, 10, 1.5, cast(2.5 as DECIMAL(18,3)), '2024-05-02T00:00:00.000000Z')");
+            execute("ALTER TABLE zc_misaligned CONVERT PARTITION TO PARQUET LIST '2024-05-01'");
+
+            // Second Parquet-partitioned table for ASOF / LT / WINDOW / HORIZON time joins.
+            execute("""
+                    CREATE TABLE zc_misaligned_rhs (
+                        b0 BYTE PARQUET(PLAIN, UNCOMPRESSED),
+                        rhs_val DOUBLE PARQUET(PLAIN, UNCOMPRESSED),
+                        rhs_cnt LONG PARQUET(PLAIN, UNCOMPRESSED),
+                        ts TIMESTAMP PARQUET(PLAIN, UNCOMPRESSED)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+            execute("""
+                    INSERT INTO zc_misaligned_rhs
+                    SELECT
+                        (x % 7)::BYTE,
+                        x * 0.75,
+                        x * 11L,
+                        ('2024-05-01'::TIMESTAMP + x * 10_000L - 3_000L)
+                    FROM long_sequence(515)""");
+            execute("INSERT INTO zc_misaligned_rhs (b0, rhs_val, rhs_cnt, ts) VALUES (1, 9.5, 77, '2024-05-02T00:00:00.000000Z')");
+            execute("ALTER TABLE zc_misaligned_rhs CONVERT PARTITION TO PARQUET LIST '2024-05-01'");
+
+            // Verify at least one fixed-width PLAIN column is misaligned mod 8 on disk:
+            // default 7-arg decodeRowGroup(..., true) copies to an aligned address, whereas
+            // explicit 8-arg decodeRowGroup(..., true, true) borrows the unaligned mmap slice.
+            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                if ("mmap".equals(readMode)) {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    try (
+                            RecordCursorFactory factory = select("SELECT * FROM zc_misaligned WHERE ts IN '2024-05-01'");
+                            PageFrameCursor pfc = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                            DirectIntList cols = new DirectIntList(2, MemoryTag.NATIVE_DEFAULT);
+                            RowGroupBuffers alignedBufs = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER)
+                    ) {
+                        final PageFrame frame = pfc.next();
+                        Assert.assertNotNull(frame);
+                        final ParquetPartitionDecoder decoder = (ParquetPartitionDecoder) frame.getParquetDecoder();
+                        Assert.assertNotNull(decoder);
+                        int unalignedBorrowedCols = 0;
+                        for (int c = 2; c < decoder.getColumnCount(); c++) {
+                            final int colType = decoder.getColumnType(c);
+                            final int align = Math.min(ColumnType.sizeOf(colType), 8);
+                            cols.clear();
+                            cols.add(c);
+                            cols.add(colType);
+
+                            decoder.decodeRowGroup(alignedBufs, cols, 0, 0, 513, null, true);
+                            Assert.assertEquals(
+                                    "aligned-only borrow must always yield an aligned pointer col=" + c,
+                                    0L,
+                                    alignedBufs.getChunkDataPtr(0) % align
+                            );
+
+                            try (RowGroupBuffers freshUnaligned = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER)) {
+                                decoder.decodeRowGroup(freshUnaligned, cols, 0, 0, 513, null, true, true);
+                                if (freshUnaligned.isMmapReferenced()) {
+                                    Assert.assertEquals(0L, freshUnaligned.getRetainedCapacity(false));
+                                    if (freshUnaligned.getChunkDataPtr(0) % align != 0L) {
+                                        Assert.assertFalse("aligned-only borrow must not borrow misaligned col=" + c, alignedBufs.isMmapReferenced());
+                                        unalignedBorrowedCols++;
+                                    }
+                                }
+                            }
+                        }
+                        Assert.assertTrue("expected at least one misaligned PLAIN column in zc_misaligned", unalignedBorrowedCols > 0);
+                    }
+                }
+
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    // (a) COPY ... TO ... WITH FORMAT PARQUET under BATCH (ParquetExportMode.BATCH_COLUMNS ->
+                    //     HybridColumnMaterializer) must fall back cleanly on unaligned borrowed pages without UB.
+                    final String exportSelect = "SELECT b0, flag, k, l0, d0, dec64, ts FROM zc_misaligned";
+                    final String exportName = "misaligned_batch_" + readMode + "_" + isDirect;
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = select(exportSelect)) {
+                        Assert.assertEquals(
+                                ParquetExportMode.BATCH_COLUMNS,
+                                ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext)
+                        );
+                    }
+                    try (
+                            CopyExportRequestJob job = new CopyExportRequestJob(engine);
+                            RecordCursorFactory factory = select("COPY (" + exportSelect + ") TO '" + exportName + "' WITH FORMAT PARQUET")
+                    ) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                        }
+                        Assert.assertTrue(job.run());
+                        drainWalQueue();
+                    }
+                    final String readExported = "read_parquet('" + exportRoot + File.separator + exportName + ".parquet')";
+                    assertMatchesLegacy(compiler, sqlExecutionContext, "SELECT count(), sum(k), sum(l0), avg(d0) FROM " + readExported);
+                    assertMatchesLegacy(compiler, sqlExecutionContext, "SELECT * FROM " + readExported);
+
+                    // (b) Native time joins (ASOF, LT, WINDOW, HORIZON) over misaligned Parquet TIMESTAMP pages.
+                    assertMatchesLegacy(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT l.ts, l.k, l.d0, r.rhs_val FROM zc_misaligned l ASOF JOIN zc_misaligned_rhs r ON (b0)"
+                    );
+                    assertMatchesLegacy(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT l.ts, l.k, l.d0, r.rhs_val FROM zc_misaligned l LT JOIN zc_misaligned_rhs r ON (b0)"
+                    );
+                    assertMatchesLegacy(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT l.ts, l.k, sum(r.rhs_val) s FROM zc_misaligned l WINDOW JOIN zc_misaligned_rhs r ON (l.b0 = r.b0) RANGE BETWEEN 1 second PRECEDING AND CURRENT ROW"
+                    );
+                    assertMatchesLegacy(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT l.ts, h.offset, sum(r.rhs_val) s FROM zc_misaligned l HORIZON JOIN zc_misaligned_rhs r ON (l.b0 = r.b0) RANGE FROM -1s TO 1s STEP 1s AS h GROUP BY l.ts, h.offset ORDER BY l.ts, h.offset LIMIT 50"
+                    );
+
+                    // (c) & (d) Legacy vectorized aggregations (PageFrameMemoryPool) vs BATCH aggregations
+                    //     on both the Parquet table and read_parquet().
+                    assertMatchesLegacy(compiler, sqlExecutionContext, "SELECT sum(l0), avg(d0), min(k), max(l0), count() FROM zc_misaligned");
+                    assertMatchesLegacy(compiler, sqlExecutionContext, "SELECT b0, count(), sum(l0), avg(d0) FROM zc_misaligned GROUP BY b0 ORDER BY b0");
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prevEngine);
             }
         });
     }

@@ -52,7 +52,7 @@ where
 {
     const IDENTITY: bool = true;
 
-    #[inline]
+    #[inline(always)]
     fn convert(&self, input: A) -> B {
         input.as_()
     }
@@ -121,7 +121,7 @@ where
     F: PartialOrd + Copy + AsPrimitive<I>,
     I: 'static + Copy,
 {
-    #[inline]
+    #[inline(always)]
     fn convert(&self, input: F) -> I {
         // NaN fails both comparisons (PartialOrd), so falls through to null_value.
         let in_lower = if LOWER_STRICT {
@@ -167,7 +167,7 @@ pub mod int32 {
     }
 
     impl Converter<i32, f64> for Int32ToDoubleConverter {
-        #[inline]
+        #[inline(always)]
         fn convert(&self, input: i32) -> f64 {
             (input as f64) / self.ratio
         }
@@ -178,7 +178,7 @@ pub mod int32 {
     pub struct DayToMillisConverter;
 
     impl Converter<i32, i64> for DayToMillisConverter {
-        #[inline]
+        #[inline(always)]
         fn convert(&self, input: i32) -> i64 {
             DayToMillisConverter::convert(input)
         }
@@ -189,7 +189,7 @@ pub mod int32 {
             Self
         }
 
-        #[inline]
+        #[inline(always)]
         pub fn convert(input: i32) -> i64 {
             (input as i64) * 24 * 60 * 60 * 1000
         }
@@ -219,7 +219,7 @@ pub mod int96 {
     pub struct Int96ToTimestampConverter;
 
     impl Converter<Int96Timestamp, i64> for Int96ToTimestampConverter {
-        #[inline]
+        #[inline(always)]
         fn convert(&self, input: Int96Timestamp) -> i64 {
             Self::convert(input)
         }

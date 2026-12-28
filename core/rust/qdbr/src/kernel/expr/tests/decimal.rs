@@ -2461,7 +2461,7 @@ fn a_decimal_is_compact_where_every_reader_takes_it() {
         let zero = zero(w);
         w.call("LT_DECIMAL", SqlType::BOOLEAN, &[value, zero])
     };
-    let readers: [(Read, bool); 11] = [
+    let readers: [(Read, bool); 12] = [
         (&test, true),
         (
             &|w, value| {
@@ -2524,7 +2524,16 @@ fn a_decimal_is_compact_where_every_reader_takes_it() {
                 let present = w.call("COALESCE", wide, &[value, zero]);
                 test(w, present)
             },
-            false,
+            true,
+        ),
+        (
+            &|w, value| {
+                let cond = w.constant(SqlType::BOOLEAN, &[1]);
+                let zero = zero(w);
+                let chosen = w.call("CASE", wide, &[cond, value, zero]);
+                test(w, chosen)
+            },
+            true,
         ),
     ];
     let tas = TestAllocatorState::new();
@@ -3196,5 +3205,616 @@ fn compact_sum_detects_full_i64_overflow_without_corruption() {
                 }
             }
         }
+    }
+}
+
+/// Tests compact decimal `CASE`, `CHOOSE`, and `COALESCE` (both blended and sparse paths):
+/// stays compact (8-byte `layout::COMPACT`) when all active arms fit in 64 bits (including held
+/// wide constants like `ELSE 0`), retries/widens cleanly on overflow and mixed compact+wide arms,
+/// suppresses fallible arms on inactive rows, preserves non-NULL `-2^63` in wide form, and keeps
+/// multi-piece roots in uniform `layout::FIXED`.
+#[test]
+fn compact_decimal_case_choose_coalesce_and_overflow_retry() {
+    use crate::kernel::expr::state::Options;
+
+    let tas = TestAllocatorState::new();
+    let d64 = decimal(12, 2);
+    let d256 = decimal(MAX_DIGITS, 4);
+
+    let decode_wide = |out: &crate::kernel::expr::output::OutputDesc, row: usize| -> Option<i128> {
+        if out.layout == layout::COMPACT {
+            let held = out.rows as usize;
+            let vals = unsafe { std::slice::from_raw_parts(out.data as *const i64, held) };
+            let v = vals[row % held];
+            if v == i64::MIN {
+                None
+            } else {
+                Some(v as i128)
+            }
+        } else if out.data_size as usize == out.rows as usize * 16 {
+            let [hi, lo] = super::values::<[u64; 2]>(out, out.rows as usize)[row];
+            if hi == i64::MIN as u64 && lo == 0 {
+                None
+            } else {
+                Some(((hi as i128) << 64) | (lo as u128 as i128))
+            }
+        } else {
+            let [hh, hl, lh, ll] = super::values::<[u64; 4]>(out, out.rows as usize)[row];
+            if hh == i64::MIN as u64 && hl == 0 && lh == 0 && ll == 0 {
+                None
+            } else {
+                Some(((lh as i128) << 64) | (ll as u128 as i128))
+            }
+        }
+    };
+
+    // 1. Blended CASE WHEN cond THEN a * b ELSE 0 END (narrowed to DECIMAL128 internally,
+    //    flags::COMPACT root):
+    //    - Compact batch emits `layout::COMPACT`
+    //    - Overflow on active OR inactive row emits `layout::FIXED` with exact values.
+    {
+        let mut w = Writer::default();
+        let cond = w.column(0, SqlType::BOOLEAN);
+        let a = w.column(1, d64);
+        let b = w.column(2, d64);
+        let prod = w.call("MUL_DECIMAL", d256, &[a, b]);
+        let zero = w.constant(d256, &[0u8; 32]);
+        let case = w.instr("CASE", flags::COMPACT, d256, &[cond, prod, zero], &[]);
+        w.root(case);
+
+        let rows = 37usize;
+        let conds: Vec<u8> = (0..rows).map(|r| (r % 3 == 0) as u8).collect();
+        let xs: Vec<i64> = (0..rows)
+            .map(|r| match r {
+                0 => 0,
+                3 => i64::MIN, // NULL
+                6 => -12345,
+                _ => (r as i64) * 100 - 500,
+            })
+            .collect();
+        let ys: Vec<i64> = (0..rows)
+            .map(|r| {
+                if r == 9 {
+                    i64::MIN
+                } else {
+                    95 - (r as i64 % 11)
+                }
+            })
+            .collect();
+
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let descs = [
+                fixed(SqlType::BOOLEAN, &conds),
+                fixed(d64, &xs),
+                fixed(d64, &ys),
+            ];
+            unsafe { st.evaluate(&descs, rows) }.unwrap();
+            let out = &st.outputs()[0];
+            assert_eq!(
+                out.layout,
+                layout::COMPACT,
+                "must emit compact tier={tier:?}"
+            );
+            for r in 0..rows {
+                let exp = if conds[r] == 1 {
+                    if xs[r] == i64::MIN || ys[r] == i64::MIN {
+                        None
+                    } else {
+                        Some(xs[r] as i128 * ys[r] as i128)
+                    }
+                } else {
+                    Some(0)
+                };
+                assert_eq!(
+                    decode_wide(out, r),
+                    exp,
+                    "compact case row {r} tier={tier:?}"
+                );
+            }
+
+            // Overflow on an active row AND on an inactive row both produce exact wide results.
+            for &ov_row in &[3usize, 1usize] {
+                let mut xs_ov = xs.clone();
+                let mut ys_ov = ys.clone();
+                xs_ov[ov_row] = 999_999_999_999; // 12 digits
+                ys_ov[ov_row] = 999_999_999_999; // product = ~10^24 > i64::MAX
+                let descs_ov = [
+                    fixed(SqlType::BOOLEAN, &conds),
+                    fixed(d64, &xs_ov),
+                    fixed(d64, &ys_ov),
+                ];
+                unsafe { st.evaluate(&descs_ov, rows) }.unwrap();
+                let out = &st.outputs()[0];
+                assert_eq!(
+                    out.layout,
+                    layout::FIXED,
+                    "overflow row {ov_row} must fall back to wide"
+                );
+                for r in 0..rows {
+                    let exp = if conds[r] == 1 {
+                        if xs_ov[r] == i64::MIN || ys_ov[r] == i64::MIN {
+                            None
+                        } else {
+                            Some(xs_ov[r] as i128 * ys_ov[r] as i128)
+                        }
+                    } else {
+                        Some(0)
+                    };
+                    assert_eq!(decode_wide(out, r), exp, "ov_row={ov_row} row={r}");
+                }
+            }
+        }
+    }
+
+    // 2. Non-NULL `-2^63` (`i64::MIN` as a wide decimal constant) MUST NOT compact to NULL!
+    {
+        let neg_2_63_words: [u64; 4] = [u64::MAX, u64::MAX, u64::MAX, i64::MIN as u64]; // -2^63 in big-endian 2's complement
+        let mut neg_bytes = [0u8; 32];
+        for (i, w) in neg_2_63_words.iter().enumerate() {
+            neg_bytes[i * 8..(i + 1) * 8].copy_from_slice(&w.to_ne_bytes());
+        }
+
+        let mut w = Writer::default();
+        let cond = w.column(0, SqlType::BOOLEAN);
+        let a = w.column(1, d64);
+        let b = w.column(2, d64);
+        let prod = w.call("MUL_DECIMAL", d256, &[a, b]);
+        let else_c = w.constant(d256, &neg_bytes);
+        let case = w.instr("CASE", flags::COMPACT, d256, &[cond, prod, else_c], &[]);
+        w.root(case);
+
+        let conds = [1u8, 0, 1, 0];
+        let xs = [10i64, 20, i64::MIN, 40];
+        let ys = [5i64, 6, 7, 8];
+        let mut st = state_on(&w, Tier::detect(), &tas);
+        st.open().unwrap();
+        let descs = [
+            fixed(SqlType::BOOLEAN, &conds),
+            fixed(d64, &xs),
+            fixed(d64, &ys),
+        ];
+        unsafe { st.evaluate(&descs, 4) }.unwrap();
+        let out = &st.outputs()[0];
+        assert_eq!(
+            out.layout,
+            layout::FIXED,
+            "-2^63 sentinel collision must stay wide"
+        );
+        assert_eq!(decode_wide(out, 0), Some(50));
+        assert_eq!(decode_wide(out, 1), Some(i64::MIN as i128));
+        assert_eq!(decode_wide(out, 2), None);
+        assert_eq!(decode_wide(out, 3), Some(i64::MIN as i128));
+    }
+
+    // 3. Mixed compact + wide branches in 2-arm CASE + nested CASE + piecewise multi-piece eval.
+    {
+        let mut w = Writer::default();
+        let c1 = w.column(0, SqlType::BOOLEAN);
+        let c2 = w.column(1, SqlType::BOOLEAN);
+        let a = w.column(2, d64);
+        let b = w.column(3, d64);
+        let a2 = w.column(2, d64);
+        let d = w.column(4, d64);
+        let p1 = w.call("MUL_DECIMAL", d256, &[a, b]);
+        let p2 = w.call("MUL_DECIMAL", d256, &[a2, d]);
+        let zero = w.constant(d256, &[0u8; 32]);
+        let inner = w.instr("CASE", 0, d256, &[c2, p2, zero], &[]);
+        let outer = w.instr("CASE", flags::COMPACT, d256, &[c1, p1, inner], &[]);
+        w.root(outer);
+
+        let rows = 25usize;
+        let cond1: Vec<u8> = (0..rows).map(|r| (r % 3 == 0) as u8).collect();
+        let cond2: Vec<u8> = (0..rows).map(|r| (r % 3 == 1) as u8).collect();
+        let xs: Vec<i64> = (0..rows).map(|r| (r as i64 + 1) * 100).collect();
+        let ys: Vec<i64> = (0..rows).map(|r| (r as i64) * 3 - 20).collect();
+        let zs: Vec<i64> = (0..rows).map(|r| (r as i64) * 7 + 5).collect();
+
+        let mut st = state_on(&w, Tier::detect(), &tas);
+        st.open().unwrap();
+        let descs = [
+            fixed(SqlType::BOOLEAN, &cond1),
+            fixed(SqlType::BOOLEAN, &cond2),
+            fixed(d64, &xs),
+            fixed(d64, &ys),
+            fixed(d64, &zs),
+        ];
+        // Compact nested CASE
+        unsafe { st.evaluate(&descs, rows) }.unwrap();
+        assert_eq!(st.outputs()[0].layout, layout::COMPACT);
+        for r in 0..rows {
+            let exp = if cond1[r] == 1 {
+                Some(xs[r] as i128 * ys[r] as i128)
+            } else if cond2[r] == 1 {
+                Some(xs[r] as i128 * zs[r] as i128)
+            } else {
+                Some(0)
+            };
+            assert_eq!(
+                decode_wide(&st.outputs()[0], r),
+                exp,
+                "nested compact row {r}"
+            );
+        }
+
+        // Now overflow ONLY arm 2 (p2 wide, p1 still compact!) -> mixed branch widening
+        let mut xs_mix = xs.clone();
+        let mut zs_mix = zs.clone();
+        xs_mix[1] = 999_999_999_999;
+        zs_mix[1] = 999_999_999_999;
+        let descs_mix = [
+            fixed(SqlType::BOOLEAN, &cond1),
+            fixed(SqlType::BOOLEAN, &cond2),
+            fixed(d64, &xs_mix),
+            fixed(d64, &ys),
+            fixed(d64, &zs_mix),
+        ];
+        unsafe { st.evaluate(&descs_mix, rows) }.unwrap();
+        assert_eq!(st.outputs()[0].layout, layout::FIXED);
+        for r in 0..rows {
+            let exp = if cond1[r] == 1 {
+                Some(xs_mix[r] as i128 * ys[r] as i128)
+            } else if cond2[r] == 1 {
+                Some(xs_mix[r] as i128 * zs_mix[r] as i128)
+            } else {
+                Some(0)
+            };
+            assert_eq!(decode_wide(&st.outputs()[0], r), exp, "mixed row {r}");
+        }
+
+        // H2 regression: after an overflow batch sets wide_batches = 15, running 15 compact
+        // batches stays wide without re-poisoning the counter, and batch 16 recovers COMPACT!
+        for backoff_batch in 0..15 {
+            unsafe { st.evaluate(&descs, rows) }.unwrap();
+            assert_eq!(
+                st.outputs()[0].layout,
+                layout::FIXED,
+                "backoff batch {backoff_batch} should stay wide"
+            );
+            for r in 0..rows {
+                let exp = if cond1[r] == 1 {
+                    Some(xs[r] as i128 * ys[r] as i128)
+                } else if cond2[r] == 1 {
+                    Some(xs[r] as i128 * zs[r] as i128)
+                } else {
+                    Some(0)
+                };
+                assert_eq!(decode_wide(&st.outputs()[0], r), exp);
+            }
+        }
+        unsafe { st.evaluate(&descs, rows) }.unwrap();
+        assert_eq!(
+            st.outputs()[0].layout,
+            layout::COMPACT,
+            "16th compact batch after overflow must recover layout::COMPACT"
+        );
+        let recovered =
+            unsafe { std::slice::from_raw_parts(st.outputs()[0].data as *const i64, rows) };
+        for r in 0..rows {
+            let exp = if cond1[r] == 1 {
+                xs[r] * ys[r]
+            } else if cond2[r] == 1 {
+                xs[r] * zs[r]
+            } else {
+                0
+            };
+            assert_eq!(recovered[r], exp, "recovered row {r}");
+        }
+
+        // Piecewise evaluation on a fresh state (no overflow backoff) with small `share`: root
+        // emits uniform `layout::FIXED`, and the VERY NEXT whole-piece batch returns immediately
+        // to `layout::COMPACT` (multi-piece must NOT poison `wide_batches`).
+        let mut st_mp = state_on(&w, Tier::detect(), &tas);
+        st_mp.open().unwrap();
+        let big_n = 2048usize;
+        let big_c1: Vec<u8> = (0..big_n).map(|r| (r % 3 == 0) as u8).collect();
+        let big_c2: Vec<u8> = (0..big_n).map(|r| (r % 3 == 1) as u8).collect();
+        let big_x: Vec<i64> = (0..big_n).map(|r| (r as i64 + 1) * 100).collect();
+        let big_y: Vec<i64> = (0..big_n).map(|r| (r as i64) * 3 - 20).collect();
+        let big_z: Vec<i64> = (0..big_n).map(|r| (r as i64) * 7 + 5).collect();
+        let big_descs = [
+            fixed(SqlType::BOOLEAN, &big_c1),
+            fixed(SqlType::BOOLEAN, &big_c2),
+            fixed(d64, &big_x),
+            fixed(d64, &big_y),
+            fixed(d64, &big_z),
+        ];
+        let mut opts = Options { share: 256, ..Options::default() };
+        loop {
+            opts.first = unsafe { st_mp.evaluate_own(&big_descs, big_n, opts) }.unwrap();
+            if opts.first >= big_n {
+                break;
+            }
+        }
+        assert_eq!(
+            st_mp.outputs()[0].layout,
+            layout::FIXED,
+            "multi-piece root must emit uniform layout::FIXED"
+        );
+        for r in 0..big_n {
+            let exp = if big_c1[r] == 1 {
+                Some(big_x[r] as i128 * big_y[r] as i128)
+            } else if big_c2[r] == 1 {
+                Some(big_x[r] as i128 * big_z[r] as i128)
+            } else {
+                Some(0)
+            };
+            assert_eq!(
+                decode_wide(&st_mp.outputs()[0], r),
+                exp,
+                "piecewise row {r}"
+            );
+        }
+        // Very next whole-piece batch immediately re-enables compact root output.
+        unsafe { st_mp.evaluate(&descs, rows) }.unwrap();
+        assert_eq!(st_mp.outputs()[0].layout, layout::COMPACT);
+
+        // Multi-call (`calls > 1`) piecewise evaluation driven by regex effort budget, verifying
+        // `calls > 1`, uniform `layout::FIXED` across calls, and immediate recovery to
+        // `layout::COMPACT` on the next whole-piece batch.
+        {
+            let mut we = Writer::default();
+            let txt_col = we.column(0, SqlType::VARCHAR);
+            let ax = we.column(1, d64);
+            let ay = we.column(2, d64);
+            let pat = we.constant(SqlType::STRING, &super::layouts::utf16(".*b(?!c)"));
+            let imms = [
+                SqlType::VARCHAR.code() as i64,
+                SqlType::STRING.code() as i64,
+                1,
+            ];
+            let cond_m = we.instr("MATCH", 0, SqlType::BOOLEAN, &[txt_col, pat], &imms);
+            let prod = we.instr("MUL_DECIMAL", flags::COMPACT, d256, &[ax, ay], &[]);
+            let z0 = we.constant(d256, &[0u8; 32]);
+            let case = we.instr("CASE", flags::COMPACT, d256, &[cond_m, prod, z0], &[]);
+            we.root(case);
+
+            let mn = 90usize;
+            let raw_texts: Vec<Option<Vec<u8>>> = (0..mn)
+                .map(|r| {
+                    if r % 9 == 1 {
+                        Some(b"aab".to_vec())
+                    } else {
+                        Some(vec![b'a'; r + 8])
+                    }
+                })
+                .collect();
+            let txt_vec = super::layouts::Column::varchar(&raw_texts);
+            let mx: Vec<i64> = (0..mn).map(|r| (r as i64 + 1) * 10).collect();
+            let my: Vec<i64> = (0..mn).map(|r| (r as i64 + 2) * 3).collect();
+            let mdescs = [txt_vec.desc(), fixed(d64, &mx), fixed(d64, &my)];
+            let mut st_mc = state_on(&we, Tier::detect(), &tas);
+            st_mc.open().unwrap();
+            let mut mopts = Options::default();
+            let mut calls = 0usize;
+            loop {
+                mopts.first = unsafe { st_mc.evaluate_own(&mdescs, mn, mopts) }.unwrap();
+                calls += 1;
+                if mopts.first >= mn {
+                    break;
+                }
+            }
+            assert!(
+                calls > 1,
+                "expected multi-call piecewise execution, got {calls}"
+            );
+            assert_eq!(st_mc.outputs()[0].layout, layout::FIXED);
+            for r in 0..mn {
+                let exp = if r % 9 == 1 {
+                    Some(mx[r] as i128 * my[r] as i128)
+                } else {
+                    Some(0)
+                };
+                assert_eq!(
+                    decode_wide(&st_mc.outputs()[0], r),
+                    exp,
+                    "multi-call row {r}"
+                );
+            }
+            // Next whole-piece batch (1 row, so `piece.is_whole()` holds even under elevated regex
+            // effort estimate) must immediately recover COMPACT (no wide_batches poison).
+            let short_texts = vec![Some(b"aab".to_vec())];
+            let short_col = super::layouts::Column::varchar(&short_texts);
+            let sx = [10i64];
+            let sy = [3i64];
+            let sdescs = [short_col.desc(), fixed(d64, &sx), fixed(d64, &sy)];
+            unsafe { st_mc.evaluate(&sdescs, 1) }.unwrap();
+            assert_eq!(
+                st_mc.outputs()[0].layout,
+                layout::COMPACT,
+                "first whole-piece batch after multi-call must immediately recover COMPACT"
+            );
+            let got =
+                unsafe { std::slice::from_raw_parts(st_mc.outputs()[0].data as *const i64, 1) };
+            assert_eq!(got, &[30]);
+        }
+    }
+
+    // 4. Sparse CASE with fallible branch (division by zero on inactive rows) + compact COALESCE
+    //    on DECIMAL256: tests both wide DIV_DECIMAL and compact MUL_DECIMAL(a, CAST(DIV_INT(...)))
+    //    with explicit `layout::COMPACT` and H2 sparse recovery after overflow.
+    {
+        // 4a. Fallible wide DIV_DECIMAL on inactive rows must not fail.
+        let mut w = Writer::default();
+        let cond = w.column(0, SqlType::BOOLEAN);
+        let a = w.column(1, d64);
+        let b = w.column(2, d64);
+        let div = w.call("DIV_DECIMAL", d256, &[a, b]);
+        let zero = w.constant(d256, &[0u8; 32]);
+        let zero2 = w.constant(d256, &[0u8; 32]);
+        let case = w.instr("CASE", flags::COMPACT, d256, &[cond, div, zero], &[]);
+        let coal = w.instr("COALESCE", flags::COMPACT, d256, &[case, zero2], &[]);
+        w.root(coal);
+
+        let conds = [1u8, 0, 1, 0];
+        let xs = [1000i64, 2000, i64::MIN, 4000];
+        let ys = [10i64, 0, 5, 0]; // 0 on inactive rows 1 and 3 MUST NOT fail!
+        let mut st = state_on(&w, Tier::detect(), &tas);
+        st.open().unwrap();
+        let descs = [
+            fixed(SqlType::BOOLEAN, &conds),
+            fixed(d64, &xs),
+            fixed(d64, &ys),
+        ];
+        unsafe { st.evaluate(&descs, 4) }.unwrap();
+        assert!(
+            st.errors().is_empty(),
+            "inactive fallible arm must not fail: {:?}",
+            st.errors()
+        );
+        let out = &st.outputs()[0];
+        assert_eq!(out.rows, 4);
+        let expected = [1_000_000i64, 0, 0, 0]; // 10.00 / 0.10 = 100.0000 -> 1_000_000 at scale 4
+        for (r, &exp) in expected.iter().enumerate() {
+            assert_eq!(decode_wide(out, r), Some(exp as i128), "div row {r}");
+        }
+
+        // 4b. Sparse CASE + COALESCE (via eval::merge & eval::coalesce) with a fallible
+        //     CAST(VARCHAR -> DECIMAL64) feeding compact MUL_DECIMAL: inactive bad-text rows MUST
+        //     NOT fail, explicit layout::COMPACT, overflow widening to layout::FIXED, and H2
+        //     recovery on batch 16!
+        let mut ws = Writer::default();
+        let sc = ws.column(0, SqlType::BOOLEAN);
+        let sa = ws.column(1, d64);
+        let stxt = ws.column(2, SqlType::VARCHAR);
+        let q_dec = ws.call("CAST", d64, &[stxt]);
+        let prod = ws.instr("MUL_DECIMAL", flags::COMPACT, d256, &[sa, q_dec], &[]);
+        let sz0 = ws.constant(d256, &[0u8; 32]);
+        let sz1 = ws.constant(d256, &[0u8; 32]);
+        let scase = ws.instr("CASE", flags::COMPACT, d256, &[sc, prod, sz0], &[]);
+        // Second sparse COALESCE with fallible CAST(VARCHAR -> DECIMAL64) feeding compact
+        // MUL_DECIMAL: rows where `scase` is non-null MUST NOT evaluate `stxt2` ("bad_dec").
+        let stxt2 = ws.column(2, SqlType::VARCHAR);
+        let q_dec2 = ws.call("CAST", d64, &[stxt2]);
+        let one_d64 = ws.constant(d64, &100i64.to_le_bytes());
+        let prod2 = ws.instr("MUL_DECIMAL", flags::COMPACT, d256, &[q_dec2, one_d64], &[]);
+        let scoal = ws.instr("COALESCE", flags::COMPACT, d256, &[scase, prod2, sz1], &[]);
+        ws.root(scoal);
+
+        let scond = [1u8, 0, 1, 0];
+        let sxs = [1000i64, 2000, i64::MIN, 4000];
+        let stxts_raw = vec![
+            Some(b"10.00".to_vec()),
+            Some(b"bad_dec".to_vec()), // inactive in both CASE and COALESCE -> MUST NOT fail!
+            Some(b"10.00".to_vec()),
+            Some(b"bad_dec".to_vec()), // inactive in both CASE and COALESCE -> MUST NOT fail!
+        ];
+        let stxt_col = super::layouts::Column::varchar(&stxts_raw);
+        let sdescs = [
+            fixed(SqlType::BOOLEAN, &scond),
+            fixed(d64, &sxs),
+            stxt_col.desc(),
+        ];
+        let mut sts = state_on(&ws, Tier::detect(), &tas);
+        sts.open().unwrap();
+        unsafe { sts.evaluate(&sdescs, 4) }.unwrap();
+        assert!(
+            sts.errors().is_empty(),
+            "sparse compact CASE+COALESCE inactive fallible arm must not fail: {:?}",
+            sts.errors()
+        );
+        assert_eq!(
+            sts.outputs()[0].layout,
+            layout::COMPACT,
+            "sparse CASE + COALESCE on compact DECIMAL256 must emit layout::COMPACT"
+        );
+        let svals = unsafe { std::slice::from_raw_parts(sts.outputs()[0].data as *const i64, 4) };
+        // Row 0: 10.00 * 10.00 = 100.0000 (1_000_000); Row 1: else 0; Row 2: NULL -> 10.00 * 1.00 = 10.0000 (100_000); Row 3: else 0
+        assert_eq!(svals, &[1_000_000, 0, 100_000, 0]);
+
+        // Overflow active MUL_DECIMAL -> widens to layout::FIXED, stays wide for 15 batches,
+        // and recovers layout::COMPACT on batch 16!
+        let sxs_ovf = [90_000_000_000_000_000i64, 2000, i64::MIN, 4000];
+        let stxts_ovf_raw = vec![
+            Some(b"50000.00".to_vec()),
+            Some(b"bad_dec".to_vec()),
+            Some(b"10.00".to_vec()),
+            Some(b"bad_dec".to_vec()),
+        ];
+        let stxt_ovf_col = super::layouts::Column::varchar(&stxts_ovf_raw);
+        let sdescs_ovf = [
+            fixed(SqlType::BOOLEAN, &scond),
+            fixed(d64, &sxs_ovf),
+            stxt_ovf_col.desc(),
+        ];
+        unsafe { sts.evaluate(&sdescs_ovf, 4) }.unwrap();
+        assert!(sts.errors().is_empty());
+        assert_eq!(sts.outputs()[0].layout, layout::FIXED);
+        assert_eq!(
+            decode_wide(&sts.outputs()[0], 0),
+            Some(90_000_000_000_000_000i128 * 5_000_000i128)
+        );
+        for backoff_batch in 0..15 {
+            unsafe { sts.evaluate(&sdescs, 4) }.unwrap();
+            assert_eq!(
+                sts.outputs()[0].layout,
+                layout::FIXED,
+                "sparse backoff batch {backoff_batch} should stay wide"
+            );
+        }
+        unsafe { sts.evaluate(&sdescs, 4) }.unwrap();
+        assert_eq!(
+            sts.outputs()[0].layout,
+            layout::COMPACT,
+            "16th compact batch after sparse overflow must recover layout::COMPACT"
+        );
+        let recovered =
+            unsafe { std::slice::from_raw_parts(sts.outputs()[0].data as *const i64, 4) };
+        assert_eq!(recovered, &[1_000_000, 0, 100_000, 0]);
+    }
+
+    // 5. Compact CHOOSE on DECIMAL256: explicit `layout::COMPACT`, overflow retry, and H2 recovery.
+    {
+        let mut w = Writer::default();
+        let key = w.column(0, SqlType::INT);
+        let a0 = w.column(1, d64);
+        let b0 = w.column(2, d64);
+        let a1 = w.column(1, d64);
+        let k2 = w.constant(d64, &200i64.to_le_bytes()); // 2.00
+        let p0 = w.instr("MUL_DECIMAL", flags::COMPACT, d256, &[a0, b0], &[]);
+        let p1 = w.instr("MUL_DECIMAL", flags::COMPACT, d256, &[a1, k2], &[]);
+        let zero = w.constant(d256, &[0u8; 32]);
+        let choose = w.instr("CHOOSE", flags::COMPACT, d256, &[key, p0, p1, zero], &[1]);
+        w.root(choose);
+
+        let keys = [0i32, 1, 2, -1, i32::MIN, 0, 1, 0];
+        let xs = [100i64, 200, 300, 400, 500, i64::MIN, 700, -50];
+        let ys = [25i64, 50, 75, 100, 125, 10, 30, 40];
+        let descs = [fixed(SqlType::INT, &keys), fixed(d64, &xs), fixed(d64, &ys)];
+        let mut st = state_on(&w, Tier::detect(), &tas);
+        st.open().unwrap();
+        unsafe { st.evaluate(&descs, keys.len()) }.unwrap();
+        assert_eq!(
+            st.outputs()[0].layout,
+            layout::COMPACT,
+            "CHOOSE on compact DECIMAL256 must emit layout::COMPACT"
+        );
+        let got =
+            unsafe { std::slice::from_raw_parts(st.outputs()[0].data as *const i64, keys.len()) };
+        assert_eq!(got, &[2500, 40_000, 0, 0, 0, i64::MIN, 140_000, -2000]);
+
+        // Overflow arm 0 -> widens cleanly to layout::FIXED, then recovers on batch 16.
+        let mut xs_ovf = xs;
+        let mut ys_ovf = ys;
+        xs_ovf[0] = 999_999_999_999;
+        ys_ovf[0] = 999_999_999_999;
+        let descs_ovf = [
+            fixed(SqlType::INT, &keys),
+            fixed(d64, &xs_ovf),
+            fixed(d64, &ys_ovf),
+        ];
+        unsafe { st.evaluate(&descs_ovf, keys.len()) }.unwrap();
+        assert_eq!(st.outputs()[0].layout, layout::FIXED);
+        assert_eq!(
+            decode_wide(&st.outputs()[0], 0),
+            Some(999_999_999_999i128 * 999_999_999_999i128)
+        );
+        for _ in 0..15 {
+            unsafe { st.evaluate(&descs, keys.len()) }.unwrap();
+            assert_eq!(st.outputs()[0].layout, layout::FIXED);
+        }
+        unsafe { st.evaluate(&descs, keys.len()) }.unwrap();
+        assert_eq!(st.outputs()[0].layout, layout::COMPACT);
     }
 }

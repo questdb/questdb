@@ -617,13 +617,13 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
     }
 
     /// Reads the lengths of the next `count` packs, each of which is read whole, and gives `read`
-    /// those of a few packs at a time and where their values start. It returns the sum and the
-    /// bitwise or of the lengths.
+    /// those of a few packs at a time and the remaining page bytes from where their values start.
+    /// `read` returns the sum and the bitwise or of the lengths.
     #[inline(always)]
     fn read_packs(
         &mut self,
         mut count: usize,
-        mut read: impl FnMut(&[u32], *const u8) -> (u64, u32),
+        mut read: impl FnMut(&[u32], &[u8]) -> (u64, u32),
     ) -> ParquetResult<()> {
         self.leave(count)?;
         let mut batch = [const { MaybeUninit::uninit() }; BATCH_PACKS * PACK];
@@ -668,7 +668,7 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
         &mut self,
         (data, num_bits, min_delta, packs): (&[u8], usize, u32, usize),
         batch: &mut LengthBatch,
-        read: &mut impl FnMut(&[u32], *const u8) -> (u64, u32),
+        read: &mut impl FnMut(&[u32], &[u8]) -> (u64, u32),
     ) -> ParquetResult<()> {
         let pack_bytes = PACK / 8 * num_bits;
         for first in (0..packs).step_by(BATCH_PACKS) {
@@ -686,7 +686,8 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
                 );
                 (last, batch[..packs * PACK].assume_init_ref())
             };
-            let (sum, bits) = read(lengths, self.data.as_ptr().wrapping_add(self.end));
+            let remaining = self.data.get(self.end..).unwrap_or(&[]);
+            let (sum, bits) = read(lengths, remaining);
             let end = usize::try_from(sum)
                 .ok()
                 .and_then(|sum| self.end.checked_add(sum));
@@ -814,6 +815,36 @@ fn outside_page() -> ParquetError {
     fmt_err!(Layout, "string data extends beyond page boundary")
 }
 
+/// Clears the ASCII flag bit (bit 1) on every emitted `VarcharSlice` entry whose payload bytes
+/// contain a non-ASCII byte (`>= 0x80`).
+///
+/// # Safety
+/// `entries` points to `lengths.len()` initialized `[u64; 2]` aux entries and the sum of `lengths`
+/// equals `bytes.len()`.
+#[cold]
+#[inline(never)]
+unsafe fn clear_non_ascii_flags(entries: *mut [u64; 2], lengths: &[u32], bytes: &[u8], tier: Tier) {
+    let mut offset = 0usize;
+    for (i, &len) in lengths.iter().enumerate() {
+        let len = len as usize;
+        let end = offset + len;
+        if len > 0
+            && !crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(
+                &bytes[offset..end],
+                tier,
+            )
+        {
+            // SAFETY: `i < lengths.len()` and `entries` holds initialized entries for this chunk.
+            unsafe {
+                let mut entry = entries.add(i).read_unaligned();
+                entry[0] &= !2u64;
+                entries.add(i).write_unaligned(entry);
+            }
+        }
+        offset = end;
+    }
+}
+
 /// A VarcharSlice decoder for DELTA_LENGTH_BYTE_ARRAY pages, see [`DeltaLengthValues`]. The entries
 /// of a pack that is read whole go straight to the output, and a pack that no row reads costs a
 /// weighted sum of its deltas.
@@ -843,17 +874,31 @@ impl<'a> DeltaLAVarcharSliceDecoder<'a> {
     }
 
     /// Writes the entries of the next `n_packs` full packs using vectorized SIMD prefix sums and
-    /// interleaved aux stores.
+    /// interleaved aux stores. When page metadata does not already guarantee ASCII, verifies the
+    /// contiguous payload span with SIMD and clears the ASCII flag only on non-ASCII entries.
     #[inline(always)]
     fn push_packs(&mut self, n_packs: usize) -> ParquetResult<()> {
         let mut entries = self.entries();
         let (tier, ascii) = (self.values.tier, self.ascii);
-        self.values.read_packs(n_packs, |lengths, bytes| {
+        self.values.read_packs(n_packs, |lengths, remaining| {
             // SAFETY: the decode paths reserve the entries upfront.
             unsafe {
-                let sums = emit_varchar_slice_entries(tier, lengths, bytes, ascii, entries);
+                let (sum, bits) =
+                    emit_varchar_slice_entries(tier, lengths, remaining.as_ptr(), true, entries);
+                if !ascii && bits <= MAX_VARCHAR_LENGTH {
+                    if let Ok(total) = usize::try_from(sum) {
+                        if total <= remaining.len()
+                            && !crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(
+                                &remaining[..total],
+                                tier,
+                            )
+                        {
+                            clear_non_ascii_flags(entries, lengths, &remaining[..total], tier);
+                        }
+                    }
+                }
                 entries = entries.add(lengths.len());
-                sums
+                (sum, bits)
             }
         })?;
         self.add_entries(n_packs * PACK);
@@ -864,11 +909,25 @@ impl<'a> DeltaLAVarcharSliceDecoder<'a> {
     #[inline(always)]
     fn write_entries(&mut self, count: usize) -> ParquetResult<()> {
         let entries = self.entries();
-        let (data, ascii) = (self.values.data.as_ptr(), self.ascii);
+        let (data_slice, ascii, tier) = (self.values.data, self.ascii, self.values.tier);
+        let data = data_slice.as_ptr();
         let (lengths, offsets) = self.values.take(count)?;
+        let is_span_ascii = ascii || count == 0 || {
+            let start = offsets[0];
+            let end = offsets[count - 1] + lengths[count - 1] as usize;
+            crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(
+                &data_slice[start..end],
+                tier,
+            )
+        };
         for (i, (&length, &offset)) in lengths.iter().zip(offsets).enumerate() {
+            let is_ascii = is_span_ascii
+                || crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(
+                    &data_slice[offset..offset + length as usize],
+                    tier,
+                );
             // the header format of VARCHAR
-            let header = (length << 4) | if ascii || length == 0 { 3 } else { 1 };
+            let header = (length << 4) | if is_ascii { 3 } else { 1 };
             let value = data.wrapping_add(offset);
             // SAFETY: the decode paths reserve the entries upfront.
             unsafe {
@@ -1441,17 +1500,18 @@ mod tests {
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
         let mut buffers = create_test_buffers(&allocator);
-        let data = encode_delta_length_byte_array(&["hello", "world"]);
+        let data = encode_delta_length_byte_array(&["hello", "caf\u{00e9}", "world", "\u{1f600}"]);
 
-        // ascii=false
+        // ascii=false detects per-entry ASCII accurately.
         let mut decoder = DeltaLAVarcharSliceDecoder::try_new(&data, &mut buffers, false).unwrap();
-        decoder.reserve(2).unwrap();
-        decoder.push_slice(2).unwrap();
+        decoder.reserve(4).unwrap();
+        decoder.push_slice(4).unwrap();
 
         let entries = read_aux_entries(&buffers);
-        // Non-empty with ascii=false: flags=1 -> header = (5 << 4) | 1 = 81
-        assert_eq!(entries[0].0, (5 << 4) | 1);
-        assert_eq!(entries[1].0, (5 << 4) | 1);
+        assert_eq!(entries[0].0, (5 << 4) | 3); // ASCII -> flags=3
+        assert_eq!(entries[1].0, (5 << 4) | 1); // 2-byte UTF-8 -> flags=1
+        assert_eq!(entries[2].0, (5 << 4) | 3); // ASCII -> flags=3
+        assert_eq!(entries[3].0, (4 << 4) | 1); // 4-byte UTF-8 -> flags=1
     }
 
     #[test]
@@ -1459,16 +1519,89 @@ mod tests {
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
         let mut buffers = create_test_buffers(&allocator);
-        let data = encode_delta_length_byte_array(&["", "hi"]);
+        let data = encode_delta_length_byte_array(&["", "hi", "\u{00e9}"]);
 
-        // ascii=false, but empty strings still get flags=3
+        // ascii=false: empty and ASCII strings get flags=3, non-ASCII gets flags=1.
         let mut decoder = DeltaLAVarcharSliceDecoder::try_new(&data, &mut buffers, false).unwrap();
-        decoder.reserve(2).unwrap();
-        decoder.push_slice(2).unwrap();
+        decoder.reserve(3).unwrap();
+        decoder.push_slice(3).unwrap();
 
         let entries = read_aux_entries(&buffers);
         assert_eq!(entries[0].0, 3); // empty -> flags=3
-        assert_eq!(entries[1].0, (2 << 4) | 1); // non-empty, ascii=false -> flags=1
+        assert_eq!(entries[1].0, (2 << 4) | 3); // ASCII -> flags=3
+        assert_eq!(entries[2].0, (2 << 4) | 1); // non-ASCII -> flags=1
+    }
+
+    #[test]
+    fn test_utf8_flag_multi_pack_pure_and_mixed() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        // 1. Multi-pack pure ASCII (200 strings across 6+ packs) with ascii=false.
+        let pure: Vec<String> = (0..200)
+            .map(|i| format!("https://example.com/path/{i}"))
+            .collect();
+        let pure_refs: Vec<&str> = pure.iter().map(String::as_str).collect();
+        let pure_data = encode_delta_length_byte_array(&pure_refs);
+        for tier in crate::kernel::simd::Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+        {
+            let mut buffers = create_test_buffers(&allocator);
+            let mut dec = DeltaLAVarcharSliceDecoder::try_new_with_tier(
+                &pure_data,
+                &mut buffers,
+                false,
+                tier,
+            )
+            .unwrap();
+            dec.reserve(pure.len()).unwrap();
+            dec.push_slice(pure.len()).unwrap();
+            let entries = read_aux_entries(&buffers);
+            assert_eq!(entries.len(), pure.len());
+            for (i, s) in pure.iter().enumerate() {
+                assert_eq!(entries[i].0, ((s.len() as u64) << 4) | 3, "pure row {i}");
+            }
+        }
+
+        // 2. Multi-pack mixed page: ASCII + single non-ASCII at start/middle/end + empty.
+        let mixed: Vec<String> = (0..200)
+            .map(|i| match i {
+                0 => String::new(),
+                1 => "\u{00e9}leading".to_string(),
+                33 => "middle\u{2603}char".to_string(),
+                127 => "trailing\u{1f600}".to_string(),
+                199 => "last_row_\u{00ff}".to_string(),
+                _ => format!("ascii_item_{i:04}"),
+            })
+            .collect();
+        let mixed_refs: Vec<&str> = mixed.iter().map(String::as_str).collect();
+        let mixed_data = encode_delta_length_byte_array(&mixed_refs);
+        for tier in crate::kernel::simd::Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+        {
+            let mut buffers = create_test_buffers(&allocator);
+            let mut dec = DeltaLAVarcharSliceDecoder::try_new_with_tier(
+                &mixed_data,
+                &mut buffers,
+                false,
+                tier,
+            )
+            .unwrap();
+            dec.reserve(mixed.len()).unwrap();
+            dec.push_slice(mixed.len()).unwrap();
+            let entries = read_aux_entries(&buffers);
+            assert_eq!(entries.len(), mixed.len());
+            for (i, s) in mixed.iter().enumerate() {
+                let flag = if s.is_ascii() { 3 } else { 1 };
+                assert_eq!(
+                    entries[i].0,
+                    ((s.len() as u64) << 4) | flag,
+                    "mixed row {i} ({s:?})"
+                );
+            }
+        }
     }
 
     // --- Single value ---

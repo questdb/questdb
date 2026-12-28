@@ -935,8 +935,21 @@ impl State {
         let (rows, batch_rows) = (piece.rows, piece.batch_rows);
         if !piece.is_whole() {
             if !*has_disabled_compact {
-                for vector in memory.registers.vectors.iter_mut() {
-                    vector.set_compactable(false);
+                // Disable compact on root outputs (and any Let/Ref targets aliased by a root) so
+                // multi-piece writes stay in uniform `layout::FIXED`, while internal decimal
+                // subexpressions remain compact.
+                for root in program.outputs() {
+                    let mut cur = root.instr as usize;
+                    while let Ok(instr) = program.instr(cur) {
+                        if let Some(vector) = memory.registers.vectors.get_mut(cur) {
+                            vector.set_compactable(false);
+                        }
+                        match instr.op {
+                            Op::Ref => cur = program.args(instr)[0] as usize,
+                            Op::Let => cur = program.args(instr)[1] as usize,
+                            _ => break,
+                        }
+                    }
                 }
                 *has_disabled_compact = true;
             }

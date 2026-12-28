@@ -348,6 +348,7 @@ fn try_borrow_plain_fixed_page(
     row_lo: usize,
     row_hi: usize,
     bufs: &mut ColumnChunkBuffers,
+    allow_unaligned: bool,
 ) -> bool {
     if stored.compression != Compression::Uncompressed
         || stored.uncompressed_size != stored.page.buffer.len()
@@ -355,7 +356,13 @@ fn try_borrow_plain_fixed_page(
         return false;
     }
     let page_rows = page_row_lo..page_row_lo.saturating_add(page_row_count);
-    let Some(values) = plain_fixed_rows(&stored.page, col_info, page_rows, row_lo..row_hi) else {
+    let Some(values) = plain_fixed_rows(
+        &stored.page,
+        col_info,
+        page_rows,
+        row_lo..row_hi,
+        allow_unaligned,
+    ) else {
         return false;
     };
     let Some(start) = (values.as_ptr() as usize).checked_sub(chunk.bytes.address()) else {
@@ -378,12 +385,14 @@ fn try_borrow_plain_fixed_page(
 ///
 /// Enforces all runtime eligibility checks without relying on `assert`: exact binary-identical
 /// fixed-width type, `PLAIN` encoding, `max_rep_level == 0`, zero nulls in the page, single-page
-/// coverage of the non-empty requested range, and alignment to `width.min(8)`.
+/// coverage of the non-empty requested range, and `width.min(8)` natural alignment unless
+/// `allow_unaligned` is explicitly enabled by an alignment-safe BATCH scan caller.
 fn plain_fixed_rows<'a>(
     page: &DataPage<'a>,
     col_info: QdbMetaCol,
     page_rows: Range<usize>,
     rows: Range<usize>,
+    allow_unaligned: bool,
 ) -> Option<&'a [u8]> {
     let width = plain_zero_copy_width(
         page.descriptor.primitive_type.physical_type,
@@ -430,10 +439,11 @@ fn plain_fixed_rows<'a>(
     };
     let values = values.get(..row_count.checked_mul(width)?)?;
     let first = rows.start - page_rows.start;
-    let values = &values[first * width..(first + rows.len()) * width];
-    (values.as_ptr() as usize)
-        .is_multiple_of(width.min(8))
-        .then_some(values)
+    let slice = &values[first * width..(first + rows.len()) * width];
+    if !allow_unaligned && !(slice.as_ptr() as usize).is_multiple_of(width.min(8)) {
+        return None;
+    }
+    Some(slice)
 }
 
 #[inline]
@@ -810,6 +820,7 @@ pub(crate) fn decode_column_chunk_with_options(
     }
     let is_varchar_slice = col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
     let allow_borrowed = allow_borrowed_data && reset_bufs && !records_top_rows;
+    let allow_unaligned = allow_borrowed && ctx.allow_unaligned_borrowed_data;
     let allow_borrowed_varchar = allow_borrowed_varchar || chunk.bytes.is_extents();
     let allow_dict_codes = can_attempt_dict_codes(
         want_dict_codes,
@@ -859,6 +870,7 @@ pub(crate) fn decode_column_chunk_with_options(
             page_index,
             col_index,
             allow_borrowed,
+            allow_unaligned,
             allow_borrowed_varchar,
             allow_dict_codes,
             false,
@@ -901,6 +913,7 @@ pub(crate) fn decode_column_chunk_with_options(
                             varchar_slice_buf_pool,
                             zstd_dctx,
                             allow_borrowed,
+                            allow_unaligned,
                             allow_borrowed_varchar,
                             allow_dict_codes,
                         )?
@@ -1029,6 +1042,7 @@ pub(crate) fn decode_column_chunk_with_options(
                                                 row_lo,
                                                 row_hi,
                                                 bufs,
+                                                allow_unaligned,
                                             );
                                         // a page that holds all rows makes room for them itself
                                         if !has_room && page_end < row_hi {
@@ -1199,6 +1213,7 @@ fn try_direct_seek_range<'a>(
     varchar_slice_buf_pool: &mut PageBufferPool,
     zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
     allow_borrowed_data: bool,
+    allow_unaligned_borrowed: bool,
     allow_borrowed_varchar: bool,
     allow_dict_codes: bool,
 ) -> ParquetResult<Option<usize>> {
@@ -1305,6 +1320,7 @@ fn try_direct_seek_range<'a>(
                 row_lo,
                 row_hi,
                 bufs,
+                allow_unaligned_borrowed,
             )
         {
             continue;
@@ -1728,6 +1744,7 @@ fn decode_window(
     page_index: Option<&FilePageIndex>,
     col_index: usize,
     allow_borrowed_data: bool,
+    allow_unaligned_borrowed: bool,
     allow_borrowed_varchar: bool,
     allow_dict_codes: bool,
     copies_varchars: bool,
@@ -1985,7 +2002,15 @@ fn decode_window(
             } else if can_borrow {
                 let page = entry.stored(chunk)?;
                 if try_borrow_plain_fixed_page(
-                    chunk, &page, col_info, entry.row, entry.rows, row_lo, row_hi, bufs,
+                    chunk,
+                    &page,
+                    col_info,
+                    entry.row,
+                    entry.rows,
+                    row_lo,
+                    row_hi,
+                    bufs,
+                    allow_unaligned_borrowed,
                 ) {
                     continue;
                 }
@@ -1997,7 +2022,13 @@ fn decode_window(
                 limit.is_none_or(|limit| page.capacity() <= limit / PAGES_OF_LIMIT)
             }) {
                 let data_page = entry.with_bytes(chunk, shared.bytes())?;
-                let rows = plain_fixed_rows(&data_page, col_info, entry.rows(), row_lo..row_hi);
+                let rows = plain_fixed_rows(
+                    &data_page,
+                    col_info,
+                    entry.rows(),
+                    row_lo..row_hi,
+                    allow_unaligned_borrowed,
+                );
                 if let Some(values) = rows {
                     // the page outlives the values in `chunk_pages`, whoever else lets go of it
                     bufs.install_borrowed_data(values, false);
@@ -2283,6 +2314,7 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
             offset_index,
             page_index,
             col_index,
+            false,
             false,
             allow_borrowed_varchar,
             allow_dict_codes,

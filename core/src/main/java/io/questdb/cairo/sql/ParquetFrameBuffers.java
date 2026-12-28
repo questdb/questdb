@@ -144,6 +144,22 @@ public class ParquetFrameBuffers implements QuietCloseable {
      * caller pins the backing storage for the lifetime of these buffers.
      */
     public void decode(int rowGroup, int rowLo, int rowHi, int frameRowLo, @Nullable ParquetDecodeProgress progress, boolean allowBorrowedData) {
+        decode(rowGroup, rowLo, rowHi, frameRowLo, progress, allowBorrowedData, false);
+    }
+
+    /**
+     * Decodes rows {@code [rowLo, rowHi)} like {@link #decode(int, int, int, int, ParquetDecodeProgress, boolean)},
+     * optionally permitting unaligned borrowed fixed-width PLAIN slices when {@code allowUnalignedBorrowedData} is true.
+     */
+    public void decode(
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            int frameRowLo,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            boolean allowUnalignedBorrowedData
+    ) {
         // This buffer is being repurposed for a new frame; drop the prior frame's pins.
         releaseDecodeResources();
         clearAddresses();
@@ -156,7 +172,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
             }
             try {
                 if (allowBorrowedData) {
-                    decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi, progress, true);
+                    decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi, progress, true, allowUnalignedBorrowedData);
                 } else if (progress != null) {
                     decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi, progress);
                 } else {

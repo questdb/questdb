@@ -4101,3 +4101,266 @@ fn windows_of_a_small_limit_copy_the_rows_of_a_decompressed_page() -> ParquetRes
     }
     Ok(())
 }
+
+/// When a caller explicitly opts into `allow_unaligned_borrowed_data`, uncompressed PLAIN
+/// fixed-width pages (mmap, IO extents, and decompressed shared pages) borrow zero-copy at every
+/// byte alignment mod 8, while the default `allow_unaligned_borrowed_data = false` preserves
+/// `width.min(8)` alignment for callers such as legacy C++ and `FrameReader`.
+#[test]
+fn zero_copy_unaligned_opt_in_borrows_all_residues_and_windows() -> ParquetResult<()> {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let rows = 8usize;
+
+    let cases: &[(PhysicalType, ColumnType, usize)] = &[
+        (
+            PhysicalType::Int32,
+            ColumnType::new(ColumnTypeTag::Int, 0),
+            4,
+        ),
+        (
+            PhysicalType::Int64,
+            ColumnType::new(ColumnTypeTag::Long, 0),
+            8,
+        ),
+        (
+            PhysicalType::FixedLenByteArray(16),
+            ColumnType::new(ColumnTypeTag::Long128, 0),
+            16,
+        ),
+        (
+            PhysicalType::FixedLenByteArray(32),
+            ColumnType::new(ColumnTypeTag::Long256, 0),
+            32,
+        ),
+    ];
+
+    for &(phys, col_type, width) in cases {
+        let raw: Vec<u8> = (0..(rows * width)).map(|i| (i * 37 + 5) as u8).collect();
+        let (page_bytes, values_offset) =
+            build_plain_page(PageMode::V1Required, rows, &raw, None, 0);
+        let align = width.min(8);
+
+        for mod8 in 0..8usize {
+            let (backing, pad) = place_with_mod8(&page_bytes, values_offset, mod8);
+            for allow_unaligned in [false, true] {
+                let chunk = ColumnChunk {
+                    bytes: ChunkBytes::from(&backing[pad..pad + page_bytes.len()]),
+                    compression: Compression::Uncompressed,
+                    descriptor: make_descriptor(phys, 0, 0),
+                    num_values: rows as i64,
+                };
+                let mut ctx = DecodeContext::new(backing.as_ptr(), backing.len() as u64);
+                ctx.allow_borrowed_data = true;
+                ctx.allow_unaligned_borrowed_data = allow_unaligned;
+                let mut bufs = ColumnChunkBuffers::new(allocator.clone());
+                let col_info = QdbMetaCol {
+                    column_type: col_type,
+                    column_top: 0,
+                    format: None,
+                    ascii: None,
+                    id: None,
+                };
+                decode_column_chunk_with_borrow(
+                    &mut ctx,
+                    &mut bufs,
+                    chunk,
+                    col_info,
+                    1,
+                    rows - 1,
+                    "c",
+                    0,
+                    true,
+                    false,
+                    None,
+                    None,
+                    None,
+                    0,
+                    true,
+                )?;
+                let expect_borrow = allow_unaligned || (mod8 % align == 0);
+                assert_eq!(
+                    bufs.borrowed_data, expect_borrow,
+                    "width={width} mod8={mod8} allow_unaligned={allow_unaligned}"
+                );
+                if expect_borrow {
+                    assert_eq!(bufs.data_vec.capacity(), 0);
+                    assert_eq!((bufs.data_ptr as usize) % 8, (mod8 + width) % 8);
+                } else {
+                    assert!(bufs.data_vec.capacity() >= (rows - 2) * width);
+                    assert_eq!((bufs.data_ptr as usize) % align, 0);
+                }
+                assert_eq!(decoded_bytes(&bufs), &raw[width..(rows - 1) * width]);
+            }
+        }
+    }
+
+    // IO Extents: verify explicit opt-in borrows misaligned extents while default copies.
+    let io_rows = 16usize;
+    let io_raw: Vec<u8> = (0..(io_rows * 8)).map(|i| (i * 19 + 3) as u8).collect();
+    let (io_page, io_val_off) = build_plain_page(PageMode::V2ZeroNulls, io_rows, &io_raw, None, 0);
+    let mut saw_misaligned = false;
+    for pad in 0..8usize {
+        let mut backing = vec![0u8; pad + io_page.len()];
+        backing[pad..pad + io_page.len()].copy_from_slice(&io_page);
+        let mut read_file = ReadFile::new(&backing, 0);
+        let ext_chunk_base = read_file.memory_addr() + pad;
+        let is_aligned = (ext_chunk_base + io_val_off).is_multiple_of(8);
+        if is_aligned {
+            continue;
+        }
+        saw_misaligned = true;
+
+        let (pm_bytes, pm_fo) = build_single_col_pm(
+            ColumnType::new(ColumnTypeTag::Long, 0),
+            PhysicalType::Int64,
+            1,
+            Codec::Uncompressed,
+            pad,
+            io_page.len(),
+            io_rows,
+            Some(0),
+        )?;
+        let reader = ParquetMetaReader::from_file_size(&pm_bytes, pm_fo)?;
+        let cols = [(0i32, ColumnType::new(ColumnTypeTag::Long, 0))];
+
+        // Default (allow_unaligned_borrowed_data = false) must NOT borrow misaligned extent.
+        let mut progress_a = DecodeProgress::default();
+        progress_a.begin(false);
+        let mut ctx_aligned = DecodeContext::new(std::ptr::null(), 0);
+        ctx_aligned.progress = &mut progress_a;
+        ctx_aligned.allow_borrowed_data = true;
+        loop {
+            list_missing(
+                &mut ctx_aligned,
+                &allocator,
+                read_file.extents(),
+                &reader,
+                &cols,
+                0,
+                &WantedRows::Range(2..10),
+            )?;
+            if !read_file.read_missing() {
+                break;
+            }
+        }
+        let mut bufs_aligned = RowGroupBuffers::new(allocator.clone());
+        pm_decode_row_group(
+            &mut ctx_aligned,
+            &mut bufs_aligned,
+            ColumnChunkSource::Extents(read_file.extents()),
+            &reader,
+            &cols,
+            0,
+            2,
+            10,
+        )?;
+        assert!(!bufs_aligned.column_bufs[0].borrowed_data);
+        assert!(!read_file.is_referenced());
+        assert_eq!(
+            decoded_bytes(&bufs_aligned.column_bufs[0]),
+            &io_raw[2 * 8..10 * 8]
+        );
+
+        // Opt-in (allow_unaligned_borrowed_data = true) borrows misaligned extent zero-copy.
+        let mut progress_u = DecodeProgress::default();
+        progress_u.begin(false);
+        let mut ctx_unaligned = DecodeContext::new(std::ptr::null(), 0);
+        ctx_unaligned.progress = &mut progress_u;
+        ctx_unaligned.allow_borrowed_data = true;
+        ctx_unaligned.allow_unaligned_borrowed_data = true;
+        let mut bufs_unaligned = RowGroupBuffers::new(allocator.clone());
+        pm_decode_row_group(
+            &mut ctx_unaligned,
+            &mut bufs_unaligned,
+            ColumnChunkSource::Extents(read_file.extents()),
+            &reader,
+            &cols,
+            0,
+            2,
+            10,
+        )?;
+        let col = &bufs_unaligned.column_bufs[0];
+        assert!(col.borrowed_data);
+        assert!(read_file.is_referenced());
+        assert!(bufs_unaligned.is_mmap_referenced());
+        assert_eq!(col.data_vec.capacity(), 0);
+        assert_eq!(col.data_ptr as usize, ext_chunk_base + io_val_off + 2 * 8);
+        assert_eq!(decoded_bytes(col), &io_raw[2 * 8..10 * 8]);
+    }
+    assert!(saw_misaligned);
+
+    // Decompressed shared pages (5_000-row v1 and 10_000-row v2 have unaligned value offsets):
+    // opt-in borrows single-page windows without NULLs and frees every page cleanly.
+    const W_ROWS: usize = 20_000;
+    const WINDOWS: [(usize, usize); 5] = [
+        (0, 4_000),
+        (4_000, 8_000),
+        (8_000, 12_000),
+        (12_000, 12_001),
+        (12_001, 20_000),
+    ];
+    let values: Vec<Option<i64>> = (0..W_ROWS)
+        .map(|row| Some(row as i64 * 1_000_003))
+        .collect();
+    let (v1, v2) = (WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0);
+    for (page_rows, version, expected_borrowed) in [
+        (5_000, v1, [true, false, false, true, false]),
+        (10_000, v2, [true, true, false, true, true]),
+    ] {
+        for codec in [
+            P1Compression::LZ4_RAW,
+            P1Compression::SNAPPY,
+            P1Compression::ZSTD(Default::default()),
+        ] {
+            let (parquet, meta, meta_size) = write_longs(&values, page_rows, version, codec);
+            let reader = ParquetMetaReader::from_file_size(&meta, meta_size)?;
+            let columns = [(0i32, ColumnTypeTag::Long.into_type())];
+            let tracker_state = TestAllocatorState::new().with_memory_tracker();
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut ctx = DecodeContext::new(parquet.as_ptr(), parquet.len() as u64);
+            ctx.allow_borrowed_data = true;
+            ctx.allow_unaligned_borrowed_data = true;
+            ctx.progress = &mut progress as *mut DecodeProgress;
+            let mut windows = Vec::new();
+            for (lo, hi) in WINDOWS {
+                let mut bufs = RowGroupBuffers::new(tracker_state.allocator());
+                pm_decode_row_group(
+                    &mut ctx,
+                    &mut bufs,
+                    ColumnChunkSource::File(&parquet),
+                    &reader,
+                    &columns,
+                    0,
+                    lo,
+                    hi,
+                )?;
+                windows.push(bufs);
+            }
+            drop(progress);
+            for (at, (lo, hi)) in WINDOWS.into_iter().enumerate() {
+                let col = &windows[at].column_bufs[0];
+                assert_eq!(
+                    expected_borrowed[at], col.borrowed_data,
+                    "page_rows={page_rows} {version:?} {codec:?} window={at}"
+                );
+                if expected_borrowed[at] {
+                    assert_eq!(col.data_vec.capacity(), 0);
+                    assert_eq!(windows[at].pages().count(), 1);
+                }
+                let actual: Vec<i64> = decoded_bytes(col)
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&b| i64::from_le_bytes(b))
+                    .collect();
+                let expected: Vec<i64> = values[lo..hi].iter().map(|v| v.unwrap()).collect();
+                assert_eq!(expected, actual);
+            }
+            drop(windows);
+            assert_eq!(0, tracker_state.tracker_used());
+        }
+    }
+    Ok(())
+}

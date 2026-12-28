@@ -7853,9 +7853,10 @@ mod tests {
             Ok(())
         }
 
-        /// The ASCII flag a table scan gives each value of a column, row group by row group. A
-        /// scan decodes VARCHAR as slices of the page and flags them by the metadata alone; a
-        /// decode into VARCHAR proper looks at the bytes of each value.
+        /// Checks both `_pm` metadata ASCII flags and decode-time `VarcharSlice` per-value ASCII
+        /// flags, row group by row group. Returns the effective `_pm` metadata ASCII flags per row
+        /// group (`[pm_ascii; 4]`) while asserting that every decoded `VarcharSlice` entry carries
+        /// `pm_ascii || value.is_ascii()` across both single-row-group and range decodes.
         fn decoded_ascii_flags(&self, column: i32) -> Result<Vec<Vec<bool>>, Box<dyn Error>> {
             self.decoded_ascii_flags_at(self.pm_size, column)
         }
@@ -7875,9 +7876,26 @@ mod tests {
             let parquet = std::fs::read(self.parquet.path())?;
             let pm = self.pm_bytes()?;
             let reader = ParquetMetaReader::from_file_size(&pm, pm_size).unwrap();
+            let header_ascii = reader.is_header_ascii_valid()
+                && reader
+                    .column_descriptor(column as usize)
+                    .unwrap()
+                    .flags()
+                    .is_ascii();
             let alloc = TestAllocatorState::new();
-            let mut flags = Vec::new();
+            let mut pm_flags = Vec::new();
+            let mut decoded_flags = Vec::new();
             for rg in 0..reader.row_group_count() as usize {
+                let chunk_ascii = header_ascii
+                    || reader
+                        .row_group(rg)
+                        .unwrap()
+                        .column_chunk(column as usize)
+                        .unwrap()
+                        .flags()
+                        .is_ascii();
+                pm_flags.push(vec![chunk_ascii; 4]);
+
                 let mut ctx = DecodeContext::new(parquet.as_ptr(), parquet.len() as u64);
                 let mut bufs = RowGroupBuffers::new(alloc.allocator());
                 let rows = decode_row_group(
@@ -7891,15 +7909,33 @@ mod tests {
                     4,
                 )?;
                 assert_eq!(rows, 4);
-                flags.push(
-                    bufs.column_buffers()[0]
-                        .aux_vec
-                        .as_chunks::<16>()
-                        .0
-                        .iter()
-                        .map(|entry| entry[0] & 0b10 != 0)
-                        .collect(),
-                );
+                let row_flags: Vec<bool> = bufs.column_buffers()[0]
+                    .aux_vec
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map(|entry| {
+                        let header = u32::from_le_bytes(entry[0..4].try_into().unwrap());
+                        let is_ascii_flag = header & 0b10 != 0;
+                        let is_null = header & 0b100 != 0;
+                        let len = (header >> 4) as usize;
+                        let is_bytes_ascii = if is_null || len == 0 {
+                            true
+                        } else {
+                            let ptr =
+                                u64::from_le_bytes(entry[8..16].try_into().unwrap()) as *const u8;
+                            // SAFETY: decoded VarcharSlice entry points into live parquet/data_vec bytes.
+                            unsafe { std::slice::from_raw_parts(ptr, len) }.is_ascii()
+                        };
+                        assert_eq!(
+                            is_ascii_flag,
+                            chunk_ascii || is_bytes_ascii,
+                            "rg {rg} col {column}: chunk_ascii={chunk_ascii}, is_bytes_ascii={is_bytes_ascii}"
+                        );
+                        is_ascii_flag
+                    })
+                    .collect();
+                decoded_flags.push(row_flags);
             }
             // the decode of all row groups at once, as an O3 merge reads them, flags alike
             let mut ctx = DecodeContext::new(parquet.as_ptr(), parquet.len() as u64);
@@ -7922,8 +7958,8 @@ mod tests {
                 .iter()
                 .map(|entry| entry[0] & 0b10 != 0)
                 .collect();
-            assert_eq!(range_flags, flags.concat());
-            Ok(flags)
+            assert_eq!(range_flags, decoded_flags.concat());
+            Ok(pm_flags)
         }
 
         fn is_header_ascii_valid(&self) -> Result<bool, Box<dyn Error>> {

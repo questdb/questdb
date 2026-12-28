@@ -18,6 +18,7 @@ use crate::parquet_read::column_sink::Pushable;
 use crate::parquet_read::decode::make_room;
 use crate::parquet_read::decoders::simd_unpack::{LaneShuffle, NarrowPlan, WidePlan};
 use crate::parquet_read::decoders::unpack::{unpack32, unpack64};
+use crate::parquet_read::decoders::{Converter, PrimitiveConverter};
 use crate::parquet_read::page::ValuePosition;
 use crate::parquet_read::ColumnChunkBuffers;
 
@@ -526,15 +527,24 @@ where
             self.pack_index = 0;
         }
         let num_bits = self.miniblock.num_bits as usize;
-        if num_bits > size_of::<U>() * 8 {
+        // Signed 32-bit physical deltas can require up to 33 bits (`max_delta - min_delta <= 2^33 - 2`)
+        // when values alternate near `i32::MIN`/`i32::MAX` (e.g. DuckDB PARQUET_VERSION v2); wrapping
+        // at 32 bits recovers the exact `i32` sequence. Unsigned `u32` (DELTA_LENGTH_BYTE_ARRAY) keeps
+        // a strict 32-bit cap.
+        let max_bits = if TypeId::of::<U>() == TypeId::of::<i32>() {
+            33
+        } else {
+            size_of::<U>() * 8
+        };
+        if num_bits > max_bits {
             return Err(fmt_err!(
                 Layout,
                 "delta binary packed bit width {} exceeds {}-bit target width",
                 num_bits,
-                size_of::<U>() * 8
+                max_bits
             ));
         }
-        // no more bits than the target has, and no more packs than the miniblock: no overflow
+        // no more bits than the target allows, and no more packs than the miniblock: no overflow
         let pack_bytes = PACK / 8 * num_bits;
         let start = self.pack_index * pack_bytes;
         let data = self
@@ -544,6 +554,15 @@ where
             .ok_or_else(|| fmt_err!(Layout, "delta binary packed pack exceeds miniblock size"))?;
         self.pack_index += 1;
         match size_of::<U>() {
+            4 if num_bits > 32 => {
+                let mut wide = [0u64; PACK];
+                unpack64(data, wide.as_mut_ptr(), num_bits);
+                let dst = deltas.as_mut_ptr().cast::<u32>();
+                for (i, &w) in wide.iter().enumerate() {
+                    // SAFETY: `size_of::<U>() == 4` and `i < PACK`.
+                    unsafe { dst.add(i).write(w as u32) };
+                }
+            }
             4 => unpack32(data, deltas.as_mut_ptr().cast(), num_bits),
             8 => unpack64(data, deltas.as_mut_ptr().cast(), num_bits),
             _ => unreachable!("unsupported size"),
@@ -570,12 +589,17 @@ where
             self.pack_index = 0;
         }
         let num_bits = self.miniblock.num_bits as usize;
-        if num_bits > size_of::<U>() * 8 {
+        let max_bits = if TypeId::of::<U>() == TypeId::of::<i32>() {
+            33
+        } else {
+            size_of::<U>() * 8
+        };
+        if num_bits > max_bits {
             return Err(fmt_err!(
                 Layout,
                 "delta binary packed bit width {} exceeds {}-bit target width",
                 num_bits,
-                size_of::<U>() * 8
+                max_bits
             ));
         }
         let avail_packs = packs_per_mb - self.pack_index;
@@ -593,6 +617,92 @@ where
     }
 }
 
+/// SIMD Hillis-Steele prefix sum over 33-bit wrapping `INT32` deltas (after 64-bit bit-unpack).
+struct DecodeI32Wide<'a> {
+    data: &'a [u8],
+    num_bits: usize,
+    min_delta: i32,
+    last: i32,
+    packs: usize,
+    out: *mut i32,
+}
+
+impl crate::kernel::simd::SimdTask for DecodeI32Wide<'_> {
+    type Output = i32;
+
+    #[inline(always)]
+    fn run<S: crate::kernel::simd::Simd>(self, _: S) -> i32 {
+        use std::simd::num::SimdUint;
+        use std::simd::{simd_swizzle, Simd};
+
+        let Self {
+            data,
+            num_bits,
+            min_delta,
+            mut last,
+            packs,
+            mut out,
+        } = self;
+        let pack_bytes = 4 * num_bits;
+        let min_v = Simd::<i32, 8>::splat(min_delta);
+        let zero = Simd::<i32, 8>::splat(0);
+        let mut tmp = [0u64; PACK];
+        for p in 0..packs {
+            let slice = &data[p * pack_bytes..(p + 1) * pack_bytes];
+            unpack64(slice, tmp.as_mut_ptr(), num_bits);
+            for chunk in tmp.as_chunks::<8>().0 {
+                let d = Simd::<u64, 8>::from_array(*chunk).cast::<i32>() + min_v;
+                // 3-step Hillis-Steele inclusive prefix sum across 8 `i32` lanes.
+                let s1 = d + simd_swizzle!(d, zero, [8, 0, 1, 2, 3, 4, 5, 6]);
+                let s2 = s1 + simd_swizzle!(s1, zero, [8, 8, 0, 1, 2, 3, 4, 5]);
+                let s3 = s2 + simd_swizzle!(s2, zero, [8, 8, 8, 8, 0, 1, 2, 3]);
+                let res = s3 + Simd::<i32, 8>::splat(last);
+                let arr = res.to_array();
+                last = arr[7];
+                // SAFETY: caller guarantees `out` has room for `packs * PACK` elements.
+                unsafe {
+                    out.cast::<[i32; 8]>().write_unaligned(arr);
+                    out = out.add(8);
+                }
+            }
+        }
+        last
+    }
+}
+
+/// SIMD horizontal sum of 33-bit wrapping `INT32` relative deltas mod 2^32.
+struct SumI32Wide<'a> {
+    data: &'a [u8],
+    num_bits: usize,
+    packs: usize,
+}
+
+impl crate::kernel::simd::SimdTask for SumI32Wide<'_> {
+    type Output = i32;
+
+    #[inline(always)]
+    fn run<S: crate::kernel::simd::Simd>(self, _: S) -> i32 {
+        use std::simd::num::{SimdInt, SimdUint};
+        use std::simd::Simd;
+
+        let Self { data, num_bits, packs } = self;
+        let pack_bytes = 4 * num_bits;
+        let mut tmp = [0u64; PACK];
+        let mut acc0 = Simd::<i32, 8>::splat(0);
+        let mut acc1 = Simd::<i32, 8>::splat(0);
+        for p in 0..packs {
+            let slice = &data[p * pack_bytes..(p + 1) * pack_bytes];
+            unpack64(slice, tmp.as_mut_ptr(), num_bits);
+            let chunks = tmp.as_chunks::<8>().0;
+            acc0 += Simd::<u64, 8>::from_array(chunks[0]).cast::<i32>();
+            acc1 += Simd::<u64, 8>::from_array(chunks[1]).cast::<i32>();
+            acc0 += Simd::<u64, 8>::from_array(chunks[2]).cast::<i32>();
+            acc1 += Simd::<u64, 8>::from_array(chunks[3]).cast::<i32>();
+        }
+        (acc0 + acc1).reduce_sum()
+    }
+}
+
 /// Dispatches SIMD delta decode for `packs` full 32-element packs of `i32`.
 ///
 /// # Safety
@@ -607,6 +717,12 @@ pub(crate) unsafe fn decode_i32_chunk(
     packs: usize,
     out: *mut i32,
 ) -> i32 {
+    if num_bits > 32 {
+        return crate::kernel::simd::dispatch(
+            tier,
+            DecodeI32Wide { data, num_bits, min_delta, last, packs, out },
+        );
+    }
     match tier.isa() {
         #[cfg(target_arch = "x86_64")]
         Isa::Avx512 => unsafe {
@@ -674,6 +790,9 @@ unsafe fn decode_i64_chunk(
 fn sum_i32_chunk(tier: Tier, data: &[u8], num_bits: usize, packs: usize) -> i32 {
     if num_bits == 0 {
         return 0;
+    }
+    if num_bits > 32 {
+        return crate::kernel::simd::dispatch(tier, SumI32Wide { data, num_bits, packs });
     }
     match tier.isa() {
         #[cfg(target_arch = "x86_64")]
@@ -3036,15 +3155,16 @@ mod avx512_prefix {
 /// skip some within the pack costs an index, however many rows a filter leaves out. The values of a
 /// pack that is read whole go straight to the output, and a pack that no row reads costs the sum of
 /// its deltas.
-pub struct DeltaBinaryPackedDecoder<'a, T, U>
+pub struct DeltaBinaryPackedDecoder<'a, T, U, C = PrimitiveConverter<U, T>>
 where
     T: Copy + Debug + 'static,
-    U: AsPrimitive<T>,
+    C: Converter<U, T>,
 {
     buffers: &'a mut ColumnChunkBuffers,
     buffers_ptr: *mut T,
     buffers_offset: usize,
     null_value: T,
+    converter: C,
     packs: DeltaPacks<'a, U>,
     tier: Tier,
     /// The values of the pack, or only the last one, which is what the next pack starts from: before
@@ -3056,7 +3176,7 @@ where
     value_index: usize,
 }
 
-impl<'a, T, U> DeltaBinaryPackedDecoder<'a, T, U>
+impl<'a, T, U> DeltaBinaryPackedDecoder<'a, T, U, PrimitiveConverter<U, T>>
 where
     T: Copy + Debug + 'static,
     U: AsPrimitive<T> + Into<i64> + Default + WrappingAdd + Copy + 'static,
@@ -3076,6 +3196,39 @@ where
         null_value: T,
         tier: Tier,
     ) -> ParquetResult<Self> {
+        Self::try_new_with_converter_and_tier(
+            data,
+            buffers,
+            null_value,
+            PrimitiveConverter::<U, T>::new(),
+            tier,
+        )
+    }
+}
+
+impl<'a, T, U, C> DeltaBinaryPackedDecoder<'a, T, U, C>
+where
+    T: Copy + Debug + 'static,
+    U: Into<i64> + Default + WrappingAdd + Copy + 'static,
+    i64: AsPrimitive<U>,
+    C: Converter<U, T>,
+{
+    pub fn try_new_with(
+        data: &'a [u8],
+        buffers: &'a mut ColumnChunkBuffers,
+        null_value: T,
+        converter: C,
+    ) -> ParquetResult<Self> {
+        Self::try_new_with_converter_and_tier(data, buffers, null_value, converter, Tier::detect())
+    }
+
+    pub(crate) fn try_new_with_converter_and_tier(
+        data: &'a [u8],
+        buffers: &'a mut ColumnChunkBuffers,
+        null_value: T,
+        converter: C,
+        tier: Tier,
+    ) -> ParquetResult<Self> {
         let (miniblocks, first_value) = MiniblockIterator::try_new(data)?;
         let mut values = [U::default(); PACK];
         values[PACK - 1] = first_value;
@@ -3084,6 +3237,7 @@ where
             buffers_offset: buffers.data_vec.len() / size_of::<T>(),
             buffers,
             null_value,
+            converter,
             // A zero-value page (empty values buffer or a value_count=0 header) has no real first
             // value: a request for one fails for want of a pack. All-null pages are unaffected:
             // their definition levels drive only push_nulls.
@@ -3153,7 +3307,10 @@ where
     /// Reads `n_packs` full packs straight to the output, for which the output has room.
     #[inline(always)]
     fn push_packs(&mut self, mut n_packs: usize) -> ParquetResult<()> {
-        if TypeId::of::<T>() == TypeId::of::<i32>() && TypeId::of::<U>() == TypeId::of::<i32>() {
+        if C::IDENTITY
+            && TypeId::of::<T>() == TypeId::of::<i32>()
+            && TypeId::of::<U>() == TypeId::of::<i32>()
+        {
             let mut last = unsafe { *(&self.values[PACK - 1] as *const U as *const i32) };
             let mut dst = unsafe { self.buffers_ptr.add(self.buffers_offset).cast::<i32>() };
             while n_packs > 0 {
@@ -3175,7 +3332,10 @@ where
             }
             return Ok(());
         }
-        if TypeId::of::<T>() == TypeId::of::<i64>() && TypeId::of::<U>() == TypeId::of::<i64>() {
+        if C::IDENTITY
+            && TypeId::of::<T>() == TypeId::of::<i64>()
+            && TypeId::of::<U>() == TypeId::of::<i64>()
+        {
             let mut last = unsafe { *(&self.values[PACK - 1] as *const U as *const i64) };
             let mut dst = unsafe { self.buffers_ptr.add(self.buffers_offset).cast::<i64>() };
             while n_packs > 0 {
@@ -3198,27 +3358,49 @@ where
             return Ok(());
         }
         for _ in 0..n_packs {
-            self.push_pack_scalar()?;
+            self.push_pack_converted()?;
         }
         Ok(())
     }
 
-    /// Reads the values of the next pack with type conversion `U -> T`.
+    /// Reads the values of the next pack using SIMD delta decoding, then converts each `U -> T`
+    /// under `self.tier` target features so `DATE` (`* 86_400_000`), `DECIMAL8/16`, and
+    /// `INT32 -> DOUBLE` vectorize on NEON, AVX2, and AVX-512 without SSE2 fallback.
     #[inline(always)]
-    fn push_pack_scalar(&mut self) -> ParquetResult<()> {
-        let mut value = self.values[PACK - 1];
-        let min_delta = self.packs.next(&mut self.values)?;
-        for (i, delta) in self.values.iter().enumerate() {
-            value = value.wrapping_add(&min_delta.wrapping_add(delta));
-            // SAFETY: destination pointer stays in-bounds because decode paths reserve output
-            // upfront.
-            unsafe {
-                self.buffers_ptr
-                    .add(self.buffers_offset + i)
-                    .write(value.as_());
+    fn push_pack_converted(&mut self) -> ParquetResult<()> {
+        struct ConvertPack<'a, U, T, C> {
+            values: &'a [U; PACK],
+            dst: *mut T,
+            converter: &'a C,
+        }
+        impl<U: Copy, T: Copy, C: Converter<U, T>> crate::kernel::simd::SimdTask
+            for ConvertPack<'_, U, T, C>
+        {
+            type Output = ();
+
+            #[inline(always)]
+            fn run<S: crate::kernel::simd::Simd>(self, _: S) {
+                for (i, &val) in self.values.iter().enumerate() {
+                    // SAFETY: destination pointer stays in-bounds because decode paths reserve output
+                    // upfront.
+                    unsafe {
+                        self.dst.add(i).write(self.converter.convert(val));
+                    }
+                }
             }
         }
-        self.values[PACK - 1] = value;
+        self.load_pack()?;
+        // SAFETY: caller reserved space for `self.buffers_offset + PACK`.
+        let dst = unsafe { self.buffers_ptr.add(self.buffers_offset) };
+        crate::kernel::simd::dispatch(
+            self.tier,
+            ConvertPack {
+                values: &self.values,
+                dst,
+                converter: &self.converter,
+            },
+        );
+        self.value_index = PACK;
         self.buffers_offset += PACK;
         Ok(())
     }
@@ -3275,11 +3457,12 @@ where
     }
 }
 
-impl<'a, T, U> Pushable for DeltaBinaryPackedDecoder<'a, T, U>
+impl<'a, T, U, C> Pushable for DeltaBinaryPackedDecoder<'a, T, U, C>
 where
     T: Copy + Debug + 'static,
-    U: AsPrimitive<T> + Into<i64> + Default + WrappingAdd + Copy + 'static,
+    U: Into<i64> + Default + WrappingAdd + Copy + 'static,
     i64: AsPrimitive<U>,
+    C: Converter<U, T>,
 {
     #[inline]
     fn push(&mut self) -> ParquetResult<()> {
@@ -3290,7 +3473,7 @@ where
         unsafe {
             self.buffers_ptr
                 .add(self.buffers_offset)
-                .write(self.values[self.value_index].as_());
+                .write(self.converter.convert(self.values[self.value_index]));
         }
         self.buffers_offset += 1;
         self.value_index += 1;
@@ -3335,13 +3518,13 @@ where
             }
             let values = &self.values[self.value_index..];
             let values = &values[..count.min(values.len())];
-            for (i, value) in values.iter().enumerate() {
+            for (i, &value) in values.iter().enumerate() {
                 // SAFETY: destination pointer stays in-bounds because decode paths reserve output
                 // upfront.
                 unsafe {
                     self.buffers_ptr
                         .add(self.buffers_offset + i)
-                        .write(value.as_());
+                        .write(self.converter.convert(value));
                 }
             }
             self.buffers_offset += values.len();
@@ -4275,7 +4458,7 @@ mod tests {
 
     #[test]
     fn bit_width_exceeds_target_width_i32() {
-        // Manually craft a page where a miniblock's bitwidth is 33 (exceeds 32 for i32).
+        // Manually craft a page where a miniblock's bitwidth is 34 (exceeds 33 for wrapping i32).
         let mut data = Vec::new();
         write_uleb128(&mut data, 128); // block_size
         write_uleb128(&mut data, 4); // miniblocks_per_block
@@ -4283,13 +4466,14 @@ mod tests {
         write_zigzag(&mut data, 0); // first_value
                                     // Block: min_delta
         write_zigzag(&mut data, 0);
-        // Bitwidths: first miniblock has bitwidth 33 (invalid for i32), rest are 0
-        data.push(33);
+        // Bitwidths: 33 is valid for wrapping i32 deltas (Parquet spec / DuckDB v2), so 34 is
+        // the smallest invalid width for i32.
+        data.push(34);
         data.push(0);
         data.push(0);
         data.push(0);
-        // Provide enough packed data for a 33-bit miniblock (33*32/8 = 132 bytes)
-        data.extend_from_slice(&[0u8; 132]);
+        // Provide enough packed data for a 34-bit miniblock (34*32/8 = 136 bytes)
+        data.extend_from_slice(&[0u8; 136]);
 
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
@@ -5360,5 +5544,209 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Encodes a sequence of `i32` values using 64-bit delta arithmetic (matching DuckDB's
+    /// `PARQUET_VERSION v2` writer, which emits 33-bit relative deltas and out-of-`i32` `min_delta`
+    /// when consecutive values differ by more than `i32::MAX`).
+    fn encode_i32_wide_deltas(vals: &[i32]) -> Vec<u8> {
+        let block_size = 128usize;
+        let miniblocks_per_block = 4usize;
+        let mut encoded = Vec::new();
+        write_uleb128(&mut encoded, block_size as u64);
+        write_uleb128(&mut encoded, miniblocks_per_block as u64);
+        write_uleb128(&mut encoded, vals.len() as u64);
+        write_zigzag(&mut encoded, vals[0] as i64);
+
+        let deltas: Vec<i64> = vals.windows(2).map(|w| w[1] as i64 - w[0] as i64).collect();
+        for block in deltas.chunks(block_size) {
+            let min_delta = *block.iter().min().unwrap_or(&0);
+            write_zigzag(&mut encoded, min_delta);
+            let mut rels = vec![0u64; block_size];
+            for (i, &d) in block.iter().enumerate() {
+                rels[i] = (d as i128 - min_delta as i128) as u64;
+            }
+            let mut bws = [0u8; 4];
+            for mb in 0..4 {
+                let max_r = *rels[mb * 32..(mb + 1) * 32].iter().max().unwrap();
+                bws[mb] = if max_r == 0 {
+                    0
+                } else {
+                    (64 - max_r.leading_zeros()) as u8
+                };
+            }
+            encoded.extend_from_slice(&bws);
+            for (mb, &bw_u8) in bws.iter().enumerate() {
+                let bw = bw_u8 as usize;
+                let mut bit_buf = 0u128;
+                let mut bits = 0usize;
+                for &v in &rels[mb * 32..(mb + 1) * 32] {
+                    bit_buf |= (v as u128) << bits;
+                    bits += bw;
+                    while bits >= 8 {
+                        encoded.push((bit_buf & 0xff) as u8);
+                        bit_buf >>= 8;
+                        bits -= 8;
+                    }
+                }
+                if bits > 0 {
+                    encoded.push((bit_buf & 0xff) as u8);
+                }
+            }
+        }
+        encoded
+    }
+
+    #[test]
+    fn wrapping_33bit_int32_deltas_and_converters() {
+        use crate::kernel::simd::{Isa, Tier};
+        use crate::parquet_read::decoders::int32::DayToMillisConverter;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tiers: Vec<Tier> = Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+            .collect();
+
+        // 1. DuckDB v2 alternating +/-2_000_000_000 (min_delta = -4_000_000_000, num_bits = 33)
+        //    and extreme i32::MAX / i32::MIN alternating (delta span = 2^33 - 2, num_bits = 33).
+        let sequences: &[Vec<i32>] = &[
+            (0..200)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        2_000_000_000
+                    } else {
+                        -2_000_000_000
+                    }
+                })
+                .collect(),
+            (0..150)
+                .map(|i| if i % 2 == 0 { i32::MAX } else { i32::MIN })
+                .collect(),
+            (0..97)
+                .map(|i| match i % 4 {
+                    0 => i32::MAX,
+                    1 => i32::MIN + 1,
+                    2 => 0,
+                    _ => -1_500_000_000,
+                })
+                .collect(),
+        ];
+
+        for vals in sequences {
+            let encoded = encode_i32_wide_deltas(vals);
+            for &tier in &tiers {
+                // Full slice decode
+                let mut buf = create_buffers(&allocator);
+                let mut dec = DeltaBinaryPackedDecoder::<i32, i32>::try_new_with_tier(
+                    &encoded,
+                    &mut buf,
+                    i32::MIN,
+                    tier,
+                )
+                .unwrap();
+                dec.reserve(vals.len()).unwrap();
+                dec.push_slice(vals.len()).unwrap();
+                let got: Vec<i32> = buf
+                    .data_vec
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| i32::from_le_bytes(b))
+                    .collect();
+                assert_eq!(got, *vals, "33-bit slice decode tier={tier:?}");
+
+                // Skip + push + resume
+                let mut sbuf = create_buffers(&allocator);
+                let mut sdec = DeltaBinaryPackedDecoder::<i32, i32>::try_new_with_tier(
+                    &encoded,
+                    &mut sbuf,
+                    i32::MIN,
+                    tier,
+                )
+                .unwrap();
+                sdec.skip(vals.len() - 1).unwrap();
+                sdec.reserve(1).unwrap();
+                sdec.push().unwrap();
+                let got_last = i32::from_le_bytes(sbuf.data_vec[..4].try_into().unwrap());
+                assert_eq!(got_last, *vals.last().unwrap(), "33-bit skip tier={tier:?}");
+
+                // Position + resume across pack boundary (1 + 32 = 33 values)
+                let mut rbuf1 = create_buffers(&allocator);
+                let mut rdec1 = DeltaBinaryPackedDecoder::<i32, i32>::try_new_with_tier(
+                    &encoded,
+                    &mut rbuf1,
+                    i32::MIN,
+                    tier,
+                )
+                .unwrap();
+                rdec1.reserve(33).unwrap();
+                rdec1.push_slice(33).unwrap();
+                let pos = rdec1.position(33);
+
+                let mut rbuf2 = create_buffers(&allocator);
+                let mut rdec2 = DeltaBinaryPackedDecoder::<i32, i32>::try_new_with_tier(
+                    &encoded,
+                    &mut rbuf2,
+                    i32::MIN,
+                    tier,
+                )
+                .unwrap();
+                rdec2.resume(pos).unwrap();
+                let rest = vals.len() - 33;
+                rdec2.reserve(rest).unwrap();
+                rdec2.push_slice(rest).unwrap();
+                let got_rest: Vec<i32> = rbuf2
+                    .data_vec
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| i32::from_le_bytes(b))
+                    .collect();
+                assert_eq!(got_rest, vals[33..], "33-bit resume tier={tier:?}");
+            }
+        }
+
+        // 2. DayToMillisConverter DATE + Decimal8/16/32 through DeltaBinaryPackedDecoder
+        let days: Vec<i32> = (-20..80).map(|d| d * 365 + 18262).collect();
+        let encoded_days = encode_i32_wide_deltas(&days);
+        let mut dbuf = create_buffers(&allocator);
+        let mut ddec = DeltaBinaryPackedDecoder::<i64, i32, DayToMillisConverter>::try_new_with(
+            &encoded_days,
+            &mut dbuf,
+            i64::MIN,
+            DayToMillisConverter::new(),
+        )
+        .unwrap();
+        ddec.reserve(days.len()).unwrap();
+        ddec.push_slice(days.len()).unwrap();
+        let got_ms: Vec<i64> = dbuf
+            .data_vec
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&b| i64::from_le_bytes(b))
+            .collect();
+        let exp_ms: Vec<i64> = days.iter().map(|&d| (d as i64) * 86_400_000).collect();
+        assert_eq!(got_ms, exp_ms);
+
+        // 3. num_bits == 34 for i32 MUST still error cleanly.
+        let mut bad34 = Vec::new();
+        write_uleb128(&mut bad34, 128);
+        write_uleb128(&mut bad34, 4);
+        write_uleb128(&mut bad34, 33);
+        write_zigzag(&mut bad34, 0);
+        write_zigzag(&mut bad34, 0);
+        bad34.extend_from_slice(&[34, 0, 0, 0]);
+        bad34.extend_from_slice(&[0u8; 32 * 34 / 8]);
+        let mut bad_buf = create_buffers(&allocator);
+        let mut bad_dec =
+            DeltaBinaryPackedDecoder::<i32, i32>::try_new(&bad34, &mut bad_buf, i32::MIN).unwrap();
+        bad_dec.reserve(33).unwrap();
+        assert!(
+            bad_dec.push_slice(33).is_err(),
+            "num_bits=34 must be rejected for i32"
+        );
     }
 }

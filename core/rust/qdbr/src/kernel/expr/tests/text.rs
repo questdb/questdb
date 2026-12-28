@@ -2482,3 +2482,540 @@ fn review_round1_text_simd_edge_cases() {
         }
     }
 }
+
+/// Tests `LENGTH` and `OCTET_LENGTH` on native `VARCHAR` aux entries stored without the
+/// `VARCHAR_ASCII` flag bit (inlined lengths 0..=9, ASCII, 2/3/4-byte UTF-8, invalid UTF-8,
+/// trailing non-zero unused bytes, out-of-line, NULLs, and non-multiple-of-8 batch tails).
+#[test]
+fn length_varchar_inlined_without_ascii_flag() {
+    use SqlType as T;
+    let tas = TestAllocatorState::new();
+
+    // Build native VARCHAR aux + data buffers manually with ASCII bit = 0 for all entries.
+    let cases: &[Option<(&[u8], bool)>] = &[
+        None,                                                    // NULL
+        Some((b"", false)),                                      // len 0
+        Some((b"a", false)),                                     // len 1 ASCII
+        Some((b"ab", false)),                                    // len 2 ASCII
+        Some((b"AIR", false)),                                   // len 3 ASCII
+        Some((b"MAIL", false)),                                  // len 4 ASCII
+        Some((b"TRUCK", false)),                                 // len 5 ASCII
+        Some((b"123456", false)),                                // len 6 ASCII
+        Some((b"REG AIR", false)),                               // len 7 ASCII
+        Some((b"12345678", false)),                              // len 8 ASCII
+        Some((b"123456789", false)),                             // len 9 ASCII (max inline)
+        Some((b"TRUCK", true)), // len 5 ASCII with 0x80 garbage in unused inline byte 8
+        Some(("\u{00e9}".as_bytes(), false)), // 2-byte UTF-8 (1 char)
+        Some(("a\u{00e9}b".as_bytes(), false)), // 4 bytes, 3 chars
+        Some(("\u{2603}12345".as_bytes(), false)), // 8 bytes, 6 chars
+        Some(("x\u{1f600}yz".as_bytes(), false)), // 7 bytes, 4 chars
+        Some(("12345\u{1f600}".as_bytes(), false)), // 9 bytes, 6 chars (high bits in hi word)
+        Some((b"ab\xFFcd", false)), // invalid UTF-8 inlined
+        Some((b"0123456789abcdef", false)), // out-of-line ASCII (len 16)
+        Some(("0123456789\u{00e9}\u{1f600}".as_bytes(), false)), // out-of-line UTF-8
+    ];
+
+    let mut aux: Vec<u8> = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    let mut exp_chars: Vec<i32> = Vec::new();
+    let mut exp_octets: Vec<i32> = Vec::new();
+
+    // Repeat cases to test multiple SIMD chunks plus odd tail (37 rows).
+    let rows = 37usize;
+    for r in 0..rows {
+        let case = cases[r % cases.len()];
+        let mut entry = [0u8; 16];
+        match case {
+            None => {
+                entry[0] = 4; // VARCHAR_NULL
+                exp_chars.push(-1);
+                exp_octets.push(-1);
+            }
+            Some((bytes, add_high_garbage)) => {
+                let len = bytes.len();
+                let chars = bytes.iter().filter(|&&b| (b as i8) >= -0x40).count() as i32;
+                exp_chars.push(chars);
+                exp_octets.push(len as i32);
+                if len <= 9 {
+                    // INLINED = 1, ASCII = 0
+                    entry[0] = ((len as u8) << 4) | 1;
+                    entry[1..1 + len].copy_from_slice(bytes);
+                    if add_high_garbage && len < 9 {
+                        // Put high-bit garbage in unused inline slot; must still compute exact count.
+                        entry[1 + len] = 0x80;
+                    }
+                    let offset = data.len() as u64;
+                    entry[10..16].copy_from_slice(&offset.to_le_bytes()[..6]);
+                } else {
+                    // Out-of-line, ASCII = 0
+                    let head = (len as u32) << 4;
+                    entry[0..4].copy_from_slice(&head.to_le_bytes());
+                    entry[4..10].copy_from_slice(&bytes[..6]);
+                    let offset = data.len() as u64;
+                    entry[10..16].copy_from_slice(&offset.to_le_bytes()[..6]);
+                    data.extend_from_slice(bytes);
+                }
+            }
+        }
+        aux.extend_from_slice(&entry);
+    }
+
+    let desc = ColumnDesc {
+        layout: layout::VARCHAR,
+        ty: T::VARCHAR.code(),
+        data: data.as_ptr() as u64,
+        data_size: data.len() as u64,
+        aux: aux.as_ptr() as u64,
+        aux_size: aux.len() as u64,
+        identity_step: 1,
+        ..ColumnDesc::default()
+    };
+
+    let mut w = Writer::default();
+    let c0 = w.column(0, T::VARCHAR);
+    let l_chars = w.call("LENGTH_VARCHAR", T::INT, &[c0]);
+    let c1 = w.column(0, T::VARCHAR);
+    let l_octets = w.call("LENGTH_BYTES", T::INT, &[c1]);
+    // Also exercise `VarcharEntries::views` + `length_varchar` on computed `LEFT(c, 5)`.
+    let c2 = w.column(0, T::VARCHAR);
+    let k5 = w.constant(T::INT, &5i32.to_le_bytes());
+    let lf = w.call("LEFT", T::VARCHAR, &[c2, k5]);
+    let l_left = w.call("LENGTH_VARCHAR", T::INT, &[lf]);
+    w.root(l_chars);
+    w.root(l_octets);
+    w.root(l_left);
+
+    for tier in tiers() {
+        for &n in &[1usize, 7, 8, 9, 17, rows] {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            // SAFETY: buffers outlive evaluation.
+            unsafe { st.evaluate(&[desc], n) }.unwrap();
+            assert_eq!(
+                values::<i32>(&st.outputs()[0], n),
+                &exp_chars[..n],
+                "LENGTH_VARCHAR n={n} tier={tier:?}"
+            );
+            assert_eq!(
+                values::<i32>(&st.outputs()[1], n),
+                &exp_octets[..n],
+                "OCTET_LENGTH n={n} tier={tier:?}"
+            );
+            let got_left = values::<i32>(&st.outputs()[2], n);
+            for r in 0..n {
+                let exp = match cases[r % cases.len()] {
+                    None => -1,
+                    Some((bytes, _)) => match std::str::from_utf8(bytes) {
+                        Ok(s) => s.chars().count().min(5) as i32,
+                        Err(_) => -1,
+                    },
+                };
+                assert_eq!(
+                    got_left[r], exp,
+                    "LENGTH(LEFT(c,5)) row={r} n={n} tier={tier:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Tests direct UTF-8 `SUBSTRING(varchar, ...)` against an independent UTF-16 code-unit oracle
+/// across ASCII (prefix-2 fast path and general SIMD path), 2/3/4-byte UTF-8, split surrogates,
+/// invalid UTF-8 inside/after the slice, negative lengths, fallible start/len suppression,
+/// native VARCHAR, and Parquet VARCHAR_SLICE.
+#[test]
+fn substring_utf8_direct_matches_utf16_semantics() {
+    use crate::kernel::expr::types::nulls;
+    use SqlType as T;
+    let tas = TestAllocatorState::new();
+
+    // Independent UTF-16 code-unit reference oracle matching Java's VarcharFunction.getStrA +
+    // SubStringFunctionFactory / SubStringFromFunctionFactory.
+    let oracle_3 =
+        |bytes: Option<&[u8]>, start: i32, len: i32, is_const: bool| -> Option<Vec<u8>> {
+            let bytes = bytes?;
+            let s = std::str::from_utf8(bytes).ok()?;
+            if (is_const && start.wrapping_add(len) < 1) || start == nulls::INT || len == nulls::INT
+            {
+                return None;
+            }
+            let u16s: Vec<u16> = s.encode_utf16().collect();
+            let s_idx = start.wrapping_sub(1).max(0) as usize;
+            let e_raw = if len > 0 {
+                start.wrapping_add(len).wrapping_sub(1).max(0) as usize
+            } else {
+                0
+            };
+            let end = u16s.len().min(e_raw);
+            let slice = u16s.get(s_idx..end).unwrap_or_default();
+            Some(slice.iter().flat_map(|u| u.to_le_bytes()).collect())
+        };
+    let oracle_2 = |bytes: Option<&[u8]>, start: i32| -> Option<Vec<u8>> {
+        let bytes = bytes?;
+        let s = std::str::from_utf8(bytes).ok()?;
+        if start == nulls::INT {
+            return None;
+        }
+        let u16s: Vec<u16> = s.encode_utf16().collect();
+        let s_idx = start.wrapping_sub(1).max(0) as usize;
+        let slice = u16s.get(s_idx..).unwrap_or_default();
+        Some(slice.iter().flat_map(|u| u.to_le_bytes()).collect())
+    };
+
+    let raw_inputs: Vec<Option<Vec<u8>>> = vec![
+        None,
+        Some(b"".to_vec()),
+        Some(b"a".to_vec()),
+        Some(b"ab".to_vec()),
+        Some(b"abc".to_vec()),
+        Some(b"13-987-654-3210".to_vec()),
+        Some(
+            b"https://example.com/some/very/long/url/that/exceeds/sixty/four/bytes/easily".to_vec(),
+        ),
+        Some("caf\u{00e9}s".as_bytes().to_vec()),
+        Some("\u{2603}\u{ffff}xyz".as_bytes().to_vec()),
+        // Long non-ASCII strings (> 128 bytes) exercising SIMD UTF-8 -> UTF-16 offset scanning
+        // with 4-byte emoji straddling 16/32/64-byte boundaries (offsets 15, 31, 61, 62, 63).
+        Some(
+            format!(
+                "{}\u{1f600}{}\u{1f680}{}\u{00e9}{}\u{2603}{}\u{1f600}tail",
+                "a".repeat(15),
+                "b".repeat(12),
+                "c".repeat(28),
+                "d".repeat(10),
+                "e".repeat(70),
+            )
+            .into_bytes(),
+        ),
+        Some(
+            format!(
+                "{}\u{1f600}{}\u{1f600}end",
+                "\u{00e9}".repeat(32),
+                "\u{2603}".repeat(24),
+            )
+            .into_bytes(),
+        ),
+        Some("A\u{1f600}B".as_bytes().to_vec()),
+        Some("\u{1f600}\u{10ffff}".as_bytes().to_vec()),
+        Some("pre\u{00e9}\u{1f600}\u{2603}post".as_bytes().to_vec()),
+        Some(b"hello\xFFworld".to_vec()), // invalid UTF-8 AFTER [1..5]
+        Some(b"\xFFhello".to_vec()),      // invalid UTF-8 BEFORE slice
+        Some(b"ab\xC0\xAFcd".to_vec()),   // overlong UTF-8 inside slice
+        Some(b"AIR".to_vec()),
+        Some(b"MAIL".to_vec()),
+        Some(b"RAIL".to_vec()),
+        Some(b"SHIP".to_vec()),
+    ];
+    let n = raw_inputs.len();
+    let native_col = Column::varchar(&raw_inputs);
+
+    // Build Parquet VARCHAR_SLICE descriptor with mixed ASCII flags (some flagged, some unflagged).
+    let mut slice_aux: Vec<[u64; 2]> = Vec::with_capacity(n);
+    for (i, item) in raw_inputs.iter().enumerate() {
+        match item {
+            None => slice_aux.push([4, 0]),
+            Some(b) => {
+                // Deliberately leave ASCII bit clear on odd rows to exercise unflagged path too.
+                let flag = if b.is_ascii() && i % 2 == 0 {
+                    3u64
+                } else {
+                    1u64
+                };
+                slice_aux.push([((b.len() as u64) << 4) | flag, b.as_ptr() as u64]);
+            }
+        }
+    }
+    let slice_desc = ColumnDesc {
+        layout: layout::VARCHAR_SLICE,
+        ty: T::VARCHAR.code(),
+        aux: slice_aux.as_ptr() as u64,
+        aux_size: (slice_aux.len() * 16) as u64,
+        identity_step: 1,
+        ..ColumnDesc::default()
+    };
+
+    // 1. Exhaustive constant (start, len) bounds including prefix-2, general, empty, negative,
+    // split-surrogate, and overflow bounds.
+    let bounds = [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (1, 10),
+        (1, 0),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (3, 1),
+        (3, 2),
+        (4, 2),
+        (5, 2),
+        (16, 1),
+        (16, 2),
+        (17, 1),
+        (17, 20),
+        (30, 5),
+        (31, 35),
+        (32, 3),
+        (33, 40),
+        (58, 12),
+        (60, 80),
+        (1, 50),
+        (1, 120),
+        (0, 2),
+        (-2, 5),
+        (-5, 2),
+        (100, 5),
+        (1, i32::MAX),
+        (i32::MAX, 5),
+        (i32::MAX, i32::MAX),
+        (i32::MIN + 1, 2),
+        (1, i32::MIN + 1),
+        (1, nulls::INT),
+        (nulls::INT, 2),
+    ];
+    for &(start, len) in &bounds {
+        let mut w = Writer::default();
+        let c = w.column(0, T::VARCHAR);
+        let s = w.constant(T::INT, &start.to_le_bytes());
+        let l = w.constant(T::INT, &len.to_le_bytes());
+        let sub = w.call("SUBSTRING", T::STRING, &[c, s, l]);
+        w.root(sub);
+        let expected: Vec<Option<Vec<u8>>> = raw_inputs
+            .iter()
+            .map(|b| oracle_3(b.as_deref(), start, len, true))
+            .collect();
+        for desc in [native_col.desc(), slice_desc] {
+            for tier in tiers() {
+                let mut st = state_on(&w, tier, &tas);
+                st.open().unwrap();
+                // SAFETY: buffers outlive evaluation.
+                unsafe { st.evaluate(&[desc], n) }.unwrap();
+                assert!(st.errors().is_empty(), "start={start} len={len}");
+                assert_eq!(
+                    read(&st.outputs()[0], n),
+                    expected,
+                    "SUBSTRING(col, {start}, {len}) layout={} tier={tier:?}",
+                    desc.layout
+                );
+            }
+        }
+    }
+
+    // 2. 2-arg SUBSTRING(varchar, start) with constant and column starts.
+    for start in [
+        i32::MIN + 1,
+        -2,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        10,
+        100,
+        i32::MAX,
+        nulls::INT,
+    ] {
+        let mut w = Writer::default();
+        let c = w.column(0, T::VARCHAR);
+        let s = w.constant(T::INT, &start.to_le_bytes());
+        let sub = w.call("SUBSTRING", T::STRING, &[c, s]);
+        w.root(sub);
+        let expected: Vec<Option<Vec<u8>>> = raw_inputs
+            .iter()
+            .map(|b| oracle_2(b.as_deref(), start))
+            .collect();
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            unsafe { st.evaluate(&[native_col.desc()], n) }.unwrap();
+            assert_eq!(
+                read(&st.outputs()[0], n),
+                expected,
+                "SUBSTRING(col, {start})"
+            );
+        }
+    }
+
+    // 3. Column start & column length + negative length ordering against invalid UTF-8:
+    // invalid UTF-8 row with len=-1 MUST produce NULL without error, while valid row fails.
+    {
+        let invalid_and_valid = vec![
+            None,
+            Some(b"bad\xFFutf8".to_vec()),
+            Some("A\u{1f600}B".as_bytes().to_vec()),
+            Some(b"valid".to_vec()),
+        ];
+        let col = Column::varchar(&invalid_and_valid);
+        let starts = [5i32, 5, 2, 5];
+        let lens = [-1i32, -1, 2, -1];
+        let mut w = Writer::default();
+        let c0 = w.column(0, T::VARCHAR);
+        let c1 = w.column(1, T::INT);
+        let c2 = w.column(2, T::INT);
+        let sub = w.call("SUBSTRING", T::STRING, &[c0, c1, c2]);
+        w.root(sub);
+        let mut st = state(&w, &tas);
+        st.open().unwrap();
+        let descs = [col.desc(), fixed(T::INT, &starts), fixed(T::INT, &lens)];
+        unsafe { st.evaluate(&descs, 4) }.unwrap();
+        // Rows 0 (NULL) and 1 (invalid UTF-8) must NOT error; row 3 ("valid", 5, -1) MUST error.
+        assert_eq!(st.errors().len(), 1);
+        assert_eq!(st.errors()[0].row, 3);
+        let out = read(&st.outputs()[0], 4);
+        assert_eq!(out[0], None);
+        assert_eq!(out[1], None);
+        assert_eq!(
+            out[2],
+            oracle_3(Some("A\u{1f600}B".as_bytes()), 2, 2, false)
+        );
+    }
+
+    // 4. Sparse selection (`Sel::Rows` via CASE) and guard suppression of fallible start on invalid UTF-8.
+    {
+        let texts = vec![
+            Some(b"bad\xFF".to_vec()),
+            Some(b"13-abc".to_vec()),
+            None,
+            Some("X\u{1f600}Y".as_bytes().to_vec()),
+        ];
+        let col = Column::varchar(&texts);
+        let cond = [1u8, 1, 1, 1];
+        let denom = [0i32, 1, 0, 1]; // would divide by zero on rows 0 and 2 if guard failed!
+        let mut w = Writer::default();
+        let c0 = w.column(0, T::VARCHAR);
+        let c1 = w.column(1, T::INT);
+        let k1 = w.constant(T::INT, &1i32.to_le_bytes());
+        let k2 = w.constant(T::INT, &2i32.to_le_bytes());
+        let start = w.call("DIV_INT", T::INT, &[k1, c1]);
+        let sub = w.call("SUBSTRING", T::STRING, &[c0, start, k2]);
+        let b = w.column(2, T::BOOLEAN);
+        let guarded = w.call("CASE", T::STRING, &[b, sub]);
+        w.root(guarded);
+        let mut st = state(&w, &tas);
+        st.open().unwrap();
+        let descs = [col.desc(), fixed(T::INT, &denom), fixed(T::BOOLEAN, &cond)];
+        unsafe { st.evaluate(&descs, 4) }.unwrap();
+        assert!(
+            st.errors().is_empty(),
+            "invalid UTF-8 and NULL must suppress fallible start arg: {:?}",
+            st.errors()
+        );
+        let out = read(&st.outputs()[0], 4);
+        assert_eq!(out[0], None);
+        assert_eq!(out[1], oracle_3(Some(b"13-abc"), 1, 2, false));
+        assert_eq!(out[2], None);
+        assert_eq!(
+            out[3],
+            oracle_3(Some("X\u{1f600}Y".as_bytes()), 1, 2, false)
+        );
+    }
+
+    // 5. Scalar VARCHAR input to 2-arg and 3-arg SUBSTRING with constant & column bounds.
+    {
+        let scalar_inputs: &[Option<&[u8]>] = &[
+            None,
+            Some(b""),
+            Some(b"13-456-789"),
+            Some("A\u{1f600}B\u{00e9}C".as_bytes()),
+            Some(b"bad\xFFutf8"),
+        ];
+        let starts = [1i32, 2, 3, 0, -1, i32::MIN + 1, i32::MAX, nulls::INT];
+        let lens = [2i32, 3, 0, 10, 5, 2, i32::MAX, 2];
+        for &raw in scalar_inputs {
+            for tier in tiers() {
+                // Constant bounds
+                for &(s_val, l_val) in &[(1, 2), (2, 3), (i32::MIN + 1, 2), (i32::MAX, i32::MAX)] {
+                    let mut w = Writer::default();
+                    let txt3 = match raw {
+                        Some(bytes) => w.constant(T::VARCHAR, bytes),
+                        None => w.null(T::VARCHAR),
+                    };
+                    let s3 = w.constant(T::INT, &s_val.to_le_bytes());
+                    let l3 = w.constant(T::INT, &l_val.to_le_bytes());
+                    let sub3 = w.call("SUBSTRING", T::STRING, &[txt3, s3, l3]);
+                    let txt2 = match raw {
+                        Some(bytes) => w.constant(T::VARCHAR, bytes),
+                        None => w.null(T::VARCHAR),
+                    };
+                    let s2 = w.constant(T::INT, &s_val.to_le_bytes());
+                    let sub2 = w.call("SUBSTRING", T::STRING, &[txt2, s2]);
+                    w.root(sub3);
+                    w.root(sub2);
+                    let mut st = state_on(&w, tier, &tas);
+                    st.open().unwrap();
+                    unsafe { st.evaluate(&[], 4) }.unwrap();
+                    assert!(st.errors().is_empty());
+                    assert_eq!(
+                        read(&st.outputs()[0], 4),
+                        vec![oracle_3(raw, s_val, l_val, true); 4]
+                    );
+                    assert_eq!(read(&st.outputs()[1], 4), vec![oracle_2(raw, s_val); 4]);
+                }
+                // Column bounds on scalar VARCHAR
+                let mut w = Writer::default();
+                let c_s = w.column(0, T::INT);
+                let c_l = w.column(1, T::INT);
+                let txt = match raw {
+                    Some(bytes) => w.constant(T::VARCHAR, bytes),
+                    None => w.null(T::VARCHAR),
+                };
+                let sub = w.call("SUBSTRING", T::STRING, &[txt, c_s, c_l]);
+                w.root(sub);
+                let mut st = state_on(&w, tier, &tas);
+                st.open().unwrap();
+                let descs = [fixed(T::INT, &starts), fixed(T::INT, &lens)];
+                unsafe { st.evaluate(&descs, starts.len()) }.unwrap();
+                assert!(st.errors().is_empty());
+                let exp: Vec<Option<Vec<u8>>> = starts
+                    .iter()
+                    .zip(lens.iter())
+                    .map(|(&s, &l)| oracle_3(raw, s, l, false))
+                    .collect();
+                assert_eq!(read(&st.outputs()[0], starts.len()), exp);
+            }
+        }
+    }
+
+    // 6. H3 regression: 3-arg SUBSTRING with fallible implicit conversion of constant `start`/`len`
+    //    (e.g. VARCHAR literal `'bad'` implicitly converted to INT via `parse_strictly`) MUST
+    //    suppress errors on NULL & invalid UTF-8 rows via Op::Guarded, while failing only on valid
+    //    UTF-8 rows.
+    for is_bad_start in [true, false] {
+        let mut w = Writer::default();
+        let c0 = w.column(0, T::VARCHAR);
+        let ok = w.constant(T::INT, &1i32.to_le_bytes());
+        let bad = w.constant(T::VARCHAR, b"bad");
+        let (s, l) = if is_bad_start { (bad, ok) } else { (ok, bad) };
+        let sub = w.call("SUBSTRING", T::STRING, &[c0, s, l]);
+        w.root(sub);
+
+        // Batch with ONLY NULL and invalid UTF-8 rows -> zero errors!
+        let only_bad = vec![
+            None,
+            Some(b"bad\xFF".to_vec()),
+            None,
+            Some(b"\x80\x81".to_vec()),
+        ];
+        let bad_col = Column::varchar(&only_bad);
+        let mut st = state(&w, &tas);
+        st.open().unwrap();
+        unsafe { st.evaluate(&[bad_col.desc()], 4) }.unwrap();
+        assert!(
+            st.errors().is_empty(),
+            "is_bad_start={is_bad_start}: NULL/invalid UTF-8 must suppress fallible constant conversion: {:?}",
+            st.errors()
+        );
+        assert_eq!(read(&st.outputs()[0], 4), vec![None; 4]);
+
+        // Batch mixing NULL, invalid UTF-8, and a valid UTF-8 row -> only valid row fails.
+        let mixed = vec![None, Some(b"bad\xFF".to_vec()), Some(b"ok".to_vec())];
+        let mixed_col = Column::varchar(&mixed);
+        unsafe { st.evaluate(&[mixed_col.desc()], 3) }.unwrap();
+        assert_eq!(st.errors().len(), 1, "is_bad_start={is_bad_start}");
+        assert_eq!(st.errors()[0].row, 2, "is_bad_start={is_bad_start}");
+        let out = read(&st.outputs()[0], 3);
+        assert_eq!(out[0], None);
+        assert_eq!(out[1], None);
+    }
+}
