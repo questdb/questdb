@@ -1551,6 +1551,86 @@ public class UpdateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUpdateRollbackUnlinkCoveringSidecarsFailurePreservesErrorAndPurgesFiles() throws Exception {
+        final AtomicBoolean armFault = new AtomicBoolean();
+        final AtomicInteger failedOpens = new AtomicInteger();
+        final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                // Fail 2 consecutive opens on P0's s2.pk so PostingIndexUtils.readLiveSealTxnFromKeyFileOrThrow
+                // retries twice and then sees an initialized header on the 3rd open and throws CairoException.critical.
+                if (armFault.get()
+                        && Utf8s.containsAscii(name, "2024-01-01")
+                        && Utf8s.endsWithAscii(name, "s2.pk")
+                        && failedOpens.getAndIncrement() < 2) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+
+        assertMemoryLeak(faultFf, () -> {
+            // Declare s2 before s1 so forward execution moves s2 to its uncommitted version before
+            // linkCoveringSidecars(s1) runs; committed s2.pk is then opened during rollback.
+            execute("""
+                    CREATE TABLE up_chained_fault (
+                        ts TIMESTAMP,
+                        s2 SYMBOL INDEX TYPE POSTING INCLUDE (v, s1),
+                        s1 SYMBOL INDEX TYPE POSTING INCLUDE (v),
+                        v LONG
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            execute("""
+                    INSERT INTO up_chained_fault VALUES
+                    ('2024-01-01T00:00:00', 'b1', 'a1', 10),
+                    ('2024-01-02T00:00:00', 'b2', 'a2', 20),
+                    ('2024-01-03T00:00:00', 'b3', 'a3', 30),
+                    ('2024-01-04T00:00:00', 'b4', 'a4', 40)
+                    """);
+            execute("ALTER TABLE up_chained_fault CONVERT PARTITION TO PARQUET LIST '2024-01-03'");
+
+            final TableToken token = engine.verifyTableName("up_chained_fault");
+            final long p1NameTxn;
+            try (TableReader reader = getReader(token)) {
+                p1NameTxn = reader.getTxFile().getPartitionNameTxn(1);
+            }
+            final java.util.Set<String> p1Before = new java.util.TreeSet<>();
+            try (Path p1Path = new Path()) {
+                p1Path.of(configuration.getDbRoot()).concat(token);
+                TableUtils.setPathForNativePartition(p1Path, ColumnType.TIMESTAMP, PartitionBy.DAY, MicrosTimestampDriver.floor("2024-01-02"), p1NameTxn);
+                String[] list = new File(p1Path.toString()).list();
+                Assert.assertNotNull(list);
+                java.util.Collections.addAll(p1Before, list);
+            }
+
+            armFault.set(true);
+            try {
+                execute("UPDATE up_chained_fault SET v = 999 WHERE ts >= '2024-01-01'");
+                Assert.fail("expected parquet update rejection on unlicensed P2");
+            } catch (CairoException expected) {
+                Assert.assertFalse("unlink failure must not escalate to critical", expected.isCritical());
+                TestUtils.assertContains(expected.getFlyweightMessage(), "cannot update parquet-format partition");
+            } finally {
+                armFault.set(false);
+            }
+
+            Assert.assertTrue("fault must have triggered 2 failed opens on P0 s2.pk", failedOpens.get() >= 2);
+
+            // Remaining partitions must still unlink their covering sidecars and purge uncommitted files.
+            try (Path p1Path = new Path()) {
+                p1Path.of(configuration.getDbRoot()).concat(token);
+                TableUtils.setPathForNativePartition(p1Path, ColumnType.TIMESTAMP, PartitionBy.DAY, MicrosTimestampDriver.floor("2024-01-02"), p1NameTxn);
+                String[] list = new File(p1Path.toString()).list();
+                Assert.assertNotNull(list);
+                final java.util.Set<String> p1After = new java.util.TreeSet<>();
+                java.util.Collections.addAll(p1After, list);
+                p1After.removeAll(p1Before);
+                Assert.assertEquals("expected zero leaked files in P1 after rollback", java.util.Collections.emptySet(), p1After);
+            }
+        });
+    }
+
+    @Test
     public void testUpdateAsyncMode() throws Exception {
         // this test makes sense for non-WAL tables only, UPDATE cannot go async in TableWriter for WAL tables
         Assume.assumeFalse(walEnabled);

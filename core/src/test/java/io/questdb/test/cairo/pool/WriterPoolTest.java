@@ -41,10 +41,15 @@ import io.questdb.cairo.pool.WriterPool;
 import io.questdb.cairo.pool.ex.EntryLockedException;
 import io.questdb.cairo.pool.ex.PoolClosedException;
 import io.questdb.cairo.sql.AsyncWriterCommand;
+import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.MetadataService;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.mp.SCSequence;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
@@ -265,6 +270,58 @@ public class WriterPoolTest extends AbstractCairoTest {
                 Assert.assertNotSame("the pool must not hand out the distressed writer", ownerWriter, writer);
                 Assert.assertFalse(writer.isDistressed());
             }
+        });
+    }
+
+    @Test
+    public void testAsyncCommandQueuedBehindDistressingCommandIsRefused() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_distress_q (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_distress_q VALUES (1, '2024-01-01T00:00:00'), (2, '2024-01-02T00:00:00')");
+            drainWalQueue();
+
+            final TableToken tableToken = engine.verifyTableName("t_distress_q");
+            final DistressingCommand first = new DistressingCommand(tableToken, null, null, null);
+            final SCSequence eventSubSeq = new SCSequence();
+
+            final TableWriter ownerWriter = engine.getWriter(tableToken, "owner");
+            final OperationFuture forceDropFuture;
+            try {
+                Assert.assertNull(
+                        "the busy writer must queue the distressing command",
+                        engine.getWriterOrPublishCommand(tableToken, first)
+                );
+                // Queue a WAL-bypassing FORCE DROP PARTITION strictly behind the distressing command
+                // while the writer is still held, so both commands sit in commandQueue for one tick().
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile("ALTER TABLE t_distress_q FORCE DROP PARTITION LIST '2024-01-01'", sqlExecutionContext);
+                    forceDropFuture = cq.execute(eventSubSeq);
+                }
+                Assert.assertEquals(OperationFuture.QUERY_NO_RESPONSE, forceDropFuture.getStatus());
+            } finally {
+                ownerWriter.close();
+            }
+
+            Assert.assertTrue("the return tick must run the first command", first.isApplied);
+            try {
+                forceDropFuture.await(TimeUnit.SECONDS.toMillis(30));
+                Assert.fail("queued command behind a distressing command must be refused");
+            } catch (SqlException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "writer is distressed");
+            } finally {
+                forceDropFuture.close();
+            }
+
+            // Partition 2024-01-01 must remain intact because FORCE DROP PARTITION never executed.
+            assertQuery("SELECT x, ts FROM t_distress_q")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-02T00:00:00.000000Z
+                            """);
         });
     }
 

@@ -1188,12 +1188,21 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     // unlinks the wrong version path, leaving committed-version sidecar links behind.
                     tableWriter.rollbackNoCommands();
                     for (int i = 0, n = rollbackCoveringLinks.size(); i < n; i += 4) {
-                        tableWriter.unlinkCoveringSidecars(
-                                (int) rollbackCoveringLinks.getQuick(i),
-                                rollbackCoveringLinks.getQuick(i + 1),
-                                rollbackCoveringLinks.getQuick(i + 2),
-                                rollbackCoveringLinks.getQuick(i + 3)
-                        );
+                        final int columnIndex = (int) rollbackCoveringLinks.getQuick(i);
+                        try {
+                            tableWriter.unlinkCoveringSidecars(
+                                    columnIndex,
+                                    rollbackCoveringLinks.getQuick(i + 1),
+                                    rollbackCoveringLinks.getQuick(i + 2),
+                                    rollbackCoveringLinks.getQuick(i + 3)
+                            );
+                        } catch (Throwable unlinkTh) {
+                            // Keep the UPDATE failure (or retry return) as the reported outcome, and still
+                            // unlink remaining partitions and purge uncommitted files.
+                            LOG.error().$("could not remove covering index links of failed UPDATE [table=").$(tableWriter.getTableToken())
+                                    .$(", columnIndex=").$(columnIndex)
+                                    .$(", error=").$(unlinkTh).I$();
+                        }
                     }
                     rollbackPurgingOperator.removeFiles(
                             path.trimTo(rootLen),

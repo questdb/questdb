@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.MicrosTimestampDriver;
@@ -1114,6 +1115,145 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                                     2024-01-02T02:00:00.000000Z\ta\t15\t25.0
                                     """);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testDetachSoftLinkedPartitionPublishesClearedReadOnlyCeil() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
+        assertMemoryLeak(() -> {
+            currentMicros = MicrosTimestampDriver.floor("2025-01-02T12:00:00");
+            execute("CREATE TABLE base_detach (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv_detach FLUSH EVERY 60s START FROM BEGINNING AS "
+                    + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_detach WHERE k = 'a'");
+
+            execute("INSERT INTO base_detach VALUES ('2025-01-01T01:00:00', 'a', 10), ('2025-01-02T01:00:00', 'b', 20), ('2025-01-03T01:00:00', 'b', 30)");
+            drainWalQueue();
+
+            attachPartitionSoftLink("base_detach", "2025-01-02");
+
+            final TableToken baseToken = engine.verifyTableName("base_detach");
+            final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(baseToken);
+            Assert.assertEquals(MicrosTimestampDriver.floor("2025-01-03"), tracker.getMaxReadOnlyPartitionCeil());
+
+            try (LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, engine, 1)) {
+                currentMicros += 61 * Micros.SECOND_MICROS;
+                while (refreshJob.run(Job.RUNNING_STATUS)) {
+                }
+                drainWalQueue();
+
+                // Detaching the only soft-linked partition must immediately publish the cleared ceiling
+                // so live views whose frontier sits below the detached partition resume lead mode.
+                execute("ALTER TABLE base_detach DETACH PARTITION LIST '2025-01-02'");
+                drainWalQueue();
+
+                Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE, tracker.getMaxReadOnlyPartitionCeil());
+                Assert.assertTrue(tracker.hasReadOnlyPartitionCeilLowered());
+
+                execute("INSERT INTO base_detach VALUES ('2025-01-01T02:00:00', 'a', 15)");
+                drainWalQueue();
+
+                currentMicros += Micros.SECOND_MICROS;
+                while (refreshJob.run(Job.RUNNING_STATUS)) {
+                }
+
+                final LiveViewInstance lvInstance = engine.getLiveViewRegistry().getViewInstance("lv_detach");
+                Assert.assertNotNull(lvInstance);
+                Assert.assertEquals(1L, lvInstance.getLeadRowCount());
+                assertQuery("SELECT ts, k, v, total FROM lv_detach")
+                        .timestamp("ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tk\tv\ttotal
+                                2025-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                2025-01-01T02:00:00.000000Z\ta\t15\t25.0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testReadOnlyTransitionFlushesUnflushedLeadWithoutDoubleFeed() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, true);
+        assertMemoryLeak(() -> {
+            currentMicros = MicrosTimestampDriver.floor("2025-01-04T00:00:00");
+            execute("CREATE TABLE base_lead_ro (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            // Prepare an external partition directory detached from base_lead_ro itself (matching table_id)
+            // for a future soft-linked attach, then drop the temporary future day before creating the live view.
+            execute("INSERT INTO base_lead_ro VALUES ('2025-01-01T00:00:00', 'a', 10), ('2025-01-03T00:00:00', 'a', 100), ('2025-01-04T00:00:00', 'a', 200)");
+            drainWalQueue();
+            final TableToken baseToken = engine.verifyTableName("base_lead_ro");
+            execute("ALTER TABLE base_lead_ro DETACH PARTITION LIST '2025-01-03'");
+            execute("ALTER TABLE base_lead_ro DROP PARTITION LIST '2025-01-04'");
+            drainWalQueue();
+
+            final File dbRoot = new File(engine.getConfiguration().getDbRoot().toString());
+            final File detachedDir = new File(new File(dbRoot, baseToken.getDirName()), "2025-01-03" + TableUtils.DETACHED_DIR_MARKER);
+            final File externalDir = new File(temp.newFolder(), "2025-01-03");
+            Assert.assertTrue(detachedDir.renameTo(externalDir));
+            final File attachableLink = new File(new File(dbRoot, baseToken.getDirName()), "2025-01-03" + TableUtils.ATTACHABLE_DIR_MARKER);
+            Files.createSymbolicLink(attachableLink.toPath(), externalDir.toPath());
+
+            execute("CREATE LIVE VIEW lv_lead_ro FLUSH EVERY 60s START FROM BEGINNING AS "
+                    + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_lead_ro");
+
+            try (LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, engine, 1)) {
+                // Complete initial backfill, then flush one incremental commit to stamp lastFlushTimeUs.
+                currentMicros += 61 * Micros.SECOND_MICROS;
+                while (refreshJob.run(Job.RUNNING_STATUS)) {
+                }
+                drainWalQueue();
+
+                execute("INSERT INTO base_lead_ro VALUES ('2025-01-01T01:00:00', 'a', 10)");
+                drainWalQueue();
+                currentMicros += 61 * Micros.SECOND_MICROS;
+                while (refreshJob.run(Job.RUNNING_STATUS)) {
+                }
+                drainWalQueue();
+
+                // Next commit within FLUSH EVERY 60s is absorbed into the un-flushed in-memory lead.
+                execute("INSERT INTO base_lead_ro VALUES ('2025-01-02T00:00:00', 'a', 5)");
+                drainWalQueue();
+                currentMicros += Micros.SECOND_MICROS;
+                while (refreshJob.run(Job.RUNNING_STATUS)) {
+                }
+
+                final LiveViewInstance lvInstance = engine.getLiveViewRegistry().getViewInstance("lv_lead_ro");
+                Assert.assertNotNull(lvInstance);
+                Assert.assertEquals(1L, lvInstance.getLeadRowCount());
+                Assert.assertTrue(lvInstance.getRefreshedUpToSeqTxn() > lvInstance.getLastProcessedSeqTxn());
+
+                // Bypass WAL under suspended.write.denied=true to attach a soft-linked partition above
+                // the live view's frontier: maxReadOnlyPartitionCeil rises without recording a WAL divergence.
+                execute("ALTER TABLE base_lead_ro SUSPEND WAL");
+                execute("ALTER TABLE base_lead_ro ATTACH PARTITION LIST '2025-01-03'");
+                execute("ALTER TABLE base_lead_ro RESUME WAL");
+                execute("INSERT INTO base_lead_ro VALUES ('2025-01-04T00:00:00', 'a', 20)");
+                drainWalQueue();
+
+                // Next flush-due refresh sees readOnlyBase=true and isRangeProvablyClean=true while
+                // un-flushed lead rows exist; it must flush the lead once rather than double-feeding it.
+                currentMicros += 61 * Micros.SECOND_MICROS;
+                while (refreshJob.run(Job.RUNNING_STATUS)) {
+                }
+                drainWalQueue();
+
+                Assert.assertEquals(0L, lvInstance.getLeadRowCount());
+                Assert.assertEquals(lvInstance.getLastProcessedSeqTxn(), lvInstance.getRefreshedUpToSeqTxn());
+                assertQuery("SELECT ts, k, v, total FROM lv_lead_ro")
+                        .timestamp("ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tk\tv\ttotal
+                                2025-01-01T00:00:00.000000Z\ta\t10\t10.0
+                                2025-01-01T01:00:00.000000Z\ta\t10\t20.0
+                                2025-01-02T00:00:00.000000Z\ta\t5\t25.0
+                                2025-01-04T00:00:00.000000Z\ta\t20\t45.0
+                                """);
             }
         });
     }

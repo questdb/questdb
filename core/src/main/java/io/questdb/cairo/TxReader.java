@@ -149,6 +149,7 @@ public class TxReader implements Closeable, Mutable {
     protected final FilesFacade ff;
     private final IntList symbolCountSnapshot = new IntList();
     protected long activePartitionLastCommitMicros = Numbers.LONG_NULL;
+    protected int activePartitionLastCommitSeconds = 0;
     protected int attachedPartitionsSize = 0;
     protected long columnVersion;
     protected long dataVersion;
@@ -231,7 +232,7 @@ public class TxReader implements Closeable, Mutable {
         mem.putInt(isA ? TX_BASE_OFFSET_PARTITIONS_SIZE_A_32 : TX_BASE_OFFSET_PARTITIONS_SIZE_B_32, partitionSegmentSize);
         mem.putInt(
                 isA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32,
-                activePartitionLastCommitMicrosToSeconds(activePartitionLastCommitMicros)
+                activePartitionLastCommitSeconds
         );
         mem.putInt(TX_BASE_OFFSET_WRITER_STAMP_A_32, 0);
         mem.putInt(TX_BASE_OFFSET_WRITER_STAMP_B_32, 0);
@@ -1104,6 +1105,7 @@ public class TxReader implements Closeable, Mutable {
         this.lagMinTimestamp = srcReader.lagMinTimestamp;
         this.lagMaxTimestamp = srcReader.lagMaxTimestamp;
         this.activePartitionLastCommitMicros = srcReader.activePartitionLastCommitMicros;
+        this.activePartitionLastCommitSeconds = srcReader.activePartitionLastCommitSeconds;
         this.lagOrdered = srcReader.lagOrdered;
         this.lagTxnCount = srcReader.lagTxnCount;
         this.symbolColumnCount = srcReader.symbolColumnCount;
@@ -1273,9 +1275,10 @@ public class TxReader implements Closeable, Mutable {
         // writer makes that durable: the first commit after it opens writes the whole partition table, and a swap
         // around an open transaction drops them from the entries it copies, see TxWriter.commitPartitionRange().
         final boolean isLicenceStale = writerVersion < TX_WRITER_VERSION_ACTIVE_PARTITION;
-        activePartitionLastCommitMicros = isLicenceStale
-                ? Numbers.LONG_NULL
-                : unsafeReadActivePartitionLastCommitMicros(txn);
+        activePartitionLastCommitSeconds = isLicenceStale
+                ? 0
+                : unsafeReadActivePartitionLastCommitSeconds(txn);
+        activePartitionLastCommitMicros = activePartitionLastCommitSecondsToMicros(activePartitionLastCommitSeconds);
         int lagTxnCountRaw = getInt(TX_OFFSET_LAG_TXN_COUNT_32);
         lagTxnCount = Math.abs(lagTxnCountRaw);
         lagOrdered = lagTxnCountRaw > -1;
@@ -1453,10 +1456,10 @@ public class TxReader implements Closeable, Mutable {
      * {@link TableUtils#TX_WRITER_VERSION_ACTIVE_PARTITION} must have published, see {@link #unsafeReadWriterVersion}.
      * Touches no load state.
      */
-    private long unsafeReadActivePartitionLastCommitMicros(long areaTxn) {
-        return activePartitionLastCommitSecondsToMicros(roTxMemBase.getInt((areaTxn & 1) == 0
+    private int unsafeReadActivePartitionLastCommitSeconds(long areaTxn) {
+        return roTxMemBase.getInt((areaTxn & 1) == 0
                 ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32
-                : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32));
+                : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32);
     }
 
     public long unsafeReadColumnVersion() {
@@ -1773,6 +1776,7 @@ public class TxReader implements Closeable, Mutable {
     void clearData() {
         // Clearing a raced snapshot does not reopen the mapping or require another integrity scan.
         activePartitionLastCommitMicros = Numbers.LONG_NULL;
+        activePartitionLastCommitSeconds = 0;
         baseOffset = 0;
         size = 0;
         partitionTableVersion = -1;

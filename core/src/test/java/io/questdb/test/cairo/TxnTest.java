@@ -999,6 +999,77 @@ public class TxnTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testActivePartitionLastCommitSecondsCacheStaysInSync() throws Exception {
+        assertMemoryLeak(() -> {
+            final FilesFacade ff = configuration.getFilesFacade();
+            final String tableName = "tx_commit_seconds_cache";
+            final TableModel model = new TableModel(configuration, tableName, PartitionBy.DAY)
+                    .col("a", ColumnType.INT)
+                    .timestamp();
+            final TableToken tableToken = AbstractCairoTest.create(model);
+            try (Path path = new Path().of(configuration.getDbRoot()).concat(tableToken).concat(TXN_FILE_NAME)) {
+                try (TxWriter txWriter = new TxWriter(ff, configuration)) {
+                    txWriter.ofRW(path.$(), TableUtils.getTimestampType(model), PartitionBy.DAY);
+                    Assert.assertEquals(Numbers.LONG_NULL, txWriter.getActivePartitionLastCommitMicros());
+
+                    // Non-positive stamps leave the cached seconds at 0 (no stamp).
+                    txWriter.setActivePartitionLastCommitMicros(0L);
+                    txWriter.setActivePartitionLastCommitMicros(-100L);
+                    Assert.assertEquals(Numbers.LONG_NULL, txWriter.getActivePartitionLastCommitMicros());
+
+                    // Positive sub-second rounds up to 1s; same-second call is a no-op.
+                    txWriter.setActivePartitionLastCommitMicros(1_234L);
+                    txWriter.setActivePartitionLastCommitMicros(500_000L);
+                    Assert.assertEquals(Micros.SECOND_MICROS, txWriter.getActivePartitionLastCommitMicros());
+
+                    // Advancing past the current second raises both fields; past-2106 overflow keeps the previous value.
+                    txWriter.setActivePartitionLastCommitMicros(2_000_001L);
+                    txWriter.setActivePartitionLastCommitMicros((0xFFFF_FFFFL + 2L) * Micros.SECOND_MICROS);
+                    Assert.assertEquals(3L * Micros.SECOND_MICROS, txWriter.getActivePartitionLastCommitMicros());
+                    txWriter.commit(new ObjList<>());
+                }
+
+                try (
+                        TxReader txReader = new TxReader(ff);
+                        TxReader txCopy = new TxReader(ff);
+                        MemoryCARW dumpMem = Vm.getCARWInstance(ff.getPageSize(), Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)
+                ) {
+                    txReader.ofRO(path.$(), TableUtils.getTimestampType(model), PartitionBy.DAY);
+                    Assert.assertTrue(txReader.unsafeLoadAll());
+                    Assert.assertEquals(3L * Micros.SECOND_MICROS, txReader.getActivePartitionLastCommitMicros());
+
+                    txCopy.loadAllFrom(txReader);
+                    Assert.assertEquals(3L * Micros.SECOND_MICROS, txCopy.getActivePartitionLastCommitMicros());
+                    dumpMem.jumpTo(txCopy.getRecordSize());
+                    dumpMem.zero();
+                    txCopy.dumpTo(dumpMem);
+                    Assert.assertEquals(3, dumpMem.getInt(TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32));
+                }
+
+                // Truncate clears both the cached seconds and micros fields.
+                try (TxWriter txWriter = new TxWriter(ff, configuration)) {
+                    txWriter.ofRW(path.$(), TableUtils.getTimestampType(model), PartitionBy.DAY);
+                    txWriter.truncate(0L, new ObjList<>());
+                    Assert.assertEquals(Numbers.LONG_NULL, txWriter.getActivePartitionLastCommitMicros());
+                }
+
+                try (
+                        TxReader txReader = new TxReader(ff);
+                        MemoryCARW dumpMem = Vm.getCARWInstance(ff.getPageSize(), Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)
+                ) {
+                    txReader.ofRO(path.$(), TableUtils.getTimestampType(model), PartitionBy.DAY);
+                    Assert.assertTrue(txReader.unsafeLoadAll());
+                    Assert.assertEquals(Numbers.LONG_NULL, txReader.getActivePartitionLastCommitMicros());
+                    dumpMem.jumpTo(txReader.getRecordSize());
+                    dumpMem.zero();
+                    txReader.dumpTo(dumpMem);
+                    Assert.assertEquals(0, dumpMem.getInt(TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testLoadTxn() throws IOException {
         try (Path p = new Path()) {
             final String incrementalLoad;

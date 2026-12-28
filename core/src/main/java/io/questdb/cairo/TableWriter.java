@@ -3549,6 +3549,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
                 txWriter.setColumnVersion(columnVersionWriter.getVersion());
                 commitTxWriter();
+                publishMaxReadOnlyPartitionCeil();
 
                 try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
                     metadataRW.setHasParquetPartitions(tableToken, txWriter.hasParquetPartitions());
@@ -17120,13 +17121,24 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     .$(", correlationId=").$(correlationId)
                     .$(", cursor=").$(cursor)
                     .I$();
-            asyncWriterCommand = asyncWriterCommand.deserialize(cmd);
-            // publishAsyncWriterCommand() rejects structural commands on a WAL table's async
-            // queue before they ever land here, so deserialized commands are known-safe. This
-            // assert is a redundant consumer-side check that the invariant still holds.
-            assert !tableToken.isWal() || !asyncWriterCommand.isStructural()
-                    : "structural command must not reach a WAL table's async command queue";
-            affectedRowsCount = applyOutsideWal(asyncWriterCommand, contextAllowsAnyStructureChanges);
+            if (distressed) {
+                errorCode = CAIRO_ERROR;
+                errorMsg = "writer is distressed";
+                LOG.error()
+                        .$("refusing async cmd on distressed writer [type=").$(cmdType)
+                        .$(", table=").$(tableToken)
+                        .$(", tableId=").$(tableId)
+                        .$(", correlationId=").$(correlationId)
+                        .I$();
+            } else {
+                asyncWriterCommand = asyncWriterCommand.deserialize(cmd);
+                // publishAsyncWriterCommand() rejects structural commands on a WAL table's async
+                // queue before they ever land here, so deserialized commands are known-safe. This
+                // assert is a redundant consumer-side check that the invariant still holds.
+                assert !tableToken.isWal() || !asyncWriterCommand.isStructural()
+                        : "structural command must not reach a WAL table's async command queue";
+                affectedRowsCount = applyOutsideWal(asyncWriterCommand, contextAllowsAnyStructureChanges);
+            }
         } catch (TableReferenceOutOfDateException ex) {
             LOG.info()
                     .$("cannot complete async cmd, reader is out of date [type=").$(cmdType)

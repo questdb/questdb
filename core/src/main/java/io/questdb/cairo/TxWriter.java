@@ -848,10 +848,12 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         // The stamp holds whole seconds, so a commit no later than it leaves it as it is: skip the conversions, which
         // every commit within the same second would otherwise pay.
         if (commitMicros > activePartitionLastCommitMicros) {
-            activePartitionLastCommitMicros = Math.max(
-                    activePartitionLastCommitMicros,
-                    activePartitionLastCommitSecondsToMicros(activePartitionLastCommitMicrosToSeconds(commitMicros))
-            );
+            final int seconds = activePartitionLastCommitMicrosToSeconds(commitMicros);
+            final long roundedMicros = activePartitionLastCommitSecondsToMicros(seconds);
+            if (roundedMicros > activePartitionLastCommitMicros) {
+                activePartitionLastCommitMicros = roundedMicros;
+                activePartitionLastCommitSeconds = seconds;
+            }
         }
     }
 
@@ -1243,6 +1245,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         writeAreaSize = areaSize;
         writeBaseOffset = areaOffset;
         activePartitionLastCommitMicros = Numbers.LONG_NULL;
+        activePartitionLastCommitSeconds = 0;
         // The slot's cached partition-table hash stops describing its area as soon as the body write starts.
         partitionTableHashOfNextSlot().invalidate();
         resetTxn(
@@ -1741,7 +1744,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         final boolean currentIsA = (baseVersion & 1) == 0;
         txMemBase.putInt(
                 currentIsA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32,
-                activePartitionLastCommitMicrosToSeconds(activePartitionLastCommitMicros)
+                activePartitionLastCommitSeconds
         );
     }
 

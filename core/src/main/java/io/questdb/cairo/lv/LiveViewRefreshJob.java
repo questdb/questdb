@@ -20661,13 +20661,29 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 drainAppliedBase(instance, lastSeqTxn, seqTxn);
                             } else if (dedupBase || readOnlyBase) {
                                 if (isRangeProvablyClean(instance.getDefinition().getBaseTableToken(), lastSeqTxn, seqTxn)) {
-                                    // The applied base provably equals the raw WAL over this
-                                    // range (nothing deduped / skipped / read-only-dropped / removed).
-                                    // Take the proven raw-WAL path -- it appends additive same-ts rows
-                                    // without the applied-reader over-trigger, and drainBaseWal's own
-                                    // O3 detection still routes a genuine below-frontier late row
-                                    // through o3Replay over the applied base.
-                                    incrementalRefresh(instance, lastSeqTxn, seqTxn, false);
+                                    // A lead-eligible view can flip to readOnlyBase (e.g. via a soft-linked
+                                    // ATTACH PARTITION or seal) while holding un-flushed lead rows already fed
+                                    // into windowFactory. Flush that lead first so those commits land once rather
+                                    // than being fed a second time by the coupled raw-WAL drain below.
+                                    if (instance.getRefreshedUpToSeqTxn() > lastSeqTxn) {
+                                        final boolean isLeadKeptFromReaders = isPublishedLeadKeptFromReaders(instance);
+                                        flushPublishedLead(instance);
+                                        if (isLeadKeptFromReaders && isLiveViewWalFullyApplied(instance)) {
+                                            rebuildInMemoryTier(instance);
+                                            final LiveViewInMemoryTier tier = instance.getInMemoryTier();
+                                            tier.setStrandedIdDiskRoute(nowUs, tier.getStrandedIdDiskRouteDeficit());
+                                        }
+                                        lastSeqTxn = instance.getLastProcessedSeqTxn();
+                                    }
+                                    if (seqTxn > lastSeqTxn) {
+                                        // The applied base provably equals the raw WAL over this
+                                        // range (nothing deduped / skipped / read-only-dropped / removed).
+                                        // Take the proven raw-WAL path -- it appends additive same-ts rows
+                                        // without the applied-reader over-trigger, and drainBaseWal's own
+                                        // O3 detection still routes a genuine below-frontier late row
+                                        // through o3Replay over the applied base.
+                                        incrementalRefresh(instance, lastSeqTxn, seqTxn, false);
+                                    }
                                     // Coupled invariant: keep refreshedUpTo == lastProcessed (which
                                     // incrementalRefresh, unlike drainAppliedBase, does not set) so a
                                     // later ALTER DEDUP DISABLE flip back to the lead path resumes
