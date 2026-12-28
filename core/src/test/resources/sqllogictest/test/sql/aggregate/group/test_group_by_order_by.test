@@ -1,0 +1,91 @@
+# name: test/sql/aggregate/group/test_group_by_order_by.test
+# description: Test ORDER BY values that the select list of a grouped or DISTINCT query does not hold
+# Expected results agree with SQLite, and with PostgreSQL but for the NULL group, which QuestDB sorts first.
+# group: [group]
+
+statement ok
+CREATE TABLE t (sym SYMBOL, x INTEGER, y INTEGER)
+
+statement ok
+INSERT INTO t VALUES ('a', 1, 10), ('b', 2, 20), ('a', 3, 30), ('B', 5, 5), ('A', 7, 1), (NULL, NULL, 2)
+
+# an expression over a key, then an aggregate, next to a computed value
+query TI
+SELECT sym, COUNT(*) + 1 r FROM t GROUP BY sym ORDER BY lower(sym), MAX(x)
+----
+NULL	2
+a	3
+A	2
+b	2
+B	2
+
+query TI
+SELECT sym, SUM(x) / COUNT(*) FROM t GROUP BY sym ORDER BY lower(sym), COUNT(*) DESC, sym
+----
+NULL	NULL
+a	2
+A	7
+B	5
+b	2
+
+query TI
+SELECT sym, COUNT(*) + 1 r FROM t GROUP BY sym ORDER BY lower(sym) DESC, MAX(x) DESC
+----
+B	2
+b	2
+A	2
+a	3
+NULL	2
+
+# an expression over a key, then a key that is not selected
+query I
+SELECT MAX(x) + 1 FROM t GROUP BY lower(sym), y ORDER BY lower(sym), y DESC
+----
+NULL
+4
+2
+8
+3
+6
+
+# a repeated item changes nothing
+query TI
+SELECT sym, COUNT(*) + 1 r FROM t GROUP BY sym ORDER BY lower(sym), MAX(x), lower(sym) DESC
+----
+NULL	2
+a	3
+A	2
+b	2
+B	2
+
+statement ok
+CREATE TABLE a (id INTEGER, k INTEGER)
+
+statement ok
+CREATE TABLE b (id INTEGER, y INTEGER, z INTEGER)
+
+statement ok
+INSERT INTO a VALUES (1, 7), (2, 8)
+
+statement ok
+INSERT INTO b VALUES (1, 1, 10), (1, 1, 20), (1, 2, 5), (2, 3, 1)
+
+# DISTINCT over the wildcard of one table sorts by the columns of that table only. SQLite accepts the rejected queries.
+query II
+SELECT DISTINCT a.* FROM a JOIN b ON a.id = b.id ORDER BY -a.k
+----
+2	8
+1	7
+
+query III
+SELECT DISTINCT a.*, b.y FROM a JOIN b ON a.id = b.id ORDER BY -b.y
+----
+2	8	3
+1	7	2
+1	7	1
+
+statement error ORDER BY expressions must appear in select list. Invalid column: b.z
+SELECT DISTINCT a.* FROM a JOIN b ON a.id = b.id ORDER BY -b.z
+
+statement error ORDER BY expressions must appear in select list. Invalid column: SUM
+SELECT DISTINCT a.*, b.y + COUNT(*) FROM a JOIN b ON a.id = b.id GROUP BY a.id, a.k, b.y ORDER BY SUM(b.z)

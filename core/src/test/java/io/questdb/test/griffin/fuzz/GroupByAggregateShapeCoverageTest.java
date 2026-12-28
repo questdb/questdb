@@ -109,6 +109,18 @@ public class GroupByAggregateShapeCoverageTest {
     }
 
     @Test
+    public void testCorpusCoversOrderByUnselectedShapes() {
+        final String corpus = corpus();
+        assertCorpusMatches(corpus, "an unselected expression and aggregate", Pattern.compile("ORDER BY \\([^\\n]*\\) IS NULL(?: DESC)?, count\\(\\)"));
+        assertCorpusMatches(corpus, "an unselected expression over a boolean key", Pattern.compile("ORDER BY NOT \\([^\\n]*\\)(?: DESC)?, count\\(\\)"));
+        assertCorpusMatches(corpus, "a repeated expression", Pattern.compile("ORDER BY (\\([^\\n]*\\) IS NULL)(?: DESC)?, count\\(\\)[^\\n]*, a0, \\1"));
+        assertCorpusMatches(corpus, "next to a computed value", Pattern.compile("\\) \\+ 1 AS a0 [^\\n]* ORDER BY \\([^\\n]*\\) IS NULL(?: DESC)?, count\\(\\)"));
+        assertCorpusMatches(corpus, "after GROUP BY", Pattern.compile(" GROUP BY [^\\n]* ORDER BY \\([^\\n]*\\) IS NULL(?: DESC)?, count\\(\\)"));
+        assertCorpusMatches(corpus, "without GROUP BY", Pattern.compile("^(?![^\\n]* GROUP BY )[^\\n]* ORDER BY \\([^\\n]*\\) IS NULL(?: DESC)?, count\\(\\)", Pattern.MULTILINE));
+        assertCorpusMatches(corpus, "under DISTINCT", Pattern.compile("SELECT DISTINCT [^\\n]* ORDER BY \\([^\\n]*\\) IS NULL(?: DESC)?, count\\(\\)"));
+    }
+
+    @Test
     public void testCorpusCoversSampleByHavingShapes() {
         final Rnd rnd = new Rnd(0x5eed, 0x60b4);
         final FuzzSource source = source();
@@ -236,7 +248,7 @@ public class GroupByAggregateShapeCoverageTest {
     public void testHavingReadsNoUnstableAggregate() {
         // Over a source without a row order, first() and last() pick another row on each run, so a condition over
         // one keeps other groups and the row counts of two runs differ.
-        final Pattern unstableHaving = Pattern.compile(" HAVING [^\\n]*((first|last)\\(|a0)");
+        final Pattern unstableHaving = Pattern.compile(" HAVING [^\\n]*((first|last)\\(|\\ba0\\b)");
         final Pattern orderDependent = Pattern.compile("(first|last)\\([^\\n]* AS a0 FROM ");
         final Rnd rnd = new Rnd(0x5eed, 0x60b5);
         FuzzSource unordered = source();

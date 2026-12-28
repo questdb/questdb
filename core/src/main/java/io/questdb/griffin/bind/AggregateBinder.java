@@ -553,7 +553,8 @@ final class AggregateBinder implements Mutable {
             final IntList orderOutputIndexes = scope.orderOutputIndexes();
             orderOutputIndexes.clear();
             ProjectPlan ordering = null;
-            boolean isProjectExposed = false;
+            // Where the hidden ORDER BY keys of the projection start: after the aggregate outputs it exposes.
+            int hiddenKeyLo = -1;
             final SortPlan sort = ctx.planNodes.sorts.next().of(project, source.getOrderByPosition());
             for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
                 final ExpressionNode order = agg.orderExpressions.getQuick(i);
@@ -566,9 +567,9 @@ final class AggregateBinder implements Mutable {
                 }
                 if (index < 0 && ordering == null && hasComputedColumn(project) && order.type != ExpressionNode.LITERAL && !ctx.hasAggregate(order)) {
                     // A computed ORDER BY expression lives in the SELECT's own projection.
-                    if (!isProjectExposed) {
+                    if (hiddenKeyLo < 0) {
                         exposeAggregateOutputs(aggregate, project);
-                        isProjectExposed = true;
+                        hiddenKeyLo = project.getExpressions().size();
                     }
                     final BindScope.SubstitutionScope substitution = scope.substitution();
                     substitution.nodes.clear();
@@ -591,13 +592,19 @@ final class AggregateBinder implements Mutable {
                     if (ordering == null) {
                         // Expose aggregate dependencies internally without adding
                         // ordering values to the grouping/equality tuple.
-                        exposeAggregateOutputs(aggregate, project);
+                        if (hiddenKeyLo < 0) {
+                            exposeAggregateOutputs(aggregate, project);
+                            hiddenKeyLo = project.getExpressions().size();
+                        }
                         ordering = ctx.planNodes.projects.next().of(project, source.getOrderByPosition());
-                        for (int k = 0; k < visibleCount; k++) {
-                            final OutputSchema output = project.getOutput();
-                            ordering.getExpressions().add(ctx.planNodes.columns.next().of(output.getColumnId(k), output.getColumnType(k),
-                                    project.getExpressions().getQuick(k).getPosition()));
-                            ordering.getOutput().addColumnAs(output, k, output.getColumnId(k), output.getColumnName(k), output.isVisible(k));
+                        passColumns(project, 0, visibleCount, ordering);
+                        // The sort reads the ordering projection, so the hidden keys of the earlier items pass through it.
+                        passColumns(project, hiddenKeyLo, project.getExpressions().size(), ordering);
+                        for (int k = 0; k < i; k++) {
+                            final int earlierIndex = orderOutputIndexes.getQuick(k);
+                            if (earlierIndex >= visibleCount) {
+                                orderOutputIndexes.setQuick(k, earlierIndex - hiddenKeyLo + visibleCount);
+                            }
                         }
                         scope.resetAliases(ordering.getOutput());
                     }
@@ -1465,6 +1472,15 @@ final class AggregateBinder implements Mutable {
         return false;
     }
 
+    private boolean hasWildcard(QueryModel model) {
+        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+            if (ctx.selectAst(model, i).isWildcard()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * The select column a HAVING name that is not a grouping key reads: the one whose alias the unqualified name spells,
      * unless the name reads a column of an enclosing lateral scope, as it does in WHERE; -1 for any other node.
@@ -1556,13 +1572,16 @@ final class AggregateBinder implements Mutable {
      * binding reports the unknown one.
      */
     private boolean isOmittedSourceColumn(ExpressionNode literal, QueryModel model, QueryModel source, OutputSchema input) {
-        final int index = FunctionBinder.findColumn(literal, input, sourceAlias(source));
+        final CharSequence inputAlias = sourceAlias(source);
+        final int index = FunctionBinder.findColumn(literal, input, inputAlias);
         if (index < 0) {
             return false;
         }
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             final ExpressionNode column = ctx.selectAst(model, i);
-            if (column.isWildcard() || column.type == ExpressionNode.LITERAL && FunctionBinder.findColumn(column, input, sourceAlias(source)) == index) {
+            if (column.isWildcard()
+                    ? isWildcardColumn(column, input, index, inputAlias)
+                    : column.type == ExpressionNode.LITERAL && FunctionBinder.findColumn(column, input, inputAlias) == index) {
                 return false;
             }
         }
@@ -1701,6 +1720,19 @@ final class AggregateBinder implements Mutable {
             }
         }
         return -1;
+    }
+
+    /**
+     * Passes columns {@code lo} to {@code hi}, exclusive, of {@code project} through {@code ordering}, the projection
+     * above it, under their ids.
+     */
+    private void passColumns(ProjectPlan project, int lo, int hi, ProjectPlan ordering) {
+        final OutputSchema output = project.getOutput();
+        for (int i = lo; i < hi; i++) {
+            ordering.getExpressions().add(ctx.planNodes.columns.next().of(output.getColumnId(i), output.getColumnType(i),
+                    project.getExpressions().getQuick(i).getPosition()));
+            ordering.getOutput().addColumnAs(output, i, output.getColumnId(i), output.getColumnName(i), output.isVisible(i));
+        }
     }
 
     private boolean readsColumn(ExpressionNode node, OutputSchema input, int index) {
@@ -2713,6 +2745,13 @@ final class AggregateBinder implements Mutable {
      * select list does not fix.
      */
     void validateDistinctOrder(QueryModel model, QueryModel source, OutputSchema input) throws SqlException {
+        // The wildcard of an unknown table selects nothing: report the table, not the ORDER BY columns left out.
+        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+            final ExpressionNode column = ctx.selectAst(model, i);
+            if (column.isWildcard()) {
+                ctx.validateWildcard(column, input, source);
+            }
+        }
         final boolean isGroupingSelected = isDistinctGroupingSelected(model, source, input);
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode order = source.getOrderBy().getQuick(i);
@@ -2771,6 +2810,10 @@ final class AggregateBinder implements Mutable {
     }
 
     void validateHorizonProjectionOrder(QueryModel model, QueryModel source, OutputSchema input) throws SqlException {
+        if (hasWildcard(model)) {
+            // Next to a wildcard, HORIZON sorts by any column, also one of a table the wildcard does not name.
+            return;
+        }
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode order = source.getOrderBy().getQuick(i);
             if (order.type != ExpressionNode.LITERAL || isSelectAlias(order, model)) {

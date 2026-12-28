@@ -2509,6 +2509,58 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProjectionOrderByUnselectedColumnNextToWildcard() throws Exception {
+        // next to a wildcard, a projection sorts by any column, also one of a table the wildcard doesn't name
+        assertMemoryLeak(() -> {
+            createTradesAndQuotes();
+            final String horizon = " FROM TaqTrade t HORIZON JOIN TaqQuote q ON (sym) LIST (0s, 1s) AS h ";
+            for (boolean isParallel : MODES) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                for (String order : new String[]{"q.bid DESC NULLS LAST, t.ts", "-q.bid NULLS LAST, t.ts", "q.bid DESC NULLS LAST, t.ts, h.offset, q.ask"}) {
+                    assertQuery("SELECT t.*" + horizon + "ORDER BY " + order)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                            ts\tsym\tprice
+                            2026-01-01T00:00:02.000000Z\tB\t20.0
+                            2026-01-01T00:00:02.000000Z\tB\t20.0
+                            2026-01-01T00:00:02.000000Z\tA\t10.0
+                            2026-01-01T00:00:00.000000Z\tA\t10.0
+                            2026-01-01T00:00:00.000000Z\tA\t10.0
+                            2026-01-01T00:00:00.000000Z\tA\t10.0
+                            2026-01-01T00:00:00.000000Z\tA\t10.0
+                            2026-01-01T00:00:02.000000Z\tA\t10.0
+                            2026-01-01T00:00:02.000000Z\tC\t30.0
+                            2026-01-01T00:00:02.000000Z\tC\t30.0
+                            2026-01-01T00:00:02.000000Z\tC\t30.0
+                            2026-01-01T00:00:02.000000Z\tC\t30.0
+                            """);
+                }
+                // without a wildcard, the select list must hold the column
+                final String columns = "SELECT t.ts, t.sym" + horizon + "ORDER BY t.ts, ";
+                assertQuery(columns + "q.bid")
+                        .noLeakCheck()
+                        .fails(columns.length(), "ORDER BY expressions must appear in select list. Invalid column: q.bid");
+                // DISTINCT merges rows that differ in the unselected column
+                final String distinct = "SELECT DISTINCT t.*" + horizon + "ORDER BY -";
+                assertQuery(distinct + "q.bid")
+                        .noLeakCheck()
+                        .fails(distinct.length(), "ORDER BY expressions must appear in select list. Invalid column: q.bid");
+                assertQuery(distinct + "t.price, t.ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                        ts\tsym\tprice
+                        2026-01-01T00:00:02.000000Z\tC\t30.0
+                        2026-01-01T00:00:02.000000Z\tB\t20.0
+                        2026-01-01T00:00:00.000000Z\tA\t10.0
+                        2026-01-01T00:00:02.000000Z\tA\t10.0
+                        """);
+            }
+        });
+    }
+
+    @Test
     public void testProjectionOtherTimestampColumnsAreNotDesignated() throws Exception {
         // A timestamp column of a right-hand table, under a bare or a qualified name in any letter
         // case, and the horizon timestamp do not become the designated timestamp of the projection.
