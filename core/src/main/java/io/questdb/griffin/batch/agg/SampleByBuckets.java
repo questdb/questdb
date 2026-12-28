@@ -26,6 +26,8 @@ package io.questdb.griffin.batch.agg;
 
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnBuffer;
+import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.ProgressWait;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -50,7 +52,9 @@ import static io.questdb.griffin.batch.expr.NativeExpressionLowering.valueType;
  * them beside others. The first row with a timestamp anchors the grid: the first one of all drivers, see
  * {@link FirstObservation}, or the first of the driver where any of them leads to the same grid.
  */
-final class SampleByBuckets implements StreamKey {
+final class SampleByBuckets implements StreamKey, ExecutionMemory.Kept {
+    // describes the timestamps of a batch
+    private final KeptBlock column;
     private final GridDescription description;
     // the first observation of all drivers, or null for one driver, and for a grid that no row anchors
     private final @Nullable FirstObservation first;
@@ -59,16 +63,18 @@ final class SampleByBuckets implements StreamKey {
     private final boolean isFilled;
     private final boolean isOpenWaiting;
     private final boolean isStrict;
+    private final @Nullable ExecutionMemory memory;
     private final int timestampIndex;
     private final int timestampType;
-    // describes the timestamps of a batch
-    private long column;
+    private long columnAddress;
     private boolean hasGrid;
+    // whether the sampler needs a native renew before reuse (e.g. reopened without ExecutionMemory#end)
+    private boolean isDirty;
+    private boolean isKept;
     private int morsel;
     // whether this execution synchronizes its first observation across drivers via {@code first}
     private boolean needsFirst;
     private long sampler;
-    private @Nullable MemoryTracker tracker;
 
     /**
      * The buckets of {@code grid}, which this takes, for the timestamps in column {@code timestampIndex} of the rows, of
@@ -76,7 +82,8 @@ final class SampleByBuckets implements StreamKey {
      * so leading NULL timestamps and timestamps whose floored bucket starts below the representable range fail.
      * {@code isOpenWaiting}: one of the functions of the grid can wait for WAL progress as it opens.
      */
-    SampleByBuckets(SampleByGrid grid, int timestampIndex, int timestampType, boolean isStrict, boolean isFilled, boolean isOpenWaiting, @Nullable FirstObservation first) {
+    SampleByBuckets(SampleByGrid grid, int timestampIndex, int timestampType, boolean isStrict, boolean isFilled, boolean isOpenWaiting,
+                    @Nullable FirstObservation first, @Nullable ExecutionMemory memory) {
         this.grid = grid;
         this.timestampIndex = timestampIndex;
         this.timestampType = timestampType;
@@ -85,7 +92,9 @@ final class SampleByBuckets implements StreamKey {
         this.isOpenWaiting = isOpenWaiting;
         this.first = first;
         this.firstWait = first != null ? first.newWait() : null;
-        this.description = grid.newDescription();
+        this.memory = memory;
+        this.column = new KeptBlock(memory);
+        this.description = grid.newDescription(memory);
     }
 
     @Override
@@ -95,7 +104,28 @@ final class SampleByBuckets implements StreamKey {
 
     @Override
     public void close() {
-        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(release(null), grid));
+        Throwable failure = release(null);
+        try {
+            destroy();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        failure = Misc.freeBestEffort(failure, column);
+        failure = Misc.freeBestEffort(failure, description);
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, grid));
+    }
+
+    @Override
+    public void destroy() {
+        if (sampler != 0) {
+            NativeSampleBy.destroy(sampler);
+            sampler = 0;
+            if (isKept) {
+                isKept = false;
+                memory.remove(this);
+            }
+        }
+        isDirty = false;
     }
 
     @Override
@@ -117,20 +147,24 @@ final class SampleByBuckets implements StreamKey {
         NativeDateLocales.register();
         hasGrid = false;
         final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
-        tracker = memoryTracker;
         description.open(memoryTracker);
         try {
-            if (column == 0) {
-                column = Unsafe.malloc(NativeExpressions.COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT, memoryTracker);
-            }
+            columnAddress = column.get(NativeExpressions.COLUMN_DESC_SIZE, memoryTracker);
             if (sampler == 0) {
                 sampler = NativeSampleBy.create(valueType(timestampType), isStrict, isFilled,
-                        Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT, memoryTracker));
+                        ExecutionMemory.allocator(memory, MemoryTag.NATIVE_DEFAULT, memoryTracker));
+                if (memory != null) {
+                    memory.add(this);
+                    isKept = true;
+                }
+            } else if (isDirty) {
+                NativeSampleBy.renew(sampler, 0);
             }
+            isDirty = true;
         } catch (Throwable th) {
-            if (column != 0) {
-                column = Unsafe.free(column, NativeExpressions.COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT, memoryTracker);
-            }
+            columnAddress = 0;
+            column.release();
+            description.release();
             throw th;
         }
     }
@@ -165,20 +199,26 @@ final class SampleByBuckets implements StreamKey {
 
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
-        if (sampler != 0) {
-            NativeSampleBy.destroy(sampler);
-            sampler = 0;
+        if (memory == null || failure != null) {
+            destroy();
         }
-        if (column != 0) {
-            column = Unsafe.free(column, NativeExpressions.COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT, tracker);
-        }
-        tracker = null;
-        failure = grid.release(Misc.freeBestEffort(failure, description));
+        columnAddress = 0;
+        column.release();
+        description.release();
+        failure = grid.release(failure);
         if (needsFirst) {
             needsFirst = false;
             first.release();
         }
         return Misc.freeBestEffort(failure, firstWait);
+    }
+
+    @Override
+    public void renew() {
+        if (sampler != 0) {
+            NativeSampleBy.renew(sampler, memory.getExcessBytes());
+            isDirty = false;
+        }
     }
 
     @Override
@@ -200,7 +240,7 @@ final class SampleByBuckets implements StreamKey {
     }
 
     private long describe(BatchView input) {
-        input.getColumn(timestampIndex).describe(column, valueType(timestampType));
-        return column;
+        input.getColumn(timestampIndex).describe(columnAddress, valueType(timestampType));
+        return columnAddress;
     }
 }

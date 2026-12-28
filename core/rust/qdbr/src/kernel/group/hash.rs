@@ -1328,12 +1328,36 @@ impl Grouped {
             }
         }
         // the number of each morsel, its states and the source that has them
-        let mut morsels: AcVec<(usize, u64, usize)> = AcVec::new_in(allocator.clone());
-        for (at, source) in self.sources.iter().enumerate() {
-            let Morsels { numbers, states, .. } = &source.morsels;
-            let numbers = numbers.iter().enumerate();
-            morsels.extend(numbers.map(|(row, &number)| (number, states.row(row), at)))?;
+        const STACK_MORSELS: usize = 64;
+        let total: usize = self
+            .sources
+            .iter()
+            .map(|source| source.morsels.numbers.len())
+            .sum();
+        if total == 0 {
+            return Err(KernelError::invalid("a driver without its morsels"));
         }
+        let mut stack = [(0usize, 0u64, 0usize); STACK_MORSELS];
+        let mut heap: AcVec<(usize, u64, usize)> = AcVec::new_in(allocator.clone());
+        let morsels: &mut [(usize, u64, usize)] = if total <= STACK_MORSELS {
+            let mut len = 0;
+            for (at, source) in self.sources.iter().enumerate() {
+                let Morsels { numbers, states, .. } = &source.morsels;
+                for (row, &number) in numbers.iter().enumerate() {
+                    stack[len] = (number, states.row(row), at);
+                    len += 1;
+                }
+            }
+            &mut stack[..len]
+        } else {
+            heap.reserve(total)?;
+            for (at, source) in self.sources.iter().enumerate() {
+                let Morsels { numbers, states, .. } = &source.morsels;
+                let numbers = numbers.iter().enumerate();
+                heap.extend(numbers.map(|(row, &number)| (number, states.row(row), at)))?;
+            }
+            &mut heap[..]
+        };
         morsels.sort_unstable();
         let Some((&(_, first, owner), others)) = morsels.split_first() else {
             return Err(KernelError::invalid("a driver without its morsels"));

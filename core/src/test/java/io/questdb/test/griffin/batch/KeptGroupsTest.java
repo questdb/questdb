@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
@@ -363,6 +364,178 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
             }
             engine.execute("DROP TABLE wl", context);
         });
+    }
+
+    /**
+     * Parallel ungrouped aggregations and SAMPLE BY queries keep their drivers and sampler state across repeated
+     * executions while staying within {@link #MAX_IDLE_BYTES} and leaking nothing on close.
+     */
+    @Test
+    public void testParallelSumAndSampleByReuseDriversWithinIdleBudget() throws Exception {
+        assertOnWorkers((engine, compiler, context) -> {
+            // 12 daily partitions of 10_000 rows so open native partitions run in parallel across workers.
+            engine.execute("""
+                    CREATE TABLE p AS (
+                        SELECT (x % 5)::INT k, x v,
+                            timestamp_sequence(0, 8_640_000L) ts
+                        FROM long_sequence(120_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", context);
+            final String[] queries = {
+                    "SELECT sum(v) s FROM p",
+                    "SELECT ts, sum(v) s FROM p SAMPLE BY 6h",
+                    "SELECT ts, sum(v) s FROM p SAMPLE BY 6h ALIGN TO FIRST OBSERVATION",
+                    "SELECT ts, k, sum(v) s FROM p SAMPLE BY 12h",
+                    "SELECT ts, sum(v) s FROM p SAMPLE BY 6h LIMIT 5",
+            };
+            final boolean isExplicitIo = configuration.getBatchReadMode() == ColumnReadMode.IO;
+            for (String sql : queries) {
+                final String expected = legacyRows(sql, 0, compiler, context);
+                final long before = operatorMemory();
+                try (RecordCursorFactory factory = compile(sql, compiler, context)) {
+                    final long compiled = idleMemory();
+                    long firstAllocs = 0;
+                    long steadyAllocs = Long.MAX_VALUE;
+                    for (int i = 0; i < 5; i++) {
+                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final long allocBefore = Unsafe.getMallocCount() + Unsafe.getReallocCount();
+                        final String actual = rowsWithEvidence(factory, context, evidence);
+                        final long allocs = Unsafe.getMallocCount() + Unsafe.getReallocCount() - allocBefore;
+                        Assert.assertEquals(sql + ", iter=" + i, expected, actual);
+                        final long idle = idleMemory() - compiled;
+                        Assert.assertTrue(sql + ", iter=" + i + ", idle=" + idle, idle <= MAX_IDLE_BYTES);
+                        if (i == 0) {
+                            firstAllocs = allocs;
+                        } else if (i >= 2) {
+                            steadyAllocs = Math.min(steadyAllocs, allocs);
+                        }
+                    }
+                    if (!isExplicitIo) {
+                        Assert.assertTrue(sql + ", first=" + firstAllocs + ", steady=" + steadyAllocs,
+                                steadyAllocs < firstAllocs);
+                        if (sql.equals("SELECT sum(v) s FROM p")) {
+                            Assert.assertEquals(sql, 0, steadyAllocs);
+                        }
+                    }
+                }
+                Assert.assertEquals(sql, before, operatorMemory());
+            }
+            engine.execute("DROP TABLE p", context);
+        });
+    }
+
+    /**
+     * Verifies kept parallel {@code SampleByBuckets}, {@code StreamGroups}, {@code HashGroups}, and
+     * {@code NativePredicate} across {@code cursor.toTop()}, cancellation and memory-limit failures (no leaks,
+     * clean subsequent run), and idle excess-driver trimming.
+     */
+    @Test
+    public void testParallelKeptOperatorsToTopErrorAndExcessDriverTrimming() throws Exception {
+        assertOnWorkers((engine, compiler, context) -> {
+            engine.execute("""
+                    CREATE TABLE pt AS (
+                        SELECT (x % 500)::INT k, ('s' || (x % 20))::SYMBOL s, x v,
+                            timestamp_sequence(0, 8_640_000L) ts
+                        FROM long_sequence(120_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", context);
+            final String[] queries = {
+                    "SELECT sum(v) s FROM pt WHERE v > 10 AND k < 400",
+                    "SELECT k, sum(v) s FROM pt WHERE v > 0 GROUP BY k",
+                    "SELECT ts, sum(v) s FROM pt WHERE v > 0 SAMPLE BY 6h",
+                    "SELECT ts, s, sum(v) s2 FROM pt WHERE v > 0 SAMPLE BY 6h",
+            };
+            // 1. cursor.toTop(), cancellation failure, and memory-limit failure on reused cached factories
+            for (String sql : queries) {
+                final String expected = legacyRows(sql, 0, compiler, context);
+                final long before = operatorMemory();
+                try (RecordCursorFactory factory = compile(sql, compiler, context)) {
+                    final long compiled = idleMemory();
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertEquals(sql + " pass 1", expected, formatCursor(cursor, factory));
+                        cursor.toTop();
+                        Assert.assertEquals(sql + " pass 2 (toTop)", expected, formatCursor(cursor, factory));
+                    }
+                    final long idleAfterToTop = idleMemory() - compiled;
+                    Assert.assertTrue(sql + " idle=" + idleAfterToTop, idleAfterToTop <= MAX_IDLE_BYTES);
+
+                    // Cancellation cleans up without leaking and leaves the factory reusable.
+                    final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
+                        @Override
+                        public void statefulThrowExceptionIfTrippedTimeThrottled() {
+                            statefulThrowExceptionIfTrippedNoThrottle();
+                        }
+                    };
+                    try (SqlExecutionContextImpl cancelCtx = new SqlExecutionContextImpl(engine, 4)
+                            .with(context.getSecurityContext(), null, null, -1, breaker)) {
+                        cancelCtx.setQueryEngine(context.getQueryEngine());
+                        try (RecordCursor c = factory.getCursor(cancelCtx)) {
+                            breaker.cancel();
+                            while (c.hasNext()) {
+                                // trips cancellation
+                            }
+                            Assert.fail("expected cancellation on " + sql);
+                        } catch (CairoException expectedCancel) {
+                            Assert.assertTrue(expectedCancel.getFlyweightMessage().toString(), expectedCancel.isInterruption());
+                        }
+                    }
+                    Assert.assertTrue(sql + " idle after cancel", idleMemory() - compiled <= MAX_IDLE_BYTES);
+                    Assert.assertEquals(sql + " after cancel", expected, rowsWithEvidence(factory, context, new ExchangeEvidence()));
+
+                    // Tight memory limit fails cleanly without leaking and leaves the factory reusable.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_024);
+                    try (
+                            MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
+                            SqlExecutionContextImpl failing = new SqlExecutionContextImpl(engine, 4)
+                    ) {
+                        failing.with(context.getSecurityContext(), null, null, -1, null);
+                        failing.setMemoryTracker(tracker);
+                        failing.setQueryEngine(QueryEngine.BATCH);
+                        try (RecordCursor c = factory.getCursor(failing)) {
+                            while (c.hasNext()) {
+                                // hits memory limit
+                            }
+                            Assert.fail("expected OOM on " + sql);
+                        } catch (CairoException expectedOom) {
+                            Assert.assertTrue(expectedOom.getFlyweightMessage().toString(), expectedOom.isOutOfMemory());
+                        }
+                        Assert.assertEquals(sql, 0, tracker.getUsed());
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                    }
+                    Assert.assertTrue(sql + " idle after OOM", idleMemory() - compiled <= MAX_IDLE_BYTES);
+                    Assert.assertEquals(sql + " after OOM", expected, rowsWithEvidence(factory, context, new ExchangeEvidence()));
+                }
+                Assert.assertEquals(sql, before, operatorMemory());
+            }
+
+            // 2. High-cardinality parallel StreamGroups & HashGroups exceed MAX_IDLE_BYTES during execution
+            //    and trim excess parallel drivers/buffers in renew() so idle stays <= MAX_IDLE_BYTES.
+            for (String sql : new String[]{
+                    "SELECT v % 2_000 k2, sum(v) s FROM pt GROUP BY k2",
+                    "SELECT ts, v % 2_000 k2, sum(v) s FROM pt SAMPLE BY 12h",
+            }) {
+                final String expected = legacyRows(sql, 0, compiler, context);
+                final long before = operatorMemory();
+                try (RecordCursorFactory factory = compile(sql, compiler, context)) {
+                    final long compiled = idleMemory();
+                    for (int i = 0; i < 3; i++) {
+                        Assert.assertEquals(sql + " iter=" + i, expected,
+                                rowsWithEvidence(factory, context, new ExchangeEvidence()));
+                        final long idle = idleMemory() - compiled;
+                        Assert.assertTrue(sql + " iter=" + i + " idle=" + idle, idle <= MAX_IDLE_BYTES);
+                    }
+                }
+                Assert.assertEquals(sql, before, operatorMemory());
+            }
+            engine.execute("DROP TABLE pt", context);
+        });
+    }
+
+    private static String formatCursor(RecordCursor cursor, RecordCursorFactory factory) {
+        final StringSink sink = new StringSink();
+        CursorPrinter.println(cursor, factory.getMetadata(), sink, false, false);
+        final String[] lines = sink.toString().split("\n");
+        Arrays.sort(lines);
+        return String.join("\n", lines);
     }
 
     @Override

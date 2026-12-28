@@ -106,13 +106,17 @@ public final class PlanAnalysis {
      * Waits in place for {@code wait} to fire, see {@link TaskWait#awaitInPlace}, for the execution of {@code context}.
      */
     public static int awaitInPlace(TaskWait wait, SqlExecutionContext context) {
+        return awaitInPlace(wait, 0L, context);
+    }
+
+    public static int awaitInPlace(TaskWait wait, long timeoutNanos, SqlExecutionContext context) {
         final PlanAnalysis analysis = of(context);
         if (analysis == null) {
-            return TaskWait.awaitInPlace(wait);
+            return TaskWait.awaitInPlace(wait, timeoutNanos);
         }
         final int caller = analysis.enterWait();
         try {
-            return TaskWait.awaitInPlace(wait);
+            return TaskWait.awaitInPlace(wait, timeoutNanos);
         } finally {
             analysis.leave(caller);
         }

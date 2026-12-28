@@ -70,7 +70,7 @@ public final class NativePredicate implements BatchPredicate {
      */
     public static NativePredicate of(BoundExpression predicate, OutputSchema input, ExecutionScope scope, boolean isCustomClockPerRow) throws SqlException {
         return new NativePredicate(NativeExpression.newState(expressions(predicate), null, null, input, scope.getFunctionInstantiator(), scope.getExecutionContext(),
-                scope.getDriverMemory(), isCustomClockPerRow));
+                scope.getMemory(), isCustomClockPerRow));
     }
 
     /** The expressions of the program of {@code predicate}, see {@link NativeExpression#of}. */

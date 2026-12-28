@@ -240,6 +240,11 @@ impl RowArray {
         self.block.size() / self.stride.max(1)
     }
 
+    /// Whether this array's allocator charges the same accounts as `allocator`.
+    pub fn shares_accounts(&self, allocator: &QdbAllocator) -> bool {
+        self.block.allocator.shares_accounts(allocator)
+    }
+
     /// Adds `rows` rows, which the caller writes before it reads them. The array makes room for
     /// as many more as it has then, or for a sixteenth where that would leave less than as much
     /// again of the memory of the query.

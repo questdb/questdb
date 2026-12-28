@@ -1841,3 +1841,976 @@ fn leave_rejects_zero_next_and_already_met_boundary() {
 
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// Keyless boundary pieces with small keys and states stay inline across morsels: once drivers
+/// warm up, repeated multi-morsel executions allocate zero heap memory.
+#[test]
+fn inline_boundary_pieces_allocate_zero_heap_across_morsels() {
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let sum_arg = [(1, SqlType::LONG)];
+    let call = AggregateCall {
+        function: Function::Sum,
+        args: &sum_arg,
+        result: SqlType::LONG,
+        params: &[],
+        condition: None,
+        position: 0,
+    };
+    let spec = shared(
+        StreamSpec::new(
+            &[(0, SqlType::TIMESTAMP_MICRO)],
+            &[],
+            &[call],
+            false,
+            allocator,
+        )
+        .unwrap(),
+        allocator,
+    )
+    .unwrap();
+    let mut grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+    let mut drivers: Vec<StreamDriver> = (0..4)
+        .map(|_| StreamDriver::new(Arc::clone(&spec), allocator).unwrap())
+        .collect();
+    let mut outputs: Vec<RowBatch> = (0..4).map(|_| RowBatch::new(allocator)).collect();
+
+    // 8 morsels of 12 rows each; every boundary splits a bucket so meet() merges inline pieces.
+    let morsels = 8usize;
+    let per_morsel = 12usize;
+    let total_rows = morsels * per_morsel;
+    let ts: Vec<i64> = (0..total_rows)
+        .map(|i| (i as i64 / 10) * 3_600_000_000)
+        .collect();
+    let vals: Vec<i64> = (1..=total_rows as i64).collect();
+    let mut expected: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    for (&k, &v) in ts.iter().zip(&vals) {
+        *expected.entry(k).or_default() += v;
+    }
+
+    let read_rows = |batch: &RowBatch, out: &mut Vec<(i64, i64)>| {
+        let rows = batch.rows();
+        if rows == 0 {
+            return;
+        }
+        let cols = batch.columns();
+        // SAFETY: batch holds dense TIMESTAMP_MICRO and LONG output columns.
+        unsafe {
+            let ks = std::slice::from_raw_parts(cols[0].data as *const i64, rows);
+            let vs = std::slice::from_raw_parts(cols[1].data as *const i64, rows);
+            for i in 0..rows {
+                out.push((ks[i], vs[i]));
+            }
+        }
+    };
+
+    let mut allocs = Vec::new();
+    for _ in 0..4 {
+        let before = tas.malloc_count() + tas.realloc_count();
+        let mut got = Vec::new();
+        // Interleave morsel order across drivers to exercise both left and right joins.
+        let order = [2, 0, 5, 1, 3, 7, 4, 6];
+        let mut per_morsel_rows: Vec<Vec<(i64, i64)>> = vec![Vec::new(); morsels + 1];
+        for (step, &m) in order.iter().enumerate() {
+            let d = step % drivers.len();
+            let lo = m * per_morsel;
+            let hi = lo + per_morsel;
+            let cols = [
+                fixed(SqlType::TIMESTAMP_MICRO, &ts[lo..hi]),
+                fixed(SqlType::LONG, &vals[lo..hi]),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: per_morsel,
+                tokens: Tokens::From(lo as u64),
+                lasting: &[],
+            };
+            drivers[d].begin(m).unwrap();
+            // SAFETY: `cols` stays alive for the calls.
+            loop {
+                let p = unsafe { drivers[d].push_mode(&grouping, &input, &mut outputs[d], true) }
+                    .unwrap();
+                read_rows(&outputs[d], &mut per_morsel_rows[m]);
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+            drivers[d].end(Some(m + 1)).unwrap();
+            let mut drain_calls = 0;
+            loop {
+                drain_calls += 1;
+                let p = unsafe { drivers[d].next(&grouping, &mut outputs[d]) }.unwrap();
+                read_rows(&outputs[d], &mut per_morsel_rows[m]);
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+            // Folding close_last() into put_out() finishes small morsels in one next() call.
+            assert_eq!(drain_calls, 1, "morsel={m}");
+        }
+        drivers[0].seal(&grouping, morsels).unwrap();
+        loop {
+            // SAFETY: driver holds the sealed last bucket.
+            let p = unsafe { drivers[0].next(&grouping, &mut outputs[0]) }.unwrap();
+            read_rows(&outputs[0], &mut per_morsel_rows[morsels]);
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        for chunk in per_morsel_rows {
+            got.extend(chunk);
+        }
+        let expected_vec: Vec<(i64, i64)> = expected.iter().map(|(&k, &v)| (k, v)).collect();
+        assert_eq!(got, expected_vec);
+        allocs.push(tas.malloc_count() + tas.realloc_count() - before);
+        grouping.renew(&mut Excess::new(0));
+        for driver in &mut drivers {
+            driver.renew(&mut Excess::new(0));
+        }
+    }
+    assert_eq!(&allocs[2..], &[0, 0], "allocs={allocs:?}");
+    drop((outputs, drivers, grouping, spec));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Direct `push_runs()` handles 8-byte sampler keys across open-bucket batch continuations,
+/// 4-byte signed INT computed keys, and mid-run query errors without leaking memory.
+#[test]
+fn push_runs_direct_handles_4byte_8byte_open_bucket_and_query_error() {
+    use crate::kernel::expr::ops::time::buckets::{Clock, GridSpec};
+    use crate::kernel::sample_by::Sampler;
+
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+
+    // 1. 8-byte TIMESTAMP_MICRO via Sampler across two batches continuing the open bucket.
+    {
+        let sum_arg = [(1, SqlType::LONG)];
+        let call = AggregateCall {
+            function: Function::Sum,
+            args: &sum_arg,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        };
+        let spec = shared(
+            StreamSpec::new(
+                &[(0, SqlType::TIMESTAMP_MICRO)],
+                &[],
+                &[call],
+                false,
+                allocator,
+            )
+            .unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let mut driver = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut sampler = Sampler::new(SqlType::TIMESTAMP_MICRO, false, false, allocator).unwrap();
+        sampler
+            .lay(&GridSpec {
+                is_nano: false,
+                unit: b'U',
+                stride: 100,
+                clock: Clock::Ahead(0),
+                origin: 0,
+                first: 0,
+                end: 0,
+            })
+            .unwrap();
+        // SAFETY: `sampler` outlives `driver`.
+        unsafe { driver.sample_key(&raw mut sampler) }.unwrap();
+        let mut out = RowBatch::new(allocator);
+        // Batch 1: timestamps 0..350 (buckets 0, 100, 200, open 300).
+        // Batch 2: timestamps 350..650 (continues open bucket 300, then 400, 500, 600).
+        let ts1: Vec<i64> = (0..350).collect();
+        let v1: Vec<i64> = (1..=350).collect();
+        let ts2: Vec<i64> = (350..650).collect();
+        let v2: Vec<i64> = (351..=650).collect();
+        let mut expected: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+        for (&t, &v) in ts1.iter().chain(&ts2).zip(v1.iter().chain(&v2)) {
+            *expected.entry((t / 100) * 100).or_default() += v;
+        }
+        driver.begin(0).unwrap();
+        let mut got = Vec::new();
+        for (ts_slice, v_slice, base) in [(&ts1[..], &v1[..], 0u64), (&ts2[..], &v2[..], 350u64)] {
+            let cols = [
+                fixed(SqlType::TIMESTAMP_MICRO, ts_slice),
+                fixed(SqlType::LONG, v_slice),
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: ts_slice.len(),
+                tokens: Tokens::From(base),
+                lasting: &[],
+            };
+            // SAFETY: `cols` stays alive for the calls.
+            loop {
+                let p = unsafe { driver.push_mode(&grouping, &input, &mut out, true) }.unwrap();
+                let n = out.rows();
+                if n > 0 {
+                    let c = out.columns();
+                    unsafe {
+                        let ks = std::slice::from_raw_parts(c[0].data as *const i64, n);
+                        let vs = std::slice::from_raw_parts(c[1].data as *const i64, n);
+                        for i in 0..n {
+                            got.push((ks[i], vs[i]));
+                        }
+                    }
+                }
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        driver.end(None).unwrap();
+        loop {
+            // SAFETY: driver is draining its own window.
+            let p = unsafe { driver.next(&grouping, &mut out) }.unwrap();
+            let n = out.rows();
+            if n > 0 {
+                let c = out.columns();
+                unsafe {
+                    let ks = std::slice::from_raw_parts(c[0].data as *const i64, n);
+                    let vs = std::slice::from_raw_parts(c[1].data as *const i64, n);
+                    for i in 0..n {
+                        got.push((ks[i], vs[i]));
+                    }
+                }
+            }
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        let expected_vec: Vec<(i64, i64)> = expected.into_iter().collect();
+        assert_eq!(got, expected_vec);
+        drop((out, driver, grouping, sampler, spec));
+    }
+
+    // 2. 4-byte signed INT computed key spanning boundary values (NULL/MIN, MIN+1, -1, 0, 1, MAX).
+    {
+        let mut state = same_key(SqlType::INT, &tas);
+        let sum_arg = [(1, SqlType::LONG)];
+        let call = AggregateCall {
+            function: Function::Sum,
+            args: &sum_arg,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        };
+        let spec = shared(
+            StreamSpec::new(&[(0, SqlType::INT)], &[], &[call], false, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let mut driver = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        // SAFETY: `state` outlives `driver`.
+        unsafe { driver.compute_key(&raw mut state) }.unwrap();
+        let mut out = RowBatch::new(allocator);
+        let bucket_vals = [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX];
+        let mut ks = Vec::with_capacity(bucket_vals.len() * 100);
+        let mut vs = Vec::with_capacity(bucket_vals.len() * 100);
+        let mut expected = Vec::new();
+        for (bi, &b) in bucket_vals.iter().enumerate() {
+            let mut sum = 0i64;
+            for j in 0..100 {
+                let v = (bi * 100 + j + 1) as i64;
+                ks.push(b);
+                vs.push(v);
+                sum += v;
+            }
+            expected.push((b, sum));
+        }
+        let cols = [fixed(SqlType::INT, &ks), fixed(SqlType::LONG, &vs)];
+        let input = GroupInput {
+            columns: &cols,
+            rows: ks.len(),
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        driver.begin(0).unwrap();
+        let mut got = Vec::new();
+        // SAFETY: `cols` stays alive for the calls.
+        loop {
+            let p = unsafe { driver.push_mode(&grouping, &input, &mut out, true) }.unwrap();
+            let n = out.rows();
+            if n > 0 {
+                let c = out.columns();
+                unsafe {
+                    let b = std::slice::from_raw_parts(c[0].data as *const i32, n);
+                    let s = std::slice::from_raw_parts(c[1].data as *const i64, n);
+                    for i in 0..n {
+                        got.push((b[i], s[i]));
+                    }
+                }
+            }
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        driver.end(None).unwrap();
+        loop {
+            // SAFETY: driver drains its own window.
+            let p = unsafe { driver.next(&grouping, &mut out) }.unwrap();
+            let n = out.rows();
+            if n > 0 {
+                let c = out.columns();
+                unsafe {
+                    let b = std::slice::from_raw_parts(c[0].data as *const i32, n);
+                    let s = std::slice::from_raw_parts(c[1].data as *const i64, n);
+                    for i in 0..n {
+                        got.push((b[i], s[i]));
+                    }
+                }
+            }
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        assert_eq!(got, expected);
+        drop((out, driver, grouping, state, spec));
+    }
+
+    // 3. 8-byte signed LONG computed key spanning boundary values (NULL/MIN, MIN+1, -1, 0, 1, MAX).
+    {
+        let mut state = same_key(SqlType::LONG, &tas);
+        let sum_arg = [(1, SqlType::LONG)];
+        let call = AggregateCall {
+            function: Function::Sum,
+            args: &sum_arg,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        };
+        let spec = shared(
+            StreamSpec::new(&[(0, SqlType::LONG)], &[], &[call], false, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let mut driver = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        // SAFETY: `state` outlives `driver`.
+        unsafe { driver.compute_key(&raw mut state) }.unwrap();
+        let mut out = RowBatch::new(allocator);
+        let bucket_vals = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX];
+        let mut ks = Vec::with_capacity(bucket_vals.len() * 100);
+        let mut vs = Vec::with_capacity(bucket_vals.len() * 100);
+        let mut expected = Vec::new();
+        for (bi, &b) in bucket_vals.iter().enumerate() {
+            let mut sum = 0i64;
+            for j in 0..100 {
+                let v = (bi * 100 + j + 1) as i64;
+                ks.push(b);
+                vs.push(v);
+                sum += v;
+            }
+            expected.push((b, sum));
+        }
+        let cols = [fixed(SqlType::LONG, &ks), fixed(SqlType::LONG, &vs)];
+        let input = GroupInput {
+            columns: &cols,
+            rows: ks.len(),
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        driver.begin(0).unwrap();
+        let mut got = Vec::new();
+        // SAFETY: `cols` stays alive for the calls.
+        loop {
+            let p = unsafe { driver.push_mode(&grouping, &input, &mut out, true) }.unwrap();
+            let n = out.rows();
+            if n > 0 {
+                let c = out.columns();
+                unsafe {
+                    let b = std::slice::from_raw_parts(c[0].data as *const i64, n);
+                    let s = std::slice::from_raw_parts(c[1].data as *const i64, n);
+                    for i in 0..n {
+                        got.push((b[i], s[i]));
+                    }
+                }
+            }
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        driver.end(None).unwrap();
+        loop {
+            // SAFETY: driver drains its own window.
+            let p = unsafe { driver.next(&grouping, &mut out) }.unwrap();
+            let n = out.rows();
+            if n > 0 {
+                let c = out.columns();
+                unsafe {
+                    let b = std::slice::from_raw_parts(c[0].data as *const i64, n);
+                    let s = std::slice::from_raw_parts(c[1].data as *const i64, n);
+                    for i in 0..n {
+                        got.push((b[i], s[i]));
+                    }
+                }
+            }
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        assert_eq!(got, expected);
+        drop((out, driver, grouping, state, spec));
+    }
+
+    // 4. Mid-run non-strict query error through direct `push_runs()` (ArrayAgg element limit):
+    //    complete buckets before the failing bucket emit before the error is returned.
+    {
+        let mut state = same_key(SqlType::LONG, &tas);
+        let max_elems = 40i64;
+        let params = [max_elems];
+        let call = AggregateCall {
+            function: Function::ArrayAgg,
+            args: &[(1, SqlType::DOUBLE)],
+            result: SqlType::double_array(1),
+            params: &params,
+            condition: None,
+            position: 7,
+        };
+        let spec = shared(
+            StreamSpec::new(&[(0, SqlType::LONG)], &[], &[call], false, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let mut driver = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        // SAFETY: `state` outlives `driver`.
+        unsafe { driver.compute_key(&raw mut state) }.unwrap();
+        let mut out = RowBatch::new(allocator);
+        // 161 rows (>= 128, runs of >= 40) exercises `push_runs()` directly; bucket 2 overflows.
+        let mut ks = Vec::new();
+        let mut ds = Vec::new();
+        for (bucket, count) in [(10i64, 40usize), (20, 40), (30, 41), (40, 40)] {
+            for i in 0..count {
+                ks.push(bucket);
+                ds.push((bucket + i as i64) as f64);
+            }
+        }
+        let cols = [fixed(SqlType::LONG, &ks), fixed(SqlType::DOUBLE, &ds)];
+        let input = GroupInput {
+            columns: &cols,
+            rows: ks.len(),
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        driver.begin(0).unwrap();
+        let mut emitted_buckets = Vec::new();
+        let mut got_err = None;
+        loop {
+            // SAFETY: `cols` stays alive for the call.
+            match unsafe { driver.push_mode(&grouping, &input, &mut out, true) } {
+                Ok(p) => {
+                    let n = out.rows();
+                    if n > 0 {
+                        let c = out.columns();
+                        // SAFETY: column 0 holds LONG bucket keys.
+                        let b = unsafe { std::slice::from_raw_parts(c[0].data as *const i64, n) };
+                        emitted_buckets.extend_from_slice(b);
+                    }
+                    if p == Progress::NeedsInput {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    got_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if got_err.is_none() {
+            loop {
+                // SAFETY: driver drains its own window.
+                match unsafe { driver.next(&grouping, &mut out) } {
+                    Ok(p) => {
+                        let n = out.rows();
+                        if n > 0 {
+                            let c = out.columns();
+                            // SAFETY: column 0 holds LONG bucket keys.
+                            let b =
+                                unsafe { std::slice::from_raw_parts(c[0].data as *const i64, n) };
+                            emitted_buckets.extend_from_slice(b);
+                        }
+                        if p == Progress::NeedsInput {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        got_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(emitted_buckets, vec![10, 20]);
+        let err = got_err.expect("expected ArrayAgg element-limit query error");
+        assert!(err.is_query(), "expected query error, got {err:?}");
+        drop((out, driver, grouping, state, spec));
+    }
+
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// When `close_last()` meets a query error (such as strict descending bucket order across
+/// morsels) while `put_out()` already buffered earlier complete buckets in `output`, `next()`
+/// emits those earlier buckets first and defers the error to the next call.
+#[test]
+fn close_last_defers_merge_query_error_after_complete_buckets() {
+    use crate::kernel::expr::ops::time::buckets::{Clock, GridSpec};
+    use crate::kernel::sample_by::Sampler;
+
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let sum_arg = [(1, SqlType::LONG)];
+    let call = AggregateCall {
+        function: Function::Sum,
+        args: &sum_arg,
+        result: SqlType::LONG,
+        params: &[],
+        condition: None,
+        position: 0,
+    };
+    let spec = shared(
+        StreamSpec::new(
+            &[(0, SqlType::TIMESTAMP_MICRO)],
+            &[],
+            &[call],
+            false,
+            allocator,
+        )
+        .unwrap(),
+        allocator,
+    )
+    .unwrap();
+    let grid = GridSpec {
+        is_nano: false,
+        unit: b'U',
+        stride: 10,
+        clock: Clock::Ahead(0),
+        origin: 0,
+        first: 0,
+        end: 0,
+    };
+    let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+    let mut s0 = Sampler::new(SqlType::TIMESTAMP_MICRO, true, false, allocator).unwrap();
+    let mut s1 = Sampler::new(SqlType::TIMESTAMP_MICRO, true, false, allocator).unwrap();
+    s0.lay(&grid).unwrap();
+    s1.lay(&grid).unwrap();
+    let mut d0 = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+    let mut d1 = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+    // SAFETY: `s0` and `s1` outlive `d0` and `d1`.
+    unsafe {
+        d0.sample_key(&raw mut s0).unwrap();
+        d1.sample_key(&raw mut s1).unwrap();
+    }
+    let mut out = RowBatch::new(allocator);
+
+    // Morsel 1 arrives first with open bucket 50 and parks it at boundary 1.
+    let ts1 = [50i64, 100];
+    let v1 = [5i64, 10];
+    let cols1 = [
+        fixed(SqlType::TIMESTAMP_MICRO, &ts1),
+        fixed(SqlType::LONG, &v1),
+    ];
+    d1.begin(1).unwrap();
+    let in1 = GroupInput {
+        columns: &cols1,
+        rows: 2,
+        tokens: Tokens::From(2),
+        lasting: &[],
+    };
+    // SAFETY: `cols1` and `cols0` stay alive for the calls.
+    assert_eq!(
+        unsafe { d1.push_mode(&grouping, &in1, &mut out, true) }.unwrap(),
+        Progress::NeedsInput
+    );
+
+    // Morsel 0 has complete bucket 10 (sum = 7) and trailing bucket 80 (> morsel 1's bucket 50),
+    // so `close_last()` fails with the strict ascending-order query error.
+    let ts0 = [10i64, 80];
+    let v0 = [7i64, 8];
+    let cols0 = [
+        fixed(SqlType::TIMESTAMP_MICRO, &ts0),
+        fixed(SqlType::LONG, &v0),
+    ];
+    d0.begin(0).unwrap();
+    let in0 = GroupInput {
+        columns: &cols0,
+        rows: 2,
+        tokens: Tokens::From(0),
+        lasting: &[],
+    };
+    assert_eq!(
+        unsafe { d0.push_mode(&grouping, &in0, &mut out, true) }.unwrap(),
+        Progress::NeedsInput
+    );
+    assert_eq!(out.rows(), 0);
+    d0.end(Some(1)).unwrap();
+    // First next() emits bucket 10 and defers the strict-order query error from close_last().
+    let p1 = unsafe { d0.next(&grouping, &mut out) }.unwrap();
+    assert_eq!(p1, Progress::HasOutput);
+    assert_eq!(out.rows(), 1);
+    let (emitted_key, emitted_sum) = unsafe {
+        (
+            *(out.columns()[0].data as *const i64),
+            *(out.columns()[1].data as *const i64),
+        )
+    };
+    assert_eq!((emitted_key, emitted_sum), (10, 7));
+    // Second next() reports the deferred query error.
+    let err = unsafe { d0.next(&grouping, &mut out) }.unwrap_err();
+    assert!(err.is_query(), "expected query error, got {err:?}");
+    assert_eq!(
+        err.message(),
+        "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order"
+    );
+    drop((out, d0, d1, s0, s1, grouping, spec));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Keyed boundary pieces recycle their `RowArray` buffers across executions and free spares plus
+/// merge scratch completely when `renew()` sees excess.
+#[test]
+fn keyed_boundary_piece_recycling_reuses_arrays_and_frees_on_excess() {
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let sum_arg = [(2, SqlType::LONG)];
+    let call = AggregateCall {
+        function: Function::Sum,
+        args: &sum_arg,
+        result: SqlType::LONG,
+        params: &[],
+        condition: None,
+        position: 0,
+    };
+    let spec = shared(
+        StreamSpec::new(
+            &[(0, SqlType::LONG)],
+            &[(1, SqlType::INT)],
+            &[call],
+            false,
+            allocator,
+        )
+        .unwrap(),
+        allocator,
+    )
+    .unwrap();
+    let mut grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+    let mut d0 = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+    let mut d1 = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+    let mut out = RowBatch::new(allocator);
+
+    let b0 = [0i64, 0, 1, 1, 1, 1];
+    let k0 = [1i32, 2, 1, 2, 3, 4];
+    let v0 = [10i64, 20, 1, 2, 3, 4];
+    let b1 = [1i64, 1, 1, 2, 2];
+    let k1 = [2i32, 3, 5, 1, 2];
+    let v1 = [20i64, 30, 50, 7, 8];
+
+    let expected = vec![
+        (0i64, 1i32, 10i64),
+        (0, 2, 20),
+        (1, 1, 1),
+        (1, 2, 22),
+        (1, 3, 33),
+        (1, 4, 4),
+        (1, 5, 50),
+        (2, 1, 7),
+        (2, 2, 8),
+    ];
+
+    let read_tuples = |batch: &RowBatch, dest: &mut Vec<(i64, i32, i64)>| {
+        let n = batch.rows();
+        if n == 0 {
+            return;
+        }
+        let c = batch.columns();
+        // SAFETY: batch holds dense LONG bucket, INT key, LONG sum columns.
+        unsafe {
+            let bs = std::slice::from_raw_parts(c[0].data as *const i64, n);
+            let ks = std::slice::from_raw_parts(c[1].data as *const i32, n);
+            let vs = std::slice::from_raw_parts(c[2].data as *const i64, n);
+            for i in 0..n {
+                dest.push((bs[i], ks[i], vs[i]));
+            }
+        }
+    };
+
+    let mut run_once = |d0: &mut StreamDriver, d1: &mut StreamDriver, g: &StreamGrouping| {
+        let mut got = Vec::new();
+        let cols0 = [
+            fixed(SqlType::LONG, &b0),
+            fixed(SqlType::INT, &k0),
+            fixed(SqlType::LONG, &v0),
+        ];
+        let cols1 = [
+            fixed(SqlType::LONG, &b1),
+            fixed(SqlType::INT, &k1),
+            fixed(SqlType::LONG, &v1),
+        ];
+        d0.begin(0).unwrap();
+        let in0 = GroupInput {
+            columns: &cols0,
+            rows: b0.len(),
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        // SAFETY: `cols0` and `cols1` stay alive for the calls.
+        while unsafe { d0.push_mode(g, &in0, &mut out, true) }.unwrap() == Progress::HasOutput {
+            read_tuples(&out, &mut got);
+        }
+        read_tuples(&out, &mut got);
+        d0.end(Some(1)).unwrap();
+        loop {
+            let p = unsafe { d0.next(g, &mut out) }.unwrap();
+            read_tuples(&out, &mut got);
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        d1.begin(1).unwrap();
+        let in1 = GroupInput {
+            columns: &cols1,
+            rows: b1.len(),
+            tokens: Tokens::From(b0.len() as u64),
+            lasting: &[],
+        };
+        while unsafe { d1.push_mode(g, &in1, &mut out, true) }.unwrap() == Progress::HasOutput {
+            read_tuples(&out, &mut got);
+        }
+        read_tuples(&out, &mut got);
+        d1.end(Some(2)).unwrap();
+        loop {
+            let p = unsafe { d1.next(g, &mut out) }.unwrap();
+            read_tuples(&out, &mut got);
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        d0.seal(g, 2).unwrap();
+        loop {
+            let p = unsafe { d0.next(g, &mut out) }.unwrap();
+            read_tuples(&out, &mut got);
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        // Verify buckets arrive in non-decreasing bucket order and match exact (bucket, key, sum).
+        assert!(got.windows(2).all(|w| w[0].0 <= w[1].0), "got={got:?}");
+        got.sort_unstable();
+        assert_eq!(got, expected);
+    };
+
+    for _ in 0..3 {
+        run_once(&mut d0, &mut d1, &grouping);
+        grouping.renew(&mut Excess::new(0));
+        d0.renew(&mut Excess::new(0));
+        d1.renew(&mut Excess::new(0));
+    }
+    assert_frees_the_excess(&tas, |excess| {
+        let mut ex = Excess::new(excess);
+        grouping.renew(&mut ex);
+        d0.renew(&mut ex);
+        d1.renew(&mut ex);
+    });
+    drop((out, d0, d1, grouping, spec));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// `put_out()` folds `close_last()` before borrowing `self.ready`, emitting `pre_ready` ->
+/// `window` -> `post_ready` in strict bucket order (including when `post_ready` spills across
+/// batches), and `StreamDriver::renew()` clears `ComputedKey::source` so an unopened driver fails
+/// closed instead of dereferencing a stale pointer.
+#[test]
+fn put_out_emits_pre_ready_window_and_post_ready_in_order_and_clears_source_on_renew() {
+    let tas = TestAllocatorState::new().with_memory_tracker();
+    let allocator = &tas.allocator();
+
+    // 1. Pre-ready (close_first) + window + post-ready (close_last) spill across batch_rows = 256
+    //    (clamped to CHUNK = 256 via tracker limit 256 KiB).
+    {
+        tas.set_tracker_limit(256 * 1024);
+        let sum_arg = [(1, SqlType::LONG)];
+        let call = AggregateCall {
+            function: Function::Sum,
+            args: &sum_arg,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        };
+        let spec = shared(
+            StreamSpec::new(&[(0, SqlType::LONG)], &[], &[call], false, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let mut d0 = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut d1 = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut d2 = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut out = RowBatch::new(allocator);
+
+        let read_pairs = |batch: &RowBatch, dest: &mut Vec<(i64, i64)>| {
+            let n = batch.rows();
+            if n == 0 {
+                return;
+            }
+            let c = batch.columns();
+            // SAFETY: batch holds LONG bucket and LONG sum.
+            unsafe {
+                let bs = std::slice::from_raw_parts(c[0].data as *const i64, n);
+                let vs = std::slice::from_raw_parts(c[1].data as *const i64, n);
+                for i in 0..n {
+                    dest.push((bs[i], vs[i]));
+                }
+            }
+        };
+
+        // Morsel 0 ends with open bucket 10 (sum 1) parked at boundary 1.
+        let b0 = [10i64];
+        let v0 = [1i64];
+        let cols0 = [fixed(SqlType::LONG, &b0), fixed(SqlType::LONG, &v0)];
+        let in0 = GroupInput {
+            columns: &cols0,
+            rows: 1,
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        d0.begin(0).unwrap();
+        // SAFETY: columns stay alive for the calls.
+        assert_eq!(
+            unsafe { d0.push_mode(&grouping, &in0, &mut out, true) }.unwrap(),
+            Progress::NeedsInput
+        );
+        d0.end(Some(1)).unwrap();
+        assert_eq!(
+            unsafe { d0.next(&grouping, &mut out) }.unwrap(),
+            Progress::NeedsInput
+        );
+
+        // Morsel 2 starts with open bucket 2570 (sum 2570) parked at boundary 2 (bucket 2560 != 2570).
+        let b2 = [2570i64, 2580];
+        let v2 = [2570i64, 2580];
+        let cols2 = [fixed(SqlType::LONG, &b2), fixed(SqlType::LONG, &v2)];
+        let in2 = GroupInput {
+            columns: &cols2,
+            rows: 2,
+            tokens: Tokens::From(400),
+            lasting: &[],
+        };
+        d2.begin(2).unwrap();
+        assert_eq!(
+            unsafe { d2.push_mode(&grouping, &in2, &mut out, true) }.unwrap(),
+            Progress::NeedsInput
+        );
+
+        // With tracker limit 256 KiB, batch_rows clamps to CHUNK = 256.
+        // Morsel 1 has 256 buckets:
+        // - bucket 10 (merges with m0 -> pre_ready (10, 11))
+        // - 254 complete window buckets: 20, 30, ..., 2550
+        // - trailing bucket 2560 (meets m2's 2570 -> post_ready (2560, 2560) and (2570, 2570))
+        // pre_left = 1 + 254 = 255 < 256, so close_last() runs before take_ready/take_window:
+        // batch 1 emits 256 groups [(10, 11), (20, 20), ..., (2560, 2560)] and batch 2 emits [(2570, 2570)].
+        let b1: Vec<i64> = (1..=256).map(|i| i * 10).collect();
+        let v1: Vec<i64> = (1..=256).map(|i| i * 10).collect();
+        let cols1 = [fixed(SqlType::LONG, &b1), fixed(SqlType::LONG, &v1)];
+        let in1 = GroupInput {
+            columns: &cols1,
+            rows: b1.len(),
+            tokens: Tokens::From(1),
+            lasting: &[],
+        };
+        d1.begin(1).unwrap();
+        assert_eq!(
+            unsafe { d1.push_mode(&grouping, &in1, &mut out, true) }.unwrap(),
+            Progress::NeedsInput
+        );
+        assert_eq!(out.rows(), 0);
+        d1.end(Some(2)).unwrap();
+
+        let mut batch1 = Vec::new();
+        let p1 = unsafe { d1.next(&grouping, &mut out) }.unwrap();
+        read_pairs(&out, &mut batch1);
+        assert_eq!(p1, Progress::HasOutput);
+        let mut expected1 = vec![(10i64, 11i64)];
+        for i in 2..=256 {
+            expected1.push((i * 10, i * 10));
+        }
+        assert_eq!(batch1, expected1);
+
+        let mut batch2 = Vec::new();
+        let p2 = unsafe { d1.next(&grouping, &mut out) }.unwrap();
+        read_pairs(&out, &mut batch2);
+        assert_eq!(p2, Progress::NeedsInput);
+        assert_eq!(batch2, vec![(2570, 2570)]);
+
+        drop((out, d0, d1, d2, grouping, spec));
+        tas.set_tracker_limit(usize::MAX);
+    }
+
+    // 2. StreamDriver::renew() clears ComputedKey::source so pushing without re-setting source
+    //    fails closed instead of dereferencing a destroyed State/Sampler.
+    {
+        let sum_arg = [(1, SqlType::LONG)];
+        let call = AggregateCall {
+            function: Function::Sum,
+            args: &sum_arg,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        };
+        let spec = shared(
+            StreamSpec::new(&[(0, SqlType::LONG)], &[], &[call], false, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let mut driver = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut out = RowBatch::new(allocator);
+        {
+            let mut state = same_key(SqlType::LONG, &tas);
+            // SAFETY: `state` is alive while used before `renew()`.
+            unsafe { driver.compute_key(&raw mut state) }.unwrap();
+            let bs = [1i64, 2];
+            let vs = [10i64, 20];
+            let cols = [fixed(SqlType::LONG, &bs), fixed(SqlType::LONG, &vs)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: 2,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            driver.begin(0).unwrap();
+            unsafe { driver.push_mode(&grouping, &input, &mut out, true) }.unwrap();
+            driver.end(None).unwrap();
+            while unsafe { driver.next(&grouping, &mut out) }.unwrap() == Progress::HasOutput {}
+            driver.renew(&mut Excess::new(0));
+            // `state` drops here; `driver.computed.source` must already be None.
+        }
+        let bs = [1i64, 2];
+        let vs = [10i64, 20];
+        let cols = [fixed(SqlType::LONG, &bs), fixed(SqlType::LONG, &vs)];
+        let input = GroupInput {
+            columns: &cols,
+            rows: 2,
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        driver.begin(0).unwrap();
+        // SAFETY: `cols` stays alive; `driver` must fail cleanly on missing source.
+        let err = unsafe { driver.push_mode(&grouping, &input, &mut out, true) }.unwrap_err();
+        assert_eq!(err.message(), "missing computed bucket key source");
+        driver.renew(&mut Excess::new(usize::MAX));
+        drop((out, driver, grouping, spec));
+    }
+
+    assert_eq!(tas.rss_mem_used(), 0);
+}

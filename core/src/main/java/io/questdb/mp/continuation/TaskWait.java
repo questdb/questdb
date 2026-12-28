@@ -44,7 +44,15 @@ public abstract class TaskWait implements QuietCloseable {
      * fiber runtime takes no more waits.
      */
     public static int awaitInPlace(TaskWait wait) {
-        return InPlace.LOCAL.get().await(wait);
+        return InPlace.LOCAL.get().await(wait, 0L);
+    }
+
+    /**
+     * As {@link #awaitInPlace(TaskWait)}, enforcing {@code timeoutNanos} locally via {@link LockSupport#parkNanos} when
+     * parking a non-fiber OS thread (returning {@link FiberWaitCoordinator#REASON_TIMER} on expiry).
+     */
+    public static int awaitInPlace(TaskWait wait, long timeoutNanos) {
+        return InPlace.LOCAL.get().await(wait, timeoutNanos);
     }
 
     public static @Nullable Sink current() {
@@ -86,9 +94,11 @@ public abstract class TaskWait implements QuietCloseable {
         private final Runnable wake = this::wake;
         private volatile @Nullable Thread parked;
 
-        private int await(TaskWait wait) {
+        private int await(TaskWait wait, long timeoutNanos) {
             wait.arm(wake);
             Fiber fiber = Fiber.isMounted() && SuspensionScope.isFiberMode() ? Fiber.current() : null;
+            boolean hasDeadline = false;
+            long deadline = 0L;
             int reason;
             while ((reason = wait.getReason()) == FiberWaitCoordinator.REASON_NONE) {
                 if (fiber != null) {
@@ -111,10 +121,23 @@ public abstract class TaskWait implements QuietCloseable {
                         coordinator.teardownWait(token);
                     }
                 } else {
+                    if (timeoutNanos > 0 && !hasDeadline) {
+                        deadline = System.nanoTime() + timeoutNanos;
+                        hasDeadline = true;
+                    }
                     parked = Thread.currentThread();
                     try {
                         if (wait.getReason() == FiberWaitCoordinator.REASON_NONE) {
-                            LockSupport.park(this);
+                            if (hasDeadline) {
+                                final long remaining = deadline - System.nanoTime();
+                                if (remaining <= 0) {
+                                    final int current = wait.getReason();
+                                    return current != FiberWaitCoordinator.REASON_NONE ? current : FiberWaitCoordinator.REASON_TIMER;
+                                }
+                                LockSupport.parkNanos(this, remaining);
+                            } else {
+                                LockSupport.park(this);
+                            }
                         }
                     } finally {
                         parked = null;

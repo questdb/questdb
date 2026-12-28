@@ -677,20 +677,23 @@ pub extern "C" fn qdb_stream_group_begin(driver: *mut Held<StreamDriver>, morsel
     call(CONTEXT, run)
 }
 
-/// See [`StreamDriver::push`]. Returns the [`Progress`].
+/// See [`StreamDriver::push_mode`]. Returns the [`Progress`].
 #[no_mangle]
 pub extern "C" fn qdb_stream_group_push(
     driver: *mut Held<StreamDriver>,
     grouping: *const Held<StreamGrouping>,
     input: *const InputDesc,
     batch: *mut Held<RowBatch>,
+    full_batch: i32,
 ) -> i64 {
     // SAFETY: the thread owns the driver and the batch, and Java describes its input.
     let run = || unsafe {
         let driver = &mut live_mut(driver, "driver")?.value;
         let batch = &mut live_mut(batch, "batch")?.value;
         let grouping = &live(grouping, "grouping")?.value;
-        Ok(driver.push(grouping, &input_of(input)?, batch)?.code())
+        Ok(driver
+            .push_mode(grouping, &input_of(input)?, batch, full_batch != 0)?
+            .code())
     };
     call(CONTEXT, run)
 }

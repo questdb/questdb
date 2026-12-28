@@ -574,7 +574,7 @@ public final class GroupSpec {
             return null;
         }
         return new StreamKey.Expression(NativeExpression.newState(new ObjList<>(streamKey), null, schema,
-                scope.getFunctionInstantiator(), scope.getExecutionContext(), scope.getDriverMemory()));
+                scope.getFunctionInstantiator(), scope.getExecutionContext(), scope.getMemory()));
     }
 
     /**

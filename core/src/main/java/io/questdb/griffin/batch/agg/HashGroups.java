@@ -58,8 +58,8 @@ import org.jetbrains.annotations.Nullable;
  * and merge at the same time. Over a join that numbers the rows of its build, see {@link BuildRowNumbers}, an execution
  * finds the groups of one of two sets: by the number where the build has one row for each key, else by the keys.
  * <p>
- * The objects of the kernel stay for the next execution where they are small, see {@link ExecutionMemory}, but for those of
- * the drivers and the readers after the first.
+ * The objects of the kernel stay for the next execution where they are small, see {@link ExecutionMemory}, retaining
+ * parallel drivers within its idle byte budget while dropping extra readers after the first.
  */
 final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietCloseable {
     private final ObjList<SharedOpen.Hold<BatchOpen>> buildHolds;
@@ -348,7 +348,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             }
         }
         while (drivers.size() < driverCount) {
-            drivers.add(new Driver(drivers.size() == 0 ? memory : null));
+            drivers.add(new Driver(memory));
         }
         if (memory != null && !isKept) {
             memory.add(this);
@@ -425,6 +425,9 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
         }
         for (int i = readers.size() - 1; i >= 0; i--) {
             readers.getQuick(i).renew();
+        }
+        for (int i = drivers.size() - 1; i > 0 && excessBytes() > 0; i--) {
+            drivers.getQuick(i).destroy();
         }
         isComplete = false;
         partCount = 0;

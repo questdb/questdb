@@ -54,6 +54,9 @@ import java.lang.invoke.VarHandle;
 abstract class QueryTaskGroup {
     // how long a task, or an owner that is a fiber, keeps its worker before it yields to the others that wait for it
     static final long SLICE_NANOS = 10_000_000L;
+    // brief spin before parking in stopTasks() to catch drivers already exiting Task.leave()
+    private static final int OWNER_STOP_SPIN_BATCH = 32;
+    private static final long OWNER_STOP_SPIN_NANOS = 4_000L;
     private final QueryParallelOwnerLoop ownerLoop = new QueryParallelOwnerLoop();
     private final AsyncQueryProgressState progressState = new AsyncQueryProgressState();
     private final ProgressWait progress = new ProgressWait(progressState);
@@ -331,6 +334,8 @@ abstract class QueryTaskGroup {
             }
             if (stopWaitObserver != null) {
                 stopWaitObserver.run();
+            } else if (hasWorkers && TaskWait.current() == null && !isOwnerParkable() && spinForStop()) {
+                continue;
             }
             progress.drain();
         }
@@ -424,6 +429,19 @@ abstract class QueryTaskGroup {
         } else {
             task.fail(failure);
         }
+    }
+
+    private boolean spinForStop() {
+        final long start = System.nanoTime();
+        do {
+            for (int i = 0; i < OWNER_STOP_SPIN_BATCH; i++) {
+                if (hasEnded() || progress.hasChanged()) {
+                    return true;
+                }
+                Thread.onSpinWait();
+            }
+        } while (System.nanoTime() - start < OWNER_STOP_SPIN_NANOS);
+        return false;
     }
 
     /**

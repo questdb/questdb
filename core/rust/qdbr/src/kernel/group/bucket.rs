@@ -82,7 +82,7 @@ pub(super) struct KeyRun {
     /// The first row, and the last one that the search read.
     pub first: u32,
     last: u32,
-    key: u64,
+    pub key: u64,
 }
 
 /// Some runs of an input. All of them cover all its rows.
@@ -103,7 +103,7 @@ pub(super) enum Source {
 
 /// An ordered key, and what a driver needs to compute it.
 pub(super) struct ComputedKey {
-    source: Source,
+    source: Option<Source>,
     /// The index of the column.
     column: u32,
     ty: SqlType,
@@ -112,6 +112,8 @@ pub(super) struct ComputedKey {
     tier: Tier,
     /// The columns of an expression, which are absent but for the one that it reads.
     columns: AcVec<ColumnDesc>,
+    /// Width of the input batch column list, used to size `columns` lazily when evaluating.
+    column_count: usize,
     /// The rows that a step of the search reads, and their keys.
     rows: AcVec<u32>,
     keys: AcVec<u64>,
@@ -129,6 +131,8 @@ unsafe impl Send for ComputedKey {}
 
 impl Renew for ComputedKey {
     fn renew(&mut self, excess: &mut Excess) {
+        self.source = None;
+        self.column_count = 0;
         self.columns.renew(excess);
         self.rows.renew(excess);
         self.keys.renew(excess);
@@ -159,12 +163,13 @@ impl ComputedKey {
             return Err(KernelError::invalid(format!("an ordered {}", part.ty)));
         }
         Ok(Self {
-            source,
+            source: Some(source),
             column,
             ty: part.ty,
             width,
             tier,
             columns: AcVec::new_in(allocator.clone()),
+            column_count: 0,
             rows: AcVec::new_in(allocator.clone()),
             keys: AcVec::new_in(allocator.clone()),
             index: AcVec::new_in(allocator.clone()),
@@ -179,7 +184,7 @@ impl ComputedKey {
     /// # Safety
     /// As for [`ComputedKey::new`].
     pub unsafe fn set_source(&mut self, source: Source) {
-        self.source = source;
+        self.source = Some(source);
     }
 
     /// Whether the key source enforces strict ascending bucket order (`SAMPLE BY FILL(LINEAR)`).
@@ -187,8 +192,8 @@ impl ComputedKey {
     pub fn is_strict(&self) -> bool {
         match self.source {
             // SAFETY: nobody else uses the sampler (`ComputedKey::new`).
-            Source::Sampler(sampler) => unsafe { (*sampler).is_strict() },
-            Source::Expression(_) => false,
+            Some(Source::Sampler(sampler)) => unsafe { (*sampler).is_strict() },
+            Some(Source::Expression(_)) | None => false,
         }
     }
 
@@ -197,8 +202,8 @@ impl ComputedKey {
     pub fn last_sample(&self) -> i64 {
         match self.source {
             // SAFETY: nobody else uses the sampler (`ComputedKey::new`).
-            Source::Sampler(sampler) => unsafe { (*sampler).last() },
-            Source::Expression(_) => nulls::LONG,
+            Some(Source::Sampler(sampler)) => unsafe { (*sampler).last() },
+            Some(Source::Expression(_)) | None => nulls::LONG,
         }
     }
 
@@ -206,7 +211,7 @@ impl ComputedKey {
     /// a new morsel whose boundary order is verified by `StreamGrouping::meet`).
     #[inline(always)]
     pub fn restore_sample(&mut self, last: i64) {
-        if let Source::Sampler(sampler) = self.source {
+        if let Some(Source::Sampler(sampler)) = self.source {
             // SAFETY: nobody else uses the sampler (`ComputedKey::new`).
             unsafe { (*sampler).set_last(last) };
         }
@@ -358,8 +363,9 @@ impl ComputedKey {
         unsafe {
             let (first, last) = (value_at(column, 0)?, value_at(column, rows - 1)?);
             match self.source {
-                Source::Expression(state) => (*state).fixed_buckets(self.column, first, last),
-                Source::Sampler(sampler) => (*sampler).fixed_buckets(first, last),
+                Some(Source::Expression(state)) => (*state).fixed_buckets(self.column, first, last),
+                Some(Source::Sampler(sampler)) => (*sampler).fixed_buckets(first, last),
+                None => None,
             }
         }
     }
@@ -570,11 +576,7 @@ impl ComputedKey {
         let column = input.columns.get(index as usize).ok_or_else(|| {
             KernelError::invalid(format!("a batch without the column {index} of its key"))
         })?;
-        if self.columns.len() != input.columns.len() {
-            self.columns.clear();
-            self.columns
-                .resize(input.columns.len(), ColumnDesc::default())?;
-        }
+        self.column_count = input.columns.len();
         Ok(*column)
     }
 
@@ -589,8 +591,8 @@ impl ComputedKey {
         check_order: bool,
     ) -> KernelResult<OutputDesc> {
         let state = match self.source {
-            Source::Expression(state) => state,
-            Source::Sampler(sampler) => {
+            Some(Source::Expression(state)) => state,
+            Some(Source::Sampler(sampler)) => {
                 // SAFETY: nobody else uses the sampler (`ComputedKey::new`); the rest is
                 // forwarded to the caller.
                 let (keys, errors) = if check_order {
@@ -608,7 +610,13 @@ impl ComputedKey {
                     ..OutputDesc::default()
                 });
             }
+            None => return Err(KernelError::invalid("missing computed bucket key source")),
         };
+        if self.columns.len() != self.column_count {
+            self.columns.clear();
+            self.columns
+                .resize(self.column_count, ColumnDesc::default())?;
+        }
         if let Some(own) = self.columns.get_mut(self.column as usize) {
             *own = column;
         }

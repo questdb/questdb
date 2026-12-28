@@ -38,7 +38,8 @@ use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::ops::time::buckets::{Clock, GridSpec};
 use crate::kernel::expr::types::SqlType;
-use crate::kernel::held::{make, size, values_at, Held};
+use crate::kernel::held::{excess_of, make, size, values_at, Held};
+use crate::kernel::lists::Renew;
 use crate::kernel::sample_by::Sampler;
 
 const CONTEXT: &str = "native SAMPLE BY";
@@ -121,6 +122,18 @@ pub extern "C" fn qdb_sample_by_create(
 pub extern "C" fn qdb_sample_by_destroy(sampler: *mut Held<Sampler>) {
     // SAFETY: Java destroys a sampler once, after its last call.
     unsafe { free_handle(sampler) }
+}
+
+/// Resets `sampler` for the next execution while freeing up to `excess` idle bytes.
+#[no_mangle]
+pub extern "C" fn qdb_sample_by_renew(sampler: *mut Held<Sampler>, excess: i64) -> i64 {
+    // SAFETY: Java renews a sampler while no execution uses it.
+    let run = || unsafe {
+        let sampler = &mut live_mut(sampler, "sampler")?.value;
+        sampler.renew(&mut excess_of(excess)?);
+        Ok(())
+    };
+    call(CONTEXT, run)
 }
 
 /// Writes the first timestamp of the rows to `instant`, and returns whether there is one.

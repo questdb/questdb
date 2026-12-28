@@ -486,3 +486,87 @@ mod calls {
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }
+
+#[test]
+fn sampler_renew_resets_state_and_frees_excess() {
+    use crate::kernel::lists::{Excess, Renew};
+
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let mut sampler = Sampler::new(MICRO, false, false, allocator).unwrap();
+    sampler.lay(&tens(false)).unwrap();
+    assert_eq!(
+        push(&mut sampler, &[4, 13, 25], &mut rng).unwrap(),
+        [3, 13, 23]
+    );
+    assert_eq!(sampler.last(), 23);
+
+    // Renew with 0 excess resets grid and last bucket while retaining buffers.
+    sampler.renew(&mut Excess::new(0));
+    assert_eq!(sampler.last(), NULL);
+    let err = push(&mut sampler, &[4], &mut rng).unwrap_err();
+    assert_eq!(err.message(), "a timestamp without a grid");
+
+    // Re-laying and pushing after renew works identically and allocates nothing once warm.
+    sampler.lay(&tens(false)).unwrap();
+    assert_eq!(
+        push(&mut sampler, &[4, 13, 25], &mut rng).unwrap(),
+        [3, 13, 23]
+    );
+    sampler.renew(&mut Excess::new(0));
+    let before = tas.malloc_count() + tas.realloc_count();
+    sampler.lay(&tens(false)).unwrap();
+    assert_eq!(
+        push(&mut sampler, &[4, 13, 25], &mut rng).unwrap(),
+        [3, 13, 23]
+    );
+    assert_eq!(tas.malloc_count() + tas.realloc_count(), before);
+
+    // Renew with huge excess frees internal scratch buffers cleanly.
+    let used_warm = tas.rss_mem_used();
+    sampler.renew(&mut Excess::new(usize::MAX));
+    assert!(tas.rss_mem_used() <= used_warm);
+    assert_eq!(sampler.last(), NULL);
+    drop(sampler);
+    assert_eq!(tas.rss_mem_used(), 0);
+
+    #[cfg(feature = "jni-exports")]
+    {
+        use crate::kernel::fixtures::calls::address;
+        use crate::kernel::sample_by::ffi::{
+            qdb_sample_by_create, qdb_sample_by_destroy, qdb_sample_by_lay_grid,
+            qdb_sample_by_push, qdb_sample_by_renew, GridDesc,
+        };
+        use std::ptr::null;
+
+        let handle = address(qdb_sample_by_create(MICRO.code(), 0, 0, allocator));
+        let grid = GridDesc {
+            zone: null(),
+            zone_size: 0,
+            ahead: 0,
+            origin: 3,
+            first: 3,
+            end: 3,
+            stride: 10,
+            unit: b'U' as i32,
+            is_nano: 0,
+        };
+        assert_eq!(qdb_sample_by_lay_grid(handle, &grid), 0);
+        with_column(&cells(&[4, 13]), &mut rng, |column| {
+            let mut out = [0i64; 2];
+            assert_eq!(qdb_sample_by_push(handle, column, 2, out.as_mut_ptr()), 0);
+            assert_eq!(out, [3, 13]);
+        });
+        assert_eq!(qdb_sample_by_renew(handle, 0), 0);
+        assert_eq!(qdb_sample_by_lay_grid(handle, &grid), 0);
+        with_column(&cells(&[4, 13]), &mut rng, |column| {
+            let mut out = [0i64; 2];
+            assert_eq!(qdb_sample_by_push(handle, column, 2, out.as_mut_ptr()), 0);
+            assert_eq!(out, [3, 13]);
+        });
+        assert_eq!(qdb_sample_by_renew(handle, i64::MAX), 0);
+        qdb_sample_by_destroy(handle);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}

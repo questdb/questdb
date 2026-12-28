@@ -142,6 +142,7 @@ public final class TableScan extends AbstractTableScan {
     private @Nullable DynamicIntervalModel dynamicIntervalModel;
     private @Nullable SqlExecutionContext openContext;
     private @Nullable PartitionFrameCursor origPartitionFrameCursor;
+    private boolean isAllNativeOpen;
     private boolean isIndexOpen;
     private boolean isSamplingIndex;
 
@@ -344,7 +345,13 @@ public final class TableScan extends AbstractTableScan {
 
     @Override
     public boolean canClaimAtOnce(MorselSource target) {
-        return index == null && frameRow < frameRowHi && rowsLeft > 0 && (!isFrameDecoded || target.holdsFrame(frame, frameSerial));
+        if (index != null) {
+            return false;
+        }
+        if (frameRow < frameRowHi && rowsLeft > 0) {
+            return !isFrameDecoded || target.holdsFrame(frame, frameSerial);
+        }
+        return isAllNativeOpen && tailCursor == null && origPartitionFrameCursor == null && !openCursor.hasActivePushdownFilter();
     }
 
     @Override
@@ -402,6 +409,7 @@ public final class TableScan extends AbstractTableScan {
 
     @Override
     public void open(SqlExecutionContext executionContext) throws SqlException {
+        isAllNativeOpen = false;
         isIndexOpen = false;
         origPartitionFrameCursor = null;
         openContext = runtimeFilters.hasFilters() ? executionContext : null;
@@ -450,6 +458,7 @@ public final class TableScan extends AbstractTableScan {
         beginAnalysis(activeAnalysis, skippedPartitions);
         resetBounds();
         frameSerial = 0;
+        isAllNativeOpen = canClaimOpenNativeFrame();
         resetClaims();
         refreshScanProfile();
     }
@@ -672,6 +681,7 @@ public final class TableScan extends AbstractTableScan {
         if (index != null) {
             index.release();
         }
+        isAllNativeOpen = false;
         isIndexOpen = false;
         Throwable failure = null;
         if (origPartitionFrameCursor != null && pageFrameCursor != null) {
@@ -1021,6 +1031,17 @@ public final class TableScan extends AbstractTableScan {
     public boolean canReadSingleFrame() {
         return !hasRuntimeFilters() && partitionFrames instanceof FullPartitionFrameCursorFactory && !partitionFrames.isNonDeterministic()
                 && liveView == null && !isBackward && index == null && !isUpdate;
+    }
+
+    private boolean canClaimOpenNativeFrame() {
+        if (index != null || frames != null || liveView != null || retainer != null) {
+            return false;
+        }
+        if (!(openCursor instanceof TablePageFrameCursor table) || table.isExternal() || table.hasActivePushdownFilter()) {
+            return false;
+        }
+        final TableReader reader = table.getTableReader();
+        return reader != null && reader.hasAllNativePartitionsAndActiveColumnsOpen();
     }
 
     private void clearPeeked() {

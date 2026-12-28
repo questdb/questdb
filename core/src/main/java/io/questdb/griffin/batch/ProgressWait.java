@@ -31,7 +31,10 @@ import io.questdb.cairo.sql.async.AsyncQueryProgressState;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.Fiber;
+import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.mp.continuation.TaskWaitRegistration;
 import io.questdb.std.Misc;
@@ -129,6 +132,10 @@ public final class ProgressWait implements HeldWork.Held, QuietCloseable {
             throw pending;
         }
         context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
+        throwIfScopeCancelled();
+        if (hasChanged()) {
+            return;
+        }
         bindRegistration();
         throwIfCancelled(awaitInPlace());
     }
@@ -140,6 +147,10 @@ public final class ProgressWait implements HeldWork.Held, QuietCloseable {
      */
     void awaitBriefly() {
         context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
+        throwIfScopeCancelled();
+        if (hasChanged()) {
+            return;
+        }
         bindRegistration();
         registration.capWakeInterval(BRIEF_WAIT_MILLIS);
         throwIfCancelled(awaitInPlace());
@@ -160,12 +171,19 @@ public final class ProgressWait implements HeldWork.Held, QuietCloseable {
      * stopped its work for the work to leave. No cancellation ends the wait, as the stop is already requested.
      */
     void drain() {
+        if (hasChanged()) {
+            return;
+        }
         final CairoEngine engine = context.getCairoEngine();
         final CairoConfiguration configuration = engine.getConfiguration();
         registration().of(engine.getTimerShards(), configuration.getMillisecondClock(),
                 Math.max(1, configuration.getQueryContinuationWakeIntervalMillis()),
                 null, CancellationBinding.NO_GENERATION, null, CancellationBinding.NO_GENERATION);
         awaitInPlace();
+    }
+
+    boolean hasChanged() {
+        return progress.getVersion() != observedVersion;
     }
 
     boolean isRegistered() {
@@ -224,8 +242,9 @@ public final class ProgressWait implements HeldWork.Held, QuietCloseable {
     }
 
     private int awaitInPlace() {
+        final long timeoutNanos = !Fiber.isMounted() ? registration.takeLocalWakeNanos() : 0L;
         try {
-            return PlanAnalysis.awaitInPlace(registration, context);
+            return PlanAnalysis.awaitInPlace(registration, timeoutNanos, context);
         } finally {
             registration.close();
         }
@@ -249,6 +268,17 @@ public final class ProgressWait implements HeldWork.Held, QuietCloseable {
     private void throwIfCancelled(int reason) {
         if (reason == FiberWaitCoordinator.REASON_CANCEL || reason == FiberWaitCoordinator.REASON_SHUTDOWN) {
             context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
+            throw CairoException.queryCancelled();
+        }
+    }
+
+    private void throwIfScopeCancelled() {
+        final FiberCancellationSignal primary = SuspensionScope.getCancellationSignal();
+        if (primary != null && primary.isCancelled(SuspensionScope.getCancellationSignalGeneration())) {
+            throw CairoException.queryCancelled();
+        }
+        final FiberCancellationSignal supplemental = SuspensionScope.getSupplementalCancellationSignal();
+        if (supplemental != null && supplemental.isCancelled(SuspensionScope.getSupplementalCancellationSignalGeneration())) {
             throw CairoException.queryCancelled();
         }
     }

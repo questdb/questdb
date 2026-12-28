@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch.agg;
 
+import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
@@ -191,8 +192,8 @@ final class SampleByGrid implements QuietCloseable {
         return !timezone.isCalendarAligned() && from == driver.getTimestampConstantNull();
     }
 
-    GridDescription newDescription() {
-        return new GridDescription(ColumnType.isTimestampNano(driver.getTimestampType()), stride, unit);
+    GridDescription newDescription(@Nullable ExecutionMemory memory) {
+        return new GridDescription(ColumnType.isTimestampNano(driver.getTimestampType()), stride, unit, memory);
     }
 
     /**

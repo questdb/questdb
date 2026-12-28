@@ -53,8 +53,10 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     // the driver parked, and the consumer prepares the phase it waits for once no morsel is in flight
     static final int UNPREPARED = -2;
     static final int WAIT = -3;
+    // untimed initial spins before touching System.nanoTime() when another driver holds a brief claim
+    private static final int CLAIM_FAST_SPINS = 64;
     // the spins of a driver that waits for a claim between two looks at the clock
-    private static final int CLAIM_SPINS = 64;
+    private static final int CLAIM_SPINS = 128;
     // how long a driver spins for a claim before it parks: the holder opens a frame of mapped files in about a microsecond.
     // One that takes longer opens the files, or lost its core, which drivers that go on spinning would keep from it
     private static final long CLAIM_SPIN_NANOS = 20_000L;
@@ -359,8 +361,14 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         } else {
             startPhase(phase);
         }
-        drainWaiters(phaseWaiters, phaseWaitersHead, wakeups);
-        phaseWaitersHead = 0;
+        if (next < end && isPhaseSolo) {
+            if (phaseWaitersHead < phaseWaiters.size()) {
+                wakeups.add(pollPhaseWaiter());
+            }
+        } else {
+            drainWaiters(phaseWaiters, phaseWaitersHead, wakeups);
+            phaseWaitersHead = 0;
+        }
         if (next >= end) {
             drainWaiters(windowWaiters, windowWaitersHead, wakeups);
             windowWaitersHead = 0;
@@ -497,9 +505,20 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
                         morselRows = nextMorselRows(maxRows);
                         break;
                     }
-                    if (driver.getPipeline().claim(phase, nextMorselRows(maxRows))) {
+                    boolean hasMore = false;
+                    Throwable fastFailure = null;
+                    try {
+                        hasMore = driver.getPipeline().claim(phase, nextMorselRows(maxRows));
+                    } catch (Throwable th) {
+                        fastFailure = th;
+                    }
+                    if (hasMore) {
                         fastOutcome = onClaimed(driver.getPipeline());
                         fastWaiter = takeClaimWaiter();
+                    } else if (fastFailure != null) {
+                        recordFailure(next, fastFailure);
+                        end = Math.min(end, next);
+                        fastOutcome = EXHAUSTED;
                     } else {
                         leavePhase(rows.nextPhase(phase));
                         fastOutcome = next < end ? PHASE_ENDED : EXHAUSTED;
@@ -578,6 +597,12 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      * Spins while another driver holds the claim outside the lock, and returns false when that takes long.
      */
     private boolean awaitClaim() {
+        for (int i = 0; i < CLAIM_FAST_SPINS; i++) {
+            if (!isClaiming || pendingClaim != null) {
+                return true;
+            }
+            Thread.onSpinWait();
+        }
         final long start = System.nanoTime();
         do {
             for (int i = 0; i < CLAIM_SPINS; i++) {
@@ -711,15 +736,21 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     }
 
     /**
-     * Wakes waiting drivers whose condition is now satisfied: phase waiters (when exhausted or the phase opened),
-     * window waiters (when exhausted), and claim waiters (when {@code wakeClaim} and no claim is held).
+     * Wakes waiting drivers whose condition is now satisfied: phase waiters (when exhausted or the phase opened, waking
+     * at most one driver for a solo phase), window waiters (when exhausted), and claim waiters (when {@code wakeClaim}
+     * and no claim is held).
      */
     private void wakeWaiters(boolean wakeClaim) {
+        boolean hasWokenSolo = false;
         while (true) {
             final BatchDriver waiter;
             synchronized (this) {
-                if (phaseWaitersHead < phaseWaiters.size() && (next >= end || !isPhaseClosed(null))) {
+                if (phaseWaitersHead < phaseWaiters.size()
+                        && (next >= end || (!isPhaseClosed(null) && (!isPhaseSolo || !hasWokenSolo)))) {
                     waiter = pollPhaseWaiter();
+                    if (next < end && isPhaseSolo) {
+                        hasWokenSolo = true;
+                    }
                 } else if (next >= end && windowWaitersHead < windowWaiters.size()) {
                     waiter = pollWindowWaiter();
                 } else if (wakeClaim && !isClaiming && claimWaitersHead < claimWaiters.size() && (next >= end || !isWindowFull())) {

@@ -97,6 +97,11 @@ final class LocalSinks extends SegmentDelivery.Headless {
         driverParts.setQuick(index, CLAIMING);
         synchronized (this) {
             if (++completedParts < partCount) {
+                if (nextPart == partCount) {
+                    driver.park();
+                    waitingDrivers.add(driver);
+                    return Finish.PARKED;
+                }
                 return Finish.CALL_AGAIN;
             }
         }
@@ -112,7 +117,7 @@ final class LocalSinks extends SegmentDelivery.Headless {
             leave(planner);
         }
         beginRound(parts);
-        return Finish.CALL_AGAIN;
+        return parts == 0 ? Finish.DONE : Finish.CALL_AGAIN;
     }
 
     @Override

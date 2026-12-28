@@ -667,6 +667,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
 
     private @Nullable BatchLease take(ObjList<BatchDriver> wakeups, int onlyOrdinal) {
         final int result;
+        boolean isDraining = false;
         try {
             QueryBudget released = null;
             try {
@@ -678,6 +679,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                         }
                         result = take0(wakeups, scheduler.end());
                     } finally {
+                        isDraining = leaseDrainer.tryBeginDrain();
                         released = exitReleasing();
                     }
                 }
@@ -685,7 +687,9 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                 wakeCapacityWaiters(released);
             }
         } finally {
-            CairoException.rethrowCleanupFailure(leaseDrainer.returnReleased(null, false));
+            if (isDraining) {
+                CairoException.rethrowCleanupFailure(leaseDrainer.drainOwned(null));
+            }
         }
         isEnded = result == TAKE_END;
         return result == TAKE_READY ? taken : null;
@@ -899,7 +903,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         changeAhead(-contribution(head));
         changeAheadPages(-head.pageBytes);
         // storage that later batches of other morsels still read moves to the new head
-        final long moved = owners.moveTag(retiredOrdinal, nextOrdinal);
+        final long moved = retired.bytes == 0 && !owners.hasZeroCapacity() ? 0 : owners.moveTag(retiredOrdinal, nextOrdinal);
         head.bytes += moved;
         retired.bytes -= moved;
         final long movedPages = owners.moveTag(~retiredOrdinal, ~nextOrdinal);

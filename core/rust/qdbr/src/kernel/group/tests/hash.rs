@@ -5799,3 +5799,74 @@ fn part_bytes_and_free_part_edge_cases() {
     drop(spec);
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// Keyless morsel-ordered merges produce identical results for both <= 64 (inline stack buffer)
+/// and > 64 (heap fallback) morsels arriving out of order across multiple drivers.
+#[test]
+fn merge_morsels_handles_inline_and_heap_morsel_counts() {
+    use crate::kernel::expr::tests::fixed;
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    let arg = [(0, SqlType::LONG)];
+    let calls = [
+        AggregateCall {
+            function: Function::First,
+            args: &arg,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::Last,
+            args: &arg,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 1,
+        },
+        AggregateCall {
+            function: Function::Sum,
+            args: &arg,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 2,
+        },
+    ];
+    let spec = shared(GroupSpec::new(&[], &calls, alloc).unwrap(), alloc).unwrap();
+    for morsel_count in [1usize, 12, 64, 65, 80] {
+        let mut grouping = Grouping::new(Arc::clone(&spec), 0, 4, 0, alloc).unwrap();
+        let mut drivers: Vec<GroupDriver> = (0..4)
+            .map(|_| GroupDriver::new(Arc::clone(&spec), alloc).unwrap())
+            .collect();
+        // Push morsels in scrambled order across 4 drivers.
+        for step in 0..morsel_count {
+            let morsel = (step * 17 + 5) % morsel_count;
+            let d = step % drivers.len();
+            let v = [(morsel as i64 + 1) * 10, (morsel as i64 + 1) * 10 + 1];
+            let cols = [fixed(SqlType::LONG, &v)];
+            let input = GroupInput {
+                columns: &cols,
+                rows: v.len(),
+                tokens: Tokens::From((morsel * 2) as u64),
+                lasting: &[],
+            };
+            drivers[d].begin(morsel).unwrap();
+            // SAFETY: `cols` stays alive for the call.
+            unsafe { drivers[d].push(&grouping, &input) }.unwrap();
+        }
+        finish_and_merge(&mut grouping, &mut drivers).unwrap();
+        let rows = drain_grouping(&spec, &grouping, alloc).unwrap();
+        assert_eq!(rows.len(), 1, "morsel_count={morsel_count}");
+        let expected_first = 10i64;
+        let expected_last = (morsel_count as i64) * 10 + 1;
+        let expected_sum: i64 = (1..=morsel_count as i64).map(|m| m * 20 + 1).sum();
+        assert_eq!(long_of(&rows[0][0]), Some(expected_first));
+        assert_eq!(long_of(&rows[0][1]), Some(expected_last));
+        assert_eq!(long_of(&rows[0][2]), Some(expected_sum));
+        drop((drivers, grouping));
+    }
+    drop(spec);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

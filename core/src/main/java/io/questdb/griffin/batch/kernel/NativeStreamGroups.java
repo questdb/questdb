@@ -27,6 +27,7 @@ package io.questdb.griffin.batch.kernel;
 
 import java.lang.invoke.MethodHandle;
 
+import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
 /**
@@ -49,7 +50,7 @@ public final class NativeStreamGroups {
     private static final MethodHandle END = NativeCalls.bindGetter("qdb_stream_group_end", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle LEAVE = NativeCalls.bind("qdb_stream_group_leave", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT = NativeCalls.bind("qdb_stream_group_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
-    private static final MethodHandle PUSH = NativeCalls.bind("qdb_stream_group_push", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle PUSH = NativeCalls.bind("qdb_stream_group_push", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle RENEW = NativeCalls.bind("qdb_stream_group_renew", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_DRIVER = NativeCalls.bind("qdb_stream_group_renew_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SAMPLE_KEY = NativeCalls.bind("qdb_stream_group_sample_key", JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -189,11 +190,12 @@ public final class NativeStreamGroups {
     /**
      * Adds the rows that the {@link NativeGroups#INPUT_SIZE description} at {@code input} names to the morsel, writes output
      * that they complete to {@code batch}, and returns the progress. While there is more output, the next call has the same
-     * input, of which the driver may have rows to read.
+     * input, of which the driver may have rows to read. With {@code isFullBatch}, fills outputs up to a full batch without
+     * ramping from one group.
      */
-    public static int push(long driver, long grouping, long input, long batch) {
+    public static int push(long driver, long grouping, long input, long batch, boolean isFullBatch) {
         try {
-            return (int) NativeCalls.check((long) PUSH.invokeExact(driver, grouping, input, batch));
+            return (int) NativeCalls.check((long) PUSH.invokeExact(driver, grouping, input, batch, isFullBatch ? 1 : 0));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

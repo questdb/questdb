@@ -257,7 +257,8 @@ fn stream(case: &Case, is_computed: bool, rng: &mut StdRng) {
     let batch: *mut Held<RowBatch> = address(qdb_batch_create(allocator));
     let mut rows = vec![];
     loop {
-        let pushed = input.describe(|input| qdb_stream_group_push(driver, grouping, input, batch));
+        let pushed =
+            input.describe(|input| qdb_stream_group_push(driver, grouping, input, batch, 0));
         assert_ne!(pushed, FAILED_CALL, "{}", failure_message());
         rows.extend(rows_of(batch));
         if pushed != HAS_OUTPUT {
@@ -336,7 +337,7 @@ fn a_stream_finds_the_buckets_of_a_grid() {
                 assert_eq!(qdb_sample_by_lay_grid(sampler, &grid), 0);
                 is_laid = true;
             }
-            while qdb_stream_group_push(driver, grouping, &input, batch) == HAS_OUTPUT {
+            while qdb_stream_group_push(driver, grouping, &input, batch, 0) == HAS_OUTPUT {
                 rows.extend(rows_of(batch));
             }
             rows.extend(rows_of(batch));
@@ -500,9 +501,9 @@ fn arguments_that_make_no_sense_are_errors() {
 
         // Have `d1` finish morsel 1 (open at boundary 1), then `d0` leaves at 1.
         assert_eq!(qdb_stream_group_begin(d1, 1), 0);
-        while input.describe(|desc| qdb_stream_group_push(d1, grouping, desc, batch)) == HAS_OUTPUT
-        {
-        }
+        while input.describe(|desc| qdb_stream_group_push(d1, grouping, desc, batch, 0))
+            == HAS_OUTPUT
+        {}
         assert_eq!(qdb_stream_group_end(d1, 0), 0);
         while qdb_stream_group_next(d1, grouping, batch) == HAS_OUTPUT {}
         assert_eq!(

@@ -356,10 +356,10 @@ public final class SegmentRows implements QuietCloseable {
     }
 
     /**
-     * Whether one driver alone reads {@code phase}, see {@link SegmentPreparation.Host#useOneDriver}.
+     * Whether one driver alone reads {@code phase}, see {@link SegmentPreparation.Host#useOneDriver} and {@link LateRows#isSolo()}.
      */
     public boolean isSolo(int phase) {
-        return phase < inputPhaseCount && input.isSolo(phase);
+        return phase < inputPhaseCount ? input.isSolo(phase) : spec.getLateRows().getQuick(phase - inputPhaseCount).isSolo();
     }
 
     /**

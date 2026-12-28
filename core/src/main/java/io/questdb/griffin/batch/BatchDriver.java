@@ -1529,7 +1529,6 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     return RunEnd.PARKED;
                 }
                 if (finish == SegmentDelivery.Finish.DONE) {
-                    segment.signal();
                     return RunEnd.DONE;
                 }
                 if (segment.isYieldDue(runStart)) {
@@ -1768,7 +1767,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     } catch (Throwable th) {
                         failDriver(generation, th);
                     } finally {
-                        leave(DONE);
+                        // Set DONE before signalling so an owner waking on completion sees the task already ended.
+                        super.leave(DONE);
+                        segment.signal();
                     }
                 }
                 case YIELDED -> {

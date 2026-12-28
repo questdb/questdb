@@ -106,6 +106,15 @@ pub(super) struct Merging {
     addresses: AcVec<u64>,
 }
 
+impl Renew for Merging {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.keys.renew(excess);
+        self.numbers.renew(excess);
+        self.sources.renew(excess);
+        self.addresses.renew(excess);
+    }
+}
+
 impl Merging {
     pub fn new(spec: &GroupSpec, allocator: &QdbAllocator) -> Self {
         Self {
@@ -516,15 +525,28 @@ impl Groups {
         Ok(())
     }
 
-    /// Hands over the groups, which all came through [`Groups::merge`], and leaves the table as
-    /// it was when it was new.
-    pub fn take(&mut self) -> KernelResult<StoredGroups> {
-        let empty = RowArray::new(self.states.stride(), self.numbers.allocator())?;
-        let states = std::mem::replace(&mut self.states, empty);
+    /// Hands over the groups, which all came through [`Groups::merge`], replacing the key and
+    /// state arrays with `keys` and `states`.
+    pub fn take_with(
+        &mut self,
+        keys: RowArray,
+        mut states: RowArray,
+    ) -> KernelResult<StoredGroups> {
+        debug_assert_eq!(states.stride(), self.states.stride());
+        states.clear();
+        let states = std::mem::replace(&mut self.states, states);
         if let Some(cache) = &mut self.dict_cache {
             cache.invalidate();
         }
-        Ok(StoredGroups { keys: self.map.take()?, states })
+        Ok(StoredGroups { keys: self.map.take_with(keys)?, states })
+    }
+
+    /// Hands over the groups, which all came through [`Groups::merge`], and leaves the table as
+    /// it was when it was new.
+    pub fn take(&mut self) -> KernelResult<StoredGroups> {
+        let keys = RowArray::new(self.map.keys().stride(), self.numbers.allocator())?;
+        let states = RowArray::new(self.states.stride(), self.numbers.allocator())?;
+        self.take_with(keys, states)
     }
 
     /// The groups, which take no more rows, and the texts of their keys.

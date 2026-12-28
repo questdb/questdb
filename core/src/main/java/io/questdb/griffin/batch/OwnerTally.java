@@ -54,6 +54,8 @@ public final class OwnerTally {
     private final IntList tags = new IntList();
     // the capacity of the owners that references read, and of their pages
     private long capacity;
+    // tracks whether begin() recorded any zero-byte entry, so zero-byte slots still move tags
+    private boolean hasZeroCapacity;
     // the capacity of the owners that count apart
     private long heldCapacity;
 
@@ -116,6 +118,7 @@ public final class OwnerTally {
         capacities.clear();
         tags.clear();
         capacity = heldCapacity = 0;
+        hasZeroCapacity = false;
     }
 
     /**
@@ -139,6 +142,13 @@ public final class OwnerTally {
         return capacity + heldCapacity;
     }
 
+    /**
+     * Returns whether {@link #add} recorded any zero-byte entry since the last {@link #clear()}.
+     */
+    public boolean hasZeroCapacity() {
+        return hasZeroCapacity;
+    }
+
     public boolean isCounted(BufferOwner owner) {
         final int entry = entries.get(owner);
         return entry >= 0 && counts.getQuick(entry) > 0;
@@ -150,7 +160,7 @@ public final class OwnerTally {
      */
     public long moveTag(int from, int to) {
         assert from < 0 || to >= 0;
-        if (from < 0 ? heldCapacity == 0 : capacity == 0) {
+        if (!hasZeroCapacity && (from < 0 ? heldCapacity == 0 : capacity == 0)) {
             return 0;
         }
         long bytes = 0;
@@ -206,6 +216,9 @@ public final class OwnerTally {
     }
 
     private void begin(int entry, long bytes, int tag) {
+        if (bytes == 0) {
+            hasZeroCapacity = true;
+        }
         capacities.setQuick(entry, bytes);
         tags.setQuick(entry, tag);
     }
