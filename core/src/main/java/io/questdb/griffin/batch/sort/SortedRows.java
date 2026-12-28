@@ -80,6 +80,8 @@ import java.util.function.LongConsumer;
  * {@link SortedInput} fill it, or {@link BatchSort} alone.
  */
 final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietCloseable {
+    // those that fit where the description was
+    private static final int LOCATOR_COUNT = (int) (NativeOrderBy.DESC_SIZE / Long.BYTES);
     // what a reader takes about
     private static final long READER_BYTES = 128 << 10;
     // by driver
@@ -231,7 +233,12 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
     public boolean merge(int part, int driver) {
         final int caller = analysis != null ? analysis.enter(owner) : 0;
         try {
-            NativeOrderBy.merge(orderBy, part);
+            if (isComplete) {
+                assert scanRows != null;
+                scanRows.free(part);
+            } else {
+                NativeOrderBy.merge(orderBy, part);
+            }
         } finally {
             if (analysis != null) {
                 analysis.leave(caller);
@@ -388,6 +395,32 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         return tracker != null ? Math.max(tracker.getAvailableBytes(), 0) : Long.MAX_VALUE;
     }
 
+    /**
+     * Plans the round in which the drivers free the rows of the scan that the LIMIT left out, once the order is complete:
+     * returns the number of its parts, or 0 when the rows stay.
+     */
+    private int freeOthers() {
+        if (bounds == null || rowCount > BatchRuntime.BATCH_ROW_COUNT || !hasLocatedColumns()) {
+            return 0;
+        }
+        assert scanRows != null;
+        final int parts = scanRows.getFreeTaskCount();
+        if (parts > 0) {
+            // no round of the order follows that reads the description
+            final long locators = description.getAddress();
+            for (long lo = 0; lo < rowCount; lo += LOCATOR_COUNT) {
+                final int count = (int) Math.min(LOCATOR_COUNT, rowCount - lo);
+                NativeOrderBy.readLocators(orderBy, lo, count, locators);
+                for (int i = 0; i < count; i++) {
+                    if (!scanRows.keep(Unsafe.getLong(locators + (long) i * Long.BYTES))) {
+                        return 0;
+                    }
+                }
+            }
+        }
+        return parts;
+    }
+
     private boolean hasLocatedColumns() {
         return copiedColumns.size() < metadata.getColumnCount();
     }
@@ -412,6 +445,10 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
      * Plans the next round of the drivers, and completes the order when none follows, see {@link PipelineSink#combine}.
      */
     private int nextRound() {
+        if (isComplete) {
+            // the drivers freed the rows that the LIMIT left out
+            return 0;
+        }
         for (int i = 0, n = keys.size(); i < n; i++) {
             if (ColumnType.isSymbol(metadata.getColumnType(keyColumn(i)))) {
                 Unsafe.putLong(dictionaryAddress(i), dictionary(i));
@@ -420,6 +457,7 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         final int parts = NativeOrderBy.nextRound(orderBy, dictionaryAddress(0), keys.size());
         if (parts == 0) {
             complete();
+            return freeOthers();
         }
         return parts;
     }

@@ -502,6 +502,20 @@ impl Query {
         for (at, (row, expected)) in rows.iter().zip(self.output(&expected)).enumerate() {
             assert!(*row == expected, "row {at} of {}", self.describe());
         }
+        let mut locators = vec![0; rows.len()];
+        let mut from = 0;
+        while from < rows.len() {
+            let count = rng.random_range(1..=rows.len() - from);
+            let read = order_by.read_locators(from, &mut locators[from..from + count]);
+            assert_eq!(read.is_ok(), self.locator.is_some());
+            from += count;
+        }
+        if let Some(offset) = self.locator {
+            let expected = expected
+                .iter()
+                .map(|&row| self.id(row).wrapping_add(offset));
+            assert!(locators.into_iter().eq(expected), "{}", self.describe());
+        }
     }
 
     fn describe(&self) -> String {
@@ -1861,4 +1875,123 @@ fn keys_and_shape_allocate_their_lists_alone() {
     let types: Vec<_> = shape.layout.fields().iter().map(|field| field.ty).collect();
     assert_eq!(types, [SqlType::DOUBLE, SqlType::VARCHAR, SqlType::LONG]);
     assert_eq!(shape.fields[..], [0, 1, 2]);
+}
+
+#[test]
+fn read_locators_handles_empty_reversed_and_error_paths() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let shape = Shape {
+        drivers: 1,
+        morsel_rows: 100,
+        batch_rows: 32,
+        has_threads: false,
+    };
+
+    // 1) Empty result (rows.len() == 0): succeeds with locator: Some(...), fails with None.
+    for columns in [vec![], vec![0]] {
+        let empty = Relation::new(vec![SqlType::LONG, SqlType::LONG], vec![], 1, &mut rng);
+        let mut with_locator = Query::new(empty, vec![(0, ASC)], columns.clone());
+        with_locator.locator = Some(17);
+        with_locator.has_ids = true;
+        let op = with_locator.run(shape, &allocator, &mut rng).unwrap();
+        assert_eq!(op.rows(), 0);
+        op.read_locators(0, &mut []).unwrap();
+        assert!(op.read_locators(0, &mut [0]).is_err());
+        assert!(op.read_locators(1, &mut []).is_err());
+        drop(op);
+
+        let empty = Relation::new(vec![SqlType::LONG, SqlType::LONG], vec![], 1, &mut rng);
+        let without_locator = Query::new(empty, vec![(0, ASC)], columns);
+        let op = without_locator.run(shape, &allocator, &mut rng).unwrap();
+        assert_eq!(op.rows(), 0);
+        assert!(op.read_locators(0, &mut []).is_err());
+        drop(op);
+    }
+
+    // 2) Non-empty error paths: Step::Push, out-of-bounds, usize::MAX, Step::Trimmed.
+    {
+        let rows: Vec<Row> = (0..12i64)
+            .map(|i| vec![long((i * 5) % 12), long(i * 100), long(1_000 + i)])
+            .collect();
+        let rel = Relation::new(
+            vec![SqlType::LONG, SqlType::LONG, SqlType::LONG],
+            rows,
+            1,
+            &mut rng,
+        );
+        let mut q = Query::new(rel, vec![(0, ASC)], vec![]);
+        q.locator = Some(77);
+        q.has_ids = true;
+        let mut op = q.operator(1, &allocator).unwrap();
+        q.push_to(&op, shape, &mut rng).unwrap();
+        // Step::Push must fail.
+        assert!(op.read_locators(0, &mut []).is_err());
+        assert!(op.read_locators(0, &mut [0]).is_err());
+        q.complete(&mut op, shape).unwrap();
+        assert_eq!(op.rows(), 12);
+        // Out-of-bounds & overflow checks.
+        assert!(op.read_locators(12, &mut [0]).is_err());
+        assert!(op.read_locators(11, &mut [0; 2]).is_err());
+        assert!(op.read_locators(13, &mut []).is_err());
+        assert!(op.read_locators(usize::MAX, &mut []).is_err());
+        assert!(op.read_locators(usize::MAX, &mut [0]).is_err());
+        // Step::Trimmed must fail.
+        op.trim_idle().unwrap();
+        assert!(op.read_locators(0, &mut []).is_err());
+        assert!(op.read_locators(0, &mut [0]).is_err());
+        drop(op);
+    }
+
+    // 3) Reversed input (`is_reversed == true`) with `locator: Some(...)`, both empty and
+    //    non-empty, with and without payload columns.
+    for columns in [vec![], vec![0, 1]] {
+        let rows: Vec<Row> = (0..25i64)
+            .map(|i| vec![long(100 - i), long(i * 3), long(5_000 + i * 7)])
+            .collect();
+        let rel = Relation::new(
+            vec![SqlType::LONG, SqlType::LONG, SqlType::LONG],
+            rows,
+            1,
+            &mut rng,
+        );
+        let offset = 123u64;
+        let mut q = Query::new(rel, vec![(0, ASC)], columns.clone());
+        q.is_reversed = true;
+        q.locator = Some(offset);
+        q.has_ids = true;
+        let op = q.run(shape, &allocator, &mut rng).unwrap();
+        q.check_order(&op, &mut rng);
+        let expected: Vec<u64> = (0..25u64)
+            .rev()
+            .map(|i| (5_000 + i * 7).wrapping_add(offset))
+            .collect();
+        let mut actual = vec![0u64; 25];
+        op.read_locators(0, &mut []).unwrap();
+        op.read_locators(0, &mut actual[..10]).unwrap();
+        op.read_locators(10, &mut actual[10..]).unwrap();
+        assert_eq!(actual, expected);
+        assert!(op.read_locators(25, &mut [0]).is_err());
+        drop(op);
+
+        // Empty reversed input with locator.
+        let empty = Relation::new(
+            vec![SqlType::LONG, SqlType::LONG, SqlType::LONG],
+            vec![],
+            1,
+            &mut rng,
+        );
+        let mut q = Query::new(empty, vec![(0, ASC)], columns);
+        q.is_reversed = true;
+        q.locator = Some(offset);
+        q.has_ids = true;
+        let op = q.run(shape, &allocator, &mut rng).unwrap();
+        assert_eq!(op.rows(), 0);
+        op.read_locators(0, &mut []).unwrap();
+        assert!(op.read_locators(0, &mut [0]).is_err());
+        drop(op);
+    }
+
+    assert_eq!(tas.rss_mem_used(), 0);
 }

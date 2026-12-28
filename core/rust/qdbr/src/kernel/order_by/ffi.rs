@@ -40,7 +40,7 @@
 
 use crate::allocator::QdbAllocator;
 use crate::kernel::boundary::{
-    assert_layout, call, check_aligned, free_handle, live, live_mut, read,
+    assert_layout, call, check_aligned, free_handle, live, live_mut, read, slice_at_mut,
 };
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellError;
@@ -252,6 +252,21 @@ extern "C" fn qdb_order_by_finish(order_by: *const Operator, driver: i64) -> i64
     })
 }
 
+/// Writes `count` locators to `to`, see [`OrderBy::read_locators`].
+#[no_mangle]
+extern "C" fn qdb_order_by_read_locators(
+    order_by: *const Operator,
+    from: i64,
+    count: i64,
+    to: *mut u64,
+) -> i64 {
+    // SAFETY: Java passes a live operator after its last round, and memory for the locators.
+    read(CONTEXT, || unsafe {
+        let to = slice_at_mut(to, size(count, "locators")?, "locators")?;
+        operator(order_by)?.read_locators(size(from, "first row")?, to)
+    })
+}
+
 /// Returns 1 for true, see [`OrderBy::needs`].
 #[no_mangle]
 extern "C" fn qdb_order_by_needs(order_by: *const Operator, morsel: i64) -> i64 {
@@ -343,8 +358,10 @@ extern "C" fn qdb_order_by_desc_size() -> i64 {
 mod tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
+    use crate::kernel::boundary::failure_message;
+    use crate::kernel::expr::input::layout;
     use crate::kernel::expr::types::SqlType;
-    use crate::kernel::fixtures::calls::FAILED_CALL;
+    use crate::kernel::fixtures::calls::{FAILED_CALL, NEEDS_INPUT};
     use std::ptr::{null, null_mut};
 
     #[test]
@@ -421,6 +438,297 @@ mod tests {
             FAILED_CALL
         );
         qdb_order_by_destroy(order_by);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn read_locators_ffi_checks_bounds_alignment_state_and_both_paths() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut buf = [0u64; 8];
+
+        // Null operator fails cleanly.
+        assert_eq!(
+            qdb_order_by_read_locators(null(), 0, 0, null_mut()),
+            FAILED_CALL
+        );
+        assert_eq!(
+            qdb_order_by_read_locators(null(), 0, 1, buf.as_mut_ptr()),
+            FAILED_CALL
+        );
+
+        let key = KeyDesc {
+            column: 0,
+            ty: SqlType::LONG.code(),
+            ..KeyDesc::default()
+        };
+        let dictionary = 0u64;
+        let keys = [30i64, 10, 50, 20, 40];
+        let payload = [300i64, 100, 500, 200, 400];
+        let ids = [1003u64, 1001, 1005, 1002, 1004];
+        let locator_offset = 42u64;
+        let expected_all: Vec<u64> = [1001u64, 1002, 1003, 1004, 1005]
+            .into_iter()
+            .map(|id| id.wrapping_add(locator_offset))
+            .collect();
+        let cols = [
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: keys.as_ptr() as u64,
+                data_size: (keys.len() * size_of::<i64>()) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: payload.as_ptr() as u64,
+                data_size: (payload.len() * size_of::<i64>()) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+        ];
+        let ids_col = ColumnDesc {
+            layout: layout::ROW_ID,
+            ty: SqlType::LONG.code(),
+            data: ids.as_ptr() as u64,
+            data_size: (ids.len() * size_of::<u64>()) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+
+        let finish = |order_by: *mut Operator| loop {
+            let parts = qdb_order_by_next_round(order_by, &dictionary, 1);
+            assert!(parts >= 0, "{}", failure_message());
+            if parts == 0 {
+                break;
+            }
+            for part in 0..parts {
+                assert_eq!(
+                    qdb_order_by_merge(order_by, part),
+                    0,
+                    "{}",
+                    failure_message()
+                );
+            }
+        };
+
+        // 1) Sort without locators rejects read_locators even when done.
+        {
+            let desc = OrderByDesc {
+                keys: &raw const key,
+                dictionaries: &raw const dictionary,
+                key_count: 1,
+                columns: null(),
+                column_count: 0,
+                locator_offset: 0,
+                tie_mask: 0,
+                limit: -1,
+                skip_first: 0,
+                skip_last: 0,
+                drivers: 1,
+                expected_rows: 0,
+                flags: 0,
+            };
+            let order_by = qdb_order_by_create(&allocator, &desc) as *mut Operator;
+            assert!(!order_by.is_null());
+            assert_eq!(
+                qdb_order_by_push(
+                    order_by,
+                    0,
+                    0,
+                    cols.as_ptr(),
+                    1,
+                    keys.len() as i64,
+                    null(),
+                    0
+                ),
+                NEEDS_INPUT
+            );
+            assert_eq!(qdb_order_by_finish(order_by, 0), 0);
+            finish(order_by);
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, 1, buf.as_mut_ptr()),
+                FAILED_CALL
+            );
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, 0, null_mut()),
+                FAILED_CALL
+            );
+            qdb_order_by_destroy(order_by);
+        }
+
+        // 2) Naming::Locator path (column_count == 0, HAS_LOCATOR | HAS_IDS) + FFI boundary checks.
+        {
+            let desc = OrderByDesc {
+                keys: &raw const key,
+                dictionaries: &raw const dictionary,
+                key_count: 1,
+                columns: null(),
+                column_count: 0,
+                locator_offset,
+                tie_mask: 0,
+                limit: -1,
+                skip_first: 0,
+                skip_last: 0,
+                drivers: 1,
+                expected_rows: 0,
+                flags: flags::HAS_LOCATOR | flags::HAS_IDS,
+            };
+            let order_by = qdb_order_by_create(&allocator, &desc) as *mut Operator;
+            assert!(!order_by.is_null());
+            assert_eq!(
+                qdb_order_by_push(
+                    order_by,
+                    0,
+                    0,
+                    cols.as_ptr(),
+                    1,
+                    keys.len() as i64,
+                    &raw const ids_col,
+                    0,
+                ),
+                NEEDS_INPUT
+            );
+            // Before Step::Done (during Step::Push) fails.
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, 1, buf.as_mut_ptr()),
+                FAILED_CALL
+            );
+            assert_eq!(qdb_order_by_finish(order_by, 0), 0);
+            finish(order_by);
+            assert_eq!(qdb_order_by_rows(order_by), keys.len() as i64);
+
+            // (count == 0, to == null) succeeds; (count > 0, to == null) fails.
+            assert_eq!(qdb_order_by_read_locators(order_by, 0, 0, null_mut()), 0);
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, 1, null_mut()),
+                FAILED_CALL
+            );
+            // Misaligned `to` fails for count > 0.
+            let misaligned = (buf.as_mut_ptr() as usize + 1) as *mut u64;
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, 1, misaligned),
+                FAILED_CALL
+            );
+            // Overflowing count fails without UB.
+            assert_eq!(
+                qdb_order_by_read_locators(
+                    order_by,
+                    0,
+                    (isize::MAX as i64) / (size_of::<u64>() as i64) + 1,
+                    buf.as_mut_ptr(),
+                ),
+                FAILED_CALL
+            );
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, i64::MAX, buf.as_mut_ptr()),
+                FAILED_CALL
+            );
+            // Negative from / count fail.
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, -1, 1, buf.as_mut_ptr()),
+                FAILED_CALL
+            );
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, -1, buf.as_mut_ptr()),
+                FAILED_CALL
+            );
+            // Out-of-range from + count fails.
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 5, 1, buf.as_mut_ptr()),
+                FAILED_CALL
+            );
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 6, 0, null_mut()),
+                FAILED_CALL
+            );
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, i64::MAX, 1, buf.as_mut_ptr()),
+                FAILED_CALL
+            );
+
+            // Valid chunked reads return exact sorted locators.
+            buf.fill(0);
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, 2, buf.as_mut_ptr()),
+                0
+            );
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 2, 3, buf[2..].as_mut_ptr()),
+                0
+            );
+            assert_eq!(&buf[..5], &expected_all[..]);
+
+            // After Step::Trimmed fails.
+            assert_eq!(qdb_order_by_trim_idle(order_by), 0);
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, 0, null_mut()),
+                FAILED_CALL
+            );
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, 1, buf.as_mut_ptr()),
+                FAILED_CALL
+            );
+            qdb_order_by_destroy(order_by);
+        }
+
+        // 3) StoredRows locator path (column_count > 0 + LIMIT -> Naming::Driver).
+        {
+            let stored_col = TypedColumn { column: 1, ty: SqlType::LONG.code() };
+            let desc = OrderByDesc {
+                keys: &raw const key,
+                dictionaries: &raw const dictionary,
+                key_count: 1,
+                columns: &raw const stored_col,
+                column_count: 1,
+                locator_offset,
+                tie_mask: 0,
+                limit: 3,
+                skip_first: 0,
+                skip_last: 0,
+                drivers: 1,
+                expected_rows: 0,
+                flags: flags::HAS_LOCATOR | flags::HAS_IDS,
+            };
+            let order_by = qdb_order_by_create(&allocator, &desc) as *mut Operator;
+            assert!(!order_by.is_null());
+            assert_eq!(
+                qdb_order_by_push(
+                    order_by,
+                    0,
+                    0,
+                    cols.as_ptr(),
+                    2,
+                    keys.len() as i64,
+                    &raw const ids_col,
+                    0,
+                ),
+                NEEDS_INPUT
+            );
+            assert_eq!(qdb_order_by_finish(order_by, 0), 0);
+            finish(order_by);
+            assert_eq!(qdb_order_by_rows(order_by), 3);
+
+            buf.fill(0);
+            assert_eq!(qdb_order_by_read_locators(order_by, 0, 0, null_mut()), 0);
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 0, 1, buf.as_mut_ptr()),
+                0
+            );
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 1, 2, buf[1..].as_mut_ptr()),
+                0
+            );
+            assert_eq!(&buf[..3], &expected_all[..3]);
+            assert_eq!(
+                qdb_order_by_read_locators(order_by, 3, 1, buf.as_mut_ptr()),
+                FAILED_CALL
+            );
+            qdb_order_by_destroy(order_by);
+        }
+
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

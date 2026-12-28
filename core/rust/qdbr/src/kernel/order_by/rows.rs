@@ -74,6 +74,12 @@ impl Shape {
         Ok(Self { layout, fields, columns: own, locator })
     }
 
+    /// Where the locator lies in a stored row, if it has one.
+    pub fn locator_offset(&self) -> Option<usize> {
+        let field = self.locator.and(self.layout.fields().last());
+        field.map(|field| field.offset)
+    }
+
     /// Whether it is that of rows of `columns` and `locator`.
     pub fn is_of(&self, columns: &[TypedColumn], locator: Option<u64>) -> bool {
         let own = self.columns.iter().map(|&(column, ty, _)| (column, ty));

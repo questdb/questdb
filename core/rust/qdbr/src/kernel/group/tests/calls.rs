@@ -466,6 +466,14 @@ fn arguments_that_make_no_sense_are_errors() {
         "native GROUP BY: grouping pointer is null"
     );
     assert_eq!(
+        failure(qdb_group_part_bytes(null())),
+        "native GROUP BY: grouping pointer is null"
+    );
+    assert_eq!(
+        failure(qdb_group_free_part(null(), 0)),
+        "native GROUP BY: grouping pointer is null"
+    );
+    assert_eq!(
         failure(qdb_distinct_create(COLUMNS.as_ptr(), 1, -1, allocator)),
         "native GROUP BY: limit must not be negative [value=-1]"
     );
@@ -509,5 +517,166 @@ fn arguments_that_make_no_sense_are_errors() {
         qdb_stream_group_destroy_spec(spec);
         input.batch.end();
     }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn part_bytes_and_free_part_run_through_the_entry_points() {
+    let mut rng = StdRng::seed_from_u64(4);
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let allocator: *const QdbAllocator = &allocator;
+
+    // 1) Single-table result: part_bytes == 0, free_part(0) leaves rows readable, bad part fails.
+    {
+        let case = case(&mut rng);
+        let expected = case.expected();
+        let input = Input::of(&case, &mut rng);
+        let calls = calls();
+        let spec = address(qdb_group_create_spec(&description(&calls), allocator));
+        let grouping = address(qdb_group_create(spec, allocator, 1, 10, 0));
+        let driver = address(qdb_group_create_driver(spec, allocator));
+        // Before finish / next_round finishes, part_bytes and free_part fail.
+        assert_eq!(qdb_group_part_bytes(grouping), FAILED_CALL);
+        assert_eq!(qdb_group_free_part(grouping, 0), FAILED_CALL);
+        input.describe(|desc| {
+            assert_eq!(qdb_group_push(grouping, driver, desc), NEEDS_INPUT);
+        });
+        assert_eq!(qdb_group_finish(grouping, driver), expected.len() as i64);
+        assert_eq!(qdb_group_part_bytes(grouping), FAILED_CALL);
+        assert_eq!(qdb_group_free_part(grouping, 0), FAILED_CALL);
+        assert_eq!(qdb_group_next_round(grouping), 0);
+        qdb_group_destroy_driver(driver);
+
+        assert_eq!(qdb_group_parts(grouping), 1);
+        assert_eq!(qdb_group_part_bytes(grouping), 0);
+        assert_eq!(qdb_group_free_part(grouping, -1), FAILED_CALL);
+        assert_eq!(qdb_group_free_part(grouping, 1), FAILED_CALL);
+        // Single-table part stays readable after free_part(0).
+        assert_eq!(qdb_group_free_part(grouping, 0), 0);
+        assert_eq!(qdb_group_part_bytes(grouping), 0);
+        let reader = address(qdb_group_create_reader(spec, null(), 0, allocator));
+        let batch: *mut Held<RowBatch> = address(qdb_batch_create(allocator));
+        assert_eq!(qdb_group_reader_begin(reader, 0), 0);
+        assert_eq!(qdb_group_reader_next(reader, grouping, batch), NEEDS_INPUT);
+        // SAFETY: batch is live until destroyed below.
+        assert_eq!(unsafe { &*batch }.value.rows(), expected.len());
+
+        qdb_batch_destroy(batch);
+        qdb_group_destroy_reader(reader);
+        qdb_group_destroy(grouping);
+        qdb_group_destroy_spec(spec);
+        input.batch.end();
+    }
+
+    // 2) Partitioned result: fails mid-merge, reports part_bytes > 0, frees down to 0 via FFI.
+    {
+        let key_col = TypedColumn { column: 0, ty: SqlType::LONG.code() };
+        let count_call = CallDesc {
+            function: Function::CountStar as i32,
+            result: SqlType::LONG.code(),
+            args: null(),
+            arg_count: 0,
+            params: null(),
+            param_count: 0,
+            condition: -1,
+            position: 0,
+        };
+        let spec_desc = SpecDesc {
+            keys: &raw const key_col,
+            key_count: 1,
+            ordered_count: 0,
+            calls: &raw const count_call,
+            call_count: 1,
+            is_backward: 0,
+        };
+        let spec = address(qdb_group_create_spec(&spec_desc, allocator));
+        let grouping = address(qdb_group_create(spec, allocator, 2, 1 << 20, 0));
+        let drivers = [
+            address(qdb_group_create_driver(spec, allocator)),
+            address(qdb_group_create_driver(spec, allocator)),
+        ];
+        for (idx, &driver) in drivers.iter().enumerate() {
+            let base = (idx as i64) * 20_000;
+            let rows: Vec<_> = (base..base + 20_000).map(|k| vec![long(k)]).collect();
+            let relation = Relation::new(vec![SqlType::LONG], rows, 1, &mut rng);
+            let batch = relation.batch(&relation.rows, &mut rng);
+            let desc = InputDesc {
+                columns: batch.descs.as_ptr(),
+                column_count: 1,
+                rows: relation.rows.len() as i64,
+                tokens: null(),
+                first_token: 0,
+                lasting: null(),
+            };
+            assert_eq!(qdb_group_push(grouping, driver, &desc), NEEDS_INPUT);
+            assert_eq!(qdb_group_finish(grouping, driver), 20_000);
+            batch.end();
+        }
+        // Run merge rounds and assert part_bytes/free_part fail while rounds remain.
+        let mut saw_round = false;
+        loop {
+            let tasks = qdb_group_next_round(grouping);
+            assert!(tasks >= 0, "{}", failure_message());
+            if tasks == 0 {
+                break;
+            }
+            saw_round = true;
+            assert_eq!(qdb_group_part_bytes(grouping), FAILED_CALL);
+            assert_eq!(qdb_group_free_part(grouping, 0), FAILED_CALL);
+            for task in 0..tasks {
+                assert_eq!(
+                    qdb_group_merge(grouping, drivers[(task as usize) % drivers.len()], task),
+                    0,
+                    "{}",
+                    failure_message()
+                );
+            }
+        }
+        assert!(saw_round);
+        for driver in drivers {
+            qdb_group_destroy_driver(driver);
+        }
+
+        let parts = qdb_group_parts(grouping);
+        assert!(parts > 1);
+        let initial_bytes = qdb_group_part_bytes(grouping);
+        assert!(initial_bytes > 0);
+        assert_eq!(qdb_group_free_part(grouping, -1), FAILED_CALL);
+        assert_eq!(qdb_group_free_part(grouping, parts), FAILED_CALL);
+
+        let kept = parts / 2;
+        for part in 0..parts {
+            if part != kept {
+                assert_eq!(qdb_group_free_part(grouping, part), 0);
+            }
+        }
+        let after_partial = qdb_group_part_bytes(grouping);
+        assert!(after_partial > 0 && after_partial < initial_bytes);
+
+        // Unfreed part remains readable while freed part yields 0 rows.
+        let reader = address(qdb_group_create_reader(spec, null(), 0, allocator));
+        let batch: *mut Held<RowBatch> = address(qdb_batch_create(allocator));
+        assert_eq!(qdb_group_reader_begin(reader, kept), 0);
+        assert!(qdb_group_reader_next(reader, grouping, batch) >= 0);
+        // SAFETY: batch is live until destroyed below.
+        assert!(unsafe { &*batch }.value.rows() > 0);
+        assert_eq!(qdb_group_reader_begin(reader, 0), 0);
+        assert_eq!(qdb_group_reader_next(reader, grouping, batch), NEEDS_INPUT);
+        // SAFETY: batch is live until destroyed below.
+        assert_eq!(unsafe { &*batch }.value.rows(), 0);
+
+        // Free remaining kept part and double-free idempotently.
+        assert_eq!(qdb_group_free_part(grouping, kept), 0);
+        assert_eq!(qdb_group_part_bytes(grouping), 0);
+        assert_eq!(qdb_group_free_part(grouping, kept), 0);
+        assert_eq!(qdb_group_part_bytes(grouping), 0);
+
+        qdb_batch_destroy(batch);
+        qdb_group_destroy_reader(reader);
+        qdb_group_destroy(grouping);
+        qdb_group_destroy_spec(spec);
+    }
+
     assert_eq!(tas.rss_mem_used(), 0);
 }

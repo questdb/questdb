@@ -155,6 +155,10 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
                 partCount += NativeGroups.partCount(set.address);
             }
             isComplete = true;
+            // extra drivers never push or merge again in this execution; release them before downstream operators allocate
+            for (int i = drivers.size() - 1; i > 0; i--) {
+                drivers.getQuick(i).destroy();
+            }
         }
         return taskCount;
     }
@@ -244,6 +248,18 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
     }
 
     /**
+     * Frees part {@code part} of the groups, of which nobody uses anything any longer. Threads may free different parts at
+     * once.
+     */
+    void freePart(int part) {
+        assert isComplete;
+        if (partCount > 1) {
+            final KeyedGroups set = sets.getQuick(getSet(part));
+            NativeGroups.freePart(set.address, part - set.firstPart);
+        }
+    }
+
+    /**
      * The address of the groups of set {@code set} in the open execution.
      */
     long getAddress(int set) {
@@ -255,6 +271,20 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
      */
     int getFirstPart(int set) {
         return sets.getQuick(set).firstPart;
+    }
+
+    /**
+     * The bytes that {@link #freePart} frees for all parts, once the groups are complete.
+     */
+    long getPartBytes() {
+        assert isComplete;
+        long bytes = 0;
+        if (partCount > 1) {
+            for (int i = getSetLo(), n = getSetHi(); i < n; i++) {
+                bytes += NativeGroups.partBytes(sets.getQuick(i).address);
+            }
+        }
+        return bytes;
     }
 
     /**
@@ -305,7 +335,9 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
         for (int i = 0, n = buildHolds.size(); i < n; i++) {
             buildHolds.getQuick(i).attach(open);
         }
+        isComplete = false;
         isNumbered = false;
+        partCount = 0;
         analysis = PlanAnalysis.of(context);
         tracker = context.getMemoryTracker();
         this.retainsPages = retainsPages;
@@ -357,10 +389,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
      */
     @Nullable Throwable release(@Nullable Throwable failure) {
         if (memory != null && isComplete && isSpecFixed && failure == null) {
-            // the first driver runs a query of few rows alone
-            for (int i = drivers.size() - 1; i > 0; i--) {
-                drivers.getQuick(i).destroy();
-            }
+            // combine() already destroyed extra drivers (1..N) when the groups completed
             for (int i = readers.size() - 1; i >= 0; i--) {
                 final HashGroupsReader reader = readers.getQuick(i);
                 if (!reader.isKept()) {
@@ -398,6 +427,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             readers.getQuick(i).renew();
         }
         isComplete = false;
+        partCount = 0;
     }
 
     /**
@@ -426,6 +456,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             }
         }
         isComplete = false;
+        partCount = 0;
         if (isKept) {
             memory.remove(this);
             isKept = false;

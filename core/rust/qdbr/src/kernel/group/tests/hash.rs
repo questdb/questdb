@@ -252,6 +252,8 @@ impl Case {
         })?;
         let parts = parts.into_inner().unwrap();
         self.check_fetched(grouping, Arc::clone(spec), &parts, rng, allocator)?;
+        let kept = free_some(grouping, parts.clone(), way, rng, tas)?;
+        self.check_fetched(grouping, Arc::clone(spec), &kept, rng, allocator)?;
         Ok(Some(parts))
     }
 
@@ -333,6 +335,39 @@ impl Case {
             assert_eq!(row, expected, "{way:?}");
         }
     }
+}
+
+/// Has the drivers free some of `parts`, and returns them all, those that they freed without rows.
+fn free_some(
+    grouping: &Grouping,
+    mut parts: Vec<Vec<Row>>,
+    way: Way,
+    rng: &mut StdRng,
+    tas: &TestAllocatorState,
+) -> KernelResult<Vec<Vec<Row>>> {
+    let (bytes, used) = (grouping.part_bytes()?, tas.rss_mem_used());
+    let freed: Vec<usize> = (0..parts.len()).filter(|_| rng.random()).collect();
+    let shares = freed.chunks(freed.len().div_ceil(way.drivers).max(1));
+    for_each_driver(shares.collect(), way.has_threads, |_, freed| {
+        // SAFETY: a thread has the parts, and the rows are copies.
+        freed
+            .iter()
+            .try_for_each(|&part| unsafe { grouping.free_part(part) })
+    })?;
+    let left = grouping.part_bytes()?;
+    // the lists of the memory went as well
+    assert!(used - tas.rss_mem_used() >= bytes - left);
+    if bytes > 0 {
+        for &part in &freed {
+            assert_eq!(grouping.part(part)?.groups, 0);
+            parts[part].clear();
+        }
+        assert!(left > 0 || parts.iter().all(Vec::is_empty));
+        assert!(left == 0 || freed.len() < parts.len());
+    }
+    // SAFETY: there is no such part.
+    assert!(unsafe { grouping.free_part(parts.len()) }.is_err());
+    Ok(parts)
 }
 
 fn random_way(rng: &mut StdRng) -> Way {
@@ -1443,6 +1478,8 @@ fn few_groups_and_those_of_one_driver_need_no_round() {
             }
         }
         assert_eq!(has_tasks, expected_parts > 1, "{counts:?}");
+        // the parts of a single table have no memory of their own
+        assert_eq!(grouping.part_bytes().unwrap() > 0, has_tasks);
         // The table that takes the others grows for the first one, and once for the rest. That of a
         // partition gives back what it has too much, of its keys and of its states, and only the
         // first one grows.
@@ -5277,4 +5314,488 @@ fn room_like_guards_zero_and_overflow() {
         usize::MAX / 2
     );
     assert_eq!(room_like((1, usize::MAX), usize::MAX), usize::MAX);
+}
+
+/// Drivers that spilled their tables into partitions free the empty tables on `finish()` while
+/// retaining non-lasting key texts for any partitions that stay unfreed.
+#[test]
+fn spilled_driver_tables_are_freed_before_merge() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+
+    // Case A: fixed-size keys where every driver spills (`groups.len() == 0` at `finish()`).
+    {
+        let calls = [
+            AggregateCall {
+                function: Function::CountStar,
+                args: &[],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            },
+            AggregateCall {
+                function: Function::Sum,
+                args: &[(0, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            },
+        ];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG), (1, SqlType::LONG)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, allocator).unwrap();
+        let mut drivers = vec![];
+        for d in 0..2 {
+            let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+            let base = d * 40_000i64;
+            let rows: Vec<_> = (base..base + 40_000)
+                .map(|k| vec![long(k), long(k % 1_000)])
+                .collect();
+            let relation = Relation::new(vec![SqlType::LONG; 2], rows, 1, &mut rng);
+            for chunk in relation.rows.chunks(BATCH_ROWS) {
+                let batch = relation.batch(chunk, &mut rng);
+                let input = GroupInput {
+                    columns: &batch.descs,
+                    rows: chunk.len(),
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                // SAFETY: the batch stays live for the call.
+                unsafe { driver.push(&grouping, &input) }.unwrap();
+                batch.end();
+            }
+            assert_eq!(grouping.finish(&mut driver).unwrap(), 40_000);
+            drivers.push(driver);
+        }
+        loop {
+            let tasks = grouping.next_round().unwrap();
+            if tasks == 0 {
+                break;
+            }
+            let n = drivers.len();
+            for task in 0..tasks {
+                grouping.merge(&mut drivers[task % n], task).unwrap();
+            }
+        }
+        // Drop driver scratch so we measure only what `Grouping` retains.
+        drop(drivers);
+        let parts = grouping.parts().unwrap();
+        assert!(parts > 1);
+        let before_free = tas.rss_mem_used();
+        assert!(grouping.part_bytes().unwrap() > 1 << 20);
+        for part in 0..parts {
+            // SAFETY: no reader reads this part.
+            unsafe { grouping.free_part(part) }.unwrap();
+        }
+        assert_eq!(grouping.part_bytes().unwrap(), 0);
+        // Without freeing spilled empty tables in `finish()`, megabytes would remain here.
+        let remaining = tas.rss_mem_used();
+        assert!(
+            remaining < (128 << 10) && remaining * 16 < before_free,
+            "remaining={remaining}, before_free={before_free}"
+        );
+        // Pass 2 + 3: renew `Grouping` and previously-spilled `GroupDriver`s across two runs.
+        let mut all = Excess::new(usize::MAX);
+        grouping.renew(2, &mut all);
+        let mut drivers = vec![
+            GroupDriver::new(Arc::clone(&spec), allocator).unwrap(),
+            GroupDriver::new(Arc::clone(&spec), allocator).unwrap(),
+        ];
+        for run in 0..2i64 {
+            if run > 0 {
+                let mut all = Excess::new(usize::MAX);
+                grouping.renew(2, &mut all);
+                for driver in &mut drivers {
+                    driver.renew(&mut grouping, &mut all);
+                }
+            }
+            let offset = (run + 1) * 100_000;
+            for (d, driver) in drivers.iter_mut().enumerate() {
+                let base = offset + (d as i64) * 40_000;
+                let rows: Vec<_> = (base..base + 40_000)
+                    .map(|k| vec![long(k), long(k % 1_000)])
+                    .collect();
+                let relation = Relation::new(vec![SqlType::LONG, SqlType::LONG], rows, 1, &mut rng);
+                for chunk in relation.rows.chunks(BATCH_ROWS) {
+                    let batch = relation.batch(chunk, &mut rng);
+                    let input = GroupInput {
+                        columns: &batch.descs,
+                        rows: chunk.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    };
+                    // SAFETY: the batch stays live for the call.
+                    unsafe { driver.push(&grouping, &input) }.unwrap();
+                    batch.end();
+                }
+            }
+            finish_and_merge(&mut grouping, &mut drivers).unwrap();
+            let parts = grouping.parts().unwrap();
+            assert!(parts > 1);
+            let kept_part = parts / 2;
+            let mut reader = GroupReader::new(Arc::clone(&spec), None, allocator).unwrap();
+            let mut outputs = Outputs::with_symbols(vec![], allocator);
+            reader.begin(kept_part);
+            let mut read_rows = 0usize;
+            loop {
+                // SAFETY: kept_part has not been freed yet.
+                let progress = unsafe { reader.next(&grouping, outputs.batch()) }.unwrap();
+                for row in outputs.take() {
+                    let key = long_of(&row[0]).unwrap();
+                    assert!((offset..offset + 80_000).contains(&key));
+                    assert_eq!(long_of(&row[1]).unwrap(), key % 1_000);
+                    assert_eq!(long_of(&row[2]).unwrap(), 1);
+                    assert_eq!(long_of(&row[3]).unwrap(), key);
+                    read_rows += 1;
+                }
+                if progress == Progress::NeedsInput {
+                    break;
+                }
+            }
+            assert!(read_rows > 0);
+            drop((reader, outputs));
+            assert!(grouping.part_bytes().unwrap() > 1 << 20);
+            if run == 0 {
+                for part in 0..parts {
+                    // SAFETY: no reader reads this part.
+                    unsafe { grouping.free_part(part) }.unwrap();
+                }
+                assert_eq!(grouping.part_bytes().unwrap(), 0);
+            } else {
+                drop(drivers);
+                let before_free = tas.rss_mem_used();
+                for part in 0..parts {
+                    // SAFETY: no reader reads this part.
+                    unsafe { grouping.free_part(part) }.unwrap();
+                }
+                assert_eq!(grouping.part_bytes().unwrap(), 0);
+                let remaining = tas.rss_mem_used();
+                assert!(
+                    remaining < (128 << 10) && remaining * 16 < before_free,
+                    "renew pass remaining={remaining}, before_free={before_free}"
+                );
+                break;
+            }
+        }
+        drop((grouping, spec));
+    }
+
+    // Case B: non-lasting VARCHAR keys where drivers spill -- freeing empty tables and unkept
+    // partitions must keep key texts intact for any kept partition.
+    {
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(
+                &[(0, SqlType::LONG), (1, SqlType::VARCHAR)],
+                &calls,
+                allocator,
+            )
+            .unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, allocator).unwrap();
+        let mut drivers = vec![];
+        for d in 0..2 {
+            let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+            let base = d * 30_000i64;
+            let rows: Vec<_> = (base..base + 30_000)
+                .map(|k| {
+                    let text = format!("non-lasting-key-value-{k:06}");
+                    vec![long(k), Some(text.into_bytes())]
+                })
+                .collect();
+            let relation = Relation::new(vec![SqlType::LONG, SqlType::VARCHAR], rows, 1, &mut rng);
+            for chunk in relation.rows.chunks(BATCH_ROWS) {
+                let batch = relation.batch(chunk, &mut rng);
+                let input = GroupInput {
+                    columns: &batch.descs,
+                    rows: chunk.len(),
+                    tokens: Tokens::From(0),
+                    // non-lasting: texts must be copied into driver tables and kept alive
+                    lasting: &[],
+                };
+                // SAFETY: the batch stays live for the call.
+                unsafe { driver.push(&grouping, &input) }.unwrap();
+                batch.end();
+            }
+            drivers.push(driver);
+        }
+        finish_and_merge(&mut grouping, &mut drivers).unwrap();
+        let parts = grouping.parts().unwrap();
+        assert!(parts > 1);
+        let kept_part = parts / 2;
+        for part in 0..parts {
+            if part != kept_part {
+                // SAFETY: no reader reads this part.
+                unsafe { grouping.free_part(part) }.unwrap();
+            }
+        }
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, allocator).unwrap();
+        let mut outputs = Outputs::with_symbols(vec![], allocator);
+        reader.begin(kept_part);
+        let mut read_rows = 0usize;
+        loop {
+            // SAFETY: kept_part was not freed and its texts remain in `grouping`.
+            let progress = unsafe { reader.next(&grouping, outputs.batch()) }.unwrap();
+            for row in outputs.take() {
+                let key = long_of(&row[0]).unwrap();
+                let text = std::str::from_utf8(row[1].as_ref().unwrap()).unwrap();
+                assert_eq!(text, format!("non-lasting-key-value-{key:06}"));
+                assert_eq!(long_of(&row[2]).unwrap(), 1);
+                read_rows += 1;
+            }
+            if progress == Progress::NeedsInput {
+                break;
+            }
+        }
+        assert!(read_rows > 0);
+        drop((reader, outputs, drivers, grouping, spec));
+    }
+
+    // Case C: SELECT DISTINCT (calls = [], state_size == 0) with spilled drivers.
+    {
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG), (1, SqlType::LONG)], &[], allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, allocator).unwrap();
+        let mut drivers = vec![];
+        for d in 0..2 {
+            let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+            let base = d * 60_000i64;
+            let rows: Vec<_> = (base..base + 60_000)
+                .map(|k| vec![long(k), long(k % 1_000)])
+                .collect();
+            let relation = Relation::new(vec![SqlType::LONG, SqlType::LONG], rows, 1, &mut rng);
+            for chunk in relation.rows.chunks(BATCH_ROWS) {
+                let batch = relation.batch(chunk, &mut rng);
+                let input = GroupInput {
+                    columns: &batch.descs,
+                    rows: chunk.len(),
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                // SAFETY: the batch stays live for the call.
+                unsafe { driver.push(&grouping, &input) }.unwrap();
+                batch.end();
+            }
+            drivers.push(driver);
+        }
+        finish_and_merge(&mut grouping, &mut drivers).unwrap();
+        let parts = grouping.parts().unwrap();
+        assert!(parts > 1);
+        let kept_part = parts / 2;
+        for part in 0..parts {
+            if part != kept_part {
+                // SAFETY: no reader reads this part.
+                unsafe { grouping.free_part(part) }.unwrap();
+            }
+        }
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, allocator).unwrap();
+        let mut outputs = Outputs::with_symbols(vec![], allocator);
+        reader.begin(kept_part);
+        let mut read_rows = 0usize;
+        loop {
+            // SAFETY: kept_part was not freed.
+            let progress = unsafe { reader.next(&grouping, outputs.batch()) }.unwrap();
+            for row in outputs.take() {
+                let key = long_of(&row[0]).unwrap();
+                assert!((0..120_000).contains(&key));
+                assert_eq!(long_of(&row[1]).unwrap(), key % 1_000);
+                read_rows += 1;
+            }
+            if progress == Progress::NeedsInput {
+                break;
+            }
+        }
+        assert!(read_rows > 0);
+        drop((reader, outputs, drivers));
+        let before_free = tas.rss_mem_used();
+        assert!(grouping.part_bytes().unwrap() > 0);
+        // SAFETY: no reader reads kept_part.
+        unsafe { grouping.free_part(kept_part) }.unwrap();
+        assert_eq!(grouping.part_bytes().unwrap(), 0);
+        let remaining = tas.rss_mem_used();
+        assert!(
+            remaining < (128 << 10) && remaining < before_free,
+            "distinct remaining={remaining}, before_free={before_free}"
+        );
+        drop((grouping, spec));
+    }
+
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn part_bytes_and_free_part_edge_cases() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let calls = [AggregateCall {
+        function: Function::CountStar,
+        args: &[],
+        result: SqlType::LONG,
+        params: &[],
+        condition: None,
+        position: 0,
+    }];
+    let spec = shared(
+        GroupSpec::new(&[(0, SqlType::LONG)], &calls, allocator).unwrap(),
+        allocator,
+    )
+    .unwrap();
+
+    // 1) Single-table result: pre-merge errors, idempotent double free_part(0), out-of-range error.
+    {
+        let grouping = Grouping::new(Arc::clone(&spec), 1, 10, 0, allocator).unwrap();
+        assert!(grouping.part_bytes().is_err());
+        assert!(unsafe { grouping.free_part(0) }.is_err());
+
+        let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let rows: Vec<_> = (0..100i64).map(|k| vec![long(k)]).collect();
+        let relation = Relation::new(vec![SqlType::LONG], rows, 1, &mut rng);
+        let batch = relation.batch(&relation.rows, &mut rng);
+        let input = GroupInput {
+            columns: &batch.descs,
+            rows: relation.rows.len(),
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        // SAFETY: batch lives for the call.
+        unsafe { driver.push(&grouping, &input) }.unwrap();
+        batch.end();
+        assert_eq!(grouping.finish(&mut driver).unwrap(), 100);
+        assert!(grouping.part_bytes().is_err());
+        assert!(unsafe { grouping.free_part(0) }.is_err());
+        assert_eq!(grouping.next_round().unwrap(), 0);
+
+        assert_eq!(grouping.parts().unwrap(), 1);
+        assert_eq!(grouping.part_bytes().unwrap(), 0);
+        // SAFETY: no reader reads part 0.
+        unsafe { grouping.free_part(0) }.unwrap();
+        unsafe { grouping.free_part(0) }.unwrap();
+        assert!(unsafe { grouping.free_part(1) }.is_err());
+        assert_eq!(grouping.part(0).unwrap().groups, 100);
+        drop((driver, grouping));
+    }
+
+    // 2) Partitioned result: mid-merge errors, GroupReader::fetch fails on freed part and succeeds
+    //    on unfreed part, idempotent double free_part, out-of-range error.
+    {
+        let grouping = Grouping::new(Arc::clone(&spec), 2, 1 << 20, 0, allocator).unwrap();
+        let mut drivers = vec![];
+        for d in 0..2 {
+            let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+            let base = d * 20_000i64;
+            let rows: Vec<_> = (base..base + 20_000).map(|k| vec![long(k)]).collect();
+            let relation = Relation::new(vec![SqlType::LONG], rows, 1, &mut rng);
+            let batch = relation.batch(&relation.rows, &mut rng);
+            let input = GroupInput {
+                columns: &batch.descs,
+                rows: relation.rows.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            // SAFETY: batch lives for the call.
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+            batch.end();
+            assert_eq!(grouping.finish(&mut driver).unwrap(), 20_000);
+            drivers.push(driver);
+        }
+        let mut saw_mid_merge = false;
+        loop {
+            let tasks = grouping.next_round().unwrap();
+            if tasks == 0 {
+                break;
+            }
+            saw_mid_merge = true;
+            assert!(grouping.part_bytes().is_err());
+            assert!(unsafe { grouping.free_part(0) }.is_err());
+            let n = drivers.len();
+            for task in 0..tasks {
+                grouping.merge(&mut drivers[task % n], task).unwrap();
+            }
+        }
+        assert!(saw_mid_merge);
+        let parts = grouping.parts().unwrap();
+        assert!(parts > 1);
+        assert!(grouping.part_bytes().unwrap() > 0);
+        assert!(unsafe { grouping.free_part(parts) }.is_err());
+
+        let freed_part = (0..parts)
+            .find(|&p| grouping.part(p).unwrap().groups > 0)
+            .unwrap();
+        let kept_part = (freed_part + 1..parts)
+            .find(|&p| grouping.part(p).unwrap().groups > 0)
+            .unwrap();
+        let before_free = grouping.part_bytes().unwrap();
+        // SAFETY: no reader reads freed_part.
+        unsafe { grouping.free_part(freed_part) }.unwrap();
+        let after_first = grouping.part_bytes().unwrap();
+        assert!(after_first < before_free);
+        // Double free_part is idempotent.
+        unsafe { grouping.free_part(freed_part) }.unwrap();
+        assert_eq!(grouping.part_bytes().unwrap(), after_first);
+        assert_eq!(grouping.part(freed_part).unwrap().groups, 0);
+
+        // GroupReader::fetch fails on the freed partition and succeeds on the unfreed partition.
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, allocator).unwrap();
+        let mut fetch = RowFetch::new(false, None, allocator);
+        let mut outputs = Outputs::with_symbols(vec![], allocator);
+        let freed_id = [(freed_part as u64) << ROW_BITS];
+        let freed_col = ColumnDesc {
+            layout: layout::ROW_ID,
+            data: freed_id.as_ptr() as u64,
+            data_size: 8,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        // SAFETY: freed_id is live for the call.
+        unsafe {
+            fetch.add(&freed_col, 1).unwrap();
+            let err = reader.fetch(&grouping, &mut fetch, outputs.batch());
+            assert!(err.is_err());
+            assert_eq!(err.unwrap_err().message(), "group 0 of 0 of a part");
+        }
+        let mut kept_fetch = RowFetch::new(false, None, allocator);
+        let kept_id = [(kept_part as u64) << ROW_BITS];
+        let kept_col = ColumnDesc {
+            layout: layout::ROW_ID,
+            data: kept_id.as_ptr() as u64,
+            data_size: 8,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        // SAFETY: kept_id is live for the call and kept_part was not freed.
+        unsafe {
+            kept_fetch.add(&kept_col, 1).unwrap();
+            reader
+                .fetch(&grouping, &mut kept_fetch, outputs.batch())
+                .unwrap();
+        }
+        let fetched = outputs.take();
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(long_of(&fetched[0][1]).unwrap(), 1);
+        outputs.end();
+
+        drop((reader, fetch, kept_fetch, outputs, drivers, grouping));
+    }
+
+    drop(spec);
+    assert_eq!(tas.rss_mem_used(), 0);
 }

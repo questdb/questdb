@@ -63,6 +63,7 @@ use crate::kernel::rounds::{Next, Round, Rounds};
 use crate::kernel::row_store::{RowArray, RowBuffer, RowRun};
 use crate::kernel::simd::{Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
+use std::cell::UnsafeCell;
 use std::sync::Arc;
 
 /// When the drivers of a GROUP BY change how they treat their rows.
@@ -810,7 +811,10 @@ impl GroupDriver {
         let Some(mut source) = self.source.take_if(|source| source.groups() > 0) else {
             return Ok(None);
         };
-        let Source { collected, morsels, .. } = &mut *source;
+        let Source { groups, collected, morsels } = &mut *source;
+        if let Some(groups) = groups.as_mut().filter(|groups| groups.len() == 0) {
+            groups.free_table();
+        }
         morsels.fold(&self.spec, &mut collected.heaps)?;
         Ok(Some(source))
     }
@@ -822,14 +826,37 @@ struct Merged {
     /// The memory of the states that grow.
     heaps: AcVec<Heap>,
     /// The texts of the keys that a driver merged. Those of others stay with the sources.
-    _texts: Option<Arena>,
+    texts: Option<Arena>,
+}
+
+impl Merged {
+    /// Drops the groups, and leaves the partition without any.
+    fn free(&mut self) {
+        let all = &mut Excess::new(usize::MAX);
+        self.groups.keys.renew(all);
+        self.groups.states.renew(all);
+        self.heaps = AcVec::new_in(self.heaps.allocator().clone());
+        self.texts = None;
+    }
+
+    fn bytes(&self) -> usize {
+        let StoredGroups { keys, states } = &self.groups;
+        let rows = [keys, states].map(|rows| rows.capacity().saturating_mul(rows.stride()));
+        let heaps = self.heaps.iter().map(Heap::allocated);
+        let texts = self.texts.iter().map(Arena::allocated);
+        rows.into_iter()
+            .chain(heaps)
+            .chain(texts)
+            .fold(0usize, usize::saturating_add)
+    }
 }
 
 /// The result.
 struct Grouped {
     /// All groups, which lie in a source, unless they are partitioned.
     whole: GroupRun,
-    partitions: AcVec<Merged>,
+    /// Only [`Grouping::free_part`] changes one of the result.
+    partitions: AcVec<UnsafeCell<Merged>>,
     partitioning: Partitioning,
     /// What the groups point at.
     sources: AcVec<Found>,
@@ -999,8 +1026,9 @@ impl Grouping {
         })
     }
 
-    /// The bytes that the texts of call `call`, a `string_agg`, take in all groups of the result,
-    /// once every round ended: grouping sets, each a result of its own, have the limit together.
+    /// The bytes that the texts of call `call`, a `string_agg`, take in all remaining unfreed
+    /// partitions of the result, once every round ended: grouping sets, each a result of its own,
+    /// have the limit together. Must not run concurrently with [`Grouping::free_part`].
     pub fn text_bytes(&self, call: usize) -> KernelResult<i64> {
         let results = self.spec.results.get(call);
         let results = results.ok_or_else(|| KernelError::invalid("a GROUP BY has no such call"))?;
@@ -1016,7 +1044,7 @@ impl Grouping {
                 "a GROUP BY has no part {index}"
             )));
         }
-        if let Some(merged) = grouped.partitions.get(index) {
+        if let Some(merged) = grouped.partition(index) {
             let run = merged.groups.run();
             return Ok(Part { run, first: 0, groups: run.rows });
         }
@@ -1026,6 +1054,40 @@ impl Grouping {
             first,
             groups: PART_GROUPS.min(run.rows - first),
         })
+    }
+
+    /// The bytes that [`Grouping::free_part`] frees across all remaining unfreed partitions, once
+    /// every round ended: 0 for the parts of a single table. Reads every partition, so it must not
+    /// run concurrently with [`Grouping::free_part`].
+    pub fn part_bytes(&self) -> KernelResult<usize> {
+        let partitions = self.rounds.result()?.partitions();
+        Ok(partitions
+            .map(Merged::bytes)
+            .fold(0usize, usize::saturating_add))
+    }
+
+    /// Frees the part `index`, which has no groups from then on, before the grouping ends. To free
+    /// a large result takes as long as to read it, and so threads share that work as well. The
+    /// parts of a single table stay.
+    ///
+    /// # Safety
+    /// No concurrent call to [`Grouping::part_bytes`], [`Grouping::text_bytes`],
+    /// [`Grouping::part`] (via [`GroupReader::next`](super::GroupReader::next) or
+    /// [`GroupReader::fetch`](super::GroupReader::fetch) on `index`), or [`Grouping::free_part`]
+    /// on the same `index` may overlap with this call, and nothing that a reader returned of its
+    /// groups is in use any longer.
+    pub unsafe fn free_part(&self, index: usize) -> KernelResult<()> {
+        let grouped = self.rounds.result()?;
+        if index >= self.parts()? {
+            return Err(KernelError::invalid(format!(
+                "a GROUP BY has no part {index}"
+            )));
+        }
+        if let Some(partition) = grouped.partitions.get(index) {
+            // SAFETY: forwarded to the caller.
+            unsafe { &mut *partition.get() }.free();
+        }
+        Ok(())
     }
 }
 
@@ -1098,7 +1160,7 @@ impl Merge {
                         source.collected.rows = Some(rows);
                     }
                 }
-                Done::Merged(merged) => result.partitions.push(merged)?,
+                Done::Merged(merged) => result.partitions.push(UnsafeCell::new(merged))?,
                 Done::MergedStates => {}
             }
             Ok(())
@@ -1177,7 +1239,7 @@ impl Merge {
                         }
                         None => (new.take()?, None),
                     };
-                    Ok(Done::Merged(Merged { groups, heaps, _texts: texts }))
+                    Ok(Done::Merged(Merged { groups, heaps, texts }))
                 })();
                 if result.is_ok() {
                     driver.merger = Some(merger);
@@ -1194,6 +1256,18 @@ impl Merge {
 }
 
 impl Grouped {
+    #[inline(always)]
+    fn partition(&self, index: usize) -> Option<&Merged> {
+        // SAFETY: no call that reads a partition overlaps with the one that frees it.
+        self.partitions
+            .get(index)
+            .map(|merged| unsafe { &*merged.get() })
+    }
+
+    fn partitions(&self) -> impl Iterator<Item = &Merged> {
+        (0..self.partitions.len()).filter_map(|index| self.partition(index))
+    }
+
     /// Merges the groups of all drivers, which are few or nearly all of one driver, into the
     /// table of the one that has the most.
     fn merge_tables(&mut self, spec: &GroupSpec) -> KernelResult<GroupRun> {
@@ -1282,7 +1356,7 @@ impl Grouped {
     /// The bytes that the texts of the aggregation `at` take in all groups.
     fn text_bytes(&self, at: usize) -> i64 {
         let sources = self.sources.iter().map(|source| &source.collected.heaps);
-        let merged = self.partitions.iter().map(|merged| &merged.heaps);
+        let merged = self.partitions().map(|merged| &merged.heaps);
         let heaps = sources.chain(merged).filter_map(|heaps| heaps.get(at));
         heaps
             .map(|heap| heap.text_bytes)
@@ -1324,6 +1398,10 @@ impl Grouped {
             }
             round.push(Task::Merge { tables, buffers })?;
         }
+        for source in self.sources.iter_mut() {
+            source.collected.rows = None;
+            source.collected.merged = AcVec::new_in(self.partitions.allocator().clone());
+        }
         Ok(())
     }
 
@@ -1331,11 +1409,7 @@ impl Grouped {
     fn plan_states(&mut self, round: &mut Round<Task, Done>) -> KernelResult<()> {
         let sources = self.sources.iter();
         let heaps = sources.flat_map(|source| source.collected.heaps.iter());
-        let heaps = heaps.chain(
-            self.partitions
-                .iter()
-                .flat_map(|merged| merged.heaps.iter()),
-        );
+        let heaps = heaps.chain(self.partitions().flat_map(|merged| merged.heaps.iter()));
         for waiting in heaps.filter_map(|heap| heap.waiting.as_ref()) {
             for &merge in waiting.iter() {
                 // SAFETY: the heap has the merge, and no task of the last round runs.

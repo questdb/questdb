@@ -744,6 +744,22 @@ impl OrderBy {
         self.sort.read(from, to)
     }
 
+    /// Writes the locators of as many rows of the order as `to` has place for, from row `from` on.
+    pub fn read_locators(&self, from: usize, to: &mut [u64]) -> KernelResult<()> {
+        self.references(from, to)?;
+        if matches!(self.naming, Naming::Locator(_)) {
+            return Ok(());
+        }
+        let offset = self.shape.locator_offset();
+        let offset = offset.ok_or_else(|| KernelError::invalid("rows without a locator"))?;
+        self.places.find(to)?;
+        for to in to {
+            // SAFETY: it is the address of a stored row, which has its locator there.
+            *to = unsafe { ((*to + offset as u64) as *const u64).read_unaligned() };
+        }
+        Ok(())
+    }
+
     /// Writes the rows `from..from + rows` of the order, at most [`BATCH_ROWS`], to `batch`: the
     /// columns, and then the locator if they have one. The dictionaries of its SYMBOL columns stay
     /// unknown.

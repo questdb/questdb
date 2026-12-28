@@ -82,10 +82,12 @@ public final class NativeGroups {
     private static final MethodHandle FAILURE = NativeCalls.bindGetter("qdb_group_failure", JAVA_LONG);
     private static final MethodHandle FETCH = NativeCalls.bind("qdb_group_reader_fetch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FINISH = NativeCalls.bind("qdb_group_finish", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle FREE_PART = NativeCalls.bind("qdb_group_free_part", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle MERGE = NativeCalls.bind("qdb_group_merge", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT = NativeCalls.bind("qdb_group_reader_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT_ROUND = NativeCalls.bind("qdb_group_next_round", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle PARTS = NativeCalls.bindGetter("qdb_group_parts", JAVA_LONG);
+    private static final MethodHandle PART_BYTES = NativeCalls.bind("qdb_group_part_bytes", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle PUSH = NativeCalls.bind("qdb_group_push", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW = NativeCalls.bind("qdb_group_renew", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
     private static final MethodHandle RENEW_DRIVER = NativeCalls.bind("qdb_group_renew_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -229,6 +231,18 @@ public final class NativeGroups {
         }
     }
 
+    /**
+     * Frees part {@code part} of the groups, which nobody reads any longer, before the grouping ends. Threads may free
+     * different parts at once, and others read any other part. The parts of groups that lie in a single table stay.
+     */
+    public static void freePart(long grouping, int part) {
+        try {
+            NativeCalls.check((long) FREE_PART.invokeExact(grouping, (long) part));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
     /** Runs a task of the round to its end, on any thread, with a driver that no other thread uses. */
     public static void merge(long grouping, long driver, long task) {
         try {
@@ -254,6 +268,17 @@ public final class NativeGroups {
     public static int nextRound(long grouping) {
         try {
             return (int) NativeCalls.check((long) NEXT_ROUND.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * The bytes that {@link #freePart} frees for all parts, once the groups are complete.
+     */
+    public static long partBytes(long grouping) {
+        try {
+            return NativeCalls.check((long) PART_BYTES.invokeExact(grouping));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

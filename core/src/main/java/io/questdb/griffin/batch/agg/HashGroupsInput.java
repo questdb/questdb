@@ -125,6 +125,8 @@ final class HashGroupsInput extends ResultInput implements RowRetention {
      * The source of one driver, which hands on the groups of the part it claimed last.
      */
     private final class Reader extends ResultInput.Reader {
+        // no batch refers to the memory of the groups
+        private final boolean hasCopies;
         private final HashGroupsReader reader;
         private boolean isOfRetained;
         // the groups of the part that the batches before the next one had
@@ -133,6 +135,7 @@ final class HashGroupsInput extends ResultInput implements RowRetention {
         private Reader(boolean isKept) {
             super(groups.getSpec().getMetadata().getColumnCount());
             this.reader = new HashGroupsReader(groups, isKept);
+            this.hasCopies = !groups.getSpec().hasVarSizeColumns();
         }
 
         @Override
@@ -166,6 +169,9 @@ final class HashGroupsInput extends ResultInput implements RowRetention {
             if (retained != null) {
                 output.setRowIds(Rows.toRowID(getPart() + 1, rowLo), -1).mapIdentity(0);
                 rowLo += output.getRowCount();
+            } else if (!hasMore && hasCopies) {
+                // no one reads the part again
+                groups.freePart(getPart());
             }
             return hasMore;
         }

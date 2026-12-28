@@ -43,6 +43,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.Rows;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -52,12 +53,16 @@ import org.jetbrains.annotations.Nullable;
  * the groups that the consumer emits alone.
  */
 final class RetainedGroups implements RetainedRows {
+    // A single thread can free fewer bytes before the drivers wake up for it: a megabyte takes 0.1 ms.
+    private static final long MIN_FREED_BYTES = 4 << 20;
     // the column of the groups that each published column reads
     private final IntList columns;
     private final @Nullable IntHashSet earlyColumns;
     private final ObjList<Fetch> fetches = new ObjList<>();
     private final HashGroups groups;
     private final SymbolTableSource input;
+    // those with a group that the consumer publishes, once it told
+    private final IntHashSet keptParts = new IntHashSet();
     // the columns of the groups that the fetches of the execution read, but for those that the consumer copies
     private final IntHashSet located = new IntHashSet();
     private final RowRetention.Publishing publishing;
@@ -95,8 +100,21 @@ final class RetainedGroups implements RetainedRows {
     }
 
     @Override
+    public void free(int task) {
+        if (!keptParts.contains(task)) {
+            groups.freePart(task);
+        }
+    }
+
+    @Override
     public @Nullable IntHashSet getEarlyColumns() {
         return earlyColumns;
+    }
+
+    @Override
+    public int getFreeTaskCount() {
+        keptParts.clear();
+        return groups.getPartBytes() >= MIN_FREED_BYTES ? groups.getPartCount() : 0;
     }
 
     /**
@@ -111,6 +129,14 @@ final class RetainedGroups implements RetainedRows {
     @Override
     public boolean isRepublishCheap() {
         return true;
+    }
+
+    @Override
+    public boolean keep(long locator) {
+        final int part = Rows.toPartitionIndex(locator);
+        assert part >= 0 && part < groups.getPartCount();
+        keptParts.add(part);
+        return keptParts.size() < groups.getPartCount();
     }
 
     @Override
@@ -146,6 +172,7 @@ final class RetainedGroups implements RetainedRows {
     public @Nullable Throwable release(@Nullable Throwable failure) {
         isOpen = false;
         tracker = null;
+        keptParts.clear();
         for (int i = 0, n = fetches.size(); i < n; i++) {
             failure = fetches.getQuick(i).release(failure);
         }

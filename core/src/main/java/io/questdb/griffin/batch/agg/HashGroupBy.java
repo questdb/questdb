@@ -47,6 +47,8 @@ import org.jetbrains.annotations.Nullable;
  */
 final class HashGroupBy implements BatchOperator {
     private final HashGroups groups;
+    // no batch refers to the memory of the groups
+    private final boolean hasCopies;
     private final HashGroupsReader reader;
     private final @Nullable DriverSegment segment;
     private final GroupSpec spec;
@@ -64,6 +66,7 @@ final class HashGroupBy implements BatchOperator {
         this.groups = groups;
         this.segment = segment;
         this.spec = groups.getSpec();
+        this.hasCopies = !spec.hasVarSizeColumns();
         this.reader = new HashGroupsReader(groups);
     }
 
@@ -124,8 +127,13 @@ final class HashGroupBy implements BatchOperator {
             output.setRowCount(0);
             return Progress.FINISHED;
         }
-        if (!reader.next(output) && ++part < partCount) {
-            reader.begin(part);
+        if (!reader.next(output)) {
+            if (hasCopies) {
+                groups.freePart(part);
+            }
+            if (++part < partCount) {
+                reader.begin(part);
+            }
         }
         return part < partCount ? Progress.HAVE_MORE_OUTPUT : Progress.FINISHED;
     }

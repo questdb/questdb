@@ -513,6 +513,18 @@ public final class GroupSpec {
     }
 
     /**
+     * Whether a column of the groups has values of a varying size, which a batch may leave where the groups have them.
+     */
+    boolean hasVarSizeColumns() {
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (ColumnType.isVarSize(metadata.getColumnType(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether a stream GROUP BY reversed a forward scan of its input, so rows arrive from the last of their table to
      * the first and row order within each group must be inverted back, see {@link AggregatePlan#isStreamInputReversed()}.
      */

@@ -90,6 +90,7 @@ public final class NativeOrderBy {
     private static final MethodHandle PUSH = NativeCalls.bind("qdb_order_by_push", JAVA_LONG,
             JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle READ = NativeCalls.bind("qdb_order_by_read", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle READ_LOCATORS = NativeCalls.bind("qdb_order_by_read_locators", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW = NativeCalls.bind("qdb_order_by_renew", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle ROWS = NativeCalls.bindGetter("qdb_order_by_rows", JAVA_LONG);
     private static final MethodHandle SIZE_OF_DESC = NativeCalls.bindGetter("qdb_order_by_desc_size");
@@ -222,6 +223,17 @@ public final class NativeOrderBy {
     public static void read(long orderBy, long from, int rowCount, long batch) {
         try {
             NativeCalls.check((long) READ.invokeExact(orderBy, from, (long) rowCount, batch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Writes the locators of {@code count} rows, from row {@code from} of the order on, to the longs at {@code to}.
+     */
+    public static void readLocators(long orderBy, long from, int count, long to) {
+        try {
+            NativeCalls.check((long) READ_LOCATORS.invokeExact(orderBy, from, (long) count, to));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

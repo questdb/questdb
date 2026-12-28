@@ -392,6 +392,25 @@ pub extern "C" fn qdb_group_parts(grouping: *const Held<Grouping>) -> i64 {
     call(CONTEXT, run)
 }
 
+/// See [`Grouping::part_bytes`].
+#[no_mangle]
+pub extern "C" fn qdb_group_part_bytes(grouping: *const Held<Grouping>) -> i64 {
+    // SAFETY: Java passes a live grouping.
+    let run = || unsafe { live(grouping, "grouping") }.and_then(|it| it.value.part_bytes());
+    read(CONTEXT, run)
+}
+
+/// See [`Grouping::free_part`].
+#[no_mangle]
+pub extern "C" fn qdb_group_free_part(grouping: *const Held<Grouping>, part: i64) -> i64 {
+    // SAFETY: Java passes a live grouping, and a part whose groups no one reads any longer.
+    let run = || unsafe {
+        let grouping = &live(grouping, "grouping")?.value;
+        grouping.free_part(size(part, "part")?)
+    };
+    call(CONTEXT, run)
+}
+
 /// See [`Grouping::text_bytes`].
 #[no_mangle]
 pub extern "C" fn qdb_group_text_bytes(grouping: *const Held<Grouping>, index: i64) -> i64 {
