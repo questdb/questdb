@@ -189,6 +189,11 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     private static final AtomicReference<Runnable> onViewReaderOpened = new AtomicReference<>();
     // The failure that the next engine.getReader() of a view throws, or null, see SealedZoneEngine.
     private static final AtomicReference<Supplier<CairoException>> viewReaderFailure = new AtomicReference<>();
+    // Exclusive upper bound in view timestamp units returned by SealedZoneEngine.getMatViewDroppedPartitionCutoff(),
+    // or Long.MIN_VALUE when disabled.
+    private static volatile long droppedPartitionCutoff = Long.MIN_VALUE;
+    // View name for which SealedZoneEngine reports droppedPartitionCutoff, or null when disabled.
+    private static volatile String droppedPartitionCutoffView;
     // How many read-only flags of partitions the callers of engine.getReader() for a view read from the reader, or -1 while
     // no test counts them, see FlagCountingReader.
     private static final AtomicInteger viewReaderFlagReads = new AtomicInteger(-1);
@@ -224,6 +229,8 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         onViewReaderOpened.set(null);
         viewReaderFailure.set(null);
         viewReaderFlagReads.set(-1);
+        droppedPartitionCutoff = Long.MIN_VALUE;
+        droppedPartitionCutoffView = null;
         super.setUp();
         // wal_transactions() reports the timestamp range and the row count of a transaction only from the chunked
         // sequencer log
@@ -238,6 +245,81 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         } finally {
             LogFactory.disableGuaranteedLogging(TableWriter.class);
         }
+    }
+
+    @Test
+    public void testDroppedPartitionCutoffSkipsMissingPartitionsOnIncrementalRefresh() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW hourly AS (SELECT ts, sum(price) AS sum_p FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW daily WITH BASE hourly AS (SELECT ts, sum(sum_p) AS sum_p FROM hourly SAMPLE BY 1d) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 100.0, '2024-01-01T08:00:00'),
+                    ('a', 90.0,  '2024-01-01T12:00:00'),
+                    ('a', 10.0,  '2024-01-02T08:00:00'),
+                    ('a', 20.0,  '2024-01-02T12:00:00'),
+                    ('a', 5.0,   '2024-01-03T00:00:00'),
+                    ('a', 6.0,   '2024-01-04T00:00:00')
+                    """);
+            drainWalAndMatViewQueues();
+            drainWalAndMatViewQueues();
+
+            // Drop 2024-01-02 (leaving 2024-01-01 existing and 2024-01-02 missing) and set cutoff at 2024-01-03.
+            execute("ALTER MATERIALIZED VIEW hourly DROP PARTITION LIST '2024-01-02'");
+            drainWalQueue();
+            droppedPartitionCutoffView = "hourly";
+            droppedPartitionCutoff = timestampType.getDriver().parseFloorLiteral("2024-01-03T00:00:00.000000Z");
+
+            // Late row for existing 2024-01-01 updates hourly and daily; late row for missing 2024-01-02 is skipped
+            // on incremental refresh so daily keeps its original 2024-01-02 total (30.0).
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0,  '2024-01-01T12:30:00'),
+                    ('a', 99.0, '2024-01-02T23:50:00')
+                    """);
+            drainWalAndMatViewQueues();
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT name FROM table_partitions('hourly')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            name
+                            2024-01-01
+                            2024-01-03
+                            2024-01-04
+                            """);
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? "000Z" : "Z";
+            assertQuery("daily")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tsum_p
+                            2024-01-01T00:00:00.000000%s\t191.0
+                            2024-01-02T00:00:00.000000%s\t30.0
+                            2024-01-03T00:00:00.000000%s\t5.0
+                            2024-01-04T00:00:00.000000%s\t6.0
+                            """.formatted(tsSuffix, tsSuffix, tsSuffix, tsSuffix));
+
+            // Explicit RANGE refresh still repairs the dropped day whole from base.
+            execute("REFRESH MATERIALIZED VIEW hourly RANGE FROM '2024-01-02' TO '2024-01-03'");
+            drainWalAndMatViewQueues();
+            drainWalAndMatViewQueues();
+            assertQuery("daily")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tsum_p
+                            2024-01-01T00:00:00.000000%s\t191.0
+                            2024-01-02T00:00:00.000000%s\t129.0
+                            2024-01-03T00:00:00.000000%s\t5.0
+                            2024-01-04T00:00:00.000000%s\t6.0
+                            """.formatted(tsSuffix, tsSuffix, tsSuffix, tsSuffix));
+        });
     }
 
     @Test
@@ -7958,6 +8040,15 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             super(configuration);
         }
 
+        @Override
+        public long getMatViewDroppedPartitionCutoff(
+                @NotNull TableToken viewToken,
+                @NotNull TxReader viewTxReader,
+                @NotNull TimestampDriver viewDriver
+        ) {
+            return viewToken.getTableName().equals(droppedPartitionCutoffView) ? droppedPartitionCutoff : Long.MIN_VALUE;
+        }
+
         // The refresh job and the backfill check open the view's reader through this overload to read its read-only
         // partitions, and the reader of the view's base table. SQL queries take another one.
         @Override
@@ -7985,6 +8076,10 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         @Override
         public WalTxnTypeHandler getWalTxnTypeHandler() {
             return MatViewSealedZoneTest::applyPartitionEvent;
+        }
+        @Override
+        public boolean hasMatViewPartitionDropPolicy(@NotNull TableToken viewToken) {
+            return viewToken.getTableName().equals(droppedPartitionCutoffView) && droppedPartitionCutoff != Long.MIN_VALUE;
         }
     }
 

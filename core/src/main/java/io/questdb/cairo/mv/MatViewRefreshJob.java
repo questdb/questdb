@@ -1497,6 +1497,152 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
     }
 
+    private static void addClippedPartitionRange(
+            SampleByIntervalIterator bucketIterator,
+            long iteratorMinTs,
+            long maxTs,
+            long partitionLo,
+            long partitionHi,
+            LongList target
+    ) {
+        if (partitionLo > maxTs || partitionHi <= iteratorMinTs) {
+            return;
+        }
+        // An edge outside the iterator's range, where bucketCeil() does not apply, lies past the range the
+        // working intervals can reach.
+        final long clippedLo = partitionLo <= iteratorMinTs ? Long.MIN_VALUE : bucketIterator.bucketCeil(partitionLo - 1);
+        final long clippedHi;
+        if (partitionHi > maxTs) {
+            clippedHi = Long.MAX_VALUE;
+        } else if (bucketIterator.isBucketCeilExact(partitionHi - 1)) {
+            clippedHi = bucketIterator.bucketCeil(partitionHi - 1) - 1;
+        } else {
+            // The iterator merges the bucket that holds the partition's last timestamp with the next one, which
+            // starts in the partition after, around a clock shift. The range ends before the merged pair, so
+            // that the refresh recomputes both; for read-only partitions, the apply skips the row of the first.
+            clippedHi = bucketIterator.bucketFloor(partitionHi) - 1;
+        }
+        if (clippedLo > clippedHi || clippedLo > maxTs) {
+            // no bucket of the range starts in the partition
+            return;
+        }
+        // The ranges come out sorted, and those of contiguous partitions touch without overlapping, which
+        // the subtraction below accepts.
+        target.add(clippedLo, clippedHi);
+    }
+
+    /**
+     * Removes from the refresh's working intervals the base table ranges whose buckets sit in missing logical
+     * partitions past an external retention policy's drop boundary (see
+     * {@link CairoEngine#getMatViewDroppedPartitionCutoff}). Without this, a late base row would recreate a
+     * dropped view partition with a single bucket, causing coarser views over this view to overwrite a whole
+     * bucket of their own. Explicit user RANGE refreshes and FULL refreshes do not call this method so they can
+     * still repair dropped partitions while the base table retains the rows.
+     */
+    private @Nullable LongList clipDroppedPartitions(
+            @NotNull MatViewDefinition viewDefinition,
+            int viewTimestampType,
+            @NotNull TimestampDriver driver,
+            @Nullable LongList workingIntervals,
+            long minTs,
+            long maxTs
+    ) {
+        final TableToken viewToken = viewDefinition.getMatViewToken();
+        if (!engine.hasMatViewPartitionDropPolicy(viewToken)) {
+            return null;
+        }
+        final SampleByIntervalIterator bucketIterator = intervalIterator(
+                driver,
+                viewDefinition.getTimestampSampler(),
+                viewDefinition.getTzRules(),
+                viewDefinition.getFixedOffset(),
+                viewDefinition.getSamplingIntervalUnit(),
+                null,
+                minTs,
+                maxTs,
+                1,
+                refreshContext.stepPerInterval
+        );
+        final long iteratorMinTs = bucketIterator.getMinTimestamp();
+        sealedIntervals.clear();
+        try (TableReader viewReader = engine.getReader(viewToken)) {
+            final TxReader txFile = viewReader.getTxFile();
+            final int n = txFile.getPartitionCount();
+            if (n == 0) {
+                return null;
+            }
+            final TimestampDriver viewDriver = ColumnType.getTimestampDriver(viewTimestampType);
+            final long cutoffViewUnits = engine.getMatViewDroppedPartitionCutoff(viewToken, txFile, viewDriver);
+            if (cutoffViewUnits == Long.MIN_VALUE) {
+                return null;
+            }
+            final long cutoffBaseUnits = driver.from(cutoffViewUnits, viewTimestampType);
+            if (iteratorMinTs >= cutoffBaseUnits) {
+                return null;
+            }
+            final TimestampDriver.TimestampCeilMethod viewPartitionCeilMethod = viewDriver.getPartitionCeilMethod(viewReader.getPartitionedBy());
+            // A view is a WAL table, which is always partitioned by time.
+            assert viewPartitionCeilMethod != null;
+            final long iteratorMinTsView = viewDriver.from(iteratorMinTs, driver.getTimestampType());
+            final int firstIndex = Math.max(0, viewReader.getPartitionIndexByTimestamp(iteratorMinTsView));
+            long gapLoView = Long.MIN_VALUE;
+            for (int i = firstIndex; i < n; i++) {
+                // Treat a read-only partition below the drop cutoff as non-existent too: if a policy DROP PARTITION
+                // is queued in the view's WAL, incremental refresh must not write a single bucket behind it.
+                if (txFile.isPartitionReadOnly(i)) {
+                    continue;
+                }
+                final long logicalLo = txFile.getPartitionFloor(txFile.getPartitionTimestampByIndex(i));
+                if (logicalLo >= cutoffViewUnits) {
+                    break;
+                }
+                final long logicalHi = viewPartitionCeilMethod.ceil(logicalLo);
+                if (logicalHi <= iteratorMinTsView) {
+                    gapLoView = logicalHi;
+                    continue;
+                }
+                if (logicalLo > gapLoView) {
+                    final long gapLoBase = gapLoView == Long.MIN_VALUE ? Long.MIN_VALUE : driver.from(gapLoView, viewTimestampType);
+                    final long gapHiBase = driver.from(logicalLo, viewTimestampType);
+                    addClippedPartitionRange(bucketIterator, iteratorMinTs, maxTs, gapLoBase, gapHiBase, sealedIntervals);
+                }
+                if (logicalHi > gapLoView) {
+                    gapLoView = logicalHi;
+                }
+            }
+            if (gapLoView < cutoffViewUnits) {
+                final long gapLoBase = gapLoView == Long.MIN_VALUE ? Long.MIN_VALUE : driver.from(gapLoView, viewTimestampType);
+                addClippedPartitionRange(bucketIterator, iteratorMinTs, maxTs, gapLoBase, cutoffBaseUnits, sealedIntervals);
+            }
+        } catch (EntryUnavailableException e) {
+            LOG.info().$("materialized view reader is busy, refresh does not leave out policy-dropped partitions [view=").$(viewToken)
+                    .$(", reason=").$safe(e.getReason())
+                    .I$();
+            return null;
+        }
+        final int clippedSize = sealedIntervals.size();
+        if (clippedSize == 0) {
+            return null;
+        }
+
+        LOG.info().$("materialized view refresh skips policy-dropped partitions [view=").$(viewToken)
+                .$(", ranges=").$(clippedSize / 2)
+                .$(", from=").$ts(driver, Math.max(sealedIntervals.getQuick(0), minTs))
+                .$(", to=").$ts(driver, Math.min(sealedIntervals.getQuick(clippedSize - 1), maxTs))
+                .I$();
+        LongList intervals = workingIntervals;
+        if (intervals == null) {
+            // clusteredIntervals is free, since only the branch that leaves the working intervals non-null fills it.
+            clusteredIntervals.clear();
+            clusteredIntervals.add(minTs, maxTs);
+            intervals = clusteredIntervals;
+        }
+        final int dividerIndex = intervals.size();
+        intervals.addAll(sealedIntervals);
+        IntervalUtils.subtract(intervals, dividerIndex);
+        return intervals;
+    }
+
     /**
      * Removes from the refresh's working intervals the base table ranges whose buckets sit in the view's read-only
      * partitions, the sealed zone. A storage policy seals view partitions that are final: the WAL apply skips the
@@ -1611,32 +1757,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 if (partitionLo > maxTs) {
                     break;
                 }
-                // The iterator's first bucket starts at iteratorMinTs. When the partition ends at or before it, no
-                // bucket the refresh recomputes starts in the partition.
-                if (partitionHi <= iteratorMinTs) {
-                    continue;
-                }
-                // An edge outside the iterator's range, where bucketCeil() does not apply, lies past the range the
-                // working intervals can reach.
-                final long sealedLo = partitionLo <= iteratorMinTs ? Long.MIN_VALUE : bucketIterator.bucketCeil(partitionLo - 1);
-                final long sealedHi;
-                if (partitionHi > maxTs) {
-                    sealedHi = Long.MAX_VALUE;
-                } else if (bucketIterator.isBucketCeilExact(partitionHi - 1)) {
-                    sealedHi = bucketIterator.bucketCeil(partitionHi - 1) - 1;
-                } else {
-                    // The iterator merges the bucket that holds the partition's last timestamp with the next one, which
-                    // starts in the partition after, around a clock shift. The range ends before the merged pair, so
-                    // that the refresh recomputes both; the apply skips the row of the first.
-                    sealedHi = bucketIterator.bucketFloor(partitionHi) - 1;
-                }
-                if (sealedLo > sealedHi || sealedLo > maxTs) {
-                    // no bucket of the range starts in the partition
-                    continue;
-                }
-                // The ranges come out sorted, and those of contiguous partitions touch without overlapping, which
-                // the subtraction below accepts.
-                sealedIntervals.add(sealedLo, sealedHi);
+                addClippedPartitionRange(bucketIterator, iteratorMinTs, maxTs, partitionLo, partitionHi, sealedIntervals);
             }
             if (sealedIntervals.size() > 0 && isPartitionDropPossible(viewToken, viewReader.getSeqTxn())) {
                 return null;
@@ -2374,6 +2495,31 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                 .$(", to=").$ts(driver, rangeTo)
                                 .I$();
                     }
+                    minTs = Long.MAX_VALUE;
+                    maxTs = Long.MIN_VALUE;
+                }
+            }
+        }
+
+        // Policy-dropped partition clip. Incremental and period refreshes leave out buckets that start in
+        // missing partitions past an external retention policy's drop boundary, so a late base row does not
+        // recreate a dropped partition with a partial set of buckets. Explicit user RANGE and FULL refreshes
+        // skip this clip so they can still rebuild dropped partitions while the base table retains the rows.
+        if ((incrementalRefresh || (rangeRefresh && rangeFrom == Numbers.LONG_NULL)) && !isFirstBuild && minTs <= maxTs) {
+            final LongList clippedIntervals = clipDroppedPartitions(
+                    viewDefinition,
+                    walWriter.getMetadata().getTimestampType(),
+                    driver,
+                    refreshIntervals,
+                    minTs,
+                    maxTs
+            );
+            if (clippedIntervals != null) {
+                refreshIntervals = clippedIntervals;
+                if (refreshIntervals.size() > 0) {
+                    minTs = refreshIntervals.getQuick(0);
+                    maxTs = refreshIntervals.getQuick(refreshIntervals.size() - 1);
+                } else {
                     minTs = Long.MAX_VALUE;
                     maxTs = Long.MIN_VALUE;
                 }

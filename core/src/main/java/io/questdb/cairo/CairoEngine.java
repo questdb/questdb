@@ -2647,6 +2647,20 @@ public class CairoEngine implements Closeable, WriterSource {
         return localDurabilityPolicyVersion.get();
     }
 
+    /**
+     * Returns the exclusive upper bound, in the view's timestamp units, of logical partitions that an external
+     * retention policy drops from the materialized view, or {@link Long#MIN_VALUE} when no such policy applies.
+     * Incremental and period refreshes leave out buckets that start in a missing partition below this bound so
+     * a late base row does not recreate a dropped partition with a partial set of buckets.
+     */
+    public long getMatViewDroppedPartitionCutoff(
+            @NotNull TableToken viewToken,
+            @NotNull TxReader viewTxReader,
+            @NotNull TimestampDriver viewDriver
+    ) {
+        return Long.MIN_VALUE;
+    }
+
     public @NotNull MatViewStateStore getMatViewStateStore() {
         return matViewStateStore;
     }
@@ -3299,6 +3313,14 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             }
         }
+    }
+
+    /**
+     * Whether an external retention policy drops partitions of the materialized view. A fast check that lets a
+     * refresh avoid opening the view reader when no drop policy applies.
+     */
+    public boolean hasMatViewPartitionDropPolicy(@NotNull TableToken viewToken) {
+        return false;
     }
 
     /**
