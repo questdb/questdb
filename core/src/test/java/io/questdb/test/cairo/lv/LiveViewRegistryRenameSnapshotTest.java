@@ -70,7 +70,8 @@ public class LiveViewRegistryRenameSnapshotTest {
         final TestInstance first = new TestInstance(definitionOf("lv_throw_1", "base_a"), tokenOf("lv_throw_1", 101), null);
         final TestInstance second = new TestInstance(definitionOf("lv_throw_2", "base_b"), tokenOf("lv_throw_2", 102), null);
         first.throwOnDiscard = true;
-        first.throwOnClose = true;
+        first.throwNonErrorOnClose = true;
+        second.throwOnClose = true;
         registry.registerView(first);
         registry.registerView(second);
 
@@ -88,6 +89,8 @@ public class LiveViewRegistryRenameSnapshotTest {
             Assert.fail("expected CairoError from clear()");
         } catch (CairoError expected) {
             Assert.assertTrue(expected.getMessage().contains("injected close failure"));
+            Assert.assertEquals("earlier non-Error failure must be attached as suppressed", 1, expected.getSuppressed().length);
+            Assert.assertTrue(expected.getSuppressed()[0].getMessage().contains("injected non-error close failure"));
         }
         Assert.assertTrue("first view close must have run", first.hasBeenClosed());
         Assert.assertTrue("second view close must still run after first throws", second.hasBeenClosed());
@@ -641,6 +644,7 @@ public class LiveViewRegistryRenameSnapshotTest {
         private volatile boolean hasBeenClosed;
         private volatile boolean hasBeenDiscarded;
         private volatile boolean hasHookFired;
+        private volatile boolean throwNonErrorOnClose;
         private volatile boolean throwOnClose;
         private volatile boolean throwOnDiscard;
 
@@ -660,6 +664,9 @@ public class LiveViewRegistryRenameSnapshotTest {
             // refresh state, and what the test needs to observe is only whether clear() reached
             // this instance at all.
             hasBeenClosed = true;
+            if (throwNonErrorOnClose) {
+                throw new RuntimeException("injected non-error close failure");
+            }
             if (throwOnClose) {
                 throw new CairoError("injected close failure");
             }

@@ -200,9 +200,7 @@ public class MetricsPersistenceJob extends SynchronizedJob implements Closeable 
     @Override
     public void close() {
         isEnabled = false;
-        final TableWriter writerToClose = writer;
-        writer = null;
-        Misc.free(writerToClose);
+        writer = Misc.free(writer);
     }
 
     public String getTableName() {

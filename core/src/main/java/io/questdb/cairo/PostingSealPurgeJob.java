@@ -184,10 +184,19 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             Unsafe.free(longBuf, Long.BYTES, MemoryTag.NATIVE_SQL_COMPILER);
             longBuf = 0L;
         }
-        this.writer = Misc.free(writer);
-        this.sqlExecutionContext = Misc.free(sqlExecutionContext);
-        this.operator = Misc.free(operator);
-        this.taskPool = Misc.free(taskPool);
+        final TableWriter writer = this.writer;
+        final SqlExecutionContextImpl sqlExecutionContext = this.sqlExecutionContext;
+        final PostingSealPurgeOperator operator = this.operator;
+        final WeakMutableObjectPool<RetryEntry> taskPool = this.taskPool;
+        this.writer = null;
+        this.sqlExecutionContext = null;
+        this.operator = null;
+        this.taskPool = null;
+        Throwable failure = Misc.freeBestEffort(null, writer);
+        failure = Misc.freeBestEffort(failure, sqlExecutionContext);
+        failure = Misc.freeBestEffort(failure, operator);
+        failure = Misc.freeBestEffort(failure, taskPool);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @TestOnly

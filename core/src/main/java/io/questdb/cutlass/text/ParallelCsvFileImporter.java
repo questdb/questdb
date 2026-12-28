@@ -340,57 +340,62 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
     @Override
     public void clear() {
-        writer = Misc.free(writer);
-        metadata = null;
-        importId = -1;
-        Misc.clear(chunkStats);
-        Misc.clear(indexChunkStats);
-        Misc.clear(partitionKeysAndSizes);
-        Misc.clear(partitionNameSink);
-        Misc.clear(taskDistribution);
-        Misc.clear(utf16Sink);
-        Misc.clear(utf8Sink);
-        Misc.clear(typeManager);
-        Misc.clear(symbolCapacities);
-        Misc.clear(textMetadataDetector);
-        Misc.clear(otherToTimestampAdapterPool);
-        Misc.clear(partitions);
-        linesIndexed = 0;
-        rowsHandled = 0;
-        rowsImported = 0;
-        errors = 0;
-        phaseErrors = 0;
-        inputFileName = null;
-        tableName = null;
-        tableToken = null;
-        timestampColumn = null;
-        timestampIndex = -1;
-        partitionBy = -1;
-        columnDelimiter = -1;
-        timestampAdapter = null;
-        forceHeader = false;
-        status = CopyImportTask.STATUS_STARTED;
-        phase = CopyImportTask.PHASE_SETUP;
-        fatalError = null;
-        errorMessage = null;
-        targetTableStatus = -1;
-        targetTableCreated = false;
-        isTableNameLocked = false;
-        atomicity = Atomicity.SKIP_COL;
-        taskCount = -1;
-        createdWorkDir = false;
+        try {
+            closeWriter();
+        } finally {
+            importId = -1;
+            Misc.clear(chunkStats);
+            Misc.clear(indexChunkStats);
+            Misc.clear(partitionKeysAndSizes);
+            Misc.clear(partitionNameSink);
+            Misc.clear(taskDistribution);
+            Misc.clear(utf16Sink);
+            Misc.clear(utf8Sink);
+            Misc.clear(typeManager);
+            Misc.clear(symbolCapacities);
+            Misc.clear(textMetadataDetector);
+            Misc.clear(otherToTimestampAdapterPool);
+            Misc.clear(partitions);
+            linesIndexed = 0;
+            rowsHandled = 0;
+            rowsImported = 0;
+            errors = 0;
+            phaseErrors = 0;
+            inputFileName = null;
+            tableName = null;
+            tableToken = null;
+            timestampColumn = null;
+            timestampIndex = -1;
+            partitionBy = -1;
+            columnDelimiter = -1;
+            timestampAdapter = null;
+            forceHeader = false;
+            status = CopyImportTask.STATUS_STARTED;
+            phase = CopyImportTask.PHASE_SETUP;
+            fatalError = null;
+            errorMessage = null;
+            targetTableStatus = -1;
+            targetTableCreated = false;
+            isTableNameLocked = false;
+            atomicity = Atomicity.SKIP_COL;
+            taskCount = -1;
+            createdWorkDir = false;
+        }
     }
 
     @Override
     public void close() {
-        clear();
-        Misc.free(this.inputFilePath);
-        Misc.free(this.tmpPath);
-        Misc.free(utf16Sink);
-        Misc.free(this.utf8Sink);
-        Misc.free(this.textMetadataDetector);
-        Misc.free(this.textDelimiterScanner);
-        Misc.free(this.localImportJob);
+        try {
+            clear();
+        } finally {
+            Misc.free(this.inputFilePath);
+            Misc.free(this.tmpPath);
+            Misc.free(utf16Sink);
+            Misc.free(this.utf8Sink);
+            Misc.free(this.textMetadataDetector);
+            Misc.free(this.textDelimiterScanner);
+            Misc.free(this.localImportJob);
+        }
     }
 
     public void of(

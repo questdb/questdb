@@ -203,8 +203,8 @@ public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
                 } catch (Throwable closeEx) {
                     closeFailure = closeEx;
                 }
-                if (engine.isDataSyncFailureFatal(th)) {
-                    final CairoError fatal = engine.poisonOnDataSyncFailure(th);
+                final CairoError fatal = engine.poisonOnDataSyncFailure(th);
+                if (fatal != null) {
                     if (closeFailure != null) {
                         Misc.foldCleanupFailurePreferringError(fatal, closeFailure);
                     }
@@ -222,6 +222,9 @@ public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
                             .$("could not re-open writer [table=").$(statusTableToken)
                             .$(", error=`").$(e).$('`')
                             .I$();
+                    if (e instanceof Error err) {
+                        throw err;
+                    }
                 }
             }
         }

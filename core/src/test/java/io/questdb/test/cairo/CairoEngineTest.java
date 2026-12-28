@@ -30,11 +30,13 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.DefaultLifecycleManager;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.PostingSealPurgeJob;
 import io.questdb.cairo.TableFlagResolver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -57,6 +59,7 @@ import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
 import io.questdb.mp.Job;
 import io.questdb.mp.SOCountDownLatch;
+import io.questdb.mp.Sequence;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -71,6 +74,8 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
+import io.questdb.tasks.ColumnPurgeTask;
+import io.questdb.tasks.PostingSealPurgeTask;
 import io.questdb.tasks.TelemetryTask;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.wal.ReplicaSkipAnchorTest;
@@ -455,6 +460,88 @@ public class CairoEngineTest extends AbstractCairoTest {
                     engine.getMessageBus().getWalTxnNotificationPubSequence().current() > walNotifyCursorBefore
             );
         });
+    }
+
+    @Test
+    public void testColumnAndPostingSealPurgeJobCloseFreesResourcesWhenWriterCloseThrows() throws Exception {
+        // When ColumnPurgeJob.close() or PostingSealPurgeJob.close() hits fatal msync EIO closing
+        // its TableWriter under SYNC, it must still free its operator, sqlExecutionContext, and
+        // taskPool without leaking native memory.
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failPurgeCloseMsync = new AtomicBoolean();
+        final AtomicBoolean msyncFired = new AtomicBoolean();
+        final FilesFacade customFf = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
+                        && failPurgeCloseMsync.compareAndSet(true, false)) {
+                    msyncFired.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected purge job close msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+        };
+        try {
+            assertMemoryLeak(customFf, () -> {
+                execute("CREATE TABLE t_purge_target (c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                final TableToken targetToken = engine.verifyTableName("t_purge_target");
+
+                // Case 1: ColumnPurgeJob.close() throws CairoError on writer close, still frees operator/context/pool.
+                final ColumnPurgeJob colJob = new ColumnPurgeJob(engine);
+                final Sequence colPubSeq = engine.getMessageBus().getColumnPurgePubSeq();
+                final long colCursor = colPubSeq.next();
+                Assert.assertTrue(colCursor > -1);
+                final ColumnPurgeTask colTask = engine.getMessageBus().getColumnPurgeQueue().get(colCursor);
+                colTask.of(targetToken, "c", targetToken.getTableId(), 0L, ColumnType.INT, (byte) 0, ColumnType.TIMESTAMP_MICRO, PartitionBy.DAY, 1L);
+                colTask.appendColumnInfo(0L, 1_000_000L, -1L);
+                colPubSeq.done(colCursor);
+                Assert.assertTrue(colJob.run(Job.RUNNING_STATUS));
+                Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                        CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before ColumnPurgeJob.close")
+                ));
+                failPurgeCloseMsync.set(true);
+                try {
+                    colJob.close();
+                    Assert.fail("expected CairoError from ColumnPurgeJob.close()");
+                } catch (CairoError expected) {
+                    Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                } finally {
+                    failPurgeCloseMsync.set(false);
+                    engine.resetDurabilityFailure();
+                }
+                Assert.assertTrue("ColumnPurgeJob close msync EIO must have fired", msyncFired.get());
+                Assert.assertEquals(0, engine.getBusyWriterCount());
+
+                // Case 2: PostingSealPurgeJob.close() throws CairoError on writer close, still frees operator/context/pool.
+                msyncFired.set(false);
+                final PostingSealPurgeJob sealJob = new PostingSealPurgeJob(engine);
+                final Sequence sealPubSeq = engine.getMessageBus().getPostingSealPurgePubSeq();
+                final long sealCursor = sealPubSeq.next();
+                Assert.assertTrue(sealCursor > -1);
+                final PostingSealPurgeTask sealTask = engine.getMessageBus().getPostingSealPurgeQueue().get(sealCursor);
+                sealTask.of(targetToken, "c", 0L, 1L, 1_000_000L, -1L, PartitionBy.DAY, ColumnType.TIMESTAMP_MICRO, 0L, 1L);
+                sealPubSeq.done(sealCursor);
+                Assert.assertTrue(sealJob.run(Job.RUNNING_STATUS));
+                Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                        CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before PostingSealPurgeJob.close")
+                ));
+                failPurgeCloseMsync.set(true);
+                try {
+                    sealJob.close();
+                    Assert.fail("expected CairoError from PostingSealPurgeJob.close()");
+                } catch (CairoError expected) {
+                    Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                } finally {
+                    failPurgeCloseMsync.set(false);
+                    engine.resetDurabilityFailure();
+                }
+                Assert.assertTrue("PostingSealPurgeJob close msync EIO must have fired", msyncFired.get());
+                Assert.assertEquals(0, engine.getBusyWriterCount());
+            });
+        } finally {
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        }
     }
 
     @Test

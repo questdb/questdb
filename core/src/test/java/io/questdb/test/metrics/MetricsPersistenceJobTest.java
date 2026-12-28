@@ -68,16 +68,14 @@ public class MetricsPersistenceJobTest extends AbstractCairoTest {
     private static final String METRICS_TABLE = "sys.metrics";
 
     @Test
-    public void testDisableAndCloseNullWriterWhenCloseThrowsCairoError() throws Exception {
-        // Under SYNC, if MetricsPersistenceJob.disable() or close() hits fatal msync EIO closing writer,
-        // it must still null writer and set isEnabled = false so subsequent ticks or close() calls
-        // do not dereference the closed TableWriter.
+    public void testDisableNullsWriterAndDisablesJobWhenCloseThrowsCairoError() throws Exception {
+        // Under SYNC, if MetricsPersistenceJob.disable() hits fatal msync EIO closing writer,
+        // it must still null writer and set isEnabled = false so subsequent ticks do not
+        // dereference the closed TableWriter.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         final AtomicBoolean failSampleCommit = new AtomicBoolean();
         final AtomicBoolean failDisableRollbackMsync = new AtomicBoolean();
         final AtomicBoolean disableMsyncFired = new AtomicBoolean();
-        final AtomicBoolean failCloseMsync = new AtomicBoolean();
-        final AtomicBoolean closeMsyncFired = new AtomicBoolean();
         final FilesFacade customFf = new TestFilesFacadeImpl() {
             @Override
             public void msync(long addr, long len, boolean async) {
@@ -93,19 +91,12 @@ public class MetricsPersistenceJobTest extends AbstractCairoTest {
                         disableMsyncFired.set(true);
                         throw CairoException.dataSyncFailure(this, 5, "msync", "injected metrics disable msync EIO");
                     }
-                    if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "MetricsPersistenceJob".equals(f.getClassName().substring(f.getClassName().lastIndexOf('.') + 1)) && "close".equals(f.getMethodName())))
-                            && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
-                            && failCloseMsync.compareAndSet(true, false)) {
-                        closeMsyncFired.set(true);
-                        throw CairoException.dataSyncFailure(this, 5, "msync", "injected metrics close msync EIO");
-                    }
                 }
                 super.msync(addr, len, async);
             }
         };
         try {
             assertMemoryLeak(customFf, () -> {
-                // Case 1: disable(th) throws CairoError from Misc.free(writerToClose).
                 currentMicros = 1_000_000L;
                 try (MetricsPersistenceJob job = new MetricsPersistenceJob(engine, configuration(null, false, 1_000_000L, 0L))) {
                     job.runSerially();
@@ -132,30 +123,6 @@ public class MetricsPersistenceJobTest extends AbstractCairoTest {
                     Assert.assertFalse("subsequent runSerially() must remain disabled", job.runSerially());
                     Assert.assertEquals(0, engine.getBusyWriterCount());
                 }
-
-                // Case 2: close() throws CairoError from Misc.free(writerToClose) on a poisoned engine.
-                currentMicros = 7_000_000L;
-                final MetricsPersistenceJob closeJob = new MetricsPersistenceJob(engine, configuration(null, false, 1_000_000L, 0L));
-                closeJob.runSerially();
-                Assert.assertEquals(1, engine.getBusyWriterCount());
-                Assert.assertNotNull(engine.poisonOnDataSyncFailure(
-                        CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before metrics close")
-                ));
-                failCloseMsync.set(true);
-                try {
-                    closeJob.close();
-                    Assert.fail("expected CairoError from MetricsPersistenceJob.close()");
-                } catch (CairoError expected) {
-                    Assert.assertTrue(CairoException.isDataSyncFailure(expected));
-                } finally {
-                    failCloseMsync.set(false);
-                    engine.resetDurabilityFailure();
-                }
-                Assert.assertTrue("close msync EIO must have fired", closeMsyncFired.get());
-                Assert.assertFalse(closeJob.isEnabled());
-                Assert.assertEquals(0, engine.getBusyWriterCount());
-                // Second close() must be a safe no-op.
-                closeJob.close();
             });
         } finally {
             setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");

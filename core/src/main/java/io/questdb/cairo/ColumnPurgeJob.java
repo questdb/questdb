@@ -164,10 +164,19 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
 
     @Override
     public void close() {
-        this.writer = Misc.free(writer);
-        this.sqlExecutionContext = Misc.free(sqlExecutionContext);
-        this.columnPurgeOperator = Misc.free(columnPurgeOperator);
-        this.taskPool = Misc.free(taskPool);
+        final TableWriter writer = this.writer;
+        final SqlExecutionContextImpl sqlExecutionContext = this.sqlExecutionContext;
+        final ColumnPurgeOperator columnPurgeOperator = this.columnPurgeOperator;
+        final WeakMutableObjectPool<ColumnPurgeRetryTask> taskPool = this.taskPool;
+        this.writer = null;
+        this.sqlExecutionContext = null;
+        this.columnPurgeOperator = null;
+        this.taskPool = null;
+        Throwable failure = Misc.freeBestEffort(null, writer);
+        failure = Misc.freeBestEffort(failure, sqlExecutionContext);
+        failure = Misc.freeBestEffort(failure, columnPurgeOperator);
+        failure = Misc.freeBestEffort(failure, taskPool);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @TestOnly

@@ -3826,15 +3826,18 @@ public class LiveViewInstance implements QuietCloseable {
         try {
             if (!isClosed) {
                 isClosed = true;
-                discardSuspendedRepair();
-                freeSeedBaseReader();
-                freeCachedRefreshState();
-                // Under the latch, after the last cycle that could have deferred: a
-                // dropped view waits for nothing, and is owed nothing.
-                clearRefreshRetryBackoff();
-                retireRefreshRetryTarget(Long.MAX_VALUE);
-                clearApplyLagDeferral();
-                clearCheckpointRebuildDeferred();
+                try {
+                    discardSuspendedRepair();
+                } finally {
+                    freeSeedBaseReader();
+                    freeCachedRefreshState();
+                    // Under the latch, after the last cycle that could have deferred: a
+                    // dropped view waits for nothing, and is owed nothing.
+                    clearRefreshRetryBackoff();
+                    retireRefreshRetryTarget(Long.MAX_VALUE);
+                    clearApplyLagDeferral();
+                    clearCheckpointRebuildDeferred();
+                }
             }
         } finally {
             refreshLatch.set(false);
@@ -3872,16 +3875,19 @@ public class LiveViewInstance implements QuietCloseable {
             return;
         }
         try {
-            discardSuspendedRepair();
-            freeSeedBaseReader();
-            freeCachedRefreshState();
-            // Under the latch, so after any cycle that deferred before it saw the
-            // invalidation; every later one returns before its recovery could defer.
-            // An invalid view waits for nothing, and is owed nothing.
-            clearRefreshRetryBackoff();
-            retireRefreshRetryTarget(Long.MAX_VALUE);
-            clearApplyLagDeferral();
-            clearCheckpointRebuildDeferred();
+            try {
+                discardSuspendedRepair();
+            } finally {
+                freeSeedBaseReader();
+                freeCachedRefreshState();
+                // Under the latch, so after any cycle that deferred before it saw the
+                // invalidation; every later one returns before its recovery could defer.
+                // An invalid view waits for nothing, and is owed nothing.
+                clearRefreshRetryBackoff();
+                retireRefreshRetryTarget(Long.MAX_VALUE);
+                clearApplyLagDeferral();
+                clearCheckpointRebuildDeferred();
+            }
         } finally {
             refreshLatch.set(false);
         }

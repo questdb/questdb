@@ -1013,6 +1013,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         // Case 2: CopyImportRequestJob.close() hits msync EIO closing this.writer on a poisoned engine;
         // it must still free sqlExecutionContext and path without leaking native memory.
         final AtomicBoolean failStatusCommit = new AtomicBoolean();
+        final AtomicBoolean failStatusCommitNoRollback = new AtomicBoolean();
         final AtomicBoolean failStatusCommitFatal = new AtomicBoolean();
         final AtomicBoolean fatalCommitMsyncFired = new AtomicBoolean();
         final AtomicBoolean failStatusRollbackMsync = new AtomicBoolean();
@@ -1030,8 +1031,13 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             throw CairoException.nonCritical().put("injected status commit failure");
                         }
                         if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "commit".equals(f.getMethodName())))
+                                && failStatusCommitNoRollback.compareAndSet(true, false)) {
+                            throw CairoException.nonCritical().put("injected status commit failure before poisoned reopen");
+                        }
+                        if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "commit".equals(f.getMethodName())))
                                 && failStatusCommitFatal.compareAndSet(true, false)) {
                             fatalCommitMsyncFired.set(true);
+                            failStatusRollbackMsync.set(true);
                             throw CairoException.dataSyncFailure(this, 5, "msync", "injected fatal status commit msync EIO");
                         }
                         if (StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
@@ -1094,8 +1100,10 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                         Assert.assertEquals("updateStatus() must keep writer null after close failure", 0, engine.getBusyWriterCount());
                     }
 
-                    // Case 1b: Fatal data-sync failure in updateStatus() -> writer.commit() where Misc.free(writerToClose)
-                    // succeeds cleanly must still fail closed with CairoError rather than being swallowed.
+                    // Case 1b: Fatal data-sync failure in updateStatus() -> writer.commit() combined with a
+                    // secondary close failure in Misc.free(writerToClose) must fail closed with CairoError
+                    // and fold the secondary close failure as suppressed.
+                    rollbackMsyncFired.set(false);
                     try (CopyImportRequestJob fatalCommitJob = new CopyImportRequestJob(engine, 1)) {
                         final CompiledQuery cqFatal = compiler.compile(
                                 "COPY tab_job_status_fatal FROM 'does-not-exist.csv' WITH HEADER true",
@@ -1111,14 +1119,105 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             Assert.fail("expected CairoError from fatal commit failure in updateStatus()");
                         } catch (CairoError expected) {
                             Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                            Assert.assertEquals("secondary writer close failure must be folded as suppressed", 1, expected.getSuppressed().length);
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected.getSuppressed()[0]));
                             Assert.assertTrue(engine.isDurabilityFailed());
                         } finally {
                             failStatusCommitFatal.set(false);
+                            failStatusRollbackMsync.set(false);
                             engine.resetDurabilityFailure();
                         }
                         Assert.assertTrue("fatal status commit msync EIO must have fired", fatalCommitMsyncFired.get());
+                        Assert.assertTrue("secondary status close msync EIO must have fired", rollbackMsyncFired.get());
                         Assert.assertEquals("status writer must be closed after fatal commit failure", 0, engine.getBusyWriterCount());
                     }
+
+                    // Case 1c: Non-sync commit failure in updateStatus() where Misc.free(writerToClose) succeeds
+                    // while a sibling poisons the engine before writer reopen must propagate CairoError from
+                    // engine.getWriter(...) instead of swallowing it.
+                    final AtomicBoolean poisonOnStatusReturn = new AtomicBoolean();
+                    final AtomicBoolean poisonOnStatusReturnFired = new AtomicBoolean();
+                    engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                        if (factoryType == PoolListener.SRC_WRITER
+                                && event == PoolListener.EV_RETURN
+                                && tableToken != null
+                                && tableToken.getTableName().endsWith("text_import_log")
+                                && poisonOnStatusReturn.compareAndSet(true, false)) {
+                            poisonOnStatusReturnFired.set(true);
+                            Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                    CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before status writer reopen")
+                            ));
+                        }
+                    });
+                    try (CopyImportRequestJob reopenJob = new CopyImportRequestJob(engine, 1)) {
+                        final CompiledQuery cqReopen = compiler.compile(
+                                "COPY tab_job_status_reopen FROM 'does-not-exist.csv' WITH HEADER true",
+                                sqlExecutionContext
+                        );
+                        try (var factory = cqReopen.getRecordCursorFactory();
+                             var cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                        }
+                        // Non-sync commit error without rollback msync EIO; EV_RETURN poisons engine before reopen.
+                        failStatusCommitNoRollback.set(true);
+                        poisonOnStatusReturn.set(true);
+                        try {
+                            reopenJob.run(Job.RUNNING_STATUS);
+                            Assert.fail("expected CairoError from poisoned reopen in updateStatus()");
+                        } catch (CairoError expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failStatusCommitNoRollback.set(false);
+                            poisonOnStatusReturn.set(false);
+                            engine.setPoolListener(null);
+                            engine.resetDurabilityFailure();
+                        }
+                        Assert.assertTrue("sibling poison before reopen must have fired", poisonOnStatusReturnFired.get());
+                        Assert.assertEquals(0, engine.getBusyWriterCount());
+                    }
+
+                    // Case 3: Direct ParallelCsvFileImporter.of() + parseStructure() + close() when writer.close()
+                    // throws CairoError must still reset fields and free all 7 native fields without leaking.
+                    engine.execute(
+                            """
+                                    CREATE TABLE tab_direct_close (
+                                      bo BOOLEAN, by BYTE, sh SHORT, ch CHAR, in_ INT, lo LONG,
+                                      dat DATE, tstmp TIMESTAMP, ft FLOAT, db DOUBLE, str STRING,
+                                      sym SYMBOL, l256 LONG256, ge GEOHASH(4c), dec DECIMAL(6, 3)
+                                    ) TIMESTAMP(tstmp) PARTITION BY DAY BYPASS WAL
+                                    """,
+                            sqlExecutionContext
+                    );
+                    final AtomicBoolean directCloseThrowFired = new AtomicBoolean();
+                    final ParallelCsvFileImporter directImporter = new ParallelCsvFileImporter(engine, 1);
+                    final Path csvPath = Path.getThreadLocal(inputRoot).concat("test-alltypes-with-gaps.csv");
+                    final long csvFd = ff.openRO(csvPath.$());
+                    Assert.assertTrue(csvFd != -1);
+                    try {
+                        directImporter.of("tab_direct_close", "test-alltypes-with-gaps.csv", 99, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                        directImporter.parseStructure(csvFd, AllowAllSecurityContext.INSTANCE);
+                    } finally {
+                        ff.close(csvFd);
+                    }
+                    engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                        if (factoryType == PoolListener.SRC_WRITER
+                                && event == PoolListener.EV_RETURN
+                                && tableToken != null && "tab_direct_close".equals(tableToken.getTableName())
+                                && directCloseThrowFired.compareAndSet(false, true)) {
+                            throw new CairoError("injected direct importer close error");
+                        }
+                    });
+                    try {
+                        directImporter.close();
+                        Assert.fail("expected CairoError from ParallelCsvFileImporter.close()");
+                    } catch (CairoError expected) {
+                        TestUtils.assertContains(expected.getMessage(), "injected direct importer close error");
+                    } finally {
+                        engine.setPoolListener(null);
+                    }
+                    Assert.assertTrue("direct importer close error must have fired", directCloseThrowFired.get());
+                    Assert.assertEquals(0, engine.getBusyWriterCount());
 
                     // Case 2: CopyImportRequestJob.close() frees sqlExecutionContext and path even when writer.close() throws.
                     final CopyImportRequestJob closeJob = new CopyImportRequestJob(engine, 1);

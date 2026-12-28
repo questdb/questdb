@@ -77,7 +77,11 @@ public class LiveViewRegistry implements QuietCloseable {
         try {
             final ObjList<LiveViewInstance> views = allViews;
             for (int i = 0, n = views.size(); i < n; i++) {
-                failure = Misc.freeBestEffort(failure, views.getQuick(i));
+                try {
+                    Misc.free(views.getQuick(i));
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
             }
         } finally {
             viewsByName.clear();
