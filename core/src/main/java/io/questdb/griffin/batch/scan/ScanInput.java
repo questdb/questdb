@@ -71,6 +71,9 @@ public final class ScanInput implements SegmentInput {
         this.predicates = predicates;
         this.batchRowCount = batchRowCount;
         this.hasFixedMorsels = hasFixedMorsels;
+        if (hasFixedMorsels && scan instanceof TableScan tableScan) {
+            tableScan.setHasFixedMorsels();
+        }
     }
 
     @Override

@@ -4094,3 +4094,436 @@ fn hll_gather_dense_sparse_and_scalar_all_tiers() {
         }
     }
 }
+
+/// Verifies `Mode::prepare_finish_step`, `Mode::complete_finish_step`, and `Mode::merge_step`
+/// yield multiple bounded `NotDone` steps on high-cardinality inputs, match single-shot `finish`
+/// and `merge` bit-for-bit (including ties), and leak zero bytes when dropped mid-step.
+#[test]
+fn mode_step_finish_and_merge_match_single_shot_and_drop_cleanly() {
+    use crate::kernel::agg::{FinishStep, MergeStep};
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    {
+        let bench = Bench::new();
+        let params = [bits(0.7)];
+
+        // 1. Numeric mode (LONG) with 25_000 distinct values and ties, merged across two states.
+        let call = Call {
+            function: Function::Mode,
+            args: &[SqlType::LONG],
+            result: SqlType::LONG,
+            params: &params,
+            allocator: &alloc,
+        };
+        let agg = aggregate::<Views>(&call, Tier::detect()).unwrap();
+        let n_rows = 45_000usize;
+        let vals_a: Vec<i64> = (0..n_rows as i64).map(|i| i % 25_000).collect();
+        let toks_a: Vec<i64> = (0..n_rows as i64).collect();
+        let vals_b: Vec<i64> = (0..n_rows as i64).map(|i| (i + 7_000) % 25_000).collect();
+        let toks_b: Vec<i64> = (n_rows as i64..(2 * n_rows) as i64).collect();
+
+        let cols_a = [Column::of(&vals_a), Column::of(&toks_a)];
+        let cols_b = [Column::of(&vals_b), Column::of(&toks_b)];
+        let vecs_a = bench.vectors(&cols_a);
+        let vecs_b = bench.vectors(&cols_b);
+
+        // Single-shot reference
+        let mut heap_ref = Heap::new(alloc.clone());
+        let mut g_ref = Groups::new(&*agg, 2, 0);
+        let bases_ref = g_ref.bases(&[0, 1]);
+        agg.update_all(
+            &vecs_a,
+            Sel::All(n_rows),
+            g_ref.states(&bases_ref[0..1]).get(0).unwrap(),
+            &mut heap_ref,
+        )
+        .unwrap();
+        agg.update_all(
+            &vecs_b,
+            Sel::All(n_rows),
+            g_ref.states(&bases_ref[1..2]).get(0).unwrap(),
+            &mut heap_ref,
+        )
+        .unwrap();
+        let from_ref = g_ref.states(&bases_ref[1..2]).shared();
+        agg.merge(g_ref.states(&bases_ref[0..1]), from_ref, &mut heap_ref)
+            .unwrap();
+        let mut out_ref = OwnedVector::new(size_of::<i64>(), alloc.clone());
+        let mut errs_ref = CellErrors::new(alloc.clone());
+        agg.finish(
+            g_ref.states(&bases_ref[0..1]),
+            &mut out_ref,
+            &mut heap_ref,
+            &mut errs_ref,
+        )
+        .unwrap();
+        let expected = out_ref.values::<i64>().unwrap()[0];
+
+        // Step-based merge_step + prepare_finish_step + complete_finish_step
+        let mut heap_step = Heap::new(alloc.clone());
+        let mut g_step = Groups::new(&*agg, 2, 0);
+        let bases_step = g_step.bases(&[0, 1]);
+        agg.update_all(
+            &vecs_a,
+            Sel::All(n_rows),
+            g_step.states(&bases_step[0..1]).get(0).unwrap(),
+            &mut heap_step,
+        )
+        .unwrap();
+        agg.update_all(
+            &vecs_b,
+            Sel::All(n_rows),
+            g_step.states(&bases_step[1..2]).get(0).unwrap(),
+            &mut heap_step,
+        )
+        .unwrap();
+        let mut merge_resume: Option<Box<dyn MergeStep, crate::allocator::QdbAllocator>> = None;
+        let mut merge_steps = 0usize;
+        let into_s = g_step.states(&bases_step[0..1]).get(0).unwrap();
+        let from_s =
+            crate::kernel::agg::SharedState::from(g_step.states(&bases_step[1..2]).get(0).unwrap());
+        loop {
+            merge_steps += 1;
+            if agg
+                .merge_step(into_s, from_s, &mut heap_step, &mut merge_resume)
+                .unwrap()
+            {
+                break;
+            }
+        }
+        assert!(
+            merge_steps >= 2,
+            "expected multi-step merge_step, got {merge_steps}"
+        );
+        assert!(merge_resume.is_none());
+
+        // Drop finish resume state mid-step to verify zero leak on mid-call cancellation.
+        {
+            let mut drop_resume: Option<Box<dyn FinishStep, crate::allocator::QdbAllocator>> = None;
+            let done = agg
+                .prepare_finish_step(
+                    g_step.states(&bases_step[0..1]),
+                    &mut heap_step,
+                    &mut drop_resume,
+                )
+                .unwrap();
+            assert!(!done, "expected NotDone on first step of 25k mode finish");
+            assert!(drop_resume.is_some());
+            drop(drop_resume);
+        }
+
+        // Complete full step-by-step finish and verify bit-exact match with single-shot finish.
+        let mut finish_resume: Option<Box<dyn FinishStep, crate::allocator::QdbAllocator>> = None;
+        let mut finish_steps = 0usize;
+        loop {
+            finish_steps += 1;
+            if agg
+                .prepare_finish_step(
+                    g_step.states(&bases_step[0..1]),
+                    &mut heap_step,
+                    &mut finish_resume,
+                )
+                .unwrap()
+            {
+                break;
+            }
+        }
+        assert!(
+            finish_steps >= 3,
+            "expected multiple NotDone steps on 25k mode finish, got {finish_steps}"
+        );
+        let mut out_step = OwnedVector::new(size_of::<i64>(), alloc.clone());
+        let mut errs_step = CellErrors::new(alloc.clone());
+        agg.complete_finish_step(
+            g_step.states(&bases_step[0..1]),
+            &mut out_step,
+            &mut heap_step,
+            &mut errs_step,
+            &mut finish_resume,
+        )
+        .unwrap();
+        assert!(finish_resume.is_none());
+        assert_eq!(out_step.values::<i64>().unwrap()[0], expected);
+
+        // 2. Text mode (VARCHAR) with 12_000 distinct values: verify multi-step parity and mid-drop.
+        let text_call = Call {
+            function: Function::Mode,
+            args: &[SqlType::VARCHAR],
+            result: SqlType::VARCHAR,
+            params: &params,
+            allocator: &alloc,
+        };
+        let text_agg = aggregate::<Views>(&text_call, Tier::detect()).unwrap();
+        let raw_texts: Vec<Option<String>> = (0..20_000usize)
+            .map(|i| Some(format!("key_{:05}", i % 12_000)))
+            .collect();
+        let texts = Texts::new(raw_texts);
+        let t_views = texts.views(SqlType::VARCHAR);
+        // Reverse tokens so tallies.last becomes UNORDERED and exercises full MapOrder merge-sort + fill.
+        let t_toks: Vec<i64> = (0..20_000i64).rev().collect();
+        let t_cols = [Column::of(&t_views), Column::of(&t_toks)];
+        let t_vecs = bench.vectors(&t_cols);
+
+        let mut t_heap = Heap::new(alloc.clone());
+        let mut t_groups = Groups::new(&*text_agg, 1, 0);
+        let t_bases = t_groups.bases(&[0]);
+        text_agg
+            .update_all(
+                &t_vecs,
+                Sel::All(20_000),
+                t_groups.states(&t_bases).get(0).unwrap(),
+                &mut t_heap,
+            )
+            .unwrap();
+        let mut t_out_ref = OwnedVector::new(size_of::<View>(), alloc.clone());
+        let mut t_errs = CellErrors::new(alloc.clone());
+        text_agg
+            .finish(
+                t_groups.states(&t_bases),
+                &mut t_out_ref,
+                &mut t_heap,
+                &mut t_errs,
+            )
+            .unwrap();
+        // SAFETY: `t_heap` owns the bytes of the finished view.
+        let expected_text =
+            unsafe { t_out_ref.values::<View>().unwrap()[0].bytes(SqlType::VARCHAR) }.to_vec();
+
+        let mut t_resume: Option<Box<dyn FinishStep, crate::allocator::QdbAllocator>> = None;
+        let mut t_steps = 0usize;
+        loop {
+            t_steps += 1;
+            if text_agg
+                .prepare_finish_step(t_groups.states(&t_bases), &mut t_heap, &mut t_resume)
+                .unwrap()
+            {
+                break;
+            }
+        }
+        assert!(t_steps >= 2, "expected multi-step text mode finish");
+        let mut t_out_step = OwnedVector::new(size_of::<View>(), alloc.clone());
+        text_agg
+            .complete_finish_step(
+                t_groups.states(&t_bases),
+                &mut t_out_step,
+                &mut t_heap,
+                &mut t_errs,
+                &mut t_resume,
+            )
+            .unwrap();
+        // SAFETY: `t_heap` owns the bytes of the finished view.
+        let actual_text =
+            unsafe { t_out_step.values::<View>().unwrap()[0].bytes(SqlType::VARCHAR) }.to_vec();
+        assert_eq!(actual_text, expected_text);
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn mode_merge_step_frees_less_table_and_bounds_small_into_full_rehash() {
+    use crate::kernel::agg::{MergeStep, SharedState};
+
+    let tas = TestAllocatorState::new();
+    {
+        let alloc = tas.allocator();
+        let params = [bits(0.7)];
+        let call = Call {
+            function: Function::Mode,
+            args: &[SqlType::LONG],
+            result: SqlType::LONG,
+            params: &params,
+            allocator: &alloc,
+        };
+        let agg = aggregate::<Views>(&call, Tier::detect()).unwrap();
+        let bench = Bench::new();
+
+        // H1: Verify SetMergeStep frees `less.table` immediately upon merge completion
+        // (before Heap is dropped), preventing 2x peak memory retention across merges.
+        let n_large = 100_000usize;
+        let a_vals: Vec<i64> = (0..n_large as i64).collect();
+        let b_vals: Vec<i64> = (0..n_large as i64).map(|x| x + 1_000_000).collect();
+        let a_toks: Vec<i64> = (0..n_large as i64).collect();
+        let b_toks: Vec<i64> = (0..n_large as i64).map(|x| x + n_large as i64).collect();
+
+        let a_cols = [Column::of(&a_vals), Column::of(&a_toks)];
+        let b_cols = [Column::of(&b_vals), Column::of(&b_toks)];
+        let a_vecs = bench.vectors(&a_cols);
+        let b_vecs = bench.vectors(&b_cols);
+
+        let mut heap = Heap::new(alloc.clone());
+        let mut groups = Groups::new(&*agg, 2, 0);
+        let bases = groups.bases(&[0, 1]);
+        agg.update_all(
+            &a_vecs,
+            Sel::All(n_large),
+            groups.states(&bases[0..1]).get(0).unwrap(),
+            &mut heap,
+        )
+        .unwrap();
+        agg.update_all(
+            &b_vecs,
+            Sel::All(n_large),
+            groups.states(&bases[1..2]).get(0).unwrap(),
+            &mut heap,
+        )
+        .unwrap();
+
+        let bytes_before_merge = heap.allocated();
+        // Also measure the exact single-shot reference allocation footprint after merge.
+        let mut heap_ref = Heap::new(alloc.clone());
+        let mut groups_ref = Groups::new(&*agg, 2, 0);
+        let bases_ref = groups_ref.bases(&[0, 1]);
+        agg.update_all(
+            &a_vecs,
+            Sel::All(n_large),
+            groups_ref.states(&bases_ref[0..1]).get(0).unwrap(),
+            &mut heap_ref,
+        )
+        .unwrap();
+        agg.update_all(
+            &b_vecs,
+            Sel::All(n_large),
+            groups_ref.states(&bases_ref[1..2]).get(0).unwrap(),
+            &mut heap_ref,
+        )
+        .unwrap();
+        let from_ref = groups_ref.states(&bases_ref[1..2]).shared();
+        agg.merge(groups_ref.states(&bases_ref[0..1]), from_ref, &mut heap_ref)
+            .unwrap();
+        let expected_after_merge = heap_ref.allocated();
+
+        let mut resume: Option<Box<dyn MergeStep, crate::allocator::QdbAllocator>> = None;
+        let mut steps = 0usize;
+        let mut peak_before_last = 0usize;
+        let into_s = groups.states(&bases[0..1]).get(0).unwrap();
+        let from_s = SharedState::from(groups.states(&bases[1..2]).get(0).unwrap());
+        loop {
+            steps += 1;
+            let done = agg
+                .merge_step(into_s, from_s, &mut heap, &mut resume)
+                .unwrap();
+            if done {
+                break;
+            }
+            peak_before_last = peak_before_last.max(heap.allocated());
+        }
+        assert!(steps >= 4, "expected multi-step merge, got {steps}");
+        assert!(resume.is_none());
+        let bytes_after_merge = heap.allocated();
+        assert_eq!(
+            bytes_after_merge, expected_after_merge,
+            "SetMergeStep must free less.table immediately upon completion (before={bytes_before_merge}, peak={peak_before_last}, after={bytes_after_merge}, expected={expected_after_merge})"
+        );
+        assert!(
+            bytes_after_merge < peak_before_last,
+            "heap.allocated() must drop immediately when MergeLess frees less.table (peak={peak_before_last}, after={bytes_after_merge})"
+        );
+        drop(heap);
+        drop(heap_ref);
+
+        // H2: Verify Mode::merge_step enters SetMergeStep and yields Ok(false) during grow+rehash
+        // even when less.count <= FAST_STEP_THRESHOLD (e.g. 500 <= 4_096), whenever into.is_full(less.count).
+        // Number uses LEGACY_MAP load factor 5/8: a 262_144-slot table has limit 163_840, so
+        // 163_500 + 500 = 164_000 >= 163_840 triggers a grow+rehash into a 524_288-slot table.
+        let n_into = 163_500usize;
+        let n_small = 500usize;
+        let into_vals: Vec<i64> = (0..n_into as i64).collect();
+        let mut small_vals: Vec<i64> = (0..n_small as i64).map(|x| x + 2_000_000).collect();
+        // Repeat one value twice in small_vals so the merged winner is deterministic.
+        small_vals[0] = 42;
+        let into_toks: Vec<i64> = (0..n_into as i64).collect();
+        let small_toks: Vec<i64> = (0..n_small as i64).map(|x| x + n_into as i64).collect();
+
+        let into_cols = [Column::of(&into_vals), Column::of(&into_toks)];
+        let small_cols = [Column::of(&small_vals), Column::of(&small_toks)];
+        let into_vecs = bench.vectors(&into_cols);
+        let small_vecs = bench.vectors(&small_cols);
+
+        // Reference single-shot merge + finish.
+        let mut h_ref = Heap::new(alloc.clone());
+        let mut g_ref = Groups::new(&*agg, 2, 0);
+        let b_ref = g_ref.bases(&[0, 1]);
+        agg.update_all(
+            &into_vecs,
+            Sel::All(n_into),
+            g_ref.states(&b_ref[0..1]).get(0).unwrap(),
+            &mut h_ref,
+        )
+        .unwrap();
+        agg.update_all(
+            &small_vecs,
+            Sel::All(n_small),
+            g_ref.states(&b_ref[1..2]).get(0).unwrap(),
+            &mut h_ref,
+        )
+        .unwrap();
+        let from_ref2 = g_ref.states(&b_ref[1..2]).shared();
+        agg.merge(g_ref.states(&b_ref[0..1]), from_ref2, &mut h_ref)
+            .unwrap();
+        let mut out_ref = OwnedVector::new(size_of::<i64>(), alloc.clone());
+        let mut errs = CellErrors::new(alloc.clone());
+        agg.finish(
+            g_ref.states(&b_ref[0..1]),
+            &mut out_ref,
+            &mut h_ref,
+            &mut errs,
+        )
+        .unwrap();
+        let expected_winner = out_ref.values::<i64>().unwrap()[0];
+        assert_eq!(expected_winner, 42);
+
+        // Bounded step merge: MUST yield Ok(false) across InitTable + RehashOld + MergeLess.
+        let mut h_step = Heap::new(alloc.clone());
+        let mut g_step = Groups::new(&*agg, 2, 0);
+        let b_step = g_step.bases(&[0, 1]);
+        agg.update_all(
+            &into_vecs,
+            Sel::All(n_into),
+            g_step.states(&b_step[0..1]).get(0).unwrap(),
+            &mut h_step,
+        )
+        .unwrap();
+        agg.update_all(
+            &small_vecs,
+            Sel::All(n_small),
+            g_step.states(&b_step[1..2]).get(0).unwrap(),
+            &mut h_step,
+        )
+        .unwrap();
+
+        let mut step_resume: Option<Box<dyn MergeStep, crate::allocator::QdbAllocator>> = None;
+        let mut rehash_steps = 0usize;
+        let into_step_s = g_step.states(&b_step[0..1]).get(0).unwrap();
+        let from_step_s = SharedState::from(g_step.states(&b_step[1..2]).get(0).unwrap());
+        loop {
+            rehash_steps += 1;
+            let done = agg
+                .merge_step(into_step_s, from_step_s, &mut h_step, &mut step_resume)
+                .unwrap();
+            if done {
+                break;
+            }
+        }
+        assert!(
+            rehash_steps >= 4,
+            "expected bounded grow+rehash steps when less ({n_small}) <= FAST_STEP_THRESHOLD causes into to grow, got {rehash_steps}"
+        );
+        assert!(step_resume.is_none());
+        assert_eq!(
+            h_step.allocated(),
+            h_ref.allocated(),
+            "bounded rehash merge must match single-shot allocation footprint"
+        );
+        let mut out_step = OwnedVector::new(size_of::<i64>(), alloc.clone());
+        agg.finish(
+            g_step.states(&b_step[0..1]),
+            &mut out_step,
+            &mut h_step,
+            &mut errs,
+        )
+        .unwrap();
+        assert_eq!(out_step.values::<i64>().unwrap()[0], expected_winner);
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}

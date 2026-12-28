@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch.join;
 
+import io.questdb.griffin.batch.BatchDriver;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchPipeline;
 import io.questdb.griffin.batch.BatchRuntime;
@@ -119,9 +120,10 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
     // the rows that the build in the kernel expects
     private long expectedRows;
     private boolean hasDictionaries;
+    private boolean hasDrainedInput;
     private volatile boolean hasRows;
     private boolean hasSetRfHints;
-    private boolean isComplete;
+    private volatile boolean isComplete;
     // whether the memory has the build
     private boolean isKept;
     // whether NumberedBuilds dropped row numbers before a deferred empty build materialized
@@ -248,14 +250,24 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
             hasSetRfHints = true;
         }
         final int activeDrivers = segment != null ? Math.max(1, segment.getActiveDriverCount()) : 1;
-        return taskCount = NativeJoins.nextRound(
+        final long dictsAddr = dictionaries.getAddress();
+        final long mapsAddr = symbolMapCount > 0 ? symbolMaps.getAddress() : 0;
+        int tasks;
+        while ((tasks = NativeJoins.nextRoundStep(
                 handle,
-                dictionaries.getAddress(),
+                dictsAddr,
                 columnCount,
-                symbolMapCount > 0 ? symbolMaps.getAddress() : 0,
+                mapsAddr,
                 symbolMapCount,
                 activeDrivers
-        );
+        )) == NativeJoins.ROUND_NOT_DONE) {
+            checkCancelled();
+        }
+        return taskCount = tasks;
+    }
+
+    private void checkCancelled() {
+        BatchDriver.throwIfCancelled(circuitBreaker);
     }
 
     @Override
@@ -379,6 +391,21 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
     }
 
     @Override
+    public @Nullable DriverSegment getHandoffSegment() {
+        return segment != null && runtimeFilters == null && !isComplete ? segment : null;
+    }
+
+    @Override
+    public boolean finishForDirectHandoff() {
+        final boolean canPass = isGate ? !isEmpty() : !isDoneEarly();
+        if (!canPass) {
+            return false;
+        }
+        isComplete = true;
+        return true;
+    }
+
+    @Override
     public void push(int driver, int ordinal, BatchView batch) {
         if (batch.getRowCount() == 0) {
             return;
@@ -484,6 +511,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         circuitBreaker = executionContext.getCircuitBreaker();
         mergeObserver = executionContext.getCairoEngine().getBatchTestHooks().getMergeObserver();
         hasDictionaries = false;
+        hasDrainedInput = false;
         hasSetRfHints = false;
         symbolMapCount = 0;
         probeInputSize.set(-1);
@@ -508,6 +536,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
     private @Nullable Throwable releaseRows(@Nullable Throwable failure) {
         final SqlExecutionContext context = executionContext;
         executionContext = null;
+        circuitBreaker = null;
         // the drivers of the segment stop first
         failure = input.release(failure);
         for (int i = 0, n = drivers.size(); i < n; i++) {
@@ -653,7 +682,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
      * next call goes on.
      */
     void complete() {
-        if (isComplete) {
+        if (hasDrainedInput) {
             return;
         }
         final int caller = analysis != null ? analysis.enter(this) : 0;
@@ -677,6 +706,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
                 runtimeFilters.getQuick(i).refreshAfterBuild(!hasRows);
             }
         }
+        hasDrainedInput = true;
         isComplete = true;
     }
 

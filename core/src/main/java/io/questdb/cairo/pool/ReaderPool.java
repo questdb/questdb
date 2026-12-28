@@ -356,6 +356,13 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
         }
 
         @Override
+        protected void onPartitionOpened(int partitionIndex) {
+            if (readerListener != null) {
+                readerListener.onOpenPartition(this, partitionIndex);
+            }
+        }
+
+        @Override
         protected long openPartitionIfNeeded(int partitionIndex) {
             if (readerListener != null) {
                 readerListener.onOpenPartition(this, partitionIndex);

@@ -409,6 +409,30 @@ pub extern "C" fn qdb_join_next_round(
     call(CONTEXT, run)
 }
 
+/// Bounded cooperative step of [`qdb_join_next_round`]: returns `-1` when a planning quantum
+/// yielded for cancellation checks, `0` when the table is ready, or `tasks > 0`.
+#[no_mangle]
+pub extern "C" fn qdb_join_next_round_step(
+    build: *const Held<EitherBuild>,
+    symbols: *const u64,
+    column_count: i32,
+    symbol_maps: *const SymbolMapDesc,
+    key_count: i32,
+    drivers: i32,
+) -> i64 {
+    // SAFETY: the dictionaries and symbol maps last as long as the build.
+    let run = || unsafe {
+        let symbols = values_at(symbols, column_count as i64, "dictionary")?;
+        let symbol_maps = values_at(symbol_maps, key_count as i64, "symbol map")?;
+        let drivers = size(drivers as i64, "driver count")?;
+        live(build, "build")?
+            .value
+            .next_round_with_maps_step(symbols, symbol_maps, drivers)
+            .map(|step| step.map_or(-1i64, |tasks| tasks as i64))
+    };
+    call(CONTEXT, run)
+}
+
 /// Runs a task of the round to its end, with the memory of a driver of the build side that no
 /// other thread uses. The tasks of a round run in any order, each once.
 #[no_mangle]

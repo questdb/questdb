@@ -158,7 +158,7 @@ public final class HandedOutInput extends SharedInput<HandedOutRows> {
      * Whether the segment needs rows of morsel {@code ordinal}.
      */
     boolean needsMorsel(int ordinal) {
-        return !isClosed && segment.needsInput() && segment.scheduler().needsMorsel(ordinal);
+        return !isClosed && segment.needsInput() && segment.coordinator().needsMorsel(ordinal);
     }
 
     /**

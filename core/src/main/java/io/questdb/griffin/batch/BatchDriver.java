@@ -36,6 +36,7 @@ import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TaskWait;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -68,6 +69,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     static final int ALONE_IDLE = 0;
     static final int ALONE_RUNNING = 1;
     static final int ALONE_STOPPED = 2;
+    private static final FiberLocal<DriverScope> ACTIVE_DRIVER = new FiberLocal<>(DriverScope::new);
     private static final VarHandle ALONE_STATE;
     private static final VarHandle AWAITED_TASK;
 
@@ -128,6 +130,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     private boolean isStageOutputsOpen;
     // whether windowCopier.open() ran in this execution
     private boolean isWindowCopierOpen;
+    // 2-way binary-tree child driver indices for O(log N) chained startup wake-ups, or -1 when none
+    private int launchChild1 = -1;
+    private int launchChild2 = -1;
     private MemoryTracker memoryTracker;
     // the morsels the driver completed in this execution
     private long morsels;
@@ -162,6 +167,24 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         this.pipeline = pipeline;
         this.source = pipeline.getSource();
         this.local = local;
+    }
+
+    /**
+     * Checks query cancellation or timeout in a thread-safe way between bounded native steps.
+     * Worker threads use the active {@link BatchDriver}'s thread-local {@link SqlExecutionCircuitBreakerWrapper}
+     * and live {@link DriverSegment#getStartTime()} (which refreshes across PGWire portal resume);
+     * owner-thread callers outside a driver task fall back to {@code ownerFallback}.
+     */
+    public static void throwIfCancelled(@Nullable SqlExecutionCircuitBreaker ownerFallback) {
+        final BatchDriver active = ACTIVE_DRIVER.get().current;
+        if (active != null) {
+            final int breakerState = active.circuitBreaker.getState(active.segment.getStartTime(), -1);
+            if (breakerState != SqlExecutionCircuitBreaker.STATE_OK) {
+                throw interruption(breakerState);
+            }
+        } else if (ownerFallback != null) {
+            ownerFallback.statefulThrowExceptionIfTrippedNoThrottle();
+        }
     }
 
     @Override
@@ -255,6 +278,11 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     }
 
     @TestOnly
+    public long getWindowDensifiedBytesForTesting() {
+        return windowCopier != null ? windowCopier.getDensifiedBytes() : 0L;
+    }
+
+    @TestOnly
     @Nullable BatchLease takeFreeLeaseForTesting() {
         return pollFreeLease();
     }
@@ -297,6 +325,10 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
 
     WindowCopier getWindowCopier() {
         return windowCopier;
+    }
+
+    boolean isParallelDelivery() {
+        return !segment.isAlone() && segment.getActiveDriverCount() > 1;
     }
 
     boolean tryEncodeLease(BatchView result, BatchLease lease) {
@@ -601,7 +633,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      * the thread, the task and the waits of that driver serve this one as well.
      */
     void enterMorsel(int ordinal) {
-        segment.scheduler().enter(ordinal);
+        segment.coordinator().enter(ordinal);
         this.ordinal = ordinal;
         isMorselOpen = false;
         openMorsel();
@@ -627,7 +659,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      * Ends the morsel that the driver of another segment handed out, whose other rows the segment does not need.
      */
     void leaveHanded() {
-        completeMorsel(segment.getDelivery(), segment.scheduler());
+        completeMorsel(segment.getDelivery(), segment.coordinator());
     }
 
     /**
@@ -673,7 +705,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     /**
      * Ends the claimed morsel, whose rows the driver read as far as the segment needs them.
      */
-    private boolean completeMorsel(SegmentDelivery delivery, MorselScheduler scheduler) {
+    private boolean completeMorsel(SegmentDelivery delivery, MorselCoordinator scheduler) {
         if (source.isHeld()) {
             source.finishFrame();
         }
@@ -681,7 +713,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         morsels++;
         CairoException.rethrowCleanupFailure(leaveMorsel(null));
         if (segment.isAlone() && !segment.isLeading()) {
-            scheduler.completeAlone();
+            scheduler.complete();
             return false;
         }
         try {
@@ -759,6 +791,8 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      * Releases decode pages, active morsel state, and unpublished leases when a task driver stops.
      */
     private @Nullable Throwable stopDriver(@Nullable Throwable failure) {
+        launchChild1 = -1;
+        launchChild2 = -1;
         isParkedWithPages = false;
         try {
             letGoOfPages();
@@ -1316,11 +1350,32 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      * Gives each execution a task of its own: a wakeup, a refused launch or a run of an earlier execution still holds
      * that execution's task, and so reaches neither this execution's driver nor its failure.
      */
+    void markAloneIdle() {
+        aloneState = ALONE_IDLE;
+    }
+
     void renewTask() {
+        launchChild1 = -1;
+        launchChild2 = -1;
         aloneState = ALONE_STOPPED;
         final Task task = new Task(segment.getGeneration());
         task.park();
         this.task = task;
+    }
+
+    void setLaunchChildren(int child1, int child2) {
+        this.launchChild1 = child1;
+        this.launchChild2 = child2;
+    }
+
+    private void wakeLaunchChildren() {
+        final int c1 = launchChild1;
+        if (c1 >= 0) {
+            final int c2 = launchChild2;
+            launchChild1 = -1;
+            launchChild2 = -1;
+            segment.wakeLaunchChildren(c1, c2);
+        }
     }
 
     /**
@@ -1354,7 +1409,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 CairoException.rethrowCleanupFailure(spare.releaseOwners(null));
             }
             final SegmentDelivery delivery = segment.getDelivery();
-            final MorselScheduler scheduler = segment.scheduler();
+            final MorselCoordinator scheduler = segment.coordinator();
             // a consumer with other work, such as the build of another join, goes back to it as a driver on a worker does
             final long yieldAt = segment.hasConsumerOtherWork() ? segment.getTicks() : Numbers.LONG_NULL;
             while (true) {
@@ -1365,7 +1420,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     return null;
                 }
                 if (ordinal < 0) {
-                    final int claimed = scheduler.claimAlone(this, segment.getMorselRowLimit());
+                    final int claimed = scheduler.claim(this, segment.getMorselRowLimit());
                     if (claimed == MorselScheduler.UNPREPARED) {
                         return null;
                     }
@@ -1477,7 +1532,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      */
     private RunEnd step(boolean isConsumer) {
         final SegmentDelivery delivery = segment.getDelivery();
-        final MorselScheduler scheduler = segment.scheduler();
+        final MorselCoordinator scheduler = segment.coordinator();
         final TaskWait.Scope waits = TaskWait.scope();
         // a consumer returns with the first batch it takes, so it reads the clock once a step yields none
         long runStart = isConsumer && delivery.getBatchWriterCount() > 0 ? Numbers.LONG_NULL : segment.getTicks();
@@ -1740,10 +1795,14 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
          */
         @Override
         void run(boolean isConsumer) {
+            wakeLaunchChildren();
             final RunEnd end;
             final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
             final FiberCancellationSignal previousStop = SuspensionScope.getSupplementalCancellationSignal(scope);
             final long previousStopGeneration = SuspensionScope.getSupplementalCancellationSignalGeneration(scope);
+            final DriverScope driverScope = ACTIVE_DRIVER.get();
+            final BatchDriver previousDriver = driverScope.current;
+            driverScope.current = BatchDriver.this;
             segment.enterStopSignal(scope);
             try {
                 if (wait != null) {
@@ -1763,7 +1822,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                         if (!segment.isStopped() && isConsumer) {
                             launchIfReady();
                         }
-                    } else if (segment.scheduler().isInputEnded(currentOrdinal)) {
+                    } else if (segment.coordinator().isInputEnded(currentOrdinal)) {
                         // the input ended before the task waited, which its end did not wake
                         waitReady();
                     }
@@ -1780,6 +1839,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 return;
             } finally {
                 // the run may have moved to another carrier
+                ACTIVE_DRIVER.get().current = previousDriver;
                 SuspensionScope.enterSupplementalCancellationSignal(previousStop, previousStopGeneration);
             }
             switch (end) {
@@ -1830,6 +1890,10 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 segment.signal();
             }
         }
+    }
+
+    private static final class DriverScope {
+        private @Nullable BatchDriver current;
     }
 }
 

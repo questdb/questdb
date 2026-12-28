@@ -85,6 +85,13 @@ const INDEXED_WORDS: usize = 1 << 10;
 /// Row count threshold above which attached runtime filters populate in parallel tasks.
 const RF_PARALLEL_ROWS: usize = 1 << 16;
 
+/// Row count threshold above which `Merge::next_round` yields [`Next::NotDone`] between planning
+/// steps and partition chunks so cancellation fires well under 10 ms with zero overhead on small
+/// builds.
+const STEP_YIELD_ROWS: usize = 65_536;
+/// Maximum partitions inspected per bounded `plan_lay` step on large builds.
+const LAY_PLAN_PARTITIONS_STEP: usize = 16;
+
 /// One [`RuntimeFilter`] attached to a [`Build`] with its 0-based indices into `spec.keys`.
 struct AttachedFilter {
     filter: Arc<RuntimeFilter, QdbAllocator>,
@@ -294,6 +301,28 @@ impl Build {
         symbol_maps: &[SymbolMapDesc],
         drivers: usize,
     ) -> KernelResult<usize> {
+        loop {
+            // SAFETY: forwarded to the caller.
+            if let Some(tasks) =
+                unsafe { self.next_round_with_maps_step(symbols, symbol_maps, drivers) }?
+            {
+                return Ok(tasks);
+            }
+        }
+    }
+
+    /// Bounded cooperative step of [`Build::next_round_with_maps`]. Returns `Ok(None)` when a
+    /// planning quantum yielded for cancellation checks, `Ok(Some(0))` when the table is ready,
+    /// or `Ok(Some(tasks))` for the next parallel merge round.
+    ///
+    /// # Safety
+    /// As for [`Build::next_round_with_maps`].
+    pub unsafe fn next_round_with_maps_step(
+        &self,
+        symbols: &[u64],
+        symbol_maps: &[SymbolMapDesc],
+        drivers: usize,
+    ) -> KernelResult<Option<usize>> {
         let begin = |sources: AcVec<Source>| {
             let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
             let mut merge = match spare.take() {
@@ -323,7 +352,7 @@ impl Build {
             Ok(merge)
         };
         self.rounds
-            .next(begin, |merge| Merge::next_round(merge, &self.spec, drivers))
+            .next_step(begin, |merge| Merge::next_round(merge, &self.spec, drivers))
     }
 
     /// Runs the task `task` of the round with the memory of `driver`. All tasks may run at
@@ -530,6 +559,15 @@ const STEPS: [Step; 6] = [
 /// it would take memory from the probes.
 const MANY_ROWS: usize = 1 << 10;
 
+/// Resumable partition loop cursor for `Merge::plan_lay_step`.
+struct LayPlan {
+    partition: usize,
+    count: usize,
+    average: usize,
+    first: usize,
+    largest: usize,
+}
+
 /// The build from its first round on, and what is left of it: the table.
 struct Merge {
     partitioning: Partitioning,
@@ -539,6 +577,10 @@ struct Merge {
     rows: usize,
     /// The steps that are left, each of which may need a round.
     steps: std::slice::Iter<'static, Step>,
+    /// Whether `begin()` just finished a large build and should yield before running steps.
+    needs_begin_yield: bool,
+    /// Resumable partition planning state for `Step::Lay`.
+    lay_plan: Option<LayPlan>,
     round: Round<Task, Done>,
     tier: Tier,
     /// The memory for the tasks of this thread.
@@ -575,6 +617,8 @@ struct Merge {
 impl Renew for Merge {
     fn renew(&mut self, excess: &mut Excess) {
         self.steps = STEPS.iter();
+        self.needs_begin_yield = false;
+        self.lay_plan = None;
         self.is_indexed = false;
         self.has_repeats = AtomicBool::new(false);
         self.is_sorted_ordered = false;
@@ -593,6 +637,8 @@ impl Merge {
             range: KeyRange::EMPTY,
             rows: 0,
             steps: STEPS.iter(),
+            needs_begin_yield: false,
+            lay_plan: None,
             round: Round::new(allocator),
             tier: Tier::detect(),
             scratch: Scratch::new(allocator),
@@ -742,7 +788,10 @@ impl Merge {
                 table_values.symbols.push(of_column(column))?;
             }
         }
-        self.make_index(spec, spec.uses != RowUse::All, drivers)
+        self.lay_plan = None;
+        self.make_index(spec, spec.uses != RowUse::All, drivers)?;
+        self.needs_begin_yield = self.rows >= STEP_YIELD_ROWS;
+        Ok(())
     }
 
     /// Gives the table the index of all rows. With `is_set` the join needs none of them, as far as
@@ -764,35 +813,57 @@ impl Merge {
         Ok(())
     }
 
-    /// Takes what the last round made, and plans the next one that has tasks.
+    /// Takes what the last round made, and plans the next one that has tasks, yielding
+    /// [`Next::NotDone`] across bounded steps on large builds so cancellation fires well under
+    /// 10 ms.
     fn next_round(
         mut self: Merging,
         spec: &JoinSpec,
         drivers: usize,
     ) -> KernelResult<Next<Merging, Merging>> {
+        if std::mem::replace(&mut self.needs_begin_yield, false) {
+            return Ok(Next::NotDone(self));
+        }
         loop {
-            self.end_round()?;
-            match self.steps.next() {
-                Some(Step::RuntimeFilters) => self.plan_runtime_filters(spec, drivers)?,
-                Some(Step::Mark) => self.plan_mark(spec)?,
-                Some(Step::Spread) => {
-                    self.end_set(spec, drivers)?;
-                    self.plan_spread()?;
+            if self.lay_plan.is_some() {
+                if !self.plan_lay_step(spec, drivers)? {
+                    return Ok(Next::NotDone(self));
                 }
-                Some(Step::Lay) => self.plan_lay(spec, drivers)?,
-                Some(Step::LayHeavy) => self.plan_lay_heavy()?,
-                Some(Step::Fill) => self.plan_fill(spec)?,
-                None => {
-                    self.end(spec)?;
-                    return Ok(Next::Result(self));
+            } else {
+                self.end_round()?;
+                match self.steps.next() {
+                    Some(Step::RuntimeFilters) => self.plan_runtime_filters(spec, drivers)?,
+                    Some(Step::Mark) => self.plan_mark(spec)?,
+                    Some(Step::Spread) => {
+                        self.end_set(spec, drivers)?;
+                        self.plan_spread()?;
+                    }
+                    Some(Step::Lay) => {
+                        if !self.plan_lay_step(spec, drivers)? {
+                            return Ok(Next::NotDone(self));
+                        }
+                    }
+                    Some(Step::LayHeavy) => self.plan_lay_heavy()?,
+                    Some(Step::Fill) => self.plan_fill(spec)?,
+                    None => {
+                        self.end(spec)?;
+                        return Ok(Next::Result(self));
+                    }
                 }
             }
             match self.round.tasks() {
-                0 => {}
+                0 => {
+                    if self.rows >= STEP_YIELD_ROWS {
+                        return Ok(Next::NotDone(self));
+                    }
+                }
                 1 => {
                     let mut scratch = self.scratch.take();
                     self.run(spec, 0, self.tier, &mut scratch)?;
                     self.scratch = scratch;
+                    if self.rows >= STEP_YIELD_ROWS {
+                        return Ok(Next::NotDone(self));
+                    }
                 }
                 tasks => return Ok(Next::Tasks(tasks, self)),
             }
@@ -1050,7 +1121,7 @@ impl Merge {
         if spec.uses == RowUse::Repeated && *has_repeats.get_mut() {
             return self.make_index(spec, false, drivers);
         } else {
-            for source in table.sources_slice_mut().iter_mut() {
+            for source in table.sources.iter_mut().map(UnsafeCell::get_mut) {
                 source.rows.take_all();
             }
         }
@@ -1098,26 +1169,48 @@ impl Merge {
         Ok(())
     }
 
-    fn plan_lay(&mut self, spec: &JoinSpec, drivers: usize) -> KernelResult<()> {
-        self.plan_symbols()?;
-        let Self { partitioning, round, heavy, table, .. } = self;
+    /// Bounded cooperative partition planning for `Step::Lay`. Returns `Ok(true)` once all
+    /// partitions are planned, or `Ok(false)` when a chunk completed on a large build and
+    /// `self.lay_plan` holds the remaining partition range.
+    fn plan_lay_step(&mut self, spec: &JoinSpec, drivers: usize) -> KernelResult<bool> {
+        let mut plan = match self.lay_plan.take() {
+            Some(plan) => plan,
+            None => {
+                self.plan_symbols()?;
+                let count = match &self.table.index {
+                    Index::Hashed(_) => self.partitioning.count(),
+                    Index::Ordered(index) => index.partitions().count(),
+                    // it has no rows
+                    Index::Set(_) => return Ok(true),
+                };
+                LayPlan {
+                    partition: 0,
+                    count,
+                    average: self.rows / count,
+                    first: 0,
+                    largest: 0,
+                }
+            }
+        };
+        let Self { round, heavy, table, .. } = self;
         let allocator = table.units.allocator().clone();
         let stride = spec.layout.stride();
-        let count = match &table.index {
-            Index::Hashed(_) => partitioning.count(),
-            Index::Ordered(index) => index.partitions().count(),
-            // it has no rows
-            Index::Set(_) => return Ok(()),
+        let is_large = self.rows >= STEP_YIELD_ROWS;
+        let step_end = if is_large {
+            plan.partition
+                .saturating_add(LAY_PLAN_PARTITIONS_STEP)
+                .min(plan.count)
+        } else {
+            plan.count
         };
-        let average = self.rows / count;
-        let mut first = 0;
-        let mut largest = 0;
         if self.is_sorted_ordered {
             let Index::Ordered(index) = &table.index else {
                 return Err(KernelError::invalid(
                     "sorted ordered path without Ordered index",
                 ));
             };
+            let count = plan.count;
+            let average = plan.average;
             let parts = index.partitions();
             let places = index.places();
             let mut part_runs = AcVec::with_capacity_in(count, allocator.clone())?;
@@ -1150,10 +1243,10 @@ impl Merge {
             }
             for partition in 0..count {
                 let rows = part_counts[partition];
-                let own_first = first;
-                let own_start = Some(index.row(first));
-                first += rows;
-                largest = largest.max(rows);
+                let own_first = plan.first;
+                let own_start = Some(index.row(plan.first));
+                plan.first += rows;
+                plan.largest = plan.largest.max(rows);
                 let mut runs = AcVec::new_in(allocator.clone());
                 std::mem::swap(&mut runs, &mut part_runs[partition]);
                 if rows >= HEAVY_ROWS && rows > 2 * average {
@@ -1205,24 +1298,24 @@ impl Merge {
                     round.push(Task::Lay(task))?;
                 }
             }
-            return Ok(());
+            return Ok(true);
         }
-        for partition in 0..count {
+        for partition in plan.partition..step_end {
             let mut buffers = AcVec::new_in(allocator.clone());
             let mut rows = 0;
-            for source in table.sources_slice_mut().iter_mut() {
+            for source in table.sources.iter_mut().map(UnsafeCell::get_mut) {
                 rows += source
                     .rows
-                    .take_of(count, partition, stride, &mut buffers)?;
+                    .take_of(plan.count, partition, stride, &mut buffers)?;
             }
-            let own_first = first;
+            let own_first = plan.first;
             let own_start = match &table.index {
-                Index::Ordered(index) => Some(index.row(first)),
+                Index::Ordered(index) => Some(index.row(plan.first)),
                 _ => None,
             };
-            first += rows;
-            largest = largest.max(rows);
-            if rows >= HEAVY_ROWS && rows > 2 * average {
+            plan.first += rows;
+            plan.largest = plan.largest.max(rows);
+            if rows >= HEAVY_ROWS && rows > 2 * plan.average {
                 let mut runs = AcVec::new_in(allocator.clone());
                 for buffer in buffers.iter_mut() {
                     buffer.runs(stride, &mut runs)?;
@@ -1276,10 +1369,16 @@ impl Merge {
                 round.push(Task::Lay(task))?;
             }
         }
-        if count > 1 && matches!(table.index, Index::Hashed(_)) && spec.deferred.is_some() {
-            self.lay_together(stride, largest, drivers.min(count));
+        plan.partition = step_end;
+        if plan.partition < plan.count {
+            self.lay_plan = Some(plan);
+            return Ok(false);
         }
-        Ok(())
+        if plan.count > 1 && matches!(self.table.index, Index::Hashed(_)) && spec.deferred.is_some()
+        {
+            self.lay_together(stride, plan.largest, drivers.min(plan.count));
+        }
+        Ok(true)
     }
 
     /// Has the tasks lay out all partitions in one block, for numbers of the rows, of which

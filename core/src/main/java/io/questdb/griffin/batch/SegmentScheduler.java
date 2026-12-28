@@ -226,6 +226,10 @@ public final class SegmentScheduler {
         return runs.size() == 1;
     }
 
+    @Nullable SegmentPreparation getSinglePreparation() {
+        return runs.size() == 1 ? runs.getQuick(0).preparation : null;
+    }
+
     /**
      * Opens the preparations of an execution, as steps of {@code open}.
      */

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.scan.AtomicFrameSlice;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -60,6 +61,21 @@ public interface DriverSource extends BatchSource {
      * rows; false when the phase has no more rows.
      */
     boolean claimNext(int phase, int maxRows);
+
+    /**
+     * Materializes slice {@code slice} of a published {@link AtomicFrameSlice} lock-free outside the scheduler lock.
+     */
+    default void claimAtomicSlice(AtomicFrameSlice atomic, int slice) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Publishes remaining slices of an open native frame for lock-free atomic claiming starting at {@code baseOrdinal},
+     * or returns null when the source has no open native frame suitable for lock-free slicing.
+     */
+    default @Nullable AtomicFrameSlice tryPublishAtomicFrame(int phase, int maxRows, int baseOrdinal) {
+        return null;
+    }
 
     /**
      * The rows of the claimed morsel that the source reads, whose storage the delivery admits before the driver produces

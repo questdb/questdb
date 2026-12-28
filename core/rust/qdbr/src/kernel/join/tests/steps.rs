@@ -402,3 +402,120 @@ fn implied_key_outer_join_evaluates_null_key_pairs_strictly_once_under_volatile_
         }
     }
 }
+
+/// Verifies `Build::next_round_with_maps_step` yields bounded `Ok(None)` (`NotDone`) quanta
+/// on large multi-driver builds, resumes to exact probe results, and leaks zero bytes when
+/// dropped or renewed mid-round.
+#[test]
+fn bounded_join_next_round_step_yields_resumes_and_drops_cleanly() {
+    use crate::kernel::join::BuildDriver;
+    use crate::kernel::lists::Excess;
+    use std::sync::Arc;
+
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    {
+        let mut rng = seeded();
+        let n_rows = 80_000i64;
+        let build_rows: Vec<Row> = (0..n_rows).map(|i| vec![long(i), long(i * 3)]).collect();
+        let probe_rows: Vec<Row> = (0..1_000i64).map(|i| vec![long(i * 79), long(i)]).collect();
+        let case = join_of(JoinKind::INNER, SqlType::LONG, probe_rows, build_rows);
+        let spec = case.spec(allocator).unwrap();
+        let rel = &case.build;
+        let half = rel.rows.len() / 2;
+        let batch0 = rel.batch(&rel.rows[..half], &mut rng);
+        let batch1 = rel.batch(&rel.rows[half..], &mut rng);
+        let lasting = [0u8, 0u8];
+
+        // 1. Mid-round drop: advance one step, then drop build without finishing -> zero leaks.
+        {
+            let build_drop = Build::new(Arc::clone(&spec), n_rows as u64, 0, allocator).unwrap();
+            let mut bd0 = BuildDriver::new(Arc::clone(&spec), allocator).unwrap();
+            let mut bd1 = BuildDriver::new(Arc::clone(&spec), allocator).unwrap();
+            // SAFETY: batches live for push.
+            unsafe {
+                bd0.push(build_drop.partitioning(), &batch0.descs, half, &lasting)
+                    .unwrap();
+                bd1.push(
+                    build_drop.partitioning(),
+                    &batch1.descs,
+                    rel.rows.len() - half,
+                    &lasting,
+                )
+                .unwrap();
+            }
+            build_drop.finish(&mut bd0).unwrap();
+            build_drop.finish(&mut bd1).unwrap();
+            // SAFETY: no symbol dictionaries/maps needed for LONG keys.
+            let _ = unsafe { build_drop.next_round_with_maps_step(&[], &[], 2) }.unwrap();
+            drop((bd0, bd1, build_drop));
+        }
+
+        // 2. Full step-by-step resumption via `next_round_with_maps_step`.
+        let mut build = Build::new(Arc::clone(&spec), n_rows as u64, 0, allocator).unwrap();
+        let mut bd0 = BuildDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut bd1 = BuildDriver::new(Arc::clone(&spec), allocator).unwrap();
+        // SAFETY: batches live for push.
+        unsafe {
+            bd0.push(build.partitioning(), &batch0.descs, half, &lasting)
+                .unwrap();
+            bd1.push(
+                build.partitioning(),
+                &batch1.descs,
+                rel.rows.len() - half,
+                &lasting,
+            )
+            .unwrap();
+        }
+        build.finish(&mut bd0).unwrap();
+        build.finish(&mut bd1).unwrap();
+        batch0.end();
+        batch1.end();
+
+        let mut saw_not_done = false;
+        loop {
+            // SAFETY: no symbol dictionaries/maps needed for LONG keys.
+            match unsafe { build.next_round_with_maps_step(&[], &[], 2) }.unwrap() {
+                None => saw_not_done = true,
+                Some(0) => break,
+                Some(tasks) => {
+                    for task in 0..tasks {
+                        build.merge(&mut bd0, task).unwrap();
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_not_done,
+            "expected at least one NotDone yield in join next_round_with_maps_step"
+        );
+        assert_eq!(build.rows().unwrap(), n_rows as usize);
+
+        // Probe and confirm exact 1_000 matched rows.
+        let mut probe = ProbeDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let p_batch = case.probe.batch(&case.probe.rows, &mut rng);
+        let mut out = RowBatch::new(allocator);
+        let mut matched = 0usize;
+        // SAFETY: `p_batch` outlives probe.
+        unsafe {
+            probe
+                .begin(&build, &p_batch.descs, case.probe.rows.len())
+                .unwrap();
+            loop {
+                let progress = probe.next(&build, None, usize::MAX, &mut out).unwrap();
+                matched += out.rows();
+                if progress == Progress::NeedsInput || progress == Progress::DoneEarly {
+                    break;
+                }
+            }
+        }
+        p_batch.end();
+        assert_eq!(matched, 1_000);
+
+        let mut excess = Excess::new(0);
+        build.renew(0, &mut excess).unwrap();
+        bd0.renew(&mut build, &mut excess);
+        bd1.renew(&mut build, &mut excess);
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}

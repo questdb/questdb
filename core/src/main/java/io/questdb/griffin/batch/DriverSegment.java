@@ -83,6 +83,12 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     // the rows that a driver reads in about that time where a row costs little
     private static final long LEAD_ROWS = 64L * BatchRuntime.BATCH_ROW_COUNT;
     private static final int LEAD_WAITS = 2;
+    // Minimum concurrent driver launches before switching from linear wake-ups to a 2-way binary wake tree.
+    private static final int CHAINED_WAKE_THRESHOLD = 8;
+    private static final int HANDOFF_ARMED = 1;
+    private static final int HANDOFF_CANCELLED = 3;
+    private static final int HANDOFF_LAUNCHED = 2;
+    private static final int HANDOFF_NONE = 0;
     private final boolean canReadAhead;
     private final boolean canReadTail;
     private final MillisecondClock clock;
@@ -110,6 +116,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     };
     // the input, where the drivers of another segment run the stages of these over its rows, or null
     private final @Nullable HandedOutInput handedInput;
+    private final Runnable handoffCallback = this::onUpstreamHandoffComplete;
+    private final Object handoffLock = new Object();
     private final boolean hasPhases;
     private final InPlaceSink inPlaceSink = new InPlaceSink();
     // the steps of an open, which each execution takes
@@ -127,11 +135,15 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     // how the plan delivers the output to the consumer
     private final BatchDelivery plannedDelivery;
     private final boolean retainsNativePages;
+    private final LoneMorselScheduler loneScheduler = new LoneMorselScheduler();
     private final SegmentRows rows;
     private final FiberCancellationSignal stopSignal = new FiberCancellationSignal();
     // the scan the input reads, for the consumers that read it in order, or null for a fan-out
     private final @Nullable MorselScan scan;
-    private final MorselScheduler scheduler;
+    // active coordinator: loneScheduler when running lock-free on the owner, sharedScheduler otherwise
+    private MorselCoordinator scheduler;
+    // lazily allocated padded synchronized coordinator for multi-driver or task-backed executions
+    private @Nullable MorselScheduler sharedScheduler;
     private final IntList symbolColumns = new IntList(0);
     private final ObjList<BatchDriver> wakeups = new ObjList<>(0);
     // the registration of this execution's drivers as writers of batches for a consumer in the query's budget
@@ -161,14 +173,14 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     // whether resumeAfterErrors() has been enabled for this execution, to apply to late-opened drivers too
     private boolean isResumingAfterErrors;
     private boolean isStarted;
-    // whether the consumer has its own cloned symbol tables (skipped when isAloneOpen has no concurrent drivers)
+    // whether the consumer has its own cloned symbol tables (skipped when task state is deferred with no concurrent drivers)
     private boolean hasConsumerSymbolTables;
-    // whether the consumer runs the only driver itself, without a task, see BatchDriver#nextAlone
-    private boolean isAlone;
+    // whether rows.seedFirstObservations() has already run in this execution
+    private boolean hasSeededFirstObservations;
     // whether openDrivers() deferred full task/pool/delivery setup for a single-driver owner execution
-    private boolean isAloneOpen;
-    // whether the single-driver owner execution writes directly through DriverPipeline owned outputs without BufferPool/BatchLease
-    private boolean isDirectAlone;
+    private boolean isTaskStateDeferred;
+    // active execution mode of the segment; see transitionMode(Mode) for legal transitions
+    private Mode mode = Mode.PARALLEL;
     // whether the owner deferred launching driver 0 so it can drive it directly first
     private boolean isDriver0LaunchDeferred;
     // whether the delivery was opened for this execution
@@ -187,9 +199,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private boolean hasUsedPool;
     // whether waitAlone() can skip entering TaskWait.scope() (synchronous mapped scan with no async waits)
     private boolean canSkipWaitScope;
-    // whether the driver that runs alone leads others, which join it when it takes longer than they take to open and wake
-    private boolean isLeading;
-    // how long it ran before the current call of the consumer, when that began, and the waits it met
+    // how long a leading driver ran before the current call of the consumer, when that began, and the waits it met
     private long leadNanos;
     private int leadReadWaits;
     // the rows of an input that the leading driver may read to its end before others help, or -1 when it leads for a consumer
@@ -210,6 +220,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private long rowLimit;
     // whether the consumer left the lone driver with saved state, which goes on with the next call
     private boolean hasLeftAlone;
+    private int handoffLaunchCount;
+    private @Nullable SegmentPreparation handoffPrep;
+    private volatile int handoffState;
+    private @Nullable DriverSegment handoffUpstream;
     // the drivers that have a task in this execution: those that started
     private volatile int taskCount;
     private SqlExecutionContext context;
@@ -228,9 +242,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         final SegmentSpec spec = rows.getSpec();
         final ChainTraits traits = rows.getTraits();
         this.plannedDelivery = delivery;
-        this.scheduler = new MorselScheduler();
-        this.single = isLocal ? null : new ReadyGather(scheduler, delivery.mode() == BatchDelivery.Mode.UNORDERED, 1);
-        this.local = isLocal ? new LocalSinks(scheduler) : null;
+        this.scheduler = loneScheduler;
+        this.single = isLocal ? null : new ReadyGather(loneScheduler, delivery.mode() == BatchDelivery.Mode.UNORDERED, 1);
+        this.local = isLocal ? new LocalSinks(loneScheduler) : null;
         this.delivery = isLocal ? local : single;
         this.rows = rows;
         this.scan = rows.getInput().getScan();
@@ -367,9 +381,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     @Override
     public @Nullable BatchView next() {
-        if (isStarted && isAlone && !hasLeftAlone) {
+        if (isStarted && isAlone() && !hasLeftAlone) {
             final BatchView batch = nextAlone();
-            if (isAlone) {
+            if (isAlone()) {
                 return batch;
             }
         }
@@ -384,8 +398,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
         hasConsumerOtherWork = SideWork.isBesideOther();
         if (!isStarted) {
+            tryArmDirectHandoff();
             final boolean hasRows = openPhases();
             isStarted = true;
+            throwIfFailed();
             if (!hasRows && !hasHandedRows()) {
                 if (local != null) {
                     local.completeAlone(activeDriverCount, context.getCircuitBreaker());
@@ -394,11 +410,13 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 CairoException.rethrowCleanupFailure(stopDrivers(null));
                 return null;
             }
-            startDrivers(true);
+            if (handoffState != HANDOFF_LAUNCHED) {
+                startDrivers(true);
+            }
         }
-        if (isAlone) {
+        if (isAlone()) {
             final BatchView batch = nextAlone();
-            if (isAlone) {
+            if (isAlone()) {
                 return batch;
             }
         }
@@ -448,7 +466,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     @Override
     public @Nullable BatchView nextBuffered() {
-        if (isStarted && !isAlone && !isStopped && !driverError.hasError() && delivery instanceof OrderedGather gather) {
+        if (isStarted && !isAlone() && !isStopped && !driverError.hasError() && delivery instanceof OrderedGather gather) {
             final BatchLease lease;
             try {
                 lease = gather.takeBuffered(wakeups, deliveredOrdinal);
@@ -483,12 +501,14 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         final SqlExecutionContext executionContext = open.getExecutionContext();
         this.context = executionContext;
         isOpen = true;
+        isCountOnly = false;
         isPoolOpen = false;
         hasUsedPool = false;
         isDeliveryOpen = false;
         hasConsumerSymbolTables = false;
-        isAloneOpen = false;
-        isDirectAlone = false;
+        hasSeededFirstObservations = false;
+        isTaskStateDeferred = false;
+        mode = Mode.PARALLEL;
         isSingleFrame = false;
         canSkipWaitScope = false;
         isStarted = false;
@@ -496,7 +516,11 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isStopped = false;
         isDeliveryPaused = false;
         activeDriverCount = openDriverCount = lastOpenDriverCount = taskCount = 0;
-        isAlone = hasLeftAlone = isLeading = isResumingAfterErrors = isDriver0LaunchDeferred = false;
+        hasLeftAlone = isResumingAfterErrors = isDriver0LaunchDeferred = false;
+        handoffState = HANDOFF_NONE;
+        handoffUpstream = null;
+        handoffPrep = null;
+        handoffLaunchCount = 0;
         rowLimit = Long.MAX_VALUE;
         countedRows = 0;
         phaseAhead.reset();
@@ -546,9 +570,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 && drivers.getQuick(0).getSource() instanceof MorselSource singleSource
                 && singleSource.tryBindSingleFrame((TableScan) scan);
         int driverCount = 1;
+        final boolean isDeferringTaskState;
         if (isSingleFrame) {
             isSmall = true;
-            isAloneOpen = true;
+            isDeferringTaskState = true;
         } else {
             final DriverSegment producer = handedInput != null ? handedInput.getProducer() : null;
             isSmall = producer != null ? producer.isSmall : rows.isSmall() && !isSmallDataShared;
@@ -567,9 +592,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             final boolean isOwnerSingleDriver = !isAsyncIoPoll && (isSmall
                     || (driverCount == 1 && !isSmallDataShared
                     && (!hasContextWorkers || (rows.hasSmallSecondInputs() && (scan == null || scan.hasMappedPages())))));
-            isAloneOpen = producer == null && isOwnerSingleDriver && driverCount == 1 && !isSmallDataShared && canRunWithoutTask()
+            isDeferringTaskState = producer == null && isOwnerSingleDriver && driverCount == 1 && !isSmallDataShared && canRunWithoutTask()
                     && (dispatcher == null || !dispatcher.isQuiescing());
-            if (!isAloneOpen) {
+            if (!isDeferringTaskState) {
                 bind(executionContext);
                 reopenStop();
                 if (isOwnerSingleDriver) {
@@ -577,22 +602,23 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 }
             }
         }
+        isTaskStateDeferred = isDeferringTaskState;
+        transitionMode(isDeferringTaskState ? (local == null ? Mode.DIRECT : Mode.ALONE) : Mode.PARALLEL);
         activeDriverCount = driverCount;
-        if (isAloneOpen) {
+        if (isTaskStateDeferred) {
             bindAlone(executionContext);
         }
         rows.setDriverCount(driverCount);
         morselRowLimit = isSingleFrame ? BatchRuntime.BATCH_ROW_COUNT : rows.sizeMorsels(hooks.getMorselRows(), driverCount);
-        isDirectAlone = isAloneOpen && local == null;
-        if (!isDirectAlone && local == null) {
+        if (mode != Mode.DIRECT && local == null) {
             openPool(executionContext);
         }
-        canSkipWaitScope = isAloneOpen && (isSingleFrame || (scan != null && scan.hasMappedPages() && !rows.hasSecondInput()))
+        canSkipWaitScope = isTaskStateDeferred && (isSingleFrame || (scan != null && scan.hasMappedPages() && !rows.hasSecondInput()))
                 && executionContext.getCairoEngine().getBatchTestHooks().getPendingInjection() == null
                 && !drivers.getQuick(0).getPipeline().hasWaitingOperator();
         openDelivery();
         open.register(this);
-        if (isAloneOpen) {
+        if (isTaskStateDeferred) {
             startTime = Long.MAX_VALUE;
         } else {
             initStartTime(executionContext);
@@ -602,7 +628,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         // open as they get their tasks
         final boolean isOpenedByNeed = isSingleFrame || (!isSmallDataShared && canRunWithoutTask() && rows.canOpenLate());
         openDrivers(open, isOpenedByNeed ? 1 : driverCount);
-        if (symbolColumns.size() > 0 && !isSingleFrame && (!isAloneOpen || (hasContextWorkers && scan != null && !scan.hasMappedPages()))) {
+        if (symbolColumns.size() > 0 && !isSingleFrame && (!isTaskStateDeferred || (hasContextWorkers && scan != null && !scan.hasMappedPages()))) {
             open.then(openConsumerSymbolTables);
         }
     }
@@ -685,7 +711,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 return deliveredView(view, driver.getOrdinal());
             }
             if (!driver.hasFinishedInput()) {
-                if (!isDirectAlone && isLeadOver()) {
+                if (mode == Mode.LEADING && isLeadOver()) {
                     endLead();
                     return null;
                 }
@@ -704,19 +730,19 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * Whether the consumer runs a driver itself, without a task, see {@link BatchDriver#nextAlone()}.
      */
     boolean isAlone() {
-        return isAlone;
+        return mode != Mode.PARALLEL;
     }
 
     boolean isAloneOpen() {
-        return isAloneOpen;
+        return isTaskStateDeferred;
     }
 
     boolean isDirectAlone() {
-        return isDirectAlone;
+        return mode == Mode.DIRECT;
     }
 
     boolean isLeading() {
-        return isLeading;
+        return mode == Mode.LEADING;
     }
 
     @Override
@@ -729,14 +755,14 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * longer than all of them take to start.
      */
     boolean isLeadOver() {
-        if (!isLeading) {
+        if (mode != Mode.LEADING) {
             return false;
         }
         if (leadWaits > LEAD_WAITS || leadReadWaits > LEAD_READ_WAITS) {
             return true;
         }
         final long nanos = leadNanos + nanoClock.getTicks() - leadStart;
-        final long claimedRows = scheduler.getClaimedRowsAlone();
+        final long claimedRows = scheduler.getClaimedRows();
         // before the first claim nothing tells the pace
         return leadRows < 0 || claimedRows == 0
                 ? nanos >= LEAD_NANOS
@@ -755,7 +781,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * Moves the delivery past the morsels that the leading driver completed, whose batches it gave to the consumer itself.
      */
     void passMorsels() {
-        if (isLeading) {
+        if (mode == Mode.LEADING) {
             final BatchLease lease = delivery.take(wakeups);
             assert lease == null : "a leading driver delivers a batch";
             scheduler.resumeClaims(delivery.consumed(), wakeups);
@@ -766,15 +792,16 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * Has the other drivers join the first one, which goes on from where it is, now with a task as they do.
      */
     private void endLead() {
-        isAlone = isLeading = false;
+        transitionMode(Mode.PARALLEL);
         rows.setLeading(false);
         drivers.getQuick(0).limitBatchRows(BatchRuntime.BATCH_ROW_COUNT);
+        promoteSchedulerToShared();
         startTasks(true);
     }
 
     private @Nullable BatchView runAlone(BatchDriver driver) {
-        if (!isLeading) {
-            return driver.nextAlone(isDirectAlone);
+        if (mode != Mode.LEADING) {
+            return driver.nextAlone(mode == Mode.DIRECT);
         }
         leadStart = nanoClock.getTicks();
         try {
@@ -838,12 +865,14 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
         isOpen = false;
         isCountOnly = false;
+        hasSeededFirstObservations = false;
         isResumingAfterErrors = false;
         isDriver0LaunchDeferred = false;
         final boolean isSingleFrameBeforeRelease = isSingleFrame;
         isSingleFrame = false;
         enoughRows = Long.MAX_VALUE;
-        failure = taskCount > 0 ? stopTasks(stopDrivers(failure)) : closeProgress(stopDrivers(failure));
+        failure = stopDrivers(failure);
+        failure = taskCount > 0 ? stopTasks(failure) : closeProgress(failure);
         failure = phaseAhead.closeWait(failure);
         context = null;
         failure = rows.releasePreparations(releaseDelivery(failure));
@@ -1009,8 +1038,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         rows.setDriverCount(1);
         failure = releaseDelivery(failure);
         bindAlone(context);
-        isAloneOpen = true;
-        isDirectAlone = true;
+        isTaskStateDeferred = true;
+        transitionMode(Mode.DIRECT);
         canSkipWaitScope = scan != null && scan.hasMappedPages() && !rows.hasSecondInput()
                 && !drivers.getQuick(0).getPipeline().hasWaitingOperator();
         openDelivery();
@@ -1037,9 +1066,15 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             defect.throwError();
         }
         scan.rewind();
+        if (mode == Mode.LEADING) {
+            transitionMode(Mode.PARALLEL);
+            rows.setLeading(false);
+        } else if (mode == Mode.ALONE && !isTaskStateDeferred) {
+            transitionMode(Mode.PARALLEL);
+        }
         openDelivery();
         // what the stopped drivers raised belongs to the count, which has delivered its rows
-        if (isAloneOpen) {
+        if (isTaskStateDeferred) {
             isStopped = false;
         } else {
             reopenStop();
@@ -1048,7 +1083,11 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             drivers.getQuick(i).rewind();
         }
         isStarted = false;
+        hasSeededFirstObservations = false;
         isDriver0LaunchDeferred = false;
+        handoffState = HANDOFF_NONE;
+        handoffUpstream = null;
+        handoffPrep = null;
         taskCount = 0;
     }
 
@@ -1106,13 +1145,43 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     @TestOnly
+    public Mode getModeForTesting() {
+        return mode;
+    }
+
+    @TestOnly
+    public void failMorselForTesting(int ordinal, Throwable failure) {
+        scheduler.fail(ordinal, failure);
+    }
+
+    @TestOnly
+    public int getHandoffLaunchCountForTesting() {
+        return handoffLaunchCount;
+    }
+
+    @TestOnly
+    public boolean hasHandedInputForTesting() {
+        return handedInput != null;
+    }
+
+    @TestOnly
+    public boolean hasMorselInFlightForTesting() {
+        return scheduler.hasMorselInFlight();
+    }
+
+    @TestOnly
     public boolean isAloneOpenForTesting() {
-        return isAloneOpen;
+        return isTaskStateDeferred;
     }
 
     @TestOnly
     public boolean isDirectAloneForTesting() {
-        return isDirectAlone;
+        return mode == Mode.DIRECT;
+    }
+
+    @TestOnly
+    public boolean isUsingLoneSchedulerForTesting() {
+        return scheduler == loneScheduler;
     }
 
     boolean hasHandedInput() {
@@ -1413,8 +1482,12 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         return delivery;
     }
 
-    MorselScheduler scheduler() {
+    MorselCoordinator coordinator() {
         return scheduler;
+    }
+
+    MorselScheduler scheduler() {
+        return getOrCreateSharedScheduler();
     }
 
     /**
@@ -1472,14 +1545,18 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      */
     private void openDelivery() {
         final MemoryTracker tracker = context.getMemoryTracker();
+        final boolean isLone = isTaskStateDeferred && handedInput == null;
+        scheduler = isLone ? loneScheduler : getOrCreateSharedScheduler();
         if (local != null) {
+            local.setScheduler(scheduler);
             local.open(tracker, activeDriverCount);
             delivery = local;
             isDeliveryOpen = true;
         } else if (activeDriverCount == 1) {
             // one producer queues its batches in order, so a consumer that reads serial order needs no gather
+            single.setScheduler(scheduler);
             delivery = single;
-            if (isAloneOpen) {
+            if (isTaskStateDeferred) {
                 single.openAlone(tracker);
             } else {
                 single.open(tracker, 1, context.getCairoEngine().getBatchTestHooks().getGatherWaitObserver());
@@ -1488,6 +1565,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         } else if (plannedDelivery.mode() == BatchDelivery.Mode.UNORDERED) {
             if (readyGather == null) {
                 readyGather = new ReadyGather(scheduler, true, drivers.size());
+            } else {
+                readyGather.setScheduler(scheduler);
             }
             readyGather.open(tracker, activeDriverCount, context.getCairoEngine().getBatchTestHooks().getGatherWaitObserver());
             delivery = readyGather;
@@ -1495,12 +1574,14 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         } else {
             if (gather == null || gather.driverCount() != activeDriverCount) {
                 gather = new OrderedGather(scheduler, rows.getInput().isScanned(), activeDriverCount, Math.max(0, rows.ownedRowBytes()), nanoClock);
+            } else {
+                gather.setScheduler(scheduler);
             }
             gather.reset(tracker, context.getCairoEngine().getBatchTestHooks().getGatherWaitObserver());
             delivery = gather;
             isDeliveryOpen = true;
         }
-        final int writers = isDirectAlone ? 1 : delivery.getBatchWriterCount();
+        final int writers = mode == Mode.DIRECT ? 1 : delivery.getBatchWriterCount();
         if (writers > 0 && tracker != null && tracker.hasLimit()) {
             tracker.getBudget().register(batchWriters.withWriters(writers));
         }
@@ -1831,27 +1912,30 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * next call goes on.
      */
     private boolean openPhases() {
-        final boolean isLockFree = isAloneOpen && taskCount == 0 && handedInput == null;
         final int phaseCount = rows.getPhaseCount();
-        int phase = isLockFree ? scheduler.getPhaseAlone() : scheduler.getPhase();
+        int phase = scheduler.getPhase();
         while (phase < phaseCount) {
             final int reached = rows.prepare(phase, host);
             if (reached == phase) {
                 break;
             }
-            if (isLockFree) {
-                scheduler.skipToAlone(reached);
-            } else {
-                scheduler.skipTo(reached);
-            }
+            scheduler.skipTo(reached);
             phase = reached;
+        }
+        if (handoffState != HANDOFF_NONE) {
+            synchronized (handoffLock) {
+                if (handoffState == HANDOFF_LAUNCHED) {
+                    return phase < phaseCount;
+                }
+                disarmDirectHandoffLocked();
+            }
         }
         int end = Math.min(phase + 1, phaseCount);
         while (end < phaseCount && !rows.needsPreparation(end)) {
             end++;
         }
-        if (isLockFree) {
-            scheduler.openPhasesAlone(end);
+        if (scheduler == loneScheduler) {
+            scheduler.openPhases(end, null);
         } else {
             scheduler.openPhases(end, wakeups);
             wakeDrivers();
@@ -1909,39 +1993,54 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      */
     private void startDrivers(boolean isOwnerDrivingFirst) {
         if (activeDriverCount > 1) {
-            rows.seedFirstObservations();
+            seedFirstObservationsOnce();
         }
+        final Mode target;
         if (activeDriverCount == 1) {
             // while the runtime shuts down it refuses the task, which ends the query as QueryTaskGroup says
-            isAlone = isOwnerOnly() && canRunWithoutTask();
+            if (isOwnerOnly() && canRunWithoutTask() && scheduler.getFailedMorsel() < 0) {
+                target = mode == Mode.DIRECT ? Mode.DIRECT : Mode.ALONE;
+            } else {
+                target = Mode.PARALLEL;
+            }
         } else {
             final long rowCount = Math.min(enoughRows, rowLimit);
             final boolean hasFewRows = local == null && BatchRuntime.isSmall(rowCount);
             final boolean canEndEarly = hasFewRows || local != null && (local.canEndInput() || latestKeyCount() >= 0);
-            isAlone = isLeading = openDriverCount < activeDriverCount && !rows.hasCostlyRows() && (canEndEarly || isInputBrief());
+            final boolean isLeading = openDriverCount < activeDriverCount
+                    && !rows.hasCostlyRows()
+                    && scheduler.getFailedMorsel() < 0
+                    && (canEndEarly || isInputBrief());
             leadNanos = 0;
             leadReadWaits = 0;
             leadRows = canEndEarly ? -1 : rows.workBound();
             leadWaits = 0;
             if (isLeading) {
+                target = Mode.LEADING;
                 rows.setLeading(true);
-            }
-            if (isLeading && hasFewRows && rows.getTraits().isProjection()) {
-                // the driver reads no more rows than the consumer
-                drivers.getQuick(0).limitBatchRows((int) Math.max(1, rowCount));
+                if (hasFewRows && rows.getTraits().isProjection()) {
+                    // the driver reads no more rows than the consumer
+                    drivers.getQuick(0).limitBatchRows((int) Math.max(1, rowCount));
+                }
+            } else {
+                target = Mode.PARALLEL;
             }
         }
-        if (!isAlone && isAloneOpen) {
+        final Mode previousMode = mode;
+        final boolean wasTaskStateDeferred = isTaskStateDeferred;
+        if (target == Mode.PARALLEL && wasTaskStateDeferred) {
+            isTaskStateDeferred = false;
+        }
+        transitionMode(target);
+        if (mode == Mode.PARALLEL && wasTaskStateDeferred) {
             // Execution moved to task mode between openDrivers() and startDrivers() (e.g. runtime entered
             // quiescing or caller entered an async TaskWait.Sink); materialize deferred task state.
-            isAloneOpen = false;
             final MemoryTracker tracker = context.getMemoryTracker();
             bind(context);
             reopenStop();
             initStartTime(context);
             drivers.getQuick(0).initCircuitBreaker(context);
-            if (isDirectAlone) {
-                isDirectAlone = false;
+            if (previousMode == Mode.DIRECT) {
                 if (!isPoolOpen) {
                     openPool(context);
                 }
@@ -1954,6 +2053,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 single.open(tracker, 1, context.getCairoEngine().getBatchTestHooks().getGatherWaitObserver());
                 isDeliveryOpen = true;
             }
+            promoteSchedulerToShared();
             drivers.getQuick(0).updateWindowByteLimit(delivery.decodeWindowBytes());
             if (tracker != null && tracker.hasLimit()) {
                 final QueryBudget existing = batchWriters.getBudget();
@@ -1965,15 +2065,23 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                     tracker.getBudget().register(batchWriters.withWriters(writers));
                 }
             }
-        } else if (isDirectAlone) {
+        } else if (mode == Mode.DIRECT) {
             // the only batch of a single frame is there until the execution ends
             drivers.getQuick(0).openOwnedOutputs(context, isOutputRetained && !isSingleFrame);
+        } else if (mode != Mode.PARALLEL && handedInput == null && scheduler != loneScheduler) {
+            // Pre-start owner execution (ALONE after Host#useOwner, or LEADING) uses the lock-free
+            // coordinator until tasks actually launch in endLead(). HandedOutInput shares the coordinator
+            // with concurrent hand-out readers and stays on the synchronized MorselScheduler.
+            useLoneSchedulerFromShared();
+        }
+        if (mode != Mode.PARALLEL && openDriverCount > 0) {
+            drivers.getQuick(0).markAloneIdle();
         }
         final QueryBudget budget = batchWriters.getBudget();
         if (budget != null) {
             budget.startWriting(batchWriters);
         }
-        if (!isAlone) {
+        if (mode == Mode.PARALLEL) {
             startTasks(isOwnerDrivingFirst);
         }
     }
@@ -2007,8 +2115,165 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         } else {
             firstLaunched = 0;
         }
+        launchChainedTasks(firstLaunched);
+    }
+
+    /**
+     * Launches drivers {@code [firstLaunched, activeDriverCount)} using a 2-way binary tree of chained wake-ups
+     * when running with active workers and more than 2 drivers to launch, cutting owner launch overhead from
+     * O(drivers) to O(1) with O(log drivers) total wake depth.
+     */
+    private void launchChainedTasks(int firstLaunched) {
+        final int launchCount = activeDriverCount - firstLaunched;
+        if (launchCount <= 0) {
+            return;
+        }
+        if (launchCount > CHAINED_WAKE_THRESHOLD && hasWorkers() && isLaunching() && !isDispatcherQuiescing()) {
+            // 2-root binary tree over r in [0, launchCount): roots are r=0 and r=1,
+            // and node r wakes children 2*r+2 and 2*r+3, covering every node >= 2 exactly once.
+            for (int r = 0; r < launchCount; r++) {
+                final int c1 = 2 * r + 2;
+                if (c1 >= launchCount) {
+                    break;
+                }
+                final int c2 = c1 + 1 < launchCount ? firstLaunched + c1 + 1 : -1;
+                drivers.getQuick(firstLaunched + r).setLaunchChildren(firstLaunched + c1, c2);
+            }
+            drivers.getQuick(firstLaunched).wakeIfParked();
+            drivers.getQuick(firstLaunched + 1).wakeIfParked();
+            return;
+        }
         for (int i = firstLaunched; i < activeDriverCount; i++) {
             drivers.getQuick(i).wakeIfParked();
+        }
+    }
+
+    void wakeLaunchChildren(int child1, int child2) {
+        if (!isStopped) {
+            drivers.getQuick(child1).wakeIfParked();
+            if (child2 >= 0 && !isStopped) {
+                drivers.getQuick(child2).wakeIfParked();
+            }
+        }
+    }
+
+    private boolean isHandoffSourceEligible() {
+        return local != null
+                && activeDriverCount > 1
+                && hasWorkers()
+                && !isStopped
+                && !isTaskStateDeferred
+                && !isStarted;
+    }
+
+    /**
+     * Pre-stages this segment's drivers and arms a direct last-driver completion handoff on the single upstream
+     * blocking segment when safe, eliminating the owner-fiber wakeup bounce between chained parallel pipelines.
+     */
+    private void tryArmDirectHandoff() {
+        if (handoffState != HANDOFF_NONE
+                || activeDriverCount <= 1
+                || !hasWorkers()
+                || hasPhases
+                || isOwnerOnly()
+                || isDispatcherQuiescing()
+                || isTaskStateDeferred
+                || handedInput != null
+                || hasConsumerOtherWork
+                || rows.hasRuntimeFilters()
+                || PlanAnalysis.of(context) != null
+                || !rows.getSpec().getScheduler().isSingle()
+                || rows.getInput().reportedSize() == 0) {
+            return;
+        }
+        final long rowCount = Math.min(enoughRows, rowLimit);
+        final boolean hasFewRows = local == null && BatchRuntime.isSmall(rowCount);
+        final boolean canEndEarly = hasFewRows || local != null && (local.canEndInput() || latestKeyCount() >= 0);
+        if (canEndEarly || isInputBrief()) {
+            return;
+        }
+        final SegmentPreparation prep = rows.getSpec().getScheduler().getSinglePreparation();
+        if (prep == null) {
+            return;
+        }
+        final DriverSegment upstream = prep.getHandoffSegment();
+        if (upstream == null || !upstream.isHandoffSourceEligible()) {
+            return;
+        }
+        seedFirstObservationsOnce();
+        openOtherDrivers();
+        if (isPoolOpen) {
+            pool.setWriterCount(activeDriverCount);
+        }
+        bindStep();
+        for (int i = 0; i < activeDriverCount; i++) {
+            drivers.getQuick(i).renewTask();
+        }
+        synchronized (handoffLock) {
+            if (isStopped) {
+                return;
+            }
+            handoffUpstream = upstream;
+            handoffPrep = prep;
+            handoffState = HANDOFF_ARMED;
+        }
+        upstream.local.setCompletionHandoff(handoffCallback);
+    }
+
+    private void disarmDirectHandoffLocked() {
+        final DriverSegment upstream = handoffUpstream;
+        handoffUpstream = null;
+        handoffPrep = null;
+        if (handoffState == HANDOFF_ARMED) {
+            handoffState = HANDOFF_NONE;
+        }
+        if (upstream != null && upstream.local != null) {
+            upstream.local.clearCompletionHandoff();
+        }
+    }
+
+    private void onUpstreamHandoffComplete() {
+        synchronized (handoffLock) {
+            if (handoffState != HANDOFF_ARMED || isStopped) {
+                if (handoffState == HANDOFF_ARMED) {
+                    handoffState = HANDOFF_NONE;
+                }
+                return;
+            }
+            final DriverSegment upstream = handoffUpstream;
+            final SegmentPreparation prep = handoffPrep;
+            if (upstream == null || prep == null || upstream.isStopped() || upstream.driverError.hasError()) {
+                handoffState = HANDOFF_NONE;
+                return;
+            }
+            final boolean isReady;
+            try {
+                isReady = prep.finishForDirectHandoff();
+            } catch (Throwable th) {
+                handoffState = HANDOFF_NONE;
+                failDriver(stopGeneration, th);
+                return;
+            }
+            if (!isReady) {
+                handoffState = HANDOFF_NONE;
+                return;
+            }
+            scheduler.openPhases(1, null);
+            final QueryBudget budget = batchWriters.getBudget();
+            if (budget != null) {
+                budget.startWriting(batchWriters);
+            }
+            taskCount = activeDriverCount;
+            handoffState = HANDOFF_LAUNCHED;
+            handoffLaunchCount++;
+            launchChainedTasks(0);
+        }
+    }
+
+    private void seedFirstObservationsOnce() {
+        if (!hasSeededFirstObservations) {
+            hasSeededFirstObservations = true;
+            rows.seedFirstObservations();
         }
     }
 
@@ -2049,7 +2314,16 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (isStopped) {
             return failure;
         }
-        isStopped = true;
+        synchronized (handoffLock) {
+            isStopped = true;
+            final DriverSegment upstream = handoffUpstream;
+            handoffUpstream = null;
+            handoffPrep = null;
+            handoffState = HANDOFF_CANCELLED;
+            if (upstream != null && upstream.local != null) {
+                upstream.local.clearCompletionHandoff();
+            }
+        }
         isDriver0LaunchDeferred = false;
         if (taskCount > 0) {
             failure = stopIdleTasks(failure);
@@ -2058,18 +2332,14 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             failure = drivers.getQuick(0).stopAlone(failure);
         }
         failure = phaseAhead.closeWait(failure);
-        if (!isAloneOpen) {
+        if (!isTaskStateDeferred) {
             try {
                 stopSignal.cancel();
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
             }
         }
-        if (isAloneOpen && taskCount == 0 && handedInput == null) {
-            scheduler.stopAlone();
-        } else {
-            scheduler.stop();
-        }
+        scheduler.stop();
         if (isDeliveryOpen) {
             try {
                 delivery.stop();
@@ -2083,6 +2353,63 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             failure = Misc.foldCleanupFailure(failure, th);
         }
         return failure;
+    }
+
+    private MorselScheduler getOrCreateSharedScheduler() {
+        if (sharedScheduler == null) {
+            sharedScheduler = new MorselScheduler();
+        }
+        return sharedScheduler;
+    }
+
+    private void promoteSchedulerToShared() {
+        if (scheduler == loneScheduler) {
+            final MorselScheduler shared = getOrCreateSharedScheduler();
+            shared.adoptFrom(loneScheduler);
+            scheduler = shared;
+            delivery.setScheduler(shared);
+        }
+    }
+
+    private void useLoneSchedulerFromShared() {
+        assert scheduler instanceof MorselScheduler && taskCount == 0 && handedInput == null;
+        loneScheduler.adoptFrom((MorselScheduler) scheduler);
+        scheduler = loneScheduler;
+        delivery.setScheduler(loneScheduler);
+    }
+
+    private void transitionMode(Mode next) {
+        assert isValidModeTransition(mode, next) : "illegal DriverSegment mode transition: " + mode + " -> " + next;
+        mode = next;
+        assert !isTaskStateDeferred || mode == Mode.DIRECT || mode == Mode.ALONE
+                : "deferred task state is only valid in DIRECT or ALONE mode [mode=" + mode + ']';
+    }
+
+    private static boolean isValidModeTransition(Mode from, Mode to) {
+        if (from == to) {
+            return true;
+        }
+        return switch (from) {
+            case PARALLEL -> to == Mode.DIRECT || to == Mode.ALONE || to == Mode.LEADING;
+            case DIRECT, ALONE, LEADING -> to == Mode.PARALLEL;
+        };
+    }
+
+    /**
+     * Execution mode of a {@link DriverSegment}:
+     * <ul>
+     *     <li>{@link #DIRECT}: single-driver owner execution writing directly through owned pipeline outputs without
+     *     {@link BufferPool} or {@link BatchLease}.</li>
+     *     <li>{@link #ALONE}: single-driver owner execution without worker tasks (local sinks or reduced single driver).</li>
+     *     <li>{@link #LEADING}: multi-driver execution running driver 0 alone on the owner until lead ends.</li>
+     *     <li>{@link #PARALLEL}: task-backed multi-driver (or task-backed single-driver) execution.</li>
+     * </ul>
+     */
+    public enum Mode {
+        DIRECT,
+        ALONE,
+        LEADING,
+        PARALLEL
     }
 
     private void wakeDrivers() {
@@ -2152,6 +2479,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             if (activeDriverCount > 1) {
                 activeDriverCount = 1;
                 rows.setDriverCount(1);
+                if (isPoolOpen) {
+                    pool.setWriterCount(1);
+                }
                 failure = releaseDelivery(failure);
                 openDelivery();
             }

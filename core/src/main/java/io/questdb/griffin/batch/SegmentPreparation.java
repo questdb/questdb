@@ -119,6 +119,23 @@ public interface SegmentPreparation {
     boolean prepare(Host host);
 
     /**
+     * Upstream {@link DriverSegment} whose last finishing driver may directly hand off execution to the
+     * downstream segment, or null when direct handoff is not supported.
+     */
+    default @Nullable DriverSegment getHandoffSegment() {
+        return null;
+    }
+
+    /**
+     * Finalizes preparation state on the last finishing driver of {@link #getHandoffSegment()} before
+     * launching the downstream segment directly. Returns {@code true} if downstream drivers can start
+     * immediately in parallel, or {@code false} to fall back to the owner path.
+     */
+    default boolean finishForDirectHandoff() {
+        return false;
+    }
+
+    /**
      * Adds the evidence of the preparation of the open execution to {@code sink}.
      */
     default void readEvidence(ExchangeEvidence sink) {

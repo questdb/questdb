@@ -48,6 +48,8 @@ final class LocalSinks extends SegmentDelivery.Headless {
     private final ObjList<BatchDriver> waitingDrivers = new ObjList<>(0);
     // what the execution measures as EXPLAIN ANALYZE runs it, or null
     private @Nullable PlanAnalysis analysis;
+    // optional dependent-pipeline handoff invoked by the last finishing driver when local delivery completes cleanly
+    private volatile @Nullable Runnable completionHandoff;
     private int completedParts;
     private boolean isComplete;
     private int nextPart;
@@ -57,7 +59,7 @@ final class LocalSinks extends SegmentDelivery.Headless {
     // the operation the sink works for, where an analysis measures it
     private int step;
 
-    LocalSinks(MorselScheduler scheduler) {
+    LocalSinks(MorselCoordinator scheduler) {
         super(scheduler, true);
     }
 
@@ -109,12 +111,25 @@ final class LocalSinks extends SegmentDelivery.Headless {
         if (driver.checkCancelled()) {
             return Finish.DONE;
         }
+        final boolean isFailed = hasFailed();
         final int parts;
         final int planner = enter();
         try {
-            parts = sink == null || hasFailed() ? 0 : sink.combine();
+            parts = sink == null || isFailed ? 0 : sink.combine();
         } finally {
             leave(planner);
+        }
+        if (parts == 0 && !isFailed) {
+            final Runnable handoff = completionHandoff;
+            if (handoff != null) {
+                completionHandoff = null;
+                try {
+                    handoff.run();
+                } finally {
+                    beginRound(0);
+                }
+                return Finish.DONE;
+            }
         }
         beginRound(parts);
         return parts == 0 ? Finish.DONE : Finish.CALL_AGAIN;
@@ -171,12 +186,14 @@ final class LocalSinks extends SegmentDelivery.Headless {
 
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
+        completionHandoff = null;
         clearTracker();
         return failure;
     }
 
     @Override
     public void stop() {
+        completionHandoff = null;
     }
 
     @Override
@@ -286,12 +303,21 @@ final class LocalSinks extends SegmentDelivery.Headless {
     @Override
     void open(@Nullable MemoryTracker tracker, int driverCount) {
         super.open(tracker, driverCount);
+        completionHandoff = null;
         waitingDrivers.clear();
         driverParts.setAll(driverCount, FINISHING);
         completedParts = 0;
         isComplete = false;
         nextPart = driverCount;
         partCount = driverCount;
+    }
+
+    void clearCompletionHandoff() {
+        completionHandoff = null;
+    }
+
+    void setCompletionHandoff(@Nullable Runnable handoff) {
+        completionHandoff = handoff;
     }
 
     /**

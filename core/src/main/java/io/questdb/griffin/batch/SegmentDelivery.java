@@ -236,6 +236,12 @@ public interface SegmentDelivery {
     @Nullable Throwable release(@Nullable Throwable failure);
 
     /**
+     * Binds the active {@link MorselCoordinator} when a segment promotes or demotes between lone and shared execution.
+     */
+    default void setScheduler(MorselCoordinator scheduler) {
+    }
+
+    /**
      * Refuses the output of the drivers that still run and lets go of the batches it holds.
      */
     void stop();
@@ -261,13 +267,18 @@ public interface SegmentDelivery {
      */
     abstract class Headless implements SegmentDelivery {
         protected final boolean isArrivalFailure;
-        protected final MorselScheduler scheduler;
+        protected MorselCoordinator scheduler;
         protected int driverCount;
         protected @Nullable MemoryTracker tracker;
 
-        protected Headless(MorselScheduler scheduler, boolean isArrivalFailure) {
+        protected Headless(MorselCoordinator scheduler, boolean isArrivalFailure) {
             this.scheduler = scheduler;
             this.isArrivalFailure = isArrivalFailure;
+        }
+
+        @Override
+        public void setScheduler(MorselCoordinator scheduler) {
+            this.scheduler = scheduler;
         }
 
         @Override

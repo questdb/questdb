@@ -108,6 +108,22 @@ public abstract class AbstractFullPartitionFrameCursor implements PartitionFrame
         return reader.getLogicalRowCount();
     }
 
+    /**
+     * Advances past the current partition without opening its files.
+     */
+    public abstract void advancePartitionIndex();
+
+    /**
+     * Returns the next partition index to scan without opening it, or -1 if exhausted.
+     */
+    public abstract int peekNextPartitionIndex();
+
+    /**
+     * Returns the partition index that follows {@code currentPartitionIndex} in scan order without
+     * mutating cursor state or opening partition files, or -1 if exhausted.
+     */
+    public abstract int peekPartitionIndexAfter(int currentPartitionIndex);
+
     @Override
     public void toPartition(int targetPartitionIndex) {
         this.partitionIndex = targetPartitionIndex;

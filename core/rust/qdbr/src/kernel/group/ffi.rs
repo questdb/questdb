@@ -355,7 +355,8 @@ pub extern "C" fn qdb_group_begin(driver: *mut Held<GroupDriver>, morsel: i64) -
     call(CONTEXT, run)
 }
 
-/// Groups a batch and returns the [`Progress`]: [`Progress::NeedsInput`], or
+/// Groups a batch and returns the [`Progress`]: [`Progress::NeedsInput`],
+/// [`Progress::NotDone`] while compacting spilled partitions in bounded quanta, or
 /// [`Progress::Failed`], see [`qdb_group_failure`].
 #[no_mangle]
 pub extern "C" fn qdb_group_push(
@@ -366,7 +367,7 @@ pub extern "C" fn qdb_group_push(
     // SAFETY: the thread owns the driver, and Java describes its batch.
     let run = || unsafe {
         let driver = &mut live_mut(driver, "driver")?.value;
-        let progress = driver.push(&live(grouping, "grouping")?.value, &input_of(input)?)?;
+        let progress = driver.push_step(&live(grouping, "grouping")?.value, &input_of(input)?)?;
         Ok(progress.code())
     };
     call(CONTEXT, run)
@@ -403,6 +404,20 @@ pub extern "C" fn qdb_group_finish(
 pub extern "C" fn qdb_group_next_round(grouping: *const Held<Grouping>) -> i64 {
     // SAFETY: Java passes a live grouping.
     let run = || unsafe { live(grouping, "grouping") }.and_then(|it| it.value.next_round());
+    call(CONTEXT, run)
+}
+
+/// Bounded cooperative step of [`qdb_group_next_round`]: returns `-1` when a single-threaded
+/// merge step yielded for cancellation checks, `0` when the result is ready, or `tasks > 0`.
+#[no_mangle]
+pub extern "C" fn qdb_group_next_round_step(grouping: *const Held<Grouping>) -> i64 {
+    // SAFETY: Java passes a live grouping.
+    let run = || {
+        unsafe { live(grouping, "grouping") }?
+            .value
+            .next_round_step()
+            .map(|step| step.map_or(-1i64, |tasks| tasks as i64))
+    };
     call(CONTEXT, run)
 }
 
@@ -566,7 +581,8 @@ pub extern "C" fn qdb_group_reader_keep_texts(
     call(CONTEXT, run)
 }
 
-/// Writes the next groups of the part to `batch`, and returns the [`Progress`].
+/// Writes the next groups of the part to `batch`, and returns the [`Progress`] (including
+/// [`Progress::NotDone`] while finalizing large aggregate states such as `mode()`).
 #[no_mangle]
 pub extern "C" fn qdb_group_reader_next(
     reader: *mut Held<GroupReader>,
@@ -577,7 +593,7 @@ pub extern "C" fn qdb_group_reader_next(
     let run = || unsafe {
         let reader = &mut live_mut(reader, "reader")?.value;
         let batch = &mut live_mut(batch, "batch")?.value;
-        let progress = reader.next(&live(grouping, "grouping")?.value, batch)?;
+        let progress = reader.next_step(&live(grouping, "grouping")?.value, batch)?;
         Ok(progress.code())
     };
     call(CONTEXT, run)

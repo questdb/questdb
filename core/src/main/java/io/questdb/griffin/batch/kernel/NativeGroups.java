@@ -69,6 +69,8 @@ public final class NativeGroups {
     /** The number of the first keys that order the rows, see {@link NativeStreamGroups}. */
     public static final int SPEC_ORDERED_COUNT_OFFSET = 16;
     public static final int SPEC_SIZE = 48;
+    /** Return value of {@link #nextRoundStep} when a bounded merge quantum yielded for cancellation checks. */
+    public static final int ROUND_NOT_DONE = -1;
     private static final MethodHandle BEGIN = NativeCalls.bind("qdb_group_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BEGIN_PART = NativeCalls.bindGetter("qdb_group_reader_begin", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle COUNT = NativeCalls.bindGetter("qdb_group_count", JAVA_LONG);
@@ -89,6 +91,7 @@ public final class NativeGroups {
     private static final MethodHandle MERGE = NativeCalls.bind("qdb_group_merge", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT = NativeCalls.bind("qdb_group_reader_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT_ROUND = NativeCalls.bind("qdb_group_next_round", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle NEXT_ROUND_STEP = NativeCalls.bind("qdb_group_next_round_step", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle PARTS = NativeCalls.bindGetter("qdb_group_parts", JAVA_LONG);
     private static final MethodHandle PART_BYTES = NativeCalls.bind("qdb_group_part_bytes", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle PUSH = NativeCalls.bind("qdb_group_push", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -294,6 +297,18 @@ public final class NativeGroups {
     public static int nextRound(long grouping) {
         try {
             return (int) NativeCalls.check((long) NEXT_ROUND.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Bounded cooperative step of {@link #nextRound}: returns {@link #ROUND_NOT_DONE} when a single-threaded merge
+     * quantum yielded for cancellation checks, 0 when groups are complete, or a positive task count for the next round.
+     */
+    public static int nextRoundStep(long grouping) {
+        try {
+            return (int) NativeCalls.check((long) NEXT_ROUND_STEP.invokeExact(grouping));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

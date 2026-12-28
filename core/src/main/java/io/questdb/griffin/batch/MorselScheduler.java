@@ -28,8 +28,12 @@ package io.questdb.griffin.batch;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.griffin.QueryPendingException;
+import io.questdb.griffin.batch.scan.AtomicFrameSlice;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
+
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 
 /**
  * Hands out the morsels of the rows of a driver segment in order, one claim at a time. A claim that only cuts a morsel
@@ -47,7 +51,7 @@ import org.jetbrains.annotations.Nullable;
  * the last row it reads costs nothing; any other as soon as a driver waits for the phase. The driver then parks until the
  * last morsel ends or the consumer opens the phase, see {@link #openPhases}.
  */
-final class MorselScheduler extends MorselSchedulerTrailingPadding {
+final class MorselScheduler extends MorselSchedulerTrailingPadding implements MorselCoordinator {
     static final int EXHAUSTED = -1;
     // the driver would have to wait, which it does without decode pages: it lets go of them and claims again
     static final int HOLDS_PAGES = -5;
@@ -78,7 +82,11 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     private int errorOrdinal;
     // the claims of the execution that a driver held outside the lock
     private int heldClaimCount;
-    private int inFlight;
+    // 128-byte padded atomic count of morsels currently in flight (isolated from claim-hot and read-mostly cache lines)
+    private final AtomicInFlight inFlight = new AtomicInFlight();
+    // volatile mirrors of waiter-queue emptiness for lock-free fast paths
+    private volatile boolean hasClaimWaiters;
+    private volatile boolean hasPhaseWaiters;
     // whether the recorded failure is a row-level error that may be forgotten when a LIMIT needs no rows from its morsel
     private boolean isErrorForgettable;
     // whether the current phase waits until the morsels in flight, those of the phases before it, completed
@@ -118,7 +126,8 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
                 || failure instanceof ClassCastException);
     }
 
-    int claim(BatchDriver driver, int maxRows) {
+    @Override
+    public int claim(BatchDriver driver, int maxRows) {
         while (true) {
             final int ordinal = claimOnce(driver, maxRows);
             if (ordinal != PHASE_ENDED) {
@@ -127,55 +136,9 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         }
     }
 
-    /**
-     * Claims a morsel as {@link #claim} does for the only driver of an execution, or the one that leads the others, which the
-     * consumer runs itself: {@link #UNPREPARED} tells the consumer to prepare the phase. A failure of the claim reaches the
-     * consumer at once, as it has read the rows before.
-     */
-    int claimAlone(BatchDriver driver, int maxRows) {
-        while (next < end) {
-            if (phase >= openPhases) {
-                return UNPREPARED;
-            }
-            enterPhase(driver);
-            final DriverPipeline pipeline = driver.getPipeline();
-            final boolean claimed;
-            try {
-                claimed = pipeline.claim(phase, nextMorselRows(maxRows));
-            } catch (QueryPendingException e) {
-                isClaiming = true;
-                pendingClaim = driver;
-                throw e;
-            } catch (Throwable th) {
-                isClaiming = false;
-                pendingClaim = null;
-                throw th;
-            }
-            if (isClaiming || pendingClaim != null) {
-                isClaiming = false;
-                pendingClaim = null;
-            }
-            if (claimed) {
-                return onClaimed(pipeline);
-            }
-            leavePhase(rows.nextPhase(phase));
-        }
-        if (pendingClaim == driver) {
-            isClaiming = false;
-            pendingClaim = null;
-        }
-        return EXHAUSTED;
-    }
-
-    boolean hasPendingClaim() {
+    @Override
+    public boolean hasPendingClaim() {
         return pendingClaim != null;
-    }
-
-    /**
-     * Lock-free completion for a single driver running alone with no concurrent sibling drivers or phase waiters.
-     */
-    void completeAlone() {
-        inFlight--;
     }
 
     /**
@@ -183,7 +146,8 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      * last one before a phase that waited for it wakes the drivers that wait to read the phase, or, after a failure, to
      * find that no morsel is left.
      */
-    boolean complete() {
+    @Override
+    public boolean complete() {
         return complete(0, null);
     }
 
@@ -192,7 +156,17 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      * wakes any claim and window waiters now eligible into {@code wakeups}, and returns whether this was the
      * last morsel before a phase that the consumer must prepare.
      */
-    boolean complete(int consumed, @Nullable ObjList<BatchDriver> wakeups) {
+    @Override
+    public boolean complete(int consumed, @Nullable ObjList<BatchDriver> wakeups) {
+        final boolean isDecremented;
+        if (window == Integer.MAX_VALUE && delivery.canClaimAhead() && !hasClaimWaiters) {
+            if (inFlight.decrementAndGet() > 0) {
+                return false;
+            }
+            isDecremented = true;
+        } else {
+            isDecremented = false;
+        }
         final boolean isPreparationDue;
         synchronized (this) {
             if (consumed > this.consumed) {
@@ -201,7 +175,8 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
             if (wakeups != null) {
                 wakeEligibleClaimAndWindowWaiters(wakeups);
             }
-            if (--inFlight > 0 || phaseWaitersHead == phaseWaiters.size()) {
+            final int remaining = isDecremented ? inFlight.get() : inFlight.decrementAndGet();
+            if (remaining > 0 || phaseWaitersHead == phaseWaiters.size()) {
                 return false;
             }
             isPreparationDue = isPreparationDue(false);
@@ -213,7 +188,8 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     /**
      * The ordinal from which on the consumer needs no morsel, those in flight included.
      */
-    int end() {
+    @Override
+    public int end() {
         return end;
     }
 
@@ -221,8 +197,10 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      * Ends the input, see {@link DriverSegment#endInput()}, and wakes waiting drivers. The morsels claimed
      * so far stay before {@link #end()}, as the consumer reads what the drivers found in them.
      */
-    void endInput() {
+    @Override
+    public void endInput() {
         synchronized (this) {
+            retireAtomicFrame();
             end = Math.min(end, next);
             hasInputEnded = true;
         }
@@ -233,8 +211,10 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      * Ends the input before morsel {@code ordinal}, see {@link DriverSegment#endInput(int)}, forgets the failure of a morsel
      * from there on, and wakes waiting drivers.
      */
-    void endInput(int ordinal) {
+    @Override
+    public void endInput(int ordinal) {
         synchronized (this) {
+            retireAtomicFrame();
             end = Math.min(end, ordinal);
             if (isErrorForgettable && errorOrdinal >= ordinal) {
                 error.clear();
@@ -248,20 +228,24 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      * Enters morsel {@code ordinal} of another segment, whose driver hands out its rows, see {@link HandedOutInput}, in place
      * of a claim. The morsels that the drivers claim follow it.
      */
-    synchronized void enter(int ordinal) {
+    @Override
+    public synchronized void enter(int ordinal) {
+        assert activeAtomicFrame == null;
         next = Math.max(next, ordinal + 1);
-        inFlight++;
+        inFlight.increment();
     }
 
     /**
      * Records the failure of morsel {@code ordinal}, the last one of the execution unless an earlier one fails, and ends
      * it as {@link #complete()} does. Returns false, and records nothing, when the consumer needs no more of the morsel.
      */
-    boolean fail(int ordinal, Throwable th) {
+    @Override
+    public boolean fail(int ordinal, Throwable th) {
         final boolean isNeeded;
         final boolean isExhausted;
         final boolean isForgettable = isForgettableFailure(th);
         synchronized (this) {
+            retireAtomicFrame();
             isNeeded = !isForgettable || needsMorsel(ordinal);
             if (isNeeded) {
                 recordFailure(ordinal, th, isForgettable);
@@ -279,99 +263,96 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     /**
      * The number of morsels that drivers claimed.
      */
-    synchronized int getClaimedCount() {
-        return next;
+    @Override
+    public synchronized int getClaimedCount() {
+        final AtomicFrameSlice atomic = activeAtomicFrame;
+        return atomic != null ? atomic.getBaseOrdinal() + atomic.claimedCount() : next;
+    }
+
+    @Override
+    public synchronized long getClaimedRows() {
+        final AtomicFrameSlice atomic = activeAtomicFrame;
+        return atomic != null ? claimedRows + atomic.rowsForClaimedSlices(atomic.claimedCount()) : claimedRows;
     }
 
     /**
      * The morsel whose failure the consumer meets, or -1.
      */
-    synchronized int getFailedMorsel() {
+    @Override
+    public synchronized int getFailedMorsel() {
         return error.hasError() ? errorOrdinal : -1;
     }
 
-    synchronized boolean isErrorForgettable() {
+    @Override
+    public synchronized boolean isErrorForgettable() {
         return isErrorForgettable;
     }
 
-    /**
-     * The rows that the claims of the phase hold, for a single driver running alone with no concurrent sibling drivers.
-     */
-    long getClaimedRowsAlone() {
-        return claimedRows;
-    }
-
-    synchronized int getHeldClaimCount() {
+    @Override
+    public synchronized int getHeldClaimCount() {
         return heldClaimCount;
     }
 
-    synchronized int getPhase() {
+    @Override
+    public synchronized int getPhase() {
         return phase;
     }
 
-    /**
-     * Lock-free phase read for a single driver running alone with no concurrent sibling drivers.
-     */
-    int getPhaseAlone() {
-        return phase;
-    }
-
-    synchronized boolean hasClaimWaiters() {
+    @Override
+    public synchronized boolean hasClaimWaiters() {
         return !isClaiming && claimWaitersHead < claimWaiters.size();
     }
 
-    synchronized boolean hasMorselInFlight() {
-        return inFlight > 0;
+    @Override
+    public synchronized boolean hasMorselInFlight() {
+        return inFlight.get() > 0;
     }
 
-    synchronized boolean isComplete() {
-        return next >= end && inFlight == 0 && !isClaiming;
+    @Override
+    public synchronized boolean isComplete() {
+        return activeAtomicFrame == null && next >= end && inFlight.get() == 0 && !isClaiming;
     }
 
     /**
      * Whether the consumer needs no more rows of morsel {@code ordinal}, or with -1 no other morsel.
      */
-    synchronized boolean isInputEnded(int ordinal) {
-        return hasInputEnded || (ordinal >= 0 ? ordinal : next) >= end;
+    @Override
+    public synchronized boolean isInputEnded(int ordinal) {
+        return hasInputEnded || (ordinal >= 0 ? ordinal : getClaimedCount()) >= end;
     }
 
     /**
      * Whether the drivers claimed every morsel before a phase that the consumer must prepare, and completed them, unless the
      * consumer prepares it {@code isAhead}, beside the drivers that still read one.
      */
-    synchronized boolean isPreparationDue(boolean isAhead) {
-        return phase >= openPhases && next < end && (isAhead || inFlight == 0);
+    @Override
+    public synchronized boolean isPreparationDue(boolean isAhead) {
+        return phase >= openPhases && next < end && (isAhead || inFlight.get() == 0);
     }
 
     /**
      * Whether the consumer needs the rows of morsel {@code ordinal} that its driver has not read.
      */
-    boolean needsMorsel(int ordinal) {
+    @Override
+    public boolean needsMorsel(int ordinal) {
         return ordinal < end && !hasInputEnded;
-    }
-
-    /**
-     * Lock-free phase open for a single driver running alone with no concurrent sibling drivers or waiters.
-     */
-    void openPhasesAlone(int openPhases) {
-        this.openPhases = openPhases;
-        if (phase >= openPhases) {
-            end = Math.min(end, next);
-        } else {
-            startPhase(phase);
-        }
     }
 
     /**
      * Opens the phases before {@code openPhases}, which the consumer prepared as far as they need it, and adds the drivers
      * that wait for them to {@code wakeups}. The drivers find no morsel left when the current phase is none of them.
      */
-    synchronized void openPhases(int openPhases, ObjList<BatchDriver> wakeups) {
+    @Override
+    public synchronized void openPhases(int openPhases, @Nullable ObjList<BatchDriver> wakeups) {
         this.openPhases = openPhases;
         if (phase >= openPhases) {
+            retireAtomicFrame();
             end = Math.min(end, next);
         } else {
             startPhase(phase);
+        }
+        if (wakeups == null) {
+            return;
         }
         if (next < end && isPhaseSolo) {
             if (phaseWaitersHead < phaseWaiters.size()) {
@@ -380,6 +361,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         } else {
             drainWaiters(phaseWaiters, phaseWaitersHead, wakeups);
             phaseWaitersHead = 0;
+            hasPhaseWaiters = false;
         }
         if (next >= end) {
             drainWaiters(windowWaiters, windowWaitersHead, wakeups);
@@ -387,6 +369,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
             if (!isClaiming) {
                 drainWaiters(claimWaiters, claimWaitersHead, wakeups);
                 claimWaitersHead = 0;
+                hasClaimWaiters = false;
             }
         }
     }
@@ -395,27 +378,33 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      * Starts an execution whose drivers read {@code rows}, as far ahead of their consumer as {@code delivery} lets them, in
      * morsels as {@link SegmentRows#nextMorselRows} cuts them. No phase is open yet, see {@link #openPhases}.
      */
-    void reset(SegmentDelivery delivery, SegmentRows rows) {
+    @Override
+    public void reset(SegmentDelivery delivery, SegmentRows rows) {
         this.delivery = delivery;
         this.window = delivery.claimWindow();
         this.rows = rows;
+        activeAtomicFrame = null;
         claimedRows = heldClaimCount = 0;
         phase = openPhases = 0;
         hasInputEnded = isPhaseBarred = isPhaseSolo = false;
         isClaiming = false;
         pendingClaim = null;
         soloDriver = null;
-        next = consumed = inFlight = wokenNext = 0;
+        next = consumed = wokenNext = 0;
+        inFlight.set(0);
         end = errorOrdinal = Integer.MAX_VALUE;
         isErrorForgettable = false;
         claimWaiters.clear();
         phaseWaiters.clear();
         windowWaiters.clear();
         claimWaitersHead = phaseWaitersHead = windowWaitersHead = 0;
+        hasClaimWaiters = false;
+        hasPhaseWaiters = false;
         error.clear();
     }
 
-    synchronized void resumeClaims(int consumed, ObjList<BatchDriver> wakeups) {
+    @Override
+    public synchronized void resumeClaims(int consumed, ObjList<BatchDriver> wakeups) {
         if (consumed > this.consumed) {
             this.consumed = consumed;
         }
@@ -423,36 +412,18 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     }
 
     /**
-     * Lock-free phase skip for a single driver running alone with no concurrent sibling drivers.
-     */
-    void skipToAlone(int phase) {
-        assert !isClaiming && phase > this.phase;
-        this.phase = phase;
-        claimedRows = 0;
-    }
-
-    /**
      * Passes over the phases before {@code phase}, which hold no row, while no driver claims.
      */
-    synchronized void skipTo(int phase) {
-        assert !isClaiming && phase > this.phase;
+    @Override
+    public synchronized void skipTo(int phase) {
+        assert !isClaiming && activeAtomicFrame == null && phase > this.phase;
         this.phase = phase;
         claimedRows = 0;
     }
 
-    /**
-     * Lock-free stop for a single driver running alone with no concurrent sibling drivers or waiters.
-     */
-    void stopAlone() {
-        isClaiming = false;
-        pendingClaim = null;
-        wokenNext = 0;
-        end = Math.min(end, next);
-        isErrorForgettable = false;
-        error.clear();
-    }
-
-    synchronized void stop() {
+    @Override
+    public synchronized void stop() {
+        retireAtomicFrame();
         isClaiming = false;
         pendingClaim = null;
         wokenNext = 0;
@@ -460,15 +431,82 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         phaseWaiters.clear();
         windowWaiters.clear();
         claimWaitersHead = phaseWaitersHead = windowWaitersHead = 0;
+        hasClaimWaiters = false;
+        hasPhaseWaiters = false;
         end = Math.min(end, next);
         isErrorForgettable = false;
         error.clear();
     }
 
-    void throwIfFailed() {
+    @Override
+    public void throwIfFailed() {
         if (error.hasError()) {
             error.throwError();
         }
+    }
+
+    /**
+     * Adopts live scheduler state from {@code lone} on the owner thread when promoting a single-driver or
+     * leading execution to {@link DriverSegment.Mode#PARALLEL} before any worker task starts.
+     */
+    synchronized void adoptFrom(LoneMorselScheduler lone) {
+        this.delivery = lone.delivery;
+        this.window = lone.delivery.claimWindow();
+        this.rows = lone.rows;
+        this.activeAtomicFrame = null;
+        this.claimedRows = lone.claimedRows;
+        this.heldClaimCount = 0;
+        this.phase = lone.phase;
+        this.openPhases = lone.openPhases;
+        this.hasInputEnded = lone.hasInputEnded;
+        this.isPhaseBarred = lone.isPhaseBarred;
+        this.isPhaseSolo = lone.isPhaseSolo;
+        this.isClaiming = lone.isClaiming;
+        this.pendingClaim = lone.pendingClaim;
+        this.soloDriver = lone.soloDriver;
+        this.next = lone.next;
+        this.consumed = lone.consumed;
+        this.inFlight.set(lone.inFlight);
+        this.wokenNext = 0;
+        this.end = lone.end;
+        this.claimWaiters.clear();
+        this.phaseWaiters.clear();
+        this.windowWaiters.clear();
+        this.claimWaitersHead = this.phaseWaitersHead = this.windowWaitersHead = 0;
+        this.hasClaimWaiters = false;
+        this.hasPhaseWaiters = false;
+        this.error.clear();
+        this.errorOrdinal = Integer.MAX_VALUE;
+        this.isErrorForgettable = false;
+        if (lone.error != null) {
+            recordFailure(lone.errorOrdinal, lone.error, lone.isErrorForgettable);
+        }
+    }
+
+    /**
+     * Copies pre-start state into {@code lone} on the owner thread before any sibling tasks exist.
+     */
+    synchronized void copyToLone(LoneMorselScheduler lone) {
+        assert activeAtomicFrame == null && !error.hasError() && claimWaitersHead == claimWaiters.size()
+                && phaseWaitersHead == phaseWaiters.size() && windowWaitersHead == windowWaiters.size();
+        lone.delivery = this.delivery;
+        lone.rows = this.rows;
+        lone.claimedRows = this.claimedRows;
+        lone.phase = this.phase;
+        lone.openPhases = this.openPhases;
+        lone.hasInputEnded = this.hasInputEnded;
+        lone.isPhaseBarred = this.isPhaseBarred;
+        lone.isPhaseSolo = this.isPhaseSolo;
+        lone.isClaiming = this.isClaiming;
+        lone.pendingClaim = this.pendingClaim;
+        lone.soloDriver = this.soloDriver;
+        lone.next = this.next;
+        lone.consumed = this.consumed;
+        lone.inFlight = this.inFlight.get();
+        lone.end = this.end;
+        lone.errorOrdinal = Integer.MAX_VALUE;
+        lone.isErrorForgettable = false;
+        lone.error = null;
     }
 
     /**
@@ -476,26 +514,66 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      * another one, or the same again, follows it.
      */
     private int claimOnce(BatchDriver driver, int maxRows) {
+        final AtomicFrameSlice atomic = activeAtomicFrame;
+        if (atomic != null && window == Integer.MAX_VALUE && !hasInputEnded && end == Integer.MAX_VALUE) {
+            inFlight.increment();
+            final long prev = atomic.tryClaimRaw();
+            if (prev >= 0) {
+                final int slice = (int) prev;
+                if (slice < atomic.getSliceCount()) {
+                    try {
+                        driver.getPipeline().claimAtomicSlice(atomic, slice);
+                    } catch (Throwable th) {
+                        releaseFailedAtomicClaim(driver);
+                        throw th;
+                    }
+                    return atomic.getBaseOrdinal() + slice;
+                }
+            }
+            if (inFlight.decrementAndGet() == 0 && onZeroInFlight()) {
+                driver.getSegment().signal();
+            }
+        }
         final int claimed;
         final int morselRows;
         boolean isPatient = true;
         while (true) {
-            boolean wakeExhausted = false;
+            boolean isWakingExhausted = false;
+            boolean isWakingAllClaims = false;
             int fastOutcome = Integer.MIN_VALUE;
             BatchDriver fastWaiter = null;
+            AtomicFrameSlice lockedAtomic = null;
+            int lockedSlice = -1;
             synchronized (this) {
-                if (next >= end) {
+                final AtomicFrameSlice currentAtomic = activeAtomicFrame;
+                if (currentAtomic != null) {
+                    if (currentAtomic != atomic && window == Integer.MAX_VALUE && !hasInputEnded && end == Integer.MAX_VALUE && !isPhaseClosed(driver)) {
+                        final long prev = currentAtomic.tryClaimRaw();
+                        if (prev >= 0 && (int) prev < currentAtomic.getSliceCount()) {
+                            inFlight.increment();
+                            lockedAtomic = currentAtomic;
+                            lockedSlice = (int) prev;
+                        } else {
+                            retireAtomicFrame();
+                        }
+                    } else {
+                        retireAtomicFrame();
+                    }
+                }
+                if (lockedAtomic != null) {
+                    // Claimed under lock from a newly published AtomicFrameSlice; materialize outside lock.
+                } else if (next >= end) {
                     if (pendingClaim == driver) {
                         // the input ended while the driver waited with the claim
                         isClaiming = false;
                         pendingClaim = null;
-                        wakeExhausted = true;
+                        isWakingExhausted = true;
                     } else if (!isClaiming && (claimWaitersHead < claimWaiters.size()
                             || windowWaitersHead < windowWaiters.size()
                             || phaseWaitersHead < phaseWaiters.size())) {
-                        wakeExhausted = true;
+                        isWakingExhausted = true;
                     }
-                    if (!wakeExhausted) {
+                    if (!isWakingExhausted) {
                         return EXHAUSTED;
                     }
                 } else if (isPhaseClosed(driver)) {
@@ -515,16 +593,21 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
                         morselRows = nextMorselRows(maxRows);
                         break;
                     }
+                    final int stepRows = nextMorselRows(maxRows);
                     boolean hasMore = false;
                     Throwable fastFailure = null;
                     try {
-                        hasMore = driver.getPipeline().claim(phase, nextMorselRows(maxRows));
+                        hasMore = driver.getPipeline().claim(phase, stepRows);
                     } catch (Throwable th) {
                         fastFailure = th;
                     }
                     if (hasMore) {
                         fastOutcome = onClaimed(driver.getPipeline());
-                        fastWaiter = takeClaimWaiter();
+                        if (tryPublishAtomicFrameLocked(driver.getPipeline(), phase, maxRows)) {
+                            isWakingAllClaims = claimWaitersHead < claimWaiters.size();
+                        } else {
+                            fastWaiter = takeClaimWaiter();
+                        }
                     } else if (fastFailure != null) {
                         recordFailure(next, fastFailure, isForgettableFailure(fastFailure));
                         end = Math.min(end, next);
@@ -541,8 +624,19 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
                     return park(claimWaiters, driver, WAIT);
                 }
             }
+            if (lockedAtomic != null) {
+                try {
+                    driver.getPipeline().claimAtomicSlice(lockedAtomic, lockedSlice);
+                } catch (Throwable th) {
+                    releaseFailedAtomicClaim(driver);
+                    throw th;
+                }
+                return lockedAtomic.getBaseOrdinal() + lockedSlice;
+            }
             if (fastOutcome != Integer.MIN_VALUE) {
-                if (fastWaiter != null) {
+                if (isWakingAllClaims) {
+                    wakeWaiters(true);
+                } else if (fastWaiter != null) {
                     fastWaiter.wakeIfParked();
                 }
                 if (fastOutcome < 0) {
@@ -550,7 +644,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
                 }
                 return fastOutcome;
             }
-            if (wakeExhausted) {
+            if (isWakingExhausted) {
                 wakeWaiters(true);
                 return EXHAUSTED;
             }
@@ -574,6 +668,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         final int ordinal;
         final int nextPhase = more ? claimed : rows.nextPhase(claimed);
         BatchDriver waiter = null;
+        boolean isWakingAllClaims = false;
         synchronized (this) {
             isClaiming = false;
             if (next >= end) {
@@ -583,7 +678,11 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
                 ordinal = EXHAUSTED;
             } else if (more) {
                 ordinal = onClaimed(driver.getPipeline());
-                waiter = takeClaimWaiter();
+                if (tryPublishAtomicFrameLocked(driver.getPipeline(), claimed, maxRows)) {
+                    isWakingAllClaims = claimWaitersHead < claimWaiters.size();
+                } else {
+                    waiter = takeClaimWaiter();
+                }
             } else {
                 if (failure != null) {
                     recordFailure(next, failure, isForgettableFailure(failure));
@@ -597,13 +696,68 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
                 }
             }
         }
-        if (waiter != null) {
+        if (isWakingAllClaims) {
+            wakeWaiters(true);
+        } else if (waiter != null) {
             waiter.wakeIfParked();
         }
         if (ordinal < 0) {
             wakeWaiters(ordinal == EXHAUSTED);
         }
         return ordinal;
+    }
+
+    private void retireAtomicFrame() {
+        final AtomicFrameSlice atomic = activeAtomicFrame;
+        if (atomic != null) {
+            activeAtomicFrame = null;
+            final int claimed = atomic.close();
+            next = atomic.getBaseOrdinal() + claimed;
+            claimedRows += atomic.rowsForClaimedSlices(claimed);
+            atomic.unclaimRemaining(claimed);
+        }
+    }
+
+    private boolean tryPublishAtomicFrameLocked(DriverPipeline pipeline, int currentPhase, int maxRows) {
+        if (activeAtomicFrame != null
+                || window != Integer.MAX_VALUE
+                || !delivery.canClaimAhead()
+                || delivery.canEndInput()
+                || isPhaseBarred
+                || isPhaseSolo
+                || end != Integer.MAX_VALUE
+                || hasInputEnded
+                || isClaiming) {
+            return false;
+        }
+        final AtomicFrameSlice published = pipeline.tryPublishAtomicFrame(currentPhase, nextMorselRows(maxRows), next);
+        if (published == null) {
+            return false;
+        }
+        activeAtomicFrame = published;
+        return true;
+    }
+
+    private boolean onZeroInFlight() {
+        final boolean hasWaiters;
+        final boolean shouldSignal;
+        synchronized (this) {
+            if (inFlight.get() > 0) {
+                return false;
+            }
+            hasWaiters = phaseWaitersHead < phaseWaiters.size();
+            shouldSignal = isPreparationDue(false) || isComplete();
+        }
+        if (hasWaiters) {
+            wakeWaiters(false);
+        }
+        return shouldSignal;
+    }
+
+    private void releaseFailedAtomicClaim(BatchDriver driver) {
+        if (inFlight.decrementAndGet() == 0 && onZeroInFlight()) {
+            driver.getSegment().signal();
+        }
     }
 
     private int availableWindowSlots(int effectiveNext) {
@@ -658,7 +812,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      * from the phase.
      */
     private boolean isPhaseClosed(@Nullable BatchDriver driver) {
-        return phase >= openPhases || isPhaseBarred && inFlight > 0 || soloDriver != null && soloDriver != driver;
+        return phase >= openPhases || isPhaseBarred && inFlight.get() > 0 || soloDriver != null && soloDriver != driver;
     }
 
     /**
@@ -677,6 +831,8 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
             if (isPhaseClosed(null) && claimWaitersHead < claimWaiters.size()) {
                 drainWaiters(claimWaiters, claimWaitersHead, phaseWaiters);
                 claimWaitersHead = 0;
+                hasClaimWaiters = false;
+                hasPhaseWaiters = phaseWaitersHead < phaseWaiters.size();
             }
         } else {
             end = Math.min(end, next);
@@ -695,7 +851,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      */
     private int onClaimed(DriverPipeline pipeline) {
         claimedRows += pipeline.claimedRows();
-        inFlight++;
+        inFlight.increment();
         return next++;
     }
 
@@ -735,6 +891,11 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         }
         driver.park();
         waiters.add(driver);
+        if (waiters == claimWaiters) {
+            hasClaimWaiters = true;
+        } else if (waiters == phaseWaiters) {
+            hasPhaseWaiters = true;
+        }
         return outcome;
     }
 
@@ -744,6 +905,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         if (claimWaitersHead == claimWaiters.size()) {
             claimWaiters.clear();
             claimWaitersHead = 0;
+            hasClaimWaiters = false;
         }
         return waiter;
     }
@@ -754,6 +916,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         if (phaseWaitersHead == phaseWaiters.size()) {
             phaseWaiters.clear();
             phaseWaitersHead = 0;
+            hasPhaseWaiters = false;
         }
         return waiter;
     }
@@ -804,6 +967,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
             if (hasClaimWaiters) {
                 drainWaiters(claimWaiters, claimWaitersHead, wakeups);
                 claimWaitersHead = 0;
+                this.hasClaimWaiters = false;
             }
             if (hasWindowWaiters) {
                 drainWaiters(windowWaiters, windowWaitersHead, wakeups);
@@ -883,6 +1047,7 @@ abstract class MorselSchedulerHeaderPadding {
 }
 
 abstract class MorselSchedulerReadMostly extends MorselSchedulerHeaderPadding {
+    volatile AtomicFrameSlice activeAtomicFrame;
     volatile int end;
     // whether a driver ended the input at once, see MorselScheduler#endInput()
     volatile boolean hasInputEnded;
@@ -915,4 +1080,50 @@ abstract class MorselSchedulerTrailingPadding extends MorselSchedulerClaimHot {
     int tI0;
     long p16, p17, p18, p19, p20, p21, p22, p23;
     long p24, p25, p26, p27, p28, p29, p30, p31;
+}
+
+@SuppressWarnings("unused")
+abstract class AtomicInFlightLhsPadding {
+    int hI0;
+    long h00, h01, h02, h03, h04, h05, h06, h07;
+    long h08, h09, h10, h11, h12, h13, h14, h15;
+}
+
+abstract class AtomicInFlightValue extends AtomicInFlightLhsPadding {
+    volatile int value;
+}
+
+@SuppressWarnings("unused")
+abstract class AtomicInFlightRhsPadding extends AtomicInFlightValue {
+    int rI0;
+    long r00, r01, r02, r03, r04, r05, r06, r07;
+    long r08, r09, r10, r11, r12, r13, r14, r15;
+}
+
+final class AtomicInFlight extends AtomicInFlightRhsPadding {
+    private static final VarHandle VALUE;
+
+    static {
+        try {
+            VALUE = MethodHandles.lookup().findVarHandle(AtomicInFlightValue.class, "value", int.class);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    int decrementAndGet() {
+        return (int) VALUE.getAndAdd(this, -1) - 1;
+    }
+
+    int get() {
+        return value;
+    }
+
+    void increment() {
+        VALUE.getAndAdd(this, 1);
+    }
+
+    void set(int v) {
+        value = v;
+    }
 }

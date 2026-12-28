@@ -25,7 +25,7 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::heap::Heap;
-use crate::kernel::agg::States;
+use crate::kernel::agg::{FinishStep, States};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::group::hash::Grouping;
 use crate::kernel::group::spec::GroupSpec;
@@ -37,21 +37,32 @@ use crate::kernel::row_store::{split_id, FailedCells, RowBatch, RowFetch};
 use crate::kernel::BATCH_ROWS;
 use std::sync::Arc;
 
+struct CallColumn {
+    call: u32,
+    heap: Heap,
+    resume: Option<Box<dyn FinishStep, QdbAllocator>>,
+}
+
 /// Turns groups into columns of a batch: the keys, then the aggregates. A SYMBOL column has
 /// no dictionary: the reader of the batch knows whose keys they are.
 pub(crate) struct GroupColumns {
     /// The keys, by their index in the rows that hold them.
     keys: AcVec<u32>,
     /// The calls, by their place in [`GroupSpec::results`], each with memory where a result may lie
-    /// until the batch is read.
-    calls: AcVec<(u32, Heap)>,
+    /// until the batch is read and optional resumable finalize state for bounded steps.
+    calls: AcVec<CallColumn>,
+    /// Next aggregate call index to write while resuming a bounded `Progress::NotDone` batch.
+    write_next_call: usize,
+    /// Whether keys have already been gathered into the current output batch.
+    has_written_keys: bool,
     /// No cell of a key failed: the row did.
     no_errors: FailedCells,
 }
 
 impl Renew for GroupColumns {
     fn renew(&mut self, excess: &mut Excess) {
-        self.calls.iter_mut().for_each(|(_, own)| own.renew(excess));
+        self.reset_write_progress();
+        self.calls.iter_mut().for_each(|col| col.heap.renew(excess));
     }
 }
 
@@ -70,12 +81,32 @@ impl GroupColumns {
         keys.extend(own.map(|(_, &field)| field))?;
         let mut calls = AcVec::with_capacity_in(spec.results.len(), allocator.clone())?;
         let own = (0..spec.results.len()).filter(|call| is_picked(fields.len() + call));
-        calls.extend(own.map(|call| (call as u32, Heap::new(allocator.clone()))))?;
+        calls.extend(own.map(|call| CallColumn {
+            call: call as u32,
+            heap: Heap::new(allocator.clone()),
+            resume: None,
+        }))?;
         Ok(Self {
             keys,
             calls,
+            write_next_call: 0,
+            has_written_keys: false,
             no_errors: FailedCells::new(allocator),
         })
+    }
+
+    pub fn is_write_in_progress(&self) -> bool {
+        self.has_written_keys
+            || self.write_next_call > 0
+            || self.calls.iter().any(|col| col.resume.is_some())
+    }
+
+    pub fn reset_write_progress(&mut self) {
+        self.write_next_call = 0;
+        self.has_written_keys = false;
+        for col in self.calls.iter_mut() {
+            col.resume = None;
+        }
     }
 
     /// Adds the columns of the groups whose keys and states lie at `keys` and `states` to
@@ -91,13 +122,14 @@ impl GroupColumns {
         is_far: bool,
         batch: &mut RowBatch,
     ) -> KernelResult<()> {
+        self.reset_write_progress();
         if let Some(key) = spec.keys.as_ref().filter(|_| !self.keys.is_empty()) {
             let failed = &self.no_errors;
             // SAFETY: forwarded to the caller.
             unsafe { batch.gather(&key.layout, &self.keys, keys, &[], failed, is_far) }?;
         }
-        for (call, heap) in self.calls.iter_mut() {
-            let results = &spec.results[*call as usize];
+        for col in self.calls.iter_mut() {
+            let results = &spec.results[col.call as usize];
             let aggregation = spec.aggregations.get(results.aggregation as usize);
             let aggregation =
                 aggregation.ok_or_else(|| KernelError::invalid("the results of no aggregation"))?;
@@ -105,12 +137,80 @@ impl GroupColumns {
                 // SAFETY: forwarded to the caller.
                 let groups = unsafe { States::new(states, aggregation.offset) };
                 results.located(match &results.finish {
-                    Some(finish) => finish.finish(groups, out, heap, errors),
-                    None => aggregation.aggregate.finish(groups, out, heap, errors),
+                    Some(finish) => finish.finish(groups, out, &mut col.heap, errors),
+                    None => aggregation
+                        .aggregate
+                        .finish(groups, out, &mut col.heap, errors),
                 })
             })?;
         }
         Ok(())
+    }
+
+    /// Bounded cooperative version of [`GroupColumns::write`]. Returns `Ok(true)` once all columns
+    /// have been written to `batch`, or `Ok(false)` when a long aggregate finalizer yielded so the
+    /// caller can check cancellation and resume with the same `keys`, `states`, and `batch`.
+    ///
+    /// # Safety
+    /// The addresses are those of groups of `spec` that no one writes.
+    pub unsafe fn write_step(
+        &mut self,
+        spec: &GroupSpec,
+        keys: &[u64],
+        states: &[u64],
+        is_far: bool,
+        batch: &mut RowBatch,
+    ) -> KernelResult<bool> {
+        if !self.has_written_keys {
+            if let Some(key) = spec.keys.as_ref().filter(|_| !self.keys.is_empty()) {
+                let failed = &self.no_errors;
+                // SAFETY: forwarded to the caller.
+                unsafe { batch.gather(&key.layout, &self.keys, keys, &[], failed, is_far) }?;
+            }
+            self.has_written_keys = true;
+        }
+        while self.write_next_call < self.calls.len() {
+            let col = &mut self.calls[self.write_next_call];
+            let results = &spec.results[col.call as usize];
+            let aggregation = spec.aggregations.get(results.aggregation as usize);
+            let aggregation =
+                aggregation.ok_or_else(|| KernelError::invalid("the results of no aggregation"))?;
+            // SAFETY: forwarded to the caller.
+            let groups = unsafe { States::new(states, aggregation.offset) };
+            let ready = results.located(match &results.finish {
+                Some(finish) => finish.prepare_finish_step(groups, &mut col.heap, &mut col.resume),
+                None => aggregation.aggregate.prepare_finish_step(
+                    groups,
+                    &mut col.heap,
+                    &mut col.resume,
+                ),
+            })?;
+            if !ready {
+                return Ok(false);
+            }
+            batch.compute(results.ty, 0, |out, errors| {
+                results.located(match &results.finish {
+                    Some(finish) => finish.complete_finish_step(
+                        groups,
+                        out,
+                        &mut col.heap,
+                        errors,
+                        &mut col.resume,
+                    ),
+                    None => aggregation.aggregate.complete_finish_step(
+                        groups,
+                        out,
+                        &mut col.heap,
+                        errors,
+                        &mut col.resume,
+                    ),
+                })
+            })?;
+            self.write_next_call += 1;
+        }
+        self.write_next_call = 0;
+        self.has_written_keys = false;
+        Ok(true)
     }
 }
 
@@ -161,6 +261,7 @@ impl GroupReader {
 
     /// Begins the part `part` of a result.
     pub fn begin(&mut self, part: usize) {
+        self.columns.reset_write_progress();
         self.part = Some((part, 0));
     }
 
@@ -183,6 +284,26 @@ impl GroupReader {
         grouping: &Grouping,
         batch: &mut RowBatch,
     ) -> KernelResult<Progress> {
+        loop {
+            // SAFETY: forwarded to the caller.
+            let progress = unsafe { self.next_step(grouping, batch) }?;
+            if progress != Progress::NotDone {
+                return Ok(progress);
+            }
+        }
+    }
+
+    /// Bounded cooperative version of [`GroupReader::next`]. May return [`Progress::NotDone`]
+    /// while finalizing a large aggregate state (such as `mode()` with many distinct values);
+    /// the caller checks cancellation and calls again with the same `grouping` and `batch`.
+    ///
+    /// # Safety
+    /// As for [`GroupReader::next`].
+    pub unsafe fn next_step(
+        &mut self,
+        grouping: &Grouping,
+        batch: &mut RowBatch,
+    ) -> KernelResult<Progress> {
         let index = self
             .part
             .ok_or_else(|| KernelError::invalid("a reader of groups without a part"))?
@@ -194,7 +315,7 @@ impl GroupReader {
             groups: part.groups,
         };
         // SAFETY: forwarded to the caller.
-        unsafe { self.next_part(&grouping.spec, part, batch) }
+        unsafe { self.next_part_step(&grouping.spec, part, batch) }
     }
 
     /// Writes the next groups of `part`, belonging to `spec`, to `batch`.
@@ -207,6 +328,25 @@ impl GroupReader {
         part: GroupPart,
         batch: &mut RowBatch,
     ) -> KernelResult<Progress> {
+        loop {
+            // SAFETY: forwarded to the caller.
+            let progress = unsafe { self.next_part_step(spec, part, batch) }?;
+            if progress != Progress::NotDone {
+                return Ok(progress);
+            }
+        }
+    }
+
+    /// Bounded cooperative step of [`GroupReader::next_part`].
+    ///
+    /// # Safety
+    /// As for [`GroupReader::next_part`].
+    pub(crate) unsafe fn next_part_step(
+        &mut self,
+        spec: &Arc<GroupSpec, QdbAllocator>,
+        part: GroupPart,
+        batch: &mut RowBatch,
+    ) -> KernelResult<Progress> {
         if !Arc::ptr_eq(&self.spec, spec) {
             return Err(KernelError::invalid("a reader of another GROUP BY"));
         }
@@ -214,20 +354,34 @@ impl GroupReader {
             .part
             .ok_or_else(|| KernelError::invalid("a reader of groups without a part"))?;
         let rows = BATCH_ROWS.min(part.groups - from.min(part.groups));
-        let (groups, first) = (part.run, part.first + from);
-        if self.spec.keys.is_some() && !self.columns.keys.is_empty() {
-            self.keys.resize(rows, 0)?;
-            address_run(groups.key(first), groups.key_stride, &mut self.keys);
+        if !self.columns.is_write_in_progress() {
+            let (groups, first) = (part.run, part.first + from);
+            if self.spec.keys.is_some() && !self.columns.keys.is_empty() {
+                self.keys.resize(rows, 0)?;
+                address_run(groups.key(first), groups.key_stride, &mut self.keys);
+            }
+            if !self.columns.calls.is_empty() {
+                self.states.resize(rows, 0)?;
+                address_run(groups.state(first), groups.state_stride, &mut self.states);
+            }
+            batch.clear();
         }
-        if !self.columns.calls.is_empty() {
-            self.states.resize(rows, 0)?;
-            address_run(groups.state(first), groups.state_stride, &mut self.states);
-        }
-        batch.clear();
         // SAFETY: the groups are complete; the rest is forwarded to the caller.
-        unsafe {
+        let done = match unsafe {
             self.columns
-                .write(&self.spec, &self.keys, &self.states, false, batch)?;
+                .write_step(&self.spec, &self.keys, &self.states, false, batch)
+        } {
+            Ok(done) => done,
+            Err(err) => {
+                self.columns.reset_write_progress();
+                return Err(err);
+            }
+        };
+        if !done {
+            return Ok(Progress::NotDone);
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe {
             if self.keeps_texts {
                 batch.keep_texts()?;
                 debug_assert!(batch.owns_all_varchar_texts());

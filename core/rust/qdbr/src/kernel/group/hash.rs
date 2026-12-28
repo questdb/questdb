@@ -45,6 +45,7 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::union::Waiting;
+use crate::kernel::agg::{MergeStep, SharedState, State};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{CellError, CellErrors};
@@ -346,6 +347,8 @@ pub struct GroupDriver {
     seen_rows: usize,
     /// Distinct-group estimate recorded at the previous dynamic-growth checkpoint above `cap`.
     prev_est_groups: usize,
+    /// Next partition index when resuming a bounded `Progress::NotDone` compaction step.
+    compact_partition: Option<usize>,
     merger: Option<Box<Merger, QdbAllocator>>,
     /// What the tasks of large merges work in, see [`Waiting::run`].
     counted: AcVec<u64>,
@@ -527,6 +530,7 @@ impl GroupDriver {
             compact_at: 0,
             seen_rows: 0,
             prev_est_groups: 0,
+            compact_partition: None,
             merger: None,
             counted: AcVec::new_in(allocator.clone()),
             is_ended: false,
@@ -556,6 +560,7 @@ impl GroupDriver {
         self.compact_at = 0;
         self.seen_rows = 0;
         self.prev_est_groups = 0;
+        self.compact_partition = None;
         self.merger = None;
         self.counted.renew(excess);
         self.is_ended = false;
@@ -622,16 +627,72 @@ impl GroupDriver {
         grouping: &Grouping,
         input: &GroupInput,
     ) -> KernelResult<Progress> {
-        let is_batch = input.rows <= BATCH_ROWS || !self.spec.reads_columns();
-        if is_batch || self.inputs.takes_long(&self.spec, input) {
-            // SAFETY: forwarded to the caller, as below.
-            return unsafe { self.push_batch(grouping, input) };
+        loop {
+            // SAFETY: forwarded to the caller.
+            let progress = unsafe { self.push_step(grouping, input) }?;
+            if progress != Progress::NotDone {
+                return Ok(progress);
+            }
         }
-        let mut progress = Progress::NeedsInput;
-        input.cut(BATCH_ROWS, &self.allocator().clone(), |batch| {
-            progress = unsafe { self.push_batch(grouping, batch) }?;
-            Ok(progress == Progress::NeedsInput)
-        })?;
+    }
+
+    /// Bounded cooperative version of [`GroupDriver::push`]. May return [`Progress::NotDone`]
+    /// while compacting spilled partitions so the caller can check cancellation and call again
+    /// with the same `grouping` and `input` (the input is already ingested before compaction
+    /// starts, so re-entry only advances compaction).
+    ///
+    /// # Safety
+    /// As for [`GroupDriver::push`].
+    pub unsafe fn push_step(
+        &mut self,
+        grouping: &Grouping,
+        input: &GroupInput,
+    ) -> KernelResult<Progress> {
+        if self.compact_partition.is_some() {
+            return self.resume_compact(grouping);
+        }
+        let is_batch = input.rows <= BATCH_ROWS || !self.spec.reads_columns();
+        let progress = if is_batch || self.inputs.takes_long(&self.spec, input) {
+            // SAFETY: forwarded to the caller, as below.
+            unsafe { self.push_batch(grouping, input) }?
+        } else {
+            let mut progress = Progress::NeedsInput;
+            input.cut(BATCH_ROWS, &self.allocator().clone(), |batch| {
+                progress = unsafe { self.push_batch(grouping, batch) }?;
+                Ok(progress == Progress::NeedsInput)
+            })?;
+            progress
+        };
+        if progress != Progress::NeedsInput {
+            return Ok(progress);
+        }
+        if self.needs_compact(grouping) {
+            self.compact_partition = Some(0);
+            return self.resume_compact(grouping);
+        }
+        Ok(Progress::NeedsInput)
+    }
+
+    fn needs_compact(&self, grouping: &Grouping) -> bool {
+        let Some(source) = self.source.as_deref() else {
+            return false;
+        };
+        source.groups.is_some()
+            && source.collected.rows.is_some()
+            && source.collected.rows() >= self.compact_at.max(grouping.limits.compacted_rows)
+    }
+
+    fn resume_compact(&mut self, grouping: &Grouping) -> KernelResult<Progress> {
+        let spec = &*grouping.spec;
+        if !std::ptr::eq(spec, &*self.spec) {
+            return Err(KernelError::invalid("a driver of another GROUP BY"));
+        }
+        if self.is_ended {
+            return Err(ended());
+        }
+        self.is_ended = true;
+        let progress = self.compact_step(spec, grouping.partitioning)?;
+        self.is_ended = false;
         Ok(progress)
     }
 
@@ -853,9 +914,6 @@ impl GroupDriver {
                 Pass::Group { limit: LATER * limits.run_groups }
             }
         };
-        if collected.rows() >= self.compact_at.max(limits.compacted_rows) {
-            self.compact(spec, grouping.partitioning)?;
-        }
         Ok(())
     }
 
@@ -863,18 +921,34 @@ impl GroupDriver {
     /// take memory for the keys and not for the rows. These groups stay where they are: each row
     /// moves once, however many of them there are. A partition is a sample of the keys: when
     /// more than one row in four of the first one has a new key, the others keep their rows.
-    fn compact(&mut self, spec: &GroupSpec, partitioning: Partitioning) -> KernelResult<()> {
+    ///
+    /// Runs in bounded row quanta (`COMPACT_STEP_ROWS`) so long compactions yield
+    /// [`Progress::NotDone`] for cancellation checks without losing progress.
+    fn compact_step(
+        &mut self,
+        spec: &GroupSpec,
+        partitioning: Partitioning,
+    ) -> KernelResult<Progress> {
+        const COMPACT_STEP_ROWS: usize = 65_536;
+        let start_partition = self.compact_partition.unwrap_or(0);
         let allocator = &self.allocator().clone();
         let input = &mut Merger::of(&mut self.merger, spec, self.tier, allocator)?.input;
-        input.last = None;
+        if start_partition == 0 {
+            input.last = None;
+        }
         let Source { groups, collected: own, .. } =
             &mut **self.source.as_mut().ok_or_else(ended)?;
         let (Some(table), Some(rows)) = (groups, &mut own.rows) else {
-            return Ok(());
+            self.compact_partition = None;
+            return Ok(Progress::NeedsInput);
         };
-        own.merged.resize_with(partitioning.count(), || None)?;
-        for (partition, groups) in own.merged.iter_mut().enumerate() {
-            let groups = match groups {
+        let total_partitions = partitioning.count();
+        if own.merged.len() < total_partitions {
+            own.merged.resize_with(total_partitions, || None)?;
+        }
+        let mut processed_rows = 0usize;
+        for partition in start_partition..total_partitions {
+            let groups = match &mut own.merged[partition] {
                 Some(groups) => groups,
                 none => none.insert(Groups::of_partition(spec, self.tier, allocator)?),
             };
@@ -884,14 +958,21 @@ impl GroupDriver {
             groups.rest();
             if partition == 0 && (groups.len() - known) * 4 > count {
                 self.compact_at = 2 * rows.rows();
-                return Ok(());
+                self.compact_partition = None;
+                return Ok(Progress::NeedsInput);
+            }
+            processed_rows = processed_rows.saturating_add(count);
+            if partition + 1 < total_partitions && processed_rows >= COMPACT_STEP_ROWS {
+                self.compact_partition = Some(partition + 1);
+                return Ok(Progress::NotDone);
             }
         }
         // no row is left that points at them
         table.clear_texts();
         // as many rows as groups bring those of a partition to the caches together
         self.compact_at = own.merged();
-        Ok(())
+        self.compact_partition = None;
+        Ok(Progress::NeedsInput)
     }
 
     /// Ends the input of the driver, and hands over what it found, if it found any.
@@ -900,6 +981,7 @@ impl GroupDriver {
             return Err(ended());
         }
         self.is_ended = true;
+        self.compact_partition = None;
         if let Some(merger) = &mut self.merger {
             merger.input.last = None;
         }
@@ -999,12 +1081,31 @@ enum Done {
 /// What the next round does.
 #[derive(Copy, Clone)]
 enum Step {
+    MergeTables,
+    MergeMorsels,
     Spread,
     Merge,
     /// The merges that wait in the heaps, for as many rounds as they need.
     MergeStates,
     /// Nothing is left.
     End,
+}
+
+/// Resumable state for merging driver tables when `bits == 0`.
+struct TablesMerge {
+    next_source: usize,
+    rest: usize,
+    work: Merging,
+}
+
+/// Resumable state for merging ungrouped morsel states across drivers when `bits == 0`.
+struct MorselsMerge {
+    morsels: AcVec<(usize, u64, usize)>,
+    first: u64,
+    owner: usize,
+    next_morsel: usize,
+    next_agg: usize,
+    resume: Option<Box<dyn MergeStep, QdbAllocator>>,
 }
 
 /// The merge between its first round and the last one.
@@ -1015,6 +1116,8 @@ struct Merge {
     /// more bits to those that the drivers have.
     spread: Partitioning,
     is_count_only: bool,
+    tables_merge: Option<TablesMerge>,
+    morsels_merge: Option<MorselsMerge>,
     result: Grouped,
 }
 
@@ -1157,7 +1260,18 @@ impl Grouping {
     /// Plans the next round, once every driver finished and every task of the last round
     /// ended, and returns its number of tasks, or 0 when the result is ready.
     pub fn next_round(&self) -> KernelResult<usize> {
-        self.rounds.next(
+        loop {
+            if let Some(tasks) = self.next_round_step()? {
+                return Ok(tasks);
+            }
+        }
+    }
+
+    /// Bounded cooperative step of [`Grouping::next_round`]. Returns `Ok(None)` when a single-
+    /// threaded merge quantum yielded for cancellation checks, `Ok(Some(0))` when the result is
+    /// ready, or `Ok(Some(tasks))` for the next parallel merge round.
+    pub fn next_round_step(&self) -> KernelResult<Option<usize>> {
+        self.rounds.next_step(
             |sources| Merge::new(&self.spec, self.partitioning, self.is_count_only, sources),
             |merge| merge.next_round(&self.spec),
         )
@@ -1282,13 +1396,13 @@ impl Merge {
         } else {
             0
         };
-        let mut merge = Self {
+        let merge = Self {
             step: if bits > 0 {
                 Step::Spread
-            } else if is_count_only {
-                Step::End
+            } else if spec.keys.is_some() {
+                Step::MergeTables
             } else {
-                Step::MergeStates
+                Step::MergeMorsels
             },
             round: Round::new(&allocator),
             spread: if has_rows {
@@ -1297,6 +1411,8 @@ impl Merge {
                 Partitioning { bits, ..partitioning }
             },
             is_count_only,
+            tables_merge: None,
+            morsels_merge: None,
             result: Grouped {
                 whole: GroupRun::EMPTY,
                 partitions: AcVec::new_in(allocator),
@@ -1305,22 +1421,22 @@ impl Merge {
                 sources,
             },
         };
-        if bits == 0 {
-            merge.result.whole = match spec.keys {
-                Some(_) => merge.result.merge_tables(spec)?,
-                None => merge.result.merge_morsels(spec)?,
-            };
-            merge.result.group_count = merge.result.whole.rows;
-            if is_count_only {
-                merge.result.whole = GroupRun::EMPTY;
-            }
-        }
         Ok(merge)
     }
 
-    /// Takes what the last round made, and plans the next one that has tasks.
+    /// Takes what the last round made, and plans the next one that has tasks, yielding
+    /// [`Next::NotDone`] between bounded single-threaded merge steps so callers can check
+    /// cancellation with sub-10ms latency.
     fn next_round(mut self, spec: &GroupSpec) -> KernelResult<Next<Self, Grouped>> {
-        let Self { step, round, is_count_only, result, .. } = &mut self;
+        let Self {
+            step,
+            round,
+            is_count_only,
+            tables_merge,
+            morsels_merge,
+            result,
+            ..
+        } = &mut self;
         round.end(|done| {
             match done {
                 Done::Spread { source, groups, rows } => {
@@ -1348,6 +1464,40 @@ impl Merge {
         })?;
         while round.tasks() == 0 {
             *step = match step {
+                Step::MergeTables => {
+                    if let Some(whole) = result.merge_tables_step(spec, tables_merge)? {
+                        result.group_count = whole.rows;
+                        result.whole = if *is_count_only {
+                            GroupRun::EMPTY
+                        } else {
+                            whole
+                        };
+                        if *is_count_only {
+                            Step::End
+                        } else {
+                            Step::MergeStates
+                        }
+                    } else {
+                        return Ok(Next::NotDone(self));
+                    }
+                }
+                Step::MergeMorsels => {
+                    if let Some(whole) = result.merge_morsels_step(spec, morsels_merge)? {
+                        result.group_count = whole.rows;
+                        result.whole = if *is_count_only {
+                            GroupRun::EMPTY
+                        } else {
+                            whole
+                        };
+                        if *is_count_only {
+                            Step::End
+                        } else {
+                            Step::MergeStates
+                        }
+                    } else {
+                        return Ok(Next::NotDone(self));
+                    }
+                }
                 Step::Spread => {
                     result.plan_spread(round)?;
                     Step::Merge
@@ -1671,113 +1821,227 @@ impl Grouped {
         (0..self.partitions.len()).filter_map(|index| self.partition(index))
     }
 
-    /// Merges the groups of all drivers, which are few or nearly all of one driver, into the
-    /// table of the one that has the most.
-    fn merge_tables(&mut self, spec: &GroupSpec) -> KernelResult<GroupRun> {
+    /// Bounded cooperative version of table merging when `bits == 0`. Returns `Ok(Some(run))`
+    /// once all sources have merged into `sources[0]`, or `Ok(None)` when a bounded step finished
+    /// and more sources remain.
+    fn merge_tables_step(
+        &mut self,
+        spec: &GroupSpec,
+        state: &mut Option<TablesMerge>,
+    ) -> KernelResult<Option<GroupRun>> {
+        const TABLE_STEP_GROUPS: usize = 65_536;
         let sources = &mut self.sources;
-        let largest = (0..sources.len()).max_by_key(|&source| sources[source].table_groups());
-        let Some(largest) = largest else {
-            return Ok(GroupRun::EMPTY);
-        };
-        sources.swap(0, largest);
+        if state.is_none() {
+            let largest = (0..sources.len()).max_by_key(|&source| sources[source].table_groups());
+            let Some(largest) = largest else {
+                return Ok(Some(GroupRun::EMPTY));
+            };
+            sources.swap(0, largest);
+            if sources.len() <= 1 {
+                let Source { groups: Some(groups), .. } = &*sources[0] else {
+                    return Err(KernelError::invalid("a driver without its groups"));
+                };
+                return Ok(Some(groups.run()));
+            }
+            sources[0]
+                .collected
+                .heaps
+                .iter_mut()
+                .for_each(Heap::defer_large_merges);
+            let rest: usize = sources[1..]
+                .iter()
+                .filter_map(|source| source.groups.as_ref())
+                .map(Groups::len)
+                .sum();
+            *state = Some(TablesMerge {
+                next_source: 1,
+                rest,
+                work: Merging::new(spec, self.partitions.allocator()),
+            });
+        }
+        let merge_state = state
+            .as_mut()
+            .ok_or_else(|| KernelError::invalid("missing table merge state"))?;
         let Some((whole, others)) = sources.split_first_mut() else {
-            return Ok(GroupRun::EMPTY);
+            *state = None;
+            return Ok(Some(GroupRun::EMPTY));
         };
         let Source { groups: Some(groups), collected, .. } = &mut **whole else {
             return Err(KernelError::invalid("a driver without its groups"));
         };
-        if !others.is_empty() {
-            let heaps = collected.heaps.iter_mut();
-            heaps.for_each(Heap::defer_large_merges);
-            let mut work = Merging::new(spec, self.partitions.allocator());
-            let others = others.iter().filter_map(|source| source.groups.as_ref());
-            let mut rest: usize = others.clone().map(Groups::len).sum();
-            for (at, other) in others.enumerate() {
-                let known = groups.len();
-                // SAFETY: this is the only merge of these groups, and what they point at stays
-                // with the sources.
-                unsafe {
-                    groups.merge(spec, &other.run(), false, &mut work, &mut collected.heaps)
-                }?;
-                rest -= other.len();
-                if at == 0 {
-                    // the first one tells how many groups the others bring
-                    let added = groups.len() - known;
-                    groups.reserve(groups.len() + rest * added / other.len().max(1))?;
-                }
+        let mut merged_groups = 0usize;
+        while merge_state.next_source <= others.len() {
+            let at = merge_state.next_source - 1;
+            merge_state.next_source += 1;
+            let Some(other) = others[at].groups.as_ref() else {
+                continue;
+            };
+            let known = groups.len();
+            // SAFETY: this is the only merge of these groups, and what they point at stays
+            // with the sources.
+            unsafe {
+                groups.merge(
+                    spec,
+                    &other.run(),
+                    false,
+                    &mut merge_state.work,
+                    &mut collected.heaps,
+                )
+            }?;
+            merge_state.rest = merge_state.rest.saturating_sub(other.len());
+            if at == 0 {
+                // the first one tells how many groups the others bring
+                let added = groups.len() - known;
+                groups.reserve(groups.len() + merge_state.rest * added / other.len().max(1))?;
+            }
+            merged_groups = merged_groups.saturating_add(other.len());
+            if merge_state.next_source <= others.len() && merged_groups >= TABLE_STEP_GROUPS {
+                return Ok(None);
             }
         }
-        Ok(groups.run())
+        let run = groups.run();
+        *state = None;
+        Ok(Some(run))
     }
 
-    /// Merges the states of all morsels of a GROUP BY without a key into those of the first
-    /// one, in the order of the morsels. It has a group also without a row.
-    fn merge_morsels(&mut self, spec: &GroupSpec) -> KernelResult<GroupRun> {
-        let allocator = self.partitions.allocator();
-        if self.sources.is_empty() {
-            let mut source = Source::boxed(spec, Tier::detect(), allocator)?;
-            source.morsels.begin(spec, 0, &mut [])?;
-            self.sources.push(source)?;
-        }
+    /// Bounded cooperative version of ungrouped morsel merging when `bits == 0`. Keeps the fast
+    /// stack-allocated path for small/fixed-size aggregates and uses [`Aggregate::merge_step`]
+    /// for large growing states (such as `mode()`) so cancellation fires well under 10 ms.
+    fn merge_morsels_step(
+        &mut self,
+        spec: &GroupSpec,
+        state: &mut Option<MorselsMerge>,
+    ) -> KernelResult<Option<GroupRun>> {
+        const LARGE_STATE_BYTES: usize = 65_536;
         let run = |states| GroupRun {
             rows: 1,
             states,
             state_stride: spec.state_size,
             ..GroupRun::EMPTY
         };
-        if let [source] = &self.sources[..] {
-            if source.morsels.numbers.len() == 1 {
-                return Ok(run(source.morsels.states.row(0)));
+        if state.is_none() {
+            let allocator = self.partitions.allocator();
+            if self.sources.is_empty() {
+                let mut source = Source::boxed(spec, Tier::detect(), allocator)?;
+                source.morsels.begin(spec, 0, &mut [])?;
+                self.sources.push(source)?;
             }
-        }
-        // the number of each morsel, its states and the source that has them
-        const STACK_MORSELS: usize = 64;
-        let total: usize = self
-            .sources
-            .iter()
-            .map(|source| source.morsels.numbers.len())
-            .sum();
-        if total == 0 {
-            return Err(KernelError::invalid("a driver without its morsels"));
-        }
-        let mut stack = [(0usize, 0u64, 0usize); STACK_MORSELS];
-        let mut heap: AcVec<(usize, u64, usize)> = AcVec::new_in(allocator.clone());
-        let morsels: &mut [(usize, u64, usize)] = if total <= STACK_MORSELS {
-            let mut len = 0;
+            if let [source] = &self.sources[..] {
+                if source.morsels.numbers.len() == 1 {
+                    return Ok(Some(run(source.morsels.states.row(0))));
+                }
+            }
+            let total_state_bytes: usize =
+                self.sources.iter().map(|source| source.state_bytes()).sum();
+            let total: usize = self
+                .sources
+                .iter()
+                .map(|source| source.morsels.numbers.len())
+                .sum();
+            if total == 0 {
+                return Err(KernelError::invalid("a driver without its morsels"));
+            }
+            if total_state_bytes < LARGE_STATE_BYTES {
+                // Fast inline path for fixed-size or small growing aggregates (zero extra calls).
+                const STACK_MORSELS: usize = 64;
+                let mut stack = [(0usize, 0u64, 0usize); STACK_MORSELS];
+                let mut heap: AcVec<(usize, u64, usize)> = AcVec::new_in(allocator.clone());
+                let morsels: &mut [(usize, u64, usize)] = if total <= STACK_MORSELS {
+                    let mut len = 0;
+                    for (at, source) in self.sources.iter().enumerate() {
+                        let Morsels { numbers, states, .. } = &source.morsels;
+                        for (row, &number) in numbers.iter().enumerate() {
+                            stack[len] = (number, states.row(row), at);
+                            len += 1;
+                        }
+                    }
+                    &mut stack[..len]
+                } else {
+                    heap.reserve(total)?;
+                    for (at, source) in self.sources.iter().enumerate() {
+                        let Morsels { numbers, states, .. } = &source.morsels;
+                        let numbers = numbers.iter().enumerate();
+                        heap.extend(numbers.map(|(row, &number)| (number, states.row(row), at)))?;
+                    }
+                    &mut heap[..]
+                };
+                morsels.sort_unstable();
+                let Some((&(_, first, owner), others)) = morsels.split_first() else {
+                    return Err(KernelError::invalid("a driver without its morsels"));
+                };
+                let heaps = &mut self.sources[owner].collected.heaps;
+                heaps.iter_mut().for_each(Heap::defer_large_merges);
+                let (into, mut from) = ([first; CHUNK], [0; CHUNK]);
+                for others in others.chunks(CHUNK) {
+                    for (from, &(_, states, _)) in from.iter_mut().zip(others) {
+                        *from = states;
+                    }
+                    let into = into.get(..others.len()).unwrap_or_default();
+                    let from = from.get(..others.len()).unwrap_or_default();
+                    // SAFETY: the sources have the states, and this is their only merge.
+                    unsafe { merge_states(spec, into, from, heaps) }?;
+                }
+                return Ok(Some(run(first)));
+            }
+            let mut morsels: AcVec<(usize, u64, usize)> =
+                AcVec::with_capacity_in(total, allocator.clone())?;
             for (at, source) in self.sources.iter().enumerate() {
                 let Morsels { numbers, states, .. } = &source.morsels;
                 for (row, &number) in numbers.iter().enumerate() {
-                    stack[len] = (number, states.row(row), at);
-                    len += 1;
+                    morsels.push((number, states.row(row), at))?;
                 }
             }
-            &mut stack[..len]
-        } else {
-            heap.reserve(total)?;
-            for (at, source) in self.sources.iter().enumerate() {
-                let Morsels { numbers, states, .. } = &source.morsels;
-                let numbers = numbers.iter().enumerate();
-                heap.extend(numbers.map(|(row, &number)| (number, states.row(row), at)))?;
-            }
-            &mut heap[..]
-        };
-        morsels.sort_unstable();
-        let Some((&(_, first, owner), others)) = morsels.split_first() else {
-            return Err(KernelError::invalid("a driver without its morsels"));
-        };
-        let heaps = &mut self.sources[owner].collected.heaps;
-        heaps.iter_mut().for_each(Heap::defer_large_merges);
-        let (into, mut from) = ([first; CHUNK], [0; CHUNK]);
-        for others in others.chunks(CHUNK) {
-            for (from, &(_, states, _)) in from.iter_mut().zip(others) {
-                *from = states;
-            }
-            let into = into.get(..others.len()).unwrap_or_default();
-            let from = from.get(..others.len()).unwrap_or_default();
-            // SAFETY: the sources have the states, and this is their only merge.
-            unsafe { merge_states(spec, into, from, heaps) }?;
+            morsels.sort_unstable();
+            let Some(&(_, first, owner)) = morsels.first() else {
+                return Err(KernelError::invalid("a driver without its morsels"));
+            };
+            self.sources[owner]
+                .collected
+                .heaps
+                .iter_mut()
+                .for_each(Heap::defer_large_merges);
+            *state = Some(MorselsMerge {
+                morsels,
+                first,
+                owner,
+                next_morsel: 1,
+                next_agg: 0,
+                resume: None,
+            });
         }
-        Ok(run(first))
+        let merge_state = state
+            .as_mut()
+            .ok_or_else(|| KernelError::invalid("missing morsel merge state"))?;
+        let heaps = &mut self.sources[merge_state.owner].collected.heaps;
+        while merge_state.next_morsel < merge_state.morsels.len() {
+            let from_base = merge_state.morsels[merge_state.next_morsel].1;
+            while merge_state.next_agg < spec.aggregations.len() {
+                let agg_idx = merge_state.next_agg;
+                let agg = &spec.aggregations[agg_idx];
+                // SAFETY: `first` and `from_base` are valid states of `spec`.
+                let into_state = unsafe { State::at((merge_state.first + agg.offset) as *mut u8) };
+                let from_state =
+                    SharedState::from(unsafe { State::at((from_base + agg.offset) as *mut u8) });
+                let done = agg.aggregate.merge_step(
+                    into_state,
+                    from_state,
+                    &mut heaps[agg_idx],
+                    &mut merge_state.resume,
+                )?;
+                if !done {
+                    return Ok(None);
+                }
+                merge_state.next_agg += 1;
+            }
+            merge_state.next_agg = 0;
+            merge_state.next_morsel += 1;
+            if merge_state.next_morsel < merge_state.morsels.len() {
+                return Ok(None);
+            }
+        }
+        let first = merge_state.first;
+        *state = None;
+        Ok(Some(run(first)))
     }
 
     /// The bytes that the texts of the aggregation `at` take in all groups.

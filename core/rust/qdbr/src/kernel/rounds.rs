@@ -57,6 +57,9 @@ enum Stage<S, M> {
 pub enum Next<M, R> {
     /// This number of tasks, at least one.
     Tasks(usize, M),
+    /// A bounded planning quantum completed without yet producing tasks or the final result;
+    /// the caller should check cancellation and call [`Rounds::next_step`] again.
+    NotDone(M),
     Result(R),
 }
 
@@ -101,6 +104,18 @@ impl<S, M, R> Rounds<S, M, R> {
         start: impl FnOnce(AcVec<S>) -> KernelResult<M>,
         plan: impl FnOnce(M) -> KernelResult<Next<M, R>>,
     ) -> KernelResult<usize> {
+        self.next_step(start, plan)?
+            .ok_or_else(|| KernelError::invalid("rounds step yielded NotDone to a non-step caller"))
+    }
+
+    /// Bounded cooperative step of [`Rounds::next`]. Returns `Ok(None)` when a planning quantum
+    /// yielded [`Next::NotDone`], `Ok(Some(0))` when the final result is ready, or
+    /// `Ok(Some(tasks))` when the next parallel round has `tasks` tasks to run.
+    pub fn next_step(
+        &self,
+        start: impl FnOnce(AcVec<S>) -> KernelResult<M>,
+        plan: impl FnOnce(M) -> KernelResult<Next<M, R>>,
+    ) -> KernelResult<Option<usize>> {
         let mut stage = self.stage.try_write().map_err(|error| match error {
             TryLockError::Poisoned(_) => panicked(),
             TryLockError::WouldBlock => not_ended(),
@@ -108,17 +123,21 @@ impl<S, M, R> Rounds<S, M, R> {
         let merge = match std::mem::replace(&mut *stage, Stage::Ended) {
             Stage::Collecting(sources) => start(sources)?,
             Stage::Merging(merge) => merge,
-            Stage::Ended => return self.result().map(|_| 0),
+            Stage::Ended => return self.result().map(|_| Some(0)),
         };
         match plan(merge)? {
             Next::Tasks(tasks, merge) => {
                 *stage = Stage::Merging(merge);
-                Ok(tasks)
+                Ok(Some(tasks))
+            }
+            Next::NotDone(merge) => {
+                *stage = Stage::Merging(merge);
+                Ok(None)
             }
             Next::Result(result) => {
                 // the lock keeps every other call out
                 let _ = self.result.set(result);
-                Ok(0)
+                Ok(Some(0))
             }
         }
     }

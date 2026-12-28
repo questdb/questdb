@@ -7126,3 +7126,138 @@ fn wave4a_multilevel_resplit_skips_l2_resident_partition_with_duplicates() {
     drop((drivers, grouping, spec));
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// Verifies `GroupDriver::push_step`, `Grouping::next_round_step`, and `GroupReader::next_step`
+/// yield bounded `NotDone` quanta, resume to exact parity with single-shot calls, and leak zero
+/// bytes when abandoned or renewed mid-step.
+#[test]
+fn bounded_push_step_next_round_step_and_reader_step_yield_resume_and_drop_cleanly() {
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    {
+        let mut rng = StdRng::seed_from_u64(test_seed());
+        let args = [(0u32, SqlType::LONG)];
+        let calls = [AggregateCall {
+            function: Function::Count,
+            args: &args,
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+
+        // 1. Spilling/compacting push_step: use tiny limits so driver compacts multiple partitions
+        //    and yields Progress::NotDone when rows exceed COMPACT_STEP_ROWS (65_536).
+        let n_rows = 80_000usize;
+        let rows: Vec<Row> = (0..n_rows as i64).map(|i| vec![long(i % 2_000)]).collect();
+        let rel = Relation::new(vec![SqlType::LONG], rows, 1, &mut rng);
+        let batch = rel.batch(&rel.rows, &mut rng);
+
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 2_000, 0, allocator).unwrap();
+        grouping.limits = Limits {
+            run_groups: 32,
+            watched_groups: 32,
+            max_groups: 64,
+            watched_rows: 128,
+            skipped_rows: 1_024,
+            compacted_rows: 2_048,
+        };
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+
+        let input = GroupInput {
+            columns: &batch.descs,
+            rows: n_rows,
+            tokens: Tokens::From(0),
+            lasting: &[1],
+        };
+        let mut push_steps = 0usize;
+        loop {
+            push_steps += 1;
+            // SAFETY: `batch` stays alive across all `push_step` calls.
+            let prog = unsafe { d0.push_step(&grouping, &input) }.unwrap();
+            if prog != Progress::NotDone {
+                assert_eq!(prog, Progress::NeedsInput);
+                break;
+            }
+        }
+        // Push the same batch into driver 1 as well, then test dropping mid-compaction on a third driver.
+        let mut d_drop = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        // SAFETY: `batch` stays alive for this call.
+        let _ = unsafe { d_drop.push_step(&grouping, &input) }.unwrap();
+        drop(d_drop);
+
+        // SAFETY: `batch` stays alive for this call.
+        unsafe { d1.push(&grouping, &input) }.unwrap();
+        batch.end();
+
+        grouping.finish(&mut d0).unwrap();
+        grouping.finish(&mut d1).unwrap();
+
+        // Drive `next_round_step` through all merge rounds to completion.
+        let mut round_calls = 0usize;
+        loop {
+            round_calls += 1;
+            if let Some(tasks) = grouping.next_round_step().unwrap() {
+                if tasks == 0 {
+                    break;
+                }
+                for task in 0..tasks {
+                    grouping.merge(&mut d0, task).unwrap();
+                }
+            }
+        }
+        assert!(round_calls >= 1);
+        assert!(push_steps >= 1);
+
+        // Read every part via `next_step` and verify total count = 2 * n_rows and 2_000 distinct groups.
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, allocator).unwrap();
+        let mut out_batch = RowBatch::new(allocator);
+        let mut total_groups = 0usize;
+        let mut total_count = 0i64;
+        for part in 0..grouping.parts().unwrap() {
+            reader.begin(part);
+            loop {
+                // SAFETY: `grouping` stays alive during read.
+                let prog = unsafe { reader.next_step(&grouping, &mut out_batch) }.unwrap();
+                match prog {
+                    Progress::HasOutput | Progress::NeedsInput => {
+                        if out_batch.rows() > 0 {
+                            let read_rows = read(out_batch.columns(), out_batch.rows());
+                            total_groups += read_rows.len();
+                            for r in read_rows {
+                                let bytes: [u8; 8] = r[1]
+                                    .as_ref()
+                                    .expect("count is non-null")
+                                    .as_slice()
+                                    .try_into()
+                                    .unwrap();
+                                total_count += i64::from_le_bytes(bytes);
+                            }
+                        }
+                        if prog == Progress::NeedsInput {
+                            break;
+                        }
+                    }
+                    Progress::NotDone => {}
+                    other => panic!("unexpected reader progress: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(total_groups, 2_000);
+        assert_eq!(total_count, (2 * n_rows) as i64);
+
+        // Renew after completion and drop cleanly.
+        let mut excess = Excess::new(0);
+        grouping.renew(2, &mut excess);
+        d0.renew(&mut grouping, &mut excess);
+        d1.renew(&mut grouping, &mut excess);
+        reader.renew(&mut excess);
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}

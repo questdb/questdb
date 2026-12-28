@@ -37,22 +37,26 @@
 //! so no map of keys may decide. Of several such values the result is the one whose first row
 //! comes first.
 
-use crate::allocator::AcVec;
+use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::fold::{argument, each_pair, each_row, Column, Fold};
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::runs::count;
-use crate::kernel::agg::sets::{add_elements, Set, Slot};
+use crate::kernel::agg::sets::{add_elements, Set, SetMergeStep, Slot};
 use crate::kernel::agg::types::{numbers, Bool, Nullable, Source, LONG_NULL};
 use crate::kernel::agg::words::{Kept, Word};
-use crate::kernel::agg::{Aggregate, Finish, Groups, SharedStates, State, States};
+use crate::kernel::agg::{
+    Aggregate, Finish, FinishStep, Groups, MergeStep, SharedState, SharedStates, State, States,
+};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellErrors;
 use crate::kernel::expr::vector::{OwnedVector, Sel, Value, Vector};
 use crate::kernel::expr::view::{Encoding, View};
 use crate::kernel::simd::Simd as IsaSimd;
+use std::any::Any;
 use std::hint::select_unpredictable;
 use std::iter::repeat_n;
 use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::Simd;
 
@@ -273,10 +277,10 @@ impl<E: Encoding + Send + Sync> Counted for Text<E> {
 }
 
 /// How the values of an argument become elements, and the winner a result.
-trait Values: Send + Sync {
-    type Element: Counted;
+trait Values: Send + Sync + 'static {
+    type Element: Counted + 'static;
     type Value: Value;
-    type Result: Value;
+    type Result: Value + Send + 'static;
 
     /// The element of a row, free for one without a value.
     ///
@@ -291,7 +295,7 @@ trait Values: Send + Sync {
 struct Numbers<T>(PhantomData<T>);
 
 /// A value that `mode` counts by a key, which is not [`LONG_NULL`] unless the value is NULL.
-pub trait Keyed: Nullable + Send + Sync {
+pub trait Keyed: Nullable + Send + Sync + 'static {
     fn key(self) -> i64;
     fn of_key(key: i64) -> Self;
 }
@@ -353,7 +357,9 @@ impl<T: Keyed> Values for Numbers<T> {
 /// The texts of `V` in the encoding `E`.
 struct Texts<E, V>(PhantomData<(E, V)>);
 
-impl<E: Encoding + Send + Sync, V: Source> Values for Texts<E, V> {
+impl<E: Encoding + Send + Sync + 'static, V: Source + Send + Sync + 'static> Values
+    for Texts<E, V>
+{
     type Element = Text<E>;
     type Value = V;
     type Result = View;
@@ -449,7 +455,7 @@ pub fn of_computed_keys() -> impl Aggregate {
 }
 
 /// `mode` of the texts of `V` in the encoding `E`.
-pub fn of_texts<E: Encoding + Send + Sync, V: Source>(
+pub fn of_texts<E: Encoding + Send + Sync + 'static, V: Source + Send + Sync + 'static>(
     load_factor: f64,
 ) -> KernelResult<impl Aggregate> {
     Mode::<Texts<E, V>>::new(load_factor)
@@ -597,6 +603,513 @@ fn put<'a, S>(slots: &mut [Option<Placed<'a, S>>], element: Placed<'a, S>) {
     }
 }
 
+type PlacedRaw<S> = (u64, NonNull<S>);
+type TimedRaw<S> = (i64, PlacedRaw<S>);
+
+/// Puts raw `(hash, ptr)` into the first free slot from that of its hash on.
+fn put_raw<S>(slots: &mut [Option<PlacedRaw<S>>], element: PlacedRaw<S>) {
+    let start = element.0 as usize & (slots.len() - 1);
+    let (before, from) = slots.split_at_mut(start);
+    let mut found = from.iter_mut().chain(before);
+    if let Some(slot) = found.find(|slot| slot.is_none()) {
+        *slot = Some(element);
+    }
+}
+
+/// Element count below which `Mode::finish_step` and `Mode::merge_step` run inline in one shot
+/// with zero resume-state overhead.
+const FAST_STEP_THRESHOLD: usize = 4_096;
+/// Slots processed per bounded step of `Mode::merge_step`.
+const MERGE_STEP_SLOTS: usize = 32_768;
+/// Work units (elements sorted/merged, half-slots scanned, or half random probes) per bounded
+/// step of `Mode::finish_step`. Tuned to ~1 ms on Apple Silicon / x86-64 so cancellation fires
+/// well under 10 ms even on multi-million-distinct `mode()`.
+const FINISH_STEP_WORK: usize = 16_384;
+/// Initial run size sorted with `sort_unstable_by_key` before resumable bottom-up merge passes.
+const SORT_RUN_LEN: usize = 4_096;
+
+/// Resumable state for merging two large [`Tallies`] sets across bounded steps.
+struct ModeMergeState<S> {
+    step: SetMergeStep<S>,
+    last: i64,
+}
+
+// SAFETY: `SetMergeStep<S>` points into `Heap`-owned blocks that remain valid and unshared for
+// the merge.
+unsafe impl<S: Send> Send for ModeMergeState<S> {}
+
+impl<S: Send + 'static> MergeStep for ModeMergeState<S> {
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+enum FinishPhase<S> {
+    Scan {
+        slot_idx: usize,
+        winner: Option<NonNull<S>>,
+        most: i64,
+        has_others: bool,
+    },
+    FirstRow {
+        slot_idx: usize,
+        most: i64,
+        best: Option<NonNull<S>>,
+        best_first: i64,
+    },
+    Collect {
+        slot_idx: usize,
+        most: i64,
+        first_table: FirstTable,
+    },
+    SortRuns {
+        pos: usize,
+        most: i64,
+        first_table: FirstTable,
+    },
+    InitSortBuf {
+        most: i64,
+        first_table: FirstTable,
+    },
+    MergePass {
+        width: usize,
+        pos: usize,
+        i: usize,
+        j: usize,
+        out: usize,
+        dst_is_buf: bool,
+        most: i64,
+        first_table: FirstTable,
+    },
+    FillZero {
+        elem_idx: usize,
+        capacity: usize,
+        limit: usize,
+        rehash_idx: Option<usize>,
+        most: i64,
+    },
+    Fill {
+        elem_idx: usize,
+        capacity: usize,
+        limit: usize,
+        rehash_idx: Option<usize>,
+        most: i64,
+    },
+    FindWinner {
+        slot_idx: usize,
+        most: i64,
+    },
+}
+
+/// Resumable state for finalizing a batch of [`Mode`] groups across bounded `Progress::NotDone`
+/// calls. Every buffer is allocated through `QdbAllocator` so cancellation or drop mid-step frees
+/// all memory cleanly with zero leaks. `NonNull` gives `Option<(u64, NonNull<S>)>` a 16-byte
+/// niche layout instead of 24 bytes.
+struct ModeFinishState<V: Values> {
+    row_idx: usize,
+    results: AcVec<V::Result>,
+    elements: AcVec<TimedRaw<V::Element>>,
+    sort_buf: AcVec<TimedRaw<V::Element>>,
+    slots: AcVec<Option<PlacedRaw<V::Element>>>,
+    old: AcVec<Option<PlacedRaw<V::Element>>>,
+    phase: FinishPhase<V::Element>,
+}
+
+// SAFETY: pointers inside `ModeFinishState` reference immutable elements owned by the finalized
+// `Grouping` while the reader is active, and `GroupReader` is owned by one thread at a time.
+unsafe impl<V: Values> Send for ModeFinishState<V> {}
+
+impl<V: Values> FinishStep for ModeFinishState<V> {
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl<V: Values> ModeFinishState<V> {
+    fn new(row_count: usize, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let mut results = AcVec::with_capacity_in(row_count, allocator.clone())?;
+        results.clear();
+        Ok(Self {
+            row_idx: 0,
+            results,
+            elements: AcVec::new_in(allocator.clone()),
+            sort_buf: AcVec::new_in(allocator.clone()),
+            slots: AcVec::new_in(allocator.clone()),
+            old: AcVec::new_in(allocator.clone()),
+            phase: FinishPhase::Scan {
+                slot_idx: 0,
+                winner: None,
+                most: 0,
+                has_others: false,
+            },
+        })
+    }
+
+    fn reset_row(&mut self) {
+        self.elements.clear();
+        self.sort_buf.clear();
+        self.slots.clear();
+        self.old.clear();
+        self.phase = FinishPhase::Scan {
+            slot_idx: 0,
+            winner: None,
+            most: 0,
+            has_others: false,
+        };
+    }
+
+    fn advance(&mut self, ties: Ties, states: States) -> KernelResult<bool> {
+        let mut budget = FINISH_STEP_WORK;
+        let n_rows = states.len();
+        while self.row_idx < n_rows && budget > 0 {
+            let state = states
+                .get(self.row_idx)
+                .ok_or_else(|| KernelError::invalid("mode finish state index out of bounds"))?;
+            let tallies: Tallies<V::Element> = state.read();
+            let set_slots = tallies.values.slots();
+            match self.phase {
+                FinishPhase::Scan { mut slot_idx, mut winner, mut most, mut has_others } => {
+                    let step_slots = budget.saturating_mul(2);
+                    let end = slot_idx.saturating_add(step_slots).min(set_slots.len());
+                    for slot in &set_slots[slot_idx..end] {
+                        if !slot.is_free() {
+                            let rows = slot.tally().rows;
+                            if rows > most {
+                                winner = Some(NonNull::from(slot));
+                                most = rows;
+                                has_others = false;
+                            } else {
+                                has_others |= rows == most;
+                            }
+                        }
+                    }
+                    let done_slots = end - slot_idx;
+                    slot_idx = end;
+                    budget = budget.saturating_sub(done_slots.div_ceil(2).max(1));
+                    if slot_idx < set_slots.len() {
+                        self.phase = FinishPhase::Scan { slot_idx, winner, most, has_others };
+                    } else if !has_others
+                        || (matches!(ties, Ties::Map(LEGACY_MAP))
+                            && V::Element::IS_LEGACY
+                            && tallies.last != Tallies::<V::Element>::UNORDERED)
+                    {
+                        // SAFETY: `winner` points into `tallies.values`, alive for this call.
+                        let res = V::result(winner.map(|ptr| unsafe { ptr.as_ref() }))?;
+                        self.results.push(res)?;
+                        self.row_idx += 1;
+                        self.reset_row();
+                    } else {
+                        match ties {
+                            Ties::FirstRow => {
+                                self.phase = FinishPhase::FirstRow {
+                                    slot_idx: 0,
+                                    most,
+                                    best: None,
+                                    best_first: i64::MAX,
+                                };
+                            }
+                            Ties::Map(first_table) => {
+                                self.elements.clear();
+                                self.elements.reserve(tallies.values.count)?;
+                                self.phase =
+                                    FinishPhase::Collect { slot_idx: 0, most, first_table };
+                            }
+                        }
+                    }
+                }
+                FinishPhase::FirstRow { mut slot_idx, most, mut best, mut best_first } => {
+                    let step_slots = budget.saturating_mul(2);
+                    let end = slot_idx.saturating_add(step_slots).min(set_slots.len());
+                    for slot in &set_slots[slot_idx..end] {
+                        if !slot.is_free() {
+                            let tally = slot.tally();
+                            if tally.rows == most && (best.is_none() || tally.first < best_first) {
+                                best = Some(NonNull::from(slot));
+                                best_first = tally.first;
+                            }
+                        }
+                    }
+                    let done_slots = end - slot_idx;
+                    slot_idx = end;
+                    budget = budget.saturating_sub(done_slots.div_ceil(2).max(1));
+                    if slot_idx < set_slots.len() {
+                        self.phase = FinishPhase::FirstRow { slot_idx, most, best, best_first };
+                    } else {
+                        // SAFETY: `best` points into `tallies.values`, alive for this call.
+                        let res = V::result(best.map(|ptr| unsafe { ptr.as_ref() }))?;
+                        self.results.push(res)?;
+                        self.row_idx += 1;
+                        self.reset_row();
+                    }
+                }
+                FinishPhase::Collect { mut slot_idx, most, first_table } => {
+                    let step_slots = budget.saturating_mul(2);
+                    let end = slot_idx.saturating_add(step_slots).min(set_slots.len());
+                    for slot in &set_slots[slot_idx..end] {
+                        if !slot.is_free() {
+                            self.elements.push((
+                                slot.tally().first,
+                                (slot.legacy_hash(), NonNull::from(slot)),
+                            ))?;
+                        }
+                    }
+                    let done_slots = end - slot_idx;
+                    slot_idx = end;
+                    budget = budget.saturating_sub(done_slots.div_ceil(2).max(1));
+                    if slot_idx < set_slots.len() {
+                        self.phase = FinishPhase::Collect { slot_idx, most, first_table };
+                    } else {
+                        self.phase = FinishPhase::SortRuns { pos: 0, most, first_table };
+                    }
+                }
+                FinishPhase::SortRuns { mut pos, most, first_table } => {
+                    let len = self.elements.len();
+                    while pos < len && budget > 0 {
+                        let end = (pos + SORT_RUN_LEN).min(len);
+                        self.elements[pos..end].sort_unstable_by_key(|&(first, _)| first);
+                        let run = end - pos;
+                        pos = end;
+                        budget = budget.saturating_sub(run);
+                    }
+                    if pos < len {
+                        self.phase = FinishPhase::SortRuns { pos, most, first_table };
+                    } else if len <= SORT_RUN_LEN {
+                        self.slots.clear();
+                        self.slots.reserve(first_table.capacity)?;
+                        self.phase = FinishPhase::FillZero {
+                            elem_idx: 0,
+                            capacity: first_table.capacity,
+                            limit: first_table.limit,
+                            rehash_idx: None,
+                            most,
+                        };
+                    } else {
+                        self.sort_buf.clear();
+                        self.sort_buf.reserve(len)?;
+                        self.phase = FinishPhase::InitSortBuf { most, first_table };
+                    }
+                }
+                FinishPhase::InitSortBuf { most, first_table } => {
+                    let len = self.elements.len();
+                    let rem = len - self.sort_buf.len();
+                    let take = rem.min(budget.saturating_mul(4));
+                    self.sort_buf
+                        .extend(repeat_n((0, (0, NonNull::dangling())), take))?;
+                    budget = budget.saturating_sub(take.div_ceil(4).max(1));
+                    if self.sort_buf.len() >= len {
+                        self.phase = FinishPhase::MergePass {
+                            width: SORT_RUN_LEN,
+                            pos: 0,
+                            i: 0,
+                            j: SORT_RUN_LEN.min(len),
+                            out: 0,
+                            dst_is_buf: true,
+                            most,
+                            first_table,
+                        };
+                    }
+                }
+                FinishPhase::MergePass {
+                    mut width,
+                    mut pos,
+                    mut i,
+                    mut j,
+                    mut out,
+                    mut dst_is_buf,
+                    most,
+                    first_table,
+                } => {
+                    let len = self.elements.len();
+                    while width < len && budget > 0 {
+                        let (src, dst) = if dst_is_buf {
+                            (&self.elements[..], &mut self.sort_buf[..])
+                        } else {
+                            (&self.sort_buf[..], &mut self.elements[..])
+                        };
+                        while pos < len && budget > 0 {
+                            let mid = (pos + width).min(len);
+                            let end = (pos + width * 2).min(len);
+                            while i < mid && j < end && budget > 0 {
+                                if src[i].0 <= src[j].0 {
+                                    dst[out] = src[i];
+                                    i += 1;
+                                } else {
+                                    dst[out] = src[j];
+                                    j += 1;
+                                }
+                                out += 1;
+                                budget -= 1;
+                            }
+                            if i < mid && j >= end && budget > 0 {
+                                let take = (mid - i).min(budget);
+                                dst[out..out + take].copy_from_slice(&src[i..i + take]);
+                                i += take;
+                                out += take;
+                                budget -= take;
+                            }
+                            if j < end && i >= mid && budget > 0 {
+                                let take = (end - j).min(budget);
+                                dst[out..out + take].copy_from_slice(&src[j..j + take]);
+                                j += take;
+                                out += take;
+                                budget -= take;
+                            }
+                            if out == end {
+                                pos = end;
+                                i = pos;
+                                j = (pos + width).min(len);
+                                out = pos;
+                            }
+                        }
+                        if pos >= len {
+                            width = width.saturating_mul(2);
+                            dst_is_buf = !dst_is_buf;
+                            pos = 0;
+                            i = 0;
+                            j = width.min(len);
+                            out = 0;
+                        }
+                    }
+                    if width < len {
+                        self.phase = FinishPhase::MergePass {
+                            width,
+                            pos,
+                            i,
+                            j,
+                            out,
+                            dst_is_buf,
+                            most,
+                            first_table,
+                        };
+                    } else {
+                        if !dst_is_buf {
+                            std::mem::swap(&mut self.elements, &mut self.sort_buf);
+                        }
+                        let allocator = self.sort_buf.allocator().clone();
+                        self.sort_buf = AcVec::new_in(allocator);
+                        self.slots.clear();
+                        self.slots.reserve(first_table.capacity)?;
+                        self.phase = FinishPhase::FillZero {
+                            elem_idx: 0,
+                            capacity: first_table.capacity,
+                            limit: first_table.limit,
+                            rehash_idx: None,
+                            most,
+                        };
+                    }
+                }
+                FinishPhase::FillZero { elem_idx, capacity, limit, rehash_idx, most } => {
+                    let rem = capacity - self.slots.len();
+                    let take = rem.min(budget.saturating_mul(4));
+                    self.slots.extend(repeat_n(None, take))?;
+                    budget = budget.saturating_sub(take.div_ceil(4).max(1));
+                    if self.slots.len() >= capacity {
+                        self.phase =
+                            FinishPhase::Fill { elem_idx, capacity, limit, rehash_idx, most };
+                    }
+                }
+                FinishPhase::Fill {
+                    mut elem_idx,
+                    mut capacity,
+                    mut limit,
+                    mut rehash_idx,
+                    most,
+                } => {
+                    let elem_len = self.elements.len();
+                    let mut grew = false;
+                    while budget > 0 {
+                        if let Some(mut ri) = rehash_idx {
+                            let old_len = self.old.len();
+                            let step = budget.div_ceil(2);
+                            let end = ri.saturating_add(step).min(old_len);
+                            let mut probes = 0usize;
+                            for slot in &self.old[ri..end] {
+                                if let Some(element) = *slot {
+                                    put_raw(&mut self.slots, element);
+                                    probes += 1;
+                                }
+                            }
+                            let done = end - ri;
+                            ri = end;
+                            budget =
+                                budget.saturating_sub(probes.saturating_mul(2).max(done).max(1));
+                            if ri >= old_len {
+                                self.old.clear();
+                                rehash_idx = None;
+                            } else {
+                                rehash_idx = Some(ri);
+                                break;
+                            }
+                        }
+                        if elem_idx >= elem_len || budget == 0 {
+                            break;
+                        }
+                        let element = self.elements[elem_idx].1;
+                        put_raw(&mut self.slots, element);
+                        elem_idx += 1;
+                        budget = budget.saturating_sub(2);
+                        if elem_idx >= limit {
+                            capacity *= 2;
+                            limit *= 2;
+                            std::mem::swap(&mut self.slots, &mut self.old);
+                            self.slots.clear();
+                            self.slots.reserve(capacity)?;
+                            self.phase = FinishPhase::FillZero {
+                                elem_idx,
+                                capacity,
+                                limit,
+                                rehash_idx: Some(0),
+                                most,
+                            };
+                            grew = true;
+                            break;
+                        }
+                    }
+                    if !grew {
+                        if rehash_idx.is_none() && elem_idx >= elem_len {
+                            let allocator = self.elements.allocator().clone();
+                            self.elements = AcVec::new_in(allocator.clone());
+                            self.old = AcVec::new_in(allocator);
+                            self.phase = FinishPhase::FindWinner { slot_idx: 0, most };
+                        } else {
+                            self.phase =
+                                FinishPhase::Fill { elem_idx, capacity, limit, rehash_idx, most };
+                        }
+                    }
+                }
+                FinishPhase::FindWinner { mut slot_idx, most } => {
+                    let slot_len = self.slots.len();
+                    let step_slots = budget.saturating_mul(2);
+                    let end = slot_idx.saturating_add(step_slots).min(slot_len);
+                    let mut found: Option<NonNull<V::Element>> = None;
+                    for slot in &self.slots[slot_idx..end] {
+                        if let Some((_, ptr)) = *slot {
+                            // SAFETY: `ptr` points into `tallies.values`, alive for this call.
+                            if unsafe { ptr.as_ref() }.tally().rows == most {
+                                found = Some(ptr);
+                                break;
+                            }
+                        }
+                    }
+                    let done = end - slot_idx;
+                    slot_idx = end;
+                    budget = budget.saturating_sub(done.div_ceil(2).max(1));
+                    if found.is_some() || slot_idx >= slot_len {
+                        // SAFETY: `found` points into `tallies.values`, alive for this call.
+                        let res = V::result(found.map(|ptr| unsafe { ptr.as_ref() }))?;
+                        self.results.push(res)?;
+                        self.row_idx += 1;
+                        self.reset_row();
+                    } else {
+                        self.phase = FinishPhase::FindWinner { slot_idx, most };
+                    }
+                }
+            }
+        }
+        Ok(self.row_idx == n_rows)
+    }
+}
+
 impl<V: Values> Aggregate for Mode<V> {
     fn state_size(&self) -> usize {
         size_of::<Tallies<V::Element>>()
@@ -658,6 +1171,58 @@ impl<V: Values> Aggregate for Mode<V> {
             Ok(())
         })
     }
+
+    fn merge_step(
+        &self,
+        into: State,
+        from: SharedState,
+        heap: &mut Heap,
+        resume: &mut Option<Box<dyn MergeStep, QdbAllocator>>,
+    ) -> KernelResult<bool> {
+        if resume.is_none() {
+            let (tallies, other): (Tallies<V::Element>, Tallies<V::Element>) =
+                (into.read(), from.read());
+            let (into_set, less_set) = if tallies.values.count < other.values.count {
+                (other.values, tallies.values)
+            } else {
+                (tallies.values, other.values)
+            };
+            if less_set.count == 0
+                || (less_set.count <= FAST_STEP_THRESHOLD && !into_set.is_full(less_set.count))
+            {
+                into.write(tallies.merge(other, heap)?);
+                return Ok(true);
+            }
+            let last = match (tallies.values.count, other.values.count) {
+                (_, 0) => tallies.last,
+                (0, _) => other.last,
+                _ => Tallies::<V::Element>::UNORDERED,
+            };
+            match tallies.values.prepare_merge_step(other.values, heap)? {
+                Ok(values) => {
+                    into.write(Tallies { values, last });
+                    return Ok(true);
+                }
+                Err(step) => {
+                    let state =
+                        Box::try_new_in(ModeMergeState { step, last }, heap.allocator().clone())?;
+                    *resume = Some(state);
+                }
+            }
+        }
+        let state = resume
+            .as_mut()
+            .and_then(|s| s.as_any_mut().downcast_mut::<ModeMergeState<V::Element>>())
+            .ok_or_else(|| KernelError::invalid("invalid mode merge resume state"))?;
+        if let Some(values) = state.step.advance(MERGE_STEP_SLOTS, heap)? {
+            let last = state.last;
+            *resume = None;
+            into.write(Tallies { values, last });
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
 }
 
 impl<V: Values> Finish for Mode<V> {
@@ -674,5 +1239,55 @@ impl<V: Values> Finish for Mode<V> {
             *out = V::result(self.winner(state.read(), &mut order)?)?;
         }
         Ok(())
+    }
+
+    fn prepare_finish_step(
+        &self,
+        states: States,
+        heap: &mut Heap,
+        resume: &mut Option<Box<dyn FinishStep, QdbAllocator>>,
+    ) -> KernelResult<bool> {
+        if resume.is_none() {
+            let mut total = 0usize;
+            for state in states.iter() {
+                total = total.saturating_add(state.read::<Tallies<V::Element>>().values.count);
+                if total > FAST_STEP_THRESHOLD {
+                    break;
+                }
+            }
+            if total <= FAST_STEP_THRESHOLD {
+                return Ok(true);
+            }
+            let state = Box::try_new_in(
+                ModeFinishState::<V>::new(states.len(), heap.allocator())?,
+                heap.allocator().clone(),
+            )?;
+            *resume = Some(state);
+        }
+        let step = resume
+            .as_mut()
+            .and_then(|s| s.as_any_mut().downcast_mut::<ModeFinishState<V>>())
+            .ok_or_else(|| KernelError::invalid("invalid mode finish resume state"))?;
+        step.advance(self.ties, states)
+    }
+
+    fn complete_finish_step(
+        &self,
+        states: States,
+        out: &mut OwnedVector,
+        heap: &mut Heap,
+        errors: &mut CellErrors,
+        resume: &mut Option<Box<dyn FinishStep, QdbAllocator>>,
+    ) -> KernelResult<()> {
+        if let Some(mut boxed) = resume.take() {
+            let step = boxed
+                .as_any_mut()
+                .downcast_mut::<ModeFinishState<V>>()
+                .ok_or_else(|| KernelError::invalid("invalid mode finish resume state"))?;
+            let dst = out.dense::<V::Result>(states.len())?;
+            dst.copy_from_slice(&step.results);
+            return Ok(());
+        }
+        self.finish(states, out, heap, errors)
     }
 }

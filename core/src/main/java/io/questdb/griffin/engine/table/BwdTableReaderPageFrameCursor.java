@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.AbstractFullPartitionFrameCursor;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypeDriver;
@@ -270,6 +271,18 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
             }
             return null;
         }
+    }
+
+    @Override
+    public @Nullable AbstractFullPartitionFrameCursor getFullPartitionCursorAtBoundary() {
+        return !reenterPartitionFrame && !hasActivePushdownFilter()
+                && partitionFrameCursor instanceof AbstractFullPartitionFrameCursor full
+                ? full : null;
+    }
+
+    @Override
+    public int getPageFrameMaxRows() {
+        return pageFrameMaxRows;
     }
 
     @Override

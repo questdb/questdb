@@ -118,6 +118,7 @@ public final class BatchTestHooks {
     private volatile boolean isStreamedWindowSplit;
     private volatile @Nullable MergeObserver mergeObserver;
     private volatile int morselRows = TableScan.MORSEL_ROW_LIMIT;
+    private volatile @Nullable Runnable nativeStepObserver;
     private volatile @Nullable Runnable pageWaitObserver;
     private volatile @Nullable PendingInjection pendingInjection;
     private volatile int plannedDrivers;
@@ -3346,6 +3347,15 @@ public final class BatchTestHooks {
     }
 
     /**
+     * Runs after the circuit-breaker check between bounded native group/aggregate steps so a test can
+     * trigger cancellation deterministically mid-call without wall-clock sleeps; null removes it.
+     */
+    @TestOnly
+    public void setNativeStepObserver(@Nullable Runnable observer) {
+        nativeStepObserver = observer;
+    }
+
+    /**
      * Runs each time a driver parks to wait for the memory of the pages that other drivers hold, decompressed ones or
      * those of a row group as read, so a test can order a driver's work after another's wait; null removes it.
      */
@@ -3485,6 +3495,10 @@ public final class BatchTestHooks {
 
     public @Nullable MergeObserver getMergeObserver() {
         return mergeObserver;
+    }
+
+    public @Nullable Runnable getNativeStepObserver() {
+        return nativeStepObserver;
     }
 
     public @Nullable Runnable getPageWaitObserver() {

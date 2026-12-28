@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.griffin.batch.expr.NativeRun;
+import io.questdb.griffin.batch.scan.AtomicFrameSlice;
 import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.cairo.CairoException;
@@ -142,6 +143,21 @@ public final class DriverPipeline extends StageChain {
         }
         late = lateRows.getQuick(phase - inputPhaseCount);
         return late.claimNext();
+    }
+
+    /**
+     * Materializes slice {@code slice} of a published {@link AtomicFrameSlice} lock-free outside the scheduler lock.
+     */
+    public void claimAtomicSlice(AtomicFrameSlice atomic, int slice) {
+        late = null;
+        driverSource.claimAtomicSlice(atomic, slice);
+    }
+
+    /**
+     * Publishes remaining slices of an open native frame for lock-free claiming, or null when unavailable.
+     */
+    public @Nullable AtomicFrameSlice tryPublishAtomicFrame(int phase, int maxRows, int baseOrdinal) {
+        return phase < inputPhaseCount ? driverSource.tryPublishAtomicFrame(phase, maxRows, baseOrdinal) : null;
     }
 
     /**

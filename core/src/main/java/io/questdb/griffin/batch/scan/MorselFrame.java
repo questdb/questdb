@@ -25,15 +25,20 @@
 package io.questdb.griffin.batch.scan;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypeDriver;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.vm.NullMemoryCMR;
+import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -168,6 +173,103 @@ public final class MorselFrame implements PageFrameMemory {
     public boolean populateRemainingColumns(IntHashSet filterColumnIndexes, DirectLongList filteredRows, boolean fillWithNulls) {
         // a native frame holds every column
         throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Copies a previously captured native {@link MorselFrame} without touching a {@link PageFrame}.
+     */
+    void copyFrom(MorselFrame other) {
+        assert other.format == PartitionFormat.NATIVE;
+        claim++;
+        format = other.format;
+        frameSize = other.frameSize;
+        rowIdOffset = other.rowIdOffset;
+        parquetDecoder = null;
+        parquetRowGroup = -1;
+        parquetRowGroupLo = -1;
+        parquetRowGroupHi = -1;
+        serial = other.serial;
+        System.arraycopy(other.pages, 0, pages, 0, pages.length);
+    }
+
+    /**
+     * Copies a published native {@link AtomicFrameSlice} without taking any lock or touching a {@link PageFrame}.
+     */
+    void copyFromAtomic(AtomicFrameSlice atomic) {
+        claim++;
+        format = PartitionFormat.NATIVE;
+        frameSize = atomic.getFrameSize();
+        rowIdOffset = atomic.getRowIdOffset();
+        parquetDecoder = null;
+        parquetRowGroup = -1;
+        parquetRowGroupLo = -1;
+        parquetRowGroupHi = -1;
+        serial = atomic.getSerial();
+        System.arraycopy(atomic.getPages(), 0, pages, 0, pages.length);
+    }
+
+    /**
+     * Materializes slice {@code [sliceLo, sliceHi)} of an already-open plain native partition directly
+     * from {@code reader} outside the scan claim lock.
+     */
+    void ofNativePartitionSlice(
+            TableReader reader,
+            IntList columnIndexes,
+            IntList columnSizeShifts,
+            int partitionIndex,
+            long sliceLo,
+            long sliceHi,
+            int serial
+    ) {
+        claim++;
+        format = PartitionFormat.NATIVE;
+        frameSize = sliceHi - sliceLo;
+        rowIdOffset = Rows.toRowID(partitionIndex, sliceLo);
+        parquetDecoder = null;
+        parquetRowGroup = -1;
+        parquetRowGroupLo = -1;
+        parquetRowGroupHi = -1;
+        this.serial = serial;
+        final int base = reader.getColumnBase(partitionIndex);
+        for (int i = 0, page = 0; i < columnCount; i++, page += PAGE_LONGS) {
+            final int columnIndex = columnIndexes.getQuick(i);
+            final int readerColIndex = TableReader.getPrimaryColumnIndex(base, columnIndex);
+            final MemoryR colMem = reader.getColumn(readerColIndex);
+            final long top = colMem instanceof NullMemoryCMR
+                    ? sliceHi
+                    : reader.getColumnTop(base, columnIndex);
+            final long loAdj = sliceLo - top;
+            final long hiAdj = sliceHi - top;
+            final int sh = columnSizeShifts.getQuick(i);
+            if (hiAdj > 0) {
+                if (sh > -1) {
+                    final long address = colMem.getPageAddress(0);
+                    final long offset = loAdj << sh;
+                    pages[page + DATA_ADDRESS] = address + offset;
+                    pages[page + DATA_SIZE] = (hiAdj << sh) - offset;
+                    pages[page + AUX_ADDRESS] = 0;
+                    pages[page + AUX_SIZE] = 0;
+                } else {
+                    final int columnType = metadata.getColumnType(i);
+                    final ColumnTypeDriver columnTypeDriver = ColumnType.getDriver(columnType);
+                    final MemoryR auxCol = reader.getColumn(readerColIndex + 1);
+                    final long auxAddress = auxCol.getPageAddress(0);
+                    final long auxOffsetLo = columnTypeDriver.getAuxVectorOffset(loAdj);
+                    final long auxOffsetHi = columnTypeDriver.getAuxVectorOffset(hiAdj);
+                    final long dataSize = columnTypeDriver.getDataVectorSizeAt(auxAddress, hiAdj - 1);
+                    final long dataAddress = dataSize > 0 ? colMem.getPageAddress(0) : 0;
+                    pages[page + DATA_ADDRESS] = dataAddress;
+                    pages[page + DATA_SIZE] = dataSize;
+                    pages[page + AUX_ADDRESS] = auxAddress + auxOffsetLo;
+                    pages[page + AUX_SIZE] = auxOffsetHi - auxOffsetLo;
+                }
+            } else {
+                pages[page + DATA_ADDRESS] = 0;
+                pages[page + DATA_SIZE] = (hiAdj - loAdj) << (sh > -1 ? sh : 0);
+                pages[page + AUX_ADDRESS] = 0;
+                pages[page + AUX_SIZE] = 0;
+            }
+        }
     }
 
     /**

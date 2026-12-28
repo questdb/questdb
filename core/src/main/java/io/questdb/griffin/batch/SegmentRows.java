@@ -740,6 +740,18 @@ public final class SegmentRows implements QuietCloseable {
         }
 
         @Override
+        public @Nullable DriverSegment getHandoffSegment() {
+            return input instanceof ResultInput resultInput && resultInput.supportsDirectHandoff()
+                    ? resultInput.segment
+                    : null;
+        }
+
+        @Override
+        public boolean finishForDirectHandoff() {
+            return input instanceof ResultInput resultInput && resultInput.finishForDirectHandoff();
+        }
+
+        @Override
         public void stop() {
             input.stop();
         }

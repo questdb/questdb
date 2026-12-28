@@ -921,6 +921,67 @@ impl<S: Slot> Set<S> {
         self.merge_with(other, Tier::detect(), heap)
     }
 
+    /// Prepares an incremental bounded merge of `self` and `other`. Returns `Ok(Ok(merged))`
+    /// when the merge completed immediately (bytes set, empty, or single element), or
+    /// `Ok(Err(step))` whose [`SetMergeStep::advance`] grows (if needed) and merges in bounded
+    /// slot chunks so cancellation stays responsive even on multi-million-element sets.
+    pub fn prepare_merge_step(
+        self,
+        other: Self,
+        heap: &mut Heap,
+    ) -> KernelResult<Result<Self, SetMergeStep<S>>> {
+        if self.has_bytes() || other.has_bytes() {
+            return Ok(Ok(self.merge_with(other, Tier::detect(), heap)?));
+        }
+        let (mut into, less) = match self.count < other.count {
+            true => (other, self),
+            false => (self, other),
+        };
+        if less.count == 0 {
+            return Ok(Ok(into));
+        }
+        if let Some(element) = less.single() {
+            if into.single().is_some() || !into.is_full(1) {
+                into.add::<true>(&element, element.hash(), heap)?;
+                return Ok(Ok(into));
+            }
+        }
+        let phase = if into.is_full(less.count) {
+            let capacity = into.grown_for(less.count);
+            let new_table = Block::<S>::allocate(capacity, heap)?;
+            SetMergePhase::InitTable { old_into: into, new_table, init_idx: 0 }
+        } else {
+            SetMergePhase::MergeLess { into, slot_offset: 0 }
+        };
+        Ok(Err(SetMergeStep { less, phase }))
+    }
+
+    /// Merges elements from `self.slots()[from..(from + max_slots).min(len)]` into `into`
+    /// and returns the next slot offset.
+    pub fn merge_slots_step(
+        self,
+        into: &mut Self,
+        from: usize,
+        max_slots: usize,
+        heap: &mut Heap,
+    ) -> KernelResult<usize> {
+        let slots = self.slots();
+        let end = from.saturating_add(max_slots).min(slots.len());
+        let mut elements = [S::FREE; AHEAD];
+        let mut hashes = [0; AHEAD];
+        for chunk in slots[from..end].chunks(AHEAD) {
+            let count = pack(chunk, &mut elements, |slot| !slot.is_free());
+            S::hash_all(&elements[..count], &mut hashes);
+            for &hash in &hashes[..count] {
+                prefetch_read(into.bucket(hash));
+            }
+            for (element, &hash) in elements[..count].iter().zip(&hashes[..count]) {
+                into.add::<true>(element, hash, heap)?;
+            }
+        }
+        Ok(end)
+    }
+
     /// Adds the elements of `other`, using `tier` for SIMD merges of byte arrays.
     pub fn merge_with(self, other: Self, tier: Tier, heap: &mut Heap) -> KernelResult<Self> {
         if self.has_bytes() || other.has_bytes() {
@@ -984,6 +1045,97 @@ impl<S: Slot> Set<S> {
         }
         into.bytes().free(heap);
         Ok(result)
+    }
+}
+
+/// Phase of a resumable [`SetMergeStep`].
+enum SetMergePhase<S> {
+    InitTable {
+        old_into: Set<S>,
+        new_table: Block<S>,
+        init_idx: usize,
+    },
+    RehashOld {
+        old_into: Set<S>,
+        new_into: Set<S>,
+        rehash_idx: usize,
+    },
+    MergeLess {
+        into: Set<S>,
+        slot_offset: usize,
+    },
+}
+
+/// Resumable state for growing and merging two large [`Set`] tables in bounded slot chunks so
+/// cancellation checks run every few milliseconds without losing progress.
+pub struct SetMergeStep<S> {
+    less: Set<S>,
+    phase: SetMergePhase<S>,
+}
+
+impl<S: Slot> SetMergeStep<S> {
+    /// Advances the merge by up to `max_slots` slots. Returns `Ok(Some(merged))` once complete.
+    pub fn advance(&mut self, max_slots: usize, heap: &mut Heap) -> KernelResult<Option<Set<S>>> {
+        match &mut self.phase {
+            SetMergePhase::InitTable { old_into, new_table, init_idx } => {
+                let cap = new_table.capacity();
+                let end = init_idx
+                    .saturating_add(max_slots.saturating_mul(4))
+                    .min(cap);
+                for index in *init_idx..end {
+                    // SAFETY: `index < new_table.capacity()`.
+                    unsafe { new_table.values().add(index).write(S::FREE) };
+                }
+                *init_idx = end;
+                if *init_idx >= cap {
+                    let old_into = *old_into;
+                    let new_into = Set { count: old_into.count, table: *new_table };
+                    self.phase = SetMergePhase::RehashOld { old_into, new_into, rehash_idx: 0 };
+                }
+                Ok(None)
+            }
+            SetMergePhase::RehashOld { old_into, new_into, rehash_idx } => {
+                debug_assert!(old_into.single().is_none());
+                let slots = old_into.slots();
+                let end = rehash_idx.saturating_add(max_slots).min(slots.len());
+                let mut elements = [S::FREE; AHEAD];
+                let mut hashes = [0; AHEAD];
+                for chunk in slots[*rehash_idx..end].chunks(AHEAD) {
+                    let count = pack(chunk, &mut elements, |slot| !slot.is_free());
+                    S::hash_all(&elements[..count], &mut hashes);
+                    for &hash in &hashes[..count] {
+                        prefetch_read(new_into.bucket(hash));
+                    }
+                    for (element, &hash) in elements[..count].iter().zip(&hashes[..count]) {
+                        // SAFETY: `new_into` was sized with `grown_for(less.count)`, so it has free
+                        // slots for every element in `old_into`.
+                        unsafe { *new_into.find_free(hash) = *element };
+                    }
+                }
+                *rehash_idx = end;
+                if *rehash_idx >= slots.len() {
+                    old_into.table.free(heap);
+                    let into = *new_into;
+                    self.phase = SetMergePhase::MergeLess { into, slot_offset: 0 };
+                }
+                Ok(None)
+            }
+            SetMergePhase::MergeLess { into, slot_offset } => {
+                if let Some(element) = self.less.single() {
+                    into.add::<true>(&element, element.hash(), heap)?;
+                    return Ok(Some(*into));
+                }
+                *slot_offset = self
+                    .less
+                    .merge_slots_step(into, *slot_offset, max_slots, heap)?;
+                if *slot_offset >= self.less.slots().len() {
+                    self.less.table.free(heap);
+                    Ok(Some(*into))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 }
 
@@ -1730,4 +1882,120 @@ pub fn merge_counts<S: Slot>(
         });
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use std::collections::HashSet;
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    struct InlineU64(u64);
+
+    impl Slot for InlineU64 {
+        const FREE: Self = Self(u64::MAX);
+        const FITS: bool = true;
+
+        fn is_free(&self) -> bool {
+            self.0 == u64::MAX
+        }
+
+        fn hash(&self) -> u64 {
+            self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        }
+
+        fn is_same(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+
+        fn word(self) -> u64 {
+            self.0
+        }
+
+        fn of_word(word: u64) -> Self {
+            Self(word)
+        }
+    }
+
+    #[test]
+    fn prepare_merge_step_handles_inline_single_into_single_and_full_table() {
+        let tas = TestAllocatorState::new();
+        {
+            let mut heap = Heap::new(tas.allocator());
+
+            // 1. Single + single (both inline words with non-zero top byte that would decode as
+            // bogus capacity if treated as a Block): must merge immediately without RehashOld.
+            let mut a = Set::<InlineU64>::EMPTY;
+            let mut b = Set::<InlineU64>::EMPTY;
+            let elem_a = InlineU64(0x1234_5678_9ABC_DEF0);
+            let elem_b = InlineU64(0x0FED_CBA9_8765_4321);
+            a.add::<true>(&elem_a, elem_a.hash(), &mut heap).unwrap();
+            b.add::<true>(&elem_b, elem_b.hash(), &mut heap).unwrap();
+            assert!(a.single().is_some());
+            assert!(b.single().is_some());
+
+            let merged = match a.prepare_merge_step(b, &mut heap).unwrap() {
+                Ok(set) => set,
+                Err(_) => panic!("single + single inline merge must complete immediately"),
+            };
+            let got: HashSet<u64> = merged.iter().map(|slot| slot.0).collect();
+            assert_eq!(got, HashSet::from([elem_a.0, elem_b.0]));
+
+            // 2. Single + single with identical element must deduplicate cleanly.
+            let mut c = Set::<InlineU64>::EMPTY;
+            let mut d = Set::<InlineU64>::EMPTY;
+            c.add::<true>(&elem_a, elem_a.hash(), &mut heap).unwrap();
+            d.add::<true>(&elem_a, elem_a.hash(), &mut heap).unwrap();
+            let dup_merged = match c.prepare_merge_step(d, &mut heap).unwrap() {
+                Ok(set) => set,
+                Err(_) => {
+                    panic!("duplicate single + single inline merge must complete immediately")
+                }
+            };
+            assert_eq!(dup_merged.elements(), 1);
+            assert_eq!(dup_merged.single(), Some(elem_a));
+
+            // 3. Full table + single inline element (into.is_full(1) == true): must run bounded
+            // InitTable -> RehashOld -> MergeLess(single) cleanly without freeing inline word.
+            let mut full = Set::<InlineU64>::EMPTY;
+            let mut expected = HashSet::new();
+            let mut next_val = 1u64;
+            while full.table.capacity() == 0 || !full.is_full(1) {
+                let elem = InlineU64(next_val);
+                full.add::<true>(&elem, elem.hash(), &mut heap).unwrap();
+                expected.insert(next_val);
+                next_val += 1;
+            }
+            assert!(full.single().is_none());
+            assert!(full.is_full(1));
+
+            let mut single = Set::<InlineU64>::EMPTY;
+            let extra = InlineU64(0x55AA_55AA_0000_7777);
+            single.add::<true>(&extra, extra.hash(), &mut heap).unwrap();
+            expected.insert(extra.0);
+            assert!(single.single().is_some());
+
+            let mut step = match full.prepare_merge_step(single, &mut heap).unwrap() {
+                Ok(_) => {
+                    panic!("full table + single must enter SetMergeStep for bounded grow+rehash")
+                }
+                Err(step) => step,
+            };
+            let mut steps = 0usize;
+            let grown = loop {
+                steps += 1;
+                if let Some(done) = step.advance(4, &mut heap).unwrap() {
+                    break done;
+                }
+            };
+            assert!(
+                steps >= 3,
+                "expected multiple bounded rehash steps, got {steps}"
+            );
+            let actual: HashSet<u64> = grown.iter().map(|slot| slot.0).collect();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
 }

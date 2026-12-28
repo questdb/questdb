@@ -32,6 +32,7 @@ import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
+import io.questdb.cairo.AbstractFullPartitionFrameCursor;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
@@ -78,6 +79,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
@@ -96,8 +98,15 @@ public final class TableScan extends AbstractTableScan {
     public static final long FLIPPED_FRAMES = Rows.toRowID(-1, 0);
     // 122,880 rows, those of a row group of DuckDB, which its threads take one at a time
     public static final int MORSEL_ROW_LIMIT = 60 * BatchRuntime.BATCH_ROW_COUNT;
+    // Maximum small native partitions/frames coalesced into a single morsel claim
+    private static final int COALESCE_MAX_PARTITIONS = 64;
+    // Coalesce small native partitions only when the table has enough partitions to preserve
+    // ample parallel morsel granularity across drivers while collapsing claim-lock overhead.
+    private static final int COALESCE_MIN_PARTITIONS = 256;
+    private static final int COALESCE_TARGET_MORSELS = 64;
     // Minimum effective row limit required to engage sequential scan hints when a row limit is active.
     private static final long SCAN_PROFILE_MIN_LIMIT_ROWS = (long) BatchRuntime.BATCH_ROW_COUNT * 256;
+    private final ObjList<AtomicFrameSlice> atomicFrameCache = new ObjList<>(0);
     private final IntList columnSizeShifts;
     private final RecordCursor.Counter counter = new RecordCursor.Counter();
     private final @Nullable PageFrames frames;
@@ -114,11 +123,14 @@ public final class TableScan extends AbstractTableScan {
     private int analyzedLastParquetPartition;
     private int analyzedLastParquetRowGroup;
     private long analyzedSkippedRowGroups;
+    private int atomicFrameNext;
     private PageFrame frame;
     private int frameRow;
     private int frameRowHi;
     // the frame's position in the scan, or in the pass over the frames of one key of a read in key order
     private int frameSerial;
+    // the morsels must stay independent of driver count, so skip small-partition coalescing
+    private boolean hasFixedMorsels;
     // the scan does not serve its tail, see #fixEnd
     private boolean isEndFixed;
     private boolean isFrameDecoded;
@@ -208,6 +220,7 @@ public final class TableScan extends AbstractTableScan {
     @Override
     public void close() {
         release();
+        atomicFrameCache.clear();
         dynamicIntervalCursor = Misc.free(dynamicIntervalCursor);
         pageFrameCursor = Misc.free(pageFrameCursor);
         Misc.free(partitionFrames);
@@ -350,6 +363,9 @@ public final class TableScan extends AbstractTableScan {
         }
         if (frameRow < frameRowHi && rowsLeft > 0) {
             return !isFrameDecoded || target.holdsFrame(frame, frameSerial);
+        }
+        if (canDeferSmallNativePartitions(target) && peekHasSmallNativePartition()) {
+            return true;
         }
         return isAllNativeOpen && tailCursor == null && origPartitionFrameCursor == null && !openCursor.hasActivePushdownFilter();
     }
@@ -863,6 +879,9 @@ public final class TableScan extends AbstractTableScan {
         if (rowsLeft == 0 || index != null && index.isComplete()) {
             return false;
         }
+        if (frameRow == frameRowHi && canDeferSmallNativePartitions(target) && tryClaimDeferredNativePartitions(target, maxRows)) {
+            return true;
+        }
         while (frameRow == frameRowHi) {
             if (!nextFrame()) {
                 return false;
@@ -903,7 +922,214 @@ public final class TableScan extends AbstractTableScan {
         } else {
             frameRow = hi;
         }
+        if (!hasFixedMorsels && !isWholeFrame && !isFrameDecoded && index == null && tailCursor == null
+                && frameRow == frameRowHi && rowsLeft > 0 && isAllNativeOpen
+                && hi - lo < maxRows
+                && openCursor instanceof TablePageFrameCursor tc
+                && tc.getTableReader() != null
+                && tc.getTableReader().getPartitionCount() >= COALESCE_MIN_PARTITIONS) {
+            final int maxParts = Math.min(COALESCE_MAX_PARTITIONS, Math.max(2, tc.getTableReader().getPartitionCount() / COALESCE_TARGET_MORSELS));
+            coalesceMoreOpenNativeFrames(target, maxRows, hi - lo, isTail, frame.getPartitionIndex(), maxParts);
+        }
         return true;
+    }
+
+    @Nullable AtomicFrameSlice tryPublishAtomicFrame(MorselSource target, int maxRows, int baseOrdinal) {
+        if (frame == null || isFrameDecoded || index != null || tailCursor != null || analysis != null
+                || retainer != null || target.isWholeFrameRequired() || maxRows <= 0) {
+            return null;
+        }
+        final int remaining = frameRowHi - frameRow;
+        if (remaining <= 0 || rowsLeft <= 0) {
+            return null;
+        }
+        final long avail = Math.min(remaining, rowsLeft);
+        if (avail < (long) maxRows * 2L) {
+            return null;
+        }
+        final int sliceCount = (int) ((avail + maxRows - 1) / maxRows);
+        final boolean isTail = isRowBackward();
+        final int baseLo;
+        final int sliceFrameHi;
+        final long baseScanOffset;
+        if (isTail) {
+            baseLo = frameRowHi - (int) avail;
+            sliceFrameHi = frameRowHi;
+            baseScanOffset = -1;
+            frameRowHi = baseLo;
+        } else {
+            baseLo = frameRow;
+            sliceFrameHi = frameRow + (int) avail;
+            baseScanOffset = requestedRowIds == RowIds.ORDINAL ? claimedScanRows() - baseLo : -1;
+            frameRow = sliceFrameHi;
+        }
+        rowsLeft -= avail;
+        final AtomicFrameSlice slice;
+        final int idx = atomicFrameNext++;
+        if (idx < atomicFrameCache.size()) {
+            slice = atomicFrameCache.getQuick(idx);
+        } else {
+            slice = new AtomicFrameSlice(metadata);
+            atomicFrameCache.add(slice);
+        }
+        slice.init(this, frame, frameSerial, baseLo, sliceFrameHi, isTail, maxRows, sliceCount, baseOrdinal, baseScanOffset);
+        return slice;
+    }
+
+    void setHasFixedMorsels() {
+        hasFixedMorsels = true;
+    }
+
+    void unclaimAtomicFrame(int unconsumedRows, boolean isTail) {
+        assert unconsumedRows > 0;
+        rowsLeft += unconsumedRows;
+        if (isTail) {
+            frameRowHi += unconsumedRows;
+        } else {
+            frameRow -= unconsumedRows;
+        }
+    }
+
+    private boolean canDeferSmallNativePartitions(MorselSource target) {
+        if (hasFixedMorsels || isUpdate || index != null || tailCursor != null || liveView != null || retainer != null || analysis != null
+                || target.isWholeFrameRequired() || rowIds() == RowIds.FRAME
+                || peekedFrame != null || isPeekedEmpty) {
+            return false;
+        }
+        if (!(openCursor instanceof TablePageFrameCursor tableCursor) || tableCursor.isExternal()) {
+            return false;
+        }
+        if (tableCursor.getFullPartitionCursorAtBoundary() == null) {
+            return false;
+        }
+        final TableReader reader = tableCursor.getTableReader();
+        return reader != null && reader.hasSharedPartitions() && !reader.hasAnyDelta() && reader.getPartitionCount() >= COALESCE_MIN_PARTITIONS;
+    }
+
+    private boolean peekHasSmallNativePartition() {
+        final TablePageFrameCursor tableCursor = (TablePageFrameCursor) openCursor;
+        final AbstractFullPartitionFrameCursor full = tableCursor.getFullPartitionCursorAtBoundary();
+        if (full == null) {
+            return false;
+        }
+        final TableReader reader = tableCursor.getTableReader();
+        final long maxSmallPartRows = Math.min(BatchRuntime.LONG_BATCH_ROW_COUNT, tableCursor.getPageFrameMaxRows());
+        int p = full.peekNextPartitionIndex();
+        while (p >= 0) {
+            final long partRows = reader.getPartitionRowCountFromMetadata(p);
+            if (partRows >= 1) {
+                return !reader.getTxFile().isPartitionParquet(p)
+                        && !reader.getTxFile().isPartitionComposite(p)
+                        && partRows <= maxSmallPartRows;
+            }
+            p = full.peekPartitionIndexAfter(p);
+        }
+        return false;
+    }
+
+    private boolean tryClaimDeferredNativePartitions(MorselSource target, int maxRows) {
+        final TablePageFrameCursor tableCursor = (TablePageFrameCursor) openCursor;
+        final AbstractFullPartitionFrameCursor full = tableCursor.getFullPartitionCursorAtBoundary();
+        if (full == null) {
+            return false;
+        }
+        final TableReader reader = tableCursor.getTableReader();
+        final long maxSmallPartRows = Math.min(BatchRuntime.LONG_BATCH_ROW_COUNT, tableCursor.getPageFrameMaxRows());
+        final int maxCoalesceParts = Math.min(COALESCE_MAX_PARTITIONS, Math.max(2, reader.getPartitionCount() / COALESCE_TARGET_MORSELS));
+        int coalesced = 0;
+        int totalRows = 0;
+        while (coalesced < maxCoalesceParts && rowsLeft > 0) {
+            final int p = full.peekNextPartitionIndex();
+            if (p < 0) {
+                break;
+            }
+            final long partRows = reader.getPartitionRowCountFromMetadata(p);
+            if (partRows < 1) {
+                full.advancePartitionIndex();
+                continue;
+            }
+            if (partRows > maxSmallPartRows || reader.getTxFile().isPartitionParquet(p) || reader.getTxFile().isPartitionComposite(p)) {
+                break;
+            }
+            if (skipLeft >= partRows) {
+                skipLeft -= partRows;
+                full.advancePartitionIndex();
+                continue;
+            }
+            final long avail = partRows - skipLeft;
+            final long take = Math.min(avail, rowsLeft);
+            if (take > maxRows || (coalesced > 0 && totalRows + take > maxRows)) {
+                break;
+            }
+            final long lo;
+            final long hi;
+            if (isBackward) {
+                hi = partRows - skipLeft;
+                lo = hi - take;
+            } else {
+                lo = skipLeft;
+                hi = lo + take;
+            }
+            skipLeft = 0;
+            full.advancePartitionIndex();
+            if (coalesced == 0) {
+                target.beginCoalescedPartitions(reader, columnIndexes, columnSizeShifts, isBackward);
+            }
+            final long scanOffset = !isBackward && requestedRowIds == RowIds.ORDINAL ? claimedScanRows() - lo : -1;
+            frameSerial++;
+            target.addCoalescedPartition(p, lo, hi, frameSerial, scanOffset);
+            rowsLeft -= take;
+            totalRows += (int) take;
+            coalesced++;
+        }
+        if (coalesced > 0) {
+            target.finishCoalescedPartitions();
+            return true;
+        }
+        return false;
+    }
+
+    private void coalesceMoreOpenNativeFrames(MorselSource target, int maxRows, int initialRows, boolean isTail, int firstPartIndex, int maxParts) {
+        int totalRows = initialRows;
+        int coalesced = 1;
+        int prevPartIndex = firstPartIndex;
+        while (totalRows < maxRows && coalesced < maxParts && rowsLeft > 0) {
+            if (!nextFrame()) {
+                return;
+            }
+            if (isFrameDecoded || frame.getPartitionIndex() == prevPartIndex) {
+                // Leave Parquet frames or sub-partition splits ready in `frame` for the next morsel.
+                return;
+            }
+            final int avail = frameRowHi - frameRow;
+            final int budget = (int) Math.min(maxRows - totalRows, rowsLeft);
+            if (avail > budget) {
+                // Keep larger native frames whole for their own morsel rather than splitting unnecessarily.
+                return;
+            }
+            final int lo;
+            final int hi;
+            if (isTail) {
+                lo = frameRowHi - avail;
+                hi = frameRowHi;
+            } else {
+                lo = frameRow;
+                hi = frameRow + avail;
+            }
+            prevPartIndex = frame.getPartitionIndex();
+            target.appendCoalescedFrame(frame, frameSerial, lo, hi, !isTail && requestedRowIds == RowIds.ORDINAL ? claimedScanRows() - lo : -1);
+            if (analysis != null) {
+                countAnalyzedMorselBytes(frame, false, lo, hi);
+            }
+            rowsLeft -= avail;
+            if (isTail) {
+                frameRowHi = lo;
+            } else {
+                frameRow = hi;
+            }
+            totalRows += avail;
+            coalesced++;
+        }
     }
 
     /**
@@ -1201,6 +1427,7 @@ public final class TableScan extends AbstractTableScan {
     }
 
     private void resetClaims() {
+        atomicFrameNext = 0;
         coveredReader = null;
         frame = null;
         clearPeeked();

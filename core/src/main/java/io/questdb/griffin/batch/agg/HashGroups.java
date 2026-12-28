@@ -25,6 +25,7 @@
 
 package io.questdb.griffin.batch.agg;
 
+import io.questdb.griffin.batch.BatchDriver;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.BatchView;
@@ -79,6 +80,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
     private final GroupSpec spec;
     // what the execution measures as EXPLAIN ANALYZE runs it, or null
     private @Nullable PlanAnalysis analysis;
+    private @Nullable SqlExecutionCircuitBreaker circuitBreaker;
     private int driverCount;
     private @Nullable SqlExecutionContext executionContext;
     // total distinct groups across active sets when spec.isCountOnly() is true
@@ -89,6 +91,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
     private boolean isKept;
     // whether the groups are those of the numbers. The build is the same for every driver that asks.
     private volatile boolean isNumbered;
+    private @Nullable Runnable nativeStepObserver;
     // of all sets, once their groups are complete
     private int partCount;
     private boolean retainsPages;
@@ -128,7 +131,11 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
         for (int i = getSetLo(), n = getSetHi(); i < n; i++) {
             final KeyedGroups set = sets.getQuick(i);
             set.firstPart = taskCount;
-            taskCount += NativeGroups.nextRound(set.address);
+            int setTasks;
+            while ((setTasks = NativeGroups.nextRoundStep(set.address)) == NativeGroups.ROUND_NOT_DONE) {
+                checkCancelled();
+            }
+            taskCount += setTasks;
         }
         if (taskCount == 0) {
             final int setLo = getSetLo();
@@ -362,6 +369,8 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
         groupCount = 0;
         analysis = PlanAnalysis.of(context);
         executionContext = context;
+        circuitBreaker = context.getCircuitBreaker();
+        nativeStepObserver = context.getCairoEngine().getBatchTestHooks().getNativeStepObserver();
         tracker = context.getMemoryTracker();
         this.retainsPages = retainsPages;
         for (int i = 0, n = sets.size(); i < n; i++) {
@@ -417,6 +426,8 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
     @Nullable Throwable release(@Nullable Throwable failure) {
         final SqlExecutionContext context = executionContext;
         executionContext = null;
+        circuitBreaker = null;
+        nativeStepObserver = null;
         if (isComplete && partCount > 1) {
             try {
                 if (getPartBytes() >= ParallelFree.MIN_BYTES) {
@@ -450,6 +461,17 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             failure = buildHolds.getQuick(i).detach(failure);
         }
         return failure;
+    }
+
+    /**
+     * Checks cancellation or query timeout in a thread-safe way between bounded native steps.
+     */
+    void checkCancelled() {
+        BatchDriver.throwIfCancelled(circuitBreaker);
+        final Runnable observer = nativeStepObserver;
+        if (observer != null) {
+            observer.run();
+        }
     }
 
     /**
@@ -619,8 +641,13 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
          */
         private void push(long input) {
             for (int i = getSetLo(), n = getSetHi(); i < n; i++) {
+                final long setAddress = sets.getQuick(i).address;
                 final long handle = handles.getQuick(i);
-                if (NativeGroups.push(sets.getQuick(i).address, handle, input) == NativeRowBatch.PROGRESS_FAILED) {
+                int progress;
+                while ((progress = NativeGroups.push(setAddress, handle, input)) == NativeRowBatch.PROGRESS_NOT_DONE) {
+                    checkCancelled();
+                }
+                if (progress == NativeRowBatch.PROGRESS_FAILED) {
                     throw NativeExpressions.cellError(NativeGroups.failure(handle));
                 }
             }

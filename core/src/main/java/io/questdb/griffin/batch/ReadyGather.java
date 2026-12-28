@@ -77,7 +77,7 @@ final class ReadyGather extends SegmentDelivery.Headless implements QueryBudget.
     /**
      * A gather of the batches of at most {@code maxDriverCount} drivers at once.
      */
-    ReadyGather(MorselScheduler scheduler, boolean isArrivalFailure, int maxDriverCount) {
+    ReadyGather(MorselCoordinator scheduler, boolean isArrivalFailure, int maxDriverCount) {
         super(scheduler, isArrivalFailure);
         this.maxDriverCount = maxDriverCount;
     }

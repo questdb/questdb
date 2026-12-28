@@ -33,6 +33,7 @@ import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.ColumnMapping;
@@ -54,7 +55,9 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
+import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -100,8 +103,35 @@ public final class MorselSource extends MorselReaderBase {
     boolean isDecoded;
     RowSelection selection;
     MemoryTracker tracker;
+    private static final int COAL_COPIED_FRAMES = 2;
+    private static final int COAL_DEFERRED_PARTITIONS = 1;
+    private static final int COAL_NONE = 0;
     // the pools the source built in this execution to view the frames of the address cache
     private long builtPools;
+    private boolean isCoalBackward;
+    private @Nullable IntList coalColumnIndexes;
+    private @Nullable IntList coalColumnSizeShifts;
+    private int coalCount;
+    private final ObjList<MorselFrame> coalExtraFrames = new ObjList<>(0);
+    private final IntList coalFrameHis = new IntList(0);
+    private final IntList coalFrameLos = new IntList(0);
+    private int coalIndex;
+    private int coalMode = COAL_NONE;
+    private final LongList coalPartHis = new LongList(0);
+    private int coalPartIndexCur;
+    private final IntList coalPartIndexes = new IntList(0);
+    private final LongList coalPartLos = new LongList(0);
+    private long coalPartScanOffset = -1;
+    private int coalPartSerialCur;
+    private @Nullable Path coalPath;
+    private @Nullable TableReader coalPathReader;
+    private int coalPathRootLen;
+    private @Nullable TableReader coalReader;
+    private final LongList coalScanOffsets = new LongList(0);
+    private final IntList coalSerials = new IntList(0);
+    private long coalSubHi;
+    private long coalSubLo;
+    private int coalTotalRows;
     // the columns of decoded frames the storages of the source converted to their current type in this execution, which
     // only the thread that reads the source converts
     private volatile long convertedColumnCount;
@@ -192,6 +222,22 @@ public final class MorselSource extends MorselReaderBase {
     }
 
     @Override
+    public void claimAtomicSlice(AtomicFrameSlice atomic, int slice) {
+        assert addressCache == null : "a source that views the frames of an operator's address cache claims no morsel";
+        clearCoalesced();
+        morselFrame.copyFromAtomic(atomic);
+        claimed(atomic.getSerial(), false, atomic.sliceLo(slice), atomic.sliceHi(slice), atomic.getBaseScanOffset());
+    }
+
+    @Override
+    public @Nullable AtomicFrameSlice tryPublishAtomicFrame(int phase, int maxRows, int baseOrdinal) {
+        if (isSingleFrame || coalMode != COAL_NONE || !(scan instanceof TableScan tableScan)) {
+            return null;
+        }
+        return tableScan.tryPublishAtomicFrame(this, maxRows, baseOrdinal);
+    }
+
+    @Override
     public boolean claimNext(int phase, int maxRows) {
         if (isSingleFrame) {
             if (isSingleFrameRead) {
@@ -206,7 +252,7 @@ public final class MorselSource extends MorselReaderBase {
 
     @Override
     public int claimedRows() {
-        return claimedRowHi - claimedRowLo;
+        return coalMode != COAL_NONE ? coalTotalRows : claimedRowHi - claimedRowLo;
     }
 
     @Override
@@ -218,6 +264,9 @@ public final class MorselSource extends MorselReaderBase {
         }
         failure = Misc.freeBestEffort(failure, viewPool);
         viewPool = null;
+        failure = Misc.freeBestEffort(failure, coalPath);
+        coalPath = null;
+        coalPathReader = null;
         windows.close();
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -310,7 +359,14 @@ public final class MorselSource extends MorselReaderBase {
             isSingleFrameRead = true;
             return batch;
         }
-        return selection.next();
+        BatchView view = selection.next();
+        while (view == null && coalMode != COAL_NONE) {
+            if (!advanceCoalesced()) {
+                return null;
+            }
+            view = selection.next();
+        }
+        return view;
     }
 
     /**
@@ -408,6 +464,15 @@ public final class MorselSource extends MorselReaderBase {
     @Override
     public void openMorsel(int ordinal) {
         if (!isSingleFrame) {
+            if (coalMode == COAL_DEFERRED_PARTITIONS) {
+                coalIndex = 0;
+                coalSubLo = coalSubHi = 0;
+                if (!advanceDeferredPartitionSlice()) {
+                    claimedRowLo = claimedRowHi = 0;
+                    range.claim();
+                }
+                return;
+            }
             selection.open();
         }
     }
@@ -490,6 +555,10 @@ public final class MorselSource extends MorselReaderBase {
         }
         executionContext = null;
         tracker = null;
+        failure = Misc.freeBestEffort(failure, coalPath);
+        coalPath = null;
+        coalPathReader = null;
+        clearCoalesced();
         morselFrame.forget();
         return failure;
     }
@@ -621,8 +690,79 @@ public final class MorselSource extends MorselReaderBase {
     void claim(PageFrame frame, int serial, boolean isDecoded, int rowLo, int rowHi, long frameScanOffset) {
         // the decoders of the storages and the measures of windows map the columns that open() copies from the scan
         assert addressCache == null : "a source that views the frames of an operator's address cache claims no morsel";
+        clearCoalesced();
         morselFrame.of(frame, serial);
         claimed(serial, isDecoded, rowLo, rowHi, frameScanOffset);
+    }
+
+    /**
+     * Appends an additional small already-open native {@link PageFrame} onto the current morsel claim.
+     */
+    void appendCoalescedFrame(PageFrame frame, int serial, int rowLo, int rowHi, long frameScanOffset) {
+        assert !isDecoded && frame.getFormat() == PartitionFormat.NATIVE;
+        if (coalMode == COAL_NONE) {
+            coalMode = COAL_COPIED_FRAMES;
+            coalCount = 1;
+            coalIndex = 1;
+            coalTotalRows = claimedRowHi - claimedRowLo;
+            coalFrameLos.clear();
+            coalFrameHis.clear();
+            coalSerials.clear();
+            coalScanOffsets.clear();
+        }
+        assert coalMode == COAL_COPIED_FRAMES;
+        final int extraIdx = coalCount - 1;
+        while (coalExtraFrames.size() <= extraIdx) {
+            coalExtraFrames.add(new MorselFrame(metadata));
+        }
+        coalExtraFrames.getQuick(extraIdx).of(frame, serial);
+        coalFrameLos.add(rowLo);
+        coalFrameHis.add(rowHi);
+        coalSerials.add(serial);
+        coalScanOffsets.add(frameScanOffset);
+        coalCount++;
+        coalTotalRows += rowHi - rowLo;
+    }
+
+    /**
+     * Begins a coalesced morsel of unopened or already-open small native partitions whose files open in parallel
+     * outside the scan claim lock during {@link #openMorsel(int)} and {@link #next()}.
+     */
+    void beginCoalescedPartitions(TableReader reader, IntList columnIndexes, IntList columnSizeShifts, boolean isBackward) {
+        assert addressCache == null;
+        clearCoalesced();
+        coalMode = COAL_DEFERRED_PARTITIONS;
+        coalReader = reader;
+        coalColumnIndexes = columnIndexes;
+        coalColumnSizeShifts = columnSizeShifts;
+        isCoalBackward = isBackward;
+    }
+
+    void addCoalescedPartition(int partitionIndex, long lo, long hi, int serial, long scanOffset) {
+        assert coalMode == COAL_DEFERRED_PARTITIONS && lo < hi;
+        coalPartIndexes.add(partitionIndex);
+        coalPartLos.add(lo);
+        coalPartHis.add(hi);
+        coalSerials.add(serial);
+        coalScanOffsets.add(scanOffset);
+        coalCount++;
+        coalTotalRows += (int) (hi - lo);
+    }
+
+    void finishCoalescedPartitions() {
+        assert coalMode == COAL_DEFERRED_PARTITIONS && coalCount > 0;
+        if (isStoragesOpen) {
+            storages.ensureWritable();
+        }
+        isMorsel = true;
+        isDecoded = false;
+        frameScanOffset = -1;
+        claimedSerial = coalSerials.getQuick(0);
+        claimedRowLo = 0;
+        claimedRowHi = coalTotalRows;
+        selection = range;
+        windows.claim();
+        morselFrame.forget();
     }
 
     /**
@@ -631,6 +771,7 @@ public final class MorselSource extends MorselReaderBase {
      * claim from the others of the source.
      */
     void claimRowGroup(ParquetDecoder decoder, int rowGroup, int rowGroupLo, int rowGroupHi, long rowIdOffset, int serial) {
+        clearCoalesced();
         morselFrame.of(decoder, rowGroup, rowGroupLo, rowGroupHi, rowIdOffset, serial);
         claimed(serial, true, 0, rowGroupHi - rowGroupLo, -1);
     }
@@ -931,6 +1072,7 @@ public final class MorselSource extends MorselReaderBase {
      * Forgets the frames read so far, and what the storage the source writes decoded of them.
      */
     void resetFrames() {
+        clearCoalesced();
         if (isStoragesOpen) {
             storages.keepMemory();
         }
@@ -1058,6 +1200,112 @@ public final class MorselSource extends MorselReaderBase {
     /**
      * Makes the claimed frame the morsel the source reads.
      */
+    private boolean advanceCoalesced() {
+        if (coalMode == COAL_DEFERRED_PARTITIONS) {
+            return advanceDeferredPartitionSlice();
+        }
+        if (coalMode == COAL_COPIED_FRAMES) {
+            if (coalIndex >= coalCount) {
+                return false;
+            }
+            final int extraIdx = coalIndex - 1;
+            coalIndex++;
+            morselFrame.copyFrom(coalExtraFrames.getQuick(extraIdx));
+            claimedSerial = coalSerials.getQuick(extraIdx);
+            claimedRowLo = coalFrameLos.getQuick(extraIdx);
+            claimedRowHi = coalFrameHis.getQuick(extraIdx);
+            frameScanOffset = coalScanOffsets.getQuick(extraIdx);
+            range.claim();
+            selection.open();
+            return true;
+        }
+        return false;
+    }
+
+    private boolean advanceDeferredPartitionSlice() {
+        if (coalSubLo == coalSubHi) {
+            if (coalIndex >= coalCount) {
+                return false;
+            }
+            final int idx = coalIndex++;
+            coalPartIndexCur = coalPartIndexes.getQuick(idx);
+            coalSubLo = coalPartLos.getQuick(idx);
+            coalSubHi = coalPartHis.getQuick(idx);
+            coalPartSerialCur = coalSerials.getQuick(idx);
+            coalPartScanOffset = coalScanOffsets.getQuick(idx);
+            if (coalPath == null) {
+                coalPath = new Path();
+                coalPathReader = null;
+            }
+            if (coalPathReader != coalReader) {
+                coalPathRootLen = coalReader.initWorkerPath(coalPath);
+                coalPathReader = coalReader;
+            }
+            coalReader.openPartitionNativeParallel(coalPartIndexCur, coalPath, coalPathRootLen);
+        }
+        final int base = coalReader.getColumnBase(coalPartIndexCur);
+        final int colCount = coalColumnIndexes.size();
+        long sliceLo = coalSubLo;
+        long sliceHi = coalSubHi;
+        if (isCoalBackward) {
+            for (int i = 0; i < colCount; i++) {
+                final long top = coalReader.getColumnTop(base, coalColumnIndexes.getQuick(i));
+                if (top > sliceLo && top < sliceHi) {
+                    sliceLo = top;
+                }
+            }
+            coalSubHi = sliceLo;
+        } else {
+            for (int i = 0; i < colCount; i++) {
+                final long top = coalReader.getColumnTop(base, coalColumnIndexes.getQuick(i));
+                if (top > sliceLo && top < sliceHi) {
+                    sliceHi = top;
+                }
+            }
+            coalSubLo = sliceHi;
+        }
+        morselFrame.ofNativePartitionSlice(
+                coalReader,
+                coalColumnIndexes,
+                coalColumnSizeShifts,
+                coalPartIndexCur,
+                sliceLo,
+                sliceHi,
+                coalPartSerialCur
+        );
+        claimedSerial = coalPartSerialCur;
+        claimedRowLo = 0;
+        claimedRowHi = (int) (sliceHi - sliceLo);
+        frameScanOffset = coalPartScanOffset >= 0 ? coalPartScanOffset + sliceLo : -1;
+        range.claim();
+        selection.open();
+        return true;
+    }
+
+    private void clearCoalesced() {
+        if (coalMode != COAL_NONE) {
+            for (int i = 0, n = coalExtraFrames.size(); i < n; i++) {
+                coalExtraFrames.getQuick(i).forget();
+            }
+            coalMode = COAL_NONE;
+            coalCount = 0;
+            coalIndex = 0;
+            coalTotalRows = 0;
+            coalSubLo = 0;
+            coalSubHi = 0;
+            coalReader = null;
+            coalColumnIndexes = null;
+            coalColumnSizeShifts = null;
+            coalPartIndexes.clear();
+            coalPartLos.clear();
+            coalPartHis.clear();
+            coalFrameLos.clear();
+            coalFrameHis.clear();
+            coalSerials.clear();
+            coalScanOffsets.clear();
+        }
+    }
+
     private void claimed(int serial, boolean isDecoded, int rowLo, int rowHi, long frameScanOffset) {
         if (isDecoded) {
             ensureStoragesOpen();

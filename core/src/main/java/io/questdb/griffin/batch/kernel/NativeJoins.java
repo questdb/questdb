@@ -81,6 +81,8 @@ public final class NativeJoins {
     public static final int SPEC_SIZE = 128;
     public static final int SPEC_STORED_COUNT_OFFSET = 40;
     public static final int SPEC_STORED_OFFSET = 32;
+    /** Return value of {@link #nextRoundStep} when a bounded planning quantum yielded for cancellation checks. */
+    public static final int ROUND_NOT_DONE = -1;
     private static final MethodHandle BEGIN = NativeCalls.bind("qdb_join_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle BEGIN_UNIT = NativeCalls.bind("qdb_join_reader_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BUILD_FAILURE = NativeCalls.bind("qdb_join_build_failure", JAVA_LONG, JAVA_LONG);
@@ -105,6 +107,7 @@ public final class NativeJoins {
     private static final MethodHandle MERGE = NativeCalls.bind("qdb_join_merge", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT = NativeCalls.bind("qdb_join_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT_ROUND = NativeCalls.bind("qdb_join_next_round", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle NEXT_ROUND_STEP = NativeCalls.bind("qdb_join_next_round_step", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle PAIRS = NativeCalls.bindGetter("qdb_join_pairs", JAVA_LONG);
     private static final MethodHandle PART_BYTES = NativeCalls.bindGetter("qdb_join_part_bytes", JAVA_LONG);
     private static final MethodHandle PUSH = NativeCalls.bind("qdb_join_push", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG);
@@ -357,6 +360,18 @@ public final class NativeJoins {
     public static int nextRound(long build, long dictionaries, int columnCount, long symbolMaps, int keyCount, int drivers) {
         try {
             return (int) NativeCalls.check((long) NEXT_ROUND.invokeExact(build, dictionaries, columnCount, symbolMaps, keyCount, drivers));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Bounded cooperative step of {@link #nextRound}: returns {@link #ROUND_NOT_DONE} when a planning quantum
+     * yielded for cancellation checks, 0 once the build is complete, or a positive task count for the next round.
+     */
+    public static int nextRoundStep(long build, long dictionaries, int columnCount, long symbolMaps, int keyCount, int drivers) {
+        try {
+            return (int) NativeCalls.check((long) NEXT_ROUND_STEP.invokeExact(build, dictionaries, columnCount, symbolMaps, keyCount, drivers));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

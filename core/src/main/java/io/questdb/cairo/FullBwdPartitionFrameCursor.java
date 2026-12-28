@@ -105,6 +105,22 @@ public class FullBwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
     }
 
     @Override
+    public void advancePartitionIndex() {
+        partitionIndex--;
+    }
+
+    @Override
+    public int peekNextPartitionIndex() {
+        return partitionIndex > -1 ? partitionIndex : -1;
+    }
+
+    @Override
+    public int peekPartitionIndexAfter(int currentPartitionIndex) {
+        final int next = currentPartitionIndex - 1;
+        return next > -1 ? next : -1;
+    }
+
+    @Override
     public boolean supportsSizeCalculation() {
         return true;
     }

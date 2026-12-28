@@ -48,10 +48,20 @@ import org.jetbrains.annotations.Nullable;
  * window together stay within one quarter of the window's bytes.
  * <p>
  * Mapped native pages ({@code SnapshotPages}) and operator-owned buffers ({@link BufferPool}) are
- * never copied; batches with row ids, deferred projections, or cell errors keep their windows as
- * they are; out-of-memory failures while copying fall back cleanly to keeping the window.
+ * never window-copied, except that sparse indexed selections ({@code <= ~5.5%} selectivity) on
+ * parallel multi-driver delivery are densified into driver-owned pooled {@link NativeOutputs} to
+ * eliminate serial consumer cache misses; batches with row ids, deferred projections, or cell
+ * errors keep their pages as they are; out-of-memory failures while copying or densifying fall
+ * back cleanly to keeping the original pages.
  */
 final class WindowCopier implements QuietCloseable {
+    private static final int DENSE_CHECK_ROWS = BatchRuntime.BATCH_ROW_COUNT / 4;
+    // Match-to-match inverse selectivity threshold (~5.5%, catching <= 5% filters while skipping >= 10% in O(1))
+    private static final long SPARSE_INV_SELECTIVITY = 18L;
+    // Maximum bytes copied when densifying a sparse indexed batch on driver threads
+    private static final long SPARSE_MAX_COPY_BYTES = 256L * 1024L;
+    private static final int SPARSE_MIN_ROWS = 4;
+    private static final long SPARSE_MIN_SPAN = 256L;
     private final ObjList<BatchMapping> borrowedMappings = new ObjList<>();
     private final ObjList<NativeOutputs> borrowedOutputs = new ObjList<>();
     private final KeptDriver copier;
@@ -63,6 +73,7 @@ final class WindowCopier implements QuietCloseable {
     private final ObjList<PooledStorage> windows = new ObjList<>();
     private @Nullable SqlExecutionContext context;
     private volatile long copiedBytes;
+    private volatile long densifiedBytes;
     private @Nullable RecordMetadata metadata;
     private @Nullable BufferPool pool;
     private @Nullable MemoryTracker tracker;
@@ -101,7 +112,7 @@ final class WindowCopier implements QuietCloseable {
      * Copies small window-owned columns of {@code view} where the window's cumulative copies fit
      * within one quarter of the window's bytes, then retains all remaining owners on {@code lease}.
      */
-    void copySmallWindows(BatchView view, BatchLease lease) {
+    void copySmallWindows(BatchView view, BatchLease lease, boolean isParallelDelivery) {
         final int rowCount = view.getRowCount();
         if (rowCount == 0 || metadata == null || pool == null
                 || view.hasRowIds() || view.deferredProjection != null || view.hasRowErrors()) {
@@ -110,18 +121,25 @@ final class WindowCopier implements QuietCloseable {
         }
         final int columnCount = view.getColumnCount();
         windows.clear();
+        boolean hasIndexedNonWindow = false;
         for (int i = 0; i < columnCount; i++) {
             final ColumnView col = view.getColumn(i);
             final BufferOwner dataOwner = col.getDataOwner();
-            if (dataOwner instanceof PooledStorage w && windows.indexOf(w) < 0) {
-                windows.add(w);
+            if (dataOwner instanceof PooledStorage w) {
+                if (windows.indexOf(w) < 0) {
+                    windows.add(w);
+                }
+            } else if (isParallelDelivery && !hasIndexedNonWindow && rowCount >= SPARSE_MIN_ROWS
+                    && col.getIndexAddress() != 0 && !col.isConstant()
+                    && col.getLayout() != ColumnView.LAYOUT_ABSENT) {
+                hasIndexedNonWindow = true;
             }
             final BufferOwner mappingOwner = col.getMappingOwner();
             if (mappingOwner instanceof PooledStorage w && windows.indexOf(w) < 0) {
                 windows.add(w);
             }
         }
-        if (windows.size() == 0) {
+        if (windows.size() == 0 && !hasIndexedNonWindow) {
             view.retainColumns(lease);
             return;
         }
@@ -129,6 +147,9 @@ final class WindowCopier implements QuietCloseable {
         try {
             for (int wi = 0, wn = windows.size(); wi < wn; wi++) {
                 tryReleaseWindow(view, columnCount, rowCount, windows.getQuick(wi));
+            }
+            if (hasIndexedNonWindow) {
+                tryDensifySparseColumns(view, columnCount, rowCount);
             }
             view.retainColumns(lease);
         } catch (Throwable th) {
@@ -149,9 +170,14 @@ final class WindowCopier implements QuietCloseable {
         return copiedBytes;
     }
 
+    long getDensifiedBytes() {
+        return densifiedBytes;
+    }
+
     void open(SqlExecutionContext context, RecordMetadata metadata, BufferPool pool) {
         this.context = context;
         this.copiedBytes = 0L;
+        this.densifiedBytes = 0L;
         this.tracker = context.getMemoryTracker();
         this.metadata = metadata;
         this.pool = pool;
@@ -165,8 +191,6 @@ final class WindowCopier implements QuietCloseable {
         pool = null;
         tracker = null;
     }
-
-    private static final int DENSE_CHECK_ROWS = BatchRuntime.BATCH_ROW_COUNT / 4;
 
     private static long minColumnBytes(int type, int rowCount) {
         if (!ColumnType.isVarSize(type)) {
@@ -472,6 +496,102 @@ final class WindowCopier implements QuietCloseable {
                 col.ofAbsent();
                 col.setDataOwner(null);
             }
+        }
+    }
+
+    /**
+     * Compacts sparsely selected (<= ~5% pass rate) indexed non-window columns on the driver thread into
+     * pooled dense {@link NativeOutputs} before publishing to the serial consumer, avoiding random L3/DRAM
+     * cache misses on the consumer while falling back cleanly on OOM or budget overflow.
+     */
+    private void tryDensifySparseColumns(BatchView view, int columnCount, int rowCount) {
+        dataColumns.clear();
+        long fixedMinBytes = 0L;
+        long lastIdxAddr = 0L;
+        boolean isLastIdxSparse = false;
+        for (int c = 0; c < columnCount; c++) {
+            final ColumnView col = view.getColumn(c);
+            if (col.getDataOwner() instanceof PooledStorage) {
+                continue;
+            }
+            final int layout = col.getLayout();
+            if (layout == ColumnView.LAYOUT_ABSENT || layout == ColumnView.LAYOUT_DICT
+                    || col.isConstant() || col.getRecordFields() != null || col.hasRowErrors()) {
+                continue;
+            }
+            final long idxAddr = col.getIndexAddress();
+            if (idxAddr == 0L) {
+                continue;
+            }
+            final boolean isSparse;
+            if (idxAddr == lastIdxAddr) {
+                isSparse = isLastIdxSparse;
+            } else {
+                final int first = Unsafe.getInt(idxAddr);
+                final int mid = Unsafe.getInt(idxAddr + ((long) (rowCount >>> 1) << 2));
+                final int last = Unsafe.getInt(idxAddr + ((long) (rowCount - 1) << 2));
+                final int minRow = Math.min(first, Math.min(mid, last));
+                final int maxRow = Math.max(first, Math.max(mid, last));
+                final long span = (long) maxRow - minRow + 1L;
+                isSparse = span >= SPARSE_MIN_SPAN && (long) rowCount * SPARSE_INV_SELECTIVITY <= span;
+                lastIdxAddr = idxAddr;
+                isLastIdxSparse = isSparse;
+            }
+            if (!isSparse) {
+                continue;
+            }
+            final int type = metadata.getColumnType(c);
+            final short tag = ColumnType.tagOf(type);
+            if (tag == ColumnType.RECORD || tag == ColumnType.CURSOR || tag == ColumnType.UNDEFINED) {
+                continue;
+            }
+            fixedMinBytes += minColumnBytes(type, rowCount);
+            if (fixedMinBytes > SPARSE_MAX_COPY_BYTES) {
+                return;
+            }
+            dataColumns.add(c);
+        }
+        final int dataColCount = dataColumns.size();
+        if (dataColCount == 0) {
+            return;
+        }
+        NativeOutputs rows = null;
+        try {
+            rows = pool.takeOutputs(NativeOutputs.Kind.ROWS);
+            final long copierHandle = copier.open(context);
+            final long descAddr = descriptors.get((long) dataColCount * NativeExpressions.COLUMN_DESC_SIZE, tracker);
+            for (int k = 0; k < dataColCount; k++) {
+                final int colIdx = dataColumns.getQuick(k);
+                view.getColumn(colIdx).describe(descAddr + (long) k * NativeExpressions.COLUMN_DESC_SIZE, metadata.getColumnType(colIdx));
+            }
+            if (!NativePipelines.copyBounded(copierHandle, descAddr, dataColCount, rowCount, SPARSE_MAX_COPY_BYTES, rows.getAddress())) {
+                final NativeOutputs skipped = rows;
+                rows = null;
+                CairoException.rethrowCleanupFailure(skipped.allocation.release(null));
+                return;
+            }
+            final long written = NativeRowBatch.writtenBytes(rows.getAddress());
+            densifiedBytes += written;
+            borrowedOutputs.add(rows);
+            final long batchAddr = rows.getAddress();
+            for (int k = 0; k < dataColCount; k++) {
+                final int colIdx = dataColumns.getQuick(k);
+                final ColumnView col = view.getColumn(colIdx);
+                final BufferOwner symOwner = col.getSymbolOwner();
+                col.ofDescriptor(NativeRowBatch.column(batchAddr, k), rows.allocation, col.getSymbolTable());
+                col.setSymbolOwner(symOwner);
+            }
+            rows = null;
+        } catch (Throwable th) {
+            Throwable failure = (th instanceof CairoException e && e.isOutOfMemory()) ? null : th;
+            if (rows != null) {
+                try {
+                    failure = rows.allocation.release(failure);
+                } catch (Throwable cleanup) {
+                    failure = Misc.foldCleanupFailure(failure, cleanup);
+                }
+            }
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 }

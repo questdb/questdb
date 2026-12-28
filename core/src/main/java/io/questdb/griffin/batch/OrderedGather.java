@@ -74,7 +74,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     private final OwnerTally owners = new OwnerTally();
     private final ParallelEncodeContext parallelEncode = new ParallelEncodeContext();
     private final ParkedPageEvictor pageEvictor;
-    private final MorselScheduler scheduler;
+    private MorselCoordinator scheduler;
     private final ObjList<Slot> slots;
     // the driver tasks a release of capacity of the query wakes, collected under the lock so a concurrent rewind
     // cannot be woken prematurely by a stale wakeup pass
@@ -118,7 +118,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
      * operators write {@code ownedRowBytes} for each row they read, or 0 when one of them cannot tell. The drivers of a
      * scan, {@code scan}, may run further ahead of the head.
      */
-    OrderedGather(MorselScheduler scheduler, boolean scan, int driverCount, long ownedRowBytes, NanosecondClock clock) {
+    OrderedGather(MorselCoordinator scheduler, boolean scan, int driverCount, long ownedRowBytes, NanosecondClock clock) {
         this.scheduler = scheduler;
         this.driverCount = driverCount;
         this.ownedRowBytes = ownedRowBytes;
@@ -130,6 +130,11 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         }
         this.leaseDrainer = new LeaseDrainer(this, clock, evidence);
         this.pageEvictor = new ParkedPageEvictor(this, driverCount, clock, evidence);
+    }
+
+    @Override
+    public void setScheduler(MorselCoordinator scheduler) {
+        this.scheduler = scheduler;
     }
 
     /**

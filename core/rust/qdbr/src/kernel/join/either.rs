@@ -248,6 +248,25 @@ impl EitherBuild {
         }
     }
 
+    /// Bounded cooperative step of [`EitherBuild::next_round_with_maps`].
+    ///
+    /// # Safety
+    /// As for [`Build::next_round_with_maps_step`].
+    pub unsafe fn next_round_with_maps_step(
+        &self,
+        symbols: &[u64],
+        symbol_maps: &[SymbolMapDesc],
+        drivers: usize,
+    ) -> KernelResult<Option<usize>> {
+        match self {
+            // SAFETY: forwarded to the caller.
+            Self::Keyed(build) => unsafe {
+                build.next_round_with_maps_step(symbols, symbol_maps, drivers)
+            },
+            Self::Block { side, .. } => side.seal(symbols).map(|()| Some(0)),
+        }
+    }
+
     /// See [`Build::merge`].
     pub fn merge(&self, driver: &mut EitherBuildDriver, task: usize) -> KernelResult<()> {
         match (self, driver) {

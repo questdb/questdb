@@ -42,8 +42,9 @@ public abstract class ResultInput implements SegmentInput {
     private final BatchOpen.Step deliverLocallyStep = this::deliverLocally;
     private final BatchOpen.Step openAndDeliverStep = this::openAndDeliver;
     private final BatchOpen.Step openResultStep = this::openResult;
+    private boolean isPrepared;
     private int nextPart;
-    private int partCount;
+    private volatile int partCount;
 
     public ResultInput(DriverSegment segment) {
         this.segment = segment;
@@ -51,8 +52,11 @@ public abstract class ResultInput implements SegmentInput {
 
     @Override
     public final void beginOpen(BatchOpen open) throws SqlException {
+        synchronized (this) {
+            isPrepared = false;
+            partCount = 0;
+        }
         nextPart = 0;
-        partCount = 0;
         onBeginOpen(open);
         segment.beginOpen(open);
         if (waitsAtOpen()) {
@@ -112,14 +116,37 @@ public abstract class ResultInput implements SegmentInput {
             final BatchView batch = segment.next();
             assert batch == null : "a blocking input emitted a batch";
         }
-        partCount = finishPrepare();
-        if (partCount == 0) {
+        final int parts = finishPrepareOnce();
+        if (parts == 0) {
             return phase + 1;
         }
-        if (partCount == 1) {
+        if (parts == 1) {
             host.useOwner();
         }
         return phase;
+    }
+
+    /**
+     * Whether the last finishing driver of {@link #segment} may finalize {@link #finishPrepare()}
+     * and directly launch the downstream segment without waiting for the owner fiber.
+     */
+    public boolean supportsDirectHandoff() {
+        return true;
+    }
+
+    final boolean finishForDirectHandoff() {
+        return finishPrepareOnce() > 1;
+    }
+
+    private synchronized int finishPrepareOnce() {
+        if (!isPrepared) {
+            try {
+                partCount = finishPrepare();
+            } finally {
+                isPrepared = true;
+            }
+        }
+        return partCount;
     }
 
     @Override

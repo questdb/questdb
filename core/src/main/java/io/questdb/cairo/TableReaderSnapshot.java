@@ -32,14 +32,19 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 public final class TableReaderSnapshot implements QuietCloseable {
+    private static final int PARTITION_CLOSED = 0;
+    private static final int PARTITION_OPEN = 1;
+    private static final int PARTITION_OPENING = 2;
     private final IntList opened = new IntList();
     private TableReader anchor;
     private CairoEngine detachedFrom;
     private ObjList<PartitionGeometry> geometries;
     private boolean isAllNativeOpen;
+    private int openingWaiters;
     private ObjList<PrivateReader> privateReaders;
     private TableReader reader;
     private int references;
@@ -148,18 +153,91 @@ public final class TableReaderSnapshot implements QuietCloseable {
     }
 
     long openPartition(int partition) {
-        if (opened.getVolatile(partition) == 0) {
+        if (opened.getVolatile(partition) != PARTITION_OPEN) {
             synchronized (this) {
-                if (opened.getVolatile(partition) == 0) {
+                while (opened.getVolatile(partition) == PARTITION_OPENING) {
+                    awaitOpening();
+                }
+                if (opened.getVolatile(partition) == PARTITION_CLOSED) {
                     reader.openPartitionIfNeeded(partition);
                     if (reader.getPartitionFormat(partition) == PartitionFormat.PARQUET) {
                         reader.initParquetPartitionDecoder(partition);
                     }
-                    opened.setOrdered(partition, 1);
+                    opened.setOrdered(partition, PARTITION_OPEN);
                 }
             }
         }
         return reader.getPartitionRowCount(partition);
+    }
+
+    /**
+     * Opens a native partition concurrently across drivers by running file existence checks and column mmaps
+     * outside this snapshot's monitor on caller-owned {@code workerPath}, while coordinating per-partition
+     * state via {@link #opened} ({@code 0 = closed, 2 = opening, 1 = open}).
+     */
+    long openPartitionNativeParallel(int partition, Path workerPath, int workerRootLen) {
+        if (opened.getVolatile(partition) == PARTITION_OPEN) {
+            return reader.getPartitionRowCount(partition);
+        }
+        final ReaderScanProfile profile;
+        synchronized (this) {
+            while (opened.getVolatile(partition) == PARTITION_OPENING) {
+                awaitOpening();
+            }
+            if (opened.getVolatile(partition) == PARTITION_OPEN) {
+                return reader.getPartitionRowCount(partition);
+            }
+            if (!reader.canOpenNativePartitionParallel(partition)) {
+                reader.openPartitionIfNeeded(partition);
+                if (reader.getPartitionFormat(partition) == PartitionFormat.PARQUET) {
+                    reader.initParquetPartitionDecoder(partition);
+                }
+                opened.setOrdered(partition, PARTITION_OPEN);
+                if (openingWaiters > 0) {
+                    notifyAll();
+                }
+                return reader.getPartitionRowCount(partition);
+            }
+            // Notify listener before transitioning to PARTITION_OPENING, matching ReaderPool.R.openPartitionIfNeeded(),
+            // so listener exceptions never leave PARTITION_OPENING stuck and failed opens are still observed.
+            reader.onPartitionOpened(partition);
+            profile = reader.snapshotOpenProfile();
+            opened.setOrdered(partition, PARTITION_OPENING);
+        }
+        boolean isOpened = false;
+        try {
+            final long partitionSize = reader.openNativePartitionFilesParallel(partition, workerPath, workerRootLen, profile);
+            synchronized (this) {
+                reader.finishNativePartitionParallel(partition, partitionSize);
+                opened.setOrdered(partition, PARTITION_OPEN);
+                isOpened = true;
+                if (openingWaiters > 0) {
+                    notifyAll();
+                }
+            }
+            return partitionSize;
+        } finally {
+            if (!isOpened) {
+                synchronized (this) {
+                    opened.setOrdered(partition, PARTITION_CLOSED);
+                    if (openingWaiters > 0) {
+                        notifyAll();
+                    }
+                }
+            }
+        }
+    }
+
+    private void awaitOpening() {
+        openingWaiters++;
+        try {
+            wait();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw CairoException.queryCancelled();
+        } finally {
+            openingWaiters--;
+        }
     }
 
     synchronized void releaseOwner() {

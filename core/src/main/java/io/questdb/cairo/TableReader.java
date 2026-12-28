@@ -1285,6 +1285,100 @@ public class TableReader implements Closeable, SymbolTableSource {
         return sharedPartitions == null ? openPartitionIfNeeded(partitionIndex) : sharedPartitions.openPartition(partitionIndex);
     }
 
+    public boolean hasSharedPartitions() {
+        return sharedPartitions != null;
+    }
+
+    /**
+     * Opens a native partition using caller-owned {@code workerPath} outside the snapshot lock whenever the
+     * partition is a plain unopened native partition, enabling parallel partition open across batch drivers.
+     */
+    public long openPartitionNativeParallel(int partitionIndex, Path workerPath, int workerRootLen) {
+        if (sharedPartitions != null) {
+            return sharedPartitions.openPartitionNativeParallel(partitionIndex, workerPath, workerRootLen);
+        }
+        synchronized (this) {
+            return openPartitionIfNeeded(partitionIndex);
+        }
+    }
+
+    /**
+     * Populates caller-owned {@code workerPath} with this table's root directory and returns its root length.
+     */
+    public int initWorkerPath(Path workerPath) {
+        workerPath.of(configuration.getDbRoot()).concat(tableToken.getDirName());
+        return workerPath.size();
+    }
+
+    boolean canOpenNativePartitionParallel(int partitionIndex) {
+        return !hasAnyDelta()
+                && (txFile.getPartitionCount() >= 2 || txFile.getTransientRowCount() > 0)
+                && !txFile.isPartitionParquet(partitionIndex)
+                && !txFile.isPartitionComposite(partitionIndex)
+                && openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_SIZE) == -1;
+    }
+
+    long openNativePartitionFilesParallel(int partitionIndex, Path workerPath, int workerRootLen, ReaderScanProfile profile) {
+        final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
+        final long partitionNameTxn = txFile.getPartitionNameTxn(partitionIndex);
+        final long columnVersion = columnVersionReader.getMaxPartitionVersion(getPartitionTimestamp(partitionIndex));
+        try {
+            workerPath.trimTo(workerRootLen);
+            formatNativePartitionDirName(partitionIndex, workerPath.slash(), partitionNameTxn);
+            if (ff.exists(workerPath.$())) {
+                final long partitionSize = getPartitionRowCountFromMetadata(partitionIndex);
+                if (partitionSize > -1) {
+                    LOG.debug()
+                            .$("open partition [path=").$substr(dbRootSize, workerPath)
+                            .$(", rowCount=").$(partitionSize)
+                            .$(", partitionIndex=").$(partitionIndex)
+                            .$(", partitionCount=").$(partitionCount)
+                            .$(", format=native")
+                            .I$();
+                    openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN, partitionNameTxn);
+                    openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_COLUMN_VERSION, columnVersion);
+                    openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_FORMAT, PartitionFormat.NATIVE);
+                    openPartitionColumns(partitionIndex, workerPath, getColumnBase(partitionIndex), partitionSize, profile);
+                }
+                return partitionSize;
+            }
+            LOG.error().$("open partition failed, partition does not exist on the disk [path=").$(workerPath).I$();
+            if (PartitionBy.isPartitioned(getPartitionedBy())) {
+                CairoException exception = CairoException.critical(0).put("Partition '");
+                formatErrorPartitionDirName(partitionIndex, exception.message);
+                exception.put("' does not exist in table '")
+                        .put(tableToken.getTableName())
+                        .put("' directory. Run [ALTER TABLE ").put(tableToken.getTableName()).put(" FORCE DROP PARTITION LIST '");
+                formatErrorPartitionDirName(partitionIndex, exception.message);
+                exception.put("'] to repair the table or the database from the backup.");
+                throw exception;
+            }
+            throw CairoException.critical(0).put("Table '").put(tableToken.getTableName())
+                    .put("' data directory does not exist on the disk at ")
+                    .put(workerPath)
+                    .put(". Restore data on disk or drop the table.");
+        } catch (Throwable th) {
+            closePartitionColumns(getColumnBase(partitionIndex));
+            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE, -1);
+            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 0);
+            throw th;
+        } finally {
+            workerPath.trimTo(workerRootLen);
+        }
+    }
+
+    void finishNativePartitionParallel(int partitionIndex, long partitionSize) {
+        if (partitionSize > -1) {
+            final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
+            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE, partitionSize);
+            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 1);
+            openPartitionCount++;
+        }
+    }
+
+    protected void onPartitionOpened(int partitionIndex) {
+    }
+
     public @Nullable TableReaderSnapshot getSharedPartitions() {
         return privateSnapshot != null ? privateSnapshot.snapshot : sharedPartitions;
     }
@@ -2588,7 +2682,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         }
     }
 
-    private ReaderScanProfile snapshotOpenProfile() {
+    ReaderScanProfile snapshotOpenProfile() {
         synchronized (scanProfileLock) {
             final ReaderScanProfile profile = this.scanProfile;
             if (profile == ReaderScanProfile.SEQUENTIAL_EVICT) {

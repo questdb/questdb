@@ -87,7 +87,7 @@ pub(crate) mod types;
 pub(crate) mod union;
 pub(crate) mod words;
 
-use crate::allocator::AcVec;
+use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{CellError, CellErrors, ErrorKind};
 use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
@@ -96,6 +96,7 @@ use crate::kernel::prefetch::{prefetch_each, prefetch_read};
 use fold::visit;
 use heap::Heap;
 use ranges::OverRanges;
+use std::any::Any;
 use std::ops::Range;
 
 /// The rows between the one that a loop is at and the one whose state it prefetches.
@@ -449,6 +450,17 @@ impl Groups for State {
     fn prefetch(self, _rows: Range<usize>) {}
 }
 
+/// Opaque resumable state held by a reader across bounded `Progress::NotDone` steps of
+/// [`Finish::prepare_finish_step`].
+pub trait FinishStep: Send {
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+/// Opaque resumable state held across bounded steps of [`Aggregate::merge_step`].
+pub trait MergeStep: Send {
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
 /// How the states of groups become the results of a call.
 pub trait Finish: Send + Sync {
     /// Writes the result of each group into `out`, which holds nothing yet. The
@@ -462,6 +474,31 @@ pub trait Finish: Send + Sync {
         heap: &mut Heap,
         errors: &mut CellErrors,
     ) -> KernelResult<()>;
+
+    /// Advances bounded cooperative preparation before [`Finish::complete_finish_step`].
+    /// Returns `Ok(true)` once ready to emit into `out`, or `Ok(false)` when a work quantum
+    /// expired and the caller should check cancellation and call again with the same `states`.
+    fn prepare_finish_step(
+        &self,
+        _states: States,
+        _heap: &mut Heap,
+        _resume: &mut Option<Box<dyn FinishStep, QdbAllocator>>,
+    ) -> KernelResult<bool> {
+        Ok(true)
+    }
+
+    /// Writes the results prepared by [`Finish::prepare_finish_step`] into `out`.
+    fn complete_finish_step(
+        &self,
+        states: States,
+        out: &mut OwnedVector,
+        heap: &mut Heap,
+        errors: &mut CellErrors,
+        resume: &mut Option<Box<dyn FinishStep, QdbAllocator>>,
+    ) -> KernelResult<()> {
+        *resume = None;
+        self.finish(states, out, heap, errors)
+    }
 }
 
 /// One aggregate call over arguments of fixed physical types. It holds what the
@@ -518,6 +555,30 @@ pub trait Aggregate: Finish {
     /// A state of a fixed size stays as it is, and any thread may merge it again, also at
     /// the same time. A state that [grows](Aggregate::grows) is dead afterwards.
     fn merge(&self, into: States, from: SharedStates, heap: &mut Heap) -> KernelResult<()>;
+
+    /// Bounded cooperative version of [`Aggregate::merge`] for merging one state into another.
+    /// Returns `Ok(true)` once `from` has been merged into `into`, or `Ok(false)` when a work
+    /// quantum expired and the caller should check cancellation and call again with the same
+    /// arguments.
+    fn merge_step(
+        &self,
+        into: State,
+        from: SharedState,
+        heap: &mut Heap,
+        _resume: &mut Option<Box<dyn MergeStep, QdbAllocator>>,
+    ) -> KernelResult<bool> {
+        let into_addr = [into.0 as u64];
+        let from_addr = [from.0 as u64];
+        // SAFETY: `into` and `from` are valid single states for this aggregate.
+        unsafe {
+            self.merge(
+                States::new(&into_addr, 0),
+                SharedStates::new(&from_addr, 0),
+                heap,
+            )?;
+        }
+        Ok(true)
+    }
 
     /// Whether one call may give a state any number of rows, and not only those of a batch.
     fn takes_long_runs(&self) -> bool {

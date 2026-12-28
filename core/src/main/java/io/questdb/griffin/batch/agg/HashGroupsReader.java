@@ -143,9 +143,15 @@ final class HashGroupsReader implements FetchedRows.GroupFetcher {
      */
     boolean next(BatchView output) {
         final NativeOutputs rows = output.getNativeOutputs(NativeOutputs.Kind.ROWS);
-        final int progress = NativeGroups.next(handles.getQuick(set), groups.getAddress(set), rows.getAddress());
-        if (NativeRowBatch.rowCount(rows.getAddress()) > 0) {
-            groups.readKeys(columns.getQuick(set), numberedHandles, rows.getAddress(), 0);
+        final long handle = handles.getQuick(set);
+        final long groupAddress = groups.getAddress(set);
+        final long rowsAddress = rows.getAddress();
+        int progress;
+        while ((progress = NativeGroups.next(handle, groupAddress, rowsAddress)) == NativeRowBatch.PROGRESS_NOT_DONE) {
+            groups.checkCancelled();
+        }
+        if (NativeRowBatch.rowCount(rowsAddress) > 0) {
+            groups.readKeys(columns.getQuick(set), numberedHandles, rowsAddress, 0);
         }
         groupOutput.publish(rows, set, columns.getQuick(set), output);
         return progress == NativeRowBatch.PROGRESS_HAS_OUTPUT;
