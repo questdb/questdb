@@ -183,6 +183,30 @@ major faults from 13,809 to 39,882 versus the first two-worker run; cache
 history and physical rewrite differences prevent attributing those costs to
 worker count. Do not change the default from this evidence.
 
+## Faults after the partition split
+
+Hypothesis: newly created O3 split files cause query workers to wait for file
+pages. Alternative: the waits arise in old bitmap chains or from mapping
+operations alone. A targeted trace recorded file-fault duration and inode,
+block-request service and queue time, and inode-to-path snapshots during the
+split. The first block probe used mismatched hooks, filled its map, and
+flooded its log; its 3.38-second query burst is invalid as performance
+evidence. The corrected probe had no map-limit warnings and recorded a
+separate run with no later query response above 100 ms.
+
+In that corrected run, seven file faults lasted 20-47 ms on the HTTP
+workers. Their inodes belonged to the new `2025-01-01T123000.982` split:
+one `sym.k` fault and six faults in projected `a.d`, `c.d`, and `f.d` files.
+Block requests to the backing NVMe device completed during those fault
+intervals with service times up to 37-58 ms; measured request queue time
+stayed below 1 ms. The block trace does not identify which request filled a
+particular file page, so temporal overlap supports but does not prove a
+specific I/O dependency. The contaminated run independently recorded slow
+faults in the new split's projected columns, but its timing must not be used
+for a latency comparison. The new-file evidence narrows the source of
+ordinary 20-50 ms outliers; it does not yet explain the intermittent
+0.69-second wait or the untraced four-second disruptions.
+
 ## Reproduction and limits
 
 Raw per-request, per-commit, server perf, `/proc` and `vmstat` records are in
@@ -193,6 +217,10 @@ Raw per-request, per-commit, server perf, `/proc` and `vmstat` records are in
 fixture and replay procedure. The data are local and untracked because they
 include hundreds of GiB of database files. Do not combine independent runs'
 percentiles or treat their different O3 rewrite histories as equivalent.
+Completed roots from `global-w4`, `global-2r`, `global-faultio`, and
+`global-faultio2` were archived as `root.tar.zst` beside their `timed/`
+directories; each archive has a
+SHA-256 file and a recorded file list. The verified seed remains unpacked.
 
 The trace files are under `runs/{candidate-b,global-a}/timed/systing-o3/`,
 with process-filtered mmap-lock and syscall events in each run's
