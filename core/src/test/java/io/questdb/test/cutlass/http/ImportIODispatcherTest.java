@@ -706,11 +706,12 @@ public class ImportIODispatcherTest extends AbstractTest {
             });
             try (Socket c0 = new Socket("127.0.0.1", 9001);
                  Socket c1 = new Socket("127.0.0.1", 9001)) {
+                // Arm before writing so the 200ms idle timeout cannot disconnect c1 before failRollbackMsync is armed.
+                failRollbackMsync.set(true);
                 final OutputStream out = c1.getOutputStream();
                 out.write(partialUploadBytes);
                 out.flush();
                 Assert.assertTrue("case 3 upload chunk must open column v.d", rowWrittenLatchRef.get().await(TimeUnit.SECONDS.toNanos(10)));
-                failRollbackMsync.set(true);
                 Assert.assertTrue("idle timeout must disconnect C1 and release TableWriter", idleWriterReturnedLatch.await(TimeUnit.SECONDS.toNanos(10)));
                 Assert.assertTrue("idle rollback msync EIO must have fired", msyncFired.get());
                 TestUtils.assertEventually(() -> Assert.assertEquals(0, case3Builder.getHttpServer().getGroupConnectionCount(0)));

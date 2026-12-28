@@ -24,6 +24,8 @@
 
 package io.questdb.test.cutlass.line.tcp;
 
+import io.questdb.DefaultFactoryProvider;
+import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
@@ -51,7 +53,12 @@ import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.LineTcpSenderV2;
 import io.questdb.client.cutlass.line.tcp.PlainTcpLineChannel;
 import io.questdb.client.network.NetworkFacadeImpl;
+import io.questdb.cutlass.auth.AnonymousAuthenticator;
+import io.questdb.cutlass.auth.LineAuthenticatorFactory;
+import io.questdb.cutlass.auth.SocketAuthenticator;
+import io.questdb.cutlass.line.tcp.DefaultLineTcpReceiverConfiguration;
 import io.questdb.cutlass.line.tcp.LineTcpReceiver;
+import io.questdb.cutlass.line.tcp.LineTcpReceiverConfiguration;
 import io.questdb.cutlass.line.tcp.TableUpdateDetails;
 import io.questdb.griffin.SqlException;
 import io.questdb.log.Log;
@@ -244,9 +251,10 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
                     }
                 });
                 try {
+                    // Arm commit failure before sending row 1 so idle release cannot race past it.
+                    failCommitSync.set(true);
                     send("ilp_rel_eio", WAIT_NO_WAIT, () -> sendToSocket("ilp_rel_eio v=1i 1000000000\n"));
                     Assert.assertTrue("row 1 must open column v.d", rowWrittenLatch.await(TimeUnit.SECONDS.toNanos(10)));
-                    failCommitSync.set(true);
                     // Wait for idle release (minIdleMsBeforeWriterRelease = 50ms) to call releaseWriter(true).
                     Assert.assertTrue("idle release must close TableWriter", firstReleaseLatch.await(TimeUnit.SECONDS.toNanos(10)));
                     Assert.assertTrue("rollback msync EIO must have fired on idle release", msyncFired.get());
@@ -302,11 +310,25 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
                 Assert.assertNull("closeNoLock must null writerAPI even when close throws", tud.getWriter());
                 Assert.assertEquals(Integer.MIN_VALUE, tud.getWriterThreadId());
                 tud.close();
+            }, false, 50);
 
-                // Part 3: Multi-table WAL LineTcpConnectionContext.clear()/close() must close all remaining
-                // WalWriters and free native resources when the first WalWriter.doClose() throws CairoError.
+            // Part 3a: Multi-table WAL LineTcpConnectionContext.clear() on client disconnect (30s idle timeout
+            // so checkIdle() cannot race the disconnect) closes all remaining WAL writers when the 1st throws.
+            assertMemoryLeak(customFf, () -> {
                 execute("CREATE TABLE ilp_wal_ctx_1 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("CREATE TABLE ilp_wal_ctx_2 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final LineTcpReceiverConfiguration disconnectConfig = new DefaultLineTcpReceiverConfiguration(configuration) {
+                    @Override
+                    public int getBindPort() {
+                        return bindPort;
+                    }
+
+                    @Override
+                    public long getWriterIdleTimeout() {
+                        return 30_000;
+                    }
+                };
+                final WorkerPool workerPool = new TestWorkerPool(getWorkerCount(), engine.getMetrics());
                 final SOCountDownLatch walBothOpenedLatch = new SOCountDownLatch(2);
                 engine.setPoolListener((factoryType, _, name, event, _, _) -> {
                     if (factoryType == PoolListener.SRC_WAL_WRITER
@@ -317,25 +339,119 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
                         }
                     }
                 });
-                try {
-                    try (Socket sock = getSocket()) {
-                        sendToSocket(sock, "ilp_wal_ctx_1 v=1i 1000000000\nilp_wal_ctx_2 v=2i 2000000000\n");
-                        Assert.assertTrue("both WAL writers must open on the connection", walBothOpenedLatch.await(TimeUnit.SECONDS.toNanos(10)));
-                        Assert.assertNotNull(engine.poisonOnDataSyncFailure(
-                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before tcp wal disconnect")
-                        ));
-                        failWalCloseMsync.set(true);
+                try (LineTcpReceiver ignored = createLineTcpReceiver(disconnectConfig, engine, workerPool)) {
+                    workerPool.start(LOG);
+                    try {
+                        try (Socket sock = getSocket()) {
+                            sendToSocket(sock, "ilp_wal_ctx_1 v=1i 1000000000\nilp_wal_ctx_2 v=2i 2000000000\n");
+                            Assert.assertTrue("both WAL writers must open on the connection", walBothOpenedLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                            Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                    CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before tcp wal disconnect")
+                            ));
+                            failWalCloseMsync.set(true);
+                        }
+                        assertEventually(() -> {
+                            Assert.assertTrue("WAL close msync EIO must have fired", walMsyncFired.get());
+                            Assert.assertEquals("zero busy WAL writers may remain after disconnect", 0, engine.getBusyWalWriterCount());
+                        });
+                    } finally {
+                        workerPool.halt();
+                        Path.clearThreadLocals();
                     }
-                    assertEventually(() -> {
-                        Assert.assertTrue("WAL close msync EIO must have fired", walMsyncFired.get());
-                        Assert.assertEquals("zero busy WAL writers may remain after disconnect", 0, engine.getBusyWalWriterCount());
-                    });
                 } finally {
                     failWalCloseMsync.set(false);
                     engine.setPoolListener(null);
                     engine.resetDurabilityFailure();
                 }
-            }, false, 50);
+            });
+
+            // Part 3b: Direct LineTcpConnectionContext.close() on server shutdown (closed == true) with a throwing
+            // clear() must still close the active SocketAuthenticator (fails if close()'s try/finally is reverted).
+            walMsyncFired.set(false);
+            final AtomicInteger usedAuthenticatorCloses = new AtomicInteger();
+            final FactoryProvider trackingFactoryProvider = new DefaultFactoryProvider() {
+                @Override
+                public @NotNull LineAuthenticatorFactory getLineAuthenticatorFactory() {
+                    return () -> new AnonymousAuthenticator() {
+                        private boolean used;
+
+                        @Override
+                        public void close() {
+                            if (used) {
+                                usedAuthenticatorCloses.incrementAndGet();
+                            }
+                            super.close();
+                        }
+
+                        @Override
+                        public void init(io.questdb.network.Socket socket, long recvBuffer, long recvBufferLimit, long recvBufferReadOffset, long recvBufferWriteOffset) {
+                            used = true;
+                            super.init(socket, recvBuffer, recvBufferLimit, recvBufferReadOffset, recvBufferWriteOffset);
+                        }
+                    };
+                }
+            };
+            assertMemoryLeak(customFf, () -> {
+                execute("CREATE TABLE ilp_wal_shut_1 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE TABLE ilp_wal_shut_2 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final LineTcpReceiverConfiguration shutConfig = new DefaultLineTcpReceiverConfiguration(configuration) {
+                    @Override
+                    public int getBindPort() {
+                        return bindPort;
+                    }
+
+                    @Override
+                    public FactoryProvider getFactoryProvider() {
+                        return trackingFactoryProvider;
+                    }
+
+                    @Override
+                    public long getWriterIdleTimeout() {
+                        return 30_000;
+                    }
+                };
+                final WorkerPool workerPool = new TestWorkerPool(2, engine.getMetrics());
+                final SOCountDownLatch shutBothOpenedLatch = new SOCountDownLatch(2);
+                engine.setPoolListener((factoryType, _, name, event, _, _) -> {
+                    if (factoryType == PoolListener.SRC_WAL_WRITER
+                            && name != null
+                            && (Chars.equals("ilp_wal_shut_1", name.getTableName()) || Chars.equals("ilp_wal_shut_2", name.getTableName()))) {
+                        if (event == PoolListener.EV_CREATE || event == PoolListener.EV_GET) {
+                            shutBothOpenedLatch.countDown();
+                        }
+                    }
+                });
+                Socket clientSock = null;
+                try {
+                    try (LineTcpReceiver ignored = createLineTcpReceiver(shutConfig, engine, workerPool)) {
+                        workerPool.start(LOG);
+                        try {
+                            clientSock = getSocket();
+                            sendToSocket(clientSock, "ilp_wal_shut_1 v=1i 1000000000\nilp_wal_shut_2 v=2i 2000000000\n");
+                            Assert.assertTrue("both shutdown WAL writers must open", shutBothOpenedLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                        } finally {
+                            // Keep clientSock open and halt workers before poisoning/arming so LineTcpReceiver.close()
+                            // deterministically runs AbstractIODispatcher.close() -> doDisconnect -> LineTcpConnectionContext.close().
+                            workerPool.halt();
+                            Path.clearThreadLocals();
+                        }
+                        Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before tcp shutdown")
+                        ));
+                        failWalCloseMsync.set(true);
+                    }
+                } finally {
+                    if (clientSock != null) {
+                        clientSock.close();
+                    }
+                    failWalCloseMsync.set(false);
+                    engine.setPoolListener(null);
+                    engine.resetDurabilityFailure();
+                }
+                Assert.assertTrue("shutdown WAL close msync EIO must have fired", walMsyncFired.get());
+                Assert.assertEquals("all shutdown WAL writers must be closed", 0, engine.getBusyWalWriterCount());
+                Assert.assertEquals("LineTcpConnectionContext.close() must still close SocketAuthenticator when clear() throws", 1, usedAuthenticatorCloses.get());
+            });
         } finally {
             setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         }

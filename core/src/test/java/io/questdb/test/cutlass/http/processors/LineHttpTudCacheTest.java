@@ -50,6 +50,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
+import io.questdb.std.Zip;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
@@ -78,13 +79,27 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
 
     @Test
     public void testCloseClearAndResetFreeAllResourcesWhenWalWriterCloseThrows() throws Exception {
-        // When WalWriter.doClose() throws CairoError on a poisoned engine under SYNC, LineHttpTudCache
-        // (close/reset/clear) and LineHttpProcessorState (close/onDisconnected/clear) must still close
-        // every remaining WalWriter and free native ddlMem, Path, SymbolCache pool, LineTcpParser, and gzip state.
+        // When WalWriter.doClose() or rollback() throws under SYNC, LineHttpTudCache (close/reset/clear)
+        // and LineHttpProcessorState (close/onDisconnected/clear) must still close every remaining WalWriter
+        // and free native ddlMem, Path, SymbolCache readers, LineTcpParser, and gzip inflateStream.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, String.valueOf(Files.PAGE_SIZE));
         final AtomicBoolean failWalCloseMsync = new AtomicBoolean();
+        final AtomicBoolean failWalRollbackMmap = new AtomicBoolean();
         final AtomicBoolean msyncFired = new AtomicBoolean();
+        final AtomicBoolean rollbackMmapFired = new AtomicBoolean();
         final FilesFacade customFf = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (failWalRollbackMmap.get()
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "rollback".equals(f.getMethodName())))
+                        && failWalRollbackMmap.compareAndSet(true, false)) {
+                    rollbackMmapFired.set(true);
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
             @Override
             public void msync(long addr, long len, boolean async) {
                 if (!async
@@ -98,21 +113,30 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
         };
 
         try {
+            Zip.init();
             assertMemoryLeak(customFf, () -> {
-                execute("CREATE TABLE t_ilp_eio_1 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-                execute("CREATE TABLE t_ilp_eio_2 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                // Include a SYMBOL column so SymbolCache instances hold live native SymbolMapReaderImpls in symbolCachePool,
+                // and a VARCHAR column so Case 2b crosses a WAL data append page and hits mmap during WalWriter.rollback().
+                execute("CREATE TABLE t_ilp_eio_1 (s SYMBOL, txt VARCHAR, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE TABLE t_ilp_eio_2 (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 final LineHttpProcessorConfiguration lineConfig =
                         new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
                 final String twoTablePayload =
-                        "t_ilp_eio_1 v=1i 1000000000\n" +
-                                "t_ilp_eio_2 v=2i 2000000000\n";
+                        "t_ilp_eio_1,s=a v=1i 1000000000\n" +
+                                "t_ilp_eio_2,s=b v=2i 2000000000\n";
+                final String largeRollbackPayload =
+                        "t_ilp_eio_1,s=a txt=\"" + "x".repeat((int) Files.PAGE_SIZE + 64) + "\",v=1i 1000000000\n" +
+                                "t_ilp_eio_2,s=b v=2i 2000000000\n";
                 final long payloadMem = TestUtils.toMemory(twoTablePayload);
+                final long largeRollbackPayloadMem = TestUtils.toMemory(largeRollbackPayload);
                 try {
-                    // Case 1: LineHttpProcessorState.close() with 2 cached WAL writers hits msync EIO on the 1st writer;
-                    // must still close the 2nd WAL writer and free ddlMem, path, symbolCachePool, and parser.
+                    // Case 1: LineHttpProcessorState.close() with 2 cached WAL writers, live SymbolCaches, and an active
+                    // gzip inflateStream hits msync EIO on the 1st writer; must still close the 2nd WAL writer and free
+                    // ddlMem, path, symbolCachePool (failing assertMemoryLeak if close() finally is reverted), and gzip.
                     final LineHttpProcessorState stateClose = new LineHttpProcessorState(1024, 1024, engine, lineConfig);
                     stateClose.of(1, CommonUtils.TIMESTAMP_UNIT_NANOS, AllowAllSecurityContext.INSTANCE);
                     stateClose.parse(payloadMem, payloadMem + twoTablePayload.length());
+                    stateClose.setInflateStream(Zip.inflateInitGzip());
                     Assert.assertEquals(2, engine.getBusyWalWriterCount());
                     Assert.assertNotNull(engine.poisonOnDataSyncFailure(
                             CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before state close")
@@ -130,37 +154,73 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
                     Assert.assertTrue("msync EIO must have fired during stateClose.close()", msyncFired.get());
                     Assert.assertEquals("all cached WAL writers must be closed on close()", 0, engine.getBusyWalWriterCount());
 
-                    // Case 2: LineHttpProcessorState.onDisconnected() (clear() + ilpTudCache.reset()) with 2 cached
-                    // WAL writers hits msync EIO on the 1st writer; must close the 2nd writer too, and subsequent
-                    // close() must free all native state cleanly.
+                    // Case 2a: distressed LineHttpProcessorState.onDisconnected() hits msync EIO inside clear() ->
+                    // ilpTudCache.clear() (distressed == true). clear() finally must still reset currentStatus to OK
+                    // and release gzip, and onDisconnected() must catch clear()'s error and run ilpTudCache.reset().
                     msyncFired.set(false);
                     try (LineHttpProcessorState stateDisc = new LineHttpProcessorState(1024, 1024, engine, lineConfig)) {
                         stateDisc.of(2, CommonUtils.TIMESTAMP_UNIT_NANOS, AllowAllSecurityContext.INSTANCE);
                         stateDisc.parse(payloadMem, payloadMem + twoTablePayload.length());
                         Assert.assertEquals(2, engine.getBusyWalWriterCount());
                         Assert.assertNotNull(engine.poisonOnDataSyncFailure(
-                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before disconnect")
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before commit")
                         ));
+                        // commit() catches CairoError on poisoned engine, marks ilpTudCache distressed, and sets !isOk().
+                        stateDisc.commit();
+                        Assert.assertFalse("failed commit must mark state not OK before disconnect", stateDisc.isOk());
+                        stateDisc.setInflateStream(Zip.inflateInitGzip());
                         failWalCloseMsync.set(true);
                         try {
                             stateDisc.onDisconnected();
-                            Assert.fail("expected CairoError from LineHttpProcessorState.onDisconnected()");
+                            Assert.fail("expected CairoError from distressed LineHttpProcessorState.onDisconnected()");
                         } catch (CairoError expected) {
                             Assert.assertTrue(CairoException.isDataSyncFailure(expected));
                         } finally {
                             failWalCloseMsync.set(false);
                             engine.resetDurabilityFailure();
                         }
-                        Assert.assertTrue("msync EIO must have fired during onDisconnected()", msyncFired.get());
-                        Assert.assertEquals("all cached WAL writers must be closed on onDisconnected()", 0, engine.getBusyWalWriterCount());
+                        Assert.assertTrue("msync EIO must have fired during distressed onDisconnected()", msyncFired.get());
+                        Assert.assertTrue("clear() finally must reset status to OK even when ilpTudCache.clear() throws", stateDisc.isOk());
+                        Assert.assertEquals("all cached WAL writers must be closed on distressed onDisconnected()", 0, engine.getBusyWalWriterCount());
+                    }
+
+                    // Case 2b: non-distressed LineHttpProcessorState.onDisconnected() hits rollback mmap failure inside
+                    // clear() -> ilpTudCache.clear() (leaving both WAL writers in tableUpdateDetails), and then hits
+                    // msync EIO during ilpTudCache.reset(). onDisconnected() must still execute ilpTudCache.reset()
+                    // (failing getBusyWalWriterCount() == 0 if onDisconnected() is reverted) and fold the CairoError.
+                    msyncFired.set(false);
+                    rollbackMmapFired.set(false);
+                    try (LineHttpProcessorState stateDisc2 = new LineHttpProcessorState(1024, 1024, engine, lineConfig)) {
+                        stateDisc2.of(3, CommonUtils.TIMESTAMP_UNIT_NANOS, AllowAllSecurityContext.INSTANCE);
+                        stateDisc2.parse(largeRollbackPayloadMem, largeRollbackPayloadMem + largeRollbackPayload.length());
+                        Assert.assertEquals(2, engine.getBusyWalWriterCount());
+                        Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before non-distressed disconnect")
+                        ));
+                        failWalRollbackMmap.set(true);
+                        failWalCloseMsync.set(true);
+                        try {
+                            stateDisc2.onDisconnected();
+                            Assert.fail("expected CairoError from non-distressed onDisconnected()");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                            Assert.assertEquals(1, expected.getSuppressed().length);
+                        } finally {
+                            failWalRollbackMmap.set(false);
+                            failWalCloseMsync.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                        Assert.assertTrue("rollback mmap failure must have fired during clear()", rollbackMmapFired.get());
+                        Assert.assertTrue("msync EIO must have fired during ilpTudCache.reset()", msyncFired.get());
+                        Assert.assertEquals("onDisconnected() must still run reset() to close all WAL writers", 0, engine.getBusyWalWriterCount());
                     }
 
                     // Case 3: distressed LineHttpTudCache.clear() with 2 cached WAL writers hits msync EIO on the 1st
                     // writer; must close the 2nd writer, clear the map, and reset distressed flag.
                     msyncFired.set(false);
                     try (IlpRequest req = new IlpRequest()) {
-                        req.append(AllowAllSecurityContext.INSTANCE, "t_ilp_eio_1 v=3i 3000000");
-                        req.append(AllowAllSecurityContext.INSTANCE, "t_ilp_eio_2 v=4i 4000000");
+                        req.append(AllowAllSecurityContext.INSTANCE, "t_ilp_eio_1,s=c v=3i 3000000");
+                        req.append(AllowAllSecurityContext.INSTANCE, "t_ilp_eio_2,s=d v=4i 4000000");
                         Assert.assertEquals(2, engine.getBusyWalWriterCount());
                         Assert.assertNotNull(engine.poisonOnDataSyncFailure(
                                 CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before clear")
@@ -180,10 +240,12 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
                     }
                 } finally {
                     Unsafe.free(payloadMem, twoTablePayload.length(), MemoryTag.NATIVE_DEFAULT);
+                    Unsafe.free(largeRollbackPayloadMem, largeRollbackPayload.length(), MemoryTag.NATIVE_DEFAULT);
                 }
             });
         } finally {
             setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+            setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, String.valueOf(1024 * 1024));
         }
     }
 
