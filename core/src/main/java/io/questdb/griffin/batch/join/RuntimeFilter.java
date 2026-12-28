@@ -133,6 +133,9 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
             NativeRuntimeFilters.attachToJoin(joinBuildAddress, nativeHandle, addr, keyCount);
         } catch (CairoException e) {
             if (e.isOutOfMemory()) {
+                destroy();
+                scratch.destroy();
+                scratchAddr = 0;
                 markBypassed(BypassReason.OOM);
                 return;
             }
@@ -318,6 +321,16 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
     }
 
     /**
+     * Passes probe-side row bound and build-side cost hints to the native runtime filter before {@code JoinBuild}
+     * executes {@code Step::RuntimeFilters}.
+     */
+    synchronized void setBuildHints(long probeRowBound, int flags) {
+        if (nativeHandle != 0 && state == NativeRuntimeFilters.STATE_UNBUILT) {
+            NativeRuntimeFilters.setBuildHints(nativeHandle, probeRowBound, flags);
+        }
+    }
+
+    /**
      * Marks this runtime filter as pass-all with the given reason and publishes the state.
      */
     synchronized void markBypassed(BypassReason reason) {
@@ -416,6 +429,9 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
             return true;
         } catch (CairoException e) {
             if (e.isOutOfMemory()) {
+                destroy();
+                scratch.destroy();
+                scratchAddr = 0;
                 markBypassed(BypassReason.OOM);
                 return false;
             }
@@ -455,7 +471,15 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
         bitsetBytes = Unsafe.getLong(scratchAddr + NativeRuntimeFilters.STATS_BITSET_BYTES_OFFSET);
 
         if (nativeState == NativeRuntimeFilters.STATE_BYPASSED) {
-            bypassReason = (buildRows > MAX_BLOOM_KEYS || distinctKeys > MAX_BLOOM_KEYS) ? BypassReason.CARDINALITY : BypassReason.OOM;
+            final int nativeReason = Unsafe.getInt(scratchAddr + NativeRuntimeFilters.STATS_BYPASS_REASON_OFFSET);
+            if (nativeReason == NativeRuntimeFilters.BYPASS_REASON_COST) {
+                bypassReason = BypassReason.COST;
+            } else if (nativeReason == NativeRuntimeFilters.BYPASS_REASON_CARDINALITY
+                    || buildRows > MAX_BLOOM_KEYS || distinctKeys > MAX_BLOOM_KEYS) {
+                bypassReason = BypassReason.CARDINALITY;
+            } else {
+                bypassReason = BypassReason.OOM;
+            }
             hasMinMax = false;
             hasNonNull = false;
             exactValueCount = 0;
@@ -638,6 +662,7 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
         NONE(""),
         SMALLER_SIDE("smaller side"),
         CARDINALITY(">8M keys"),
+        COST("cost"),
         OOM("oom"),
         EMPTY_PROBE("empty probe"),
         STOPPED("stopped"),

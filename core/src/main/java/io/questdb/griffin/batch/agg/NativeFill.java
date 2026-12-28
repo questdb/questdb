@@ -298,9 +298,10 @@ final class NativeFill implements QuietCloseable {
         for (int i = 0; i < columnCount; i++) {
             final int type = output.getColumnType(i);
             final ColumnView column = batch.getColumn(i);
-            column.ofDescriptor(NativeRowBatch.column(address, i),
-                    ColumnView.layoutOf(type, false) == ColumnView.LAYOUT_FIXED ? outputs.allocation : null, outputs.allocation,
-                    symbols.getQuick(i));
+            column.ofDescriptor(NativeRowBatch.column(address, i), outputs.allocation, outputs.allocation, symbols.getQuick(i));
+            if (ColumnView.layoutOf(type, false) != ColumnView.LAYOUT_FIXED) {
+                column.markExternalPayload();
+            }
             column.setHasRowArrayTypes(ColumnType.isArray(type));
         }
     }

@@ -812,7 +812,8 @@ impl Merge {
     fn bypass_all_runtime_filters(&mut self) {
         let _ = take_last_alloc_error();
         for attached in self.runtime_filters.iter() {
-            attached.filter.set_bypassed();
+            // SAFETY: probe drivers have not started yet because JoinBuild::Merge is still running.
+            unsafe { attached.filter.bypass_and_free_before_publish() };
         }
         self.pending_filters.clear();
         self.runtime_filters.clear();
@@ -852,8 +853,12 @@ impl Merge {
         let is_single_join_key = spec.keys.columns().len() == 1;
         let known_range =
             (is_single_join_key && spec.keys.form() != KeyForm::Hash).then_some(self.range);
+        let build_allocator = self.seen.allocator();
 
         for (rf_idx, attached) in self.runtime_filters.iter().enumerate() {
+            let max_rf_bytes = build_allocator
+                .query_limit()
+                .map_or(usize::MAX, |_| build_allocator.free_share(4));
             // O(distinct_symbols) fast path for single-key SYMBOL joins (zero row scan!).
             if is_single_join_key
                 && attached.filter.spec().is_single_key()
@@ -871,17 +876,22 @@ impl Merge {
                 let build_symbols = unsafe { Symbols::at(addr) }?;
                 // SAFETY: `build_symbols` is live for this build.
                 unsafe {
-                    attached.filter.populate_from_seen_symbols(
+                    attached.filter.populate_from_seen_symbols_with_budget(
                         self.rows,
                         has_null,
                         build_symbols.as_ref(),
                         seen_slice,
+                        max_rf_bytes,
                     )?;
                 }
                 continue;
             }
 
-            if attached.filter.begin_join_build(self.rows, known_range) == JoinBuildPlan::ScanRows {
+            if attached
+                .filter
+                .begin_join_build_with_budget(self.rows, known_range, max_rf_bytes)
+                == JoinBuildPlan::ScanRows
+            {
                 self.pending_filters.push(rf_idx)?;
             }
         }

@@ -66,10 +66,14 @@ public final class ColumnView {
     private int errorCount;
     // the records of the cells that hold an error, by physical row, see NativeExpressions#CELL_ERROR_SIZE
     private long errors;
-    private int identityStart;
+    // true when dataOwner holds aux/data for lease lifetime, while variable-length payload bytes live in a kernel arena
+    private boolean hasExternalPayload;
     private boolean hasRowArrayTypes;
+    private int identityStart;
     private int identityStep = 1;
     private long indexAddress;
+    // true when non-absent data buffers have no BufferOwner and stay valid only until the producer's next call
+    private boolean isTransient;
     private int layout;
     private @Nullable BufferOwner mappingOwner;
     private BatchView recordFields;
@@ -97,6 +101,8 @@ public final class ColumnView {
         errorCount = that.errorCount;
         errors = that.errors;
         isNativePage = that.isNativePage;
+        isTransient = that.isTransient;
+        hasExternalPayload = that.hasExternalPayload;
         hasRowArrayTypes = that.hasRowArrayTypes;
         layout = that.layout;
         recordFields = that.recordFields;
@@ -210,11 +216,33 @@ public final class ColumnView {
     }
 
     /**
+     * Whether this column points into unowned producer-local storage that is only valid until the producer's next call.
+     */
+    public boolean isTransient() {
+        return isTransient;
+    }
+
+    /**
+     * Marks a column whose {@code dataOwner} keeps its aux/data buffers alive for a lease, while variable-length
+     * payload bytes live in a producer kernel arena and cannot be retained across operators.
+     */
+    public void markExternalPayload() {
+        hasExternalPayload = true;
+    }
+
+    /**
+     * Marks an unowned column as backed by execution-scoped or static storage that outlives individual batches.
+     */
+    public void markLasting() {
+        isTransient = false;
+    }
+
+    /**
      * Returns a pin on the value buffers of a column that reads them in place, or null when the column maps its rows,
      * since the pin does not keep the mapping, or when the lifetime of the buffers cannot be extended.
      */
     public @Nullable QuietCloseable retainData() {
-        return indexAddress == 0 && dataOwner != null ? dataOwner.pin() : null;
+        return indexAddress == 0 && dataOwner != null && !hasExternalPayload ? dataOwner.pin() : null;
     }
 
     /**
@@ -222,7 +250,7 @@ public final class ColumnView {
      * pin the caller ends with {@link BufferOwner#unpin}, or null.
      */
     public @Nullable BufferOwner tryPinData() {
-        return indexAddress == 0 && dataOwner != null && dataOwner.tryPin() ? dataOwner : null;
+        return indexAddress == 0 && dataOwner != null && !hasExternalPayload && dataOwner.tryPin() ? dataOwner : null;
     }
 
     /**
@@ -314,6 +342,8 @@ public final class ColumnView {
         this.errorCount = 0;
         this.errors = 0;
         this.isNativePage = false;
+        this.isTransient = (dataAddress | auxAddress) != 0;
+        this.hasExternalPayload = false;
         this.hasRowArrayTypes = false;
         this.layout = layout;
         recordFields = null;
@@ -382,6 +412,7 @@ public final class ColumnView {
         // Rust copies the types of the values with their entries
         hasRowArrayTypes = layout == LAYOUT_ARRAY;
         dataOwner = owner;
+        isTransient = owner == null && (dataAddress | auxAddress) != 0;
         mapDescribed(address, mappingOwner);
         errors = Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_ERRORS_OFFSET);
         errorCount = (int) Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET);
@@ -574,13 +605,16 @@ public final class ColumnView {
     }
 
     public boolean canRetain() {
-        return errorCount == 0 && recordFields == null && (indexAddress == 0 || mappingOwner != null)
+        return errorCount == 0 && recordFields == null && !isTransient && !hasExternalPayload
+                && (indexAddress == 0 || mappingOwner != null)
                 && (dataOwner != null || (auxAddress | dataAddress) == 0);
     }
 
     void retain(BatchLease lease) {
         // a batch that outlives its call reads a mapping only through its owner: an operator's own list changes under it
         assert indexAddress == 0 || mappingOwner != null : "published mapping without an owner";
+        // a batch that outlives its call must not hold transient unowned buffers
+        assert !isTransient : "published transient column without an owner [layout=" + layout + ']';
         lease.retain(dataOwner);
         lease.retain(mappingOwner);
     }
@@ -639,6 +673,7 @@ public final class ColumnView {
 
     public void setDataOwner(@Nullable BufferOwner owner) {
         dataOwner = owner;
+        isTransient = owner == null && (dataAddress | auxAddress) != 0;
     }
 
     void setErrors(@Nullable CellErrors errors) {

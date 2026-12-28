@@ -537,6 +537,11 @@ final class JoinProbe implements BatchOperator {
         build.noteProbeSize(inputSize);
     }
 
+    @Override
+    public void noteBuildProbeBound(long inputBound) {
+        build.noteProbeRowBound(inputBound);
+    }
+
     /**
      * No row passes the step while {@code build}, that of a later step of the pipeline, is empty.
      */
@@ -614,6 +619,7 @@ final class JoinProbe implements BatchOperator {
         this.input = input;
         this.inputSize = inputSize;
         build.noteProbeSize(inputSize);
+        build.noteProbeRowBound(inputSize);
         circuitBreaker = executionContext.getCircuitBreaker();
         final JoinSpec spec = build.getSpec();
         spec.openSymbols(build, symbols);

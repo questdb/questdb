@@ -236,7 +236,19 @@ impl WordBloom {
     /// Sizes and zeroes this filter for `expected_distinct` keys, reusing its existing 64-byte
     /// aligned block if the size matches. On OOM or excess cardinality, frees any previous buffer,
     /// clears any thread-local allocator error, and returns `false`.
+    #[cfg(test)]
     pub fn prepare(&mut self, expected_distinct: usize, allocator: &QdbAllocator) -> bool {
+        self.prepare_with_budget(expected_distinct, allocator, usize::MAX)
+    }
+
+    /// Like [`Self::prepare`], but refuses allocations larger than `max_bytes` so optional runtime
+    /// filters never starve required join or sort buffers under a query memory limit.
+    pub fn prepare_with_budget(
+        &mut self,
+        expected_distinct: usize,
+        allocator: &QdbAllocator,
+        max_bytes: usize,
+    ) -> bool {
         self.active_words = 0;
         let Some(words) = Self::words_for_keys(expected_distinct) else {
             self.words.free();
@@ -252,6 +264,9 @@ impl WordBloom {
         // Release the old buffer first so it does not count against the query memory limit while
         // allocating the new one.
         self.words.free();
+        if needed_bytes > max_bytes {
+            return false;
+        }
         match Block::zeroed_aligned(needed_bytes, allocator) {
             Ok(block) => {
                 self.words = block;
@@ -469,9 +484,22 @@ impl ExactBitset {
 
     /// Allocates or reuses a zeroed bitset covering `[min, min.wrapping_add(span)]`, for a `span`
     /// that [`Self::is_dense`]. OOM-safe: returns `false` and clears allocator error.
+    #[cfg(test)]
     pub fn prepare(&mut self, min: u64, span: u64) -> bool {
+        self.prepare_with_budget(min, span, usize::MAX)
+    }
+
+    /// Like `prepare`, but refuses growth beyond `max_bytes` so optional runtime filters never
+    /// starve required join or sort buffers under a query memory limit.
+    pub fn prepare_with_budget(&mut self, min: u64, span: u64, max_bytes: usize) -> bool {
         debug_assert!(span < MAX_BLOOM_BYTES as u64 * 8);
         let word_count = (span as usize + 1).div_ceil(64);
+        let needed_bytes = word_count * size_of::<u64>();
+        let current_bytes = self.words.capacity() * size_of::<u64>();
+        if needed_bytes > current_bytes && needed_bytes - current_bytes > max_bytes {
+            self.clear_and_free();
+            return false;
+        }
         self.words.clear();
         if self.words.resize(word_count, 0).is_err() {
             let _ = take_last_alloc_error();

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.batch.expr.NativeRun;
 import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.batch.scan.TableScan;
@@ -326,10 +327,12 @@ public final class BatchPipeline extends StageChain implements BatchSource {
             final int stage;
             BatchView input;
             boolean isResumed = false;
+            NativeRun resumedRun = null;
             if (resumableStages.notEmpty()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 stage = resumableStages.pop();
                 input = pendingInputs.popLast();
+                resumedRun = pendingRuns.popLast();
                 isResumed = true;
             } else if (finishStage >= 0) {
                 clearDrain();
@@ -365,7 +368,7 @@ public final class BatchPipeline extends StageChain implements BatchSource {
                 }
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             }
-            input = runOrDrain(stage, input, outputs, stageCount, isResumed);
+            input = runOrDrain(stage, input, outputs, stageCount, isResumed, resumedRun);
             if (input != DRAIN_STARTED && deliverOutput(sink, input, stageCount) && stopAfterBatch) {
                 return true;
             }

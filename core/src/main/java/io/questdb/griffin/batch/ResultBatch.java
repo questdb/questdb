@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.DelegatingRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.QueryPendingException;
@@ -491,5 +492,13 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         @Nullable TableScan getProjectionScan();
 
         @Nullable Output getResultOutput();
+
+        /**
+         * Returns the runtime scan direction of this cursor's execution, or
+         * {@link RecordCursorFactory#SCAN_DIRECTION_OTHER} when unknown.
+         */
+        default int getScanDirection() {
+            return RecordCursorFactory.SCAN_DIRECTION_OTHER;
+        }
     }
 }

@@ -42,6 +42,15 @@ public final class NativeRuntimeFilters {
     public static final int STATE_MINMAX_ONLY = 3;
     public static final int STATE_BYPASSED = 4;
 
+    // Bypass reason codes written to RfStatsDesc.bypass_reason
+    public static final int BYPASS_REASON_NONE = 0;
+    public static final int BYPASS_REASON_CARDINALITY = 1;
+    public static final int BYPASS_REASON_COST = 2;
+
+    // Bit flags for qdb_rf_set_build_hints
+    public static final int BUILD_HINT_UNFILTERED = 1;
+    public static final int BUILD_HINT_HAS_PRUNING = 1 << 1;
+
     // MinMaxKind integer codes
     public static final int MINMAX_KIND_NONE = 0;
     public static final int MINMAX_KIND_SIGNED64 = 1;
@@ -77,6 +86,7 @@ public final class NativeRuntimeFilters {
     public static final int STATS_BLOOM_BYTES_OFFSET = 32;
     public static final int STATS_BITSET_BYTES_OFFSET = 40;
     public static final int STATS_HAS_NON_NULL_OFFSET = 48;
+    public static final int STATS_BYPASS_REASON_OFFSET = 52;
 
     // RfMinMaxDesc layout (216 bytes)
     public static final int MINMAX_KIND_OFFSET = 0;
@@ -124,6 +134,9 @@ public final class NativeRuntimeFilters {
     );
     private static final MethodHandle RENEW_PROBE_SCRATCH = NativeCalls.bind(
             "qdb_rf_renew_probe_scratch", JAVA_LONG, JAVA_LONG, JAVA_LONG
+    );
+    private static final MethodHandle SET_BUILD_HINTS = NativeCalls.bindGetter(
+            "qdb_rf_set_build_hints", JAVA_LONG, JAVA_LONG, JAVA_INT
     );
     private static final MethodHandle SET_BYPASSED = NativeCalls.bindGetter(
             "qdb_rf_set_bypassed", JAVA_LONG
@@ -240,6 +253,14 @@ public final class NativeRuntimeFilters {
     public static void renewProbeScratch(long scratch, long excess) {
         try {
             NativeCalls.check((long) RENEW_PROBE_SCRATCH.invokeExact(scratch, excess));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void setBuildHints(long rf, long probeRowBound, int flags) {
+        try {
+            NativeCalls.check((long) SET_BUILD_HINTS.invokeExact(rf, probeRowBound, flags));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

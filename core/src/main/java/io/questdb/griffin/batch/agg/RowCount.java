@@ -144,6 +144,7 @@ final class RowCount implements BatchOperator {
             for (int i = 0; i < columnCount; i++) {
                 final ColumnView column = output.getColumn(i);
                 column.of(ColumnView.LAYOUT_FIXED, address, Long.BYTES, 0, 0, null);
+                column.markLasting();
                 column.mapIdentity(0);
             }
             output.clearRowIds();

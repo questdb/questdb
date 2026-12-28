@@ -1693,6 +1693,19 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         }
 
         @Override
+        public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+            if (left != null) {
+                left.getPipeline().resetStages();
+                failure = left.releaseCopied(failure);
+            }
+            if (right != null) {
+                right.getPipeline().resetStages();
+                failure = right.releaseCopied(failure);
+            }
+            return failure;
+        }
+
+        @Override
         public SymbolTable newSymbolTable(int columnIndex) {
             return driver.newSymbolTable(columnIndex);
         }

@@ -1418,6 +1418,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             // Repeated sparse keys keep the hash table tiny while Bloom sizing uses build_rows (180_000), creating a
             // wide deterministic budget window where JoinBuild succeeds and composite RF Bloom OOMs to "bypassed: oom"!
             // One Bloom takes several times what the join does beside its rows.
+            // Keep probe larger than build and filter build so the post-build cost check lets the Bloom attempt allocation.
             engine.execute(
                     """
                             CREATE TABLE rf_oom_bigprobe AS (
@@ -1426,7 +1427,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                                     ((x % 200) * 1_000_033)::INT k2,
                                     ((x % 200) * 1_000_037)::INT k3,
                                     ((x % 200) * 1_000_039)::INT k4
-                                FROM long_sequence(110_000)
+                                FROM long_sequence(220_000)
                             )""",
                     context
             );
@@ -1444,7 +1445,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             );
             final String bigBloomSql = "SELECT /*+ leading(f d) runtime_filter */ count()"
                     + " FROM rf_oom_bigprobe f"
-                    + " JOIN rf_oom_bigdim d ON f.k1 = d.k1 AND f.k2 = d.k2 AND f.k3 = d.k3 AND f.k4 = d.k4";
+                    + " JOIN (SELECT k1, k2, k3, k4 FROM rf_oom_bigdim WHERE k1 >= 0) d"
+                    + " ON f.k1 = d.k1 AND f.k2 = d.k2 AND f.k3 = d.k3 AND f.k4 = d.k4";
             final String bigNoRfSql = stripRfHint(bigBloomSql);
             final String bigExpected = rows(bigNoRfSql, QueryEngine.LEGACY, compiler, context);
 

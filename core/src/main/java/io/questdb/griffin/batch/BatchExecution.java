@@ -641,6 +641,12 @@ public final class BatchExecution implements QuietCloseable {
         }
 
         @Override
+        public int getScanDirection() {
+            resumeOpenInPlace();
+            return pipeline.getScanDirection();
+        }
+
+        @Override
         public SymbolTable getSymbolTable(int columnIndex) {
             resumeOpenInPlace();
             return output.getSymbolTable(columnIndex);

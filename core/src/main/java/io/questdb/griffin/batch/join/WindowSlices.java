@@ -102,6 +102,7 @@ final class WindowSlices implements WindowSlave {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             }
             isBegun = false;
+            CairoException.rethrowCleanupFailure(rows.releaseCopied(null));
             return NativeWindowJoins.sliceReady(driver);
         } finally {
             rows.exitStep();

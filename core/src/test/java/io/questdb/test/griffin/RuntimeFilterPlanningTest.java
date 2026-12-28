@@ -922,14 +922,20 @@ public class RuntimeFilterPlanningTest extends AbstractBatchPlanTest {
                 );
             }
 
-            // 5. Indexed SYMBOL scan: LEAF_SCAN with canPruneRowGroups = false, canLateFilter = false
+            // 5. Indexed SYMBOL scan: skip dead non-timestamp filter, keep partition-pruning designated timestamp filter
             inspectCatalog(
                     "SELECT /*+ leading(f d) runtime_filter */ f.id, d.name FROM idx_fact f JOIN dim d ON f.k = d.k WHERE f.sym = 's1' ORDER BY 1, 2",
+                    true,
+                    catalog -> Assert.assertEquals(0, catalog.getFilterCount())
+            );
+            inspectCatalog(
+                    "SELECT /*+ leading(f d) runtime_filter */ f.id, d.id FROM idx_fact f JOIN dim_types d ON f.ts = d.ts WHERE f.sym = 's1' ORDER BY 1, 2",
                     true,
                     catalog -> {
                         Assert.assertEquals(1, catalog.getFilterCount());
                         final ConsumerTarget target = catalog.getFilter(0).getTarget(0);
                         Assert.assertEquals(Placement.LEAF_SCAN, target.getPlacement());
+                        Assert.assertTrue(target.canPrunePartitions());
                         Assert.assertFalse(target.canPruneRowGroups());
                         Assert.assertFalse(target.canLateFilter());
                     }

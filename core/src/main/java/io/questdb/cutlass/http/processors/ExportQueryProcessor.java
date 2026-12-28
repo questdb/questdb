@@ -310,13 +310,13 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         state.pageFrameCursor.setScanProfile(ReaderScanProfile.SEQUENTIAL_EVICT);
                         state.materializer.setUpPageFrameBacked(vf, state.pageFrameCursor, sqlExecutionContext);
                     } else if (isParquet && state.parquetExportMode == ParquetExportMode.BATCH_COLUMNS) {
-                        state.descending = state.recordCursorFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD;
+                        state.descending = BatchRecordCursorFactory.getScanDirection(state.recordCursorFactory, state.cursor) == SCAN_DIRECTION_BACKWARD;
                         final BatchRecordCursorFactory factory = (BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(state.recordCursorFactory);
                         state.materializer.setUpBatch(factory, state.cursor, ResultBatch.ofNetworkCursor(state.cursor), sqlExecutionContext.getMemoryTracker());
                     } else if (isParquet && state.parquetExportMode == ParquetExportMode.CURSOR_BASED) {
                         // The cursor writer marks the designated timestamp in the order of the plan it streams, which
                         // can be a recompiled one.
-                        state.descending = state.recordCursorFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD;
+                        state.descending = BatchRecordCursorFactory.getScanDirection(state.recordCursorFactory, state.cursor) == SCAN_DIRECTION_BACKWARD;
                         RecordCursorFactory unwrapped = ParquetExportMode.unwrapFactory(state.recordCursorFactory);
                         if (unwrapped instanceof VirtualRecordCursorFactory vf) {
                             state.materializer.setUpCursorBacked(vf, state.cursor);

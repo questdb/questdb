@@ -224,70 +224,106 @@ public final class ParquetFilterState implements QuietCloseable {
         filterBufEnd = -1;
         dynamicStaticConditionCount = 0;
         dynamicStaticEntryCount = 0;
-        final boolean hasDynamic = dynamicConditions != null && dynamicConditions.size() > 0;
-        final ObjList<PushdownFilterCondition> activeConditions;
+        boolean hasDynamic = dynamicConditions != null && dynamicConditions.size() > 0;
+        ObjList<PushdownFilterCondition> activeConditions;
         if (hasDynamic) {
             dynamicStaticConditionCount = staticConditions != null ? staticConditions.size() : 0;
             activeConditions = dynamicStaticConditionCount > 0 ? combinedConditions : dynamicConditions;
-            if (dynamicSingleFilterScratch != null) {
-                dynamicSingleFilterScratch.setMemoryTracker(tracker);
-                dynamicSingleFilterScratch.reopen();
+            try {
+                if (dynamicSingleFilterScratch != null) {
+                    dynamicSingleFilterScratch.setMemoryTracker(tracker);
+                    dynamicSingleFilterScratch.reopen();
+                }
+                if (activeConditions != null && activeConditions.size() > 0) {
+                    ensureFilterBuffers(activeConditions.size());
+                    if (ParquetRowGroupFilter.prepareFilterList(metadata, activeConditions, filterList, filterValues,
+                            true, dynamicConditionIndexes)) {
+                        filterBufEnd = filterValues.getAddress() + filterValues.getAppendOffset();
+                        if (dynamicConditionIndexes != null && dynamicStaticConditionCount > 0) {
+                            for (int idx = 0, n = dynamicConditionIndexes.size(); idx < n; idx++) {
+                                if (dynamicConditionIndexes.getQuick(idx) < dynamicStaticConditionCount) {
+                                    dynamicStaticEntryCount++;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (CairoException e) {
+                if (!e.isOutOfMemory()) {
+                    throw e;
+                }
+                // Dynamic RF pushdown is optional: drop it on OOM and fall back to static conditions only.
+                dropDynamicConditionsOnOom();
+                hasDynamic = false;
+                filterBufEnd = -1;
+                dynamicStaticConditionCount = 0;
+                dynamicStaticEntryCount = 0;
+                activeConditions = staticConditions;
+                if (activeConditions != null && activeConditions.size() > 0) {
+                    ensureFilterBuffers(activeConditions.size());
+                    if (ParquetRowGroupFilter.prepareFilterList(metadata, activeConditions, filterList, filterValues,
+                            true, null)) {
+                        filterBufEnd = filterValues.getAddress() + filterValues.getAppendOffset();
+                        dynamicStaticEntryCount = (int) (filterList.size() / ParquetRowGroupFilter.LONGS_PER_FILTER);
+                    }
+                }
             }
         } else {
             activeConditions = staticConditions;
-        }
-        if (activeConditions != null && activeConditions.size() > 0) {
-            ensureFilterBuffers(activeConditions.size());
-            if (ParquetRowGroupFilter.prepareFilterList(metadata, activeConditions, filterList, filterValues,
-                    true, hasDynamic ? dynamicConditionIndexes : null)) {
-                filterBufEnd = filterValues.getAddress() + filterValues.getAppendOffset();
-                if (hasDynamic && dynamicConditionIndexes != null && dynamicStaticConditionCount > 0) {
-                    for (int idx = 0, n = dynamicConditionIndexes.size(); idx < n; idx++) {
-                        if (dynamicConditionIndexes.getQuick(idx) < dynamicStaticConditionCount) {
-                            dynamicStaticEntryCount++;
-                        } else {
-                            break;
-                        }
-                    }
-                } else if (!hasDynamic) {
+            if (activeConditions != null && activeConditions.size() > 0) {
+                ensureFilterBuffers(activeConditions.size());
+                if (ParquetRowGroupFilter.prepareFilterList(metadata, activeConditions, filterList, filterValues,
+                        true, null)) {
+                    filterBufEnd = filterValues.getAddress() + filterValues.getAppendOffset();
                     dynamicStaticEntryCount = (int) (filterList.size() / ParquetRowGroupFilter.LONGS_PER_FILTER);
                 }
             }
         }
         if (rfPageWriterIndexes != null && rfPageWriterIndexes.size() > 0 && rfPageColumnTypes != null && rfPageHandles != null) {
             assert rfPageFilters != null && rfPageStatsBuf != null && rfPageSourceIndexes != null;
-            reopenTracked(rfPageFilters);
-            rfPageFilters.clear();
-            reopenTracked(rfPageStatsBuf);
-            rfPageSourceIndexes.clear();
-            final boolean hasStubs = isBuildingRfStubs && rfPageFilterStubs != null;
-            if (hasStubs) {
-                reopenTracked(rfPageFilterStubs);
-                rfPageFilterStubs.clear();
-                if (filterBufEnd != -1 && dynamicStaticEntryCount > 0) {
-                    final long staticLongs = (long) dynamicStaticEntryCount * ParquetRowGroupFilter.LONGS_PER_FILTER;
-                    for (long k = 0; k < staticLongs; k++) {
-                        rfPageFilterStubs.add(filterList.get(k));
+            try {
+                reopenTracked(rfPageFilters);
+                rfPageFilters.clear();
+                reopenTracked(rfPageStatsBuf);
+                rfPageStatsBuf.clear();
+                rfPageStatsBuf.ensureCapacity(2L * rfPageWriterIndexes.size());
+                rfPageSourceIndexes.clear();
+                final boolean hasStubs = isBuildingRfStubs && rfPageFilterStubs != null;
+                if (hasStubs) {
+                    reopenTracked(rfPageFilterStubs);
+                    rfPageFilterStubs.clear();
+                    if (filterBufEnd != -1 && dynamicStaticEntryCount > 0) {
+                        final long staticLongs = (long) dynamicStaticEntryCount * ParquetRowGroupFilter.LONGS_PER_FILTER;
+                        for (long k = 0; k < staticLongs; k++) {
+                            rfPageFilterStubs.add(filterList.get(k));
+                        }
                     }
                 }
-            }
-            for (int idx = 0, n = rfPageWriterIndexes.size(); idx < n; idx++) {
-                final int parquetColIdx = metadata.getColumnIndexById(rfPageWriterIndexes.getQuick(idx));
-                if (parquetColIdx < 0) {
-                    continue;
+                for (int idx = 0, n = rfPageWriterIndexes.size(); idx < n; idx++) {
+                    final int parquetColIdx = metadata.getColumnIndexById(rfPageWriterIndexes.getQuick(idx));
+                    if (parquetColIdx < 0) {
+                        continue;
+                    }
+                    final int colType = rfPageColumnTypes.getQuick(idx);
+                    if (metadata.getColumnType(parquetColIdx) != colType) {
+                        continue;
+                    }
+                    rfPageFilters.add((parquetColIdx & 0xFFFF_FFFFL) | ((long) colType << 32));
+                    rfPageFilters.add(rfPageHandles.getQuick(idx));
+                    rfPageSourceIndexes.add(idx);
+                    if (hasStubs) {
+                        rfPageFilterStubs.add(parquetColIdx & 0xFFFF_FFFFL);
+                        rfPageFilterStubs.add(0);
+                        rfPageFilterStubs.add(colType);
+                    }
                 }
-                final int colType = rfPageColumnTypes.getQuick(idx);
-                if (metadata.getColumnType(parquetColIdx) != colType) {
-                    continue;
+            } catch (CairoException e) {
+                if (!e.isOutOfMemory()) {
+                    throw e;
                 }
-                rfPageFilters.add((parquetColIdx & 0xFFFF_FFFFL) | ((long) colType << 32));
-                rfPageFilters.add(rfPageHandles.getQuick(idx));
-                rfPageSourceIndexes.add(idx);
-                if (hasStubs) {
-                    rfPageFilterStubs.add(parquetColIdx & 0xFFFF_FFFFL);
-                    rfPageFilterStubs.add(0);
-                    rfPageFilterStubs.add(colType);
-                }
+                dropDynamicPageFiltersOnOom();
             }
         } else {
             clearRfPageBuffers();
@@ -640,6 +676,24 @@ public final class ParquetFilterState implements QuietCloseable {
         rfPageHandles = null;
         rfPageStatsListener = null;
         clearRfPageBuffers();
+    }
+
+    private void dropDynamicConditionsOnOom() {
+        dynamicConditions = null;
+        dynamicRowGroupListener = null;
+        if (combinedConditions != null) {
+            combinedConditions.clear();
+        }
+        Misc.free(dynamicSingleFilterScratch);
+        Misc.free(filterList);
+        Misc.free(filterValues);
+    }
+
+    private void dropDynamicPageFiltersOnOom() {
+        Misc.free(rfPageFilters);
+        Misc.free(rfPageFilterStubs);
+        Misc.free(rfPageStatsBuf);
+        clearRfPageInputs();
     }
 
     private void ensureFilterBuffers(int conditionCount) {

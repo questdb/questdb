@@ -72,15 +72,19 @@ import java.util.function.LongConsumer;
  *   <li>Fused native execution inside {@link NativeRun} ({@code Step::DynamicFilter}) on native {@code mmap} scans and
  *       Level 4 pipelines.</li>
  *   <li>Zero-copy {@code BYPASSED} pass-through, {@code EMPTY} short-circuit, and adaptive selectivity bypass with
- *       exponential backoff ({@code 1, 2, 4, ..., 64} batches when pass rate exceeds 90% after sampling 16 batches or
- *       32,768 rows).</li>
+ *       exponential backoff ({@code 1, 2, 4, ..., 64} batches when pass rate exceeds 50% after sampling 16 batches or
+ *       32,768 rows, with periodic re-probing while active).</li>
  * </ul>
  */
 final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     private static final int ADAPTIVE_ACTIVE = 1;
     private static final int ADAPTIVE_RESTING = 2;
     private static final int ADAPTIVE_SAMPLING = 0;
+    private static final int DEFAULT_ACTIVE_REPROBE_BATCHES = 64;
+    private static final long DEFAULT_ACTIVE_REPROBE_ROWS = 131_072L;
     private static final int DEFAULT_MAX_REST_BATCHES = 64;
+    private static final int DEFAULT_REPROBE_SAMPLE_BATCHES = 4;
+    private static final long DEFAULT_REPROBE_SAMPLE_ROWS = 8_192L;
     private static final int DEFAULT_SAMPLE_BATCHES = 16;
     private static final long DEFAULT_SAMPLE_ROWS = 32_768L;
 
@@ -103,6 +107,8 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
     private final IntList uniqueKeyColumns;
     private final IntList uniqueKeyTypes;
 
+    private int activeBatchesRemaining;
+    private long activeRowsRemaining;
     private long adaptiveBypassedBatches;
     private @Nullable LongConsumer adaptiveBypassObserver;
     private int adaptiveState;
@@ -115,6 +121,8 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
     private boolean isAnalyzed;
     private boolean isDictionaryFilterDeclined;
     private boolean isFiltersResolved;
+    private boolean isPerRowProbeDisabled;
+    private boolean isReprobing;
     private @Nullable LateFilterRows lateRows;
     private int restRemaining;
     private int sampleBatchThreshold;
@@ -221,6 +229,7 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
         this.isFiltersResolved = false;
         this.hasActiveFilters = false;
         this.hasEmptyFilter = false;
+        this.isPerRowProbeDisabled = false;
         this.activeBindingIndices.clear();
         for (int i = 0, n = localTested.length; i < n; i++) {
             localTested[i] = 0;
@@ -236,6 +245,9 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
         this.sampleBatchThreshold = hookBatches > 0 ? hookBatches : DEFAULT_SAMPLE_BATCHES;
         this.sampleRowThreshold = hookRows > 0 ? hookRows : DEFAULT_SAMPLE_ROWS;
         this.adaptiveState = isAdaptiveBypassDisabled ? ADAPTIVE_ACTIVE : ADAPTIVE_SAMPLING;
+        this.activeBatchesRemaining = DEFAULT_ACTIVE_REPROBE_BATCHES;
+        this.activeRowsRemaining = DEFAULT_ACTIVE_REPROBE_ROWS;
+        this.isReprobing = false;
         this.sampledBatches = 0;
         this.sampledTested = 0;
         this.sampledKept = 0;
@@ -341,6 +353,27 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
             return Progress.NEED_INPUT;
         }
 
+        if (isPerRowProbeDisabled) {
+            if (isDictTested && dictionaries.isRangeWithDroppedRows()) {
+                final int kept = dictionaries.collectKeptBatchRows(rowCount, outputSelection);
+                if (isAnalyzed) {
+                    recordDictProvenRowStats(rowCount, kept);
+                }
+                if (lateRows != null && lateRows.collect(input, outputSelection, false)) {
+                    return emit(output);
+                }
+                if (kept == 0) {
+                    output.setRowCount(0);
+                } else if (kept == rowCount) {
+                    output.slice(input, 0, rowCount);
+                } else {
+                    BatchView.select(input, outputSelection, output, mappingKeys);
+                }
+                return Progress.NEED_INPUT;
+            }
+            return passThroughAll(input, output, rowCount);
+        }
+
         // Check adaptive selectivity bypass rest period (skipping only remaining non-dictionary-proven probes).
         if (adaptiveState == ADAPTIVE_RESTING) {
             if (restRemaining > 0) {
@@ -365,11 +398,14 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
                 }
                 return passThroughAll(input, output, rowCount);
             }
-            // Rest finished: re-enter sampling for one probe window.
-            adaptiveState = ADAPTIVE_SAMPLING;
-            sampledBatches = 0;
-            sampledTested = 0;
-            sampledKept = 0;
+            // Rest finished: re-enter sampling for a short probe window.
+            enterReprobe();
+        } else if (adaptiveState == ADAPTIVE_ACTIVE && !isAdaptiveBypassDisabled) {
+            activeBatchesRemaining--;
+            activeRowsRemaining -= rowCount;
+            if (activeBatchesRemaining <= 0 || activeRowsRemaining <= 0) {
+                enterReprobe();
+            }
         }
 
         // Count how many active filters still need per-row probing (skipping those proven by RLE dictionary).
@@ -380,69 +416,110 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
                 remainingProbes++;
             }
         }
-        final long scratchPtr = probeScratch.open(executionContext);
-        final long colDescsAddr = describeKeyColumns(input);
 
-        DirectIntList inSel = null;
-        int inSelCount = -1;
         int kept = rowCount;
-        if (isDictTested && dictionaries.isRangeWithDroppedRows()) {
-            final DirectIntList initialTarget = (remainingProbes & 1) == 0 ? outputSelection : scratchSelection;
-            kept = dictionaries.collectKeptBatchRows(rowCount, initialTarget);
-            if (isAnalyzed) {
-                recordDictProvenRowStats(rowCount, kept);
+        boolean hasDictRowStats = false;
+        boolean isDictEliminated = false;
+        boolean isProbeOom = false;
+        try {
+            final long scratchPtr = probeScratch.open(executionContext);
+            final long colDescsAddr = describeKeyColumns(input);
+
+            DirectIntList inSel = null;
+            int inSelCount = -1;
+            if (isDictTested && dictionaries.isRangeWithDroppedRows()) {
+                final DirectIntList initialTarget = (remainingProbes & 1) == 0 ? outputSelection : scratchSelection;
+                kept = dictionaries.collectKeptBatchRows(rowCount, initialTarget);
+                if (isAnalyzed) {
+                    recordDictProvenRowStats(rowCount, kept);
+                    hasDictRowStats = true;
+                }
+                if (kept == 0) {
+                    outputSelection.clear();
+                    isDictEliminated = true;
+                } else {
+                    inSel = initialTarget;
+                    inSelCount = kept;
+                }
             }
-            if (kept == 0) {
-                outputSelection.clear();
+
+            if (kept > 0) {
+                // Alternate destination buffers so the final active filter writes directly into outputSelection (zero memcpy).
+                boolean isWritingToOutput = (remainingProbes & 1) == 1;
+                for (int a = 0; a < activeCount; a++) {
+                    final int bindingIdx = activeBindingIndices.getQuick(a);
+                    if (isDictTested && dictionaries.isRfBindingProven(bindingIdx)) {
+                        continue;
+                    }
+                    final RuntimeFilter rf = filters.getQuick(bindingIdx);
+                    final IntList compactKeys = bindingCompactKeyCols.getQuick(bindingIdx);
+                    final long keyColsAddr = writeKeyIndices(colDescsAddr, compactKeys);
+                    final DirectIntList targetSel = isWritingToOutput ? outputSelection : scratchSelection;
+                    targetSel.clear();
+                    targetSel.ensureCapacity(kept);
+                    final int testedHere = kept;
+                    kept = NativeRuntimeFilters.probe(
+                            rf.getNativeHandle(),
+                            colDescsAddr,
+                            uniqueKeyColumns.size(),
+                            keyColsAddr,
+                            compactKeys.size(),
+                            rowCount,
+                            inSel != null ? inSel.getAddress() : 0L,
+                            inSelCount,
+                            targetSel.getAddress(),
+                            (int) targetSel.getCapacity(),
+                            scratchPtr
+                    );
+                    targetSel.setPos(kept);
+                    if (isAnalyzed) {
+                        localTested[bindingIdx] += testedHere;
+                        localKept[bindingIdx] += kept;
+                    }
+                    if (kept == 0) {
+                        outputSelection.clear();
+                        break;
+                    }
+                    inSel = targetSel;
+                    inSelCount = kept;
+                    isWritingToOutput = !isWritingToOutput;
+                }
+            }
+        } catch (CairoException e) {
+            if (!e.isOutOfMemory()) {
+                throw e;
+            }
+            disablePerRowProbeForOom();
+            isProbeOom = true;
+        }
+
+        if (isProbeOom) {
+            if (isDictTested && dictionaries.isRangeWithDroppedRows()) {
+                kept = dictionaries.collectKeptBatchRows(rowCount, outputSelection);
+                if (isAnalyzed && !hasDictRowStats) {
+                    recordDictProvenRowStats(rowCount, kept);
+                }
                 if (lateRows != null && lateRows.collect(input, outputSelection, false)) {
                     return emit(output);
                 }
-                output.setRowCount(0);
+                if (kept == 0) {
+                    output.setRowCount(0);
+                } else if (kept == rowCount) {
+                    output.slice(input, 0, rowCount);
+                } else {
+                    BatchView.select(input, outputSelection, output, mappingKeys);
+                }
                 return Progress.NEED_INPUT;
             }
-            inSel = initialTarget;
-            inSelCount = kept;
+            return passThroughAll(input, output, rowCount);
         }
 
-        // Alternate destination buffers so the final active filter writes directly into outputSelection (zero memcpy).
-        boolean isWritingToOutput = (remainingProbes & 1) == 1;
-        for (int a = 0; a < activeCount; a++) {
-            final int bindingIdx = activeBindingIndices.getQuick(a);
-            if (isDictTested && dictionaries.isRfBindingProven(bindingIdx)) {
-                continue;
+        if (isDictEliminated) {
+            if (lateRows != null && lateRows.collect(input, outputSelection, false)) {
+                return emit(output);
             }
-            final RuntimeFilter rf = filters.getQuick(bindingIdx);
-            final IntList compactKeys = bindingCompactKeyCols.getQuick(bindingIdx);
-            final long keyColsAddr = writeKeyIndices(colDescsAddr, compactKeys);
-            final DirectIntList targetSel = isWritingToOutput ? outputSelection : scratchSelection;
-            targetSel.clear();
-            targetSel.ensureCapacity(kept);
-            final int testedHere = kept;
-            kept = NativeRuntimeFilters.probe(
-                    rf.getNativeHandle(),
-                    colDescsAddr,
-                    uniqueKeyColumns.size(),
-                    keyColsAddr,
-                    compactKeys.size(),
-                    rowCount,
-                    inSel != null ? inSel.getAddress() : 0L,
-                    inSelCount,
-                    targetSel.getAddress(),
-                    (int) targetSel.getCapacity(),
-                    scratchPtr
-            );
-            targetSel.setPos(kept);
-            if (isAnalyzed) {
-                localTested[bindingIdx] += testedHere;
-                localKept[bindingIdx] += kept;
-            }
-            if (kept == 0) {
-                outputSelection.clear();
-                break;
-            }
-            inSel = targetSel;
-            inSelCount = kept;
-            isWritingToOutput = !isWritingToOutput;
+            output.setRowCount(0);
+            return Progress.NEED_INPUT;
         }
 
         // Update adaptive selectivity controller during sampling.
@@ -450,23 +527,34 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
             sampledBatches++;
             sampledTested += rowCount;
             sampledKept += kept;
-            if (sampledBatches >= sampleBatchThreshold || sampledTested >= sampleRowThreshold) {
-                // Drop rate < 10% (kept / tested > 0.90) -> enter exponential backoff rest.
-                if (sampledKept * 10L > sampledTested * 9L) {
+            final int batchLimit = isReprobing
+                    ? Math.min(sampleBatchThreshold, DEFAULT_REPROBE_SAMPLE_BATCHES)
+                    : sampleBatchThreshold;
+            final long rowLimit = isReprobing
+                    ? Math.min(sampleRowThreshold, DEFAULT_REPROBE_SAMPLE_ROWS)
+                    : sampleRowThreshold;
+            if (sampledBatches >= batchLimit || sampledTested >= rowLimit) {
+                // Pass rate > 50% (kept / tested > 0.50) -> enter exponential backoff rest.
+                if (sampledKept * 2L > sampledTested) {
                     adaptiveState = ADAPTIVE_RESTING;
                     restRemaining = currentRestLimit;
                     currentRestLimit = Math.min(currentRestLimit << 1, DEFAULT_MAX_REST_BATCHES);
                 } else {
                     adaptiveState = ADAPTIVE_ACTIVE;
+                    activeBatchesRemaining = DEFAULT_ACTIVE_REPROBE_BATCHES;
+                    activeRowsRemaining = DEFAULT_ACTIVE_REPROBE_ROWS;
                     currentRestLimit = 1;
                 }
+                isReprobing = false;
             }
         }
 
         if (lateRows != null && lateRows.collect(input, outputSelection, false)) {
             return emit(output);
         }
-        if (kept == rowCount) {
+        if (kept == 0) {
+            output.setRowCount(0);
+        } else if (kept == rowCount) {
             output.slice(input, 0, rowCount);
         } else {
             BatchView.select(input, outputSelection, output, mappingKeys);
@@ -518,6 +606,9 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
 
     @Override
     public boolean isApart() {
+        if (!hasActiveFilters || isPerRowProbeDisabled) {
+            return true;
+        }
         return isAnalyzed
                 || adaptiveState != ADAPTIVE_ACTIVE
                 || (lateRows != null && lateRows.isKept())
@@ -525,11 +616,22 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
     }
 
     @Override
+    public void noteFusedRows(int rowCount) {
+        if (adaptiveState == ADAPTIVE_ACTIVE && !isAdaptiveBypassDisabled) {
+            activeBatchesRemaining--;
+            activeRowsRemaining -= rowCount;
+            if (activeBatchesRemaining <= 0 || activeRowsRemaining <= 0) {
+                enterReprobe();
+            }
+        }
+    }
+
+    @Override
     public boolean isNative() {
         if (!isFiltersResolved) {
             resolveFilters();
         }
-        if (hasEmptyFilter || !hasActiveFilters) {
+        if (hasEmptyFilter || !hasActiveFilters || isPerRowProbeDisabled) {
             return false;
         }
         for (int i = 0, n = activeBindingIndices.size(); i < n; i++) {
@@ -556,15 +658,35 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
             disableLateFilter();
             return true;
         }
-        if (configuredLateRows != null && input instanceof MorselReader reader) {
-            lateRows = configuredLateRows;
-            reader.openLateFilter(lateRows, tracker);
-        }
-        if (configuredDictionaries != null && input instanceof MorselReader reader
-                && !isDictionaryFilterDeclined && hasActiveSingleKeyFilter()) {
-            dictionaries = configuredDictionaries;
-            dictionaries.open(tracker);
-            reader.openDictionaries(dictionaries);
+        if (input instanceof MorselReader reader) {
+            try {
+                if (configuredDictionaries != null && !isDictionaryFilterDeclined && hasActiveSingleKeyFilter()) {
+                    configuredDictionaries.open(tracker);
+                    dictionaries = configuredDictionaries;
+                    reader.openDictionaries(dictionaries);
+                }
+                if (configuredLateRows != null) {
+                    lateRows = configuredLateRows;
+                    reader.openLateFilter(lateRows, tracker);
+                }
+            } catch (CairoException e) {
+                if (e.isOutOfMemory()) {
+                    reader.openDictionaries(null);
+                    if (lateRows != null) {
+                        lateRows = Misc.free(lateRows);
+                    }
+                    reader.closeLateFilter();
+                    if (dictionaries != null) {
+                        dictionaries.release();
+                        dictionaries = null;
+                    }
+                    disablePerRowProbeForOom();
+                    hasActiveFilters = false;
+                    activeBindingIndices.clear();
+                    return true;
+                }
+                throw e;
+            }
         }
         return true;
     }
@@ -626,6 +748,7 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
         isFiltersResolved = false;
         hasActiveFilters = false;
         hasEmptyFilter = false;
+        isPerRowProbeDisabled = false;
         isAnalyzed = false;
         input = null;
         executionContext = null;
@@ -636,6 +759,14 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
     @Override
     public BatchTraits traits() {
         return traits;
+    }
+
+    private void disablePerRowProbeForOom() {
+        isPerRowProbeDisabled = true;
+        probeScratch.release();
+        descBlock.release();
+        scratchSelection.close();
+        NativeDictionary.releaseAll(keyDictionaries, null);
     }
 
     private long describeKeyColumns(BatchView batch) {
@@ -665,6 +796,14 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
     private Progress emit(BatchView output) {
         lateRows.emit(output);
         return lateRows.hasOutput() ? Progress.HAVE_MORE_OUTPUT : Progress.NEED_INPUT;
+    }
+
+    private void enterReprobe() {
+        adaptiveState = ADAPTIVE_SAMPLING;
+        isReprobing = true;
+        sampledBatches = 0;
+        sampledTested = 0;
+        sampledKept = 0;
     }
 
     private Progress passThroughAll(BatchView input, BatchView output, int rowCount) {

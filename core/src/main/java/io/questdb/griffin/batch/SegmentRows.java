@@ -461,10 +461,17 @@ public final class SegmentRows implements QuietCloseable {
 
     private void noteProbeSizes() {
         long probeSize = input.reportedSize();
-        for (int i = 0, n = firstStages.size(); i < n && probeSize >= 0; i++) {
+        long probeBound = input.rowBound();
+        for (int i = 0, n = firstStages.size(); i < n && (probeSize >= 0 || probeBound >= 0); i++) {
             final BatchOperator stage = firstStages.getQuick(i);
-            stage.noteBuildProbeSize(probeSize);
-            probeSize = stage.reportedSize(probeSize);
+            if (probeSize >= 0) {
+                stage.noteBuildProbeSize(probeSize);
+                probeSize = stage.reportedSize(probeSize);
+            }
+            if (probeBound >= 0) {
+                stage.noteBuildProbeBound(probeBound);
+                probeBound = stage.rowBound(probeBound);
+            }
         }
     }
 

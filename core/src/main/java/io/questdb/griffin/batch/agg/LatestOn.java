@@ -1001,6 +1001,7 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
                 for (int c = 0; c < colCount; c++) {
                     final ColumnView col = output.getColumn(c);
                     col.of(ColumnView.LAYOUT_FIXED, directAddrs[c], (long) directCount * colWidths[c], 0, 0, symbols.getQuick(c));
+                    col.markLasting();
                     col.mapIdentity(0);
                 }
                 output.setRowCount(directCount);
@@ -1053,8 +1054,10 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
                 final int index = copiedColumns.getQuick(i);
                 final int type = input.getColumnType(index);
                 final ColumnView column = output.getColumn(index);
-                column.ofDescriptor(NativeRowBatch.column(address, i),
-                        ColumnView.layoutOf(type, false) == ColumnView.LAYOUT_FIXED ? outputs.allocation : null, symbols.getQuick(index));
+                column.ofDescriptor(NativeRowBatch.column(address, i), outputs.allocation, symbols.getQuick(index));
+                if (ColumnView.layoutOf(type, false) != ColumnView.LAYOUT_FIXED) {
+                    column.markExternalPayload();
+                }
                 if (records != null) {
                     records.publish(index, column);
                 }

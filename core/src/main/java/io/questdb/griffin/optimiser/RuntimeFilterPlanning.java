@@ -1750,7 +1750,9 @@ final class RuntimeFilterPlanning implements Mutable {
             final boolean isRowGroupPrunable = context.isParquetRowGroupPruningEnabled() && isParquetRowGroupPrunableType(colType);
             addCandidate(scan, colId, colType, Placement.LEAF_SCAN, isPartitionPrunable, isRowGroupPrunable, true, isWidenedCast, minBound, maxBound);
         } else if (isIndexScan(scan)) {
-            addCandidate(scan, colId, colType, Placement.LEAF_SCAN, isPartitionPrunable, false, false, isWidenedCast, minBound, maxBound);
+            if (isPartitionPrunable) {
+                addCandidate(scan, colId, colType, Placement.LEAF_SCAN, true, false, false, isWidenedCast, minBound, maxBound);
+            }
         } else {
             addCandidate(scan, colId, colType, Placement.ABOVE_OPERATOR, false, false, false, isWidenedCast, minBound, maxBound);
         }

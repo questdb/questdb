@@ -25,6 +25,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.std.ObjList;
@@ -78,6 +79,8 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     // the claims of the execution that a driver held outside the lock
     private int heldClaimCount;
     private int inFlight;
+    // whether the recorded failure is a row-level error that may be forgotten when a LIMIT needs no rows from its morsel
+    private boolean isErrorForgettable;
     // whether the current phase waits until the morsels in flight, those of the phases before it, completed
     private boolean isPhaseBarred;
     private boolean isPhaseSolo;
@@ -92,6 +95,28 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     private int window;
     // upper bound on the next ordinal already accounted for by previously woken waiters
     private int wokenNext;
+
+    /**
+     * Returns whether {@code th} is a row-level error that a consumer (such as LIMIT) may forget when its morsel is
+     * unneeded. Wait failures, cancellations, out-of-memory errors, environment {@link CairoException} subclasses,
+     * fatal errors, kernel defects, and internal Java defects are never forgettable.
+     */
+    static boolean isForgettableFailure(Throwable th) {
+        if (!(th instanceof RuntimeException failure)
+                || !BatchOperator.isRowError(failure)
+                || DriverSegment.isDefect(failure)) {
+            return false;
+        }
+        if (failure instanceof CairoException ce) {
+            return !ce.isWaitFailure()
+                    && !ce.isCancellation()
+                    && ce.getClass() == CairoException.class;
+        }
+        return !(failure instanceof NullPointerException
+                || failure instanceof IllegalStateException
+                || failure instanceof IndexOutOfBoundsException
+                || failure instanceof ClassCastException);
+    }
 
     int claim(BatchDriver driver, int maxRows) {
         while (true) {
@@ -211,8 +236,9 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     void endInput(int ordinal) {
         synchronized (this) {
             end = Math.min(end, ordinal);
-            if (errorOrdinal >= ordinal) {
+            if (isErrorForgettable && errorOrdinal >= ordinal) {
                 error.clear();
+                isErrorForgettable = false;
             }
         }
         wakeWaiters(true);
@@ -234,11 +260,12 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
     boolean fail(int ordinal, Throwable th) {
         final boolean isNeeded;
         final boolean isExhausted;
+        final boolean isForgettable = isForgettableFailure(th);
         synchronized (this) {
-            isNeeded = needsMorsel(ordinal);
+            isNeeded = !isForgettable || needsMorsel(ordinal);
             if (isNeeded) {
-                recordFailure(ordinal, th);
-                end = ordinal + 1;
+                recordFailure(ordinal, th, isForgettable);
+                end = Math.min(end, ordinal + 1);
             }
             isExhausted = next >= end;
         }
@@ -261,6 +288,10 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
      */
     synchronized int getFailedMorsel() {
         return error.hasError() ? errorOrdinal : -1;
+    }
+
+    synchronized boolean isErrorForgettable() {
+        return isErrorForgettable;
     }
 
     /**
@@ -376,6 +407,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         soloDriver = null;
         next = consumed = inFlight = wokenNext = 0;
         end = errorOrdinal = Integer.MAX_VALUE;
+        isErrorForgettable = false;
         claimWaiters.clear();
         phaseWaiters.clear();
         windowWaiters.clear();
@@ -416,6 +448,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         pendingClaim = null;
         wokenNext = 0;
         end = Math.min(end, next);
+        isErrorForgettable = false;
         error.clear();
     }
 
@@ -428,6 +461,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         windowWaiters.clear();
         claimWaitersHead = phaseWaitersHead = windowWaitersHead = 0;
         end = Math.min(end, next);
+        isErrorForgettable = false;
         error.clear();
     }
 
@@ -492,7 +526,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
                         fastOutcome = onClaimed(driver.getPipeline());
                         fastWaiter = takeClaimWaiter();
                     } else if (fastFailure != null) {
-                        recordFailure(next, fastFailure);
+                        recordFailure(next, fastFailure, isForgettableFailure(fastFailure));
                         end = Math.min(end, next);
                         fastOutcome = EXHAUSTED;
                     } else {
@@ -543,13 +577,16 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         synchronized (this) {
             isClaiming = false;
             if (next >= end) {
+                if (failure != null && !isForgettableFailure(failure)) {
+                    recordFailure(next, failure, false);
+                }
                 ordinal = EXHAUSTED;
             } else if (more) {
                 ordinal = onClaimed(driver.getPipeline());
                 waiter = takeClaimWaiter();
             } else {
                 if (failure != null) {
-                    recordFailure(next, failure);
+                    recordFailure(next, failure, isForgettableFailure(failure));
                     end = Math.min(end, next);
                 } else {
                     leavePhase(nextPhase);
@@ -662,9 +699,17 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding {
         return next++;
     }
 
-    private void recordFailure(int ordinal, Throwable th) {
-        if (ordinal < errorOrdinal) {
+    private void recordFailure(int ordinal, Throwable th, boolean isForgettable) {
+        if (!isForgettable) {
+            if (!error.hasError() || isErrorForgettable || ordinal < errorOrdinal) {
+                errorOrdinal = ordinal;
+                isErrorForgettable = false;
+                error.clear();
+                error.setError(th);
+            }
+        } else if (ordinal < errorOrdinal && (!error.hasError() || isErrorForgettable)) {
             errorOrdinal = ordinal;
+            isErrorForgettable = true;
             error.clear();
             error.setError(th);
         }

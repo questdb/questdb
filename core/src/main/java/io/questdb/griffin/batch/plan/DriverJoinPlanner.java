@@ -57,6 +57,9 @@ import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -246,7 +249,18 @@ final class DriverJoinPlanner {
             if (rfBuildDetail != null && isConditionalRf) {
                 node.detail("dynamic filter build", rfBuildDetail);
             }
-            build = new PhysicalJoinBuild(built, sidesHandle, specs, step.getJoinType() == JoinKind.OUTER_CROSS, producedRfs, isExplainMasterBuilt);
+            final boolean isMasterBuildUnfiltered = position == 1 && isUnfilteredBuildPlan(steps.getQuick(0).getInput());
+            final boolean isSlaveBuildUnfiltered = isUnfilteredBuildPlan(step.getInput());
+            build = new PhysicalJoinBuild(
+                    built,
+                    sidesHandle,
+                    specs,
+                    step.getJoinType() == JoinKind.OUTER_CROSS,
+                    producedRfs,
+                    isExplainMasterBuilt,
+                    isMasterBuildUnfiltered,
+                    isSlaveBuildUnfiltered
+            );
             built = null;
             if (serialSides != null) {
                 if (isRederivedBuildSide) {
@@ -455,6 +469,35 @@ final class DriverJoinPlanner {
             }
             throw th;
         }
+    }
+
+    /**
+     * Returns whether {@code plan} is a raw unfiltered full table scan (ignoring projections and sorts).
+     * Large unfiltered builds skip Bloom construction because they contain all keys of the table and cannot reject
+     * foreign-key probe rows.
+     */
+    private static boolean isUnfilteredBuildPlan(LogicalPlan plan) {
+        LogicalPlan current = plan;
+        while (current != null) {
+            if (current instanceof ScanPlan scan) {
+                return scan.getResidual() == null
+                        && scan.getFrameResidual() == null
+                        && scan.getLimitLo() == null
+                        && scan.getLimitHi() == null
+                        && scan.getIntervalScan() == ScanPlan.IntervalScan.NONE
+                        && scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES;
+            }
+            if (current instanceof ProjectPlan project) {
+                current = project.getChild();
+                continue;
+            }
+            if (current instanceof SortPlan sort) {
+                current = sort.getChild();
+                continue;
+            }
+            return false;
+        }
+        return false;
     }
 
     /**

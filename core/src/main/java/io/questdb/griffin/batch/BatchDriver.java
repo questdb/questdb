@@ -1384,7 +1384,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 } catch (Throwable th) {
                     final int failed = ordinal;
                     dropMorsel(th);
-                    if (isDirect || local == null || local.needsMorsel(failed) || DriverSegment.isDefect(th)) {
+                    if (isDirect || local == null || !MorselScheduler.isForgettableFailure(th) || local.needsMorsel(failed)) {
                         throw th;
                     }
                     // the sink ended the input before the row that failed
