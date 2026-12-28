@@ -131,7 +131,7 @@ public class CairoTextWriter implements Closeable, Mutable {
 
     public void commit() {
         if (writer != null) {
-            writer.commit();
+            engine.commitFenced(writer);
         }
     }
 
@@ -267,7 +267,7 @@ public class CairoTextWriter implements Closeable, Mutable {
 
     private void checkUncommittedRowCount() {
         if (writer != null && maxUncommittedRows > 0 && writer.getUncommittedRowCount() >= maxUncommittedRows) {
-            writer.ic(o3MaxLag);
+            engine.icFenced(writer, o3MaxLag);
         }
     }
 
