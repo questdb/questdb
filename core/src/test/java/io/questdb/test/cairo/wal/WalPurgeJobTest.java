@@ -335,32 +335,31 @@ public class WalPurgeJobTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDroppedDeltaTablePurgesDespitePendingMarkers() throws Exception {
+    public void testDroppedDeltaTableRespectsPendingMarkers() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         assertMemoryLeak(() -> {
-            // 1a. Sequencer-only pending marker: dropped Delta table purges completely while regular WAL stays pinned.
-            // 1b. Segment-only pending marker (wal1/0/.pending/test.pending): dropped Delta table purges wal1 and dir
-            //     completely while regular WAL keeps wal1/0 and its directory pinned (exercises segmentHasPendingTasks).
+            // 1a. Sequencer-only pending marker: dropped Delta table stays pinned by walDirectoryPolicy just like regular WAL.
+            // 1b. Segment-only pending marker (wal1/0/.pending/test.pending): dropped Delta table stays pinned too.
             execute("CREATE TABLE wal_seq_pinned (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO wal_seq_pinned VALUES (1, '2024-01-01')");
-            execute("CREATE TABLE delta_seq_unpinned (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO delta_seq_unpinned VALUES (1, '2024-01-01')");
+            execute("CREATE TABLE delta_seq_pinned (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO delta_seq_pinned VALUES (1, '2024-01-01')");
             execute("CREATE TABLE wal_seg_pinned (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO wal_seg_pinned VALUES (1, '2024-01-01')");
-            execute("CREATE TABLE delta_seg_unpinned (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO delta_seg_unpinned VALUES (1, '2024-01-01')");
+            execute("CREATE TABLE delta_seg_pinned (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO delta_seg_pinned VALUES (1, '2024-01-01')");
             drainWalQueue();
             engine.releaseAllWalWriters();
 
             final TableToken walSeqToken = engine.verifyTableName("wal_seq_pinned");
-            final TableToken deltaSeqToken = engine.verifyTableName("delta_seq_unpinned");
+            final TableToken deltaSeqToken = engine.verifyTableName("delta_seq_pinned");
             final TableToken walSegToken = engine.verifyTableName("wal_seg_pinned");
-            final TableToken deltaSegToken = engine.verifyTableName("delta_seg_unpinned");
+            final TableToken deltaSegToken = engine.verifyTableName("delta_seg_pinned");
 
             execute("DROP TABLE wal_seq_pinned");
-            execute("DROP TABLE delta_seq_unpinned");
+            execute("DROP TABLE delta_seq_pinned");
             execute("DROP TABLE wal_seg_pinned");
-            execute("DROP TABLE delta_seg_unpinned");
+            execute("DROP TABLE delta_seg_pinned");
             drainWalQueue();
 
             try (Path p = new Path()) {
@@ -399,11 +398,11 @@ public class WalPurgeJobTest extends AbstractCairoTest {
             drainPurgeJob();
 
             assertExistence(true, walSeqToken);
-            assertExistence(false, deltaSeqToken);
+            assertExistence(true, deltaSeqToken);
             assertExistence(true, walSegToken);
-            assertExistence(false, deltaSegToken);
+            assertExistence(true, deltaSegToken);
 
-            // 2. Live V2 Delta table old sequencer parts purge even when walDirectoryPolicy.isSeqPartInUse returns true.
+            // 2. Live V2 Delta table old sequencer parts stay pinned when walDirectoryPolicy.isSeqPartInUse returns true.
             node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 2);
             engine.setWalDirectoryPolicy(new DefaultWalDirectoryPolicy() {
                 @Override
@@ -447,7 +446,7 @@ public class WalPurgeJobTest extends AbstractCairoTest {
             drainPurgeJob();
 
             assertSeqPartExistence(true, v2WalToken, 0);
-            assertSeqPartExistence(false, v2DeltaToken, 0);
+            assertSeqPartExistence(true, v2DeltaToken, 0);
         });
     }
 

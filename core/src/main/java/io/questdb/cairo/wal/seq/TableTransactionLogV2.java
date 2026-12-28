@@ -708,11 +708,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
                 txnPartMem.of(ff, rootPath.$(), partSize, partSize, MemoryTag.MMAP_TX_LOG);
                 txnPartMem.jumpTo((txn % partTransactionCount) * RECORD_SIZE);
                 rootPath.trimTo(size);
-                // Delta tables are never replicated, so creating per-part upload.pending markers
-                // would leak an inode on every part roll without an uploader to clear it.
-                if (txnMem.getLong(PACK_START_TXN_OFFSET_64) == 0) {
-                    walDirectoryPolicy.initSequencerPart(rootPath, part);
-                }
+                walDirectoryPolicy.initSequencerPart(rootPath, part);
                 partId = part;
                 // A part past the published records may have just been created, and the flushes of its records reach
                 // its content, never its entry in the parts directory. The header, not maxTxn, counts the records: an

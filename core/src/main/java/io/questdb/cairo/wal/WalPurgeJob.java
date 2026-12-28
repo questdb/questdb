@@ -807,16 +807,10 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
      * Check if the segment directory has any outstanding ".pending" marker files in the ".pending" directory.
      */
     private boolean segmentHasPendingTasks(int walId, int segmentId) {
-        if (tableToken.isDelta()) {
-            return false;
-        }
         return walDirectoryPolicy.isInUse(setSegmentPath(tableToken, walId, segmentId));
     }
 
     private boolean sequencerHasPendingTasks() {
-        if (tableToken.isDelta()) {
-            return false;
-        }
         return walDirectoryPolicy.isInUse(path.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR));
     }
 
@@ -1167,9 +1161,6 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
 
         @Override
         public boolean isSeqPartInUse(long seqPart) {
-            if (tableToken.isDelta()) {
-                return false;
-            }
             return walDirectoryPolicy.isSeqPartInUse(
                     path.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR),
                     seqPart

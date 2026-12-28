@@ -37,6 +37,7 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.BlockFileReader;
@@ -639,6 +640,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 return;
 
                             default:
+                                if (writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
+                                    throw CairoException.critical(0)
+                                            .put("unexpected staged-commit table in WAL apply loop [table=").put(tableToken)
+                                            .put(", txn=").put(seqTxn).put(']');
+                                }
                                 // Always set full path when using thread static path
                                 operationExecutor.setNowAndFixClock(commitTimestamp, writer.getTimestampType());
                                 tempPath.of(engine.getConfiguration().getDbRoot()).concat(tableToken).slash().putAscii(WAL_NAME_BASE).put(walId).slash().put(segmentId);

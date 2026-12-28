@@ -128,7 +128,13 @@ public class TableSequencerImpl implements TableSequencer {
                 try {
                     final long timestamp = microClock.getTicks();
                     createSequencerFiles(configuration, walDirectoryPolicy, metadata, tableTransactionLog, path, rootLen, tableStruct, tableToken, tableId, timestamp);
-                    engine.getWalListener().tableCreated(tableToken, timestamp);
+                    final int timestampIndex = tableStruct.getTimestampIndex();
+                    engine.getWalListener().tableCreated(
+                            tableToken,
+                            timestamp,
+                            tableStruct.getPartitionBy(),
+                            timestampIndex < 0 ? ColumnType.UNDEFINED : tableStruct.getColumnType(timestampIndex)
+                    );
                 } finally {
                     unlockWrite();
                 }
