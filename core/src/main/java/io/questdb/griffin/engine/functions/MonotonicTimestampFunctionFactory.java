@@ -74,6 +74,21 @@ public interface MonotonicTimestampFunctionFactory {
     }
 
     /**
+     * Whether the function built for the call adds a constant to its timestamp argument, see {@link #getTimestampShift};
+     * false when the call converts that argument, keeps no order, or the declaration cannot read a constant argument.
+     */
+    static boolean isTimestampShift(FunctionExpression call, ConstantArguments arguments) {
+        final MonotonicTimestampFunctionFactory factory = of(call);
+        final int index = call.getOrderArgumentIndex();
+        try {
+            return factory != null && index >= 0 && call.argumentAt(index).getDataType() == call.getDataType()
+                    && factory.getTimestampShift(call, arguments) != Numbers.LONG_NULL;
+        } catch (SqlException | CairoException | ImplicitCastException | ArithmeticException e) {
+            return false;
+        }
+    }
+
+    /**
      * Maps the range through the call as its factory declares, see {@link #mapTimestampRange}; false when the call has
      * no such factory or the declaration cannot read a constant argument.
      */
@@ -153,6 +168,14 @@ public interface MonotonicTimestampFunctionFactory {
     int getTimestampArgumentIndex(FunctionExpression call, ConstantArguments arguments) throws SqlException;
 
     /**
+     * The constant the built function adds to its timestamp argument; {@link Numbers#LONG_NULL} for a function that
+     * does not add the same amount to every timestamp. Called only for a call whose order the factory declares.
+     */
+    default long getTimestampShift(FunctionExpression call, ConstantArguments arguments) throws SqlException {
+        return Numbers.LONG_NULL;
+    }
+
+    /**
      * The {@link MonotonicTimestampFunction#invertTimestampInterval} of the built function.
      *
      * @param isTimestampArgMonotonic whether the built function's timestamp argument is itself monotonic
@@ -173,12 +196,17 @@ public interface MonotonicTimestampFunctionFactory {
      * the values other than NULL the built function returns over them, and returns whether the built function keeps
      * the order of that argument over the range, see {@link #preservesTimestampOrder}: no value in the range makes it
      * decrease or overflow. Called only for a call whose order the factory declares. The built function returns NULL
-     * for a NULL argument, the smallest value, so NULL keeps its place. The default takes the declaration of
+     * for a NULL argument, the smallest value, so NULL keeps its place. The default shifts the range by the constant
+     * that a function which converts nothing adds, see {@link #getTimestampShift}. For any other, it takes the declaration of
      * {@link #preservesTimestampOrder}, which holds for the values a table stores as its designated timestamp, zero to
      * {@link TimestampDriver#getMaxDesignatedTimestamp}, and bounds the result by nothing.
      */
     default boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) throws SqlException {
         final int argumentType = call.argumentAt(call.getOrderArgumentIndex()).getDataType();
+        final long shift = argumentType == call.getDataType() ? getTimestampShift(call, arguments) : Numbers.LONG_NULL;
+        if (shift != Numbers.LONG_NULL) {
+            return mapShiftRange(range, shift);
+        }
         if (!ColumnType.isTimestamp(argumentType) || range.getLo() < 0
                 || range.getHi() > ColumnType.getTimestampDriver(argumentType).getMaxDesignatedTimestamp()) {
             return false;
@@ -197,21 +225,31 @@ public interface MonotonicTimestampFunctionFactory {
     }
 
     /**
-     * Maps {@code range} through a floor on the grid of {@code origin}, {@link Numbers#LONG_NULL} for the calendar
-     * grid, see {@link #mapTimestampRange}. An explicit origin can raise every input below it, even above the table's
-     * timestamp limit. A later shift must account for that value when proving order across a UNION.
+     * A bound below the start of every bucket of {@code stride} {@code unit}s that holds a timestamp of at least
+     * {@code lo}, whatever origin, offset and time zone align the buckets: a bucket starts less than its length before
+     * the timestamps it holds, plus the change of the zone's UTC offset within the bucket, less than two days.
      */
-    static void mapFloorWithOriginRange(Interval range, long origin) {
-        range.of(Numbers.LONG_NULL + 1, Math.max(range.getHi(), origin));
+    static long bucketLowerBound(TimestampDriver driver, long lo, long stride, char unit) {
+        return TimeZoneRules.subClamped(lo, Numbers.saturatedAddNonNegative(driver.fromDays(2), driver.maxSamplerBucket(stride, unit)));
     }
 
     /**
-     * Maps {@code range} through a call that adds between {@code minShift} and {@code maxShift} to its argument, see
-     * {@link #mapTimestampRange}: false when a value in the range would pass a bound of a LONG.
+     * Maps {@code range} through a floor into buckets of {@code stride} {@code unit}s on the grid of {@code origin},
+     * {@link Numbers#LONG_NULL} for the calendar grid, see {@link #mapTimestampRange}. An explicit origin can raise
+     * every input below it, even above the table's timestamp limit. A later shift must account for that value when
+     * proving order across a UNION.
      */
-    static boolean mapShiftRange(Interval range, long minShift, long maxShift) {
-        final long lo = Math.addExact(range.getLo(), minShift);
-        final long hi = Math.addExact(range.getHi(), maxShift);
+    static void mapFloorWithOriginRange(Interval range, long origin, TimestampDriver driver, long stride, char unit) {
+        range.of(bucketLowerBound(driver, range.getLo(), stride, unit), Math.max(range.getHi(), origin));
+    }
+
+    /**
+     * Maps {@code range} through a call that adds {@code shift} to its argument, see {@link #mapTimestampRange}: false
+     * when a value in the range would pass a bound of a LONG.
+     */
+    private static boolean mapShiftRange(Interval range, long shift) {
+        final long lo = Math.addExact(range.getLo(), shift);
+        final long hi = Math.addExact(range.getHi(), shift);
         if (lo == Numbers.LONG_NULL) {
             return false;
         }
