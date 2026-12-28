@@ -693,16 +693,14 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
                 valueMem.extend(lastValueBlockOffset + blockCapacity);
                 this.valueCount = valueCount;
                 if (valueCount > 0) {
-                    // A composite partition can leave old row IDs near the front of a long chain.
-                    // Keep the forward walk for ranges near the start of the row-ID span.
-                    // Near the end, give it one block, then search from both ends.
+                    // Use the partition's maximum row ID to leave front ranges on the forward path
+                    // without touching the last block of every key. Older indexes have no maximum;
+                    // keep the forward path for those. For late ranges, give it one block, then
+                    // search from both ends.
                     // This reader is single-threaded; the separate concurrent reader uses its own cursor.
                     if (valueCount > blockValueCountMod + 1 && minValue > 0) {
-                        final long firstValue = valueMem.getLong(valueBlockOffset);
-                        final long lastValue = valueMem.getLong(lastValueBlockOffset + ((valueCount - 1) & blockValueCountMod) * Long.BYTES);
-                        if (minValue - firstValue <= lastValue - minValue) {
-                            BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER);
-                        } else {
+                        final long indexMaxValue = getMaxValue();
+                        if (indexMaxValue > 0 && minValue > indexMaxValue / 2) {
                             if (BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER, 1) == BitmapIndexUtils.BLOCK_HOP_BUDGET_EXHAUSTED) {
                                 countBlockHops(1);
                                 entryFirstValueBlockOffset = valueBlockOffset;
@@ -713,6 +711,8 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
                                     seekValue(valueCount, valueBlockOffset);
                                 }
                             }
+                        } else {
+                            BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER);
                         }
                     } else {
                         BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER);

@@ -24,8 +24,12 @@
 package io.questdb.test.cairo.idx;
 
 import io.questdb.cairo.idx.BitmapIndexFwdReader;
+import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.BitmapIndexWriter;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.BitmapIndexTest;
@@ -37,6 +41,82 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class BitmapIndexLongSeekTest extends AbstractCairoTest {
+    @Test
+    public void testGlobalFrontRangeKeepsForwardSeek() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                final int pathLen = path.size();
+                BitmapIndexTest.create(configuration, path.trimTo(pathLen), "global_front", 32);
+                try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(pathLen), "global_front", COLUMN_NAME_TXN_NONE)) {
+                    for (int i = 0; i < 16_384; i++) {
+                        writer.add(1, i);
+                    }
+                    for (int i = 30_000; i < 30_064; i++) {
+                        writer.add(3, i);
+                    }
+                    writer.add(2, 40_000);
+                }
+                try (BitmapIndexFwdReader reader = new BitmapIndexFwdReader(configuration, path.trimTo(pathLen), "global_front", COLUMN_NAME_TXN_NONE, -1, 0)) {
+                    assertEquals(40_000, reader.getMaxValue());
+                    BitmapIndexFwdReader.isBlockHopCounterEnabled = true;
+                    try {
+                        BitmapIndexFwdReader.resetTestCounters();
+                        try (RowCursor cursor = reader.getCursor(1, 12_000, 12_003)) {
+                            for (long value = 12_000; value <= 12_003; value++) {
+                                assertTrue(cursor.hasNext());
+                                assertEquals(value - 12_000, cursor.next());
+                            }
+                            assertFalse(cursor.hasNext());
+                        }
+                        assertEquals("front range must use forward seek", 0, BitmapIndexFwdReader.testRangeCountBlockHops.get());
+                        try (RowCursor cursor = reader.getCursor(3, 30_032, 30_035)) {
+                            for (long value = 30_032; value <= 30_035; value++) {
+                                assertTrue(cursor.hasNext());
+                                assertEquals(value - 30_032, cursor.next());
+                            }
+                            assertFalse(cursor.hasNext());
+                        }
+                    } finally {
+                        BitmapIndexFwdReader.isBlockHopCounterEnabled = false;
+                        BitmapIndexFwdReader.resetTestCounters();
+                    }
+                }
+                final FilesFacade ff = configuration.getFilesFacade();
+                final long fd = ff.openRW(BitmapIndexUtils.keyFileName(path.trimTo(pathLen), "global_front", COLUMN_NAME_TXN_NONE), configuration.getWriterFileOpenOpts());
+                assertTrue(fd >= 0);
+                try {
+                    final long headerValue = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        Unsafe.putLong(headerValue, 0);
+                        assertEquals(Long.BYTES, ff.write(fd, headerValue, Long.BYTES, BitmapIndexUtils.KEY_RESERVED_OFFSET_MAX_VALUE));
+                    } finally {
+                        Unsafe.free(headerValue, Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                    }
+                } finally {
+                    ff.close(fd);
+                }
+                try (BitmapIndexFwdReader reader = new BitmapIndexFwdReader(configuration, path.trimTo(pathLen), "global_front", COLUMN_NAME_TXN_NONE, -1, 0)) {
+                    assertEquals(-1, reader.getMaxValue());
+                    BitmapIndexFwdReader.isBlockHopCounterEnabled = true;
+                    try {
+                        BitmapIndexFwdReader.resetTestCounters();
+                        try (RowCursor cursor = reader.getCursor(1, 16_000, 16_003)) {
+                            for (long value = 16_000; value <= 16_003; value++) {
+                                assertTrue(cursor.hasNext());
+                                assertEquals(value - 16_000, cursor.next());
+                            }
+                            assertFalse(cursor.hasNext());
+                        }
+                        assertEquals("old index must use forward seek", 0, BitmapIndexFwdReader.testRangeCountBlockHops.get());
+                    } finally {
+                        BitmapIndexFwdReader.isBlockHopCounterEnabled = false;
+                        BitmapIndexFwdReader.resetTestCounters();
+                    }
+                }
+            }
+        });
+    }
+
     @Test
     public void testLongListRangeBoundariesAndRepeatedCursorUse() throws Exception {
         assertMemoryLeak(() -> {
