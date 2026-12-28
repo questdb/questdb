@@ -5,6 +5,9 @@ query's page-frame work on every worker, including workers that picked
 it up while waiting for a different query. Use the table ID and starting
 transaction for WAL batches and out-of-order (O3) writes.
 
+For a worked example with serial queries, reader versions and Linux page
+faults, see [Investigating query latency during ingestion](async-profiler-query-latency.md).
+
 ## What the experiments established
 
 Two temporary probes ran against the embedded engine with async-profiler 4.5.
@@ -127,6 +130,11 @@ figures include JFR metadata and warmup. The allocation test checks that
 switching between existing tags allocates zero bytes after warmup.
 
 ## 4. Make the workflow usable in ap-query
+
+Start with `ap-query queries recording.jfr --min 100ms` to see completed
+queries with client wait, phase durations, faults and reader snapshots.
+Use `q:<id>:open` for cursor creation and `q:<id>:first` for the first
+row or frame fetch. Serial aggregates can do most of their work there.
 
 Use `--operation-min` to select whole queries or batches by elapsed
 time. Use `--span` to drill into a particular ID or phase.

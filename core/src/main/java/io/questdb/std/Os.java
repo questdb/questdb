@@ -221,7 +221,8 @@ public final class Os {
      * every platform but Linux, or when getrusage(2) fails.
      */
     public static long getThreadMajorFaults() {
-        return isLinux() ? ThreadUsage.majorFaults() : -1;
+        final ThreadUsage usage = getThreadUsage();
+        return usage != null ? usage.majorFaults() : -1;
     }
 
     @SuppressWarnings("EmptyMethod")
@@ -447,38 +448,60 @@ public final class Os {
         );
     }
 
+    // Read the fields before yielding or calling getThreadUsage() again.
+    static @Nullable ThreadUsage getThreadUsage() {
+        return isLinux() ? ThreadUsage.read() : null;
+    }
+
     /**
      * getrusage(2) from the C library, bound on first use. Only Linux calls it.
      */
-    private static final class ThreadUsage {
+    static final class ThreadUsage {
         // int getrusage(int who, struct rusage *usage). The call is short and never waits
         // for IO, so the binding is critical, and may fill a heap array.
         private static final MethodHandle GETRUSAGE;
-        // ru_majflt in the struct rusage of 64-bit Linux: two 16-byte struct timevals, then
-        // ru_maxrss, ru_ixrss, ru_idrss, ru_isrss and ru_minflt
+        // Linux 64-bit struct rusage starts with two 16-byte timevals and
+        // four longs (maxrss, ixrss, idrss, isrss) before minflt and majflt.
         private static final long MAJFLT_OFFSET = 72;
+        private static final long MINFLT_OFFSET = 64;
         private static final int RUSAGE_THREAD = 1;
-        // struct rusage: the two struct timevals, then 14 longs. One per carrier, the OS thread
-        // that makes the call, see CarrierLocal. Query fibers call majorFaults(), and a
-        // ThreadLocal is unsafe there: compiled code can carry the Thread of the carrier a fiber
-        // yielded on over to the one it resumes on, see CARRIER_LOCAL.md. majorFaults() fills
-        // and reads the struct within one call, which cannot yield, so no two calls use it at once.
-        private static final CarrierLocal<MemorySegment> USAGE = new CarrierLocal<>(
-                () -> MemorySegment.ofArray(new long[18])
-        );
+        // A fiber can resume on another carrier. Use the OS thread making the
+        // call for both the counters and the scratch buffer (see CARRIER_LOCAL.md).
+        private static final CarrierLocal<ThreadUsage> USAGE = new CarrierLocal<>(ThreadUsage::new);
+        private final MemorySegment buffer = MemorySegment.ofArray(new long[18]);
 
-        static long majorFaults() {
-            final MemorySegment usage = USAGE.get();
+        long majorFaults() {
+            return buffer.get(ValueLayout.JAVA_LONG, MAJFLT_OFFSET);
+        }
+
+        long minorFaults() {
+            return buffer.get(ValueLayout.JAVA_LONG, MINFLT_OFFSET);
+        }
+
+        long systemMicros() {
+            return timevalMicros(16);
+        }
+
+        long userMicros() {
+            return timevalMicros(0);
+        }
+
+        private static @Nullable ThreadUsage read() {
+            final ThreadUsage usage = USAGE.get();
             final int rc;
             try {
-                rc = (int) GETRUSAGE.invokeExact(RUSAGE_THREAD, usage);
+                rc = (int) GETRUSAGE.invokeExact(RUSAGE_THREAD, usage.buffer);
             } catch (RuntimeException | Error e) {
                 throw e;
             } catch (Throwable t) {
                 // unreachable: everything an int(int, MemorySegment) downcall can throw is a RuntimeException or Error
                 throw new AssertionError(t);
             }
-            return rc == 0 ? usage.get(ValueLayout.JAVA_LONG, MAJFLT_OFFSET) : -1;
+            return rc == 0 ? usage : null;
+        }
+
+        private long timevalMicros(long offset) {
+            return buffer.get(ValueLayout.JAVA_LONG, offset) * 1_000_000L + buffer.get(ValueLayout.JAVA_LONG, offset + 8);
         }
 
         static {

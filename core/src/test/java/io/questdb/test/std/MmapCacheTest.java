@@ -29,6 +29,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.MmapCache;
 import io.questdb.std.Os;
+import io.questdb.std.ProfilerEvents;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
@@ -45,6 +46,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -240,6 +243,44 @@ public class MmapCacheTest extends AbstractTest {
             } finally {
                 Files.close(fd0);
                 Files.close(fd1);
+            }
+        });
+    }
+
+    @Test
+    public void testProfilerIdentifiesReplacementOfSharedMapping() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long fd = openRO(0);
+            final List<String> maps = new ArrayList<>();
+            ProfilerEvents.setTestListener((name, data) -> {
+                if ("questdb.mmap".equals(name)) {
+                    maps.add(data);
+                }
+            });
+            try {
+                final long original = Files.mmap(fd, 2 * LEN, 0, Files.MAP_RO, TAG);
+                final long shared = Files.mmap(fd, LEN, 0, Files.MAP_RO, TAG);
+                Assert.assertEquals(original, shared);
+                // The second user requested only LEN. Report the full mapping the first user still holds.
+                final long grown = Files.mremap(fd, shared, LEN, 3 * LEN, 0, Files.MAP_RO, TAG);
+                Assert.assertNotEquals(original, grown);
+                assertContent(original, 2 * LEN, 0);
+                assertContent(grown, 3 * LEN, 0);
+                // The other user can switch to the new mapping without a third physical mmap.
+                Assert.assertEquals(grown, Files.mremap(fd, original, 2 * LEN, 3 * LEN, 0, Files.MAP_RO, TAG));
+                Files.munmap(grown, 3 * LEN, TAG);
+                Files.munmap(grown, 3 * LEN, TAG);
+                cache.asyncMunmap();
+
+                Assert.assertEquals(2, maps.size());
+                Assert.assertFalse(maps.get(0).contains("old_"));
+                Assert.assertEquals("tag=MMAP_DEFAULT len=" + 3 * LEN + " off=0 flags=ro fd=" + Files.toOsFd(fd)
+                                + " addr=0x" + Long.toHexString(grown) + " old_addr=0x" + Long.toHexString(original)
+                                + " old_len=" + 2 * LEN + " old_refs=2",
+                        maps.get(1).substring(0, maps.get(1).indexOf(" dur_ns=")));
+            } finally {
+                ProfilerEvents.setTestListener(null);
+                Files.close(fd);
             }
         });
     }

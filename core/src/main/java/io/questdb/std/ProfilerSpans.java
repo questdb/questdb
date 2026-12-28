@@ -35,9 +35,13 @@ import org.jetbrains.annotations.Nullable;
 public final class ProfilerSpans {
     private static final CarrierLocal<ProfilerSpans> CURRENT = new CarrierLocal<>(ProfilerSpans::new);
     private boolean hasUserEvent;
+    private long majorFaults;
+    private long minorFaults;
     private int session;
     private long start;
+    private long systemMicros;
     private String tag;
+    private long userMicros;
 
     private ProfilerSpans() {
     }
@@ -76,6 +80,7 @@ public final class ProfilerSpans {
                     listener.onEvent("profiler.Span", previous);
                 }
                 if (current.start != 0 && session == Recording.session()) {
+                    current.emitPageFaults();
                     if (current.hasUserEvent || previous.endsWith(":apply")) {
                         Span.end(current.start, previous);
                     } else {
@@ -86,6 +91,9 @@ public final class ProfilerSpans {
             current.hasUserEvent = false;
             current.tag = next;
             current.start = next == null ? 0 : Span.start();
+            if (current.start != 0) {
+                current.beginPageFaults();
+            }
         }
         return previous;
     }
@@ -95,6 +103,31 @@ public final class ProfilerSpans {
         final ProfilerSpans current = CURRENT.getIfPresent();
         if (current != null && current.tag != null) {
             current.hasUserEvent = true;
+        }
+    }
+
+    // Sample the OS thread at both ends of each interval. Subtracting at
+    // cursor close would include stolen work and could cross carriers.
+    private void beginPageFaults() {
+        final Os.ThreadUsage usage = tag.startsWith("q:") ? Os.getThreadUsage() : null;
+        minorFaults = usage != null ? usage.minorFaults() : -1;
+        if (usage != null) {
+            majorFaults = usage.majorFaults();
+            userMicros = usage.userMicros();
+            systemMicros = usage.systemMicros();
+        }
+    }
+
+    private void emitPageFaults() {
+        if (minorFaults >= 0) {
+            final Os.ThreadUsage usage = Os.getThreadUsage();
+            if (usage != null) {
+                final long minor = usage.minorFaults() - minorFaults;
+                final long major = usage.majorFaults() - majorFaults;
+                if (minor != 0 || major != 0) {
+                    ProfilerEvents.emitPageFaults(tag, minor, major, usage.userMicros() - userMicros, usage.systemMicros() - systemMicros);
+                }
+            }
         }
     }
 }

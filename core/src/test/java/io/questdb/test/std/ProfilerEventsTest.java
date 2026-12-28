@@ -31,6 +31,7 @@ import io.questdb.std.MmapCache;
 import io.questdb.std.Os;
 import io.questdb.std.ProfilerEvents;
 import io.questdb.std.ProfilerSpans;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.tools.TestUtils;
@@ -69,6 +70,10 @@ public class ProfilerEventsTest extends AbstractTest {
 
         final String jfrOut = printRecording(jfrFile);
         Assert.assertTrue("missing apply span in:\n" + jfrOut, jfrOut.contains("tag = \"wal:7:10:apply\""));
+        Assert.assertTrue(jfrOut, jfrOut.contains("tag = \"q:42:first\""));
+        Assert.assertTrue(jfrOut, jfrOut.contains("type = \"questdb.page_faults\""));
+        Assert.assertTrue(jfrOut, jfrOut.lines().anyMatch(line -> line.trim().matches("data = \"span=q:42:first minor=[1-9][0-9]* major=[0-9]+ user_us=[0-9]+ sys_us=[0-9]+\"")));
+        Assert.assertFalse(jfrOut, jfrOut.contains("span=wal:"));
         Assert.assertTrue("expected questdb.mmap in:\n" + jfrOut, jfrOut.contains("type = \"" + ProfilerEvents.EVENT_NAME_MMAP + "\""));
         Assert.assertTrue("expected questdb.mremap in:\n" + jfrOut, jfrOut.contains("type = \"" + ProfilerEvents.EVENT_NAME_MREMAP + "\""));
         Assert.assertTrue("expected questdb.munmap in:\n" + jfrOut, jfrOut.contains("type = \"" + ProfilerEvents.EVENT_NAME_MUNMAP + "\""));
@@ -398,7 +403,9 @@ public class ProfilerEventsTest extends AbstractTest {
             Assert.assertNull(ProfilerSpans.switchTo("q:42:reduce"));
             Assert.assertNull(ProfilerSpans.switchTo(null));
             ProfilerEvents.emitQuery(42, 0, 0, false);
+            ProfilerEvents.emitReader(42, "inactive", 7, 1, 1, 1, 1);
             ProfilerEvents.emitWalTxn("inactive", 7, 1, 1, 1, 1, 1, 1, 1);
+            ProfilerEvents.emitPartitionMerge("inactive", 7, 1, 0, 1, 2, 1, 2);
             ProfilerEvents.emitPartitionSplit("inactive", 0, 10, 2, 1, 1);
             ProfilerEvents.emitMmap(MemoryTag.MMAP_TABLE_WRITER, 4096, 0, Files.MAP_RW, 1, 0, 100);
             ProfilerEvents.emitMremap(MemoryTag.MMAP_TABLE_WRITER, 4096, 8192, 0, 0, 100);
@@ -450,6 +457,14 @@ public class ProfilerEventsTest extends AbstractTest {
                 final long fd = Files.openRW(p.$());
                 final long addr = Files.mmap(fd, Files.PAGE_SIZE, 0, Files.MAP_RW, MemoryTag.MMAP_TABLE_WRITER);
                 final long addr2 = Files.mremap(fd, addr, Files.PAGE_SIZE, 2 * Files.PAGE_SIZE, 0, Files.MAP_RW, MemoryTag.MMAP_TABLE_WRITER);
+                // The write populated the page cache. The first read through this
+                // mapping must still fault to establish a page table entry.
+                final String outer = ProfilerSpans.switchTo("q:42:first");
+                try {
+                    Assert.assertEquals(0, Unsafe.getByte(addr2));
+                } finally {
+                    ProfilerSpans.switchTo(outer);
+                }
                 Files.munmap(addr2, 2 * Files.PAGE_SIZE, MemoryTag.MMAP_TABLE_WRITER);
                 Files.close(fd);
             }

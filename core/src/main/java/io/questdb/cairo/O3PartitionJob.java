@@ -68,6 +68,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.ProfilerEvents;
 import io.questdb.std.ProfilerSpans;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
@@ -714,6 +715,19 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         final double amplification = incomingRows > 0
                 ? Numbers.roundUp(Numbers.roundUp(100.0 * newRows / incomingRows, 2) / 100.0, 2)
                 : 0;
+        if (mergeCount > 0 && ProfilerEvents.isEnabled()) {
+            final TableToken table = tableWriter.getTableToken();
+            ProfilerEvents.emitPartitionMerge(
+                    table.getTableName(),
+                    table.getTableId(),
+                    tableWriter.getTxn() + 1,
+                    partitionTimestamp,
+                    incomingRows,
+                    newRows,
+                    liveRows,
+                    e
+            );
+        }
         LOG.info().$("merge-append composite partition [table=").$(tableWriter.getTableToken())
                 .$(", dir=").$substr(tableWriter.getPathRootSize(), dirPath)
                 // What the partition ENDS UP with: a plan whose pieces tile publishes no geometry, and

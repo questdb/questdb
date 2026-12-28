@@ -31,8 +31,10 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -41,6 +43,7 @@ import io.questdb.mp.Job;
 import io.questdb.std.Files;
 import io.questdb.std.LongList;
 import io.questdb.std.ProfilerEvents;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
@@ -107,10 +110,7 @@ public class ProfilerEventsCairoTest extends AbstractCairoTest {
                     Assert.assertEquals(100_000, cursor.getRecord().getLong(0));
                     Assert.assertFalse(cursor.hasNext());
                 }
-                Assert.assertFalse(tags.isEmpty());
-                for (String tag : tags) {
-                    Assert.assertEquals("q:" + reopened + ":reduce", tag);
-                }
+                assertQueryTags(reopened, tags);
                 Assert.assertEquals(List.of(
                         "id=" + cancelled + " elapsed_ns=0 client_wait_ns=0 outcome=error",
                         "id=" + reopened + " elapsed_ns=0 client_wait_ns=0 outcome=ok"
@@ -119,6 +119,44 @@ public class ProfilerEventsCairoTest extends AbstractCairoTest {
                 ctx.with(previous);
                 ProfilerEvents.setTestListener(null);
             }
+        });
+    }
+
+    @Test
+    public void testFailedCursorOpensEndBeforeQueryCompletion() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE prof_open AS (SELECT x FROM long_sequence(1))");
+            final String sql = "SELECT x FROM prof_open";
+            try (var factory = select(sql)) {
+                execute("ALTER TABLE prof_open ADD COLUMN y INT");
+                final LongList ids = new LongList();
+                final List<String> events = new ArrayList<>();
+                engine.getQueryRegistry().setListener((text, id, context) -> ids.add(id));
+                ProfilerEvents.setTestListener((name, payload) -> {
+                    if ("profiler.Span".equals(name) || "questdb.query".equals(name)) {
+                        events.add(payload);
+                    }
+                });
+                currentMicros = 10;
+                ProfilerSpans.switchTo("outer");
+                Assert.assertThrows(TableReferenceOutOfDateException.class, () -> factory.getCursor(sqlExecutionContext).close());
+                Assert.assertThrows(TableReferenceOutOfDateException.class, () ->
+                        factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC).close());
+                Assert.assertEquals("outer", ProfilerSpans.switchTo(null));
+                Assert.assertEquals(2, ids.size());
+                Assert.assertEquals(List.of(
+                        "outer", "q:" + ids.getQuick(0) + ":open",
+                        "id=" + ids.getQuick(0) + " elapsed_ns=0 client_wait_ns=0 outcome=error",
+                        "outer", "q:" + ids.getQuick(1) + ":open",
+                        "id=" + ids.getQuick(1) + " elapsed_ns=0 client_wait_ns=0 outcome=error",
+                        "outer"
+                ), events);
+            } finally {
+                ProfilerSpans.switchTo(null);
+                ProfilerEvents.setTestListener(null);
+                engine.getQueryRegistry().setListener(null);
+            }
+            assertQuery(sql).expectSize().returns("x\n1\n");
         });
     }
 
@@ -178,6 +216,46 @@ public class ProfilerEventsCairoTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIndexedCursorScopesOnlyOpenAndFirstFetch() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE prof_index (s SYMBOL INDEX, v LONG)");
+            execute("INSERT INTO prof_index VALUES ('a', 1), (NULL, 2), ('a', 3)");
+            final List<String> tags = new ArrayList<>();
+            try (
+                    var hits = select("SELECT v FROM prof_index WHERE s = 'a'");
+                    var miss = select("SELECT v FROM prof_index WHERE s = 'absent'")
+            ) {
+                ProfilerEvents.setTestListener((name, value) -> {
+                    if ("profiler.Span".equals(name)) {
+                        tags.add(value);
+                    }
+                });
+                try (var cursor = hits.getCursor(sqlExecutionContext)) {
+                    final long id = sqlExecutionContext.getExecutionResources().getQueryId();
+                    Assert.assertNull(ProfilerSpans.switchTo(null));
+                    Assert.assertEquals(List.of("q:" + id + ":open"), tags);
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(1, cursor.getRecord().getLong(0));
+                    Assert.assertNull(ProfilerSpans.switchTo(null));
+                    Assert.assertEquals(List.of("q:" + id + ":open", "q:" + id + ":first"), tags);
+                    tags.clear();
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(3, cursor.getRecord().getLong(0));
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                Assert.assertTrue(tags.toString(), tags.isEmpty());
+                try (var cursor = miss.getCursor(sqlExecutionContext)) {
+                    final long id = sqlExecutionContext.getExecutionResources().getQueryId();
+                    Assert.assertFalse(cursor.hasNext());
+                    Assert.assertEquals(List.of("q:" + id + ":open", "q:" + id + ":first"), tags);
+                }
+            } finally {
+                ProfilerEvents.setTestListener(null);
+            }
+        });
+    }
+
+    @Test
     public void testNestedCursorsKeepIndependentIdsAndSkipValidation() throws Exception {
         assertMemoryLeak(() -> {
             final var ctx = (SqlExecutionContextImpl) sqlExecutionContext;
@@ -216,7 +294,11 @@ public class ProfilerEventsCairoTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(-1, outerResources.getQueryId());
                 Assert.assertEquals(List.of(
+                        "q:" + outerId + ":open",
+                        "q:" + innerId + ":open",
+                        "q:" + innerId + ":first",
                         "id=" + innerId + " elapsed_ns=2000 client_wait_ns=0 outcome=ok",
+                        "q:" + outerId + ":first",
                         "id=" + outerId + " elapsed_ns=4000 client_wait_ns=0 outcome=ok"
                 ), events);
             } finally {
@@ -262,15 +344,84 @@ public class ProfilerEventsCairoTest extends AbstractCairoTest {
                         Assert.assertFalse(cursor.hasNext());
                     }
                     Assert.assertEquals(List.of("id=" + owner + " elapsed_ns=10000 client_wait_ns=10000 outcome=ok"), events);
-                    Assert.assertFalse(tags.isEmpty());
-                    for (String tag : tags) {
-                        Assert.assertEquals("q:" + owner + ":reduce", tag);
-                    }
+                    assertQueryTags(owner, tags);
                 } finally {
                     ProfilerEvents.setTestListener(null);
                     registry.unregister(owner, sqlExecutionContext);
                 }
             }
+        });
+    }
+
+    @Test
+    public void testPageFrameCursorRestoresEnclosingSpan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE prof_frames AS (SELECT x FROM long_sequence(3))");
+            final List<String> tags = new ArrayList<>();
+            try (var factory = select("SELECT x FROM prof_frames")) {
+                final ProfilerEvents.EventListener listener = (name, value) -> {
+                    if ("profiler.Span".equals(name)) {
+                        tags.add(value);
+                    }
+                };
+                ProfilerEvents.setTestListener(listener);
+                ProfilerSpans.switchTo("outer");
+                try (var frames = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    final long id = sqlExecutionContext.getExecutionResources().getQueryId();
+                    Assert.assertEquals(3, frames.next().getRowCountHi());
+                    Assert.assertNull(frames.next());
+                    Assert.assertEquals("outer", ProfilerSpans.switchTo(null));
+                    Assert.assertEquals(List.of("outer", "q:" + id + ":open", "outer", "q:" + id + ":first", "outer"), tags);
+                }
+                ProfilerEvents.setTestListener(null);
+                execute("TRUNCATE TABLE prof_frames");
+                tags.clear();
+                ProfilerEvents.setTestListener(listener);
+                try (var frames = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    final long id = sqlExecutionContext.getExecutionResources().getQueryId();
+                    Assert.assertNull(frames.next());
+                    Assert.assertEquals(List.of("q:" + id + ":open", "q:" + id + ":first"), tags);
+                }
+            } finally {
+                ProfilerSpans.switchTo(null);
+                ProfilerEvents.setTestListener(null);
+            }
+        });
+    }
+
+    @Test
+    public void testPartitionMergeReportsPhysicalGrowthOnlyForMergedRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE prof_merge (sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final List<String> merges = new CopyOnWriteArrayList<>();
+            ProfilerEvents.setTestListener((name, value) -> {
+                if ("questdb.partition.merge".equals(name)) {
+                    merges.add(value);
+                }
+            });
+            try {
+                execute("INSERT INTO prof_merge SELECT 'A', (x * 100)::TIMESTAMP FROM long_sequence(16_384)");
+                drainWalQueue();
+                execute("INSERT INTO prof_merge VALUES ('B', 1_638_500)");
+                drainWalQueue();
+                Assert.assertTrue(merges.toString(), merges.isEmpty());
+                execute("INSERT INTO prof_merge VALUES ('A', 1_200_050), (NULL, 1_637_950)");
+                drainWalQueue();
+                try (var reader = getReader("prof_merge")) {
+                    Assert.assertEquals(16_387, reader.openPartition(0));
+                    final long physicalRows = reader.getPartitionPhysicalRowCount(0);
+                    Assert.assertTrue(physicalRows > reader.size());
+                    Assert.assertEquals(List.of("table=prof_merge table_id=" + reader.getTableToken().getTableId()
+                            + " target_txn=" + reader.getTxn() + " part=0 incoming_rows=2 written_rows=" + (physicalRows - 16_385)
+                            + " live_rows=16387 physical_rows=" + physicalRows), merges);
+                }
+            } finally {
+                ProfilerEvents.setTestListener(null);
+            }
+            assertQuery("SELECT count() FROM prof_merge WHERE sym = 'A'").noRandomAccess().expectSize().returns("count\n16385\n");
+            execute("INSERT INTO prof_merge VALUES ('A', 1_200_060), ('A', 1_637_960)");
+            drainWalQueue();
+            assertQuery("SELECT count() FROM prof_merge WHERE sym = 'A'").noRandomAccess().expectSize().returns("count\n16387\n");
         });
     }
 
@@ -378,11 +529,7 @@ public class ProfilerEventsCairoTest extends AbstractCairoTest {
                     final long id = ids.getQuick(i);
                     Assert.assertEquals(i + 1, queries.size());
                     Assert.assertEquals("id=" + id + " elapsed_ns=500000 client_wait_ns=300000 outcome=ok", queries.get(i));
-                    Assert.assertFalse("expected reduction spans", tags.isEmpty());
-                    for (String tag : tags) {
-                        Assert.assertEquals("q:" + id + ":reduce", tag);
-                        Assert.assertSame(tags.get(0), tag);
-                    }
+                    assertQueryTags(id, tags);
                     tags.clear();
                 }
                 Assert.assertNotEquals(ids.getQuick(0), ids.getQuick(1));
@@ -427,6 +574,54 @@ public class ProfilerEventsCairoTest extends AbstractCairoTest {
                 ), events);
             } finally {
                 engine.getQueryRegistry().setListener(null);
+                ProfilerEvents.setTestListener(null);
+            }
+        });
+    }
+
+    @Test
+    public void testQueryReportsReaderSnapshotEvenWithoutReload() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE \"my ticks\" (sym SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO \"my ticks\" VALUES ('A', 1, 100), ('B', 2, 200)");
+            drainWalQueue();
+            final var ctx = (SqlExecutionContextImpl) sqlExecutionContext;
+            final int tableId = engine.verifyTableName("my ticks").getTableId();
+            final List<String> readers = new ArrayList<>();
+            try (var factory = select("SELECT sum(v) FROM \"my ticks\" WHERE sym = 'A'")) {
+                ProfilerEvents.setTestListener((name, value) -> {
+                    if ("questdb.reader".equals(name)) {
+                        readers.add(value);
+                    }
+                });
+                ctx.setValidationOnly(true);
+                try (var cursor = factory.getCursor(ctx)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                ctx.setValidationOnly(false);
+                Assert.assertTrue(readers.toString(), readers.isEmpty());
+                for (int i = 0; i < 3; i++) {
+                    if (i == 2) {
+                        execute("INSERT INTO \"my ticks\" VALUES ('A', 3, 150), (NULL, 4, 300)");
+                        drainWalQueue();
+                    }
+                    final long txn;
+                    try (var reader = getReader("my ticks")) {
+                        txn = reader.getTxn();
+                    }
+                    try (var cursor = factory.getCursor(ctx)) {
+                        final long queryId = ctx.getExecutionResources().getQueryId();
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(i == 2 ? 4 : 1, cursor.getRecord().getLong(0));
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(List.of("id=" + queryId + " table=\"my ticks\" table_id=" + tableId
+                                + " txn=" + txn + " seq_txn=" + (i == 2 ? 2 : 1)
+                                + " rows=" + (i == 2 ? 4 : 2) + " partitions=1"), readers);
+                        readers.clear();
+                    }
+                }
+            } finally {
+                ctx.setValidationOnly(false);
                 ProfilerEvents.setTestListener(null);
             }
         });
@@ -486,7 +681,7 @@ public class ProfilerEventsCairoTest extends AbstractCairoTest {
             });
             try (var factory = select("SELECT k, sum(sin(v)), count() FROM prof_steal GROUP BY k")) {
                 ProfilerEvents.setTestListener((name, tag) -> {
-                    if ("profiler.Span".equals(name)) {
+                    if ("profiler.Span".equals(name) && tag.endsWith(":reduce")) {
                         if (Thread.currentThread() != owner) {
                             helperTags.add(tag);
                         } else if (!helper.isDone()) {
@@ -697,6 +892,23 @@ public class ProfilerEventsCairoTest extends AbstractCairoTest {
                 ProfilerEvents.setTestListener(null);
             }
         });
+    }
+
+    private static void assertQueryTags(long id, List<String> tags) {
+        final String prefix = "q:" + id + ":";
+        Assert.assertTrue(tags.toString(), tags.contains(prefix + "open"));
+        Assert.assertTrue(tags.toString(), tags.contains(prefix + "first"));
+        String reducer = null;
+        for (String tag : tags) {
+            if (!tag.equals(prefix + "open") && !tag.equals(prefix + "first")) {
+                Assert.assertEquals(prefix + "reduce", tag);
+                if (reducer != null) {
+                    Assert.assertSame(reducer, tag);
+                }
+                reducer = tag;
+            }
+        }
+        Assert.assertNotNull("expected reduction spans", reducer);
     }
 
     private static void runHelper(FutureTask<?> helper) {

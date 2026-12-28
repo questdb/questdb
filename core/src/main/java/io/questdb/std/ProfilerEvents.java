@@ -61,8 +61,11 @@ public final class ProfilerEvents {
     public static final String EVENT_NAME_MMAP = "questdb.mmap";
     public static final String EVENT_NAME_MREMAP = "questdb.mremap";
     public static final String EVENT_NAME_MUNMAP = "questdb.munmap";
+    public static final String EVENT_NAME_PAGE_FAULTS = "questdb.page_faults";
+    public static final String EVENT_NAME_PARTITION_MERGE = "questdb.partition.merge";
     public static final String EVENT_NAME_PARTITION_SPLIT = "questdb.partition.split";
     public static final String EVENT_NAME_QUERY = "questdb.query";
+    public static final String EVENT_NAME_READER = "questdb.reader";
     public static final String EVENT_NAME_WAL_TXN = "questdb.wal.txn";
     // Matches ASPROF_MAX_JFR_EVENT_LENGTH in async-profiler (0x800).
     public static final int MAX_PAYLOAD_LEN = 2048;
@@ -84,19 +87,7 @@ public final class ProfilerEvents {
     }
 
     public static void emitMmap(int memoryTag, long len, long offset, int flags, int osFd, long address, long durNs) {
-        if (!isEnabled()) {
-            return;
-        }
-        final PayloadBuffer buf = BUFFERS.get();
-        buf.reset();
-        buf.putTag("tag", memoryTag);
-        buf.putLong("len", len);
-        buf.putLong("off", offset);
-        buf.putAscii("flags", (flags & Files.MAP_RW) != 0 ? "rw" : "ro");
-        buf.putInt("fd", osFd);
-        buf.putHex("addr", address);
-        buf.putLong("dur_ns", durNs);
-        emit(Native.EVENT_ID_MMAP, EVENT_NAME_MMAP, buf);
+        emitMmap(memoryTag, len, offset, flags, osFd, address, 0, 0, 0, durNs);
     }
 
     public static void emitMremap(int memoryTag, long oldLen, long newLen, long oldAddress, long newAddress, long durNs) {
@@ -126,6 +117,32 @@ public final class ProfilerEvents {
         buf.putInt("async", isAsync ? 1 : 0);
         buf.putLong("dur_ns", durNs);
         emit(Native.EVENT_ID_MUNMAP, EVENT_NAME_MUNMAP, buf);
+    }
+
+    public static void emitPartitionMerge(
+            CharSequence tableName,
+            int tableId,
+            long targetTxn,
+            long partitionTimestamp,
+            long incomingRows,
+            long writtenRows,
+            long liveRows,
+            long physicalRows
+    ) {
+        if (!isEnabled()) {
+            return;
+        }
+        final PayloadBuffer buf = BUFFERS.get();
+        buf.reset();
+        buf.put("table", tableName);
+        buf.putInt("table_id", tableId);
+        buf.putLong("target_txn", targetTxn);
+        buf.putLong("part", partitionTimestamp);
+        buf.putLong("incoming_rows", incomingRows);
+        buf.putLong("written_rows", writtenRows);
+        buf.putLong("live_rows", liveRows);
+        buf.putLong("physical_rows", physicalRows);
+        emit(Native.EVENT_ID_PARTITION_MERGE, EVENT_NAME_PARTITION_MERGE, buf);
     }
 
     public static void emitPartitionSplit(
@@ -161,6 +178,30 @@ public final class ProfilerEvents {
         buf.putLong("client_wait_ns", clientWaitNs);
         buf.putAscii("outcome", isError ? "error" : "ok");
         emit(Native.EVENT_ID_QUERY, EVENT_NAME_QUERY, buf);
+    }
+
+    public static void emitReader(
+            long id,
+            CharSequence tableName,
+            int tableId,
+            long txn,
+            long seqTxn,
+            long rows,
+            int partitions
+    ) {
+        if (!isEnabled()) {
+            return;
+        }
+        final PayloadBuffer buf = BUFFERS.get();
+        buf.reset();
+        buf.putLong("id", id);
+        buf.put("table", tableName);
+        buf.putInt("table_id", tableId);
+        buf.putLong("txn", txn);
+        buf.putLong("seq_txn", seqTxn);
+        buf.putLong("rows", rows);
+        buf.putInt("partitions", partitions);
+        emit(Native.EVENT_ID_READER, EVENT_NAME_READER, buf);
     }
 
     public static void emitWalTxn(
@@ -234,6 +275,49 @@ public final class ProfilerEvents {
         return mapsLine.endsWith(LIB_SUFFIX) ? mapsLine.substring(mapsLine.indexOf('/')) : null;
     }
 
+    static void emitMmap(
+            int memoryTag,
+            long len,
+            long offset,
+            int flags,
+            int osFd,
+            long address,
+            long oldAddress,
+            long oldLen,
+            int oldRefs,
+            long durNs
+    ) {
+        if (!isEnabled()) {
+            return;
+        }
+        final PayloadBuffer buf = BUFFERS.get();
+        buf.reset();
+        buf.putTag("tag", memoryTag);
+        buf.putLong("len", len);
+        buf.putLong("off", offset);
+        buf.putAscii("flags", (flags & Files.MAP_RW) != 0 ? "rw" : "ro");
+        buf.putInt("fd", osFd);
+        buf.putHex("addr", address);
+        if (oldRefs > 0) {
+            buf.putHex("old_addr", oldAddress);
+            buf.putLong("old_len", oldLen);
+            buf.putInt("old_refs", oldRefs);
+        }
+        buf.putLong("dur_ns", durNs);
+        emit(Native.EVENT_ID_MMAP, EVENT_NAME_MMAP, buf);
+    }
+
+    static void emitPageFaults(String span, long minor, long major, long userMicros, long systemMicros) {
+        final PayloadBuffer buf = BUFFERS.get();
+        buf.reset();
+        buf.putAscii("span", span);
+        buf.putLong("minor", minor);
+        buf.putLong("major", major);
+        buf.putLong("user_us", userMicros);
+        buf.putLong("sys_us", systemMicros);
+        emit(Native.EVENT_ID_PAGE_FAULTS, EVENT_NAME_PAGE_FAULTS, buf);
+    }
+
     private static void emit(int eventTypeId, @NotNull String eventName, @NotNull PayloadBuffer buf) {
         final MethodHandle emitHandle = Native.EMIT_EVENT;
         if (emitHandle != null && eventTypeId >= 0) {
@@ -276,8 +360,11 @@ public final class ProfilerEvents {
         private static final int EVENT_ID_MMAP;
         private static final int EVENT_ID_MREMAP;
         private static final int EVENT_ID_MUNMAP;
+        private static final int EVENT_ID_PAGE_FAULTS;
+        private static final int EVENT_ID_PARTITION_MERGE;
         private static final int EVENT_ID_PARTITION_SPLIT;
         private static final int EVENT_ID_QUERY;
+        private static final int EVENT_ID_READER;
         private static final int EVENT_ID_WAL_TXN;
         private static final boolean NATIVE_ENABLED;
         private static final @Nullable MethodHandle REGISTER_EVENT;
@@ -352,14 +439,20 @@ public final class ProfilerEvents {
                 EVENT_ID_MREMAP = registerEventType(EVENT_NAME_MREMAP);
                 EVENT_ID_MUNMAP = registerEventType(EVENT_NAME_MUNMAP);
                 EVENT_ID_QUERY = registerEventType(EVENT_NAME_QUERY);
+                EVENT_ID_READER = registerEventType(EVENT_NAME_READER);
                 EVENT_ID_WAL_TXN = registerEventType(EVENT_NAME_WAL_TXN);
+                EVENT_ID_PAGE_FAULTS = registerEventType(EVENT_NAME_PAGE_FAULTS);
+                EVENT_ID_PARTITION_MERGE = registerEventType(EVENT_NAME_PARTITION_MERGE);
                 EVENT_ID_PARTITION_SPLIT = registerEventType(EVENT_NAME_PARTITION_SPLIT);
             } else {
                 EVENT_ID_MMAP = -1;
                 EVENT_ID_MREMAP = -1;
                 EVENT_ID_MUNMAP = -1;
                 EVENT_ID_QUERY = -1;
+                EVENT_ID_READER = -1;
                 EVENT_ID_WAL_TXN = -1;
+                EVENT_ID_PAGE_FAULTS = -1;
+                EVENT_ID_PARTITION_MERGE = -1;
                 EVENT_ID_PARTITION_SPLIT = -1;
             }
         }

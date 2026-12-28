@@ -66,6 +66,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.ProfilerEvents;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.std.datetime.NanosecondClock;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -355,8 +356,12 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             final ResourcePoolSupervisor<TableReader> prevSupervisor = executionContext.getReaderPoolSupervisor();
             executionContext.setReaderPoolSupervisor(this);
             try {
-                final RecordCursor baseCursor = base.getCursor(executionContext);
-                cursor.of(baseCursor); // this should not fail, it is just variable assignment
+                final String previous = startQuerySpan(":open");
+                try {
+                    cursor.of(base.getCursor(executionContext));
+                } finally {
+                    ProfilerSpans.switchTo(previous);
+                }
             } catch (Throwable th) {
                 cursor.close0(th);
                 throw th;
@@ -395,8 +400,12 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             final ResourcePoolSupervisor<TableReader> prevSupervisor = executionContext.getReaderPoolSupervisor();
             executionContext.setReaderPoolSupervisor(this);
             try {
-                final PageFrameCursor baseCursor = pageFrameCursorFactory.getPageFrameCursor(executionContext, order);
-                pageFrameCursor.of(baseCursor);
+                final String previous = startQuerySpan(":open");
+                try {
+                    pageFrameCursor.of(pageFrameCursorFactory.getPageFrameCursor(executionContext, order));
+                } finally {
+                    ProfilerSpans.switchTo(previous);
+                }
             } catch (Throwable th) {
                 pageFrameCursor.close0(th);
                 throw th;
@@ -445,6 +454,19 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     @Override
     public void onResourceBorrowed(TableReader resource) {
         readers.add(resource);
+        // A different query can reload the reader before this one first touches its pages.
+        if (ProfilerEvents.isEnabled() && !executionContext.isValidationOnly()) {
+            final TableToken table = resource.getTableToken();
+            ProfilerEvents.emitReader(
+                    sqlId,
+                    table.getTableName(),
+                    table.getTableId(),
+                    resource.getTxn(),
+                    resource.getSeqTxn(),
+                    resource.size(),
+                    resource.getPartitionCount()
+            );
+        }
     }
 
     @Override
@@ -556,6 +578,12 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         if (clientWaitStartNanos == -1 && executionContext != null) {
             clientWaitStartNanos = clock.getTicks();
         }
+    }
+
+    // Only scope synchronous cursor calls. An open cursor can sit idle while the
+    // consumer reads another result on the same thread.
+    private String startQuerySpan(String phase) {
+        return ProfilerSpans.switchTo(ProfilerSpans.isEnabled() && !executionContext.isValidationOnly() ? "q:" + sqlId + phase : null);
     }
 
     private void unregisterAndCleanup(@Nullable Throwable th) {
@@ -727,11 +755,19 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         @Override
         public @Nullable PageFrame next(long skipTarget) {
             try {
-                final PageFrame frame = baseCursor.next(skipTarget);
-                if (frame != null && firstRowNanos == -1) {
-                    firstRowNanos = clock.getTicks() - beginNanos;
+                if (firstRowNanos != -1) {
+                    return baseCursor.next(skipTarget);
                 }
-                return frame;
+                final String previous = startQuerySpan(":first");
+                try {
+                    final PageFrame frame = baseCursor.next(skipTarget);
+                    if (frame != null) {
+                        firstRowNanos = clock.getTicks() - beginNanos;
+                    }
+                    return frame;
+                } finally {
+                    ProfilerSpans.switchTo(previous);
+                }
             } catch (Throwable th) {
                 close0(th);
                 throw th;
@@ -873,11 +909,19 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         @Override
         public boolean hasNext() {
             try {
-                final boolean hasNext = base.hasNext();
-                if (hasNext && firstRowNanos == -1) {
-                    firstRowNanos = clock.getTicks() - beginNanos;
+                if (firstRowNanos != -1) {
+                    return base.hasNext();
                 }
-                return hasNext;
+                final String previous = startQuerySpan(":first");
+                try {
+                    final boolean hasNext = base.hasNext();
+                    if (hasNext) {
+                        firstRowNanos = clock.getTicks() - beginNanos;
+                    }
+                    return hasNext;
+                } finally {
+                    ProfilerSpans.switchTo(previous);
+                }
             } catch (Throwable th) {
                 close0(th);
                 throw th;

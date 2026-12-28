@@ -215,7 +215,7 @@ public final class MmapCache {
                     // Someone else is using the record, we need to create a new one
                     assert record.count > 1 : "invalid reference count in mmap cache";
                     // if mmap0() throws then we change nothing
-                    newAddress = mmap0(fd, newSize, 0, Files.MAP_RO, memoryTag);
+                    newAddress = mmap0(fd, newSize, 0, Files.MAP_RO, memoryTag, record.address, record.length, record.count);
 
                     // yay, mmap0() did not throw! it could still return -1 though
                     if (newAddress != FilesFacade.MAP_FAILED) {
@@ -296,13 +296,17 @@ public final class MmapCache {
     }
 
     private static long mmap0(int fd, long len, long offset, int flags, int memoryTag) {
+        return mmap0(fd, len, offset, flags, memoryTag, 0, 0, 0);
+    }
+
+    private static long mmap0(int fd, long len, long offset, int flags, int memoryTag, long oldAddress, long oldLen, int oldRefs) {
         final boolean prof = ProfilerEvents.isEnabled();
         final long startNs = prof ? System.nanoTime() : 0;
         long address = Files.mmap0(fd, len, offset, flags, 0);
         if (address != FilesFacade.MAP_FAILED) {
             Unsafe.recordMemAlloc(len, memoryTag);
             if (prof) {
-                ProfilerEvents.emitMmap(memoryTag, len, offset, flags, fd, address, System.nanoTime() - startNs);
+                ProfilerEvents.emitMmap(memoryTag, len, offset, flags, fd, address, oldAddress, oldLen, oldRefs, System.nanoTime() - startNs);
             }
         }
         return address;
