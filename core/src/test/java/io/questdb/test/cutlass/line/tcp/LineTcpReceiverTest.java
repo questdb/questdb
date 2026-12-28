@@ -25,6 +25,8 @@
 package io.questdb.test.cutlass.line.tcp;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoError;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.PartitionBy;
@@ -50,6 +52,7 @@ import io.questdb.client.cutlass.line.LineTcpSenderV2;
 import io.questdb.client.cutlass.line.tcp.PlainTcpLineChannel;
 import io.questdb.client.network.NetworkFacadeImpl;
 import io.questdb.cutlass.line.tcp.LineTcpReceiver;
+import io.questdb.cutlass.line.tcp.TableUpdateDetails;
 import io.questdb.griffin.SqlException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -70,8 +73,10 @@ import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TableModel;
@@ -95,7 +100,9 @@ import java.security.interfaces.ECPublicKey;
 import java.util.Base64;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import static io.questdb.cutlass.auth.AuthUtils.EC_ALGORITHM;
@@ -153,6 +160,123 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
     public void tearDown() throws Exception {
         path.close();
         super.tearDown();
+    }
+
+    @Test
+    public void testRollbackMsyncEioOnWriterReleaseDoesNotRetainClosedWriter() throws Exception {
+        // When LineTcpWriterJob releases a non-WAL writer after an append error and rollback msync hits
+        // col-0-only fatal EIO under SYNC, TableUpdateDetails.releaseWriter() and LineTcpWriterJob.drainQueue()
+        // must still null writerAPI/metadataService and remove the TUD from assignedTables instead of leaving
+        // a closed TableWriter to be ticked or reactivated. Also verify TableUpdateDetails.closeNoLock().
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        commitIntervalDefault = 60_000;
+        final AtomicLong colFd = new AtomicLong(-1);
+        final SOCountDownLatch rowWrittenLatch = new SOCountDownLatch(1);
+        final AtomicBoolean failAddColOpen = new AtomicBoolean();
+        final AtomicBoolean failRollbackMsync = new AtomicBoolean();
+        final AtomicBoolean msyncFired = new AtomicBoolean();
+        final FilesFacade customFf = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                if (fd == colFd.get() && addr != FilesFacade.MAP_FAILED) {
+                    rowWrittenLatch.countDown();
+                }
+                return addr;
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "releaseWriter".equals(f.getMethodName()) || "closeNoLock".equals(f.getMethodName())))
+                        && failRollbackMsync.compareAndSet(true, false)) {
+                    msyncFired.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected ilp rollback msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.containsAscii(name, "newcol.d") && failAddColOpen.compareAndSet(true, false)) {
+                    failRollbackMsync.set(true);
+                    throw new CairoError("injected non-sync addColumn openRW failure");
+                }
+                final long fd = super.openRW(name, opts);
+                if (fd != -1 && Utf8s.endsWithAscii(name, "v.d")) {
+                    colFd.set(fd);
+                }
+                return fd;
+            }
+        };
+
+        try {
+            runInContext(customFf, receiver -> {
+                execute("CREATE TABLE ilp_rel_eio (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final SOCountDownLatch writerReturnedLatch = new SOCountDownLatch(1);
+                engine.setPoolListener((factoryType, _, name, event, _, _) -> {
+                    if (factoryType == PoolListener.SRC_WRITER
+                            && event == PoolListener.EV_RETURN
+                            && name != null && Chars.equals("ilp_rel_eio", name.getTableName())) {
+                        writerReturnedLatch.countDown();
+                    }
+                });
+                try {
+                    send("ilp_rel_eio", WAIT_NO_WAIT, () -> sendToSocket("ilp_rel_eio v=1i 1000000000\n"));
+                    Assert.assertTrue("row 1 must open column v.d", rowWrittenLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                    failAddColOpen.set(true);
+                    send("ilp_rel_eio", WAIT_NO_WAIT, () -> sendToSocket("ilp_rel_eio v=2i,newcol=1i 2000000000\n"));
+                    Assert.assertTrue("append error must trigger writer release", writerReturnedLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                    Assert.assertTrue("rollback msync EIO must have fired on release", msyncFired.get());
+                    Assert.assertTrue(engine.isDurabilityFailed());
+                } finally {
+                    failAddColOpen.set(false);
+                    failRollbackMsync.set(false);
+                    engine.setPoolListener(null);
+                    engine.resetDurabilityFailure();
+                }
+
+                // Direct TableUpdateDetails.closeNoLock() coverage when writerAPI.close() throws CairoError.
+                execute("CREATE TABLE ilp_close_eio (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final TableToken tok = engine.verifyTableName("ilp_close_eio");
+                final TableWriter writer = getWriter(tok);
+                final TableWriter.Row row = writer.newRow(1_000_000L);
+                row.putLong(0, 7L);
+                row.append();
+                msyncFired.set(false);
+                final TableUpdateDetails tud = new TableUpdateDetails(
+                        engine,
+                        sqlExecutionContext.getSecurityContext(),
+                        writer,
+                        0,
+                        null,
+                        new Utf8String("ilp_close_eio"),
+                        null,
+                        60_000L,
+                        false,
+                        1000L
+                ) {
+                };
+                failRollbackMsync.set(true);
+                try {
+                    tud.close();
+                    Assert.fail("expected CairoError from TableUpdateDetails.close()");
+                } catch (CairoError expected) {
+                    Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                    Assert.assertTrue(engine.isDurabilityFailed());
+                } finally {
+                    failRollbackMsync.set(false);
+                    engine.resetDurabilityFailure();
+                }
+                Assert.assertTrue("closeNoLock msync EIO must have fired", msyncFired.get());
+                Assert.assertNull("closeNoLock must null writerAPI even when close throws", tud.getWriter());
+                Assert.assertEquals(Integer.MIN_VALUE, tud.getWriterThreadId());
+                tud.close();
+            }, false, 30_000);
+        } finally {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        }
     }
 
     @Test

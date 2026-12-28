@@ -24,6 +24,7 @@
 
 package io.questdb.cutlass.http;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 
@@ -44,33 +45,52 @@ public class LocalValueMap implements Closeable, Mutable {
 
     @Override
     public void clear() {
+        Throwable failure = null;
         for (int i = 0, n = table.length; i < n; i++) {
             Entry e = table[i];
             if (e != null && e.value instanceof Mutable) {
-                ((Mutable) e.value).clear();
+                try {
+                    ((Mutable) e.value).clear();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
             }
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     public void close() {
+        Throwable failure = null;
         for (int i = 0, n = table.length; i < n; i++) {
             Entry e = table[i];
             if (e != null) {
-                e.value = Misc.freeIfCloseable(e.value);
+                try {
+                    e.value = Misc.freeIfCloseable(e.value);
+                } catch (Throwable th) {
+                    e.value = null;
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
                 e.k = null;
             }
             table[i] = null;
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void disconnect() {
+        Throwable failure = null;
         for (int i = 0, n = table.length; i < n; i++) {
             Entry e = table[i];
             if (e != null && e.value instanceof ConnectionAware) {
-                ((ConnectionAware) e.value).onDisconnected();
+                try {
+                    ((ConnectionAware) e.value).onDisconnected();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
             }
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @SuppressWarnings("unchecked")

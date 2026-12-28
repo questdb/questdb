@@ -103,31 +103,42 @@ public class CairoTextWriter implements Closeable, Mutable {
     @Override
     public void clear() {
         otherToTimestampAdapterPool.clear();
-        writer = Misc.free(writer);
-        metadata = null;
-        columnErrorCounts.clear();
-        timestampAdapter = null;
-        writtenLineCount = 0;
-        warnings = TextLoadWarning.NONE;
-        designatedTimestampColumnName = null;
-        designatedTimestampIndex = NO_INDEX;
-        timestampIndex = NO_INDEX;
-        importedTimestampColumnName = null;
-        maxUncommittedRows = -1;
-        o3MaxLag = -1;
-        remapIndex.clear();
-        create = true;
+        try {
+            writer = Misc.free(writer);
+        } finally {
+            writer = null;
+            metadata = null;
+            columnErrorCounts.clear();
+            timestampAdapter = null;
+            writtenLineCount = 0;
+            warnings = TextLoadWarning.NONE;
+            designatedTimestampColumnName = null;
+            designatedTimestampIndex = NO_INDEX;
+            timestampIndex = NO_INDEX;
+            importedTimestampColumnName = null;
+            maxUncommittedRows = -1;
+            o3MaxLag = -1;
+            remapIndex.clear();
+            create = true;
+        }
     }
 
     @Override
     public void close() {
-        clear();
-        ddlMem.close();
+        try {
+            clear();
+        } finally {
+            ddlMem.close();
+        }
     }
 
     public void closeWriter() {
-        writer = Misc.free(writer);
-        metadata = null;
+        try {
+            writer = Misc.free(writer);
+        } finally {
+            writer = null;
+            metadata = null;
+        }
     }
 
     public void commit() {

@@ -164,10 +164,13 @@ class LineTcpWriterJob implements Job, Closeable {
                 }
 
                 if (isCloseWriter && tud.getWriter() != null) {
-                    scheduler.processWriterReleaseEvent(event, workerId);
-                    assignedTables.remove(tud);
-                    tud.setAssignedToJob(false);
-                    nextCommitTime = millisecondClock.getTicks();
+                    try {
+                        scheduler.processWriterReleaseEvent(event, workerId);
+                    } finally {
+                        assignedTables.remove(tud);
+                        tud.setAssignedToJob(false);
+                        nextCommitTime = millisecondClock.getTicks();
+                    }
                 }
             } catch (Throwable ex) {
                 LOG.error().$("failed to process ILP event because of exception [ex=").$(ex).I$();

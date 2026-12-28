@@ -27,6 +27,7 @@ package io.questdb.test.cutlass.http;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
@@ -61,12 +62,16 @@ import io.questdb.test.cairo.view.ViewCompileParker;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;
+
+import java.io.OutputStream;
+import java.net.Socket;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -486,6 +491,107 @@ public class ImportIODispatcherTest extends AbstractTest {
         } finally {
             LogFactory.disableGuaranteedLogging(CairoEngine.class);
         }
+    }
+
+    @Test
+    public void testMidUploadDisconnectRollbackMsyncEioFreesContext() throws Exception {
+        // An HTTP /imp upload with an uncommitted row in a 1-column non-WAL table disconnects while
+        // rollback msync throws fatal EIO in SYNC mode. AbstractIODispatcher.doDisconnect ->
+        // WeakObjectPoolBase.push -> HttpConnectionContext.clear() -> TextImportProcessorState.clear()
+        // must close the context (freeing TextLoader and HTTP buffers), decrement connectionCount, and
+        // leave zero native memory or fd leaks.
+        final AtomicLong colFd = new AtomicLong(-1);
+        final SOCountDownLatch rowWrittenLatch = new SOCountDownLatch(1);
+        final AtomicBoolean failRollbackMsync = new AtomicBoolean();
+        final AtomicBoolean msyncFired = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                if (fd == colFd.get() && addr != FilesFacade.MAP_FAILED) {
+                    rowWrittenLatch.countDown();
+                }
+                return addr;
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async
+                        && StackWalker.getInstance().walk(s -> s.anyMatch(f -> "freeColumns".equals(f.getMethodName())))
+                        && failRollbackMsync.compareAndSet(true, false)) {
+                    msyncFired.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected http imp disconnect msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd != -1 && Utf8s.endsWithAscii(name, "v.d")) {
+                    colFd.set(fd);
+                }
+                return fd;
+            }
+        };
+
+        final DefaultTestCairoConfiguration syncConfig = new DefaultTestCairoConfiguration(root) {
+            @Override
+            public int getCommitMode() {
+                return CommitMode.SYNC;
+            }
+
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+        };
+
+        new HttpQueryTestBuilder()
+                .withTempFolder(root)
+                .withWorkerCount(1)
+                .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder())
+                .withTelemetry(false)
+                .run(syncConfig, (engine, sqlExecutionContext) -> {
+                    engine.execute("CREATE TABLE imp_disc_eio (v INT)", sqlExecutionContext);
+                    final SOCountDownLatch writerReturnedLatch = new SOCountDownLatch(1);
+                    engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                        if (factoryType == PoolListener.SRC_WRITER
+                                && event == PoolListener.EV_RETURN
+                                && name != null && Chars.equals("imp_disc_eio", name.getTableName())) {
+                            writerReturnedLatch.countDown();
+                        }
+                    });
+                    try {
+                        final StringBuilder partialUpload = new StringBuilder()
+                                .append("POST /imp?name=imp_disc_eio&forceHeader=true&delimiter=, HTTP/1.1\r\n")
+                                .append("Host: localhost:9001\r\n")
+                                .append("Content-Length: 100000\r\n")
+                                .append("Content-Type: multipart/form-data; boundary=----b1\r\n")
+                                .append("\r\n")
+                                .append("------b1\r\n")
+                                .append("Content-Disposition: form-data; name=\"data\"; filename=\"d.csv\"\r\n")
+                                .append("\r\n")
+                                .append("v\r\n");
+                        for (int i = 0; i < 120; i++) {
+                            partialUpload.append(i).append("\r\n");
+                        }
+                        try (Socket client = new Socket("127.0.0.1", 9001)) {
+                            final OutputStream out = client.getOutputStream();
+                            out.write(partialUpload.toString().getBytes(StandardCharsets.UTF_8));
+                            out.flush();
+                            Assert.assertTrue("upload chunk must open column v.d", rowWrittenLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                            failRollbackMsync.set(true);
+                        }
+                        Assert.assertTrue("disconnect must release TableWriter", writerReturnedLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                        Assert.assertTrue("rollback msync EIO must have fired on disconnect", msyncFired.get());
+                        Assert.assertTrue(engine.isDurabilityFailed());
+                    } finally {
+                        failRollbackMsync.set(false);
+                        engine.setPoolListener(null);
+                        engine.resetDurabilityFailure();
+                    }
+                });
     }
 
     @Test

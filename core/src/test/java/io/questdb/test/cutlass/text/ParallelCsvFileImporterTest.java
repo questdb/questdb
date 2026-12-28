@@ -51,7 +51,9 @@ import io.questdb.cutlass.text.CopyImportRequestJob;
 import io.questdb.cutlass.text.CopyImportTask;
 import io.questdb.cutlass.text.ParallelCsvFileImporter.PartitionInfo;
 import io.questdb.cutlass.text.ParallelCsvFileImporter;
+import io.questdb.cutlass.text.SerialCsvFileImporter;
 import io.questdb.cutlass.text.TextImportException;
+import io.questdb.cutlass.text.TextLoader;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -71,9 +73,11 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
@@ -652,11 +656,13 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         // to TextImportException), keep removeWorkDir suppressed, preserve the newly created table, and leak zero fds/memory.
         final AtomicInteger attachRenames = new AtomicInteger();
         final AtomicBoolean failCleanUpMsync = new AtomicBoolean();
+        final AtomicBoolean cleanUpMsyncFired = new AtomicBoolean();
         final AtomicBoolean failWorkDirRmdir = new AtomicBoolean();
         final FilesFacade case1Ff = new TestFilesFacadeImpl() {
             @Override
             public void msync(long addr, long len, boolean async) {
                 if (!async && isCalledFrom("freeColumns") && failCleanUpMsync.compareAndSet(true, false)) {
+                    cleanUpMsyncFired.set(true);
                     throw CairoException.dataSyncFailure(this, 5, "msync", "injected cleanUp freeColumns msync EIO");
                 }
                 super.msync(addr, len, async);
@@ -701,7 +707,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             engine.resetDurabilityFailure();
                         }
                     }
-                    Assert.assertFalse("cleanUp freeColumns msync fault must have fired", failCleanUpMsync.get());
+                    Assert.assertTrue("cleanUp freeColumns msync fault must have fired", cleanUpMsyncFired.get());
                     Assert.assertNotNull("target table must remain registered", engine.getTableTokenIfExists("new_cleanup_msync_eio"));
                 }
         );
@@ -713,12 +719,14 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         // removeWorkDir failures attached as suppressed, table preserved, and zero fd/memory leaks.
         final AtomicInteger case2AttachRenames = new AtomicInteger();
         final AtomicBoolean failFinallyMsync = new AtomicBoolean();
+        final AtomicBoolean finallyMsyncFired = new AtomicBoolean();
         final AtomicBoolean failCase2WorkDirRmdir = new AtomicBoolean();
         final FilesFacade case2Ff = new TestFilesFacadeImpl() {
             @Override
             public void msync(long addr, long len, boolean async) {
                 if (!async && isCalledFrom("doClose") && isCalledFrom("freeColumns")
                         && failFinallyMsync.compareAndSet(true, false)) {
+                    finallyMsyncFired.set(true);
                     throw CairoException.dataSyncFailure(this, 5, "msync", "injected finally closeWriter msync EIO");
                 }
                 super.msync(addr, len, async);
@@ -764,7 +772,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             engine.resetDurabilityFailure();
                         }
                     }
-                    Assert.assertFalse("finally closeWriter msync fault must have fired", failFinallyMsync.get());
+                    Assert.assertTrue("finally closeWriter msync fault must have fired", finallyMsyncFired.get());
                     Assert.assertNotNull("target table must remain registered", engine.getTableTokenIfExists("new_finally_msync_eio"));
                 }
         );
@@ -833,11 +841,13 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         // without poisoning stays TextImportException (does not poison the engine).
         final AtomicInteger case4AttachRenames = new AtomicInteger();
         final AtomicBoolean failCase4CleanUpMsync = new AtomicBoolean();
+        final AtomicBoolean case4CleanUpMsyncFired = new AtomicBoolean();
         final AtomicBoolean failCase4WorkDirRmdir = new AtomicBoolean();
         final FilesFacade case4Ff = new TestFilesFacadeImpl() {
             @Override
             public void msync(long addr, long len, boolean async) {
                 if (isCalledFrom("freeColumns") && failCase4CleanUpMsync.compareAndSet(true, false)) {
+                    case4CleanUpMsyncFired.set(true);
                     throw CairoException.dataSyncFailure(this, 5, "msync", "injected async cleanUp msync failure");
                 }
                 super.msync(addr, len, async);
@@ -878,7 +888,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             failCase4WorkDirRmdir.set(false);
                         }
                     }
-                    Assert.assertFalse("async cleanUp msync fault must have fired", failCase4CleanUpMsync.get());
+                    Assert.assertTrue("async cleanUp msync fault must have fired", case4CleanUpMsyncFired.get());
                 }
         );
     }
@@ -893,6 +903,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         // table must remain intact.
         final AtomicBoolean failMoveRename = new AtomicBoolean();
         final AtomicBoolean poisonOnCleanUpReturn = new AtomicBoolean();
+        final AtomicBoolean poisonOnCleanUpReturnFired = new AtomicBoolean();
         final AtomicBoolean failWorkDirRmdir = new AtomicBoolean();
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
@@ -922,6 +933,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                                 && event == PoolListener.EV_RETURN
                                 && tableToken != null && "new_cleanup_err".equals(tableToken.getTableName())
                                 && poisonOnCleanUpReturn.compareAndSet(true, false)) {
+                            poisonOnCleanUpReturnFired.set(true);
                             Assert.assertNotNull(engine.poisonOnDataSyncFailure(
                                     CairoException.dataSyncFailureCarry(5, "fsync").put("injected cleanUp sibling EIO")
                             ));
@@ -950,7 +962,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             engine.resetDurabilityFailure();
                         }
                     }
-                    Assert.assertFalse("sibling poison must have fired during cleanUp()", poisonOnCleanUpReturn.get());
+                    Assert.assertTrue("sibling poison must have fired during cleanUp()", poisonOnCleanUpReturnFired.get());
                     Assert.assertNotNull("poisoned cleanUp must not drop the newly created table", engine.getTableTokenIfExists("new_cleanup_err"));
                 }
         );
@@ -990,6 +1002,138 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                     Assert.assertTrue(poisonedAfterAttach.get());
                     Assert.assertFalse("must not report STATUS_FINISHED on a poisoned engine", reportedImportFinished.get());
                     Assert.assertNotNull(engine.getTableTokenIfExists("new_post_flush_poison"));
+                }
+        );
+    }
+
+    @Test
+    public void testSerialCsvFileImporterRollbackMsyncEioFreesBufferAndClearsState() throws Exception {
+        // Case 1: SerialCsvFileImporter.process() fails on the 2nd chunk with uncommitted rows in a
+        // 1-column (col-0-only EIO) non-WAL table under SYNC. finally -> textLoader.clear() -> TableWriter.close()
+        // throws CairoError on rollback msync EIO; process() must still free its NATIVE_IMPORT buffer and clear state.
+        final AtomicBoolean failRollbackMsync = new AtomicBoolean();
+        final AtomicBoolean rollbackMsyncFired = new AtomicBoolean();
+        final AtomicBoolean failSecondChunkRead = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && isCalledFrom("freeColumns") && failRollbackMsync.compareAndSet(true, false)) {
+                    rollbackMsyncFired.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected serial rollback msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public long read(long fd, long buf, long len, long offset) {
+                if (failSecondChunkRead.get() && isCalledFrom("process")) {
+                    if (offset == 0) {
+                        final long n = super.read(fd, buf, len, 0);
+                        int newlines = 0;
+                        for (long i = 0; i < n; i++) {
+                            if (Unsafe.getUnsafe().getByte(buf + i) == '\n' && ++newlines == 2) {
+                                return i + 1;
+                            }
+                        }
+                        return n;
+                    }
+                    failRollbackMsync.set(true);
+                    return -1;
+                }
+                return super.read(fd, buf, len, offset);
+            }
+        };
+
+        executeWithPool(
+                1, 8, ff, CommitMode.SYNC,
+                (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
+                    final long importMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_IMPORT);
+                    failSecondChunkRead.set(true);
+                    try (SerialCsvFileImporter importer = new SerialCsvFileImporter(engine)) {
+                        importer.of(
+                                "serial_rollback_eio",
+                                "test-alltypes-with-gaps.csv",
+                                1,
+                                (byte) ',',
+                                null,
+                                null,
+                                true,
+                                sqlExecutionContext.getCircuitBreaker(),
+                                Atomicity.SKIP_ALL
+                        );
+                        try {
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected CairoError from SerialCsvFileImporter rollback msync EIO");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "injected serial rollback msync EIO");
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failSecondChunkRead.set(false);
+                            failRollbackMsync.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                    }
+                    Assert.assertTrue("rollback msync EIO must have fired", rollbackMsyncFired.get());
+                    Assert.assertEquals(
+                            "SerialCsvFileImporter.process() must free NATIVE_IMPORT buffer when textLoader.clear() throws",
+                            importMemBefore,
+                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_IMPORT)
+                    );
+
+                    // Case 2: TextLoader.close() and TextLoader.closeWriter() with an uncommitted 1-column
+                    // non-WAL TableWriter hitting rollback msync EIO must free ddlMem/TextLoader buffers and null writer.
+                    engine.execute("CREATE TABLE tl_rollback_eio (v INT)", sqlExecutionContext);
+                    final byte[] csvBytes = "v\n42\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    final long buf = Unsafe.malloc(csvBytes.length, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        for (int i = 0; i < csvBytes.length; i++) {
+                            Unsafe.getUnsafe().putByte(buf + i, csvBytes[i]);
+                        }
+
+                        rollbackMsyncFired.set(false);
+                        final TextLoader closeLoader = new TextLoader(engine);
+                        closeLoader.configureDestination(new Utf8String("tl_rollback_eio"), false, Atomicity.SKIP_ALL, PartitionBy.NONE, null, null);
+                        closeLoader.configureColumnDelimiter((byte) ',');
+                        closeLoader.setForceHeaders(true);
+                        closeLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+                        closeLoader.parse(buf, buf + csvBytes.length, AllowAllSecurityContext.INSTANCE);
+                        failRollbackMsync.set(true);
+                        try {
+                            closeLoader.close();
+                            Assert.fail("expected CairoError from TextLoader.close()");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failRollbackMsync.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                        Assert.assertTrue("TextLoader.close() msync EIO must have fired", rollbackMsyncFired.get());
+
+                        rollbackMsyncFired.set(false);
+                        try (TextLoader closeWriterLoader = new TextLoader(engine)) {
+                            closeWriterLoader.configureDestination(new Utf8String("tl_rollback_eio"), false, Atomicity.SKIP_ALL, PartitionBy.NONE, null, null);
+                            closeWriterLoader.configureColumnDelimiter((byte) ',');
+                            closeWriterLoader.setForceHeaders(true);
+                            closeWriterLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+                            closeWriterLoader.parse(buf, buf + csvBytes.length, AllowAllSecurityContext.INSTANCE);
+                            failRollbackMsync.set(true);
+                            try {
+                                closeWriterLoader.closeWriter();
+                                Assert.fail("expected CairoError from TextLoader.closeWriter()");
+                            } catch (CairoError expected) {
+                                Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                                Assert.assertTrue(engine.isDurabilityFailed());
+                            } finally {
+                                failRollbackMsync.set(false);
+                                engine.resetDurabilityFailure();
+                            }
+                            Assert.assertTrue("TextLoader.closeWriter() msync EIO must have fired", rollbackMsyncFired.get());
+                        }
+                    } finally {
+                        Unsafe.free(buf, csvBytes.length, MemoryTag.NATIVE_DEFAULT);
+                    }
                 }
         );
     }

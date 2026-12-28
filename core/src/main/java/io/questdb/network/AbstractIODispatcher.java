@@ -505,15 +505,17 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
                 .$(", fd=").$(fd)
                 .$(", src=").$(DISCONNECT_SOURCES[src])
                 .I$();
-        if (closed) {
-            Misc.free(context);
-        } else {
-            ioContextFactory.done(context);
+        try {
+            if (closed) {
+                Misc.free(context);
+            } else {
+                ioContextFactory.done(context);
+            }
+        } finally {
+            connectionCount.decrementAndGet();
+            checkConnectionLimitAndRestartListener();
+            connectionCountGauge.dec();
         }
-
-        connectionCount.decrementAndGet();
-        checkConnectionLimitAndRestartListener();
-        connectionCountGauge.dec();
     }
 
     // returns monotonically growing operation identifier

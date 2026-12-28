@@ -107,33 +107,39 @@ public class TextLoader implements Closeable, Mutable {
 
     @Override
     public void clear() {
-        textWriter.clear();
-        if (lexer != null) {
-            lexer.clear();
-            lexer = null;
+        try {
+            textWriter.clear();
+        } finally {
+            if (lexer != null) {
+                lexer.clear();
+                lexer = null;
+            }
+            textMetadataParser.clear();
+            textMetadataDetector.clear();
+            jsonLexer.clear();
+            forceHeaders = false;
+            columnDelimiter = -1;
+            typeManager.clear();
+            timestampAdapter = null;
+            skipLinesWithExtraValues = true;
+            tableName = null;
         }
-        textMetadataParser.clear();
-        textMetadataDetector.clear();
-        jsonLexer.clear();
-        forceHeaders = false;
-        columnDelimiter = -1;
-        typeManager.clear();
-        timestampAdapter = null;
-        skipLinesWithExtraValues = true;
-        tableName = null;
     }
 
     @Override
     public void close() {
-        Misc.free(textWriter);
-        Misc.free(tlw);
-        Misc.free(textMetadataDetector);
-        Misc.free(textMetadataParser);
-        Misc.free(jsonLexer);
-        Misc.free(path);
-        Misc.free(textDelimiterScanner);
-        Misc.free(utf16Sink);
-        Misc.free(utf8Sink);
+        try {
+            Misc.free(textWriter);
+        } finally {
+            Misc.free(tlw);
+            Misc.free(textMetadataDetector);
+            Misc.free(textMetadataParser);
+            Misc.free(jsonLexer);
+            Misc.free(path);
+            Misc.free(textDelimiterScanner);
+            Misc.free(utf16Sink);
+            Misc.free(utf8Sink);
+        }
     }
 
     public void closeWriter() {

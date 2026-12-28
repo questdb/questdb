@@ -228,32 +228,39 @@ public class TableUpdateDetails implements Closeable {
         if (writerThreadId != Integer.MIN_VALUE) {
             LOG.info().$("closing table writer [tableName=").$(tableToken).$(']').$();
             closeLocals();
-            if (writerAPI != null) {
-                try {
-                    if (commitOnClose && engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
-                        final Lock lock = engine.getRoleSwitchReadLock();
-                        try {
-                            if (!engine.isReadOnlyMode() && isCommitAdmitted()) {
-                                authorizeCommit();
-                                writerAPI.commit();
+            try {
+                if (writerAPI != null) {
+                    try {
+                        if (commitOnClose && engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                            final Lock lock = engine.getRoleSwitchReadLock();
+                            try {
+                                if (!engine.isReadOnlyMode() && isCommitAdmitted()) {
+                                    authorizeCommit();
+                                    writerAPI.commit();
+                                }
+                            } finally {
+                                lock.unlock();
                             }
+                        }
+                    } catch (CairoException ex) {
+                        if (!ex.isTableDropped()) {
+                            putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
+                        }
+                    } catch (Throwable ex) {
+                        LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$(ex).I$();
+                    } finally {
+                        // returning to pool rolls back the transaction
+                        try {
+                            writerAPI = Misc.free(writerAPI);
                         } finally {
-                            lock.unlock();
+                            writerAPI = null;
+                            metadataService = null;
                         }
                     }
-                } catch (CairoException ex) {
-                    if (!ex.isTableDropped()) {
-                        putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
-                    }
-                } catch (Throwable ex) {
-                    LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$(ex).I$();
-                } finally {
-                    // returning to pool rolls back the transaction
-                    writerAPI = Misc.free(writerAPI);
-                    metadataService = null;
                 }
+            } finally {
+                writerThreadId = Integer.MIN_VALUE;
             }
-            writerThreadId = Integer.MIN_VALUE;
         }
     }
 
@@ -654,8 +661,12 @@ public class TableUpdateDetails implements Closeable {
             } finally {
                 // writer or FS can be in a bad state
                 // do not leave writer locked
-                writerAPI = Misc.free(writerAPI);
-                metadataService = null;
+                try {
+                    writerAPI = Misc.free(writerAPI);
+                } finally {
+                    writerAPI = null;
+                    metadataService = null;
+                }
             }
         }
     }

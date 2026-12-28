@@ -26,7 +26,10 @@ package io.questdb.test.cutlass.http;
 
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
+import io.questdb.cairo.CairoError;
+import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cutlass.http.ConnectionAware;
 import io.questdb.cutlass.http.DefaultHttpContextConfiguration;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.HttpAuthenticator;
@@ -37,6 +40,7 @@ import io.questdb.cutlass.http.HttpContextConfiguration;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpRawSocket;
 import io.questdb.cutlass.http.HttpRequestHeader;
+import io.questdb.cutlass.http.LocalValue;
 import io.questdb.cutlass.http.RejectProcessorFactory;
 import io.questdb.log.Log;
 import io.questdb.network.NetworkFacade;
@@ -45,6 +49,7 @@ import io.questdb.network.PlainSocket;
 import io.questdb.network.PlainSocketFactory;
 import io.questdb.network.Socket;
 import io.questdb.network.SocketFactory;
+import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectString;
@@ -55,6 +60,8 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractOomSweepTest;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.io.Closeable;
 
 public class HttpConnectionContextTest extends AbstractOomSweepTest {
 
@@ -81,6 +88,87 @@ public class HttpConnectionContextTest extends AbstractOomSweepTest {
                 Assert.assertEquals("clear() must disarm the breaker on pool return", -1, breaker.getFd());
                 Assert.assertFalse(breaker.isTimerSet());
             }
+        });
+    }
+
+    @Test
+    public void testClearResetAndCloseSurviveLocalValueMapErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            final LocalValue<FailingLocalEntry> failingKey = new LocalValue<>();
+            final LocalValue<TrackingLocalEntry> siblingKey = new LocalValue<>();
+
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+            final HttpConnectionContext context = new HttpConnectionContext(httpConfig, PlainSocketFactory.INSTANCE);
+            final FailingLocalEntry failing = new FailingLocalEntry();
+            final TrackingLocalEntry sibling = new TrackingLocalEntry();
+            failingKey.set(context, failing);
+            siblingKey.set(context, sibling);
+
+            final NetworkSqlExecutionCircuitBreaker breaker = context.getOrCreateCircuitBreaker(engine);
+            breaker.of(99);
+            breaker.resetTimer();
+
+            // reset() must still clear sibling LocalValueMap entries and disarm the breaker when an entry throws CairoError.
+            try {
+                context.reset();
+                Assert.fail("expected CairoError from reset()");
+            } catch (CairoError expected) {
+                Assert.assertSame(failing.clearError, expected);
+            }
+            Assert.assertEquals(1, sibling.clearCount);
+            Assert.assertEquals(-1, breaker.getFd());
+            Assert.assertFalse(breaker.isTimerSet());
+            Assert.assertSame(DenyAllSecurityContext.INSTANCE, context.getSecurityContext());
+
+            // clear() must run both reset() and localValueMap.disconnect(), disarm a switched breaker,
+            // reset securityContext, and fold the disconnect error onto reset's CairoError.
+            breaker.of(100);
+            breaker.resetTimer();
+            context.switchProtocol();
+            try {
+                context.clear();
+                Assert.fail("expected CairoError from clear()");
+            } catch (CairoError expected) {
+                Assert.assertSame(failing.clearError, expected);
+                Assert.assertEquals(1, expected.getSuppressed().length);
+                Assert.assertSame(failing.disconnectError, expected.getSuppressed()[0]);
+            }
+            Assert.assertEquals(2, sibling.clearCount);
+            Assert.assertEquals(1, sibling.disconnectCount);
+            Assert.assertEquals(-1, breaker.getFd());
+            Assert.assertFalse(breaker.isTimerSet());
+            Assert.assertSame(DenyAllSecurityContext.INSTANCE, context.getSecurityContext());
+
+            // close() must still close sibling LocalValueMap entries and free all context native buffers.
+            try {
+                context.close();
+                Assert.fail("expected CairoError from close()");
+            } catch (CairoError expected) {
+                Assert.assertSame(failing.closeError, expected);
+            }
+            Assert.assertEquals(1, sibling.closeCount);
+
+            // Also verify pre-allocated native buffers (recvBuffer, responseSink) and authenticator close
+            // cleanly when localValueMap.close() throws CairoError.
+            final CountingAuthenticator authenticator = new CountingAuthenticator();
+            final HttpFullFatServerConfiguration preAllocConfig = preallocatingConfiguration(
+                    () -> authenticator,
+                    DefaultFactoryProvider.INSTANCE.getRejectProcessorFactory()
+            );
+            final HttpConnectionContext preAllocCtx = new HttpConnectionContext(preAllocConfig, PlainSocketFactory.INSTANCE);
+            final FailingLocalEntry failing2 = new FailingLocalEntry();
+            final TrackingLocalEntry sibling2 = new TrackingLocalEntry();
+            failingKey.set(preAllocCtx, failing2);
+            siblingKey.set(preAllocCtx, sibling2);
+            try {
+                preAllocCtx.close();
+                Assert.fail("expected CairoError from pre-allocated close()");
+            } catch (CairoError expected) {
+                Assert.assertSame(failing2.closeError, expected);
+            }
+            Assert.assertEquals(1, sibling2.closeCount);
+            Assert.assertEquals(1, authenticator.closeCount);
+            Assert.assertSame(DenyAllSecurityContext.INSTANCE, preAllocCtx.getSecurityContext());
         });
     }
 
@@ -529,9 +617,51 @@ public class HttpConnectionContextTest extends AbstractOomSweepTest {
         }
     }
 
+    private static class FailingLocalEntry implements Mutable, Closeable, ConnectionAware {
+        final CairoError clearError = new CairoError("injected LocalValue clear error");
+        final CairoError closeError = new CairoError("injected LocalValue close error");
+        final CairoError disconnectError = new CairoError("injected LocalValue disconnect error");
+
+        @Override
+        public void clear() {
+            throw clearError;
+        }
+
+        @Override
+        public void close() {
+            throw closeError;
+        }
+
+        @Override
+        public void onDisconnected() {
+            throw disconnectError;
+        }
+    }
+
     private static class InjectedFailure extends RuntimeException {
         InjectedFailure() {
             super("injected factory failure", null, false, false);
+        }
+    }
+
+    private static class TrackingLocalEntry implements Mutable, Closeable, ConnectionAware {
+        int clearCount;
+        int closeCount;
+        int disconnectCount;
+
+        @Override
+        public void clear() {
+            clearCount++;
+        }
+
+        @Override
+        public void close() {
+            closeCount++;
+        }
+
+        @Override
+        public void onDisconnected() {
+            disconnectCount++;
         }
     }
 }
