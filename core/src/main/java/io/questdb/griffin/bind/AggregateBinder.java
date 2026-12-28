@@ -1615,6 +1615,14 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
+     * Whether the ORDER BY name may be one that a wildcard generates for an output column, as {@code id1} for the
+     * second {@code id} of a join. Only the bound projection tells, see {@link #validateWildcardNameOrder}.
+     */
+    private boolean isWildcardNameCandidate(ExpressionNode order, QueryModel model) {
+        return order.type == ExpressionNode.LITERAL && FunctionBinder.qualifierEnd(order, null) < 0 && hasWildcard(model);
+    }
+
+    /**
      * Whether the DISTINCT of an aggregating block keys its rows by the selected values, rather than by the outputs of
      * {@code aggregate}: they differ, or the outputs hold values that only the HAVING clause reads.
      */
@@ -2254,6 +2262,21 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
+     * Rejects an ORDER BY name that {@link #isWildcardNameCandidate} left open and that reads an unselected source
+     * column after all, as no column of {@code output}, the bound projection, bears it.
+     */
+    private void validateWildcardNameOrder(QueryModel model, QueryModel source, OutputSchema input, OutputSchema output) throws SqlException {
+        for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
+            final ExpressionNode order = source.getOrderBy().getQuick(i);
+            if (isWildcardNameCandidate(order, model) && orderProjectionIndex(order, output, output.getColumnCount()) < 0
+                    && isOmittedSourceColumn(order, model, source, input)
+                    && (model.isDistinct() || !isReadBySelectExpression(order, input))) {
+                throw orderNotSelected(order);
+            }
+        }
+    }
+
+    /**
      * Adds {@code key}, which the expression at {@code position} computes, as the next grouping key of
      * {@code aggregate}, an output column named {@code name}. A key of a type a map key cannot hold fails once the
      * statement has bound, see {@link BindContext#addKey}, and a key that passes a column of the aggregate's input
@@ -2436,11 +2459,15 @@ final class AggregateBinder implements Mutable {
                     continue;
                 }
                 if ((order.type == ExpressionNode.FUNCTION || order.type == ExpressionNode.OPERATION
-                        || isHorizonJoin && order.type == ExpressionNode.LITERAL && FunctionBinder.findColumn(order, input.getOutput(), null) >= 0)
+                        || isHorizonJoin && order.type == ExpressionNode.LITERAL && !isSelectAlias(order, model)
+                        && FunctionBinder.findColumn(order, input.getOutput(), null) >= 0)
                         && (!isHorizonJoin && !hasSelectAliases && !ctx.hasAggregate(order) && findGroupingExpression(order, source, aggregate) < 0
                         && !hasVirtualSelection
                         || hasUngroupedReference(order, model, source, aggregate, hasSelectAliases))) {
                     if (order.type == ExpressionNode.LITERAL && !isReadBySelectExpression(order, input.getOutput())) {
+                        if (isWildcardNameCandidate(order, model)) {
+                            continue;
+                        }
                         throw orderNotSelected(order);
                     }
                     if (sampleBy != null && sampleByBinder.referencesSampleByTimestamp(order, input.getOutput(), source)) {
@@ -2587,6 +2614,9 @@ final class AggregateBinder implements Mutable {
                     && column.getColumnId() == aggregation.getOutput().getTimestampColumnId()) {
                 project.getOutput().setTimestampIndex(i);
             }
+        }
+        if (isOrderBound && (model.isDistinct() || isHorizonJoin)) {
+            validateWildcardNameOrder(model, source, input.getOutput(), project.getOutput());
         }
         final boolean isDistinctBound = isDistinctRetained || model.isDistinct() && !isGroupIdentified(aggregate, project);
         final LogicalPlan result = isDistinctBound
@@ -2755,7 +2785,7 @@ final class AggregateBinder implements Mutable {
         final boolean isGroupingSelected = isDistinctGroupingSelected(model, source, input);
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode order = source.getOrderBy().getQuick(i);
-            if (order.type == ExpressionNode.LITERAL && isSelectAlias(order, model)) {
+            if (order.type == ExpressionNode.LITERAL && (isSelectAlias(order, model) || isWildcardNameCandidate(order, model))) {
                 continue;
             }
             validateDistinctOrder(order, model, source, input, isGroupingSelected);

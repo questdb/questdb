@@ -1247,6 +1247,98 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDistinctWildcardOrderByGeneratedName() throws Exception {
+        // a.* and b.id both output an id, and the second one takes the name id1. A bare ORDER BY name reads the output
+        // column first, also when an unselected column of the source bears that name.
+        assertMemoryLeak(() -> {
+            createJoinedTables();
+            execute("CREATE TABLE c (id INT, id1 INT)");
+            execute("INSERT INTO c VALUES (1, 100), (1, 200), (2, 50)");
+            final String join = " FROM b JOIN a ON a.id = b.id JOIN c ON c.id = a.id ";
+            final String windowJoin = "WINDOW JOIN p RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING ";
+            for (String query : new String[]{
+                    "SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1 DESC",
+                    "SELECT DISTINCT a.*, b.id" + join + "ORDER BY ID1 DESC",
+                    "SELECT DISTINCT a.*, b.id" + join + "ORDER BY \"id1\" DESC",
+                    "SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1 DESC, k",
+                    "SELECT DISTINCT a.*, b.id" + join + "GROUP BY a.id, a.k, b.id, c.id1 ORDER BY id1 DESC",
+                    "SELECT DISTINCT a.*, d.* FROM a JOIN (SELECT id FROM b) d ON a.id = d.id JOIN c ON c.id = a.id ORDER BY id1 DESC",
+                    "SELECT * FROM (SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1 DESC)",
+                    "WITH q AS (SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1 DESC) SELECT * FROM q",
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tk\tid1
+                                2\t8\t2
+                                1\t7\t1
+                                """);
+            }
+            assertQuery("SELECT DISTINCT b.id, a.*" + join + "ORDER BY id1 DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tid1\tk
+                            2\t2\t8
+                            1\t1\t7
+                            """);
+            assertQuery("SELECT DISTINCT a.*, b.id, count() n" + join + "ORDER BY id1 DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tid1\tn
+                            2\t8\t2\t1
+                            1\t7\t1\t6
+                            """);
+            assertQuery("SELECT DISTINCT a.*, b.id, max(b.z) OVER () m" + join + "ORDER BY id1 DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tid1\tm
+                            2\t8\t2\t20
+                            1\t7\t1\t20
+                            """);
+            assertQuery("SELECT DISTINCT a.*, b.id, sum(p.bid) s" + join + windowJoin + "ORDER BY id1 DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tid1\ts
+                            2\t8\t2\t900
+                            1\t7\t1\t900
+                            """);
+            assertQuery("SELECT DISTINCT a.*, b.id, b.ts" + join + "SUBSAMPLE lttb(k, 2) ORDER BY id1 DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\tid1\tts
+                            2\t8\t2\t1970-01-01T00:00:04.000000Z
+                            1\t7\t1\t1970-01-01T00:00:01.000000Z
+                            """);
+
+            // no output column bears the name, or the item reads the source column: an expression does, as does c.id1
+            final String[][] unselectedColumns = {
+                    {"SELECT DISTINCT a.*" + join + "ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*" + join + "ORDER BY k, ", "id1"},
+                    {"SELECT DISTINCT a.*, count() n" + join + "ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, count() n" + join + "GROUP BY a.id, a.k, c.id1 ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, max(b.z) OVER () m" + join + "ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, sum(p.bid) s" + join + windowJoin + "ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, b.ts" + join + "SUBSAMPLE lttb(k, 2) ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, b.id" + join + "ORDER BY -", "id1"},
+                    {"SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1, -", "id1"},
+                    {"SELECT DISTINCT a.*, b.id" + join + "ORDER BY ", "c.id1"},
+            };
+            for (String[] query : unselectedColumns) {
+                assertQuery(query[0] + query[1])
+                        .noLeakCheck()
+                        .fails(query[0].length(), "ORDER BY expressions must appear in select list. Invalid column: " + query[1]);
+            }
+            final String unknown = "SELECT DISTINCT a.*, b.id" + join + "ORDER BY ";
+            assertQuery(unknown + "id2").noLeakCheck().fails(unknown.length(), "Invalid column: id2");
+        });
+    }
+
+    @Test
     public void testDistinctWildcardOrderByUnselectedValue() throws Exception {
         // a.* selects no column of b, so an ORDER BY over b has no one value for a row that DISTINCT returns
         assertMemoryLeak(() -> {

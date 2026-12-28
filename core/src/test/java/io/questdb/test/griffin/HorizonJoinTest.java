@@ -5288,6 +5288,68 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHorizonJoinOrderByAliasOfSourceColumnName() throws Exception {
+        // ORDER BY bid reads the select column of that name, not quotes.bid, which would be rejected as unselected or
+        // become one more grouping key
+        assertMemoryLeak(() -> {
+            createHorizonTradesAndQuoteTables();
+            final String join = " FROM trades t HORIZON JOIN quotes q ON (sym) LIST (0s) AS h ";
+            final String multiJoin = " FROM trades t HORIZON JOIN bids b ON (sym) HORIZON JOIN asks k ON (sym) LIST (0s) AS h ";
+            for (String query : new String[]{
+                    "SELECT t.sym, sum(q.bid) bid" + join + "ORDER BY bid, sym DESC",
+                    "SELECT t.sym, sum(q.bid) bid" + join + "ORDER BY BID, sym DESC",
+                    "SELECT t.sym, sum(q.bid) bid" + join + "GROUP BY t.sym ORDER BY bid, sym DESC",
+                    "SELECT DISTINCT t.sym, sum(q.bid) bid" + join + "ORDER BY bid, sym DESC",
+                    "SELECT t.sym, sum(b.bid) bid" + multiJoin + "ORDER BY bid, sym DESC",
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                sym\tbid
+                                B\t20.0
+                                C\t40.0
+                                A\t40.0
+                                """);
+            }
+            for (String query : new String[]{
+                    "SELECT t.sym bid, q.bid > 0 b, count() n" + join + "ORDER BY bid DESC",
+                    "SELECT t.sym bid, q.bid > 0 b, count() n" + join + "GROUP BY t.sym, q.bid > 0 ORDER BY bid DESC",
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                bid\tb\tn
+                                C\ttrue\t1
+                                B\ttrue\t1
+                                A\ttrue\t2
+                                """);
+            }
+            for (String select : new String[]{"SELECT DISTINCT -t.price bid, t.sym", "SELECT -t.price bid, t.sym"}) {
+                assertQuery(select + join + (select.contains("DISTINCT") ? "" : "GROUP BY -t.price, t.sym ") + "ORDER BY bid")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                bid\tsym
+                                -40.0\tC
+                                -30.0\tA
+                                -20.0\tB
+                                -10.0\tA
+                                """);
+            }
+            // a name that no select column bears, or a qualified one, still reads the source
+            final String select = "SELECT t.sym, sum(q.bid) bid" + join + "ORDER BY ";
+            for (String unselected : new String[]{"price", "q.bid"}) {
+                assertQuery(select + unselected)
+                        .noLeakCheck()
+                        .fails(select.length(), "ORDER BY expressions must appear in select list. Invalid column: " + unselected);
+            }
+            assertQuery(select + "bidd").noLeakCheck().fails(select.length(), "Invalid column: bidd");
+        });
+    }
+
+    @Test
     public void testHorizonJoinOrderByExpressionOverNonSelectedColumn() throws Exception {
         // ORDER BY an expression over a column that the select list does not output, such as
         // t.price * 2, adds the expression to the horizon model as a hidden key, so the groups split

@@ -850,7 +850,7 @@ public final class SqlBinder implements Mutable {
             return source.getSubsample() == null ? aggregated : bindSubsampleOutput(model, source, sourcePlan, aggregated, executionContext);
         }
 
-        if (isHorizonJoin) {
+        if (isHorizonJoin && isOrderBound) {
             aggregateBinder.validateHorizonProjectionOrder(model, source, sourcePlan.getOutput());
         }
         if (subsample != null && !hasWindows && source.getSampleBy() == null && !sampleByBinder.hasSubsampleTimestampProjection(model, source, sourcePlan)) {

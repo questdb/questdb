@@ -118,6 +118,20 @@ public class GroupByAggregateShapeCoverageTest {
         assertCorpusMatches(corpus, "after GROUP BY", Pattern.compile(" GROUP BY [^\\n]* ORDER BY \\([^\\n]*\\) IS NULL(?: DESC)?, count\\(\\)"));
         assertCorpusMatches(corpus, "without GROUP BY", Pattern.compile("^(?![^\\n]* GROUP BY )[^\\n]* ORDER BY \\([^\\n]*\\) IS NULL(?: DESC)?, count\\(\\)", Pattern.MULTILINE));
         assertCorpusMatches(corpus, "under DISTINCT", Pattern.compile("SELECT DISTINCT [^\\n]* ORDER BY \\([^\\n]*\\) IS NULL(?: DESC)?, count\\(\\)"));
+        assertCorpusMatches(corpus, "under DISTINCT after GROUP BY", Pattern.compile("SELECT DISTINCT [^\\n]* GROUP BY (?:e?\\d)(?:, e?\\d)* ORDER BY \\([^\\n]*\\) IS NULL(?: DESC)?, count\\(\\)"));
+    }
+
+    @Test
+    public void testDistinctOrdersByUnselectedAggregateOnlyOverSelectedKeys() {
+        // The bind form gives a re-emitted key other bind variables, so the key no longer matches the select list,
+        // and DISTINCT rejects ORDER BY count() in that form alone.
+        final Pattern reemittedKey = Pattern.compile("SELECT DISTINCT [^\\n]* GROUP BY (?!e?\\d(?:, e?\\d)* ORDER BY )[^\\n]* ORDER BY [^\\n]*, count\\(\\)");
+        final FuzzSource source = source();
+        final Rnd rnd = new Rnd(0x5eed, 0x60b1);
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            final String sql = GroupByClause.generate(rnd, source, null, false).sql();
+            Assert.assertFalse(sql, reemittedKey.matcher(sql).find());
+        }
     }
 
     @Test
