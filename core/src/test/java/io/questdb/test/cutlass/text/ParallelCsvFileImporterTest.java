@@ -4836,6 +4836,11 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                 // we need to create entire engine
                 final CairoConfiguration configuration1 = new DefaultTestCairoConfiguration(root) {
                     @Override
+                    public int getCommitMode() {
+                        return commitMode;
+                    }
+
+                    @Override
                     public @NotNull FilesFacade getFilesFacade() {
                         return ff;
                     }

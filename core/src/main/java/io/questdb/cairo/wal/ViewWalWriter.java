@@ -86,7 +86,7 @@ public class ViewWalWriter extends WalWriterBase {
                 doClose(false);
             } catch (Throwable closeEx) {
                 if (fatal != null) {
-                    fatal.addSuppressed(closeEx);
+                    Misc.foldCleanupFailure(fatal, closeEx);
                     throw fatal;
                 }
                 throw closeEx;
@@ -241,6 +241,7 @@ public class ViewWalWriter extends WalWriterBase {
         final int newSegmentId = segmentId + 1;
         final long oldLastSegmentTxn = lastSegmentTxn;
         long dirFd = -1;
+        CairoError fatal = null;
         try {
             final int segmentPathLen = createSegmentDir(newSegmentId);
             segmentId = newSegmentId;
@@ -263,16 +264,34 @@ public class ViewWalWriter extends WalWriterBase {
             lastSegmentTxn = -1;
             path.trimTo(pathSize).slash().put(newSegmentId);
             LOG.debug().$("opened WAL segment [path=").$substr(pathRootSize, path).I$();
+        } catch (Throwable th) {
+            if (sequencer.isDataSyncFailureFatal(th)) {
+                distressed = true;
+                fatal = sequencer.poisonOnDataSyncFailure(th);
+                throw fatal;
+            }
+            throw th;
         } finally {
-            if (dirFd != -1) {
-                // An event file open or flush failed before the segment directory was flushed: release its fd.
-                ff.close(dirFd);
+            try {
+                if (dirFd != -1) {
+                    // An event file open or flush failed before the segment directory was flushed: release its fd.
+                    ff.close(dirFd);
+                }
+                int oldMinSegmentLocked = minSegmentLocked;
+                if (moveMinSegmentLock(newSegmentId)) {
+                    try {
+                        notifySegmentClosure(oldLastSegmentTxn, oldMinSegmentLocked);
+                    } catch (Throwable notifyEx) {
+                        if (fatal != null) {
+                            Misc.foldCleanupFailure(fatal, notifyEx);
+                        } else {
+                            throw notifyEx;
+                        }
+                    }
+                }
+            } finally {
+                path.trimTo(pathSize);
             }
-            int oldMinSegmentLocked = minSegmentLocked;
-            if (moveMinSegmentLock(newSegmentId)) {
-                notifySegmentClosure(oldLastSegmentTxn, oldMinSegmentLocked);
-            }
-            path.trimTo(pathSize);
         }
     }
 

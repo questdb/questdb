@@ -781,6 +781,112 @@ public class CairoEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalCtasCloseFailurePromotionAndSuppression() throws Exception {
+        // Exercises copyTableDataAndUnlock's writer close catch across both current and legacy planners under
+        // ADAPTIVE (groupWindowUs > 0) + BATCH 1, where row 1 commits with a pending durable txn so Misc.free(writerAPI)
+        // flushes the sequencer txn log via fdatasync when row 2 fails:
+        // scenario 0: non-Error cursor CairoException + fatal close fdatasync CairoError -> promotes CairoError,
+        //             attaches cursor exception as suppressed, preserves target table, evicts WalWriter.
+        // scenario 1: non-durability cursor CairoError + fatal close fdatasync CairoError -> promotes fatal CairoError,
+        //             attaches non-durability CairoError as suppressed, preserves target table, evicts WalWriter.
+        // scenario 2: non-Error cursor CairoException + non-Error close CairoException -> preserves cursor CairoException,
+        //             attaches close exception as suppressed, drops target table without poisoning engine.
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+        for (boolean legacyPlanner : new boolean[]{false, true}) {
+            node1.setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacyPlanner);
+            for (int scenario = 0; scenario < 3; scenario++) {
+                final int mode = scenario;
+                final AtomicBoolean armedOpen = new AtomicBoolean();
+                final AtomicBoolean armedFdatasync = new AtomicBoolean();
+                final AtomicBoolean closeFaultFired = new AtomicBoolean();
+                final FilesFacade ff = new TestFilesFacadeImpl() {
+                    @Override
+                    public void fdatasync(long fd) {
+                        if (armedFdatasync.get() && isCalledFrom("fdatasyncTxnLog")
+                                && armedFdatasync.compareAndSet(true, false)) {
+                            closeFaultFired.set(true);
+                            if (mode == 2) {
+                                throw CairoException.critical(5).put("injected non-sync close fdatasync failure");
+                            }
+                            throw CairoException.dataSyncFailure(this, 5, "fdatasync", "injected close fdatasyncTxnLog EIO");
+                        }
+                        super.fdatasync(fd);
+                    }
+
+                    @Override
+                    public long openRO(LPSZ name) {
+                        if (armedOpen.get() && name.asAsciiCharSequence().toString().contains("2024-01-02")
+                                && isCalledFrom("copyTableData") && armedOpen.compareAndSet(true, false)) {
+                            armedFdatasync.set(true);
+                            if (mode == 1) {
+                                throw new CairoError("injected non-durability cursor CairoError");
+                            }
+                            throw CairoException.nonCritical().put("injected row-2 cursor failure");
+                        }
+                        return super.openRO(name);
+                    }
+                };
+
+                assertMemoryLeak(ff, () -> {
+                    execute("CREATE TABLE IF NOT EXISTS src_close (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("TRUNCATE TABLE src_close");
+                    execute("INSERT INTO src_close VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-02T00:00:00.000000Z')");
+                    final String dstName = "ctas_close_dst_" + (legacyPlanner ? "legacy_" : "new_") + mode;
+
+                    armedOpen.set(true);
+                    try {
+                        execute("CREATE BATCH 1 TABLE " + dstName + " AS (SELECT a, ts FROM src_close) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                        Assert.fail("expected WAL CTAS failure for scenario=" + mode);
+                    } catch (CairoError expected) {
+                        Assert.assertTrue("unexpected CairoError in non-fatal scenario=2", mode != 2);
+                        Assert.assertTrue("close fdatasync fault must have fired", closeFaultFired.get());
+                        Assert.assertTrue("fatal close fdatasync must preserve dataSyncFailure flag",
+                                CairoException.isDataSyncFailure(expected));
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "injected close fdatasyncTxnLog EIO");
+                        Assert.assertEquals(1, expected.getSuppressed().length);
+                        TestUtils.assertContains(
+                                expected.getSuppressed()[0].getMessage(),
+                                mode == 1 ? "injected non-durability cursor CairoError" : "injected row-2 cursor failure"
+                        );
+                        Assert.assertTrue(engine.isDurabilityFailed());
+                    } catch (CairoException expected) {
+                        Assert.assertEquals("only scenario=2 may throw CairoException", 2, mode);
+                        Assert.assertTrue("close fdatasync fault must have fired", closeFaultFired.get());
+                        Assert.assertFalse(engine.isDurabilityFailed());
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "injected row-2 cursor failure");
+                        Assert.assertEquals(1, expected.getSuppressed().length);
+                        TestUtils.assertContains(expected.getSuppressed()[0].getMessage(), "injected non-sync close fdatasync failure");
+                    } finally {
+                        armedOpen.set(false);
+                        armedFdatasync.set(false);
+                    }
+
+                    try {
+                        Assert.assertEquals("failed WAL CTAS must not leave any busy WalWriter", 0, engine.getBusyWalWriterCount());
+                        if (mode == 2) {
+                            Assert.assertNull("non-poisoned WAL CTAS rollback must drop target table", engine.getTableTokenIfExists(dstName));
+                        } else {
+                            final TableToken tok = engine.getTableTokenIfExists(dstName);
+                            Assert.assertNotNull("poisoned WAL CTAS target must remain registered", tok);
+                            Assert.assertFalse("poisoned WAL CTAS target must not be marked dropped", engine.isTableDropped(tok));
+                            Assert.assertFalse("poisoned WAL CTAS must evict WalWriterTenant instead of parking it",
+                                    engine.getWalLocker().isWalLocked(tok, 1));
+                        }
+                    } finally {
+                        engine.resetDurabilityFailure();
+                    }
+
+                    if (mode != 2) {
+                        // Table name must be unlocked so a clean drop succeeds after reset.
+                        execute("DROP TABLE " + dstName);
+                        Assert.assertNull(engine.getTableTokenIfExists(dstName));
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
     public void testDropOperationsFailClosedWhenDurabilityPoisoned() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         assertMemoryLeak(() -> {

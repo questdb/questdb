@@ -375,6 +375,138 @@ public class ViewWalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRollSegmentDataSyncFailurePreservesCairoErrorWhenNotifySegmentClosureThrows() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failMsync = new AtomicBoolean();
+        final AtomicBoolean failMkdirs = new AtomicBoolean();
+        final AtomicBoolean failRollback = new AtomicBoolean();
+        final AtomicBoolean failSegmentClosed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int mkdirs(Path path, int mode) {
+                if (isCalledFrom("openNewSegment") && failMkdirs.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.mkdirs(path, mode);
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && isCalledFrom("openNewSegment") && failMsync.compareAndSet(true, false)) {
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected rollSegment msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+        };
+        final WalDirectoryPolicy policy = new DefaultWalDirectoryPolicy() {
+            @Override
+            public void rollbackDirectory(Path path) {
+                if (failRollback.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected rollSegment rollback failure");
+                }
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            execute("create table base_table (id int, name string)");
+            execute("create view test_view as select * from base_table");
+            final TableToken viewToken = engine.verifyTableName("test_view");
+
+            // Case 1: fatal data-sync failure in rollSegment() + secondary rollbackDirectory failure on empty segment 0
+            // => CairoError wins, engine is poisoned, rollback failure attaches as suppressed.
+            try (ViewWalWriter writer = new ViewWalWriter(
+                    configuration,
+                    viewToken,
+                    engine.getTableSequencerAPI(),
+                    policy,
+                    engine.getWalLocker()
+            )) {
+                failMsync.set(true);
+                failRollback.set(true);
+                try {
+                    writer.rollSegment();
+                    fail("expected CairoError");
+                } catch (CairoError e) {
+                    assertTrue(CairoException.isDataSyncFailure(e));
+                    assertTrue(engine.isDurabilityFailed());
+                    assertTrue(writer.isDistressed());
+                    assertEquals(1, e.getSuppressed().length);
+                    TestUtils.assertContains(e.getSuppressed()[0].getMessage(), "injected rollSegment rollback failure");
+                } finally {
+                    failMsync.set(false);
+                    failRollback.set(false);
+                }
+            } finally {
+                engine.resetDurabilityFailure();
+            }
+
+            // Case 2: fatal data-sync failure in rollSegment() + secondary WalListener.segmentClosed failure on
+            // non-empty segment 0 => CairoError wins, engine is poisoned, listener failure attaches as suppressed.
+            final WalListener prevListener = engine.getWalListener();
+            engine.setWalListener(new DefaultWalListener() {
+                @Override
+                public void segmentClosed(TableToken tableToken, long txn, int walId, int segmentId) {
+                    if (failSegmentClosed.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected rollSegment segmentClosed failure");
+                    }
+                }
+            });
+            try {
+                try (ViewWalWriter writer = new ViewWalWriter(
+                        configuration,
+                        viewToken,
+                        engine.getTableSequencerAPI(),
+                        policy,
+                        engine.getWalLocker()
+                )) {
+                    writer.replaceViewDefinition("select id from base_table", getDependencies(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+                    failMsync.set(true);
+                    failSegmentClosed.set(true);
+                    try {
+                        writer.rollSegment();
+                        fail("expected CairoError");
+                    } catch (CairoError e) {
+                        assertTrue(CairoException.isDataSyncFailure(e));
+                        assertTrue(engine.isDurabilityFailed());
+                        assertTrue(writer.isDistressed());
+                        assertEquals(1, e.getSuppressed().length);
+                        TestUtils.assertContains(e.getSuppressed()[0].getMessage(), "injected rollSegment segmentClosed failure");
+                    } finally {
+                        failMsync.set(false);
+                        failSegmentClosed.set(false);
+                    }
+                }
+            } finally {
+                engine.setWalListener(prevListener);
+                engine.resetDurabilityFailure();
+            }
+
+            // Case 3: non-sync failure in rollSegment() + secondary rollbackDirectory failure
+            // => rollback CairoException propagates without poisoning the engine.
+            try (ViewWalWriter writer = new ViewWalWriter(
+                    configuration,
+                    viewToken,
+                    engine.getTableSequencerAPI(),
+                    policy,
+                    engine.getWalLocker()
+            )) {
+                failMkdirs.set(true);
+                failRollback.set(true);
+                try {
+                    writer.rollSegment();
+                    fail("expected CairoException");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "injected rollSegment rollback failure");
+                    assertFalse(engine.isDurabilityFailed());
+                } finally {
+                    failMkdirs.set(false);
+                    failRollback.set(false);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testEmptyDependencyColumns() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table base_table (id int, name string)");
