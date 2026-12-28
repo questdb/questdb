@@ -46,6 +46,8 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::Fault;
 use crate::kernel::expr::input::{load_matches_cached, ColumnDesc, DictBitCache};
+#[cfg(target_arch = "x86_64")]
+use crate::kernel::expr::ops::arith::hide_mask64x8;
 use crate::kernel::expr::ops::blocks::{self, Cell, Words};
 use crate::kernel::expr::ops::kernels::{
     boolean, halves1, map1, map1_by_width, run_map1, splat, Lane, V,
@@ -63,6 +65,8 @@ use crate::kernel::expr::registry::{Args, Conversion, Cx, Mode, Op, Scope};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{Value, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
+#[cfg(target_arch = "x86_64")]
+use crate::kernel::simd::Isa;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::num::SimdFloat;
 use std::simd::{Mask, Select, Simd};
@@ -235,8 +239,43 @@ macro_rules! map_one_of {
             move |values| equal_to_one_of(values, $elements),
         )
     };
-    // the lanes of 64 bits fill two registers of 32 bytes
-    (halves $ty:ty, $cx:ident, $keys:ident, $elements:ident, $out:ident) => {
+    // On AVX2, hide each 64-bit equality mask behind `hide_mask64x8` so LLVM ORs the 256-bit
+    // masks before narrowing 32 rows to bytes. On AVX-512, evaluate 8 lanes directly into a
+    // single k-register per vector. Other tiers keep the 4-lane split via `halves1`.
+    (long $ty:ty, $cx:ident, $keys:ident, $elements:ident, $out:ident) => {{
+        #[cfg(target_arch = "x86_64")]
+        match $cx.tier.isa() {
+            Isa::Avx2 if N >= 2 => {
+                return run_map1::<$ty, u8, _, _, true>(
+                    $cx,
+                    $keys,
+                    $out,
+                    #[inline(always)]
+                    move |values| {
+                        // SAFETY: `$cx.tier.isa() == Isa::Avx2` proves AVX2 support; every lane
+                        // of `hide_mask64x8` is all-0 or all-1 so bitwise `|` produces a valid
+                        // mask.
+                        unsafe {
+                            let mut found = hide_mask64x8(values.simd_eq(splat($elements[0])));
+                            for &element in &$elements[1..] {
+                                found |= hide_mask64x8(values.simd_eq(splat(element)));
+                            }
+                            Mask::from_simd_unchecked(found)
+                        }
+                    },
+                );
+            }
+            Isa::Avx512 => {
+                return run_map1::<$ty, u8, _, _, true>(
+                    $cx,
+                    $keys,
+                    $out,
+                    #[inline(always)]
+                    move |values| equal_to_one_of(values, $elements),
+                );
+            }
+            _ => {}
+        }
         run_map1::<$ty, u8, _, _, true>(
             $cx,
             $keys,
@@ -250,7 +289,7 @@ macro_rules! map_one_of {
                 )
             },
         )
-    };
+    }};
 }
 
 macro_rules! word {
@@ -285,7 +324,7 @@ macro_rules! word {
 
 word!(SimdInt, whole: i8, i16);
 word!(SimdInt, narrow: i32);
-word!(SimdInt, halves: i64);
+word!(SimdInt, long: i64);
 word!(SimdUint, whole: u8, u16);
 
 /// A key of an IN over LONG elements.

@@ -33,6 +33,8 @@
 
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
+#[cfg(target_arch = "x86_64")]
+use crate::kernel::expr::ops::arith::hide_mask64x8;
 use crate::kernel::expr::ops::arith::DOUBLE_TOLERANCE;
 use crate::kernel::expr::ops::kernels::{
     map1_by_width, run_map1, run_map1_n, run_wide1_n, splat, Lane, LANES, V,
@@ -41,6 +43,8 @@ use crate::kernel::expr::program::{flags, Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Scope};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{Value, Vector};
+#[cfg(target_arch = "x86_64")]
+use crate::kernel::simd::Isa;
 use std::cmp::Ordering;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::SimdFloat;
@@ -69,6 +73,53 @@ impl Test {
             (true, true) if column == 0 => Self::AtLeast,
             (true, true) => Self::AtMost,
         }
+    }
+
+    const fn from_u8(code: u8) -> Self {
+        match code {
+            0 => Self::Equal,
+            1 => Self::NotEqual,
+            2 => Self::Less,
+            3 => Self::AtMost,
+            4 => Self::Greater,
+            _ => Self::AtLeast,
+        }
+    }
+}
+
+/// The stored column type of a range kernel produced by [`with_shared`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum StoredKind {
+    Byte,
+    Short,
+    Int,
+    Long,
+    Ipv4,
+    Float,
+    Double,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum ComparedKind {
+    Int,
+    Long,
+    Ipv4,
+    Double,
+}
+
+/// Metadata identifying a single-column comparison kernel produced by [`with_shared`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct BoundSpec {
+    stored: StoredKind,
+    compared: ComparedKind,
+    /// Which operand (0 or 1) is the column.
+    pub column: usize,
+    pub test: Test,
+}
+
+impl BoundSpec {
+    pub fn stored(self) -> StoredKind {
+        self.stored
     }
 }
 
@@ -118,6 +169,34 @@ impl<T: Stored> Passing<T> {
         }
         let nulls = T::nulls(has_null);
         Self { is_inside: nulls.is_inside == are_nulls, ..nulls }
+    }
+
+    /// Intersects two passing sets, returning `None` when a single contiguous range cannot
+    /// represent the result (e.g. a non-finite-only float test against a runtime `NaN`/`+-Inf`
+    /// bind variable).
+    fn intersect(self, other: Self) -> Option<Self> {
+        // Empty intersected with anything is empty.
+        if (self.range.is_none() && self.is_inside) || (other.range.is_none() && other.is_inside) {
+            return Some(Self { range: None, is_inside: true });
+        }
+        // Universal set (`range: None, is_inside: false`) is the identity.
+        if self.range.is_none() && !self.is_inside {
+            return Some(other);
+        }
+        if other.range.is_none() && !other.is_inside {
+            return Some(self);
+        }
+        // Complement of a non-empty range (`NotEqual`, or non-finite-only floats) does not
+        // intersect cleanly into a single range in general.
+        if !self.is_inside || !other.is_inside {
+            return None;
+        }
+        let (a0, a1) = self.range?;
+        let (b0, b1) = other.range?;
+        let from = a0.key().max(b0.key());
+        let to = a1.key().min(b1.key());
+        let range = (from <= to).then(|| (T::of_key(from), T::of_key(to)));
+        Some(Self { range, is_inside: true })
     }
 }
 
@@ -376,13 +455,76 @@ macro_rules! stored_float {
                 } else if (first, last) == (Self::MIN, Self::MAX) {
                     select!($width $ty, cx, column, out, is_inside, |x| x.abs().simd_le(splat(last)))
                 } else {
-                    select!($width $ty, cx, column, out, is_inside, |x| {
-                        x.simd_ge(splat(first)) & x.simd_le(splat(last))
-                    })
+                    float_between!($width $ty, cx, column, first, last, is_inside, out)
                 }
             }
         }
     )*};
+}
+
+macro_rules! float_between {
+    (narrow f32, $cx:ident, $column:ident, $first:ident, $last:ident, $is_inside:ident, $out:ident) => {
+        select!(narrow f32, $cx, $column, $out, $is_inside, |x| {
+            x.simd_ge(splat($first)) & x.simd_le(splat($last))
+        })
+    };
+    (whole f64, $cx:ident, $column:ident, $first:ident, $last:ident, $is_inside:ident, $out:ident) => {
+        test_f64_range($cx, $column, $first, $last, $is_inside, $out)
+    };
+}
+
+fn test_f64_range(
+    cx: &Cx,
+    column: &Vector,
+    first: f64,
+    last: f64,
+    is_inside: bool,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    #[cfg(target_arch = "x86_64")]
+    if cx.tier.isa() == Isa::Avx2 {
+        return if is_inside {
+            run_map1::<f64, u8, _, _, true>(
+                cx,
+                column,
+                out,
+                #[inline(always)]
+                move |x: V<f64>| {
+                    // SAFETY: `cx.tier.isa() == Isa::Avx2` proves AVX2 support; every lane of
+                    // `hide_mask64x8` is all-0 or all-1 so bitwise `&` produces a valid mask.
+                    unsafe {
+                        let a = hide_mask64x8(x.simd_ge(splat(first)));
+                        let b = hide_mask64x8(x.simd_le(splat(last)));
+                        Mask::from_simd_unchecked(a & b)
+                    }
+                },
+            )
+        } else {
+            run_map1::<f64, u8, _, _, true>(
+                cx,
+                column,
+                out,
+                #[inline(always)]
+                move |x: V<f64>| {
+                    // SAFETY: `cx.tier.isa() == Isa::Avx2` proves AVX2 support; every lane of
+                    // `hide_mask64x8` is all-0 or all-1 so bitwise `!` and `&` produce a valid mask.
+                    unsafe {
+                        let a = hide_mask64x8(x.simd_ge(splat(first)));
+                        let b = hide_mask64x8(x.simd_le(splat(last)));
+                        Mask::from_simd_unchecked(!(a & b))
+                    }
+                },
+            )
+        };
+    }
+    select::<f64>(
+        cx,
+        column,
+        out,
+        is_inside,
+        #[inline(always)]
+        move |x| x.simd_ge(splat(first)) & x.simd_le(splat(last)),
+    )
 }
 
 stored_float!(narrow f32 as i32, whole f64 as i64);
@@ -551,16 +693,332 @@ fn run_doubles(
     }
 }
 
-/// The kernel function that calls `$run` for a column and a test.
-macro_rules! kernel_fn {
-    ($run:expr, $at:expr; $($test:ident),*) => {
-        match $at {
-            $(
-                (0, Test::$test) => |cx, args, out| $run(cx, args, out, 0, Test::$test),
-                (_, Test::$test) => |cx, args, out| $run(cx, args, out, 1, Test::$test),
-            )*
-        }
+fn run_bound<T: Stored, C: Compared, const COL: usize, const TEST: u8>(
+    cx: &mut Cx,
+    args: &Args,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    run::<T, C>(cx, args, out, COL, Test::from_u8(TEST))
+}
+
+fn run_doubles_bound<const COL: usize, const TEST: u8>(
+    cx: &mut Cx,
+    args: &Args,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    run_doubles(cx, args, out, COL, Test::from_u8(TEST))
+}
+
+macro_rules! bound_pair {
+    ($fn_path:ident, $stored:ident, $compared:ident) => {
+        [
+            (
+                $fn_path::<0, 0> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::Equal,
+                },
+            ),
+            (
+                $fn_path::<0, 1> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::NotEqual,
+                },
+            ),
+            (
+                $fn_path::<0, 2> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::Less,
+                },
+            ),
+            (
+                $fn_path::<0, 3> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::AtMost,
+                },
+            ),
+            (
+                $fn_path::<0, 4> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::Greater,
+                },
+            ),
+            (
+                $fn_path::<0, 5> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::AtLeast,
+                },
+            ),
+            (
+                $fn_path::<1, 0> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::Equal,
+                },
+            ),
+            (
+                $fn_path::<1, 1> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::NotEqual,
+                },
+            ),
+            (
+                $fn_path::<1, 2> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::Less,
+                },
+            ),
+            (
+                $fn_path::<1, 3> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::AtMost,
+                },
+            ),
+            (
+                $fn_path::<1, 4> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::Greater,
+                },
+            ),
+            (
+                $fn_path::<1, 5> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::AtLeast,
+                },
+            ),
+        ]
     };
+}
+
+macro_rules! bound_typed {
+    ($t:ty, $c:ty, $stored:ident, $compared:ident) => {
+        [
+            (
+                run_bound::<$t, $c, 0, 0> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::Equal,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 0, 1> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::NotEqual,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 0, 2> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::Less,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 0, 3> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::AtMost,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 0, 4> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::Greater,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 0, 5> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 0,
+                    test: Test::AtLeast,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 1, 0> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::Equal,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 1, 1> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::NotEqual,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 1, 2> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::Less,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 1, 3> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::AtMost,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 1, 4> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::Greater,
+                },
+            ),
+            (
+                run_bound::<$t, $c, 1, 5> as KernelFn,
+                BoundSpec {
+                    stored: StoredKind::$stored,
+                    compared: ComparedKind::$compared,
+                    column: 1,
+                    test: Test::AtLeast,
+                },
+            ),
+        ]
+    };
+}
+
+/// All `(KernelFn, BoundSpec)` entries emitted by [`with_shared`]. Both [`with_shared`] and
+/// [`bound_spec`] read from this single static table so function-pointer lookup is exact across
+/// codegen units.
+static KERNELS: [[(KernelFn, BoundSpec); 12]; 14] = [
+    bound_typed!(i8, i32, Byte, Int),
+    bound_typed!(i16, i32, Short, Int),
+    bound_typed!(i32, i32, Int, Int),
+    bound_typed!(i8, i64, Byte, Long),
+    bound_typed!(i16, i64, Short, Long),
+    bound_typed!(i32, i64, Int, Long),
+    bound_typed!(i64, i64, Long, Long),
+    bound_typed!(u32, u32, Ipv4, Ipv4),
+    bound_typed!(i8, f64, Byte, Double),
+    bound_typed!(i16, f64, Short, Double),
+    bound_typed!(i32, f64, Int, Double),
+    bound_typed!(i64, f64, Long, Double),
+    bound_typed!(f32, f64, Float, Double),
+    bound_pair!(run_doubles_bound, Double, Double),
+];
+
+/// Returns the [`BoundSpec`] of `run` when it is a range kernel from [`with_shared`].
+pub fn bound_spec(run: KernelFn) -> Option<BoundSpec> {
+    for group in &KERNELS {
+        for &(entry_fn, spec) in group {
+            if std::ptr::fn_addr_eq(entry_fn, run) {
+                return Some(spec);
+            }
+        }
+    }
+    None
+}
+
+fn shared_of(compared: ComparedKind, vector: &Vector) -> KernelResult<Shared> {
+    Ok(match compared {
+        ComparedKind::Int => vector.first::<i32>()?.shared(),
+        ComparedKind::Long => vector.first::<i64>()?.shared(),
+        ComparedKind::Ipv4 => vector.first::<u32>()?.shared(),
+        ComparedKind::Double => vector.first::<f64>()?.shared(),
+    })
+}
+
+/// Tests `column` against the intersection of `bounds`, all of which share `stored`.
+/// Writes the BOOLEAN result to `out` and returns `Ok(true)`, or returns `Ok(false)` (leaving
+/// `out` unwritten) when a runtime bound cannot fold into a single range (such as `DOUBLE >= NaN`).
+pub fn test_merged(
+    cx: &Cx,
+    column: &Vector,
+    stored: StoredKind,
+    bounds: &[(BoundSpec, &Vector)],
+    out: &mut Vector,
+) -> KernelResult<bool> {
+    fn run_merged<T: Stored>(
+        cx: &Cx,
+        column: &Vector,
+        bounds: &[(BoundSpec, &Vector)],
+        out: &mut Vector,
+    ) -> KernelResult<bool> {
+        let has_null = size_of::<T>() > 2;
+        let mut combined = Passing::<T> { range: None, is_inside: false };
+        for &(spec, shared_vec) in bounds {
+            let shared = shared_of(spec.compared, shared_vec)?;
+            let next = Passing::<T>::new(spec.test, shared, has_null);
+            let Some(merged) = combined.intersect(next) else {
+                return Ok(false);
+            };
+            combined = merged;
+        }
+        T::test(cx, column, combined, out)?;
+        Ok(true)
+    }
+
+    match stored {
+        StoredKind::Byte => run_merged::<i8>(cx, column, bounds, out),
+        StoredKind::Short => run_merged::<i16>(cx, column, bounds, out),
+        StoredKind::Int => run_merged::<i32>(cx, column, bounds, out),
+        StoredKind::Long => run_merged::<i64>(cx, column, bounds, out),
+        StoredKind::Ipv4 => run_merged::<u32>(cx, column, bounds, out),
+        StoredKind::Float => run_merged::<f32>(cx, column, bounds, out),
+        StoredKind::Double => run_merged::<f64>(cx, column, bounds, out),
+    }
 }
 
 /// `general`, a kernel that compares the two arguments of `raw` as values of `ty`,
@@ -587,32 +1045,28 @@ pub fn with_shared(
         _ => ty,
     };
     let test = Test::of(is_less, raw.flags & flags::NEGATED != 0, column);
-    macro_rules! run {
-        ($run:expr) => {
-            kernel_fn!($run, (column, test); Equal, NotEqual, Less, AtMost, Greater, AtLeast)
-        };
-    }
-    let run: KernelFn = match (ty.tag(), stored.tag()) {
+    let pair = match (ty.tag(), stored.tag()) {
         // one comparison as it is
         (tag::INT, tag::INT) | (tag::LONG, tag::LONG) | (tag::IPV4, tag::IPV4) if !is_less => {
             return Ok(general)
         }
-        (tag::INT, tag::BYTE) => run!(run::<i8, i32>),
-        (tag::INT, tag::SHORT) => run!(run::<i16, i32>),
-        (tag::INT, tag::INT) => run!(run::<i32, i32>),
-        (tag::LONG, tag::BYTE) => run!(run::<i8, i64>),
-        (tag::LONG, tag::SHORT) => run!(run::<i16, i64>),
-        (tag::LONG, tag::INT) => run!(run::<i32, i64>),
-        (tag::LONG, tag::LONG) => run!(run::<i64, i64>),
-        (tag::IPV4, tag::IPV4) => run!(run::<u32, u32>),
-        (tag::DOUBLE, tag::BYTE) => run!(run::<i8, f64>),
-        (tag::DOUBLE, tag::SHORT) => run!(run::<i16, f64>),
-        (tag::DOUBLE, tag::INT) => run!(run::<i32, f64>),
-        (tag::DOUBLE, tag::LONG) => run!(run::<i64, f64>),
-        (tag::DOUBLE, tag::FLOAT) => run!(run::<f32, f64>),
-        (tag::DOUBLE, tag::DOUBLE) => run!(run_doubles),
+        (tag::INT, tag::BYTE) => 0,
+        (tag::INT, tag::SHORT) => 1,
+        (tag::INT, tag::INT) => 2,
+        (tag::LONG, tag::BYTE) => 3,
+        (tag::LONG, tag::SHORT) => 4,
+        (tag::LONG, tag::INT) => 5,
+        (tag::LONG, tag::LONG) => 6,
+        (tag::IPV4, tag::IPV4) => 7,
+        (tag::DOUBLE, tag::BYTE) => 8,
+        (tag::DOUBLE, tag::SHORT) => 9,
+        (tag::DOUBLE, tag::INT) => 10,
+        (tag::DOUBLE, tag::LONG) => 11,
+        (tag::DOUBLE, tag::FLOAT) => 12,
+        (tag::DOUBLE, tag::DOUBLE) => 13,
         _ => return Ok(general),
     };
+    let run = KERNELS[pair][column * 6 + test as usize].0;
     if let Some(conversion) = conversions.get_mut(column) {
         *conversion = None;
     }
@@ -1077,5 +1531,168 @@ mod tests {
             &[i16::MIN as i64, -500, 0, 500, i16::MAX as i64],
             &sizes,
         );
+    }
+
+    #[test]
+    fn f64_two_bound_range_matches_oracle_for_both_inside_and_outside() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::errors::Failures;
+        use crate::kernel::expr::services::Services;
+        use crate::kernel::expr::vector::{OwnedVector, Sel};
+        use crate::kernel::simd::{Isa, Tier};
+
+        let tas = TestAllocatorState::new();
+        let pool: [f64; 17] = [
+            f64::NAN,
+            -f64::NAN,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::MIN,
+            -10.0,
+            -1.0,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            5e-324,
+            0.05,
+            0.06,
+            0.07,
+            1.0,
+            10.0,
+            f64::MAX,
+        ];
+        let ranges = [
+            (-1.0f64, 1.0f64),
+            (0.05, 0.07),
+            (-0.0, 0.0),
+            (f64::MIN_POSITIVE, 1.0),
+        ];
+        let sizes = [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 67];
+        let tiers: Vec<Tier> = Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+            .collect();
+
+        for &(lo, hi) in &ranges {
+            for is_inside in [true, false] {
+                let passing = Passing { range: Some((lo, hi)), is_inside };
+                for &tier in &tiers {
+                    for &len in &sizes {
+                        let mut col = OwnedVector::new(size_of::<f64>(), tas.allocator());
+                        for (i, slot) in col.dense::<f64>(len).unwrap().iter_mut().enumerate() {
+                            *slot = pool[i % pool.len()];
+                        }
+                        // Dense Sel::All
+                        {
+                            let mut failures = Failures::new(tas.allocator());
+                            let cx = Cx {
+                                tier,
+                                rows: len,
+                                sel: Sel::All(len),
+                                failures: &mut failures,
+                                ty: SqlType::BOOLEAN,
+                                imms: &[],
+                                services: Services::NONE,
+                                texts: None,
+                            };
+                            let mut out = OwnedVector::new(1, tas.allocator());
+                            f64::test(&cx, &col, passing, out.with_room(len.max(1)).unwrap())
+                                .unwrap();
+                            for r in 0..len {
+                                let actual = if out.is_scalar() {
+                                    out.first::<u8>().unwrap()
+                                } else {
+                                    out.values::<u8>().unwrap()[r]
+                                };
+                                let expected = passes(passing, pool[r % pool.len()]) as u8;
+                                assert_eq!(
+                                    actual, expected,
+                                    "dense tier={tier:?} ({lo},{hi}) inside={is_inside} len={len} r={r}"
+                                );
+                            }
+                        }
+                        // Sparse Sel::Rows
+                        let selected: Vec<u32> = (0..len as u32).filter(|r| r % 3 == 1).collect();
+                        if !selected.is_empty() {
+                            let mut failures = Failures::new(tas.allocator());
+                            let cx = Cx {
+                                tier,
+                                rows: len,
+                                sel: Sel::Rows(&selected),
+                                failures: &mut failures,
+                                ty: SqlType::BOOLEAN,
+                                imms: &[],
+                                services: Services::NONE,
+                                texts: None,
+                            };
+                            let mut out = OwnedVector::new(1, tas.allocator());
+                            f64::test(&cx, &col, passing, out.with_room(len.max(1)).unwrap())
+                                .unwrap();
+                            for &r in &selected {
+                                let r = r as usize;
+                                let actual = if out.is_scalar() {
+                                    out.first::<u8>().unwrap()
+                                } else {
+                                    out.values::<u8>().unwrap()[r]
+                                };
+                                let expected = passes(passing, pool[r % pool.len()]) as u8;
+                                assert_eq!(
+                                    actual, expected,
+                                    "sparse tier={tier:?} ({lo},{hi}) inside={is_inside} len={len} r={r}"
+                                );
+                            }
+                        }
+                    }
+                    // Scalar column input
+                    for &val in &pool {
+                        let mut scol = OwnedVector::new(size_of::<f64>(), tas.allocator());
+                        scol.set_scalar(val).unwrap();
+                        let mut failures = Failures::new(tas.allocator());
+                        let cx = Cx {
+                            tier,
+                            rows: 37,
+                            sel: Sel::All(37),
+                            failures: &mut failures,
+                            ty: SqlType::BOOLEAN,
+                            imms: &[],
+                            services: Services::NONE,
+                            texts: None,
+                        };
+                        let mut out = OwnedVector::new(1, tas.allocator());
+                        f64::test(&cx, &scol, passing, out.with_room(37).unwrap()).unwrap();
+                        assert!(out.is_scalar());
+                        assert_eq!(
+                            out.first::<u8>().unwrap(),
+                            passes(passing, val) as u8,
+                            "scalar tier={tier:?} val={val:?} ({lo},{hi}) inside={is_inside}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_168_range_kernels_round_trip_uniquely_through_bound_spec() {
+        let mut seen = Vec::new();
+        for group in &KERNELS {
+            for &(entry_fn, spec) in group {
+                assert_eq!(
+                    bound_spec(entry_fn),
+                    Some(spec),
+                    "failed round-trip for {spec:?}"
+                );
+                assert!(
+                    !seen.contains(&spec),
+                    "duplicate BoundSpec in KERNELS: {spec:?}"
+                );
+                seen.push(spec);
+            }
+        }
+        assert_eq!(seen.len(), 14 * 12);
+        fn unrelated(_: &mut Cx, _: &Args, _: &mut Vector) -> KernelResult<()> {
+            Ok(())
+        }
+        assert_eq!(bound_spec(unrelated), None);
     }
 }

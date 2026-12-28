@@ -3202,3 +3202,390 @@ fn buckets_handle_boundary_offsets_pre_first_and_limits() {
     assert_eq!(last_micro[0], i64::MAX - 2 * HOUR);
     assert_eq!(full_micro.line(i64::MAX), full_micro.lines() - 1);
 }
+
+#[test]
+fn date_between_shared_endpoints_matches_wrapping_micros_without_conversion() {
+    use SqlType as T;
+
+    const INTERVAL: SqlType = SqlType::of(39 | 1 << 17);
+    const MAX_MICROS_DATE: i64 = i64::MAX / 1_000;
+    // Compute modular inverse of 125 mod 2^64 so `wrap_to_8.wrapping_mul(1_000) == 8`.
+    let mut inv125: u64 = 1;
+    for _ in 0..6 {
+        inv125 = inv125.wrapping_mul(2u64.wrapping_sub(125u64.wrapping_mul(inv125)));
+    }
+    let wrap_to_8 = inv125 as i64;
+    assert_eq!(wrap_to_8.wrapping_mul(1_000), 8);
+
+    // 1. Verify resolve inserts no DATE -> TIMESTAMP_MICRO conversion instruction when both
+    //    endpoints are shared (constant, bind, or INTERVAL).
+    let tas = TestAllocatorState::new();
+    {
+        let mut w = Writer::default();
+        let d = w.column(0, T::DATE);
+        let lo = w.constant(MICRO, &1_000i64.to_le_bytes());
+        let hi = w.constant(MICRO, &5_000i64.to_le_bytes());
+        let b = w.call("BETWEEN", T::BOOLEAN, &[d, lo, hi]);
+        w.root(b);
+        let program = parse(&w, &tas).unwrap();
+        // 3 leaves + 1 BETWEEN = 4 instructions (no DATE->TIMESTAMP cast!).
+        assert_eq!(program.instrs().len(), 4);
+    }
+
+    // 2. Comprehensive bound matrix covering sub-ms positive, sub-ms pre-1970 negative, exact ms,
+    //    equal, reversed, empty sub-ms, NULL endpoints, and i64 extremes.
+    let bound_pairs: [(i64, i64); 24] = [
+        // Sub-ms positive bounds
+        (1, 999),
+        (1, 1_000),
+        (0, 999),
+        (999, 1_001),
+        (1_000, 2_999),
+        (1_001, 2_999),
+        // Sub-ms negative (pre-1970) bounds -- tests div_euclid/rem_euclid inward rounding
+        (-999, -1),
+        (-1_000, -1),
+        (-1_001, -999),
+        (-2_999, -1_000),
+        (-2_999, -1_001),
+        (-500, 500),
+        (-1_001, 1_001),
+        // Exact ms bounds & equal bounds
+        (0, 0),
+        (-1_000, -1_000),
+        (1_000, 5_000),
+        (-5_000, -1_000),
+        // Reversed bounds (BETWEEN accepts endpoints in either order)
+        (5_000, 1_000),
+        (-1, -1_000),
+        (999, 1),
+        // NULL endpoints
+        (LONG_NULL, 1_000),
+        (1_000, LONG_NULL),
+        // Extreme bounds
+        (i64::MIN + 1, i64::MAX),
+        (i64::MAX - 500, i64::MAX),
+    ];
+
+    // Normal in-range dates (pure fast path: no NULLs, all within [-2^52, 2^52 - 1]).
+    let safe_dates: [i64; 14] = [
+        -1_000_000, -10, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 10, 1_000_000,
+    ];
+    // Dates including NULL and extreme wrapping values matching Java's MicrosTimestampDriver.
+    let extreme_dates: [i64; 24] = [
+        LONG_NULL,
+        i64::MIN + 1,
+        LONG_NULL + 3, // wrapping_mul(1000) == 3000
+        -MAX_MICROS_DATE - 1,
+        -MAX_MICROS_DATE,
+        -(1i64 << 52) - 1,
+        -(1i64 << 52),
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        5,
+        (1i64 << 52) - 1,
+        1i64 << 52,
+        MAX_MICROS_DATE,
+        MAX_MICROS_DATE + 1,
+        1i64 << 60, // wrapping_mul(1000) == LONG_NULL
+        wrap_to_8,  // wrapping_mul(1000) == 8 (hits [1, 999]!)
+        i64::MAX - 1,
+        i64::MAX,
+        -5,
+    ];
+
+    let oracle = |d: i64, a: i64, b: i64| -> u8 {
+        if d == LONG_NULL || a == LONG_NULL || b == LONG_NULL {
+            return 0;
+        }
+        let us = d.wrapping_mul(1_000);
+        let lo = a.min(b);
+        let hi = a.max(b);
+        (us != LONG_NULL && lo <= us && us <= hi) as u8
+    };
+
+    let mut w = Writer::default();
+    for &(a, b) in &bound_pairs {
+        for is_sparse in [false, true] {
+            let d = w.column(0, T::DATE);
+            let lo = w.constant(MICRO, &a.to_le_bytes());
+            let hi = w.constant(MICRO, &b.to_le_bytes());
+            let mut expr = w.call("BETWEEN", T::BOOLEAN, &[d, lo, hi]);
+            if is_sparse {
+                let m = w.column(1, T::BOOLEAN);
+                expr = w.call("AND", T::BOOLEAN, &[m, expr]);
+            }
+            w.root(expr);
+        }
+    }
+    // Also test INTERVAL endpoints and TIMESTAMP_NANO endpoints against a DATE column.
+    let extra_base = w.roots.len();
+    {
+        // INTERVAL [-1500, -500] and [500, 2500] -> combined [-1500, 2500] -> ms [-1, 2]
+        let d = w.column(0, T::DATE);
+        let iv0 = w.constant(INTERVAL, &[-1_500i64, -500].map(i64::to_le_bytes).concat());
+        let iv1 = w.constant(INTERVAL, &[500i64, 2_500].map(i64::to_le_bytes).concat());
+        let r = w.call("BETWEEN", T::BOOLEAN, &[d, iv0, iv1]);
+        w.root(r);
+        // TIMESTAMP_NANO endpoints: 1_000_001 ns (ceil to 1001 us -> ceil to 2 ms) .. 3_000_500 ns
+        // (floor to 3000 us -> floor to 3 ms)
+        let d2 = w.column(0, T::DATE);
+        let ns0 = w.constant(NANO, &1_000_001i64.to_le_bytes());
+        let ns1 = w.constant(NANO, &3_000_500i64.to_le_bytes());
+        let r2 = w.call("BETWEEN", T::BOOLEAN, &[d2, ns0, ns1]);
+        w.root(r2);
+        // Scalar DATE constant with shared bounds
+        let sd = w.constant(T::DATE, &(LONG_NULL + 3).to_le_bytes());
+        let lo = w.constant(MICRO, &1_000i64.to_le_bytes());
+        let hi = w.constant(MICRO, &5_000i64.to_le_bytes());
+        let r3 = w.call("BETWEEN", T::BOOLEAN, &[sd, lo, hi]);
+        w.root(r3);
+        let sd_null = w.constant(T::DATE, &LONG_NULL.to_le_bytes());
+        let lo2 = w.constant(MICRO, &1_000i64.to_le_bytes());
+        let hi2 = w.constant(MICRO, &5_000i64.to_le_bytes());
+        let r4 = w.call("BETWEEN", T::BOOLEAN, &[sd_null, lo2, hi2]);
+        w.root(r4);
+    }
+
+    let program = shared(parse(&w, &tas).unwrap(), &tas);
+    for tier in tiers() {
+        let mut s = State::new(program.clone(), tier, tas.allocator()).unwrap();
+        for dataset in [&safe_dates[..], &extreme_dates[..]] {
+            for len in [0usize, 1, 7, 8, 31, 32, 33, 64, 67] {
+                let ds: Vec<i64> = dataset.iter().copied().cycle().take(len).collect();
+                let mask: Vec<u8> = (0..len).map(|i| (i % 4 == 1) as u8).collect();
+                let columns = [fixed(T::DATE, &ds), fixed(T::BOOLEAN, &mask)];
+                // SAFETY: columns outlive evaluation.
+                unsafe { s.evaluate(&columns, len) }.unwrap();
+                let out = s.outputs();
+                for (idx, &(a, b)) in bound_pairs.iter().enumerate() {
+                    let exp_dense: Vec<u8> = ds.iter().map(|&d| oracle(d, a, b)).collect();
+                    let exp_sparse: Vec<u8> = ds
+                        .iter()
+                        .zip(&mask)
+                        .map(|(&d, &m)| if m == 1 { oracle(d, a, b) } else { 0 })
+                        .collect();
+                    assert_eq!(
+                        values::<u8>(&out[2 * idx], len),
+                        exp_dense,
+                        "dense tier={tier:?} len={len} bounds=({a},{b})"
+                    );
+                    assert_eq!(
+                        values::<u8>(&out[2 * idx + 1], len),
+                        exp_sparse,
+                        "sparse tier={tier:?} len={len} bounds=({a},{b})"
+                    );
+                }
+                // Check INTERVAL, TIMESTAMP_NANO, and scalar DATE roots
+                let exp_iv: Vec<u8> = ds.iter().map(|&d| oracle(d, -1_500, 2_500)).collect();
+                let exp_ns: Vec<u8> = ds.iter().map(|&d| oracle(d, 1_001, 3_000)).collect();
+                assert_eq!(values::<u8>(&out[extra_base], len), exp_iv);
+                assert_eq!(values::<u8>(&out[extra_base + 1], len), exp_ns);
+                assert_eq!(values::<u8>(&out[extra_base + 2], len), vec![1u8; len]);
+                assert_eq!(values::<u8>(&out[extra_base + 3], len), vec![0u8; len]);
+            }
+        }
+    }
+}
+
+/// Regression test for `keep_bounded` stage indexing on `DATE BETWEEN`:
+/// - On stage 2 (`stages = 1..2`), `keep_bounded` must NOT multiply `args[1]` (`1i64 << 60`) by
+///   1000 as a DATE (which would wrap to `LONG_NULL` and silently suppress `args[2]`'s error).
+/// - On stage 1 (`stages = 0..1`), `args[0]` equal to `LONG_NULL` or `1i64 << 60` (wrapping to
+///   `LONG_NULL` in microseconds) MUST suppress `args[1]`'s error.
+#[test]
+fn date_between_staged_fallible_endpoints_preserve_stage_indexing() {
+    use SqlType as T;
+
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let date = w.column(0, T::DATE);
+    let b0 = w.bind(0, T::VARCHAR);
+    let ep1 = w.call("READ", T::LONG, &[b0]);
+    let b1 = w.bind(1, T::VARCHAR);
+    let ep2 = w.call("READ", T::LONG, &[b1]);
+    let between = w.call("BETWEEN", T::BOOLEAN, &[date, ep1, ep2]);
+    w.root(between);
+
+    let program = shared(parse(&w, &tas).unwrap(), &tas);
+    let wrap_null = 1i64 << 60;
+    assert_eq!(wrap_null.wrapping_mul(1_000), LONG_NULL);
+    let wrap_null_str = wrap_null.to_string();
+
+    for tier in tiers() {
+        let mut st = SlottedState::new(State::new(program.clone(), tier, tas.allocator()).unwrap());
+
+        // Case A: arg1 = 1 << 60 (valid non-NULL micros), arg2 fails.
+        // Rows 0 and 3 (d = 5, 7) MUST fail on arg2; rows 1 (LONG_NULL) and 2 (1 << 60) stay clean.
+        let dates_a = [5i64, LONG_NULL, wrap_null, 7];
+        let cols_a = [fixed(T::DATE, &dates_a)];
+        st.bind_value(0, Some(wrap_null_str.as_bytes()));
+        st.bind_value(1, Some(b"not_a_number"));
+        // SAFETY: cols_a outlive evaluation.
+        unsafe { st.evaluate(&cols_a, dates_a.len()) }.unwrap();
+        let mut err_rows: Vec<u32> = st.errors().iter().map(|e| e.row).collect();
+        err_rows.sort();
+        assert_eq!(
+            err_rows,
+            vec![0, 3],
+            "stage 2 must not multiply arg1 (1<<60) by 1000, tier={tier:?}"
+        );
+
+        // Case B: arg1 fails, arg2 is valid.
+        // Rows 0 (LONG_NULL) and 1 (1 << 60 -> wraps to LONG_NULL) MUST suppress arg1's error;
+        // row 2 (d = 5) MUST fail on arg1.
+        let dates_b = [LONG_NULL, wrap_null, 5];
+        let cols_b = [fixed(T::DATE, &dates_b)];
+        st.bind_value(0, Some(b"bad_ep1"));
+        st.bind_value(1, Some(b"1000"));
+        // SAFETY: cols_b outlive evaluation.
+        unsafe { st.evaluate(&cols_b, dates_b.len()) }.unwrap();
+        let mut err_rows: Vec<u32> = st.errors().iter().map(|e| e.row).collect();
+        err_rows.sort();
+        assert_eq!(
+            err_rows,
+            vec![2],
+            "stage 1 must suppress arg1 error on LONG_NULL and 1<<60, tier={tier:?}"
+        );
+
+        // Case C: both endpoints valid after previous failures on the same State.
+        let dates_c = [5i64, LONG_NULL, wrap_null, 1, 6];
+        let cols_c = [fixed(T::DATE, &dates_c)];
+        st.bind_value(0, Some(b"1000"));
+        st.bind_value(1, Some(b"5000"));
+        // SAFETY: cols_c outlive evaluation.
+        unsafe { st.evaluate(&cols_c, dates_c.len()) }.unwrap();
+        assert!(st.errors().is_empty(), "tier={tier:?}");
+        assert_eq!(
+            values::<u8>(&st.outputs()[0], dates_c.len()),
+            vec![1, 0, 0, 1, 0],
+            "tier={tier:?}"
+        );
+    }
+}
+
+#[test]
+fn date_between_binds_date_endpoints_and_negation() {
+    use SqlType as T;
+
+    let tas = TestAllocatorState::new();
+    let oracle = |d: i64, a: i64, b: i64| -> u8 {
+        if d == LONG_NULL || a == LONG_NULL || b == LONG_NULL {
+            return 0;
+        }
+        let us = d.wrapping_mul(1_000);
+        let lo = a.min(b);
+        let hi = a.max(b);
+        (us != LONG_NULL && lo <= us && us <= hi) as u8
+    };
+
+    let dates: Vec<i64> = [
+        LONG_NULL,
+        i64::MIN + 1,
+        LONG_NULL + 3,
+        -10,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        5,
+        10,
+        1i64 << 60,
+        i64::MAX,
+    ]
+    .into_iter()
+    .cycle()
+    .take(67)
+    .collect();
+
+    // 1. Bind-variable endpoints (`date BETWEEN $0 AND $1`) and `NOT(date BETWEEN $0 AND $1)`
+    //    mutated across re-executions on the same State.
+    let mut wb = Writer::default();
+    let d0 = wb.column(0, T::DATE);
+    let b0 = wb.bind(0, MICRO);
+    let b1 = wb.bind(1, MICRO);
+    let btw = wb.call("BETWEEN", T::BOOLEAN, &[d0, b0, b1]);
+    wb.root(btw);
+    let d1 = wb.column(0, T::DATE);
+    let b2 = wb.bind(0, MICRO);
+    let b3 = wb.bind(1, MICRO);
+    let btw2 = wb.call("BETWEEN", T::BOOLEAN, &[d1, b2, b3]);
+    let not_btw = wb.call("NOT", T::BOOLEAN, &[btw2]);
+    wb.root(not_btw);
+    let prog_b = shared(parse(&wb, &tas).unwrap(), &tas);
+
+    let bind_pairs = [
+        (1i64, 999i64),           // sub-ms empty
+        (-2_999, -1_000),         // pre-1970 negative
+        (1_000, 1_999),           // single-ms
+        (5_000, 1_000),           // reversed
+        (LONG_NULL, 5_000),       // NULL
+        (i64::MIN + 1, i64::MAX), // full range
+    ];
+    let cols = [fixed(T::DATE, &dates)];
+    for tier in tiers() {
+        let mut st = SlottedState::new(State::new(prog_b.clone(), tier, tas.allocator()).unwrap());
+        for &(lo, hi) in &bind_pairs {
+            st.bind_value(0, Some(&lo.to_le_bytes()));
+            st.bind_value(1, Some(&hi.to_le_bytes()));
+            // SAFETY: cols outlive evaluation.
+            unsafe { st.evaluate(&cols, dates.len()) }.unwrap();
+            let exp: Vec<u8> = dates.iter().map(|&d| oracle(d, lo, hi)).collect();
+            let exp_not: Vec<u8> = exp.iter().map(|&v| 1 - v).collect();
+            assert_eq!(
+                values::<u8>(&st.outputs()[0], dates.len()),
+                exp,
+                "bind BETWEEN ({lo},{hi}) tier={tier:?}"
+            );
+            assert_eq!(
+                values::<u8>(&st.outputs()[1], dates.len()),
+                exp_not,
+                "bind NOT BETWEEN ({lo},{hi}) tier={tier:?}"
+            );
+        }
+    }
+
+    // 2. DATE constant endpoints (`date BETWEEN date_const1 AND date_const2`), including
+    //    reversed order and NULL DATE endpoint.
+    let date_ep_pairs = [(-2i64, 3i64), (3, -2), (0, 0), (LONG_NULL, 3)];
+    let mut wd = Writer::default();
+    for &(a, b) in &date_ep_pairs {
+        let d = wd.column(0, T::DATE);
+        let ca = wd.constant(T::DATE, &a.to_le_bytes());
+        let cb = wd.constant(T::DATE, &b.to_le_bytes());
+        let r = wd.call("BETWEEN", T::BOOLEAN, &[d, ca, cb]);
+        wd.root(r);
+    }
+    let prog_d = shared(parse(&wd, &tas).unwrap(), &tas);
+    for tier in tiers() {
+        let mut s = State::new(prog_d.clone(), tier, tas.allocator()).unwrap();
+        // SAFETY: cols outlive evaluation.
+        unsafe { s.evaluate(&cols, dates.len()) }.unwrap();
+        for (i, &(a, b)) in date_ep_pairs.iter().enumerate() {
+            let a_us = if a == LONG_NULL {
+                LONG_NULL
+            } else {
+                a.wrapping_mul(1_000)
+            };
+            let b_us = if b == LONG_NULL {
+                LONG_NULL
+            } else {
+                b.wrapping_mul(1_000)
+            };
+            let exp: Vec<u8> = dates.iter().map(|&d| oracle(d, a_us, b_us)).collect();
+            assert_eq!(
+                values::<u8>(&s.outputs()[i], dates.len()),
+                exp,
+                "DATE endpoints ({a},{b}) tier={tier:?}"
+            );
+        }
+    }
+}

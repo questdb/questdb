@@ -41,8 +41,8 @@ use std::ops::Sub;
 use std::simd::cmp::SimdPartialOrd;
 use std::simd::num::SimdInt;
 use std::simd::{
-    f32x16, f64x8, i16x32, i32x16, i64x8, mask32x16, mask64x8, u8x16, u8x32, u8x64, u8x8, Mask,
-    MaskElement, Select, Simd as StdSimd,
+    f32x16, f64x8, i16x32, i32x16, i64x8, mask32x16, mask64x8, u8x16, u8x32, u8x64, Mask,
+    MaskElement, Simd as StdSimd,
 };
 
 #[derive(Clone, Copy)]
@@ -423,29 +423,30 @@ impl Simd for Avx512 {
         }
     }
 
-    /// The compiler joins the mask registers of 4 vectors of words before it makes
-    /// bytes of them.
+    /// Joins the four 8-lane opmask registers in `k`-registers before expanding to 32 bytes.
+    /// Converting each chunk via `to_bitmask()` and packing with `kunpckbw`/`kunpckwd` keeps
+    /// multi-predicate 64-bit masks (such as `IN (2+)`) out of scalar spills and avoids repeated
+    /// upper-half comparisons.
     #[inline(always)]
     fn booleans<M: MaskElement>(self, mask: Mask<M, 32>) -> u8x32 {
         if size_of::<M>() < 8 {
             return booleans(mask);
         }
-        let mut bytes = [0; 32];
-        let masks = mask.to_simd().to_array();
-        for (bytes, mask) in bytes
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip(masks.as_chunks::<8>().0)
-        {
+        #[inline(always)]
+        fn chunk_bits<M: MaskElement>(chunk: &[M; 8]) -> u8 {
             // SAFETY: the lanes are those of a mask.
-            let mask = unsafe { Mask::from_simd_unchecked(std::simd::Simd::from_array(*mask)) };
-            *bytes = mask
-                .cast::<i8>()
-                .select(u8x8::splat(1), u8x8::splat(0))
-                .to_array();
+            let m = unsafe { Mask::from_simd_unchecked(StdSimd::from_array(*chunk)) };
+            m.to_bitmask() as u8
         }
-        u8x32::from_array(bytes)
+        let masks = mask.to_simd().to_array();
+        let (chunks, _) = masks.as_chunks::<8>();
+        // SAFETY: `Avx512` proves AVX-512F, BW and VL; register-only mask packing and expand.
+        unsafe {
+            let lo = kunpckbw(chunk_bits(&chunks[1]), chunk_bits(&chunks[0]));
+            let hi = kunpckbw(chunk_bits(&chunks[3]), chunk_bits(&chunks[2]));
+            let all = kunpckwd(hi, lo);
+            _mm256_maskz_mov_epi8(all, _mm256_set1_epi8(1)).into()
+        }
     }
 
     #[inline(always)]

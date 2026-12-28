@@ -42,7 +42,7 @@
 use std::ops::Range;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
-use std::simd::{Mask, Select};
+use std::simd::{Mask, Select, Simd};
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
@@ -78,8 +78,15 @@ pub(in crate::kernel::expr::ops) const FAMILY: Family =
     Family::new(resolve).with_conversions(conversion);
 
 const NULL_INTERVAL: [u64; 2] = [LONG_NULL as u64; 2];
-/// The nanoseconds of a microsecond.
+/// The nanoseconds of a microsecond (and microseconds of a millisecond).
 const MICRO: i64 = 1_000;
+/// Largest DATE (milliseconds) whose multiplication by [`MICRO`] does not overflow `i64`.
+const MAX_MICROS_DATE: i64 = i64::MAX / MICRO;
+/// Bias shifting `[-2^52, 2^52 - 1]` (about +-142.8 million years of DATE milliseconds) into
+/// `[0, 2^53 - 1]`, where bits 53..=63 are all zero.
+const SAFE_DATE_BIAS: i64 = 1i64 << 52;
+/// High bits that are zero iff `d.wrapping_add(SAFE_DATE_BIAS)` lies in `[0, 2^53 - 1]`.
+const SAFE_DATE_MASK: u64 = 0xFFE0_0000_0000_0000;
 
 /// An operand that holds the first and the last instant of a range at each
 /// row: an INTERVAL, or an instant that is both.
@@ -381,6 +388,7 @@ fn bound<const IS_END: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Kern
 /// the second is read.
 fn between<const WIDENS: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let key = args.ty(0)?;
+    let is_date = key == SqlType::DATE;
     let (instants, a, b) = (args.get(0)?, args.get(1)?, args.get(2)?);
     let is_shared = instants.is_scalar() && a.is_scalar() && b.is_scalar();
     let has_shared_endpoints = a.is_scalar() && b.is_scalar();
@@ -403,6 +411,9 @@ fn between<const WIDENS: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Ke
         if (first.1 & second.1).test(0) {
             let (low, high) = bounds(first.0, second.0);
             let ([low, ..], [high, ..]) = (low.to_array(), high.to_array());
+            if is_date {
+                return between_date_shared(cx, instants, low, high, out);
+            }
             return ranges::is_between(
                 cx,
                 instants,
@@ -416,7 +427,14 @@ fn between<const WIDENS: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Ke
             instants,
             out,
             #[inline(always)]
-            |instant| is_between(instant, first, second),
+            |instant| {
+                let instant = if is_date {
+                    date_to_micros_vec(instant)
+                } else {
+                    instant
+                };
+                is_between(instant, first, second)
+            },
             |_| error(rows, enable),
         );
     }
@@ -427,14 +445,200 @@ fn between<const WIDENS: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Ke
         out,
         #[inline(always)]
         |rows, enable| {
-            is_between(
-                instants.gather(rows, enable),
-                a.gather(rows, enable),
-                b.gather(rows, enable),
-            )
+            let mut instant = instants.gather(rows, enable);
+            if is_date {
+                instant = date_to_micros_vec(instant);
+            }
+            is_between(instant, a.gather(rows, enable), b.gather(rows, enable))
         },
         |rows, enable| Ok(error(rows, enable)),
     )
+}
+
+/// Converts a vector of DATE milliseconds to microseconds using Java's wrapping multiplication,
+/// preserving `LONG_NULL`.
+#[inline(always)]
+fn date_to_micros_vec(dates: V<i64>) -> V<i64> {
+    let null = splat(LONG_NULL);
+    dates.simd_eq(null).select(null, dates * splat(MICRO))
+}
+
+/// Moves inclusive microsecond bounds `[low_us, high_us]` inward into DATE milliseconds:
+/// `low_ms = ceil(low_us / 1000)` and `high_ms = floor(high_us / 1000)`.
+/// Requires `low_us <= high_us` (so neither is `LONG_NULL`).
+#[inline(always)]
+fn date_bounds_from_micros(low_us: i64, high_us: i64) -> (i64, i64) {
+    let low_ms = low_us.div_euclid(MICRO) + i64::from(low_us.rem_euclid(MICRO) != 0);
+    let high_ms = high_us.div_euclid(MICRO);
+    (low_ms, high_ms)
+}
+
+/// Evaluates `date BETWEEN low_us AND high_us` directly in DATE milliseconds without multiplying
+/// every row by 1000, while matching `MicrosTimestampDriver.fromDate` wrapping semantics for
+/// extreme out-of-range dates via a cold batch-level fixup.
+fn between_date_shared(
+    cx: &Cx,
+    instants: &Vector,
+    low_us: i64,
+    high_us: i64,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if low_us > high_us {
+        return out.set_scalar(0u8);
+    }
+    if instants.is_scalar() {
+        let d = instants.first::<i64>()?;
+        let is_within = if d == LONG_NULL {
+            false
+        } else {
+            let us = d.wrapping_mul(MICRO);
+            us != LONG_NULL && low_us <= us && us <= high_us
+        };
+        return out.set_scalar(is_within as u8);
+    }
+    let xs = instants
+        .values::<i64>()?
+        .get(..cx.rows)
+        .ok_or_else(|| KernelError::invalid("date column shorter than batch"))?;
+    if let Sel::Rows(selected) = cx.sel {
+        let dst = out.dense::<u8>(cx.rows)?;
+        for &row in selected {
+            let row = row as usize;
+            let (&d, slot) = (
+                xs.get(row)
+                    .ok_or_else(|| KernelError::invalid(format!("row {row} outside the batch")))?,
+                dst.get_mut(row)
+                    .ok_or_else(|| KernelError::invalid(format!("row {row} outside the batch")))?,
+            );
+            let is_within = if d == LONG_NULL {
+                false
+            } else {
+                let us = d.wrapping_mul(MICRO);
+                us != LONG_NULL && low_us <= us && us <= high_us
+            };
+            *slot = is_within as u8;
+        }
+        return Ok(());
+    }
+    let (low_ms, high_ms) = date_bounds_from_micros(low_us, high_us);
+    if low_ms > high_ms {
+        if !dispatch(cx.tier, HasOutOfRangeDate { xs }) {
+            return out.set_scalar(0u8);
+        }
+        let dst = out.dense::<u8>(cx.rows)?;
+        dst.fill(0);
+        fixup_wrapping_dates(xs, low_us, high_us, dst);
+        return Ok(());
+    }
+    let dst = out.dense::<u8>(cx.rows)?;
+    let has_out_of_range = dispatch(cx.tier, BetweenDate { xs, low_ms, high_ms, out: dst });
+    if has_out_of_range {
+        fixup_wrapping_dates(xs, low_us, high_us, dst);
+    }
+    Ok(())
+}
+
+/// Fused range test on DATE milliseconds that also checks whether any row leaves
+/// `[-2^52, 2^52 - 1]`. Returns `true` when the cold wrapping fixup must inspect the batch.
+struct BetweenDate<'a> {
+    xs: &'a [i64],
+    low_ms: i64,
+    high_ms: i64,
+    out: &'a mut [u8],
+}
+
+impl SimdTask for BetweenDate<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<I: Isa>(self, simd: I) -> bool {
+        let Self { xs, low_ms, high_ms, out } = self;
+        let bias = splat(SAFE_DATE_BIAS);
+        let mut or_bits = Simd::<u64, LANES>::splat(0);
+        if low_ms == high_ms {
+            let target = splat(low_ms);
+            let (x_chunks, x_tail) = xs.as_chunks::<32>();
+            let (o_chunks, o_tail) = out.as_chunks_mut::<32>();
+            for (x_chunk, o_chunk) in x_chunks.iter().zip(o_chunks.iter_mut()) {
+                let mut masks = [0i64; 32];
+                for lane in 0..4 {
+                    let x = V::<i64>::from_slice(&x_chunk[lane * LANES..]);
+                    or_bits |= (x + bias).cast::<u64>();
+                    masks[lane * LANES..(lane + 1) * LANES]
+                        .copy_from_slice(&x.simd_eq(target).to_simd().to_array());
+                }
+                // SAFETY: every lane came from `Mask::to_simd()`.
+                let combined = unsafe { Mask::from_simd_unchecked(Simd::from_array(masks)) };
+                *o_chunk = simd.booleans(combined).to_array();
+            }
+            for (&d, slot) in x_tail.iter().zip(o_tail.iter_mut()) {
+                or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
+                *slot = (d == low_ms) as u8;
+            }
+        } else {
+            // `low_ms >= -MAX_MICROS_DATE > i64::MIN` and `high_ms <= MAX_MICROS_DATE`, so the
+            // shifted range `[low_ms, high_ms]` never overflows and always rejects `LONG_NULL`.
+            let start = low_ms.wrapping_sub(i64::MIN);
+            let end = high_ms.wrapping_sub(start).wrapping_add(1);
+            let (start_v, end_v) = (splat(start), splat(end));
+            let (x_chunks, x_tail) = xs.as_chunks::<32>();
+            let (o_chunks, o_tail) = out.as_chunks_mut::<32>();
+            for (x_chunk, o_chunk) in x_chunks.iter().zip(o_chunks.iter_mut()) {
+                let mut masks = [0i64; 32];
+                for lane in 0..4 {
+                    let x = V::<i64>::from_slice(&x_chunk[lane * LANES..]);
+                    or_bits |= (x + bias).cast::<u64>();
+                    masks[lane * LANES..(lane + 1) * LANES]
+                        .copy_from_slice(&(x - start_v).simd_lt(end_v).to_simd().to_array());
+                }
+                // SAFETY: every lane came from `Mask::to_simd()`.
+                let combined = unsafe { Mask::from_simd_unchecked(Simd::from_array(masks)) };
+                *o_chunk = simd.booleans(combined).to_array();
+            }
+            for (&d, slot) in x_tail.iter().zip(o_tail.iter_mut()) {
+                or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
+                *slot = (low_ms <= d && d <= high_ms) as u8;
+            }
+        }
+        (or_bits.reduce_or() & SAFE_DATE_MASK) != 0
+    }
+}
+
+/// Checks whether any DATE value in `xs` lies outside `[-2^52, 2^52 - 1]`.
+struct HasOutOfRangeDate<'a> {
+    xs: &'a [i64],
+}
+
+impl SimdTask for HasOutOfRangeDate<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<I: Isa>(self, _: I) -> bool {
+        let bias = splat(SAFE_DATE_BIAS);
+        let mut or_bits = Simd::<u64, LANES>::splat(0);
+        let (chunks, tail) = self.xs.as_chunks::<LANES>();
+        for chunk in chunks {
+            let x = V::<i64>::from_array(*chunk);
+            or_bits |= (x + bias).cast::<u64>();
+        }
+        for &d in tail {
+            or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
+        }
+        (or_bits.reduce_or() & SAFE_DATE_MASK) != 0
+    }
+}
+
+/// Recomputes `d.wrapping_mul(MICRO) in [low_us, high_us]` for any extreme DATE whose
+/// conversion to microseconds wraps in `i64`.
+#[cold]
+#[inline(never)]
+fn fixup_wrapping_dates(xs: &[i64], low_us: i64, high_us: i64, out: &mut [u8]) {
+    for (&d, slot) in xs.iter().zip(out.iter_mut()) {
+        if d != LONG_NULL && !(-MAX_MICROS_DATE..=MAX_MICROS_DATE).contains(&d) {
+            let us = d.wrapping_mul(MICRO);
+            *slot = (us != LONG_NULL && low_us <= us && us <= high_us) as u8;
+        }
+    }
 }
 
 /// The first and the last instant between the endpoints. No instant is as late as
@@ -519,15 +723,19 @@ fn keep_bounded(
     kept: &mut AcVec<u32>,
 ) -> KernelResult<()> {
     let key = args.ty(0)?;
-    // the key is a range of one instant
+    let is_date = key == SqlType::DATE;
+    // the key is a range of one instant; index by actual argument position so stage 2
+    // (`stages = 1..2`) stores `args[1]` at slot 1 and never treats it as `args[0]` (DATE).
     let mut operands = [None; 3];
-    for (operand, index) in operands.iter_mut().zip(stages) {
-        *operand = Some(Endpoint::<true>::of(
-            args.get(index)?,
-            args.ty(index)?,
-            key,
-            rows,
-        )?);
+    for index in stages {
+        if let Some(slot) = operands.get_mut(index) {
+            *slot = Some(Endpoint::<true>::of(
+                args.get(index)?,
+                args.ty(index)?,
+                key,
+                rows,
+            )?);
+        }
     }
     keep_lanes(
         tier,
@@ -536,8 +744,14 @@ fn keep_bounded(
         #[inline(always)]
         |rows, enable| {
             let mut is_open = Mask::splat(true);
-            for operand in operands.iter().flatten() {
-                let ((first, _), is_within) = operand.gather(rows, enable);
+            for (index, operand) in operands.iter().enumerate() {
+                let Some(operand) = operand else {
+                    continue;
+                };
+                let ((mut first, _), is_within) = operand.gather(rows, enable);
+                if index == 0 && is_date {
+                    first = date_to_micros_vec(first);
+                }
                 is_open &= is_within & first.simd_ne(splat(LONG_NULL));
             }
             Ok(is_open.to_bitmask())
@@ -1097,7 +1311,14 @@ fn resolve(
             op(run, false)
         }
         ("BETWEEN", 3) => {
-            let key = timestamp_arg(raw, cx, 0, conversions)?;
+            let is_shared_date = ty(0)? == SqlType::DATE
+                && cx.arg(raw, 1)?.scope != Scope::Row
+                && cx.arg(raw, 2)?.scope != Scope::Row;
+            let key = if is_shared_date {
+                SqlType::TIMESTAMP_MICRO
+            } else {
+                timestamp_arg(raw, cx, 0, conversions)?
+            };
             let mut widens_any = false;
             for index in 1..3 {
                 let endpoint = ty(index)?;

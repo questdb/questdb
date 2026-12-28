@@ -33,10 +33,12 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::ops::division::{
-    div_int, div_long, div_power_of_two, rem_double, rem_int, rem_long, Divisor,
+    div_int, div_long, div_power_of_two, div_power_of_two_int, rem_double, rem_int, rem_long,
+    Divisor, IntDivisor,
 };
 use crate::kernel::expr::ops::kernels::{
-    kernel1, kernel2, map1, run_map2_simd, splat, BinarySimd, LANES, V,
+    halves2, kernel1, kernel2, map1, map1_by_width, run_map2, run_map2_simd, splat, BinarySimd,
+    LANES, V,
 };
 use crate::kernel::expr::ops::mixed::with_narrow;
 use crate::kernel::expr::ops::ranges::with_shared;
@@ -51,6 +53,8 @@ use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op, Role
 use crate::kernel::expr::rows;
 use crate::kernel::expr::types::{nulls, SqlType};
 use crate::kernel::expr::vector::{Sel, Vector};
+#[cfg(target_arch = "x86_64")]
+use crate::kernel::simd::Isa;
 use crate::kernel::simd::{Simd as IsaSimd, Tier};
 
 const INT_NULL: i32 = nulls::INT;
@@ -163,6 +167,30 @@ fn long_nulls(a: V<i64>, b: V<i64>) -> Mask<i64, LANES> {
     a.simd_eq(splat(LONG_NULL)) | b.simd_eq(splat(LONG_NULL))
 }
 
+/// Hides a 64-bit `Mask` behind an empty `asm!` barrier on AVX2 so LLVM combines 256-bit
+/// `vpcmpeqq`/`vpcmpgtq`/`vcmppd` results with `vpand`/`vpandn`/`vpor` before narrowing the
+/// 32-lane mask into bytes. Without this barrier, LLVM hoists narrowing above AND/OR, splitting
+/// each 4-lane vector into 128-bit halves and widening again (~2x instructions per row on AVX2).
+///
+/// # Safety
+/// The CPU supports AVX2 (call only when `cx.tier.isa() == Isa::Avx2`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn hide_mask64x8(mask: Mask<i64, LANES>) -> V<i64> {
+    use std::arch::asm;
+    use std::arch::x86_64::__m256i;
+    use std::mem::transmute;
+    // SAFETY: `V<i64>` has 8 x 64-bit lanes (512 bits), matching `[__m256i; 2]`; the inline
+    // assembly is a pure no-op on both `ymm` registers.
+    unsafe {
+        let [mut lo, mut hi]: [__m256i; 2] = transmute(mask.to_simd());
+        asm!("/* {0} */", inout(ymm_reg) lo, options(pure, nomem, nostack, preserves_flags));
+        asm!("/* {0} */", inout(ymm_reg) hi, options(pure, nomem, nostack, preserves_flags));
+        transmute([lo, hi])
+    }
+}
+
 /// [`double_equals`] of each pair of lanes, using the tier's FP-domain non-finite test
 /// (`vfpclasspd` on AVX-512, `vandpd + vcmpnlt_uqpd` on AVX2, `vcagtq_f64` on NEON).
 #[inline(always)]
@@ -226,6 +254,27 @@ pub fn v_less_than_long<const N: usize>(
     }
 }
 
+/// [`less_than_long`] on AVX2, keeping bitwise mask combinations in 256-bit registers before
+/// narrowing to bytes via [`hide_mask64x8`].
+///
+/// # Safety
+/// The CPU supports AVX2.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn v_less_than_long_avx2(a: V<i64>, b: V<i64>, is_negated: bool) -> Mask<i64, LANES> {
+    // SAFETY: caller guarantees AVX2 support; every lane of `hide_mask64x8` is all-0 or all-1,
+    // so bitwise `!`, `&`, `|` produce a valid mask.
+    unsafe {
+        let res = if is_negated {
+            hide_mask64x8(a.simd_eq(b))
+                | (!hide_mask64x8(b.simd_eq(splat(LONG_NULL))) & hide_mask64x8(a.simd_gt(b)))
+        } else {
+            !hide_mask64x8(a.simd_eq(splat(LONG_NULL))) & hide_mask64x8(a.simd_lt(b))
+        };
+        Mask::from_simd_unchecked(res)
+    }
+}
+
 /// [`less_than_int`] of each pair of lanes.
 #[inline(always)]
 fn v_less_than_int<const N: usize>(
@@ -273,7 +322,17 @@ macro_rules! integral {
 }
 
 integral!(
-    ADD_INT, SUB_INT, MUL_INT, DIV_INT, REM_INT, i32, int_nulls, INT_NULL, div_int, rem_int, narrow
+    ADD_INT,
+    SUB_INT,
+    MUL_INT,
+    DIV_INT_EACH,
+    REM_INT_EACH,
+    i32,
+    int_nulls,
+    INT_NULL,
+    div_int,
+    rem_int,
+    narrow
 );
 integral!(
     ADD_LONG,
@@ -287,6 +346,90 @@ integral!(
     div_long,
     rem_long
 );
+
+/// `body` of the first operand, an INT, or NULL where that is, widened to 16 lanes on AVX-512.
+macro_rules! by_shared_int {
+    ($cx:expr, $args:expr, $out:expr, |$a:ident| $body:expr) => {
+        map1_by_width!(i32 => i32, $cx, $args.get(0)?, $out, |$a| {
+            $a.simd_eq(splat(INT_NULL)).select(splat(INT_NULL), $body)
+        })
+    };
+}
+
+const DIV_INT: Kernel = Kernel {
+    run: |cx, args, out| match shared_int_divisor(args)? {
+        SharedIntDivisor::ZeroOrNull => out.set_scalar(INT_NULL),
+        // `INT_NULL / 1 == INT_NULL`, and two's-complement `0 - INT_NULL == INT_NULL`
+        SharedIntDivisor::Valid(divisor, false) if divisor.value() == 1 => {
+            map1_by_width!(i32 => i32, cx, args.get(0)?, out, |a| a)
+        }
+        SharedIntDivisor::Valid(divisor, true) if divisor.value() == 1 => {
+            map1_by_width!(i32 => i32, cx, args.get(0)?, out, |a| splat(0) - a)
+        }
+        SharedIntDivisor::Valid(divisor, false) if divisor.value().is_power_of_two() => {
+            let bits = divisor.value().trailing_zeros();
+            by_shared_int!(cx, args, out, |a| div_power_of_two_int(a, bits))
+        }
+        SharedIntDivisor::Valid(divisor, true) if divisor.value().is_power_of_two() => {
+            let bits = divisor.value().trailing_zeros();
+            by_shared_int!(cx, args, out, |a| splat(0) - div_power_of_two_int(a, bits))
+        }
+        SharedIntDivisor::Valid(divisor, false) => {
+            by_shared_int!(cx, args, out, |a| divisor.div(a))
+        }
+        SharedIntDivisor::Valid(divisor, true) => {
+            by_shared_int!(cx, args, out, |a| divisor.div_neg(a))
+        }
+        SharedIntDivisor::PerRow => (DIV_INT_EACH.run)(cx, args, out),
+    },
+    ..DIV_INT_EACH
+};
+
+const REM_INT: Kernel = Kernel {
+    run: |cx, args, out| match shared_int_divisor(args)? {
+        SharedIntDivisor::ZeroOrNull => out.set_scalar(INT_NULL),
+        SharedIntDivisor::Valid(divisor, _) if divisor.value() == 1 => {
+            by_shared_int!(cx, args, out, |_a| splat(0))
+        }
+        SharedIntDivisor::Valid(divisor, _) if divisor.value().is_power_of_two() => {
+            let bits = divisor.value().trailing_zeros();
+            by_shared_int!(cx, args, out, |a| {
+                a - (div_power_of_two_int(a, bits) << splat(bits as i32))
+            })
+        }
+        SharedIntDivisor::Valid(divisor, _) => {
+            by_shared_int!(cx, args, out, |a| divisor.rem(a))
+        }
+        SharedIntDivisor::PerRow => (REM_INT_EACH.run)(cx, args, out),
+    },
+    ..REM_INT_EACH
+};
+
+/// Classification of the second operand of `DIV_INT` / `REM_INT`.
+enum SharedIntDivisor {
+    /// Non-scalar divisor: evaluate lane by lane.
+    PerRow,
+    /// Scalar `0` or `INT_NULL`: every row produces `INT_NULL`.
+    ZeroOrNull,
+    /// Scalar non-zero, non-NULL divisor: its magnitude and whether it is negative.
+    Valid(IntDivisor, bool),
+}
+
+fn shared_int_divisor(args: &Args) -> KernelResult<SharedIntDivisor> {
+    let divisor = args.get(1)?;
+    if !divisor.is_scalar() {
+        return Ok(SharedIntDivisor::PerRow);
+    }
+    let divisor = divisor.first::<i32>()?;
+    // the magnitude of NULL (`i32::MIN`) is no INT
+    let Some(magnitude) = divisor
+        .checked_abs()
+        .and_then(|value| IntDivisor::new(value as u32))
+    else {
+        return Ok(SharedIntDivisor::ZeroOrNull);
+    };
+    Ok(SharedIntDivisor::Valid(magnitude, divisor < 0))
+}
 
 const DIV_LONG: Kernel = Kernel {
     run: |cx, args, out| match shared_divisor(args)? {
@@ -480,8 +623,63 @@ kernel2!(narrow LT_INT: i32, i32 => u8, |a, b| v_less_than_int(a, b, false));
 kernel2!(narrow GE_INT: i32, i32 => u8, |a, b| v_less_than_int(a, b, true));
 kernel2!(EQ_LONG: i64, i64 => u8, |a, b| a.simd_eq(b));
 kernel2!(NE_LONG: i64, i64 => u8, |a, b| a.simd_ne(b));
-kernel2!(halves LT_LONG: i64, |a, b| v_less_than_long(a, b, false));
-kernel2!(halves GE_LONG: i64, |a, b| v_less_than_long(a, b, true));
+pub const LT_LONG: Kernel = Kernel {
+    can_fail: false,
+    work: 1,
+    role: Role::Any,
+    takes_compact: false,
+    run: |cx, args, out| run_lt_long::<false>(cx, args, out),
+};
+pub const GE_LONG: Kernel = Kernel {
+    run: |cx, args, out| run_lt_long::<true>(cx, args, out),
+    ..LT_LONG
+};
+
+fn run_lt_long<const NEGATED: bool>(cx: &Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+    #[cfg(target_arch = "x86_64")]
+    match cx.tier.isa() {
+        Isa::Avx2 => {
+            return run_map2::<i64, i64, u8, _, _, true>(
+                cx,
+                args.get(0)?,
+                args.get(1)?,
+                out,
+                #[inline(always)]
+                |a, b| {
+                    // SAFETY: `cx.tier.isa() == Isa::Avx2` proves AVX2 support.
+                    unsafe { v_less_than_long_avx2(a, b, NEGATED) }
+                },
+            );
+        }
+        Isa::Avx512 => {
+            return run_map2::<i64, i64, u8, _, _, true>(
+                cx,
+                args.get(0)?,
+                args.get(1)?,
+                out,
+                #[inline(always)]
+                |a, b| v_less_than_long(a, b, NEGATED),
+            );
+        }
+        Isa::Sse2 => {}
+    }
+    run_map2::<i64, i64, u8, _, _, true>(
+        cx,
+        args.get(0)?,
+        args.get(1)?,
+        out,
+        #[inline(always)]
+        |a, b| {
+            halves2(
+                a,
+                b,
+                #[inline(always)]
+                |a, b| v_less_than_long(a, b, NEGATED),
+            )
+        },
+    )
+}
+
 #[derive(Copy, Clone)]
 struct DoubleEq<const NEGATED: bool>;
 
@@ -499,6 +697,27 @@ impl<const NEGATED: bool> BinarySimd<f64, f64> for DoubleEq<NEGATED> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Copy, Clone)]
+struct DoubleEqAvx2<const NEGATED: bool>;
+
+#[cfg(target_arch = "x86_64")]
+impl<const NEGATED: bool> BinarySimd<f64, f64> for DoubleEqAvx2<NEGATED> {
+    type Output = Mask<i64, LANES>;
+
+    #[inline(always)]
+    fn apply<S: IsaSimd>(self, simd: S, a: V<f64>, b: V<f64>) -> Mask<i64, LANES> {
+        // SAFETY: `run_double_eq` invokes this only when `cx.tier.isa() == Isa::Avx2`; every lane
+        // of `hide_mask64x8` is all-0 or all-1 so bitwise `&`, `|`, `!` produce a valid mask.
+        unsafe {
+            let both_nonfinite =
+                hide_mask64x8(simd.is_nonfinite_f64(a)) & hide_mask64x8(simd.is_nonfinite_f64(b));
+            let eq = both_nonfinite | hide_mask64x8((a - b).abs().simd_le(splat(DOUBLE_TOLERANCE)));
+            Mask::from_simd_unchecked(if NEGATED { !eq } else { eq })
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 struct DoubleLt<const NEGATED: bool>;
 
@@ -511,31 +730,76 @@ impl<const NEGATED: bool> BinarySimd<f64, f64> for DoubleLt<NEGATED> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Copy, Clone)]
+struct DoubleLtAvx2<const NEGATED: bool>;
+
+#[cfg(target_arch = "x86_64")]
+impl<const NEGATED: bool> BinarySimd<f64, f64> for DoubleLtAvx2<NEGATED> {
+    type Output = Mask<i64, LANES>;
+
+    #[inline(always)]
+    fn apply<S: IsaSimd>(self, simd: S, a: V<f64>, b: V<f64>) -> Mask<i64, LANES> {
+        // SAFETY: `run_double_lt` invokes this only when `cx.tier.isa() == Isa::Avx2`; every lane
+        // of `hide_mask64x8` is all-0 or all-1 so bitwise `!`, `&`, `|` produce a valid mask.
+        unsafe {
+            let both_nonfinite =
+                hide_mask64x8(simd.is_nonfinite_f64(a)) & hide_mask64x8(simd.is_nonfinite_f64(b));
+            let res = if NEGATED {
+                both_nonfinite | hide_mask64x8((a - b).simd_ge(splat(-DOUBLE_TOLERANCE)))
+            } else {
+                !both_nonfinite & hide_mask64x8((b - a).simd_gt(splat(DOUBLE_TOLERANCE)))
+            };
+            Mask::from_simd_unchecked(res)
+        }
+    }
+}
+
+fn run_double_eq<const NEGATED: bool>(cx: &Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+    #[cfg(target_arch = "x86_64")]
+    if cx.tier.isa() == Isa::Avx2 {
+        return run_map2_simd::<f64, f64, _, true>(
+            cx,
+            args.get(0)?,
+            args.get(1)?,
+            out,
+            DoubleEqAvx2::<NEGATED>,
+        );
+    }
+    run_map2_simd::<f64, f64, _, true>(cx, args.get(0)?, args.get(1)?, out, DoubleEq::<NEGATED>)
+}
+
+fn run_double_lt<const NEGATED: bool>(cx: &Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+    #[cfg(target_arch = "x86_64")]
+    if cx.tier.isa() == Isa::Avx2 {
+        return run_map2_simd::<f64, f64, _, true>(
+            cx,
+            args.get(0)?,
+            args.get(1)?,
+            out,
+            DoubleLtAvx2::<NEGATED>,
+        );
+    }
+    run_map2_simd::<f64, f64, _, true>(cx, args.get(0)?, args.get(1)?, out, DoubleLt::<NEGATED>)
+}
+
 const EQ_DOUBLE: Kernel = Kernel {
     can_fail: false,
     work: 1,
     role: Role::Any,
     takes_compact: false,
-    run: |cx, args, out| {
-        run_map2_simd::<f64, f64, _, true>(cx, args.get(0)?, args.get(1)?, out, DoubleEq::<false>)
-    },
+    run: |cx, args, out| run_double_eq::<false>(cx, args, out),
 };
 const NE_DOUBLE: Kernel = Kernel {
-    run: |cx, args, out| {
-        run_map2_simd::<f64, f64, _, true>(cx, args.get(0)?, args.get(1)?, out, DoubleEq::<true>)
-    },
+    run: |cx, args, out| run_double_eq::<true>(cx, args, out),
     ..EQ_DOUBLE
 };
 const LT_DOUBLE: Kernel = Kernel {
-    run: |cx, args, out| {
-        run_map2_simd::<f64, f64, _, true>(cx, args.get(0)?, args.get(1)?, out, DoubleLt::<false>)
-    },
+    run: |cx, args, out| run_double_lt::<false>(cx, args, out),
     ..EQ_DOUBLE
 };
 const GE_DOUBLE: Kernel = Kernel {
-    run: |cx, args, out| {
-        run_map2_simd::<f64, f64, _, true>(cx, args.get(0)?, args.get(1)?, out, DoubleLt::<true>)
-    },
+    run: |cx, args, out| run_double_lt::<true>(cx, args, out),
     ..EQ_DOUBLE
 };
 
