@@ -1037,6 +1037,12 @@ public class TruncateTest extends AbstractCairoTest {
     }
 
     // the number of symbols in the symbol map of the first column of the table
+    private static void assertSymbolCount(String table, int expected) {
+        try (TableReader reader = getReader(table)) {
+            Assert.assertEquals(expected, reader.getSymbolMapReader(0).getSymbolCount());
+        }
+    }
+
     // Runs TRUNCATE TABLE a, b. Right before the statement truncates its table number truncateIndex, a row is written to a,
     // the replaced table is renamed to old, and the table c takes its name.
     private void assertTruncateWithTableReplaced(
@@ -1091,12 +1097,6 @@ public class TruncateTest extends AbstractCairoTest {
                 drainWalQueue();
             }
         });
-    }
-
-    private static void assertSymbolCount(String table, int expected) {
-        try (TableReader reader = getReader(table)) {
-            Assert.assertEquals(expected, reader.getSymbolMapReader(0).getSymbolCount());
-        }
     }
 
     private void createX() throws SqlException {

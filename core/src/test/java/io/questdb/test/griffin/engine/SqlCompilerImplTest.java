@@ -45,6 +45,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CompiledQuery;
@@ -3979,23 +3980,80 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
             };
             final StringSink failures = new StringSink();
             for (String statement : statements) {
+                final boolean isTruncate = statement.startsWith("TRUNCATE");
+                final boolean isReadHook = statement.startsWith("VACUUM")
+                        || statement.startsWith("SELECT")
+                        || statement.startsWith("EXPLAIN");
+                final boolean isWriteHook = !isTruncate && !isReadHook;
                 for (int i = 0; i < 4; i++) {
                     final boolean isBatch = (i & 1) == 1;
                     final String wal = i < 2 ? " WAL" : " BYPASS WAL";
                     final String createSql = "CREATE TABLE t (x INT, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + wal;
                     execute(createSql);
-                    final AtomicInteger resolveCount = new AtomicInteger();
+                    final TableToken initialToken = engine.verifyTableName("t");
+                    final AtomicBoolean isReplaced = new AtomicBoolean();
+                    final AtomicInteger accessCount = new AtomicInteger();
+                    final AtomicInteger staleCount = new AtomicInteger();
                     try (
                             SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
                                 @Override
+                                public TableRecordMetadata getMetadataForWrite(TableToken tableToken, long desiredVersion) {
+                                    if (isWriteHook && Chars.equals(tableToken.getTableName(), "t")) {
+                                        accessCount.incrementAndGet();
+                                        if (isReplaced.compareAndSet(false, true)) {
+                                            replaceTable(createSql);
+                                            try {
+                                                return super.getMetadataForWrite(tableToken, desiredVersion);
+                                            } catch (TableReferenceOutOfDateException e) {
+                                                staleCount.incrementAndGet();
+                                                throw e;
+                                            }
+                                        }
+                                    }
+                                    return super.getMetadataForWrite(tableToken, desiredVersion);
+                                }
+
+                                @Override
+                                public TableReader getReader(TableToken tableToken) {
+                                    if (isReadHook && Chars.equals(tableToken.getTableName(), "t")) {
+                                        accessCount.incrementAndGet();
+                                        if (isReplaced.compareAndSet(false, true)) {
+                                            replaceTable(createSql);
+                                            try {
+                                                return super.getReader(tableToken);
+                                            } catch (TableReferenceOutOfDateException e) {
+                                                staleCount.incrementAndGet();
+                                                throw e;
+                                            }
+                                        }
+                                    }
+                                    return super.getReader(tableToken);
+                                }
+
+                                @Override
+                                public TableReader getReader(TableToken tableToken, long version) {
+                                    if (isReadHook && Chars.equals(tableToken.getTableName(), "t")) {
+                                        accessCount.incrementAndGet();
+                                        if (isReplaced.compareAndSet(false, true)) {
+                                            replaceTable(createSql);
+                                            try {
+                                                return super.getReader(tableToken, version);
+                                            } catch (TableReferenceOutOfDateException e) {
+                                                staleCount.incrementAndGet();
+                                                throw e;
+                                            }
+                                        }
+                                    }
+                                    return super.getReader(tableToken, version);
+                                }
+
+                                @Override
                                 public TableToken getTableTokenIfExists(CharSequence tableName) {
                                     final TableToken token = super.getTableTokenIfExists(tableName);
-                                    if (token != null && Chars.equals(tableName, "t") && resolveCount.getAndIncrement() == 0) {
-                                        try {
-                                            execute("DROP TABLE t");
-                                            execute(createSql);
-                                        } catch (SqlException e) {
-                                            throw new AssertionError(e);
+                                    if (isTruncate && token != null && Chars.equals(tableName, "t")) {
+                                        accessCount.incrementAndGet();
+                                        if (isReplaced.compareAndSet(false, true)) {
+                                            replaceTable(createSql);
                                         }
                                     }
                                     return token;
@@ -4005,10 +4063,16 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                     ) {
                         context.with(sqlExecutionContext.getSecurityContext());
                         if (isBatch) {
-                            compiler.compileBatch(statement + ";", context, new BatchCallback() {
+                            final AtomicInteger batchCount = new AtomicInteger();
+                            compiler.compileBatch("SELECT 1; " + statement + ";", context, new BatchCallback() {
                                 @Override
-                                public void postCompile(SqlCompiler compiler, CompiledQuery cq, CharSequence text) {
-                                    freeCompiled(cq);
+                                public void postCompile(SqlCompiler compiler, CompiledQuery cq, CharSequence text) throws SqlException {
+                                    if (batchCount.getAndIncrement() == 0) {
+                                        Assert.assertEquals(CompiledQuery.SELECT, cq.getType());
+                                        freeCompiled(cq);
+                                    } else {
+                                        verifyAndFreeCompiled(cq, engine.verifyTableName("t"), sqlExecutionContext);
+                                    }
                                 }
 
                                 @Override
@@ -4016,10 +4080,16 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                                     return true;
                                 }
                             });
+                            Assert.assertEquals(statement, 2, batchCount.get());
                         } else {
-                            freeCompiled(compiler.compile(statement + ";", context));
+                            verifyAndFreeCompiled(compiler.compile(statement + ";", context), engine.verifyTableName("t"), sqlExecutionContext);
                         }
-                        Assert.assertTrue(statement, resolveCount.get() > 0);
+                        Assert.assertTrue(statement, isReplaced.get());
+                        Assert.assertNotEquals(statement, initialToken, engine.verifyTableName("t"));
+                        Assert.assertTrue(statement, accessCount.get() >= 2);
+                        if (!isTruncate) {
+                            Assert.assertEquals(statement, 1, staleCount.get());
+                        }
                     } catch (TableReferenceOutOfDateException | SqlException | CairoException e) {
                         failures.put('\n').put(statement).put(isBatch ? " [batch," : " [single,").put(wal).put("]: ")
                                 .put(e.getClass().getSimpleName()).put(": ").put(((FlyweightMessageContainer) e).getFlyweightMessage());
@@ -4028,6 +4098,42 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                 }
             }
             TestUtils.assertEquals("", failures);
+        });
+    }
+
+    @Test
+    public void testCompileSkipsRetryDuringWalApplication() throws Exception {
+        // WAL apply maps a stale statement to the table's new token before compiling again, so compile() lets
+        // TableReferenceOutOfDateException escape on the first attempt without retrying.
+        assertMemoryLeak(() -> {
+            final String createSql = "CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL";
+            execute(createSql);
+            final AtomicInteger accessCount = new AtomicInteger();
+            try (
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public TableRecordMetadata getMetadataForWrite(TableToken tableToken, long desiredVersion) {
+                            if (Chars.equals(tableToken.getTableName(), "t") && accessCount.getAndIncrement() == 0) {
+                                replaceTable(createSql);
+                            }
+                            return super.getMetadataForWrite(tableToken, desiredVersion);
+                        }
+
+                        @Override
+                        public boolean isWalApplication() {
+                            return true;
+                        }
+                    };
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                context.with(sqlExecutionContext.getSecurityContext());
+                try {
+                    freeCompiled(compiler.compile("ALTER TABLE t ADD COLUMN y INT", context));
+                    Assert.fail();
+                } catch (TableReferenceOutOfDateException expected) {
+                    Assert.assertEquals(1, accessCount.get());
+                }
+            }
         });
     }
 
@@ -7978,6 +8084,47 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
         Misc.free(cq.getRecordCursorFactory());
         Misc.free(cq.getOperation());
         cq.closeAllButSelect();
+    }
+
+    private static void replaceTable(String createSql) {
+        try {
+            execute("DROP TABLE t");
+            execute(createSql);
+        } catch (SqlException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void verifyAndFreeCompiled(
+            CompiledQuery cq,
+            TableToken expectedToken,
+            SqlExecutionContext context
+    ) throws SqlException {
+        try {
+            switch (cq.getType()) {
+                case CompiledQuery.ALTER -> Assert.assertEquals(expectedToken, cq.getAlterOperation().getTableToken());
+                case CompiledQuery.UPDATE ->
+                        Assert.assertEquals(expectedToken, cq.getUpdateOperation().getTableToken());
+                case CompiledQuery.INSERT, CompiledQuery.INSERT_AS_SELECT -> {
+                    try (OperationFuture future = cq.execute(context, null, false)) {
+                        future.await();
+                    }
+                }
+                case CompiledQuery.SELECT, CompiledQuery.EXPLAIN -> {
+                    try (RecordCursor cursor = cq.getRecordCursorFactory().getCursor(context)) {
+                        while (cursor.hasNext()) {
+                            // verify the compiled factory reads from the recreated table
+                        }
+                    }
+                }
+                case CompiledQuery.TRUNCATE, CompiledQuery.VACUUM -> {
+                    // executed at parse time
+                }
+                default -> Assert.fail("unexpected compiled query type: " + cq.getType());
+            }
+        } finally {
+            freeCompiled(cq);
+        }
     }
 
     private void addColumnAndAssertType(String alterSql, String expectedIndexType) throws Exception {

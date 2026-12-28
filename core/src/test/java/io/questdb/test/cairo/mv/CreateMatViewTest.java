@@ -38,11 +38,14 @@ import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
+import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -210,6 +213,54 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .fails(30, "'refresh' or 'as' expected");
             assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewBaseReplacedAfterBind() throws Exception {
+        // When another session drops and recreates the base table after planner.bindQuery() and before
+        // validateAndUpdateMetadataFromPlan() resolves the base table token, executeCreateMatView() retries
+        // for passthrough, SAMPLE BY, and timestamp_floor() views instead of throwing SqlException.
+        assertMemoryLeak(() -> {
+            final String[][] cases = {
+                    {"mv_pass", "CREATE MATERIALIZED VIEW mv_pass AS (SELECT ts, k, v FROM " + TABLE1 + ") PARTITION BY DAY"},
+                    {"mv_agg", "CREATE MATERIALIZED VIEW mv_agg AS (SELECT ts, k, avg(v) AS avg_v FROM " + TABLE1 + " SAMPLE BY 1h) PARTITION BY DAY"},
+                    {"mv_floor", "CREATE MATERIALIZED VIEW mv_floor AS (SELECT timestamp_floor('1h', ts) AS ts, k, avg(v) AS avg_v FROM " + TABLE1 + " GROUP BY ts, k) PARTITION BY DAY"},
+            };
+            for (String[] testCase : cases) {
+                final String viewName = testCase[0];
+                final String createViewSql = testCase[1];
+                createTable(TABLE1);
+                final AtomicInteger bindCount = new AtomicInteger();
+                try (
+                        SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                            @Override
+                            public void setMatViewCompile(boolean isMatViewCompile) {
+                                super.setMatViewCompile(isMatViewCompile);
+                                if (!isMatViewCompile && bindCount.getAndIncrement() == 0) {
+                                    try {
+                                        execute("DROP TABLE " + TABLE1);
+                                        createTable(TABLE1);
+                                    } catch (Exception e) {
+                                        throw new AssertionError(e);
+                                    }
+                                }
+                            }
+                        };
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        Operation op = compiler.compile(createViewSql, context).getOperation()
+                ) {
+                    context.with(sqlExecutionContext.getSecurityContext());
+                    try (OperationFuture future = op.execute(context, null)) {
+                        future.await();
+                    }
+                }
+                Assert.assertEquals(viewName, 2, bindCount.get());
+                assertNotNull(viewName, getMatViewDefinition(viewName));
+                execute("DROP MATERIALIZED VIEW " + viewName);
+                execute("DROP TABLE " + TABLE1);
+                drainWalQueue();
+            }
         });
     }
 

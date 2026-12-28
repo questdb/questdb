@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -291,7 +292,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         while (true) {
             switch (plan) {
                 case ScanPlan scan -> {
-                    return scan.getTableToken().equals(baseTableToken);
+                    return isBaseTableScan(scan, baseTableToken);
                 }
                 case ProjectPlan _, FilterPlan _, SortPlan _, LimitPlan _ -> plan = plan.inputAt(0);
                 default -> {
@@ -1014,6 +1015,25 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         return floored.getDataType() == floor.getDataType() ? floored : null;
     }
 
+    // Whether scan reads baseTableToken, or throws TableReferenceOutOfDateException when the two carry the same table
+    // name or id under different tokens: one came from binding and the other from a separate lookup while the table
+    // was replaced or renamed, so the caller compiles the statement again.
+    private static boolean isBaseTableScan(ScanPlan scan, TableToken baseTableToken) {
+        final TableToken scanToken = scan.getTableToken();
+        if (scanToken.equals(baseTableToken)) {
+            return true;
+        }
+        if (scanToken.getTableId() == baseTableToken.getTableId()
+                || Chars.equalsIgnoreCase(scanToken.getTableName(), baseTableToken.getTableName())) {
+            throw TableReferenceOutOfDateException.ofReplacedTable(
+                    baseTableToken,
+                    scanToken.getTableId(),
+                    baseTableToken.getTableId()
+            );
+        }
+        return false;
+    }
+
     private static boolean isBaseTimestampColumn(
             ColumnTrace trace,
             LogicalPlan root,
@@ -1432,7 +1452,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                 boolean isFloorFollowed
         ) {
             final ScanPlan scan = of(root, columnId, null, isFloorFollowed);
-            if (scan == null || !scan.getTableToken().equals(baseTableToken)) {
+            if (scan == null || !isBaseTableScan(scan, baseTableToken)) {
                 return -1;
             }
             return baseTableMetadata.getColumnIndexQuiet(scan.getOutput().getColumnName(scanColumnIndex(scan)));
@@ -1974,7 +1994,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         ) throws SqlException {
             final int readId = flooredColumnId(floor);
             final ScanPlan scan = readId > -1 ? trace.of(floorInput, readId, null, true) : null;
-            final boolean isBaseTimestamp = scan != null && scan.getTableToken().equals(baseTableToken)
+            final boolean isBaseTimestamp = scan != null && isBaseTableScan(scan, baseTableToken)
                     && Chars.equalsIgnoreCase(scan.getOutput().getColumnName(trace.scanColumnIndex(scan)), baseTimestampName(sqlExecutionContext, baseTableToken));
             if (isBaseTimestamp) {
                 checkFloorOrigin(floor, selectTextPosition);

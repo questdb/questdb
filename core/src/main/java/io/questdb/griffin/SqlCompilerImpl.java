@@ -5409,15 +5409,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             CharSequence sqlText,
             boolean generateProgressLogger
     ) throws SqlException {
+        final boolean isRejectExpiryOnEntry = executionContext.getExpiryReadPolicy() == ExpiryReadPolicy.REJECT;
         for (int attempt = 0; ; attempt++) {
             final long beginNanos = configuration.getNanosecondClock().getTicks();
             try {
                 compileInnerOneShot(executionContext, sqlText, generateProgressLogger);
                 return;
             } catch (TableReferenceOutOfDateException e) {
-                // The WAL apply maps the statement to the table's new token before it compiles again, and a caller that
-                // rejects row-expiry policies reads the policy again first.
-                final boolean isRetriedByCaller = executionContext.isWalApplication() || e instanceof ExpiryPolicyVersionChangedException;
+                // WAL apply maps the statement to the table's new token before it compiles again, and a caller that
+                // entered in REJECT mode reads the policy again before compiling. Statements that enter REJECT mode
+                // only internally (such as ALTER MATERIALIZED VIEW ... AS) retry here.
+                final boolean isRetriedByCaller = executionContext.isWalApplication()
+                        || (isRejectExpiryOnEntry && e instanceof ExpiryPolicyVersionChangedException);
                 if (isRetriedByCaller || attempt >= maxRecompileAttempts) {
                     QueryProgress.logError(e, -1, this.sqlText, executionContext, beginNanos);
                     if (isRetriedByCaller) {
