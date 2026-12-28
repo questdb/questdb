@@ -150,7 +150,8 @@ public final class PhysicalLazyProjection extends PhysicalOperator<BatchOperator
      * another always.
      */
     private static BatchLazyProjection.Level newLevel(ProjectPlan project, LevelLayout layout, RecordMetadata base, boolean isMemoized,
-                                                      ObjList<MemoizerFunction> memoizers, FunctionInstantiator instantiator, SqlExecutionContext context)
+                                                      ObjList<MemoizerFunction> memoizers, @Nullable ObjList<Function> waitingFunctions,
+                                                      FunctionInstantiator instantiator, SqlExecutionContext context)
             throws SqlException {
         final int count = project.getExpressions().size();
         OutputSchema schema = project.getChild().getOutput();
@@ -173,7 +174,7 @@ public final class PhysicalLazyProjection extends PhysicalOperator<BatchOperator
                     functions.add(FunctionResolver.createColumn(expression.getPosition(), slotCount + index, row));
                     continue;
                 }
-                Function function = instantiator.instantiateBatchExpression(expression, schema, row, context, memoizers);
+                Function function = instantiator.instantiateBatchExpression(expression, schema, row, context, memoizers, waitingFunctions);
                 assert (expression instanceof FunctionExpression call
                         && call.getOverload().getImplementation() instanceof HostFunctionFactory
                         && ColumnType.tagOf(expression.getDataType()) == ColumnType.RECORD
@@ -215,6 +216,7 @@ public final class PhysicalLazyProjection extends PhysicalOperator<BatchOperator
         final ObjList<Function> predicates = new ObjList<>();
         final IntList predicateLevels = new IntList();
         final ObjList<MemoizerFunction> memoizers = new ObjList<>();
+        final ObjList<Function> waitingFunctions = isOpenWaiting ? new ObjList<>() : null;
         BatchLazyProjection projection = null;
         try {
             RecordMetadata columns = input;
@@ -222,11 +224,11 @@ public final class PhysicalLazyProjection extends PhysicalOperator<BatchOperator
                 final LogicalPlan step = steps.getQuick(i);
                 if (step instanceof ProjectPlan project) {
                     final LevelLayout layout = levels.getQuick(built.size());
-                    built.add(newLevel(project, layout, columns, isMemoized && built.size() == 0, memoizers, instantiator, context));
+                    built.add(newLevel(project, layout, columns, isMemoized && built.size() == 0, memoizers, waitingFunctions, instantiator, context));
                     columns = layout.metadata;
                 } else {
                     final FilterPlan filter = (FilterPlan) step;
-                    predicates.add(instantiator.instantiateBatchExpression(filter.getPredicate(), filter.getChild().getOutput(), columns, context, memoizers));
+                    predicates.add(instantiator.instantiateBatchExpression(filter.getPredicate(), filter.getChild().getOutput(), columns, context, memoizers, waitingFunctions));
                     predicateLevels.add(built.size() - 1);
                 }
             }
@@ -239,7 +241,15 @@ public final class PhysicalLazyProjection extends PhysicalOperator<BatchOperator
                 }
                 built.add(new BatchLazyProjection.Level(columns, functions, indexes, false));
             }
-            projection = new BatchLazyProjection(built, predicates, predicateLevels, memoizers, emitOneRow, isOpenWaiting);
+            projection = new BatchLazyProjection(
+                    built,
+                    predicates,
+                    predicateLevels,
+                    memoizers,
+                    emitOneRow,
+                    isOpenWaiting,
+                    waitingFunctions != null && waitingFunctions.size() > 0 ? waitingFunctions : null
+            );
             if (isDeferringOutput) {
                 projection.deferOutput(input);
             } else if (!emitOneRow) {

@@ -158,6 +158,8 @@ public final class FunctionInstantiator implements Mutable {
     private int standInDepth;
     // learns the sub-queries that stand in, see #beginSubqueryStandIns; null while #checkOperands builds a function
     private @Nullable SubqueryReads standInReads;
+    // WaitWalFunction and DeferredScalarPredicate instances collected for leaveMorsel() on waiting batch expressions
+    private @Nullable ObjList<Function> waitingFunctions;
     private int workerCloneDepth;
 
     /**
@@ -380,6 +382,7 @@ public final class FunctionInstantiator implements Mutable {
         takeWalTargets();
         standInDepth = 0;
         standInReads = null;
+        waitingFunctions = null;
         workerCloneDepth = 0;
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -839,8 +842,15 @@ public final class FunctionInstantiator implements Mutable {
      * where the batch engine can wait for one of them, see {@link DeferredScalarPredicate}.
      */
     private Function deferScalars(Function function, BoundExpression expression, SqlExecutionContext executionContext) {
-        return executionContext.getQueryEngine() == QueryEngine.BATCH && function instanceof ScalarCursorPredicate predicate
-                && readsWaitingSubquery(expression) ? new DeferredScalarPredicate(predicate, expression, getBatchScalarResults()) : function;
+        if (executionContext.getQueryEngine() == QueryEngine.BATCH && function instanceof ScalarCursorPredicate predicate
+                && readsWaitingSubquery(expression)) {
+            final DeferredScalarPredicate deferred = new DeferredScalarPredicate(predicate, expression, getBatchScalarResults());
+            if (waitingFunctions != null) {
+                waitingFunctions.add(deferred);
+            }
+            return deferred;
+        }
+        return function;
     }
 
     /**
@@ -1036,9 +1046,26 @@ public final class FunctionInstantiator implements Mutable {
      */
     public Function instantiateBatchExpression(BoundExpression expression, OutputSchema input, RecordMetadata metadata,
                                                SqlExecutionContext executionContext, ObjList<MemoizerFunction> saved) throws SqlException {
+        return instantiateBatchExpression(expression, input, metadata, executionContext, saved, null);
+    }
+
+    /**
+     * Builds the function of {@code expression} for the batch engine, optionally collecting any {@link WaitWalFunction}
+     * and {@link DeferredScalarPredicate} nodes into {@code waiting} so the caller can release them on morsel exit.
+     */
+    public Function instantiateBatchExpression(
+            BoundExpression expression,
+            OutputSchema input,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            @Nullable ObjList<MemoizerFunction> saved,
+            @Nullable ObjList<Function> waiting
+    ) throws SqlException {
         final Function function;
         final boolean wasResumable = isResumable;
+        final ObjList<Function> previousWaiting = waitingFunctions;
         isResumable = saved != null;
+        waitingFunctions = waiting;
         try {
             if (saved == null || !SqlExecutionRequirements.requiresLiveWalProgress(expression)) {
                 function = instantiate(expression, input, metadata, executionContext);
@@ -1051,6 +1078,7 @@ public final class FunctionInstantiator implements Mutable {
                 }
             }
         } finally {
+            waitingFunctions = previousWaiting;
             isResumable = wasResumable;
         }
         return expression.getDataType() == ColumnType.CURSOR
@@ -1128,6 +1156,9 @@ public final class FunctionInstantiator implements Mutable {
             }
             if (saved != null && function instanceof WaitWalFunction wait) {
                 bindWalWait(call, wait);
+                if (waitingFunctions != null) {
+                    waitingFunctions.add(wait);
+                }
             }
             return deferScalars(function, call, executionContext);
         } catch (Throwable th) {
@@ -1428,13 +1459,16 @@ public final class FunctionInstantiator implements Mutable {
         if (rows == null) {
             // the sub-query's own functions initialize as its cursor opens, which the wait of an outer one does not repeat
             final boolean wasResumable = isResumable;
+            final ObjList<Function> previousWaiting = waitingFunctions;
             isResumable = false;
+            waitingFunctions = null;
             batchScalarScopes.add(null);
             final Function function;
             try {
                 function = instantiateSubquery(cursor, scope, executionContext);
             } finally {
                 batchScalarScopes.popLast();
+                waitingFunctions = previousWaiting;
                 isResumable = wasResumable;
             }
             rows = ResumableSubquery.rowsOf(((CursorFunction) function).swapRecordCursorFactory(null));

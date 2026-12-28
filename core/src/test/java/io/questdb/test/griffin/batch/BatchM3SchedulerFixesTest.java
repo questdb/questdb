@@ -1558,8 +1558,9 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
     }
 
     /**
-     * Verifies that {@code BatchDriver.onCapacityReleased()} does not spuriously wake an unmeasured decode-page
-     * waiter while {@code decodePageBytes > 0}, and wakes it once {@code decodePageBytes == 0}.
+     * Verifies that an unmeasured sole-allowed lookup admits when other drivers hold well within half the limit,
+     * blocks when the decode share is saturated, does not wake spuriously on a partial release, and wakes once
+     * capacity frees.
      */
     @Test(timeout = 30_000)
     public void testOnCapacityReleasedGuardsUnmeasuredWaiters() throws Exception {
@@ -1591,21 +1592,30 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                 final QueryBudget budget = tracker.getBudget();
                 budget.register(otherHandle);
                 otherRegistered = true;
-                // Other driver holds 2000 bytes (decodePageBytes > 0)
+                final QueryBudget.Handle driverAccount = BatchTestHooks.getDriverPageAccount(driver);
+                // Small measured reservation (2 KB out of 4 MB) must NOT deadlock an unmeasured sole-allowed lookup.
                 Assert.assertTrue("expected head reservation to succeed", budget.reserveDecodePages(otherHandle, 2_000L, true, true, true, null));
-                // Driver parks waiting for unmeasured pages (isMeasured == false)
+                Assert.assertTrue(
+                        "expected unmeasured sole-allowed lookup to admit within decode share",
+                        budget.reserveDecodePages(driverAccount, 1_000L, false, true, false, null)
+                );
+                budget.releaseDecodePages(driverAccount, 1_000L);
+                budget.releaseDecodePages(otherHandle, 2_000L);
+                // Saturate half the limit (2 MB) so the decode share cannot fit an unmeasured reservation.
+                final long halfLimit = limitBytes / 2;
+                Assert.assertTrue("expected head reservation to succeed", budget.reserveDecodePages(otherHandle, halfLimit, true, true, true, null));
                 BatchTestHooks.prepareDriverPageWait(driver, 1_000L, false);
                 Assert.assertFalse(
-                        "expected unmeasured reservation to block while decodePageBytes > 0",
-                        budget.reserveDecodePages(BatchTestHooks.getDriverPageAccount(driver), 1_000L, false, true, false, driver)
+                        "expected unmeasured reservation to block when decode share is full",
+                        budget.reserveDecodePages(driverAccount, 1_000L, false, true, false, driver)
                 );
                 Assert.assertFalse("expected driver parked in IDLE", BatchTestHooks.isDriverTaskBusy(segment, 0));
-                // Partial release: 1500 bytes still held -> unmeasured waiter must not wake spuriously
+                // Partial release: decode share still saturated -> unmeasured waiter must not wake spuriously.
                 budget.releaseDecodePages(otherHandle, 500L);
-                Assert.assertTrue("unmeasured waiter must keep waiting while decodePageBytes > 0", driver.onCapacityReleased());
-                Assert.assertFalse("unmeasured waiter was spuriously woken while decodePageBytes > 0", BatchTestHooks.isDriverTaskBusy(segment, 0));
-                // Full release: decodePageBytes == 0 -> available == Long.MAX_VALUE -> waiter wakes
-                budget.releaseDecodePages(otherHandle, 1_500L);
+                Assert.assertTrue("unmeasured waiter must keep waiting while decode share is full", driver.onCapacityReleased());
+                Assert.assertFalse("unmeasured waiter was spuriously woken while decode share is full", BatchTestHooks.isDriverTaskBusy(segment, 0));
+                // Full release: decodePageBytes == 0 -> waiter wakes.
+                budget.releaseDecodePages(otherHandle, halfLimit - 500L);
                 Assert.assertFalse("unmeasured waiter must wake once decodePageBytes == 0", driver.onCapacityReleased());
                 Assert.assertTrue("unmeasured waiter task was not woken to READY", BatchTestHooks.isDriverTaskBusy(segment, 0));
             } finally {

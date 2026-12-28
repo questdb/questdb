@@ -34,6 +34,7 @@ import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.mp.continuation.TaskWaitRegistration;
+import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
@@ -45,11 +46,12 @@ import org.jetbrains.annotations.Nullable;
  * the circuit breaker and waits in place, see {@link TaskWait#awaitInPlace}, until the progress, the query's
  * cancellation or the periodic control check fires the wait. One registration serves every wait of its owner.
  */
-public final class ProgressWait implements QuietCloseable {
+public final class ProgressWait implements HeldWork.Held, QuietCloseable {
     // the longest an owner whose tasks may progress without a signal waits before it looks again, see #awaitBriefly
     private static final long BRIEF_WAIT_MILLIS = 1;
     private final AsyncQueryProgressState progress;
     private SqlExecutionContext context;
+    private boolean isHeld;
     private boolean isRegistered;
     private long observedVersion;
     // made for the first wait: most owners never wait
@@ -88,8 +90,22 @@ public final class ProgressWait implements QuietCloseable {
         // a wait in place ended its registration itself
         if (isRegistered) {
             isRegistered = false;
+            if (isHeld) {
+                isHeld = false;
+                HeldWork.unhold(this);
+            }
             registration.close();
         }
+    }
+
+    @Override
+    public @Nullable Throwable letGo(@Nullable Throwable failure) {
+        try {
+            close();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        return failure;
     }
 
     /**
@@ -109,6 +125,7 @@ public final class ProgressWait implements QuietCloseable {
             bindRegistration();
             isRegistered = true;
             sink.accept(registration);
+            isHeld = HeldWork.hold(this);
             throw pending;
         }
         context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
@@ -178,6 +195,10 @@ public final class ProgressWait implements QuietCloseable {
     public void resume() {
         if (isRegistered) {
             isRegistered = false;
+            if (isHeld) {
+                isHeld = false;
+                HeldWork.unhold(this);
+            }
             final int reason = registration.isCancelled() ? FiberWaitCoordinator.REASON_CANCEL : registration.getReason();
             registration.close();
             throwIfCancelled(reason);

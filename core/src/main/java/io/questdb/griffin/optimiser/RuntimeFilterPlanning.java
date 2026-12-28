@@ -127,6 +127,7 @@ final class RuntimeFilterPlanning implements Mutable {
     private final ObjList<CharSequence> parsedDeclarations = new ObjList<>();
     private final ObjObjHashMap<LogicalPlan, LogicalPlan> planParent = new ObjObjHashMap<>();
     private final ObjHashSet<LogicalPlan> producerBuildRoots = new ObjHashSet<>();
+    private final ObjList<JoinInput> producerEnclosingBuilds = new ObjList<>();
     private final ObjHashSet<LogicalPlan> sharedProducers = new ObjHashSet<>();
     private final ObjList<RuntimeFilterPlan> stepFilters = new ObjList<>();
     private final ObjList<JoinInput> stepEnclosingBuilds = new ObjList<>();
@@ -190,6 +191,7 @@ final class RuntimeFilterPlanning implements Mutable {
         planBuildOwners.clear();
         planParent.clear();
         producerBuildRoots.clear();
+        producerEnclosingBuilds.clear();
         sharedProducers.clear();
         stepEnclosingBuilds.clear();
         stepFilters.clear();
@@ -691,9 +693,15 @@ final class RuntimeFilterPlanning implements Mutable {
                 return false;
             }
         }
-        // 3. No enclosing build step of targetPlan may already be waited on by currentProducerStep.
+        // 3. No enclosing build step of targetPlan may already be waited on by currentProducerStep or any
+        //    build step enclosing currentProducerJoin (ignoring build steps that enclose both).
         stepEnclosingBuilds.clear();
         collectEnclosingBuildSteps(targetPlan, stepEnclosingBuilds);
+        producerEnclosingBuilds.clear();
+        collectEnclosingBuildSteps(currentProducerJoin, producerEnclosingBuilds);
+        if (producerEnclosingBuilds.indexOf(currentProducerStep) < 0) {
+            producerEnclosingBuilds.add(currentProducerStep);
+        }
         for (int i = 0, n = stepEnclosingBuilds.size(); i < n; i++) {
             final JoinInput enclosing = stepEnclosingBuilds.getQuick(i);
             if (enclosing == currentProducerStep) {
@@ -702,8 +710,18 @@ final class RuntimeFilterPlanning implements Mutable {
                 }
                 continue;
             }
-            if (waitsFor(currentProducerStep, enclosing)) {
-                return false;
+            if (producerEnclosingBuilds.indexOf(enclosing) >= 0) {
+                // Same outer build encloses both producer and target: internal dependency within that build.
+                continue;
+            }
+            for (int j = 0, m = producerEnclosingBuilds.size(); j < m; j++) {
+                final JoinInput producerOwner = producerEnclosingBuilds.getQuick(j);
+                if (stepEnclosingBuilds.indexOf(producerOwner) >= 0) {
+                    continue;
+                }
+                if (waitsFor(producerOwner, enclosing)) {
+                    return false;
+                }
             }
         }
         return true;
@@ -1741,9 +1759,14 @@ final class RuntimeFilterPlanning implements Mutable {
     private void recordWaitEdges(LogicalPlan targetPlan, JoinInput producerStep) {
         stepEnclosingBuilds.clear();
         collectEnclosingBuildSteps(targetPlan, stepEnclosingBuilds);
+        producerEnclosingBuilds.clear();
+        collectEnclosingBuildSteps(currentProducerJoin, producerEnclosingBuilds);
+        if (producerEnclosingBuilds.indexOf(producerStep) < 0) {
+            producerEnclosingBuilds.add(producerStep);
+        }
         for (int i = 0, n = stepEnclosingBuilds.size(); i < n; i++) {
             final JoinInput enclosing = stepEnclosingBuilds.getQuick(i);
-            if (enclosing == producerStep) {
+            if (enclosing == producerStep || producerEnclosingBuilds.indexOf(enclosing) >= 0) {
                 continue;
             }
             ObjList<JoinInput> edges = stepWaitEdges.get(enclosing);
@@ -1751,8 +1774,14 @@ final class RuntimeFilterPlanning implements Mutable {
                 edges = stepListPool.next();
                 stepWaitEdges.put(enclosing, edges);
             }
-            if (edges.indexOf(producerStep) < 0) {
-                edges.add(producerStep);
+            for (int j = 0, m = producerEnclosingBuilds.size(); j < m; j++) {
+                final JoinInput producerOwner = producerEnclosingBuilds.getQuick(j);
+                if (stepEnclosingBuilds.indexOf(producerOwner) >= 0) {
+                    continue;
+                }
+                if (edges.indexOf(producerOwner) < 0) {
+                    edges.add(producerOwner);
+                }
             }
         }
     }

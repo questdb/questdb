@@ -59,6 +59,7 @@ public final class SegmentScheduler {
     private final ObjList<RuntimeFilter> otherUnbuiltFilters = new ObjList<>(0);
     private final ObjList<Run> runs = new ObjList<>(0);
     private final ObjList<RuntimeFilter> selfUnbuiltFilters = new ObjList<>(0);
+    private final ObjList<RuntimeFilter> singleFilter = new ObjList<>(1);
     private final ProgressWait wait = new ProgressWait();
     // what the execution measures as EXPLAIN ANALYZE runs it, or null
     private @Nullable PlanAnalysis analysis;
@@ -254,6 +255,7 @@ public final class SegmentScheduler {
         isOpen = false;
         otherUnbuiltFilters.clear();
         selfUnbuiltFilters.clear();
+        singleFilter.clear();
         try {
             wait.close();
         } catch (Throwable th) {
@@ -313,9 +315,75 @@ public final class SegmentScheduler {
                 continue;
             }
             if (!isAnyWaiting()) {
+                if (breakRuntimeFilterCycle()) {
+                    continue;
+                }
                 throw CairoException.nonCritical().put("unresolved runtime filter dependency in segment scheduler");
             }
             wait.await();
+        }
+    }
+
+    /**
+     * Breaks a runtime filter dependency cycle among idle preparations by bypassing the unbuilt runtime filter(s)
+     * blocking the first blocked preparation. Returns {@code true} if at least one filter was bypassed.
+     */
+    private boolean breakRuntimeFilterCycle() {
+        final ObjHashSet<Object> previous = ACTIVE_VISITED.get();
+        final ObjHashSet<Object> visited = getVisited();
+        ACTIVE_VISITED.set(visited);
+        try {
+            for (int i = 0, n = runs.size(); i < n; i++) {
+                final Run run = runs.getQuick(i);
+                if (run.state != Run.IDLE) {
+                    continue;
+                }
+                selfUnbuiltFilters.clear();
+                visited.clear();
+                visited.add(this);
+                run.preparation.collectUnbuiltProducedFilters(selfUnbuiltFilters);
+                otherUnbuiltFilters.clear();
+                visited.clear();
+                visited.add(this);
+                for (int j = 0; j < n; j++) {
+                    if (j != i && runs.getQuick(j).state != Run.DONE) {
+                        runs.getQuick(j).preparation.collectUnbuiltProducedFilters(otherUnbuiltFilters);
+                    }
+                }
+                if (selfUnbuiltFilters.size() > 0 && otherUnbuiltFilters.size() > 0) {
+                    for (int k = otherUnbuiltFilters.size() - 1; k >= 0; k--) {
+                        if (RuntimeFilter.contains(selfUnbuiltFilters, otherUnbuiltFilters.getQuick(k))) {
+                            otherUnbuiltFilters.remove(k);
+                        }
+                    }
+                }
+                if (otherUnbuiltFilters.size() == 0) {
+                    continue;
+                }
+                boolean hasBypassed = false;
+                for (int k = 0, m = otherUnbuiltFilters.size(); k < m; k++) {
+                    final RuntimeFilter candidate = otherUnbuiltFilters.getQuick(k);
+                    if (!candidate.isUnbuilt()) {
+                        continue;
+                    }
+                    singleFilter.clear();
+                    singleFilter.add(candidate);
+                    visited.clear();
+                    visited.add(this);
+                    if (run.preparation.hasUnreadyRuntimeFilter(singleFilter) && candidate.bypassForCycle()) {
+                        hasBypassed = true;
+                    }
+                }
+                singleFilter.clear();
+                if (hasBypassed) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            singleFilter.clear();
+            visited.clear();
+            ACTIVE_VISITED.set(previous);
         }
     }
 

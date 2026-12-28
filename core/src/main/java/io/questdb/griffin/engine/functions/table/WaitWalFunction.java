@@ -37,6 +37,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionSuspension;
 import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.HeldWork;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -48,20 +49,21 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Os;
 import org.jetbrains.annotations.Nullable;
 
-public class WaitWalFunction extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
+public class WaitWalFunction extends BooleanFunction implements HeldWork.Held, RecordFreeFunctionFactory.Bool {
     protected final Function seqTxnArg;
-    private final CharSequence tableName;
-    private SqlExecutionContext executionContext;
     private final TaskWalWait savedWait = new TaskWalWait();
+    private final CharSequence tableName;
     // without a target of the execution, the open whose waiting step bound the target this function captured
     private @Nullable BatchOpen boundOpen;
     private long boundOpenGeneration;
+    private SqlExecutionContext executionContext;
+    private boolean isHeld;
     private boolean isSavedWaitEnabled;
     private boolean isSavedWaitPending;
-    private Target target;
     private long seqTxn;
     private SeqTxnTracker seqTxnTracker;
     private TableToken tableToken;
+    private Target target;
 
     WaitWalFunction(CharSequence tableName, @Nullable Function seqTxnArg) {
         this.tableName = tableName;
@@ -77,6 +79,21 @@ public class WaitWalFunction extends BooleanFunction implements RecordFreeFuncti
         }
     }
 
+    /**
+     * Closes any pending saved-state WAL wait without throwing, used when a driver leaves a morsel early or when a
+     * {@link HeldWork} producer hands back work.
+     */
+    public void closePending() {
+        if (isSavedWaitPending) {
+            isSavedWaitPending = false;
+            if (isHeld) {
+                isHeld = false;
+                HeldWork.unhold(this);
+            }
+            savedWait.close();
+        }
+    }
+
     @Override
     public void cursorClosed() {
         closePending();
@@ -85,13 +102,6 @@ public class WaitWalFunction extends BooleanFunction implements RecordFreeFuncti
             seqTxnArg.cursorClosed();
         }
         super.cursorClosed();
-    }
-
-    private void closePending() {
-        if (isSavedWaitPending) {
-            isSavedWaitPending = false;
-            savedWait.close();
-        }
     }
 
     public void enableSavedWait(Target target) {
@@ -141,6 +151,7 @@ public class WaitWalFunction extends BooleanFunction implements RecordFreeFuncti
                 closePending();
                 throw th;
             }
+            isHeld = HeldWork.hold(this);
             throw QueryPendingException.INSTANCE;
         }
 
@@ -182,52 +193,6 @@ public class WaitWalFunction extends BooleanFunction implements RecordFreeFuncti
         super.init(symbolTableSource, executionContext);
     }
 
-    private void bindTarget(SqlExecutionContext executionContext) {
-        final TableToken tt = executionContext.getCairoEngine().verifyTableName(tableName);
-        // A table the principal may not see fails exactly like a missing one. Like the other WAL
-        // diagnostics, it may show a protected table to the operators allowed to recover it.
-        if (!executionContext.getSecurityContext().isWalTableVisible(tt)) {
-            throw CairoException.tableDoesNotExist(tableName);
-        }
-        if (tt.isWal()) {
-            seqTxnTracker = executionContext.getCairoEngine().getTableSequencerAPI().getTxnTracker(tt);
-            // NULL argument behaves like the no-arg form: wait for the seqTxn observed at call time.
-            long providedSeqTxn = seqTxnArg != null ? seqTxnArg.getLong(null) : Numbers.LONG_NULL;
-            seqTxn = providedSeqTxn != Numbers.LONG_NULL ? providedSeqTxn : seqTxnTracker.getSeqTxn();
-            tableToken = tt;
-            this.executionContext = executionContext;
-        } else {
-            seqTxnTracker = null;
-            tableToken = tt;
-            this.executionContext = null;
-        }
-    }
-
-    public static final class Target {
-        private TableToken table;
-        private SeqTxnTracker tracker;
-        private long txn;
-
-        private synchronized void bind(WaitWalFunction wait, SqlExecutionContext context) {
-            if (table == null) {
-                wait.bindTarget(context);
-                table = wait.tableToken;
-                tracker = wait.seqTxnTracker;
-                txn = wait.seqTxn;
-            } else {
-                wait.tableToken = table;
-                wait.seqTxnTracker = tracker;
-                wait.seqTxn = txn;
-                wait.executionContext = tracker == null ? null : context;
-            }
-        }
-
-        public synchronized void reset() {
-            table = null;
-            tracker = null;
-        }
-    }
-
     @Override
     public boolean isNonDeterministic() {
         // The result depends on live WAL apply progress, not just the arguments, so the
@@ -244,6 +209,16 @@ public class WaitWalFunction extends BooleanFunction implements RecordFreeFuncti
     @Override
     public boolean isStableWithinExecution() {
         return true;
+    }
+
+    @Override
+    public @Nullable Throwable letGo(@Nullable Throwable failure) {
+        try {
+            closePending();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        return failure;
     }
 
     @Override
@@ -305,6 +280,27 @@ public class WaitWalFunction extends BooleanFunction implements RecordFreeFuncti
         throwIfTerminated();
     }
 
+    private void bindTarget(SqlExecutionContext executionContext) {
+        final TableToken tt = executionContext.getCairoEngine().verifyTableName(tableName);
+        // A table the principal may not see fails exactly like a missing one. Like the other WAL
+        // diagnostics, it may show a protected table to the operators allowed to recover it.
+        if (!executionContext.getSecurityContext().isWalTableVisible(tt)) {
+            throw CairoException.tableDoesNotExist(tableName);
+        }
+        if (tt.isWal()) {
+            seqTxnTracker = executionContext.getCairoEngine().getTableSequencerAPI().getTxnTracker(tt);
+            // NULL argument behaves like the no-arg form: wait for the seqTxn observed at call time.
+            long providedSeqTxn = seqTxnArg != null ? seqTxnArg.getLong(null) : Numbers.LONG_NULL;
+            seqTxn = providedSeqTxn != Numbers.LONG_NULL ? providedSeqTxn : seqTxnTracker.getSeqTxn();
+            tableToken = tt;
+            this.executionContext = executionContext;
+        } else {
+            seqTxnTracker = null;
+            tableToken = tt;
+            this.executionContext = null;
+        }
+    }
+
     private void throwIfTerminated() {
         if (seqTxnTracker.isSuspended()) {
             throw CairoException.tableSuspended(tableName);
@@ -313,6 +309,32 @@ public class WaitWalFunction extends BooleanFunction implements RecordFreeFuncti
             throw CairoException.tableDoesNotExist(tableToken.getTableName());
         }
     }
+
+    public static final class Target {
+        private TableToken table;
+        private SeqTxnTracker tracker;
+        private long txn;
+
+        public synchronized void reset() {
+            table = null;
+            tracker = null;
+        }
+
+        private synchronized void bind(WaitWalFunction wait, SqlExecutionContext context) {
+            if (table == null) {
+                wait.bindTarget(context);
+                table = wait.tableToken;
+                tracker = wait.seqTxnTracker;
+                txn = wait.seqTxn;
+            } else {
+                wait.tableToken = table;
+                wait.seqTxnTracker = tracker;
+                wait.seqTxn = txn;
+                wait.executionContext = tracker == null ? null : context;
+            }
+        }
+    }
+
     static final class WithSeqTxn extends WaitWalFunction implements UnaryFunction {
 
         WithSeqTxn(CharSequence tableName, Function seqTxnArg) {

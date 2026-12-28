@@ -263,6 +263,26 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     }
 
     @Override
+    public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+        isInputPending = false;
+        isResuming = false;
+        rowLo = 0;
+        if (rest != null) {
+            rest.clearViews();
+        }
+        if (lateRows != null) {
+            lateRows.reset();
+        }
+        error.clear();
+        try {
+            predicate.leaveMorsel();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        return failure;
+    }
+
+    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         return releaseScratch(failure, false);
     }

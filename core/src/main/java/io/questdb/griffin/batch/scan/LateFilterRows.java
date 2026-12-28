@@ -245,7 +245,7 @@ public final class LateFilterRows implements QuietCloseable {
         return isCollecting && outputOffset < 0 ? rows.size() : 0;
     }
 
-    void reset() {
+    public void reset() {
         isCollecting = false;
         outputOffset = -1;
         rows.clear();

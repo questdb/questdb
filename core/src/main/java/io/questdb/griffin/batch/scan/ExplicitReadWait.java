@@ -24,17 +24,20 @@
 
 package io.questdb.griffin.batch.scan;
 
-import io.questdb.griffin.batch.BatchDriver;
-import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.read.FileTask;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchDriver;
+import io.questdb.griffin.batch.HeldWork;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.mp.continuation.FiberEventWaitQueue;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.mp.continuation.TaskWaitRegistration;
+import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -49,13 +52,24 @@ import java.util.concurrent.atomic.AtomicLong;
  * was cancelled meanwhile. A reader without one waits in place, see {@link #await}. One wait serves every read of its
  * reader, one at a time; the reader's thread alone calls it, but for {@link #wake()}.
  */
-final class ExplicitReadWait {
+final class ExplicitReadWait implements HeldWork.Held {
     private final FiberEventWaitQueue readyQueue = new FiberEventWaitQueue(FiberWaitCoordinator.REASON_PROGRESS);
     private final AtomicLong readyVersion = new AtomicLong();
     private final TaskWaitRegistration registration = new TaskWaitRegistration(this::register);
+    private boolean isHeld;
     // whether the reader registered the wait with a sink, which it closes when it reads again
     private boolean isPending;
     private long observedVersion;
+
+    @Override
+    public @Nullable Throwable letGo(@Nullable Throwable failure) {
+        try {
+            closePending();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        return failure;
+    }
 
     /**
      * Waits for a completion after the version the reader observed last: registers the wait with the task-wait sink in
@@ -100,6 +114,10 @@ final class ExplicitReadWait {
     void closePending() {
         if (isPending) {
             isPending = false;
+            if (isHeld) {
+                isHeld = false;
+                HeldWork.unhold(this);
+            }
             registration.close();
         }
     }
@@ -112,6 +130,10 @@ final class ExplicitReadWait {
     void endPending() {
         if (isPending) {
             isPending = false;
+            if (isHeld) {
+                isHeld = false;
+                HeldWork.unhold(this);
+            }
             final int reason = registration.getReason();
             final boolean isCancelled = registration.isCancelled();
             registration.close();
@@ -157,6 +179,7 @@ final class ExplicitReadWait {
             closePending();
             throw th;
         }
+        isHeld = HeldWork.hold(this);
         return QueryPendingException.FOR_READ;
     }
 

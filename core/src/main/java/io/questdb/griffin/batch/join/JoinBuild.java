@@ -387,10 +387,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         input.stop();
         if (!isComplete && runtimeFilters != null) {
             for (int i = 0, n = runtimeFilters.size(); i < n; i++) {
-                final RuntimeFilter rf = runtimeFilters.getQuick(i);
-                if (rf.isUnbuilt()) {
-                    rf.markBypassed(RuntimeFilter.BypassReason.STOPPED);
-                }
+                runtimeFilters.getQuick(i).markBypassedIfUnbuilt(RuntimeFilter.BypassReason.STOPPED);
             }
         }
     }
@@ -623,10 +620,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
     void bypassRuntimeFilters(RuntimeFilter.BypassReason reason) {
         if (runtimeFilters != null) {
             for (int i = 0, n = runtimeFilters.size(); i < n; i++) {
-                final RuntimeFilter rf = runtimeFilters.getQuick(i);
-                if (rf.isUnbuilt()) {
-                    rf.markBypassed(reason);
-                }
+                runtimeFilters.getQuick(i).markBypassedIfUnbuilt(reason);
             }
         }
     }

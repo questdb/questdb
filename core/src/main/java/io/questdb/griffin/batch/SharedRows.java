@@ -45,76 +45,23 @@ abstract class SharedRows {
     private static final int BEGIN_PRODUCE = 0;
     private static final int BEGIN_WAIT = 2;
     private final AsyncQueryErrorState error = new AsyncQueryErrorState();
+    // nested producers, armed waits, and shared work currently held while producing the rows
+    private final HeldWork held = new HeldWork();
     // the progress of the producer, which the readers that wait for another to compute the rows observe
     private final AsyncQueryProgressState progress = new AsyncQueryProgressState();
     private boolean isComplete;
+    // whether a thread is currently releasing held resources outside this monitor
+    private boolean isLettingGo;
     // whether the producing reader runs the producer now, rather than waits with saved state
     private boolean isProducing;
     private boolean isRowsReleased;
+    // whether the last reader requested producer.stop() while isLettingGo was true
+    private boolean isStopPending;
     private int openCount;
     // the reader that computes the rows, or null
     private @Nullable SharedInput<?> producingReader;
     private int readerCount;
     private int unfinishedReaders;
-
-    /**
-     * Decides under this monitor whether {@code reader} produces the rows, finds them already complete (marking
-     * {@code reader} complete before returning), or waits for another producing reader.
-     */
-    private synchronized int beginProducing(SharedInput<?> reader) {
-        if (error.hasError()) {
-            error.throwError();
-        }
-        if (isComplete) {
-            if (!reader.isFinished()) {
-                reader.markComplete();
-            }
-            return BEGIN_COMPLETE;
-        }
-        if (producingReader != null && producingReader != reader) {
-            return BEGIN_WAIT;
-        }
-        producingReader = reader;
-        isProducing = true;
-        return BEGIN_PRODUCE;
-    }
-
-    private synchronized @Nullable Throwable endProducing(
-            SharedInput<?> reader,
-            boolean isCompleted,
-            boolean isPending,
-            @Nullable Throwable failure
-    ) {
-        isProducing = false;
-        if (isCompleted) {
-            isComplete = true;
-            if (!reader.isFinished()) {
-                reader.markComplete();
-            }
-        } else if (failure != null && !isPending) {
-            error.setError(failure);
-        }
-        if (!isPending || reader.isFinished()) {
-            leaveProducer();
-        }
-        if (isComplete && unfinishedReaders == 0) {
-            return releaseRowsOnce(null);
-        }
-        return null;
-    }
-
-    private void leaveProducer() {
-        producingReader = null;
-        progress.signalProgress();
-    }
-
-    private @Nullable Throwable releaseRowsOnce(@Nullable Throwable failure) {
-        if (!isRowsReleased) {
-            isRowsReleased = true;
-            return releaseRows(failure);
-        }
-        return failure;
-    }
 
     /**
      * Opens the producer for the first reader of an execution, as steps of {@code open}.
@@ -126,9 +73,12 @@ abstract class SharedRows {
             if (isFirst) {
                 unfinishedReaders = 1;
                 error.clear();
+                held.clear();
                 isComplete = false;
+                isLettingGo = false;
                 isProducing = false;
                 isRowsReleased = false;
+                isStopPending = false;
                 producingReader = null;
             } else {
                 unfinishedReaders++;
@@ -153,6 +103,10 @@ abstract class SharedRows {
                 boolean isCompleted = false;
                 boolean isPending = false;
                 Throwable thrown = null;
+                final HeldWork outerHeld = HeldWork.enter(held);
+                if (outerHeld != null) {
+                    outerHeld.add(reader.producerHold);
+                }
                 try {
                     produce();
                     isCompleted = true;
@@ -164,7 +118,8 @@ abstract class SharedRows {
                     thrown = th;
                     throw th;
                 } finally {
-                    final Throwable cleanupFailure = endProducing(reader, isCompleted, isPending, thrown);
+                    HeldWork.enter(outerHeld);
+                    final Throwable cleanupFailure = endProducing(reader, outerHeld, isCompleted, isPending, thrown);
                     if (thrown == null) {
                         CairoException.rethrowCleanupFailure(cleanupFailure);
                     } else if (cleanupFailure != null && cleanupFailure != thrown) {
@@ -187,54 +142,6 @@ abstract class SharedRows {
      */
     final @Nullable Throwable finish(SharedInput<?> reader, @Nullable Throwable failure) {
         return finish(reader, failure, false);
-    }
-
-    /**
-     * Stops {@code reader}'s participation in producing the rows if it has not yet completed them, under this object's
-     * monitor so it cannot race with {@link #complete} transitioning {@code reader} to reading stored rows, while
-     * calling {@code getProducer().stop()} strictly outside this monitor.
-     */
-    final void stopIfIncomplete(SharedInput<?> reader) {
-        CairoException.rethrowCleanupFailure(finish(reader, null, true));
-    }
-
-    private @Nullable Throwable finish(SharedInput<?> reader, @Nullable Throwable failure, boolean onlyIfIncomplete) {
-        final boolean shouldStop;
-        synchronized (this) {
-            if (onlyIfIncomplete && (!reader.isOpen() || reader.isComplete())) {
-                return failure;
-            }
-            if (!reader.endRead()) {
-                return failure;
-            }
-            final boolean isLast = --unfinishedReaders == 0;
-            if (producingReader == reader) {
-                if (isProducing) {
-                    // defer leaveProducer() and (when isComplete && isLast) releaseRowsOnce() to endProducing()
-                    shouldStop = isLast && !isComplete;
-                } else {
-                    leaveProducer();
-                    if (isLast && isComplete) {
-                        return releaseRowsOnce(failure);
-                    }
-                    shouldStop = isLast && !isComplete;
-                }
-            } else if (!isLast) {
-                return failure;
-            } else if (isComplete) {
-                return releaseRowsOnce(failure);
-            } else {
-                shouldStop = true;
-            }
-        }
-        if (shouldStop) {
-            try {
-                getProducer().stop();
-            } catch (Throwable th) {
-                failure = Misc.foldCleanupFailure(failure, th);
-            }
-        }
-        return failure;
     }
 
     /**
@@ -289,6 +196,10 @@ abstract class SharedRows {
             isLast = --openCount == 0;
         }
         if (isLast) {
+            synchronized (this) {
+                assert producingReader == null && !isProducing && !isLettingGo && !held.hasHeld()
+                        : "shared rows released with active producer state";
+            }
             failure = getProducer().release(failure);
             synchronized (this) {
                 failure = releaseRowsOnce(failure);
@@ -301,6 +212,208 @@ abstract class SharedRows {
      * Lets go of the rows, which no reader needs any more.
      */
     @Nullable Throwable releaseRows(@Nullable Throwable failure) {
+        return failure;
+    }
+
+    /**
+     * Stops {@code reader}'s participation in producing the rows if it has not yet completed them, under this object's
+     * monitor so it cannot race with {@link #complete} transitioning {@code reader} to reading stored rows, while
+     * calling {@code getProducer().stop()} strictly outside this monitor.
+     */
+    final void stopIfIncomplete(SharedInput<?> reader) {
+        CairoException.rethrowCleanupFailure(finish(reader, null, true));
+    }
+
+    /**
+     * Hands back the producer role that {@code reader} holds while suspended, recursively releasing every nested
+     * producer and armed wait owned by this producer without ending {@code reader}'s participation.
+     */
+    final @Nullable Throwable yieldProducer(SharedInput<?> reader, @Nullable Throwable failure) {
+        synchronized (this) {
+            if (producingReader != reader || isComplete || isProducing) {
+                return failure;
+            }
+            if (!held.hasHeld()) {
+                leaveProducer();
+                return failure;
+            }
+            isProducing = true;
+            isLettingGo = true;
+        }
+        return letGoOutsideMonitor(failure, false);
+    }
+
+    /**
+     * Decides under this monitor whether {@code reader} produces the rows, finds them already complete (marking
+     * {@code reader} complete before returning), or waits for another producing reader.
+     */
+    private synchronized int beginProducing(SharedInput<?> reader) {
+        if (isLettingGo) {
+            return BEGIN_WAIT;
+        }
+        if (error.hasError()) {
+            error.throwError();
+        }
+        if (isComplete) {
+            if (!reader.isFinished()) {
+                reader.markComplete();
+            }
+            return BEGIN_COMPLETE;
+        }
+        if (isProducing || producingReader != null && producingReader != reader) {
+            return BEGIN_WAIT;
+        }
+        producingReader = reader;
+        isProducing = true;
+        return BEGIN_PRODUCE;
+    }
+
+    private @Nullable Throwable endProducing(
+            SharedInput<?> reader,
+            @Nullable HeldWork outerHeld,
+            boolean isCompleted,
+            boolean isPending,
+            @Nullable Throwable failure
+    ) {
+        final boolean isLeaving;
+        final boolean hasHeldToRelease;
+        Throwable cleanupFailure = null;
+        synchronized (this) {
+            if (isCompleted) {
+                isComplete = true;
+                if (!reader.isFinished()) {
+                    reader.markComplete();
+                }
+            } else if (failure != null && !isPending) {
+                error.setError(failure);
+            }
+            isLeaving = !isPending || reader.isFinished();
+            if (!isLeaving) {
+                isProducing = false;
+                hasHeldToRelease = false;
+            } else if (held.hasHeld()) {
+                isLettingGo = true;
+                hasHeldToRelease = true;
+            } else {
+                isProducing = false;
+                leaveProducer();
+                if (isComplete && unfinishedReaders == 0) {
+                    cleanupFailure = releaseRowsOnce(null);
+                }
+                hasHeldToRelease = false;
+            }
+        }
+        if (outerHeld != null && isLeaving) {
+            outerHeld.remove(reader.producerHold);
+        }
+        if (hasHeldToRelease) {
+            return letGoOutsideMonitor(cleanupFailure, false);
+        }
+        return cleanupFailure;
+    }
+
+    private @Nullable Throwable finish(SharedInput<?> reader, @Nullable Throwable failure, boolean onlyIfIncomplete) {
+        boolean isStopRequired;
+        boolean hasHeldToRelease = false;
+        synchronized (this) {
+            if (onlyIfIncomplete && (!reader.isOpen() || reader.isComplete())) {
+                return failure;
+            }
+            if (!reader.endRead()) {
+                return failure;
+            }
+            final boolean isLast = --unfinishedReaders == 0;
+            if (producingReader == reader) {
+                if (isProducing) {
+                    // defer leaveProducer() and (when isComplete && isLast) releaseRowsOnce() to endProducing()
+                    if (isLast && !isComplete) {
+                        if (isLettingGo) {
+                            isStopPending = true;
+                            isStopRequired = false;
+                        } else {
+                            isStopRequired = true;
+                        }
+                    } else {
+                        isStopRequired = false;
+                    }
+                } else if (held.hasHeld()) {
+                    isProducing = true;
+                    isLettingGo = true;
+                    hasHeldToRelease = true;
+                    isStopRequired = isLast && !isComplete;
+                } else {
+                    leaveProducer();
+                    if (isLast && isComplete) {
+                        return releaseRowsOnce(failure);
+                    }
+                    isStopRequired = isLast && !isComplete;
+                }
+            } else if (!isLast) {
+                return failure;
+            } else if (isComplete) {
+                return releaseRowsOnce(failure);
+            } else if (isLettingGo) {
+                isStopPending = true;
+                return failure;
+            } else {
+                isStopRequired = true;
+            }
+        }
+        if (hasHeldToRelease) {
+            return letGoOutsideMonitor(failure, isStopRequired);
+        }
+        if (isStopRequired) {
+            try {
+                getProducer().stop();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        return failure;
+    }
+
+    private void leaveProducer() {
+        producingReader = null;
+        progress.signalProgress();
+    }
+
+    /**
+     * Releases all nested held resources outside this monitor, always clearing {@code isProducing}/{@code isLettingGo},
+     * waking waiters, and honoring any deferred producer stop even if an {@link Error} escapes {@code held.letGo()}.
+     */
+    private @Nullable Throwable letGoOutsideMonitor(@Nullable Throwable failure, boolean isStopRequired) {
+        boolean isDeferredStop = isStopRequired;
+        try {
+            failure = held.letGo(failure);
+        } finally {
+            synchronized (this) {
+                isProducing = false;
+                isLettingGo = false;
+                leaveProducer();
+                if (isStopPending) {
+                    isDeferredStop |= !isComplete;
+                    isStopPending = false;
+                }
+                if (isComplete && unfinishedReaders == 0) {
+                    failure = releaseRowsOnce(failure);
+                }
+            }
+            if (isDeferredStop) {
+                try {
+                    getProducer().stop();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+        }
+        return failure;
+    }
+
+    private @Nullable Throwable releaseRowsOnce(@Nullable Throwable failure) {
+        if (!isRowsReleased) {
+            isRowsReleased = true;
+            return releaseRows(failure);
+        }
         return failure;
     }
 }

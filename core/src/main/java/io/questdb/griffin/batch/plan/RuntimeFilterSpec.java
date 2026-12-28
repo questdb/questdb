@@ -31,6 +31,7 @@ import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.optimiser.RuntimeFilterCatalog;
 import io.questdb.std.IntList;
 import io.questdb.std.str.CharSink;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Immutable plan-level specification of one dynamic runtime filter produced by a hash join build.
@@ -48,6 +49,17 @@ public final class RuntimeFilterSpec {
     private final IntList keysNullEqual;
     private final String label;
     private final String probeKeyText;
+
+    @TestOnly
+    public static RuntimeFilterSpec forTesting(String label, int keyType) {
+        final IntList keyIndices = new IntList(1);
+        keyIndices.add(0);
+        final IntList keyTypes = new IntList(1);
+        keyTypes.add(keyType);
+        final IntList nullEqual = new IntList(1);
+        nullEqual.add(1);
+        return new RuntimeFilterSpec(label, RuntimeFilterCatalog.Condition.ALWAYS, keyIndices, keyTypes, nullEqual, "b.k", "p.k");
+    }
 
     RuntimeFilterSpec(
             String label,

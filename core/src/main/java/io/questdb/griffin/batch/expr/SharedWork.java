@@ -24,10 +24,10 @@
 
 package io.questdb.griffin.batch.expr;
 
-import io.questdb.griffin.batch.ProgressWait;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.cairo.sql.async.AsyncQueryProgressState;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.ProgressWait;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
@@ -70,17 +70,23 @@ final class SharedWork {
                 // the worker signals its end under the monitor
                 wait = user.observe(progress);
             }
+            final Runnable observer = user.context.getCairoEngine().getBatchTestHooks().getSharedWorkWaitObserver();
+            if (observer != null) {
+                observer.run();
+            }
             wait.await();
         }
         return false;
     }
 
     synchronized void complete() {
+        worker = null;
         isDone = true;
         progress.signalProgress();
     }
 
     synchronized void fail(Throwable th) {
+        worker = null;
         failure.setError(th);
         progress.signalProgress();
     }

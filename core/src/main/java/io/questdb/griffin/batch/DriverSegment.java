@@ -207,7 +207,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     // whether the consumer left the lone driver with saved state, which goes on with the next call
     private boolean hasLeftAlone;
     // the drivers that have a task in this execution: those that started
-    private int taskCount;
+    private volatile int taskCount;
     private SqlExecutionContext context;
     private volatile boolean isDeliveryPaused;
     // the rows that are enough for the consumer, see BatchSource#demand, which the drivers read
@@ -1979,6 +1979,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isStopped = true;
         if (taskCount > 0) {
             failure = stopIdleTasks(failure);
+        } else if (handedInput == null && openDriverCount > 0) {
+            // Only driver 0 runs nextAlone(); avoid iterating drivers 1..openDriverCount concurrently with openOtherDrivers().
+            failure = drivers.getQuick(0).stopAlone(failure);
         }
         failure = phaseAhead.closeWait(failure);
         if (!isAloneOpen) {

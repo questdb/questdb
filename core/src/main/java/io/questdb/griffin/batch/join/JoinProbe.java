@@ -380,6 +380,25 @@ final class JoinProbe implements BatchOperator {
     }
 
     @Override
+    public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+        isBegun = false;
+        isTesting = false;
+        rowLo = 0;
+        testedRow = -1;
+        error.clear();
+        if (residual != null) {
+            passing.clear();
+            failed.clear(0);
+            try {
+                residual.leaveMorsel();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        return failure;
+    }
+
+    @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         final JoinSpec spec = build.getSpec();
         final int probeColumn = spec.getProbeColumn(columnIndex);

@@ -271,6 +271,11 @@ public final class MorselSource extends MorselReaderBase {
         return range.isLastFilterInput();
     }
 
+    @Override
+    public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+        return keySelections != null ? keySelections.leaveMorsel(failure) : failure;
+    }
+
     /**
      * Lowers the rows of the next window to {@code rows}, at least a batch, before it decodes. The window still takes
      * the rows after them when those would not fill a batch.

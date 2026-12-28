@@ -65,6 +65,10 @@ final class RuntimeFilterRegistry {
         this.catalog = catalog;
     }
 
+    RuntimeFilterCatalog getCatalog() {
+        return catalog;
+    }
+
     /**
      * Builds a Level-4 {@link PhysicalDynamicFilter} for all {@link Placement#ABOVE_OPERATOR} targets attached to
      * {@code targetPlan}, or returns {@code null} when none target it.

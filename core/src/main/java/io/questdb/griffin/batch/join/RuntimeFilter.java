@@ -120,7 +120,7 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
     /**
      * Attaches this runtime filter to a native Rust {@code EitherBuild} handle before rows are pushed.
      */
-    void attachToJoin(long joinBuildAddress, @Nullable MemoryTracker tracker) {
+    synchronized void attachToJoin(long joinBuildAddress, @Nullable MemoryTracker tracker) {
         if (nativeHandle == 0 || state != NativeRuntimeFilters.STATE_UNBUILT) {
             return;
         }
@@ -310,9 +310,17 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
     }
 
     /**
+     * Transitions an unbuilt runtime filter to {@link NativeRuntimeFilters#STATE_BYPASSED} to break a scheduler
+     * dependency cycle. Returns {@code true} if this call transitioned the filter from unbuilt to bypassed.
+     */
+    public synchronized boolean bypassForCycle() {
+        return markBypassedIfUnbuilt(BypassReason.CYCLE);
+    }
+
+    /**
      * Marks this runtime filter as pass-all with the given reason and publishes the state.
      */
-    void markBypassed(BypassReason reason) {
+    synchronized void markBypassed(BypassReason reason) {
         clearCachedSnapshot();
         bypassReason = reason;
         lastBypassReason = reason;
@@ -324,9 +332,25 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
     }
 
     /**
-     * Marks this runtime filter as empty (0 build rows) and publishes the state.
+     * Marks this runtime filter as bypassed with {@code reason} only if it is still unbuilt. Returns {@code true} when
+     * this call performed the transition, preventing a concurrent or later caller from overwriting a published
+     * {@link NativeRuntimeFilters#STATE_READY} or {@link BypassReason#CYCLE} filter.
      */
-    void markEmpty() {
+    synchronized boolean markBypassedIfUnbuilt(BypassReason reason) {
+        if (state != NativeRuntimeFilters.STATE_UNBUILT) {
+            return false;
+        }
+        markBypassed(reason);
+        return true;
+    }
+
+    /**
+     * Marks this runtime filter as empty (0 build rows) and publishes the state if it is still unbuilt.
+     */
+    synchronized void markEmpty() {
+        if (state != NativeRuntimeFilters.STATE_UNBUILT) {
+            return;
+        }
         clearCachedSnapshot();
         bypassReason = BypassReason.NONE;
         lastBypassReason = BypassReason.NONE;
@@ -341,7 +365,7 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
      * Opens this runtime filter for a new execution against {@code joinSpec}. On OOM while allocating native state,
      * degrades gracefully to {@link NativeRuntimeFilters#STATE_BYPASSED} instead of failing the query.
      */
-    boolean open(JoinSpec joinSpec, @Nullable MemoryTracker tracker) {
+    synchronized boolean open(JoinSpec joinSpec, @Nullable MemoryTracker tracker) {
         clearCachedSnapshot();
         bypassReason = BypassReason.NONE;
         lastBypassReason = BypassReason.NONE;
@@ -403,7 +427,7 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
      * Reads finalized stats, min/max bounds, and exact values from the native handle after {@code EitherBuild}
      * completes, then publishes the terminal state via a volatile write.
      */
-    void refreshAfterBuild(boolean hasZeroBuildRows) {
+    synchronized void refreshAfterBuild(boolean hasZeroBuildRows) {
         if (state != NativeRuntimeFilters.STATE_UNBUILT) {
             return;
         }
@@ -478,7 +502,7 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
         state = nativeState;
     }
 
-    @Nullable Throwable release(@Nullable Throwable failure) {
+    synchronized @Nullable Throwable release(@Nullable Throwable failure) {
         // Clear native memory pointers immediately while preserving Java-side read-only snapshot fields
         // so EXPLAIN ANALYZE can still format build stats after execution.close().
         exactValueCount = 0;
@@ -617,6 +641,7 @@ public final class RuntimeFilter implements ExecutionMemory.Kept, QuietCloseable
         OOM("oom"),
         EMPTY_PROBE("empty probe"),
         STOPPED("stopped"),
+        CYCLE("dependency cycle"),
         UNAVAILABLE("unavailable");
 
         final String text;

@@ -65,10 +65,15 @@ import java.util.function.Consumer;
  * another driver may wait for their memory.
  */
 public final class BatchDriver extends BatchDriverRhsPadding implements QueryBudget.CapacityWaiter, QuietCloseable {
+    static final int ALONE_IDLE = 0;
+    static final int ALONE_RUNNING = 1;
+    static final int ALONE_STOPPED = 2;
+    private static final VarHandle ALONE_STATE;
     private static final VarHandle AWAITED_TASK;
 
     static {
         try {
+            ALONE_STATE = MethodHandles.lookup().findVarHandle(BatchDriverHotFields.class, "aloneState", int.class);
             AWAITED_TASK = MethodHandles.lookup().findVarHandle(BatchDriverHotFields.class, "awaitedTask", QueryTaskGroup.Task.class);
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
@@ -306,6 +311,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      * Opens the driver's pipeline as steps of {@code open}, the open of its segment's execution.
      */
     void beginOpen(BatchOpen open) throws SqlException {
+        aloneState = ALONE_STOPPED;
         final SqlExecutionContext executionContext = open.getExecutionContext();
         final CairoEngine engine = executionContext.getCairoEngine();
         if (!segment.isAloneOpen()) {
@@ -619,6 +625,26 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     }
 
     /**
+     * Releases decode pages for an idle lone driver stopped concurrently or on the consumer thread, without disturbing
+     * an active {@link #nextAlone} call or half-opened driver. When {@link #nextAlone} is running, its exit check sees
+     * {@code segment.isStopped()} and performs the release once it leaves.
+     */
+    @Nullable Throwable stopAlone(@Nullable Throwable failure) {
+        if (pageAccount.getBudget() == null) {
+            return failure;
+        }
+        if (!ALONE_STATE.compareAndSet(this, ALONE_IDLE, ALONE_STOPPED)) {
+            return failure;
+        }
+        try {
+            letGoOfPages();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        return failure;
+    }
+
+    /**
      * Records a failure of the driver in execution {@code generation} once it left its morsel, see {@link #dropMorsel}.
      */
     private void failDriver(long generation, Throwable failure) {
@@ -711,6 +737,38 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     }
 
     /**
+     * Releases decode pages, active morsel state, and unpublished leases when a task driver stops.
+     */
+    private @Nullable Throwable stopDriver(@Nullable Throwable failure) {
+        isParkedWithPages = false;
+        try {
+            letGoOfPages();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        if (ordinal >= 0) {
+            ordinal = -1;
+            if (isStageOutputsOpen) {
+                failure = stageOutputs.flushLocalCache(failure);
+            }
+            failure = pipeline.leaveMorsel(failure);
+        }
+        if (pending != null) {
+            final BatchLease lease = pending;
+            pending = null;
+            try {
+                addFreeLease(lease);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        if (spare != null) {
+            failure = spare.releaseOwners(failure);
+        }
+        return failure;
+    }
+
+    /**
      * Leaves the claimed morsel, which failed with {@code failure}: a batch that the failure kept from its consumer lets go
      * of what it read.
      */
@@ -754,14 +812,15 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
-        final long heldFrames = framePageBytes;
+        // Zero reservedPageBytes before releaseFrames() so releaseFrames() does not spuriously wake capacity
+        // waiters before releasePages(held) actually returns the reserved bytes.
+        final long held = reservedPageBytes + framePageBytes;
+        reservedPageBytes = 0;
         try {
             releaseFrames();
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
-        final long held = reservedPageBytes + heldFrames;
-        reservedPageBytes = 0;
         try {
             releasePages(held);
             updateWindowByteLimit();
@@ -784,6 +843,20 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     }
 
     /**
+     * Releases held decode pages before returning a batch from a lone driver when another segment or waiting driver
+     * shares the query's decode-page budget, so a paused lone driver cannot deadlock another segment under a limit.
+     */
+    private void releasePagesBeforeAloneReturn() {
+        if (hasPages()) {
+            final QueryBudget budget = pageAccount.getBudget();
+            if (budget != null && memoryTracker.getEffectiveLimit() > 0
+                    && (budget.hasDecodePageWaiters() || budget.hasOtherDecodeDrivers(segment))) {
+                letGoOfPages();
+            }
+        }
+    }
+
+    /**
      * Lets go of the decoded frames of the driver's lookups, and returns their reservation.
      */
     private long releaseFrames() {
@@ -802,6 +875,12 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         }
         final long held = framePageBytes;
         framePageBytes = 0;
+        if (held > 0 && reservedPageBytes > 0 && memoryTracker != null) {
+            final QueryBudget budget = pageAccount.getBudget();
+            if (budget != null && budget.markDecodeMeasured(pageAccount)) {
+                budget.wakeCapacityWaiters();
+            }
+        }
         CairoException.rethrowCleanupFailure(failure);
         return held;
     }
@@ -840,6 +919,11 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             frameHolderCaps.setQuick(index, frames);
             lookup.capFrames(frames);
             if (reserved == 0) {
+                budget.wakeCapacityWaiters();
+            }
+        } else if (reserved == 0) {
+            final QueryBudget budget = memoryTracker.getBudget();
+            if (budget.markDecodeMeasured(pageAccount)) {
                 budget.wakeCapacityWaiters();
             }
         }
@@ -978,11 +1062,11 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 isParkedWithPages = false;
                 delivery.onWakeKeepingPages(this);
                 letGoOfPages();
+            } else if (hasPages()) {
+                letGoOfPages();
             }
             if (claimedIdle && delivery.reparkAfterPageEviction(this)) {
-                if (segment.isStopped()) {
-                    segment.signal();
-                }
+                driverTask.stopIfSegmentStopped();
                 return;
             }
             if (segment.isStopped()) {
@@ -990,6 +1074,10 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 return;
             }
             target.leave(QueryTaskGroup.Task.READY);
+            if (segment.isStopped()) {
+                driverTask.stopIfSegmentStopped();
+                return;
+            }
             segment.signal();
             if (segment.hasWorkers()) {
                 target.launchIfReady();
@@ -1006,13 +1094,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     }
 
     private void finishStoppedInPlace(Task driverTask) {
-        isParkedWithPages = false;
-        Throwable failure = driverTask.clearWait(null);
-        try {
-            letGoOfPages();
-        } catch (Throwable th) {
-            failure = Misc.foldCleanupFailure(failure, th);
-        }
+        Throwable failure = stopDriver(driverTask.clearWait(null));
         try {
             if (failure != null) {
                 failDriver(driverTask.generation, failure);
@@ -1052,8 +1134,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         if (waitingTask == null || waitingTask != task || budget == null) {
             return false;
         }
-        final long available = budget.availableDecodePageBytes(true);
-        if (isAwaitedPageMeasured ? awaitedPageBytes <= available : available == Long.MAX_VALUE) {
+        if (budget.canAdmitDecodePages(awaitedPageBytes, true, isAwaitedPageMeasured)) {
             if (AWAITED_TASK.compareAndSet(this, waitingTask, null)) {
                 waitingTask.wakeIfParked();
             }
@@ -1071,6 +1152,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     }
 
     @Nullable Throwable release(@Nullable Throwable failure) {
+        aloneState = ALONE_STOPPED;
         try {
             letGoOfPages();
         } catch (Throwable th) {
@@ -1111,13 +1193,19 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         hasFinishedInput = false;
         isParkedWithPages = false;
         ordinal = -1;
+        aloneState = ALONE_IDLE;
     }
 
     /**
      * Starts the driver over for the execution its segment starts over after a count, see {@link DriverSegment#rewind()}.
      */
     void rewind() {
-        letGoOfPages();
+        Throwable failure = null;
+        try {
+            letGoOfPages();
+        } catch (Throwable th) {
+            failure = th;
+        }
         awaitedTask = null;
         final QueryBudget budget = pageAccount.getBudget();
         if (budget != null) {
@@ -1127,6 +1215,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         pipeline.resetStages();
         pipeline.rewindMeter();
         restart();
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     void readDecodeEvidence(ExchangeEvidence sink) {
@@ -1206,6 +1295,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      * that execution's task, and so reaches neither this execution's driver nor its failure.
      */
     void renewTask() {
+        aloneState = ALONE_STOPPED;
         final Task task = new Task(segment.getGeneration());
         task.park();
         this.task = task;
@@ -1230,89 +1320,112 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      * {@link BatchLease}, or {@link BufferOwner} refcounts.
      */
     @Nullable BatchView nextAlone(boolean isDirect) {
-        if (!isDirect && pending != null) {
-            spare = pending;
-            pending = null;
-            CairoException.rethrowCleanupFailure(spare.releaseOwners(null));
+        final boolean isBudgetTracked = pageAccount.getBudget() != null;
+        if (isBudgetTracked && !ALONE_STATE.compareAndSet(this, ALONE_IDLE, ALONE_RUNNING)) {
+            return null;
         }
-        final SegmentDelivery delivery = segment.getDelivery();
-        final MorselScheduler scheduler = segment.scheduler();
-        // a consumer with other work, such as the build of another join, goes back to it as a driver on a worker does
-        final long yieldAt = segment.hasConsumerOtherWork() ? segment.getTicks() : Numbers.LONG_NULL;
-        while (true) {
-            if (segment.isStopped()) {
-                letGoOfPages();
-                return null;
+        Throwable thrown = null;
+        try {
+            if (!isDirect && pending != null) {
+                spare = pending;
+                pending = null;
+                CairoException.rethrowCleanupFailure(spare.releaseOwners(null));
             }
-            if (!isDirect && segment.isLeadOver() && !scheduler.hasPendingClaim()) {
-                return null;
-            }
-            if (ordinal < 0) {
-                final int claimed = scheduler.claimAlone(this, segment.getMorselRowLimit());
-                if (claimed == MorselScheduler.UNPREPARED) {
+            final SegmentDelivery delivery = segment.getDelivery();
+            final MorselScheduler scheduler = segment.scheduler();
+            // a consumer with other work, such as the build of another join, goes back to it as a driver on a worker does
+            final long yieldAt = segment.hasConsumerOtherWork() ? segment.getTicks() : Numbers.LONG_NULL;
+            while (true) {
+                if (segment.isStopped()) {
                     return null;
                 }
-                if (claimed == MorselScheduler.EXHAUSTED) {
-                    finishInput();
+                if (!isDirect && segment.isLeadOver() && !scheduler.hasPendingClaim()) {
                     return null;
                 }
-                ordinal = claimed;
-                isMorselOpen = false;
-            }
-            if (!scheduler.needsMorsel(ordinal)) {
-                completeMorsel(delivery, scheduler);
-                if (!isDirect) {
+                if (ordinal < 0) {
+                    final int claimed = scheduler.claimAlone(this, segment.getMorselRowLimit());
+                    if (claimed == MorselScheduler.UNPREPARED) {
+                        return null;
+                    }
+                    if (claimed == MorselScheduler.EXHAUSTED) {
+                        finishInput();
+                        return null;
+                    }
+                    ordinal = claimed;
+                    isMorselOpen = false;
+                }
+                if (!scheduler.needsMorsel(ordinal)) {
+                    completeMorsel(delivery, scheduler);
+                    if (!isDirect) {
+                        segment.passMorsels();
+                    }
+                    continue;
+                }
+                final BatchView directBatch;
+                final DriverPipeline.Step progress;
+                try {
+                    final boolean isAdmitted = admit(delivery);
+                    assert isAdmitted : "the only driver waits for no other";
+                    openMorsel();
+                    if (isDirect) {
+                        directBatch = pipeline.next(Long.MAX_VALUE, segment.getEnoughRows());
+                        progress = null;
+                    } else {
+                        directBatch = null;
+                        progress = delivery.produce(this);
+                    }
+                } catch (QueryPendingException e) {
+                    letGoOfPagesFor(e);
+                    throw e;
+                } catch (Throwable th) {
+                    final int failed = ordinal;
+                    dropMorsel(th);
+                    if (isDirect || local == null || local.needsMorsel(failed) || DriverSegment.isDefect(th)) {
+                        throw th;
+                    }
+                    // the sink ended the input before the row that failed
+                    scheduler.endInput(failed);
+                    scheduler.complete();
+                    continue;
+                }
+                if (pipeline.hasEnoughInput()) {
+                    scheduler.endInput();
+                }
+                if (isDirect) {
+                    if (directBatch == null) {
+                        completeMorsel(delivery, scheduler);
+                    } else if (directBatch != DriverPipeline.NO_ROWS) {
+                        releasePagesBeforeAloneReturn();
+                        return directBatch;
+                    }
+                } else if (progress == DriverPipeline.Step.OUTPUT) {
+                    pending = spare;
+                    spare = null;
+                    releasePagesBeforeAloneReturn();
+                    return pending.getView();
+                } else if (progress == DriverPipeline.Step.END) {
+                    completeMorsel(delivery, scheduler);
                     segment.passMorsels();
                 }
-                continue;
-            }
-            final BatchView directBatch;
-            final DriverPipeline.Step progress;
-            try {
-                final boolean isAdmitted = admit(delivery);
-                assert isAdmitted : "the only driver waits for no other";
-                openMorsel();
-                if (isDirect) {
-                    directBatch = pipeline.next(Long.MAX_VALUE, segment.getEnoughRows());
-                    progress = null;
-                } else {
-                    directBatch = null;
-                    progress = delivery.produce(this);
+                segment.checkAlone();
+                if (yieldAt != Numbers.LONG_NULL && segment.isYieldDue(yieldAt)) {
+                    segment.yieldToSink();
                 }
-            } catch (QueryPendingException e) {
-                letGoOfPagesFor(e);
-                throw e;
-            } catch (Throwable th) {
-                final int failed = ordinal;
-                dropMorsel(th);
-                if (isDirect || local == null || local.needsMorsel(failed) || DriverSegment.isDefect(th)) {
-                    throw th;
+            }
+        } catch (Throwable th) {
+            thrown = th;
+            throw th;
+        } finally {
+            if (isBudgetTracked) {
+                aloneState = ALONE_IDLE;
+                if (segment.isStopped()) {
+                    final Throwable stopFailure = stopAlone(null);
+                    if (thrown == null) {
+                        CairoException.rethrowCleanupFailure(stopFailure);
+                    } else if (stopFailure != null && stopFailure != thrown) {
+                        Misc.foldCleanupFailure(thrown, stopFailure);
+                    }
                 }
-                // the sink ended the input before the row that failed
-                scheduler.endInput(failed);
-                scheduler.complete();
-                continue;
-            }
-            if (pipeline.hasEnoughInput()) {
-                scheduler.endInput();
-            }
-            if (isDirect) {
-                if (directBatch == null) {
-                    completeMorsel(delivery, scheduler);
-                } else if (directBatch != DriverPipeline.NO_ROWS) {
-                    return directBatch;
-                }
-            } else if (progress == DriverPipeline.Step.OUTPUT) {
-                pending = spare;
-                spare = null;
-                return pending.getView();
-            } else if (progress == DriverPipeline.Step.END) {
-                completeMorsel(delivery, scheduler);
-                segment.passMorsels();
-            }
-            segment.checkAlone();
-            if (yieldAt != Numbers.LONG_NULL && segment.isYieldDue(yieldAt)) {
-                segment.yieldToSink();
             }
         }
     }
@@ -1349,8 +1462,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         while (true) {
             if (segment.isStopped()) {
                 // the query may go on without the segment, and others wait for the pages
-                isParkedWithPages = false;
-                letGoOfPages();
+                CairoException.rethrowCleanupFailure(stopDriver(null));
                 return RunEnd.DONE;
             }
             if (isParkedWithPages) {
@@ -1364,6 +1476,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 }
             }
             if (segment.isDeliveryPaused()) {
+                if (hasPages() && pageAccount.getBudget() != null && memoryTracker.getEffectiveLimit() > 0) {
+                    letGoOfPages();
+                }
                 return RunEnd.YIELDED;
             }
             // a consumer returns once it published its batch, and checks before it produces the next one
@@ -1393,6 +1508,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 pending = null;
                 if (published == SegmentDelivery.PUBLISH_STOPPED) {
                     addFreeLease(lease);
+                    CairoException.rethrowCleanupFailure(stopDriver(null));
                     return RunEnd.DONE;
                 }
                 if (isConsumer) {
@@ -1590,9 +1706,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
 
         @Override
         void onStop() {
-            isParkedWithPages = false;
-            CairoException.rethrowCleanupFailure(clearWait(null));
-            letGoOfPages();
+            CairoException.rethrowCleanupFailure(stopDriver(clearWait(null)));
         }
 
         @Override
@@ -1625,13 +1739,14 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     beginArming();
                     wait.arm(waitReady);
                     if (!endArming()) {
-                        if (isConsumer) {
+                        if (!segment.isStopped() && isConsumer) {
                             launchIfReady();
                         }
                     } else if (segment.scheduler().isInputEnded(currentOrdinal)) {
                         // the input ended before the task waited, which its end did not wake
                         waitReady();
                     }
+                    stopIfSegmentStopped();
                     segment.signal();
                     return;
                 }
@@ -1658,15 +1773,13 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 }
                 case YIELDED -> {
                     leave(READY);
-                    if (isConsumer) {
+                    if (segment.isStopped()) {
+                        stopIfSegmentStopped();
+                    } else if (isConsumer) {
                         launchIfReady();
                     }
                 }
-                default -> {
-                    if (segment.isStopped()) {
-                        segment.signal();
-                    }
-                }
+                default -> stopIfSegmentStopped();
             }
         }
 
@@ -1674,6 +1787,17 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             final TaskWait registration = wait;
             wait = null;
             return Misc.freeBestEffort(failure, registration);
+        }
+
+        private void stopIfSegmentStopped() {
+            if (segment.isStopped()) {
+                try {
+                    stop();
+                } catch (Throwable th) {
+                    failDriver(generation, th);
+                }
+                segment.signal();
+            }
         }
 
         private void waitReady() {
@@ -1691,6 +1815,7 @@ abstract class BatchDriverLhsPadding {
 }
 
 abstract class BatchDriverHotFields extends BatchDriverLhsPadding {
+    volatile int aloneState = BatchDriver.ALONE_STOPPED;
     volatile QueryTaskGroup.Task awaitedTask;
     // the decode pages the driver waits for as a capacity waiter of its query, and whether it measured them, see
     // BatchDriver#preparePageWait()
