@@ -887,6 +887,98 @@ public class CairoEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonWalCtasCloseMsyncCairoExceptionPromotesToCairoError() throws Exception {
+        // Under SYNC, non-WAL CTAS appends row 1 (mapping columns[] in MemoryPMARImpl) and fails on row 2
+        // with a non-fatal cursor CairoException. Misc.free(writerAPI) -> TableWriter.doClose() -> freeColumns()
+        // -> msync hits EIO: TableWriter.doClose() must release all remaining columns/fds/native memory and
+        // convert to CairoError, copyTableDataAndUnlock must promote it (attaching the cursor exception as
+        // suppressed), preserve the target table, and unlock the table name across both planners.
+        // Under ASYNC, the same close msync failure is non-fatal: TableWriter.doClose() releases all resources
+        // cleanly without poisoning, attaches the close exception as suppressed on the cursor CairoException,
+        // and CTAS rolls back by dropping the target table.
+        for (String commitMode : new String[]{"sync", "async"}) {
+            final boolean expectFatal = "sync".equals(commitMode);
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, commitMode);
+            for (boolean legacyPlanner : new boolean[]{false, true}) {
+                node1.setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacyPlanner);
+                final AtomicBoolean armedOpen = new AtomicBoolean();
+                final AtomicBoolean armedMsync = new AtomicBoolean();
+                final AtomicBoolean closeMsyncFired = new AtomicBoolean();
+                final FilesFacade ff = new TestFilesFacadeImpl() {
+                    @Override
+                    public void msync(long addr, long len, boolean async) {
+                        if (armedMsync.get() && isCalledFrom("freeColumns")
+                                && armedMsync.compareAndSet(true, false)) {
+                            closeMsyncFired.set(true);
+                            throw CairoException.dataSyncFailure(this, 5, "msync", "injected close freeColumns msync EIO");
+                        }
+                        super.msync(addr, len, async);
+                    }
+
+                    @Override
+                    public long openRO(LPSZ name) {
+                        if (armedOpen.get() && name.asAsciiCharSequence().toString().contains("2024-01-02")
+                                && isCalledFrom("copyTableData") && armedOpen.compareAndSet(true, false)) {
+                            armedMsync.set(true);
+                            throw CairoException.nonCritical().put("injected non-wal row-2 cursor failure");
+                        }
+                        return super.openRO(name);
+                    }
+                };
+
+                assertMemoryLeak(ff, () -> {
+                    execute("CREATE TABLE IF NOT EXISTS src_nonwal_close (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("TRUNCATE TABLE src_nonwal_close");
+                    execute("INSERT INTO src_nonwal_close VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-02T00:00:00.000000Z')");
+                    final String dstName = "ctas_nonwal_close_" + commitMode + "_" + (legacyPlanner ? "legacy" : "new");
+
+                    engine.releaseAllWriters();
+                    armedOpen.set(true);
+                    try {
+                        execute("CREATE TABLE " + dstName + " AS (SELECT a, ts FROM src_nonwal_close) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                        Assert.fail("expected CTAS failure for mode=" + commitMode);
+                    } catch (CairoError expected) {
+                        Assert.assertTrue("unexpected CairoError in non-fatal mode=" + commitMode, expectFatal);
+                        Assert.assertTrue("close freeColumns msync fault must have fired", closeMsyncFired.get());
+                        Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "injected close freeColumns msync EIO");
+                        Assert.assertEquals(1, expected.getSuppressed().length);
+                        TestUtils.assertContains(expected.getSuppressed()[0].getMessage(), "injected non-wal row-2 cursor failure");
+                        Assert.assertTrue(engine.isDurabilityFailed());
+                    } catch (CairoException expected) {
+                        Assert.assertFalse("expected CairoError in fatal mode=" + commitMode, expectFatal);
+                        Assert.assertTrue("close freeColumns msync fault must have fired", closeMsyncFired.get());
+                        Assert.assertFalse(engine.isDurabilityFailed());
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "injected non-wal row-2 cursor failure");
+                        Assert.assertEquals(1, expected.getSuppressed().length);
+                        TestUtils.assertContains(expected.getSuppressed()[0].getMessage(), "injected close freeColumns msync EIO");
+                    } finally {
+                        armedOpen.set(false);
+                        armedMsync.set(false);
+                    }
+
+                    try {
+                        Assert.assertEquals(0, engine.getBusyWriterCount());
+                        Assert.assertTrue(engine.getWriterPoolEntries().isEmpty());
+                        if (expectFatal) {
+                            Assert.assertNotNull("poisoned CTAS target must remain registered", engine.getTableTokenIfExists(dstName));
+                        } else {
+                            Assert.assertNull("non-fatal CTAS rollback must drop target table", engine.getTableTokenIfExists(dstName));
+                        }
+                    } finally {
+                        engine.resetDurabilityFailure();
+                    }
+
+                    if (expectFatal) {
+                        execute("DROP TABLE " + dstName);
+                        Assert.assertNull(engine.getTableTokenIfExists(dstName));
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
     public void testDropOperationsFailClosedWhenDurabilityPoisoned() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         assertMemoryLeak(() -> {

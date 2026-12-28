@@ -108,7 +108,7 @@ public class ViewWalWriter extends WalWriterBase {
     @Override
     public void close() {
         if (open) {
-            doClose(!distressed && !sequencer.isDurabilityFailed() && walDirectoryPolicy.truncateFilesOnClose());
+            doClose(isTruncateFilesOnClose());
         }
     }
 
@@ -120,6 +120,7 @@ public class ViewWalWriter extends WalWriterBase {
             @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
             int formatVersion
     ) {
+        checkDistressed();
         try {
             if (rollSegmentOnNextRow) {
                 rollSegment();
@@ -143,6 +144,7 @@ public class ViewWalWriter extends WalWriterBase {
     }
 
     public void rollSegment() {
+        checkDistressed();
         try {
             openNewSegment();
         } catch (Throwable e) {
@@ -177,6 +179,19 @@ public class ViewWalWriter extends WalWriterBase {
         }
 
         return events.size() > threshold;
+    }
+
+    private void checkDistressed() {
+        if (sequencer.isDurabilityFailed()) {
+            distressed = true;
+            sequencer.throwIfDurabilityFailed();
+        }
+        if (!distressed) {
+            return;
+        }
+        throw CairoException.critical(0)
+                .put("view WAL writer is distressed and cannot be used any more [view=").put(tableToken.getTableName())
+                .put(", wal=").put(walId).put(']');
     }
 
     private void doClose(boolean truncate) {
@@ -230,6 +245,10 @@ public class ViewWalWriter extends WalWriterBase {
         return lastSeqTxn = seqTxn;
     }
 
+    private boolean isTruncateFilesOnClose() {
+        return !distressed && !sequencer.isDurabilityFailed() && walDirectoryPolicy.truncateFilesOnClose();
+    }
+
     private void mayRollSegmentOnNextRow() {
         if (rollSegmentOnNextRow) {
             return;
@@ -251,7 +270,7 @@ public class ViewWalWriter extends WalWriterBase {
                 dirFd = TableUtils.openRONoCache(ff, path.$(), LOG);
             }
 
-            events.openEventFile(path, segmentPathLen, walDirectoryPolicy.truncateFilesOnClose(), tableToken.isSystem());
+            events.openEventFile(path, segmentPathLen, isTruncateFilesOnClose(), tableToken.isSystem());
             syncIfRequired();
 
             if (dirFd != -1) {
@@ -266,9 +285,11 @@ public class ViewWalWriter extends WalWriterBase {
             LOG.debug().$("opened WAL segment [path=").$substr(pathRootSize, path).I$();
         } catch (Throwable th) {
             if (sequencer.isDataSyncFailureFatal(th)) {
-                distressed = true;
                 fatal = sequencer.poisonOnDataSyncFailure(th);
-                throw fatal;
+                if (fatal != null) {
+                    distressed = true;
+                    throw fatal;
+                }
             }
             throw th;
         } finally {

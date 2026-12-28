@@ -645,6 +645,245 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCleanUpAndFinallyCloseWriterFatalDataSyncCairoExceptionFailClosed() throws Exception {
+        // Case 1: non-fatal 2nd-partition attach failure enters cleanUp() after partition 1 mapped columns[] under SYNC.
+        // cleanUp() -> dropTableOrViewOrMatView() -> WriterPool.lock() -> TableWriter.doClose() -> freeColumns() -> msync
+        // hits fatal EIO while removeWorkDir() also fails. process() must fail closed with CairoError (not downgrade
+        // to TextImportException), keep removeWorkDir suppressed, preserve the newly created table, and leak zero fds/memory.
+        final AtomicInteger attachRenames = new AtomicInteger();
+        final AtomicBoolean failCleanUpMsync = new AtomicBoolean();
+        final AtomicBoolean failWorkDirRmdir = new AtomicBoolean();
+        final FilesFacade case1Ff = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && isCalledFrom("freeColumns") && failCleanUpMsync.compareAndSet(true, false)) {
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected cleanUp freeColumns msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (isCalledFrom("attachPartition") && attachRenames.incrementAndGet() == 2) {
+                    failCleanUpMsync.set(true);
+                    failWorkDirRmdir.set(true);
+                    throw CairoException.critical(5).put("injected non-sync attach rename failure");
+                }
+                return super.rename(from, to);
+            }
+
+            @Override
+            public boolean rmdir(Path path, boolean lazy) {
+                if (failWorkDirRmdir.get() && path.toString().startsWith(inputWorkRoot)) {
+                    return false;
+                }
+                return super.rmdir(path, lazy);
+            }
+        };
+
+        executeWithPool(
+                1, 8, case1Ff, CommitMode.SYNC,
+                (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
+                    try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 1)) {
+                        importer.of("new_cleanup_msync_eio", "test-alltypes-with-gaps.csv", 1, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                        try {
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected CairoError from cleanUp freeColumns msync EIO");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "injected cleanUp freeColumns msync EIO");
+                            Assert.assertEquals(1, expected.getSuppressed().length);
+                            TestUtils.assertContains(expected.getSuppressed()[0].getMessage(), "could not remove import work directory");
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failCleanUpMsync.set(false);
+                            failWorkDirRmdir.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                    }
+                    Assert.assertFalse("cleanUp freeColumns msync fault must have fired", failCleanUpMsync.get());
+                    Assert.assertNotNull("target table must remain registered", engine.getTableTokenIfExists("new_cleanup_msync_eio"));
+                }
+        );
+
+        // Case 2: partition 1 maps columns[] under SYNC, partition 2 attach hits a fatal data-sync EIO so process()
+        // skips cleanUp() and enters finally with fatal != null and writer still open (distressed).
+        // finally -> closeWriter() -> TableWriter.doClose() -> freeColumns(false) -> msync throws a second EIO,
+        // and removeWorkDir() also fails. Primary fatal CairoError must propagate with BOTH closeWriter and
+        // removeWorkDir failures attached as suppressed, table preserved, and zero fd/memory leaks.
+        final AtomicInteger case2AttachRenames = new AtomicInteger();
+        final AtomicBoolean failFinallyMsync = new AtomicBoolean();
+        final AtomicBoolean failCase2WorkDirRmdir = new AtomicBoolean();
+        final FilesFacade case2Ff = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && isCalledFrom("doClose") && isCalledFrom("freeColumns")
+                        && failFinallyMsync.compareAndSet(true, false)) {
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected finally closeWriter msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (isCalledFrom("attachPartition") && case2AttachRenames.incrementAndGet() == 2) {
+                    failFinallyMsync.set(true);
+                    failCase2WorkDirRmdir.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "fsync", "injected attachPartition fatal EIO");
+                }
+                return super.rename(from, to);
+            }
+
+            @Override
+            public boolean rmdir(Path path, boolean lazy) {
+                if (failCase2WorkDirRmdir.get() && path.toString().startsWith(inputWorkRoot)) {
+                    return false;
+                }
+                return super.rmdir(path, lazy);
+            }
+        };
+
+        executeWithPool(
+                1, 8, case2Ff, CommitMode.SYNC,
+                (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
+                    try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 1)) {
+                        importer.of("new_finally_msync_eio", "test-alltypes-with-gaps.csv", 1, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                        try {
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected CairoError from attachPartition fatal EIO");
+                        } catch (CairoError expected) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "injected attachPartition fatal EIO");
+                            Assert.assertEquals(2, expected.getSuppressed().length);
+                            TestUtils.assertContains(expected.getSuppressed()[0].getMessage(), "injected finally closeWriter msync EIO");
+                            TestUtils.assertContains(expected.getSuppressed()[1].getMessage(), "could not remove import work directory");
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failFinallyMsync.set(false);
+                            failCase2WorkDirRmdir.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+                    }
+                    Assert.assertFalse("finally closeWriter msync fault must have fired", failFinallyMsync.get());
+                    Assert.assertNotNull("target table must remain registered", engine.getTableTokenIfExists("new_finally_msync_eio"));
+                }
+        );
+
+        // Case 3: non-fatal failure completes cleanUp() with fatal == null, then during finally -> removeWorkDir(),
+        // a sibling durability failure poisons the engine while rmdir fails. finally must throw CairoError
+        // (with the removeWorkDir TextException attached as suppressed) instead of downgrading to TextImportException.
+        final AtomicBoolean failCase3MoveRename = new AtomicBoolean();
+        final AtomicBoolean failCase3WorkDirRmdir = new AtomicBoolean();
+        final AtomicReference<CairoEngine> case3EngineRef = new AtomicReference<>();
+        final FilesFacade case3Ff = new TestFilesFacadeImpl() {
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (failCase3MoveRename.compareAndSet(true, false)) {
+                    failCase3WorkDirRmdir.set(true);
+                    return Files.FILES_RENAME_ERR_OTHER;
+                }
+                return super.rename(from, to);
+            }
+
+            @Override
+            public boolean rmdir(Path path, boolean lazy) {
+                if (failCase3WorkDirRmdir.get() && path.toString().startsWith(inputWorkRoot)) {
+                    final CairoEngine eng = case3EngineRef.get();
+                    if (eng != null && !eng.isDurabilityFailed()) {
+                        Assert.assertNotNull(eng.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison during removeWorkDir")
+                        ));
+                    }
+                    return false;
+                }
+                return super.rmdir(path, lazy);
+            }
+        };
+
+        executeWithPool(
+                1, 8, case3Ff, CommitMode.SYNC,
+                (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
+                    case3EngineRef.set(engine);
+                    try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 1)) {
+                        importer.setStatusReporter((phase, status, msg, rowsHandled, rowsImported, errors) -> {
+                            if (phase == CopyImportTask.PHASE_MOVE_PARTITIONS && status == CopyImportTask.STATUS_STARTED) {
+                                failCase3MoveRename.set(true);
+                            }
+                        });
+                        importer.of("new_finally_sibling_poison", "test-alltypes-with-gaps.csv", 1, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                        try {
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected CairoError when sibling poisons during finally removeWorkDir");
+                        } catch (CairoError expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                            Assert.assertEquals(1, expected.getSuppressed().length);
+                            TestUtils.assertContains(expected.getSuppressed()[0].getMessage(), "could not remove import work directory");
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failCase3MoveRename.set(false);
+                            failCase3WorkDirRmdir.set(false);
+                            case3EngineRef.set(null);
+                            engine.resetDurabilityFailure();
+                        }
+                    }
+                }
+        );
+
+        // Case 4 (negative control): non-fatal cleanUp() CairoException under ASYNC + removeWorkDir() failure
+        // without poisoning stays TextImportException (does not poison the engine).
+        final AtomicInteger case4AttachRenames = new AtomicInteger();
+        final AtomicBoolean failCase4CleanUpMsync = new AtomicBoolean();
+        final AtomicBoolean failCase4WorkDirRmdir = new AtomicBoolean();
+        final FilesFacade case4Ff = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (isCalledFrom("freeColumns") && failCase4CleanUpMsync.compareAndSet(true, false)) {
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected async cleanUp msync failure");
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (isCalledFrom("attachPartition") && case4AttachRenames.incrementAndGet() == 2) {
+                    failCase4CleanUpMsync.set(true);
+                    failCase4WorkDirRmdir.set(true);
+                    throw CairoException.critical(5).put("injected async attach rename failure");
+                }
+                return super.rename(from, to);
+            }
+
+            @Override
+            public boolean rmdir(Path path, boolean lazy) {
+                if (failCase4WorkDirRmdir.get() && path.toString().startsWith(inputWorkRoot)) {
+                    return false;
+                }
+                return super.rmdir(path, lazy);
+            }
+        };
+
+        executeWithPool(
+                1, 8, case4Ff, CommitMode.ASYNC,
+                (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
+                    try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 1)) {
+                        importer.of("new_cleanup_async_eio", "test-alltypes-with-gaps.csv", 1, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                        try {
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected TextImportException in ASYNC mode");
+                        } catch (TextImportException expected) {
+                            Assert.assertFalse(engine.isDurabilityFailed());
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "could not remove import work directory");
+                        } finally {
+                            failCase4CleanUpMsync.set(false);
+                            failCase4WorkDirRmdir.set(false);
+                        }
+                    }
+                    Assert.assertFalse("async cleanUp msync fault must have fired", failCase4CleanUpMsync.get());
+                }
+        );
+    }
+
+    @Test
     public void testCleanUpCairoErrorSurvivesRemoveWorkDirFailure() throws Exception {
         // Non-fatal movePartitions failure enters cleanUp() on a newly created table with fatal == null.
         // While cleanUp() returns the writer to WriterPool (right before dropTableOrViewOrMatView),

@@ -688,26 +688,23 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                 } catch (Throwable t) {
                     // A failed flush in SYNC and ADAPTIVE stopped the engine where it failed (a server halts
                     // there), so there is no clean-up: what is left is what a crash during the import leaves.
-                    if (cairoEngine.isDataSyncFailureFatal(t)) {
-                        fatal = cairoEngine.poisonOnDataSyncFailure(t);
+                    fatal = convertFatalDurabilityFailure(t);
+                    if (fatal != null) {
                         abortOnDurabilityFailure();
                         throw fatal;
                     }
-                    if (cairoEngine.isDurabilityFailed()) {
-                        abortOnDurabilityFailure();
-                        try {
-                            cairoEngine.throwIfDurabilityFailed();
-                        } catch (CairoError cairoError) {
-                            fatal = cairoError;
-                            throw cairoError;
-                        }
-                    }
                     try {
                         cleanUp();
-                    } catch (CairoError cairoError) {
-                        abortOnDurabilityFailure();
-                        fatal = cairoError;
-                        throw cairoError;
+                    } catch (Throwable cleanUpEx) {
+                        fatal = convertFatalDurabilityFailure(cleanUpEx);
+                        if (fatal == null && cleanUpEx instanceof CairoError cairoError) {
+                            fatal = cairoError;
+                        }
+                        if (fatal != null) {
+                            abortOnDurabilityFailure();
+                            throw fatal;
+                        }
+                        throw cleanUpEx;
                     }
                     throw t;
                 } finally {
@@ -725,6 +722,13 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                         }
                     }
                     if (cleanupEx != null && fatal == null) {
+                        final CairoError durabilityError = convertFatalDurabilityFailure(cleanupEx);
+                        if (durabilityError != null) {
+                            if (cleanupEx != durabilityError && !cairoEngine.isDataSyncFailureFatal(cleanupEx)) {
+                                Misc.foldCleanupFailure(durabilityError, cleanupEx);
+                            }
+                            throw durabilityError;
+                        }
                         CairoException.rethrowCleanupFailure(cleanupEx);
                     }
                 }
@@ -916,6 +920,26 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
     private void collectStub(final CopyImportTask task) {
         updateStatus(task);
+    }
+
+    private @Nullable CairoError convertFatalDurabilityFailure(@Nullable Throwable t) {
+        if (cairoEngine.isDataSyncFailureFatal(t)) {
+            final CairoError error = cairoEngine.poisonOnDataSyncFailure(t);
+            if (error != null) {
+                return error;
+            }
+        }
+        if (cairoEngine.isDurabilityFailed()) {
+            if (t instanceof CairoError error) {
+                return error;
+            }
+            try {
+                cairoEngine.throwIfDurabilityFailed();
+            } catch (CairoError error) {
+                return error;
+            }
+        }
+        return null;
     }
 
     private void createWorkDir() {

@@ -8671,13 +8671,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private void closeAppendMemoryTruncate(boolean truncate) {
+        Throwable closeError = null;
         for (int i = 0, n = columns.size(); i < n; i++) {
             MemoryMA m = columns.getQuick(i);
             if (m != null) {
-                m.close(truncate);
+                try {
+                    m.close(truncate);
+                } catch (Throwable th) {
+                    closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+                }
             }
         }
         forgetLastOpenPartition();
+        CairoException.rethrowCleanupFailure(closeError);
     }
 
     private void closeDeferredPostingSealPurges() {
@@ -11196,27 +11202,36 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         lastOpenPartitionTs = Long.MIN_VALUE;
         lastOpenPartitionIsReadOnly = false;
         assert !truncate || distressed || assertColumnPositionIncludeWalLag();
-        freeColumns(truncate & !distressed);
+        Throwable closeError = deferredFatal;
         try {
-            releaseLock(!truncate | tx | performRecovery | distressed);
-        } finally {
-            Misc.free(txnScoreboard);
-            Misc.free(path);
-            Misc.free(o3TimestampMem);
-            Misc.free(o3TimestampMemCpy);
-            Misc.free(walBlockRowTxnOffsets);
-            Misc.free(ownMessageBus);
-            if (tempMem16b != 0) {
-                tempMem16b = Unsafe.free(tempMem16b, 16, MemoryTag.NATIVE_TABLE_WRITER);
+            freeColumns(truncate & !distressed & !engine.isDurabilityFailed());
+        } catch (Throwable th) {
+            if (engine.isDataSyncFailureFatal(th)) {
+                distressed = true;
+                final CairoError fatal = engine.poisonOnDataSyncFailure(th);
+                closeError = Misc.foldCleanupFailurePreferringError(closeError, fatal != null ? fatal : th);
+            } else {
+                closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
             }
-            LOG.debug().$("closed [table=").$(tableToken).I$();
+        } finally {
+            try {
+                releaseLock(!truncate | tx | performRecovery | distressed);
+            } finally {
+                Misc.free(txnScoreboard);
+                Misc.free(path);
+                Misc.free(o3TimestampMem);
+                Misc.free(o3TimestampMemCpy);
+                Misc.free(walBlockRowTxnOffsets);
+                Misc.free(ownMessageBus);
+                if (tempMem16b != 0) {
+                    tempMem16b = Unsafe.free(tempMem16b, 16, MemoryTag.NATIVE_TABLE_WRITER);
+                }
+                LOG.debug().$("closed [table=").$(tableToken).I$();
+            }
         }
-        // Every resource is released. Re-raise the deferred fatal data-sync failure, so a failed fsync in the
-        // close epoch or the seal-purge spill stays fail-stop for the caller (the engine is poisoned already).
+        // Every resource is released. Re-raise any fatal data-sync or close cleanup failure.
         // The last statement in the method, so nothing after it can be skipped.
-        if (deferredFatal != null) {
-            throw deferredFatal;
-        }
+        CairoException.rethrowCleanupFailure(closeError);
     }
 
     /**
@@ -12327,12 +12342,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private void freeColumns(boolean truncate) {
+        Throwable closeError = null;
         // null check is because this method could be called from the constructor
         if (columns != null) {
-            closeAppendMemoryTruncate(truncate);
+            try {
+                closeAppendMemoryTruncate(truncate);
+            } catch (Throwable th) {
+                closeError = th;
+            }
         }
-        Misc.freeObjListAndKeepObjects(o3MemColumns1);
-        Misc.freeObjListAndKeepObjects(o3MemColumns2);
+        closeError = Misc.freeObjListAndKeepObjectsBestEffort(closeError, o3MemColumns1);
+        closeError = Misc.freeObjListAndKeepObjectsBestEffort(closeError, o3MemColumns2);
+        CairoException.rethrowCleanupFailure(closeError);
     }
 
     private void freeIndexers(boolean truncate) {

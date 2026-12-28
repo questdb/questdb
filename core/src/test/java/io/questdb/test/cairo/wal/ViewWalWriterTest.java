@@ -366,6 +366,169 @@ public class ViewWalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHeldViewWalWriterRejectsReplaceAndRollSegmentWhenPoisonedOrDistressed() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failMkdirs = new AtomicBoolean();
+        final AtomicBoolean poisonOnMkdirs = new AtomicBoolean();
+        final AtomicBoolean trackTruncate = new AtomicBoolean();
+        final AtomicInteger truncateCalls = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int mkdirs(Path path, int mode) {
+                if (isCalledFrom("openNewSegment")) {
+                    if (failMkdirs.compareAndSet(true, false)) {
+                        return -1;
+                    }
+                    if (poisonOnMkdirs.compareAndSet(true, false)) {
+                        assertNotNull(engine.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("sibling EIO during openNewSegment")
+                        ));
+                        trackTruncate.set(true);
+                    }
+                }
+                return super.mkdirs(path, mode);
+            }
+
+            @Override
+            public boolean truncate(long fd, long size) {
+                if (trackTruncate.get()) {
+                    truncateCalls.incrementAndGet();
+                }
+                return super.truncate(fd, size);
+            }
+        };
+
+        setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_SIZE, 1024);
+        try {
+            assertMemoryLeak(ff, () -> {
+                execute("create table base_table (id int, name string)");
+                execute("create view test_view as select * from base_table");
+                final TableToken viewToken = engine.verifyTableName("test_view");
+
+                final StringBuilder largeSql = new StringBuilder("select id from base_table where id in (");
+                for (int i = 0; i < 400; i++) {
+                    if (i > 0) {
+                        largeSql.append(", ");
+                    }
+                    largeSql.append(i);
+                }
+                largeSql.append(')');
+
+                // Case 1: already-acquired ViewWalWriter with pending segment rollover rejects replaceViewDefinition()
+                // after durability poison without truncating or sequencing a new txn.
+                try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                    final long seqBefore = writer.replaceViewDefinition(
+                            largeSql.toString(),
+                            getDependencies(),
+                            ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION
+                    );
+                    assertNotNull(engine.poisonOnDataSyncFailure(
+                            CairoException.dataSyncFailureCarry(5, "fsync").put("sibling EIO before replaceViewDefinition")
+                    ));
+                    trackTruncate.set(true);
+                    truncateCalls.set(0);
+                    try {
+                        writer.replaceViewDefinition(
+                                "select id from base_table where id > 1",
+                                getDependencies(),
+                                ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION
+                        );
+                        fail("expected CairoError on poisoned engine");
+                    } catch (CairoError expected) {
+                        TestUtils.assertContains(expected.getMessage(), "engine is poisoned by a failed durability barrier");
+                        assertTrue(writer.isDistressed());
+                        assertEquals(seqBefore, engine.getTableSequencerAPI().lastTxn(viewToken));
+                    }
+                } finally {
+                    trackTruncate.set(false);
+                    engine.resetDurabilityFailure();
+                }
+                assertEquals("poisoned replaceViewDefinition and close must not truncate", 0, truncateCalls.get());
+
+                // Case 2: already-acquired ViewWalWriter rejects direct rollSegment() after durability poison without truncating.
+                try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                    writer.replaceViewDefinition(
+                            "select id from base_table where id > 2",
+                            getDependencies(),
+                            ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION
+                    );
+                    assertNotNull(engine.poisonOnDataSyncFailure(
+                            CairoException.dataSyncFailureCarry(5, "fsync").put("sibling EIO before rollSegment")
+                    ));
+                    trackTruncate.set(true);
+                    truncateCalls.set(0);
+                    try {
+                        writer.rollSegment();
+                        fail("expected CairoError on poisoned engine");
+                    } catch (CairoError expected) {
+                        TestUtils.assertContains(expected.getMessage(), "engine is poisoned by a failed durability barrier");
+                        assertTrue(writer.isDistressed());
+                    }
+                } finally {
+                    trackTruncate.set(false);
+                    engine.resetDurabilityFailure();
+                }
+                assertEquals("poisoned rollSegment and close must not truncate", 0, truncateCalls.get());
+
+                // Case 3: non-fatal failure distresses ViewWalWriter; subsequent replaceViewDefinition() and rollSegment()
+                // fail with CairoException without poisoning the engine.
+                try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                    failMkdirs.set(true);
+                    try {
+                        writer.rollSegment();
+                        fail("expected non-sync CairoException");
+                    } catch (CairoException expected) {
+                        assertTrue(writer.isDistressed());
+                        assertFalse(engine.isDurabilityFailed());
+                    } finally {
+                        failMkdirs.set(false);
+                    }
+                    try {
+                        writer.replaceViewDefinition(
+                                "select id from base_table where id > 3",
+                                getDependencies(),
+                                ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION
+                        );
+                        fail("expected distressed CairoException");
+                    } catch (CairoException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "view WAL writer is distressed and cannot be used any more");
+                        assertFalse(engine.isDurabilityFailed());
+                    }
+                    try {
+                        writer.rollSegment();
+                        fail("expected distressed CairoException");
+                    } catch (CairoException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "view WAL writer is distressed and cannot be used any more");
+                        assertFalse(engine.isDurabilityFailed());
+                    }
+                }
+
+                // Case 4: sibling poisons durability mid-openNewSegment (between checkDistressed and openEventFile)
+                // => openEventFile skips truncating the prior segment's event files.
+                try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                    writer.replaceViewDefinition(
+                            "select id from base_table where id > 4",
+                            getDependencies(),
+                            ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION
+                    );
+                    truncateCalls.set(0);
+                    poisonOnMkdirs.set(true);
+                    writer.rollSegment();
+                    assertTrue(engine.isDurabilityFailed());
+                    assertFalse("sibling poison must have fired inside openNewSegment", poisonOnMkdirs.get());
+                } finally {
+                    poisonOnMkdirs.set(false);
+                    trackTruncate.set(false);
+                    engine.resetDurabilityFailure();
+                }
+                assertEquals("openNewSegment after mid-roll poison must skip truncation", 0, truncateCalls.get());
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_SIZE, 0);
+        }
+    }
+
+    @Test
     public void testReplaceViewDefinitionAndRollSegmentConvertFatalDataSyncFailure() throws Exception {
         assertReplaceAndRollSyncFailure("sync", LocalDurabilityPolicy.ALWAYS_ON, true);
         assertReplaceAndRollSyncFailure("adaptive", LocalDurabilityPolicy.ALWAYS_ON, true);
