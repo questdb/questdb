@@ -1827,6 +1827,167 @@ public class FilesTest {
     }
 
     @Test
+    public void testRenameOverCachedDestinationEvictsOldPathFromFdCache() throws Exception {
+        Assume.assumeFalse("POSIX atomic rename over an open RO file", Os.isWindows());
+        final boolean prevCacheEnabled = Files.FS_CACHE_ENABLED;
+        Files.FS_CACHE_ENABLED = true;
+        try {
+            assertMemoryLeak(() -> {
+                final File dir = temporaryFolder.newFolder("rename_evict");
+                final File dst = new File(dir, "meta.d");
+                final File src = new File(dir, "meta.swp");
+                TestUtils.writeStringToFile(dst, "old-val");
+                TestUtils.writeStringToFile(src, "new-replaced-val");
+
+                try (
+                        Path dstPath = new Path().of(dst.getAbsolutePath());
+                        Path srcPath = new Path().of(src.getAbsolutePath())
+                ) {
+                    long fd1 = Files.openRO(dstPath.$());
+                    Assert.assertTrue(fd1 > -1);
+                    long fd2 = -1;
+                    long fd3 = -1;
+                    final long buf = Unsafe.malloc(64, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        Assert.assertEquals(7, Files.length(fd1));
+                        // src is uncached (never opened via openRO); renaming it over dst evicts dst's stale entry.
+                        Assert.assertEquals(Files.FILES_RENAME_OK, Files.rename(srcPath.$(), dstPath.$()));
+
+                        fd2 = Files.openRO(dstPath.$());
+                        Assert.assertTrue(fd2 > -1);
+                        Assert.assertNotEquals("reopened file after rename must use a new OS fd", Files.toOsFd(fd1), Files.toOsFd(fd2));
+                        Assert.assertEquals(16, Files.length(fd2));
+                        Assert.assertEquals(16, Files.read(fd2, buf, 16, 0));
+                        Assert.assertEquals("new-replaced-val", Utf8s.stringFromUtf8Bytes(buf, buf + 16));
+
+                        // Closing the pre-rename fd1 must not evict fd2's cache entry for dstPath.
+                        Assert.assertEquals(0, Files.close(fd1));
+                        fd1 = -1;
+                        fd3 = Files.openRO(dstPath.$());
+                        Assert.assertTrue(fd3 > -1);
+                        Assert.assertEquals("closing stale fd1 must keep fd2 cached", Files.toOsFd(fd2), Files.toOsFd(fd3));
+                    } finally {
+                        Unsafe.free(buf, 64, MemoryTag.NATIVE_DEFAULT);
+                        if (fd3 > -1) {
+                            Files.close(fd3);
+                        }
+                        if (fd2 > -1) {
+                            Files.close(fd2);
+                        }
+                        if (fd1 > -1) {
+                            Files.close(fd1);
+                        }
+                    }
+                }
+            });
+        } finally {
+            Files.FS_CACHE_ENABLED = prevCacheEnabled;
+        }
+    }
+
+    @Test
+    public void testRmdirAndUnlinkEvictPathFromFdCacheAndPreserveNewEntryOnOldClose() throws Exception {
+        Assume.assumeFalse("POSIX unlink of an open RO file", Os.isWindows());
+        final boolean prevCacheEnabled = Files.FS_CACHE_ENABLED;
+        Files.FS_CACHE_ENABLED = true;
+        try {
+            assertMemoryLeak(() -> {
+                final File dir = temporaryFolder.newFolder("rmdir_evict");
+                final File file = new File(dir, "col.d");
+                final File target1 = temporaryFolder.newFile("link_target_1.d");
+                final File target2 = temporaryFolder.newFile("link_target_2.d");
+                final File link = new File(dir, "col_link.d");
+                TestUtils.writeStringToFile(file, "old-seg");
+                TestUtils.writeStringToFile(target1, "old-lnk");
+                TestUtils.writeStringToFile(target2, "new-link-target-val");
+
+                try (
+                        Path dirPath = new Path().of(dir.getAbsolutePath());
+                        Path filePath = new Path().of(file.getAbsolutePath());
+                        Path target1Path = new Path().of(target1.getAbsolutePath());
+                        Path target2Path = new Path().of(target2.getAbsolutePath());
+                        Path linkPath = new Path().of(link.getAbsolutePath())
+                ) {
+                    Assert.assertEquals(0, Files.softLink(target1Path.$(), linkPath.$()));
+                    long fd1 = Files.openRO(filePath.$());
+                    long linkFd1 = Files.openRO(linkPath.$());
+                    Assert.assertTrue(fd1 > -1);
+                    Assert.assertTrue(linkFd1 > -1);
+                    long fd2 = -1;
+                    long fd3 = -1;
+                    long linkFd2 = -1;
+                    final long buf = Unsafe.malloc(64, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        Assert.assertEquals(7, Files.length(fd1));
+                        Assert.assertEquals(7, Files.length(linkFd1));
+                        Assert.assertTrue(Files.rmdir(dirPath.slash(), true));
+                        Assert.assertFalse(dir.exists());
+
+                        // Recreate the directory, regular file, and symlink at the exact same paths.
+                        Assert.assertTrue(dir.mkdirs());
+                        TestUtils.writeStringToFile(file, "new-segment-content");
+                        Assert.assertEquals(0, Files.softLink(target2Path.$(), linkPath.$()));
+
+                        fd2 = Files.openRO(filePath.$());
+                        Assert.assertTrue(fd2 > -1);
+                        Assert.assertNotEquals("reopened file after rmdir must not reuse unlinked OS fd", Files.toOsFd(fd1), Files.toOsFd(fd2));
+                        Assert.assertEquals(19, Files.length(fd2));
+                        Assert.assertEquals(19, Files.read(fd2, buf, 19, 0));
+                        Assert.assertEquals("new-segment-content", Utf8s.stringFromUtf8Bytes(buf, buf + 19));
+
+                        linkFd2 = Files.openRO(linkPath.$());
+                        Assert.assertTrue(linkFd2 > -1);
+                        Assert.assertNotEquals("reopened symlink after rmdir must not reuse old target OS fd", Files.toOsFd(linkFd1), Files.toOsFd(linkFd2));
+                        Assert.assertEquals(19, Files.length(linkFd2));
+                        Assert.assertEquals(19, Files.read(linkFd2, buf, 19, 0));
+                        Assert.assertEquals("new-link-target-val", Utf8s.stringFromUtf8Bytes(buf, buf + 19));
+
+                        // Also verify direct Files.unlink(LPSZ) evicts the symlink path from FdCache.
+                        Assert.assertEquals(0, Files.unlink(linkPath.$()));
+                        Assert.assertEquals(0, Files.softLink(target1Path.$(), linkPath.$()));
+                        long linkFd3 = Files.openRO(linkPath.$());
+                        try {
+                            Assert.assertTrue(linkFd3 > -1);
+                            Assert.assertNotEquals("reopened symlink after unlink must not reuse stale OS fd", Files.toOsFd(linkFd2), Files.toOsFd(linkFd3));
+                            Assert.assertEquals(7, Files.length(linkFd3));
+                        } finally {
+                            if (linkFd3 > -1) {
+                                Files.close(linkFd3);
+                            }
+                        }
+
+                        // Closing stale pre-rmdir fd1 must not evict fd2 from openFdMapByPath.
+                        Assert.assertEquals(0, Files.close(fd1));
+                        fd1 = -1;
+                        fd3 = Files.openRO(filePath.$());
+                        Assert.assertTrue(fd3 > -1);
+                        Assert.assertEquals("closing stale fd1 must preserve fd2's cache entry", Files.toOsFd(fd2), Files.toOsFd(fd3));
+                    } finally {
+                        Unsafe.free(buf, 64, MemoryTag.NATIVE_DEFAULT);
+                        if (linkFd2 > -1) {
+                            Files.close(linkFd2);
+                        }
+                        if (linkFd1 > -1) {
+                            Files.close(linkFd1);
+                        }
+                        if (fd3 > -1) {
+                            Files.close(fd3);
+                        }
+                        if (fd2 > -1) {
+                            Files.close(fd2);
+                        }
+                        if (fd1 > -1) {
+                            Files.close(fd1);
+                        }
+                    }
+                }
+            });
+        } finally {
+            Files.FS_CACHE_ENABLED = prevCacheEnabled;
+        }
+    }
+
+    @Test
     public void testSeekDataReportsEveryWrittenByte() throws Exception {
         // On the file systems seekData() trusts, space allocated and never written holds no data, and no byte written
         // through a shared mapping, written back or not, lies in a hole. Elsewhere it cannot tell.

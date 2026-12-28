@@ -951,7 +951,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 Path liveViewDirPath = new Path();
                 BlockFileReader reader = new BlockFileReader(configuration);
                 WalEventReader walEventReader = new WalEventReader(configuration);
-                MemoryCMR txnMem = Vm.getCMRInstance(configuration.getBypassWalFdCache())
+                MemoryCMR txnMem = Vm.getCMRInstance(configuration)
         ) {
             path.of(configuration.getDbRoot());
             final int pathLen = path.size();
@@ -3262,7 +3262,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 Path path = new Path();
                 BlockFileReader reader = new BlockFileReader(configuration);
                 WalEventReader walEventReader = new WalEventReader(configuration);
-                MemoryCMR txnMem = Vm.getCMRInstance(configuration.getBypassWalFdCache())
+                MemoryCMR txnMem = Vm.getCMRInstance(configuration)
         ) {
             path.of(configuration.getDbRoot());
             final int pathLen = path.size();
@@ -3998,7 +3998,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public long readLiveViewAppliedMaxBaseSeqTxn(TableToken liveViewToken) {
         try (
                 Path path = new Path();
-                MemoryCMR txnLogMem = Vm.getCMRInstance(configuration.getBypassWalFdCache());
+                MemoryCMR txnLogMem = Vm.getCMRInstance(configuration);
                 WalEventReader walEventReader = new WalEventReader(configuration)
         ) {
             path.of(configuration.getDbRoot()).concat(liveViewToken);

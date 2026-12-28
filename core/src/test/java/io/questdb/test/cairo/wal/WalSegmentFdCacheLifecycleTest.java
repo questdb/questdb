@@ -1,0 +1,1150 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.cairo.wal;
+
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoConfigurationWrapper;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
+import io.questdb.cairo.wal.WalDataCursor;
+import io.questdb.cairo.wal.WalEventCursor;
+import io.questdb.cairo.wal.WalEventReader;
+import io.questdb.cairo.wal.WalPurgeJob;
+import io.questdb.cairo.wal.WalReader;
+import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.SequencerMetadata;
+import io.questdb.cairo.wal.seq.TableTransactionLogV2;
+import io.questdb.cairo.wal.seq.TableWriterPressureControlImpl;
+import io.questdb.cairo.wal.seq.TransactionLogCursor;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.mp.Job;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.LongHashSet;
+import io.questdb.std.ObjHashSet;
+import io.questdb.std.Rnd;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8s;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static io.questdb.cairo.wal.WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE;
+
+/**
+ * Verifies WAL segment file descriptor cache lifecycle invariants across skip, empty replace-range,
+ * trailing non-data transactions, apply exits, schema changes, block failures, and dynamic
+ * {@link CairoConfiguration#getBypassWalFdCache()} transitions.
+ */
+public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
+
+    @Test
+    public void testApplyExitAndGoPassiveCloseCachedWalFds() throws Exception {
+        final String seg10 = "wal1" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+        final LongHashSet openSegFds = new LongHashSet();
+        final FilesFacade ff = trackingColumnFds(seg10, openSegFds);
+
+        setProperty(PropertyKey.CAIRO_WAL_MAX_SEGMENT_FILE_DESCRIPTORS_CACHE, 30);
+        setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+
+            try (WalWriter wal = engine.getWalWriter(token)) {
+                appendLongRow(wal, "2024-01-01T01:00:00.000000Z", 1);
+                wal.commit();
+                appendLongRow(wal, "2024-01-01T02:00:00.000000Z", 2);
+                wal.commit();
+                appendLongRow(wal, "2024-01-01T03:00:00.000000Z", 3);
+                wal.commit();
+            }
+
+            // 1. ApplyWal2TableJob mid-segment exit: with table time quota == 0 and block size == 1,
+            // applyWalDirect applies only txn 1 and exits while txns 2 and 3 remain pending in wal1/0.
+            // The apply loop's finally block must close cached wal1/0 FDs immediately.
+            try (ApplyWal2TableJob applyJob = new ApplyWal2TableJob(engine, 0)) {
+                applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
+                Assert.assertTrue(
+                        "expected partial apply due to zero time quota",
+                        engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn() < 3
+                );
+                synchronized (openSegFds) {
+                    Assert.assertEquals("wal1/0 FDs must close when apply pass exits mid-segment", 0, openSegFds.size());
+                }
+            }
+
+            // 2. TableWriter.goPassive() direct teeth: drive txn 2 directly on TableWriter while txn 3
+            // stays pending in wal1/0 so wal1/0 FDs are genuinely cached in walFdCache before goPassive().
+            try (
+                    TableWriter writer = getWriter(token);
+                    TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(token, writer.getAppliedSeqTxn());
+                    Path walPath = new Path()
+            ) {
+                writer.readWalTxnDetails(cursor);
+                final long nextTxn = writer.getAppliedSeqTxn() + 1;
+                Assert.assertFalse("next txn must not be last segment usage", writer.getWalTnxDetails().isLastSegmentUsage(nextTxn));
+                walPath.of(configuration.getDbRoot()).concat(token).concat("wal1").concat("0");
+                writer.commitWalInsertTransactions(walPath, nextTxn, new TableWriterPressureControlImpl(configuration), 0);
+                synchronized (openSegFds) {
+                    Assert.assertTrue("wal1/0 FDs must be cached before goPassive()", openSegFds.size() > 0);
+                }
+                writer.goPassive();
+                synchronized (openSegFds) {
+                    Assert.assertEquals("goPassive() must flush cached wal1/0 FDs", 0, openSegFds.size());
+                }
+            }
+
+            // Finish remaining transactions and verify exact content.
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, -1);
+            drainWalQueue();
+            assertQuery("SELECT * FROM t ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2024-01-01T01:00:00.000000Z\t1
+                            2024-01-01T02:00:00.000000Z\t2
+                            2024-01-01T03:00:00.000000Z\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testDataFollowedByNonDataInSameSegmentEvictsFds() throws Exception {
+        final String seg10 = "wal1" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+        final String seg20 = "wal2" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+        final LongHashSet openSeg10Fds = new LongHashSet();
+        final AtomicInteger seg10OpenWhenSeg20Opens = new AtomicInteger(-1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                synchronized (openSeg10Fds) {
+                    openSeg10Fds.remove(fd);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd != -1 && isColumnDataFile(name)) {
+                    if (Utf8s.containsAscii(name, seg10)) {
+                        synchronized (openSeg10Fds) {
+                            openSeg10Fds.add(fd);
+                        }
+                    } else if (Utf8s.containsAscii(name, seg20)) {
+                        synchronized (openSeg10Fds) {
+                            seg10OpenWhenSeg20Opens.compareAndSet(-1, openSeg10Fds.size());
+                        }
+                    }
+                }
+                return fd;
+            }
+        };
+
+        setProperty(PropertyKey.CAIRO_WAL_MAX_SEGMENT_FILE_DESCRIPTORS_CACHE, 30);
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+
+            try (WalWriter wal1 = engine.getWalWriter(token); WalWriter wal2 = engine.getWalWriter(token)) {
+                // DATA commit in wal1/0 followed by TRUNCATE (non-DATA) in the same wal1/0 segment.
+                appendLongRow(wal1, "2024-01-01T01:00:00.000000Z", 10);
+                wal1.commit();
+                wal1.truncateSoft();
+
+                // Subsequent DATA commit in wal2/0 applied in the same batch.
+                appendLongRow(wal2, "2024-01-01T02:00:00.000000Z", 20);
+                wal2.commit();
+            }
+
+            drainWalQueue();
+
+            // wal1/0's DATA commit is the last DATA usage of wal1/0 despite the trailing TRUNCATE in wal1/0.
+            // Its FDs must close immediately after applying txn 1, before wal2/0 even opens.
+            Assert.assertEquals("wal1/0 FDs must be evicted before wal2/0 opens", 0, seg10OpenWhenSeg20Opens.get());
+            synchronized (openSeg10Fds) {
+                Assert.assertEquals(0, openSeg10Fds.size());
+            }
+            assertQuery("SELECT * FROM t")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2024-01-01T02:00:00.000000Z\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testDynamicBypassWalFdCacheFlipFlushesCacheAndBypassesFdCache() throws Exception {
+        final AtomicBoolean bypass = new AtomicBoolean(false);
+        final AtomicInteger cachedOpens = new AtomicInteger();
+        final AtomicInteger noCacheOpens = new AtomicInteger();
+        final LongHashSet openWalColumnFds = new LongHashSet();
+
+        final FilesFacade countingFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                synchronized (openWalColumnFds) {
+                    openWalColumnFds.remove(fd);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd != -1 && isTrackedWalFile(name)) {
+                    cachedOpens.incrementAndGet();
+                    if (isColumnDataFile(name)) {
+                        synchronized (openWalColumnFds) {
+                            openWalColumnFds.add(fd);
+                        }
+                    }
+                }
+                return fd;
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                final long fd = super.openRONoCache(name);
+                if (fd != -1 && isTrackedWalFile(name)) {
+                    noCacheOpens.incrementAndGet();
+                    if (isColumnDataFile(name)) {
+                        synchronized (openWalColumnFds) {
+                            openWalColumnFds.add(fd);
+                        }
+                    }
+                }
+                return fd;
+            }
+
+            private boolean isTrackedWalFile(LPSZ name) {
+                return Utf8s.containsAscii(name, "dyn_tbl")
+                        && (Utf8s.containsAscii(name, Files.SEPARATOR + WalUtils.WAL_NAME_BASE)
+                        || Utf8s.containsAscii(name, Files.SEPARATOR + WalUtils.SEQ_DIR));
+            }
+        };
+
+        assertMemoryLeak(countingFf, () -> {
+            final String dynRoot = temp.newFolder("dyn_bypass_root").getAbsolutePath();
+            final CairoConfiguration dynamicConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public String getDbRoot() {
+                    return dynRoot;
+                }
+
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return countingFf;
+                }
+
+                @Override
+                public int getWalMaxSegmentFileDescriptorsCache() {
+                    return bypass.get() ? 0 : 30;
+                }
+            };
+
+            try (CairoEngine dynEngine = new CairoEngine(dynamicConfig)) {
+                dynEngine.execute("CREATE TABLE dyn_tbl (ts TIMESTAMP, v LONG, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken token = dynEngine.verifyTableName("dyn_tbl");
+
+                // Commit 4 transactions into wal1/0 so we can reuse long-lived readers and writer across role flips.
+                try (WalWriter wal = dynEngine.getWalWriter(token)) {
+                    for (int i = 0; i < 4; i++) {
+                        final TableWriter.Row row = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z") + i * 1_000_000L);
+                        row.putLong(1, i);
+                        row.putStr(2, "v" + i);
+                        row.append();
+                        wal.commit();
+                    }
+                }
+
+                // 1. Long-lived WalEventReader, WalReader, SequencerMetadata, TableTransactionLogV2, and TableSequencerAPI.
+                try (
+                        Path path = new Path();
+                        WalEventReader eventReader = new WalEventReader(dynamicConfig);
+                        WalReader walReader = new WalReader(dynamicConfig);
+                        SequencerMetadata seqMeta = new SequencerMetadata(dynamicConfig, true);
+                        TableTransactionLogV2 txLogV2 = new TableTransactionLogV2(dynamicConfig, 2, DefaultWalDirectoryPolicy.INSTANCE)
+                ) {
+                    // Phase A: bypass == false (PRIMARY mode) -> all opens use openRO (cached).
+                    bypass.set(false);
+                    Assert.assertFalse(dynamicConfig.getBypassWalFdCache());
+                    cachedOpens.set(0);
+                    noCacheOpens.set(0);
+
+                    path.of(dynamicConfig.getDbRoot()).concat(token).concat("wal1").concat("0");
+                    final WalEventCursor c1 = eventReader.of(path, 0);
+                    Assert.assertEquals(0, c1.getDataInfo().getStartRowID());
+                    eventReader.close();
+
+                    walReader.of(token, "wal1", 0, 4);
+                    final WalDataCursor dc1 = walReader.getDataCursor();
+                    Assert.assertTrue(dc1.hasNext());
+                    walReader.close();
+
+                    path.of(dynamicConfig.getDbRoot()).concat(token).concat(WalUtils.SEQ_DIR);
+                    seqMeta.openTableSequencerMetadata(path, path.size(), token);
+                    seqMeta.close();
+
+                    // Exercise TableSequencerAPI.readCertifiedLastTxn (requires sequencer to be closed in pool).
+                    dynEngine.getTableSequencerAPI().releaseInactive();
+                    final ObjHashSet<TableToken> bucket = new ObjHashSet<>();
+                    dynEngine.getTableSequencerAPI().forAllWalTables(bucket, false, (id, tt, lastTxn) -> {
+                    });
+
+                    Assert.assertTrue("PRIMARY phase must open via openRO", cachedOpens.get() > 0);
+                    Assert.assertEquals("PRIMARY phase must not use openRONoCache", 0, noCacheOpens.get());
+
+                    // Phase B: flip to bypass == true (hot-demoted REPLICA) on the SAME live objects.
+                    bypass.set(true);
+                    Assert.assertTrue(dynamicConfig.getBypassWalFdCache());
+                    cachedOpens.set(0);
+                    noCacheOpens.set(0);
+
+                    path.of(dynamicConfig.getDbRoot()).concat(token).concat("wal1").concat("0");
+                    final WalEventCursor c2 = eventReader.of(path, 0);
+                    Assert.assertEquals(0, c2.getDataInfo().getStartRowID());
+                    eventReader.close();
+
+                    walReader.of(token, "wal1", 0, 4);
+                    final WalDataCursor dc2 = walReader.getDataCursor();
+                    Assert.assertTrue(dc2.hasNext());
+                    walReader.close();
+
+                    path.of(dynamicConfig.getDbRoot()).concat(token).concat(WalUtils.SEQ_DIR);
+                    seqMeta.openTableSequencerMetadata(path, path.size(), token);
+                    seqMeta.close();
+
+                    dynEngine.getTableSequencerAPI().releaseInactive();
+                    bucket.clear();
+                    dynEngine.getTableSequencerAPI().forAllWalTables(bucket, false, (id, tt, lastTxn) -> {
+                    });
+                    Assert.assertEquals("REPLICA readers must not use openRO", 0, cachedOpens.get());
+                    Assert.assertTrue("REPLICA readers must open via openRONoCache", noCacheOpens.get() > 0);
+
+                    // Exercise TableTransactionLogV2 cursor across multiple parts (part size == 2, 4 txns -> 2 parts).
+                    path.of(dynamicConfig.getDbRoot()).concat("dyn_tbl_v2_log").concat(WalUtils.SEQ_DIR);
+                    Assert.assertEquals(0, countingFf.mkdirs(path.slash(), dynamicConfig.getMkDirMode()));
+                    path.trimTo(path.size() - 1);
+                    txLogV2.create(path, 0);
+                    txLogV2.open(path);
+                    for (int i = 0; i < 4; i++) {
+                        txLogV2.addEntry(0, 1, 0, i, 1000L + i, -1, -1, -1);
+                    }
+                    cachedOpens.set(0);
+                    noCacheOpens.set(0);
+                    try (TransactionLogCursor v2Cursor = txLogV2.getCursor(0, path)) {
+                        int count = 0;
+                        while (v2Cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(4, count);
+                    }
+                    Assert.assertEquals("REPLICA V2 log cursor must not use openRO", 0, cachedOpens.get());
+                    Assert.assertTrue("REPLICA V2 log cursor must open header and parts via openRONoCache", noCacheOpens.get() >= 3);
+
+                    // Phase C: apply WAL on a pooled TableWriter created while PRIMARY (bypass=false), then
+                    // flipped to REPLICA (bypass=true), then promoted back to PRIMARY (bypass=false).
+                    bypass.set(false);
+                    try (ApplyWal2TableJob applyJob = new ApplyWal2TableJob(dynEngine, 0)) {
+                        // First apply while PRIMARY creates and pools the TableWriter with bypass == false.
+                        cachedOpens.set(0);
+                        noCacheOpens.set(0);
+                        applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
+                        Assert.assertEquals(4, dynEngine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                        Assert.assertTrue("PRIMARY apply must open WAL files via openRO", cachedOpens.get() > 0);
+                        Assert.assertEquals("PRIMARY apply must not bypass FdCache", 0, noCacheOpens.get());
+
+                        // Flip to REPLICA (hot demote) and apply new txns using the SAME pooled TableWriter.
+                        bypass.set(true);
+                        try (WalWriter wal = dynEngine.getWalWriter(token)) {
+                            final TableWriter.Row row = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:00:08.000000Z"));
+                            row.putLong(1, 88);
+                            row.putStr(2, "demoted");
+                            row.append();
+                            wal.commit();
+                        }
+                        cachedOpens.set(0);
+                        noCacheOpens.set(0);
+                        applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
+                        Assert.assertEquals(5, dynEngine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                        Assert.assertEquals("demoted writer must not open WAL files via FdCache", 0, cachedOpens.get());
+                        Assert.assertTrue("demoted writer must open WAL files via openRONoCache", noCacheOpens.get() > 0);
+                        synchronized (openWalColumnFds) {
+                            Assert.assertEquals(0, openWalColumnFds.size());
+                        }
+
+                        // Flip back to PRIMARY (hot promote): same pooled writer resumes cached opens.
+                        bypass.set(false);
+                        try (WalWriter wal = dynEngine.getWalWriter(token)) {
+                            final TableWriter.Row row = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:00:10.000000Z"));
+                            row.putLong(1, 99);
+                            row.putStr(2, "promoted");
+                            row.append();
+                            wal.commit();
+                        }
+                        cachedOpens.set(0);
+                        noCacheOpens.set(0);
+                        applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
+                        Assert.assertEquals(6, dynEngine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                        Assert.assertTrue("re-promoted writer must resume cached opens", cachedOpens.get() > 0);
+                        Assert.assertEquals("re-promoted writer must not bypass FdCache", 0, noCacheOpens.get());
+                    }
+
+                    // Phase D: dynamic mid-cache flush in TableWriterSegmentFileCache.mmapSegments().
+                    // Populate walFdCache while bypass == false, flip bypass to true while cached FDs are
+                    // live, and verify the next mmapSegments call flushes them and uses openRONoCache.
+                    bypass.set(false);
+                    final long baseApplied = dynEngine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn();
+                    try (WalWriter wal = dynEngine.getWalWriter(token)) {
+                        for (int i = 0; i < 2; i++) {
+                            final TableWriter.Row row = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:01:00.000000Z") + i * 1_000_000L);
+                            row.putLong(1, 200 + i);
+                            row.putStr(2, "mid_cache_" + i);
+                            row.append();
+                            wal.commit();
+                        }
+                    }
+                    setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+                    try (
+                            TableWriter writer = dynEngine.getWriter(token, "mid-cache-flip");
+                            TransactionLogCursor cursor = dynEngine.getTableSequencerAPI().getCursor(token, baseApplied)
+                    ) {
+                        writer.readWalTxnDetails(cursor);
+                        final long txn1 = baseApplied + 1;
+                        final long txn2 = baseApplied + 2;
+                        final int walId = writer.getWalTnxDetails().getWalId(txn1);
+                        final int segId = writer.getWalTnxDetails().getSegmentId(txn1);
+                        final TableWriterPressureControlImpl pc = new TableWriterPressureControlImpl(dynamicConfig);
+
+                        // Apply txn1 with bypass == false: segment FDs remain cached because txn2 shares the segment.
+                        path.of(dynamicConfig.getDbRoot()).concat(token).slash().putAscii(WalUtils.WAL_NAME_BASE).put(walId).slash().put(segId);
+                        writer.commitWalInsertTransactions(path, txn1, pc, 0);
+                        synchronized (openWalColumnFds) {
+                            Assert.assertTrue("segment FDs must be cached in walFdCache before bypass flip", openWalColumnFds.size() > 0);
+                        }
+
+                        // Flip bypass to true while walFdCache is non-empty.
+                        bypass.set(true);
+                        cachedOpens.set(0);
+                        noCacheOpens.set(0);
+                        path.of(dynamicConfig.getDbRoot()).concat(token).slash().putAscii(WalUtils.WAL_NAME_BASE).put(walId).slash().put(segId);
+                        writer.commitWalInsertTransactions(path, txn2, pc, 0);
+                        Assert.assertEquals("mid-cache bypass flip must not reuse cached FDs via openRO", 0, cachedOpens.get());
+                        Assert.assertTrue("mid-cache bypass flip must reopen via openRONoCache", noCacheOpens.get() > 0);
+                        synchronized (openWalColumnFds) {
+                            Assert.assertEquals("mid-cache bypass flip must flush all cached FDs", 0, openWalColumnFds.size());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testEmptyReplaceRangeEvictsCachedSegmentFds() throws Exception {
+        final String seg10 = "wal1" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+        final String seg20 = "wal2" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+        final LongHashSet openSeg10Fds = new LongHashSet();
+        final AtomicInteger seg10OpenWhenSeg20Opens = new AtomicInteger(-1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                synchronized (openSeg10Fds) {
+                    openSeg10Fds.remove(fd);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd != -1 && isColumnDataFile(name)) {
+                    if (Utf8s.containsAscii(name, seg10)) {
+                        synchronized (openSeg10Fds) {
+                            openSeg10Fds.add(fd);
+                        }
+                    } else if (Utf8s.containsAscii(name, seg20)) {
+                        synchronized (openSeg10Fds) {
+                            seg10OpenWhenSeg20Opens.compareAndSet(-1, openSeg10Fds.size());
+                        }
+                    }
+                }
+                return fd;
+            }
+        };
+
+        setProperty(PropertyKey.CAIRO_WAL_MAX_SEGMENT_FILE_DESCRIPTORS_CACHE, 30);
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+
+            try (WalWriter wal1 = engine.getWalWriter(token); WalWriter wal2 = engine.getWalWriter(token)) {
+                // Txn 1 (DATA in wal1/0): caches wal1/0 FDs because Txn 2 is also in wal1/0.
+                appendLongRow(wal1, "2024-01-01T01:00:00.000000Z", 1);
+                appendLongRow(wal1, "2024-01-01T02:00:00.000000Z", 2);
+                wal1.commit();
+
+                // Txn 2 (EMPTY REPLACE_RANGE in wal1/0, rowLo == rowHi): deletes [02:00, 03:00).
+                // It is the last usage of wal1/0, so processWalCommitDedupReplace must evict wal1/0.
+                wal1.commitWithParams(
+                        MicrosTimestampDriver.floor("2024-01-01T02:00:00.000000Z"),
+                        MicrosTimestampDriver.floor("2024-01-01T03:00:00.000000Z"),
+                        WAL_DEDUP_MODE_REPLACE_RANGE
+                );
+
+                // Txn 3 in wal2/0: opens in the same apply batch, observing whether wal1/0 was evicted.
+                appendLongRow(wal2, "2024-01-01T03:00:00.000000Z", 3);
+                wal2.commit();
+            }
+
+            drainWalQueue();
+
+            Assert.assertEquals("empty REPLACE_RANGE must evict wal1/0 FDs before wal2/0 opens", 0, seg10OpenWhenSeg20Opens.get());
+            synchronized (openSeg10Fds) {
+                Assert.assertEquals(0, openSeg10Fds.size());
+            }
+            assertQuery("SELECT * FROM t ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2024-01-01T01:00:00.000000Z\t1
+                            2024-01-01T03:00:00.000000Z\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testFailedBlockApplyDoesNotCacheOrLeakFds() throws Exception {
+        final String seg10 = "wal1" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+        final String seg20 = "wal2" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+        final AtomicLong seg20VarcharDataFd = new AtomicLong(-1);
+        final AtomicInteger faults = new AtomicInteger();
+        final LongHashSet openWalFds = new LongHashSet();
+
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                synchronized (openWalFds) {
+                    openWalFds.remove(fd);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                // Fail during eager map inside processWalCommitBlock (after mmapWalColumns succeeded),
+                // while BOTH seg10 and seg20 have isLastSegmentUse == false. closeWalFiles(..., false)
+                // must close every FD directly instead of caching seg10 or caching -1 for seg20.
+                if (fd != -1 && fd == seg20VarcharDataFd.get() && faults.compareAndSet(0, 1)) {
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd != -1 && (Utf8s.containsAscii(name, seg10) || Utf8s.containsAscii(name, seg20)) && isColumnDataFile(name)) {
+                    synchronized (openWalFds) {
+                        openWalFds.add(fd);
+                    }
+                    if (Utf8s.containsAscii(name, seg20) && Utf8s.endsWithAscii(name, "v.d")) {
+                        seg20VarcharDataFd.set(fd);
+                    }
+                }
+                return fd;
+            }
+        };
+
+        setProperty(PropertyKey.CAIRO_WAL_MAX_SEGMENT_FILE_DESCRIPTORS_CACHE, 30);
+        setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, "true");
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+
+            try (WalWriter wal1 = engine.getWalWriter(token); WalWriter wal2 = engine.getWalWriter(token)) {
+                // Txns 1..2 form a 2-segment block across wal1/0 and wal2/0.
+                appendVarcharRow(wal1, "2024-01-01T01:00:00.000000Z", "long-varchar-payload-alpha-1234567890");
+                wal1.commit();
+                appendVarcharRow(wal2, "2024-01-01T02:00:00.000000Z", "long-varchar-payload-beta-1234567890");
+                wal2.commit();
+                // Trailing REPLACE_RANGE commits on BOTH wal1/0 and wal2/0 keep isLastSegmentUse == false
+                // for both segments in the first block.
+                appendVarcharRow(wal1, "2024-01-01T03:00:00.000000Z", "long-varchar-payload-gamma-1234567890");
+                wal1.commitWithParams(
+                        MicrosTimestampDriver.floor("2024-01-01T03:00:00.000000Z"),
+                        MicrosTimestampDriver.floor("2024-01-01T04:00:00.000000Z"),
+                        WAL_DEDUP_MODE_REPLACE_RANGE
+                );
+                appendVarcharRow(wal2, "2024-01-01T04:00:00.000000Z", "long-varchar-payload-delta-1234567890");
+                wal2.commitWithParams(
+                        MicrosTimestampDriver.floor("2024-01-01T04:00:00.000000Z"),
+                        MicrosTimestampDriver.floor("2024-01-01T05:00:00.000000Z"),
+                        WAL_DEDUP_MODE_REPLACE_RANGE
+                );
+            }
+
+            // Drive processWalCommitBlock directly on TableWriter (bypassing ApplyWal2TableJob's outer
+            // finally) so closeWalFiles(..., false) is tested with direct teeth.
+            try (
+                    TableWriter writer = getWriter(token);
+                    TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(token, 0);
+                    Path walPath = new Path()
+            ) {
+                writer.readWalTxnDetails(cursor);
+                Assert.assertFalse(writer.getWalTnxDetails().isLastSegmentUsage(1));
+                Assert.assertFalse(writer.getWalTnxDetails().isLastSegmentUsage(2));
+                walPath.of(configuration.getDbRoot()).concat(token).concat("wal1").concat("0");
+                try {
+                    writer.commitWalInsertTransactions(walPath, 1, new TableWriterPressureControlImpl(configuration), 0);
+                    Assert.fail("expected block apply mmap failure");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "commit failed");
+                }
+                Assert.assertEquals("injected mmap failure must fire once", 1, faults.get());
+                synchronized (openWalFds) {
+                    Assert.assertEquals("failed block apply must close all FDs without caching", 0, openWalFds.size());
+                }
+            }
+
+            // Retry through normal WAL apply once the fault is spent.
+            drainWalQueue();
+            Assert.assertFalse("table must not suspend after retry", engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT * FROM t ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2024-01-01T01:00:00.000000Z\tlong-varchar-payload-alpha-1234567890
+                            2024-01-01T02:00:00.000000Z\tlong-varchar-payload-beta-1234567890
+                            2024-01-01T03:00:00.000000Z\tlong-varchar-payload-gamma-1234567890
+                            2024-01-01T04:00:00.000000Z\tlong-varchar-payload-delta-1234567890
+                            """);
+        });
+    }
+
+    @Test
+    public void testMetadataSwapFlushesWalFdCache() throws Exception {
+        final String seg10 = "wal1" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+        final LongHashSet openSeg10Fds = new LongHashSet();
+        final FilesFacade ff = trackingColumnFds(seg10, openSeg10Fds);
+
+        setProperty(PropertyKey.CAIRO_WAL_MAX_SEGMENT_FILE_DESCRIPTORS_CACHE, 30);
+        setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+
+        assertMemoryLeak(ff, () -> {
+            // 1. Direct teeth on TableWriter.rewriteAndSwapMetadata(): apply txn 1 while txn 2 remains
+            // pending in wal1/0 so wal1/0 FDs are live in walFdCache, then perform a metadata swap
+            // and verify walFdCache flushes immediately before any subsequent apply.
+            execute("CREATE TABLE t_direct (ts TIMESTAMP, a LONG, b INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken directToken = engine.verifyTableName("t_direct");
+
+            try (WalWriter wal = engine.getWalWriter(directToken)) {
+                final TableWriter.Row r1 = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T01:00:00.000000Z"));
+                r1.putLong(1, 10);
+                r1.putInt(2, 100);
+                r1.append();
+                wal.commit();
+
+                final TableWriter.Row r2 = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T02:00:00.000000Z"));
+                r2.putLong(1, 20);
+                r2.putInt(2, 200);
+                r2.append();
+                wal.commit();
+            }
+
+            try (
+                    TableWriter writer = getWriter(directToken);
+                    TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(directToken, 0);
+                    Path walPath = new Path()
+            ) {
+                writer.readWalTxnDetails(cursor);
+                Assert.assertFalse(writer.getWalTnxDetails().isLastSegmentUsage(1));
+                walPath.of(configuration.getDbRoot()).concat(directToken).concat("wal1").concat("0");
+                writer.commitWalInsertTransactions(walPath, 1, new TableWriterPressureControlImpl(configuration), 0);
+                synchronized (openSeg10Fds) {
+                    Assert.assertTrue("wal1/0 FDs must be cached before metadata swap", openSeg10Fds.size() > 0);
+                }
+
+                writer.addColumn("c", ColumnType.VARCHAR, AllowAllSecurityContext.INSTANCE);
+                synchronized (openSeg10Fds) {
+                    Assert.assertEquals("rewriteAndSwapMetadata() must flush cached wal1/0 FDs", 0, openSeg10Fds.size());
+                }
+            }
+
+            // 2. End-to-end WAL DDL sequence (ADD COLUMN, DROP COLUMN, ADD COLUMN) across WAL commits.
+            execute("CREATE TABLE t_ddl (ts TIMESTAMP, a LONG, b INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken ddlToken = engine.verifyTableName("t_ddl");
+            try (WalWriter wal = engine.getWalWriter(ddlToken)) {
+                final TableWriter.Row r1 = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T01:00:00.000000Z"));
+                r1.putLong(1, 10);
+                r1.putInt(2, 100);
+                r1.append();
+                wal.commit();
+
+                final TableWriter.Row r2 = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T02:00:00.000000Z"));
+                r2.putLong(1, 20);
+                r2.putInt(2, 200);
+                r2.append();
+                wal.commit();
+            }
+
+            execute("ALTER TABLE t_ddl ADD COLUMN c VARCHAR");
+            execute("ALTER TABLE t_ddl DROP COLUMN b");
+            execute("ALTER TABLE t_ddl ADD COLUMN d LONG");
+            try (WalWriter wal = engine.getWalWriter(ddlToken)) {
+                final TableWriter.Row r3 = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T03:00:00.000000Z"));
+                r3.putLong(1, 30);
+                r3.putVarchar(3, new Utf8String("after-ddl-long-varchar-value"));
+                r3.putLong(4, 3000);
+                r3.append();
+                wal.commit();
+            }
+            drainWalQueue();
+            Assert.assertFalse("table must not suspend across schema change", engine.getTableSequencerAPI().isSuspended(ddlToken));
+            synchronized (openSeg10Fds) {
+                Assert.assertEquals("zero wal1/0 FDs may remain open after schema change", 0, openSeg10Fds.size());
+            }
+            assertQuery("SELECT ts, a, c, d FROM t_ddl ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\ta\tc\td
+                            2024-01-01T01:00:00.000000Z\t10\t\tnull
+                            2024-01-01T02:00:00.000000Z\t20\t\tnull
+                            2024-01-01T03:00:00.000000Z\t30\tafter-ddl-long-varchar-value\t3000
+                            """);
+        });
+    }
+
+    @Test
+    public void testSeededSegmentCacheStateMachine() throws Exception {
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final AtomicBoolean bypass = new AtomicBoolean(false);
+        final LongHashSet openWalColumnFds = new LongHashSet();
+        final FilesFacade trackingFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                synchronized (openWalColumnFds) {
+                    openWalColumnFds.remove(fd);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd != -1 && Utf8s.containsAscii(name, "sm_tbl") && isColumnDataFile(name)) {
+                    synchronized (openWalColumnFds) {
+                        openWalColumnFds.add(fd);
+                    }
+                }
+                return fd;
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                final long fd = super.openRONoCache(name);
+                if (fd != -1 && Utf8s.containsAscii(name, "sm_tbl") && isColumnDataFile(name)) {
+                    synchronized (openWalColumnFds) {
+                        openWalColumnFds.add(fd);
+                    }
+                }
+                return fd;
+            }
+        };
+
+        assertMemoryLeak(trackingFf, () -> {
+            final String smRoot = temp.newFolder("sm_root").getAbsolutePath();
+            final CairoConfiguration dynamicConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public String getDbRoot() {
+                    return smRoot;
+                }
+
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return trackingFf;
+                }
+
+                @Override
+                public int getWalMaxSegmentFileDescriptorsCache() {
+                    return bypass.get() ? 0 : 4;
+                }
+            };
+
+            try (
+                    CairoEngine dynEngine = new CairoEngine(dynamicConfig);
+                    ApplyWal2TableJob applyJob = new ApplyWal2TableJob(dynEngine, 0);
+                    WalPurgeJob purgeJob = new WalPurgeJob(dynEngine)
+            ) {
+                dynEngine.execute("CREATE TABLE sm_tbl (ts TIMESTAMP, sym SYMBOL, v LONG, vc VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken token = dynEngine.verifyTableName("sm_tbl");
+
+                final long baseTs = MicrosTimestampDriver.floor("2024-06-01T00:00:00.000000Z");
+                final long hourMicros = 3_600_000_000L;
+                final List<OracleRow> oracle = new ArrayList<>();
+                final String[] syms = {"s0", "s1", "s2", "s3", "s4", "s5"};
+
+                try (
+                        WalWriter wal1 = dynEngine.getWalWriter(token);
+                        WalWriter wal2 = dynEngine.getWalWriter(token)
+                ) {
+                    for (int step = 0; step < 60; step++) {
+                        final WalWriter wal = rnd.nextBoolean() ? wal1 : wal2;
+                        final int op = rnd.nextInt(10);
+                        if (op < 4) {
+                            // Plain DATA commit (1..3 rows, sometimes out-of-order).
+                            final int rows = 1 + rnd.nextInt(3);
+                            for (int r = 0; r < rows; r++) {
+                                final long ts = baseTs + rnd.nextInt(12) * hourMicros + rnd.nextInt(1000) * 1000L;
+                                final String sym = syms[rnd.nextInt(syms.length)];
+                                final long v = step * 10L + r;
+                                final String vc = (rnd.nextBoolean() ? "short" : "long-varchar-payload-") + step + "_" + r;
+                                appendSmRow(wal, ts, sym, v, vc);
+                                oracle.add(new OracleRow(ts, sym, v, vc));
+                            }
+                            wal.commit();
+                        } else if (op < 7) {
+                            // Non-empty REPLACE_RANGE covering 1..3 hours (triggers trySkipWalTransactions on prior txns).
+                            final int hLo = rnd.nextInt(10);
+                            final int hHi = hLo + 1 + rnd.nextInt(3);
+                            final long lo = baseTs + hLo * hourMicros;
+                            final long hi = baseTs + hHi * hourMicros;
+                            oracle.removeIf(row -> row.ts >= lo && row.ts < hi);
+                            final int rows = 1 + rnd.nextInt(2);
+                            for (int r = 0; r < rows; r++) {
+                                final long ts = lo + r * 60_000_000L;
+                                final String sym = syms[rnd.nextInt(syms.length)];
+                                final long v = 1000L + step * 10L + r;
+                                final String vc = "rep-" + step + "-" + r + "-payload-0123456789";
+                                appendSmRow(wal, ts, sym, v, vc);
+                                oracle.add(new OracleRow(ts, sym, v, vc));
+                            }
+                            wal.commitWithParams(lo, hi, WAL_DEDUP_MODE_REPLACE_RANGE);
+                        } else if (op == 7) {
+                            // Empty REPLACE_RANGE (rowLo == rowHi).
+                            final int hLo = rnd.nextInt(10);
+                            final long lo = baseTs + hLo * hourMicros;
+                            final long hi = lo + hourMicros;
+                            oracle.removeIf(row -> row.ts >= lo && row.ts < hi);
+                            wal.commitWithParams(lo, hi, WAL_DEDUP_MODE_REPLACE_RANGE);
+                        } else if (op == 8) {
+                            // TRUNCATE in same segment.
+                            wal.truncateSoft();
+                            oracle.clear();
+                        } else {
+                            // Roll segment to force frequent segment transitions + purge eligibility.
+                            wal.rollSegment();
+                        }
+
+                        if (rnd.nextInt(4) == 0) {
+                            bypass.set(!bypass.get());
+                        }
+
+                        if (rnd.nextInt(3) == 0 || step == 59) {
+                            applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
+                            Assert.assertFalse("table must never suspend at step " + step, dynEngine.getTableSequencerAPI().isSuspended(token));
+                            synchronized (openWalColumnFds) {
+                                Assert.assertEquals("zero WAL column FDs may remain open after apply pass at step " + step, 0, openWalColumnFds.size());
+                            }
+                            purgeJob.run(Job.RUNNING_STATUS);
+                        }
+                    }
+                }
+
+                applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
+                purgeJob.run(Job.RUNNING_STATUS);
+                Assert.assertFalse(dynEngine.getTableSequencerAPI().isSuspended(token));
+                synchronized (openWalColumnFds) {
+                    Assert.assertEquals(0, openWalColumnFds.size());
+                }
+
+                oracle.sort(Comparator.comparingLong((OracleRow r) -> r.ts).thenComparingLong(r -> r.v));
+                final StringBuilder expected = new StringBuilder("ts\tsym\tv\tvc\n");
+                for (OracleRow row : oracle) {
+                    expected.append(MicrosTimestampDriver.INSTANCE.toUSecString(row.ts))
+                            .append('\t').append(row.sym)
+                            .append('\t').append(row.v)
+                            .append('\t').append(row.vc)
+                            .append('\n');
+                }
+                final SqlExecutionContext dynCtx = TestUtils.createSqlExecutionCtx(dynEngine);
+                final String actual = TestUtils.printSqlToString(
+                        dynEngine,
+                        dynCtx,
+                        "SELECT ts, sym, v, vc FROM sm_tbl ORDER BY ts, v",
+                        sink
+                );
+                TestUtils.assertEquals(expected.toString(), actual);
+            }
+        });
+    }
+
+    @Test
+    public void testTrySkipWalTransactionsEvictsCachedSegmentFdsNoSymbolRemap() throws Exception {
+        assertTrySkipWalTransactionsEvictsCachedSegmentFds(false);
+    }
+
+    @Test
+    public void testTrySkipWalTransactionsEvictsCachedSegmentFdsWithSymbolRemap() throws Exception {
+        assertTrySkipWalTransactionsEvictsCachedSegmentFds(true);
+    }
+
+    private static void appendLongRow(WalWriter writer, String ts, long value) throws Exception {
+        final TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor(ts));
+        row.putLong(1, value);
+        row.append();
+    }
+
+    private static void appendSmRow(WalWriter writer, long ts, String sym, long v, String vc) {
+        final TableWriter.Row row = writer.newRow(ts);
+        row.putSym(1, sym);
+        row.putLong(2, v);
+        row.putVarchar(3, new Utf8String(vc));
+        row.append();
+    }
+
+    private static void appendVarcharRow(WalWriter writer, String ts, String value) throws Exception {
+        final TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor(ts));
+        row.putVarchar(1, new Utf8String(value));
+        row.append();
+    }
+
+    private static boolean isColumnDataFile(LPSZ name) {
+        return Utf8s.containsAscii(name, Files.SEPARATOR + WalUtils.WAL_NAME_BASE)
+                && (Utf8s.endsWithAscii(name, ".d") || Utf8s.endsWithAscii(name, ".i"));
+    }
+
+    private static FilesFacade trackingColumnFds(String segmentDir, LongHashSet openFds) {
+        return new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                synchronized (openFds) {
+                    openFds.remove(fd);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd != -1 && Utf8s.containsAscii(name, segmentDir) && isColumnDataFile(name)) {
+                    synchronized (openFds) {
+                        openFds.add(fd);
+                    }
+                }
+                return fd;
+            }
+        };
+    }
+
+    /**
+     * Reproduces questdb-enterprise#1933 Case 1 (no symbol remap -> AssertionError at processO3Block)
+     * and Case 2 (symbol remap -> SIGBUS at remapWalSymbols):
+     * 1. TableWriter applies Txn 1 (DATA in wal1/0) while Txn 2 (DATA in wal1/0) remains pending,
+     *    caching wal1/0's FDs in walFdCache.
+     * 2. TableWriter.trySkipWalTransactions() skips Txn 2 because Txn 3 (REPLACE_RANGE in wal2/0)
+     *    replaces Txn 2's timestamp range. Txn 2 is the last usage of wal1/0.
+     * 3. Without the fix, walFdCache retains wal1/0's FDs. When WalPurgeJob deletes wal1/0 and a
+     *    subsequent commit recreates wal1/0 on disk, apply reuses the unlinked short inode.
+     * This test verifies that trySkipWalTransactions() closes wal1/0's FDs immediately on skip
+     * (before wal2/0 opens) and that purging wal1/0 and committing Txn 4 succeeds with exact data.
+     */
+    private void assertTrySkipWalTransactionsEvictsCachedSegmentFds(boolean withSymbol) throws Exception {
+        final String seg10 = "wal1" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+        final String seg20 = "wal2" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+        final LongHashSet openSeg10Fds = new LongHashSet();
+        final AtomicInteger seg10OpenWhenSeg20Opens = new AtomicInteger(-1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                synchronized (openSeg10Fds) {
+                    openSeg10Fds.remove(fd);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd != -1 && isColumnDataFile(name)) {
+                    if (Utf8s.containsAscii(name, seg10)) {
+                        synchronized (openSeg10Fds) {
+                            openSeg10Fds.add(fd);
+                        }
+                    } else if (Utf8s.containsAscii(name, seg20)) {
+                        synchronized (openSeg10Fds) {
+                            seg10OpenWhenSeg20Opens.compareAndSet(-1, openSeg10Fds.size());
+                        }
+                    }
+                }
+                return fd;
+            }
+        };
+
+        setProperty(PropertyKey.CAIRO_WAL_MAX_SEGMENT_FILE_DESCRIPTORS_CACHE, 30);
+        setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+        assertMemoryLeak(ff, () -> {
+            if (withSymbol) {
+                execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            } else {
+                execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            }
+            final TableToken token = engine.verifyTableName("t");
+
+            try (WalWriter wal1 = engine.getWalWriter(token); WalWriter wal2 = engine.getWalWriter(token)) {
+                // Txn 1 (DATA, wal1/0, 01:00): applies first and caches wal1/0 FDs because Txn 2 is in wal1/0.
+                final TableWriter.Row r1 = wal1.newRow(MicrosTimestampDriver.floor("2024-01-01T01:00:00.000000Z"));
+                if (withSymbol) {
+                    r1.putSym(1, "a");
+                    r1.putLong(2, 1);
+                } else {
+                    r1.putLong(1, 1);
+                }
+                r1.append();
+                wal1.commit();
+
+                // Txn 2 (DATA, wal1/0, 02:00): last usage of wal1/0; will be skipped by Txn 3's REPLACE_RANGE.
+                final TableWriter.Row r2 = wal1.newRow(MicrosTimestampDriver.floor("2024-01-01T02:00:00.000000Z"));
+                if (withSymbol) {
+                    r2.putSym(1, "b");
+                    r2.putLong(2, 2);
+                } else {
+                    r2.putLong(1, 2);
+                }
+                r2.append();
+                wal1.commit();
+
+                // Txn 3 (REPLACE_RANGE, wal2/0, replacing [02:00, 03:00)): skips Txn 2 in trySkipWalTransactions.
+                final TableWriter.Row r3 = wal2.newRow(MicrosTimestampDriver.floor("2024-01-01T02:30:00.000000Z"));
+                if (withSymbol) {
+                    r3.putSym(1, "c");
+                    r3.putLong(2, 3);
+                } else {
+                    r3.putLong(1, 3);
+                }
+                r3.append();
+                wal2.commitWithParams(
+                        MicrosTimestampDriver.floor("2024-01-01T02:00:00.000000Z"),
+                        MicrosTimestampDriver.floor("2024-01-01T03:00:00.000000Z"),
+                        WAL_DEDUP_MODE_REPLACE_RANGE
+                );
+            }
+
+            // Apply Txns 1..3 in one batch.
+            drainWalQueue();
+
+            // Key invariant: trySkipWalTransactions evicted wal1/0's cached FDs immediately on skipping Txn 2,
+            // BEFORE Txn 3 even opened wal2/0.
+            Assert.assertEquals(
+                    "trySkipWalTransactions must evict wal1/0 FDs before wal2/0 opens",
+                    0,
+                    seg10OpenWhenSeg20Opens.get()
+            );
+            synchronized (openSeg10Fds) {
+                Assert.assertEquals(0, openSeg10Fds.size());
+            }
+
+            // Purge wal1/0 on disk (simulating WalPurgeJob), then commit more rows and apply cleanly.
+            try (WalPurgeJob purgeJob = new WalPurgeJob(engine)) {
+                purgeJob.run(Job.RUNNING_STATUS);
+            }
+
+            try (WalWriter wal1 = engine.getWalWriter(token)) {
+                final TableWriter.Row r4 = wal1.newRow(MicrosTimestampDriver.floor("2024-01-01T04:00:00.000000Z"));
+                if (withSymbol) {
+                    r4.putSym(1, "d");
+                    r4.putLong(2, 4);
+                } else {
+                    r4.putLong(1, 4);
+                }
+                r4.append();
+                wal1.commit();
+            }
+            drainWalQueue();
+            Assert.assertFalse("table must not suspend", engine.getTableSequencerAPI().isSuspended(token));
+
+            if (withSymbol) {
+                assertQuery("SELECT * FROM t ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tv
+                                2024-01-01T01:00:00.000000Z\ta\t1
+                                2024-01-01T02:30:00.000000Z\tc\t3
+                                2024-01-01T04:00:00.000000Z\td\t4
+                                """);
+            } else {
+                assertQuery("SELECT * FROM t ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tv
+                                2024-01-01T01:00:00.000000Z\t1
+                                2024-01-01T02:30:00.000000Z\t3
+                                2024-01-01T04:00:00.000000Z\t4
+                                """);
+            }
+        });
+    }
+
+    private record OracleRow(long ts, String sym, long v, String vc) {
+    }
+}

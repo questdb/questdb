@@ -55,9 +55,8 @@ public class WalEventReader implements Closeable {
 
     public WalEventReader(CairoConfiguration configuration) {
         this.ff = configuration.getFilesFacade();
-        boolean bypassFdCache = configuration.getBypassWalFdCache();
-        eventIndexMem = Vm.getCMRInstance(bypassFdCache);
-        eventMem = Vm.getCMRInstance(bypassFdCache);
+        eventIndexMem = Vm.getCMRInstance(configuration);
+        eventMem = Vm.getCMRInstance(configuration);
         eventCursor = new WalEventCursor(eventMem);
     }
 

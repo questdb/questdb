@@ -743,11 +743,17 @@ public final class Files {
     }
 
     public static boolean remove(LPSZ lpsz) {
-        return fdCache.remove(lpsz);
+        if (FS_CACHE_ENABLED) {
+            return fdCache.remove(lpsz);
+        }
+        return remove(lpsz.ptr());
     }
 
     public static int rename(LPSZ oldName, LPSZ newName) {
-        return fdCache.rename(oldName, newName);
+        if (FS_CACHE_ENABLED) {
+            return fdCache.rename(oldName, newName);
+        }
+        return rename(oldName.ptr(), newName.ptr());
     }
 
     /**
@@ -763,7 +769,10 @@ public final class Files {
      * Failure semantics and the destination-exists behaviour match {@link #rename(LPSZ, LPSZ)}.
      */
     public static int renameDurable(LPSZ oldName, LPSZ newName) {
-        return fdCache.renameDurable(oldName, newName);
+        if (FS_CACHE_ENABLED) {
+            return fdCache.renameDurable(oldName, newName);
+        }
+        return renameDurable0(oldName.ptr(), newName.ptr());
     }
 
     @TestOnly
@@ -857,6 +866,9 @@ public final class Files {
     public native static int unlink(long lpszSoftLink);
 
     public static int unlink(LPSZ softLink) {
+        if (FS_CACHE_ENABLED) {
+            return fdCache.unlink(softLink);
+        }
         return unlink(softLink.ptr());
     }
 
@@ -1006,11 +1018,16 @@ public final class Files {
             try {
                 do {
                     nameUtf8Ptr = findName(pFind);
-                    path.trimTo(len).concat(nameUtf8Ptr).$();
+                    final LPSZ lpsz = path.trimTo(len).concat(nameUtf8Ptr).$();
                     type = findType(pFind);
                     if (type == Files.DT_FILE) {
-                        if (!remove(path.ptr())) {
-                            if (haltOnFail || Files.isSecurityError(Os.errno())) {
+                        final boolean removed = remove(lpsz.ptr());
+                        final int errno = removed ? 0 : Os.errno();
+                        if (FS_CACHE_ENABLED) {
+                            fdCache.evictPath(lpsz);
+                        }
+                        if (!removed) {
+                            if (haltOnFail || Files.isSecurityError(errno)) {
                                 return -maxDepth - 1;
                             }
                         }
@@ -1058,7 +1075,7 @@ public final class Files {
     private native static boolean truncate(int fd, long size);
 
     private static int unlink0(Path path, int recursiveDepth) {
-        int unlinkRes = unlink(path.ptr());
+        int unlinkRes = unlink(path.$());
         if (unlinkRes != 0) {
             return -recursiveDepth - 1;
         } else {
