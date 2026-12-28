@@ -49,6 +49,7 @@ import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.model.RuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -342,7 +343,7 @@ public final class PhysicalScan extends PhysicalTableScan {
                 configurePushdown(frames, instantiator, context);
             }
             if (index != null) {
-                indexScan = index.build(scan.getOutput(), metadata, keys, instantiator, configuration, context);
+                indexScan = index.build(scan, metadata, keys, instantiator, configuration, context);
             }
             final TableScan tableScan = new TableScan(getReadPath(), metadata, frames, columnIndexes, columnSizeShifts, isBackward, indexScan, liveView, isUpdate,
                     isIntervalWaiting || keys != null && keys.waitsAtOpen(), isFrameSplitFixed());
@@ -417,14 +418,18 @@ public final class PhysicalScan extends PhysicalTableScan {
         /**
          * The index read over rows of {@code metadata}, which owns {@code keys} once built.
          */
-        IndexScan build(OutputSchema output, RecordMetadata metadata, @Nullable KeySubquery keys, FunctionInstantiator instantiator,
+        IndexScan build(ScanPlan scan, RecordMetadata metadata, @Nullable KeySubquery keys, FunctionInstantiator instantiator,
                         CairoConfiguration configuration, SqlExecutionContext context) throws SqlException {
+            final OutputSchema output = scan.getOutput();
             final ObjList<Function> functions = new ObjList<>(values.size());
             Function match = null;
             LimitBounds bounds = null;
             try {
                 for (int i = 0, n = values.size(); i < n; i++) {
                     functions.add(SymbolKeyExtractor.instantiateValue(values.getQuick(i), output, metadata, instantiator, context));
+                }
+                if (kind == IndexScan.KEYS_VALUES && functions.size() == 1 && values.getQuick(0) instanceof BindVariableExpression) {
+                    functions.setQuick(0, SymbolKeyExtractor.restrictKey(functions.getQuick(0), scan.getResidual(), scan.getIndexColumnId()));
                 }
                 if (pattern != null) {
                     match = newPattern(pattern, output, metadata, instantiator, configuration, context);

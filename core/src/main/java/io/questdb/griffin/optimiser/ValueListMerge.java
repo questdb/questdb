@@ -66,6 +66,8 @@ final class ValueListMerge implements OptimiserPass, PlanExpressionVisitor {
     private final IntList next = new IntList();
     private final PlanRewriter plans = this::mergeReads;
     private final BoundExpressionRewriter.CallRule rule = this::merge;
+    // Rebuilt conjuncts for a single n-ary AND chain, cleared immediately after replaceConjuncts().
+    private final ObjList<BoundExpression> rebuiltConjuncts = new ObjList<>();
     // The terms of the chains being merged, an inner chain above those around it. A term merged into another is null.
     private final ObjList<BoundExpression> terms = new ObjList<>();
     // The error of a binding, which a visit cannot throw.
@@ -88,6 +90,7 @@ final class ValueListMerge implements OptimiserPass, PlanExpressionVisitor {
         columns.clear();
         error = null;
         heads.clear();
+        rebuiltConjuncts.clear();
         next.clear();
         plan = null;
         terms.clear();
@@ -189,7 +192,7 @@ final class ValueListMerge implements OptimiserPass, PlanExpressionVisitor {
     }
 
     private void collectTerms(FunctionExpression chain, boolean isAnd) {
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0, n = chain.getArgumentCount(); i < n; i++) {
             if (chain.argumentAt(i) instanceof FunctionExpression call && (isAnd ? call.isAnd() : call.isOr())) {
                 collectTerms(call, isAnd);
             } else {
@@ -287,18 +290,37 @@ final class ValueListMerge implements OptimiserPass, PlanExpressionVisitor {
     private BoundExpression mergeChain(FunctionExpression chain, boolean isAnd, int base) throws SqlException {
         collectTerms(chain, isAnd);
         final int limit = terms.size();
+        boolean isChanged = false;
         for (int i = base; i < limit; i++) {
-            terms.setQuick(i, visitExpression(terms.getQuick(i)));
+            final BoundExpression original = terms.getQuick(i);
+            final BoundExpression visited = visitExpression(original);
+            terms.setQuick(i, visited);
+            isChanged |= visited != original;
         }
         if (linkTerms(base, isAnd)) {
             for (int i = 0, n = limit - base; i < n; i++) {
                 if (terms.getQuick(base + i) != null && next.getQuick(i) != NONE) {
                     terms.setQuick(base + i, newList(base, i, isAnd));
+                    isChanged = true;
                 }
             }
         }
+        if (isAnd) {
+            if (!isChanged) {
+                return chain;
+            }
+            rebuiltConjuncts.clear();
+            try {
+                for (int i = base; i < limit; i++) {
+                    rebuiltConjuncts.add(terms.getQuick(i));
+                }
+                return context.getRewriter().replaceConjuncts(chain, rebuiltConjuncts);
+            } finally {
+                rebuiltConjuncts.clear();
+            }
+        }
         termIndex = base;
-        return rebuild(chain, isAnd);
+        return rebuildDisjunction(chain);
     }
 
     private LogicalPlan mergeReads(LogicalPlan plan) throws SqlException {
@@ -333,17 +355,14 @@ final class ValueListMerge implements OptimiserPass, PlanExpressionVisitor {
     }
 
     /**
-     * The chain, in its tree shape, over the terms from {@link #termIndex} on, or null when none of them is left.
+     * The OR chain, in its tree shape, over the terms from {@link #termIndex} on, or null when none of them is left.
      */
-    private BoundExpression rebuild(BoundExpression chain, boolean isAnd) throws SqlException {
-        if (!(chain instanceof FunctionExpression call) || !(isAnd ? call.isAnd() : call.isOr())) {
+    private BoundExpression rebuildDisjunction(BoundExpression chain) {
+        if (!(chain instanceof FunctionExpression call) || !call.isOr()) {
             return terms.getQuick(termIndex++);
         }
-        final BoundExpression left = rebuild(call.argumentAt(0), isAnd);
-        final BoundExpression right = rebuild(call.argumentAt(1), isAnd);
-        if (isAnd) {
-            return context.getRewriter().replaceConjunction(call, left, right);
-        }
+        final BoundExpression left = rebuildDisjunction(call.argumentAt(0));
+        final BoundExpression right = rebuildDisjunction(call.argumentAt(1));
         if (left == null || right == null) {
             return left == null ? right : left;
         }

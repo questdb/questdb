@@ -314,7 +314,6 @@ artifacts = (
     f"questdb-{version}.jar",
     f"questdb-{version}-sources.jar",
     f"questdb-{version}-javadoc.jar",
-    f"questdb-{version}.zip",
 )
 with zipfile.ZipFile(bundle_path, "w") as bundle:
     for artifact in artifacts:
@@ -370,7 +369,6 @@ artifacts = {
     f"questdb-{version}.jar": jar,
     f"questdb-{version}-sources.jar": b"sources",
     f"questdb-{version}-javadoc.jar": b"javadocs",
-    f"questdb-{version}.zip": b"web-console",
 }
 with zipfile.ZipFile(bundle_path, "w") as bundle:
     for artifact, payload in artifacts.items():

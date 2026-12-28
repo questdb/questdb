@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.codegen.ScanFactoryGenerator;
+import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -168,13 +169,17 @@ public final class LatestOnSpec implements RoundsSpec {
             return new LatestByKeys(keyColumns, caps, null, null, false);
         }
         final ObjList<BoundExpression> values = BatchOperatorLowering.listedKeys(scan);
+        final boolean isExcluded = values == scan.getExcludedKeys();
         // the values are constants and bind variables, which own no native memory
         final ObjList<Function> functions = new ObjList<>(values.size());
         for (int i = 0, n = values.size(); i < n; i++) {
             functions.add(SymbolKeyExtractor.instantiateValue(values.getQuick(i), scan.getOutput(), input, scope.getFunctionInstantiator(),
                     scope.getExecutionContext()));
         }
-        return new LatestByKeys(keyColumns, null, functions, null, values == scan.getExcludedKeys());
+        if (!isExcluded && functions.size() == 1 && values.getQuick(0) instanceof BindVariableExpression) {
+            functions.setQuick(0, SymbolKeyExtractor.restrictKey(functions.getQuick(0), scan.getResidual(), scan.getIndexColumnId()));
+        }
+        return new LatestByKeys(keyColumns, null, functions, null, isExcluded);
     }
 
     private boolean readsKeySubquery() {

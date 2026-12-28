@@ -3832,7 +3832,7 @@ fn decode_window_shares_single_copy_for_uncompressed_varchar_slice_when_borrowin
             lo,
             hi,
         )?;
-        assert_eq!(decoded, rows);
+        assert_eq!(decoded, hi - lo);
         assert_eq!(bufs.column_bufs[0].aux_vec.len() / 16, hi - lo);
         assert!(!bufs.column_bufs[0].borrowed_varchar_bytes);
         assert!(!bufs.is_mmap_referenced());

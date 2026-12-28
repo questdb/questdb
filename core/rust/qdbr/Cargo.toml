@@ -33,7 +33,7 @@ nonmax = "0.5.5"
 seq-macro = "0.3.6"
 rapidhash = "4.4.1"
 zstd = "0.14.3"
-lz4 = "1.28"
+lz4 = "1.28.1"
 memmap2 = "0.9.11"
 # The automatons of regular expressions. The versions before 0.4.18 may find a
 # later match than the first of a pattern whose suffix is also inside a match.

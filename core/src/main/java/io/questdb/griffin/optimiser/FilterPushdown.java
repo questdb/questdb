@@ -136,6 +136,8 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjList<BoundExpression> transitiveFacts;
     private final ConjunctTarget joinInputTargets = conjunct -> singleSourceTarget(conjunct, this.splitJoin, this.splitLastInput, this.isSplitFallibleKept, this.splitMinBarrier);
     private final ConjunctTarget setTargets = conjunct -> isSetConjunctPushable(conjunct) ? 0 : -1;
+    // the conjuncts of the conjunction splitGuardedConjunctions() rewrites
+    private final ObjList<BoundExpression> splitConjuncts = new ObjList<>();
     private final ConjunctTarget substitutionTargets = this::keySubstitutionPosition;
     private final ConjunctTarget testTargets = conjunct -> this.splitTest.test(conjunct) ? 0 : -1;
     private final ConjunctTest unhoistedJoinConjuncts = conjunct -> !hoistEarlierJoinConjunct(conjunct);
@@ -163,7 +165,6 @@ final class FilterPushdown implements OptimiserPass {
     // whether an observed conjunct before the one at hand stays above pushedSetOperation
     private boolean isSetObservedKept;
     private boolean isSplitFallibleKept;
-    private boolean isSplitObservedKept;
     private boolean isSubstitutedObserved;
     private int joinConjunctIndex;
     private JoinPlan keyedJoin;
@@ -343,6 +344,7 @@ final class FilterPushdown implements OptimiserPass {
         guardedConjunctTargets.clear();
         guardedPartIndexes.clear();
         guardedParts.clear();
+        splitConjuncts.clear();
         splitJoin = null;
         splitMinBarrier = -1;
         splitTest = null;
@@ -356,7 +358,6 @@ final class FilterPushdown implements OptimiserPass {
         isReduceObserved = false;
         isSetConjunctKept = false;
         isSetObservedKept = false;
-        isSplitObservedKept = false;
         isSubstitutedObserved = false;
         keyedJoin = null;
         keyedMinBarrier = -1;
@@ -992,14 +993,18 @@ final class FilterPushdown implements OptimiserPass {
      */
     private @Nullable BoundExpression branchFilter(BoundExpression predicate, JoinPlan join, int source) throws SqlException {
         if (predicate instanceof FunctionExpression call && (call.isAnd() || call.isOr())) {
+            if (call.isAnd()) {
+                BoundExpression combined = null;
+                for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                    combined = context.getRewriter().combineConjunction(combined, branchFilter(call.argumentAt(i), join, source), call.getPosition());
+                }
+                return combined;
+            }
             final BoundExpression left = branchFilter(call.argumentAt(0), join, source);
-            if (left == null && call.isOr()) {
+            if (left == null) {
                 return null;
             }
             final BoundExpression right = branchFilter(call.argumentAt(1), join, source);
-            if (call.isAnd()) {
-                return context.getRewriter().combineConjunction(left, right, call.getPosition());
-            }
             if (right == null) {
                 return null;
             }
@@ -1042,8 +1047,12 @@ final class FilterPushdown implements OptimiserPass {
             return true;
         }
         if (call.isAnd()) {
-            return deriveBranchFilters(join, call.argumentAt(0), position, minBarrier)
-                    && deriveBranchFilters(join, call.argumentAt(1), position, minBarrier);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!deriveBranchFilters(join, call.argumentAt(i), position, minBarrier)) {
+                    return false;
+                }
+            }
+            return true;
         }
         if (isBatchObserved(call)) {
             return false;
@@ -1123,8 +1132,12 @@ final class FilterPushdown implements OptimiserPass {
      */
     private boolean collectPushedFacts(JoinPlan join, BoundExpression predicate) {
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            return collectPushedFacts(join, call.argumentAt(0))
-                    && collectPushedFacts(join, call.argumentAt(1));
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!collectPushedFacts(join, call.argumentAt(i))) {
+                    return false;
+                }
+            }
+            return true;
         }
         if (isBatchObserved(predicate)) {
             return false;
@@ -1291,8 +1304,12 @@ final class FilterPushdown implements OptimiserPass {
      */
     private boolean deriveTransitiveFiltersFromPushedPredicate(JoinPlan join, BoundExpression predicate, boolean isMasterNulled, int minBarrier) throws SqlException {
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            return deriveTransitiveFiltersFromPushedPredicate(join, call.argumentAt(0), isMasterNulled, minBarrier)
-                    && deriveTransitiveFiltersFromPushedPredicate(join, call.argumentAt(1), isMasterNulled, minBarrier);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!deriveTransitiveFiltersFromPushedPredicate(join, call.argumentAt(i), isMasterNulled, minBarrier)) {
+                    return false;
+                }
+            }
+            return true;
         }
         if (isBatchObserved(predicate)) {
             return false;
@@ -1772,9 +1789,23 @@ final class FilterPushdown implements OptimiserPass {
             return rewriter.trySubstituteProjection(predicate, project);
         }
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            final BoundExpression left = overProjectionInput(call.argumentAt(0), project);
-            final BoundExpression right = left == null ? null : overProjectionInput(call.argumentAt(1), project);
-            return right == null ? null : rewriter.replaceConjunction(call, left, right);
+            try {
+                LogicalPlans.collectConjuncts(call, splitConjuncts);
+                boolean isChanged = false;
+                for (int i = 0, n = splitConjuncts.size(); i < n; i++) {
+                    final BoundExpression conjunct = splitConjuncts.getQuick(i);
+                    final BoundExpression substituted = isComputedProjectionPushable(conjunct, project)
+                            ? rewriter.trySubstituteProjection(conjunct, project) : batchConjuncts.apply(conjunct);
+                    if (substituted == null) {
+                        return null;
+                    }
+                    splitConjuncts.setQuick(i, substituted);
+                    isChanged |= substituted != conjunct;
+                }
+                return isChanged ? rewriter.replaceConjuncts(call, splitConjuncts) : call;
+            } finally {
+                splitConjuncts.clear();
+            }
         }
         return isComputedProjectionPushable(predicate, project) ? rewriter.trySubstituteProjection(predicate, project) : batchConjuncts.apply(predicate);
     }
@@ -2187,8 +2218,15 @@ final class FilterPushdown implements OptimiserPass {
         }
         final LogicalPlan branch = operation.inputAt(branchIndex);
         final FilterPlan pushed = filters.next().of(branch, predicate, conjunct.getPosition());
-        // A row-selection barrier keeps the filter above the whole branch in the legacy engine.
-        operation.replaceInput(branchIndex, !context.isBatch() && isSetBranchSelectionBarrier(branch) ? pushed : pushDownScopedFilter(pushed));
+        if (context.isBatch() || !isSetBranchSelectionBarrier(branch)) {
+            operation.replaceInput(branchIndex, pushDownScopedFilter(pushed));
+            return true;
+        }
+        // A row-selection barrier keeps the filter above the whole branch in the legacy engine, as one with the conjuncts pushed before.
+        if (branch instanceof FilterPlan inner) {
+            mergeInnerFilter(pushed, inner);
+        }
+        operation.replaceInput(branchIndex, pushed);
         return true;
     }
 
@@ -2617,8 +2655,11 @@ final class FilterPushdown implements OptimiserPass {
             return false;
         }
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            final boolean isReduced = reduceSteps0(join, call.argumentAt(0), lastInput, firstReducible);
-            return !isReduceObserved && reduceSteps0(join, call.argumentAt(1), lastInput, firstReducible) || isReduced;
+            boolean isReduced = false;
+            for (int i = 0, n = call.getArgumentCount(); i < n && !isReduceObserved; i++) {
+                isReduced |= reduceSteps0(join, call.argumentAt(i), lastInput, firstReducible);
+            }
+            return isReduced;
         }
         if (isBatchObserved(predicate)) {
             isReduceObserved = true;
@@ -2795,48 +2836,16 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * The predicate with each guarded filter over several conjuncts, see {@link #isGuardedConjunction}, that stays while
-     * the conjuncts under its guard would not all stay or all go to one place split into a guarded filter per place they
-     * go, over the conjuncts that go there in their order: the caller moves and keeps the parts as it would move and keep
-     * the guarded conjuncts one by one. The targets give the place of a conjunct, -1 where it stays, and must not move
-     * what they see; {@code isWholeTargetShared} when each conjunct under the guard of a guarded filter that goes
-     * somewhere whole goes to the same place. The first part keeps the guard and the others take copies of it. The
-     * predicate itself when none splits. The targets read each conjunct under the guard as the guarded filter over it
-     * alone through one probe, see {@link BoundExpressionRewriter#probeGuardedFilter}, so that finding where the
-     * conjuncts go takes no node, and a split gathers the conjuncts of each place in one pass over them.
+     * {@link #splitGuardedConjunctions} for one conjunct.
      */
-    private BoundExpression splitGuardedConjunctions(BoundExpression predicate, ConjunctTarget targets, boolean isWholeTargetShared) throws SqlException {
-        final boolean wasObserved = isSplitObservedKept;
-        isSplitObservedKept = false;
-        try {
-            return splitGuardedConjunctions0(predicate, targets, isWholeTargetShared);
-        } finally {
-            isSplitObservedKept = wasObserved;
-        }
-    }
-
-    private BoundExpression splitGuardedConjunctions0(BoundExpression predicate, ConjunctTarget targets, boolean isWholeTargetShared) throws SqlException {
-        if (isSplitObservedKept) {
-            return predicate;
-        }
-        if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            final BoundExpression left = splitGuardedConjunctions0(call.argumentAt(0), targets, isWholeTargetShared);
-            return context.getRewriter().replaceConjunction(call, left, splitGuardedConjunctions0(call.argumentAt(1), targets, isWholeTargetShared));
-        }
-        if (predicate == null) {
-            return null;
-        }
-        if (isBatchObserved(predicate)) {
-            isSplitObservedKept = true;
-            return predicate;
-        }
-        if (!isGuardedConjunction(predicate) || isWholeTargetShared && targets.targetOf(predicate) >= 0) {
-            return predicate;
+    private BoundExpression splitGuardedConjunction(BoundExpression conjunct, ConjunctTarget targets, boolean isWholeTargetShared) throws SqlException {
+        if (!isGuardedConjunction(conjunct) || isWholeTargetShared && targets.targetOf(conjunct) >= 0) {
+            return conjunct;
         }
         final BoundExpressionRewriter rewriter = context.getRewriter();
-        final BoundExpression guard = GuardedFilterFunctionFactory.guardOf((FunctionExpression) predicate);
+        final BoundExpression guard = GuardedFilterFunctionFactory.guardOf((FunctionExpression) conjunct);
         try {
-            LogicalPlans.collectConjuncts(GuardedFilterFunctionFactory.filterOf((FunctionExpression) predicate), guardedConjuncts);
+            LogicalPlans.collectConjuncts(GuardedFilterFunctionFactory.filterOf((FunctionExpression) conjunct), guardedConjuncts);
             boolean isSplit = false;
             for (int i = 0, n = guardedConjuncts.size(); i < n; i++) {
                 final int target = targets.targetOf(rewriter.probeGuardedFilter(guard, guardedConjuncts.getQuick(i)));
@@ -2844,18 +2853,18 @@ final class FilterPushdown implements OptimiserPass {
                 isSplit |= target != guardedConjunctTargets.getQuick(0);
             }
             if (!isSplit) {
-                return predicate;
+                return conjunct;
             }
             for (int i = 0, n = guardedConjuncts.size(); i < n; i++) {
-                final BoundExpression conjunct = guardedConjuncts.getQuick(i);
+                final BoundExpression guarded = guardedConjuncts.getQuick(i);
                 final int target = guardedConjunctTargets.getQuick(i);
                 final int keyIndex = guardedPartIndexes.keyIndex(target);
                 if (keyIndex > -1) {
                     guardedPartIndexes.putAt(keyIndex, target, guardedParts.size());
-                    guardedParts.add(conjunct);
+                    guardedParts.add(guarded);
                 } else {
                     final int partIndex = guardedPartIndexes.valueAt(keyIndex);
-                    guardedParts.setQuick(partIndex, rewriter.combineConjunction(guardedParts.getQuick(partIndex), conjunct, conjunct.getPosition()));
+                    guardedParts.setQuick(partIndex, rewriter.combineConjunction(guardedParts.getQuick(partIndex), guarded, guarded.getPosition()));
                 }
             }
             BoundExpression split = null;
@@ -2870,6 +2879,42 @@ final class FilterPushdown implements OptimiserPass {
             guardedConjunctTargets.clear();
             guardedPartIndexes.clear();
             guardedParts.clear();
+        }
+    }
+
+    /**
+     * The predicate with each guarded filter over several conjuncts, see {@link #isGuardedConjunction}, that stays while
+     * the conjuncts under its guard would not all stay or all go to one place split into a guarded filter per place they
+     * go, over the conjuncts that go there in their order: the caller moves and keeps the parts as it would move and keep
+     * the guarded conjuncts one by one. The targets give the place of a conjunct, -1 where it stays, and must not move
+     * what they see; {@code isWholeTargetShared} when each conjunct under the guard of a guarded filter that goes
+     * somewhere whole goes to the same place. The first part keeps the guard and the others take copies of it. The
+     * predicate itself when none splits. The targets read each conjunct under the guard as the guarded filter over it
+     * alone through one probe, see {@link BoundExpressionRewriter#probeGuardedFilter}, so that finding where the
+     * conjuncts go takes no node, and a split gathers the conjuncts of each place in one pass over them.
+     */
+    private BoundExpression splitGuardedConjunctions(BoundExpression predicate, ConjunctTarget targets, boolean isWholeTargetShared) throws SqlException {
+        if (predicate == null) {
+            return null;
+        }
+        if (!(predicate instanceof FunctionExpression call) || !call.isAnd()) {
+            return isBatchObserved(predicate) ? predicate : splitGuardedConjunction(predicate, targets, isWholeTargetShared);
+        }
+        try {
+            LogicalPlans.collectConjuncts(call, splitConjuncts);
+            boolean isChanged = false;
+            for (int i = 0, n = splitConjuncts.size(); i < n; i++) {
+                final BoundExpression conjunct = splitConjuncts.getQuick(i);
+                if (isBatchObserved(conjunct)) {
+                    break;
+                }
+                final BoundExpression split = splitGuardedConjunction(conjunct, targets, isWholeTargetShared);
+                splitConjuncts.setQuick(i, split);
+                isChanged |= split != conjunct;
+            }
+            return isChanged ? context.getRewriter().replaceConjuncts(call, splitConjuncts) : call;
+        } finally {
+            splitConjuncts.clear();
         }
     }
 

@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.table.ListedSymbolKeyFunction;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -115,7 +116,7 @@ final class LatestByKeys implements QuietCloseable {
                 for (int i = 0, n = listedValues.size(); i < n; i++) {
                     final Function value = listedValues.getQuick(i);
                     value.init(input, executionContext);
-                    addListedKey(symbols, value.getStrA(null));
+                    addListedKey(symbols, value);
                 }
             } else {
                 addSubqueryKeys(symbols, executionContext);
@@ -141,8 +142,8 @@ final class LatestByKeys implements QuietCloseable {
         }
     }
 
-    private void addListedKey(StaticSymbolTable symbols, @Nullable CharSequence value) {
-        final int key = symbols.keyOf(value);
+    private void addListedKey(StaticSymbolTable symbols, Function value) {
+        final int key = ListedSymbolKeyFunction.keyOf(symbols, value, SymbolTable.VALUE_NOT_FOUND);
         if (key != SymbolTable.VALUE_NOT_FOUND && (isExcluded || key != SymbolTable.VALUE_IS_NULL || symbols.containsNullValue())) {
             listedKeys.add(key);
         }

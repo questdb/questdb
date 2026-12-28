@@ -1212,8 +1212,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         "COPY ... FROM is not supported on egress", 0);
                 return;
             }
+            case CompiledQuery.SET:
+                // SET and RESET take effect at compile time. Save the selection before the reply can park.
+                state.setSessionResourceGroup(sqlCtx.getSessionResourceGroup());
+                break;
             default: {
-                // Parse-time-executed statements (TRUNCATE, RENAME TABLE, SET,
+                // Parse-time-executed statements (TRUNCATE, RENAME TABLE,
                 // VACUUM, CHECKPOINT, BEGIN / COMMIT / ROLLBACK, DEALLOCATE,
                 // TABLE_RESUME / SUSPEND / SET_TYPE, CREATE/ALTER USER, etc.)
                 // need no further execute -- the compiler already did the work.
@@ -1455,6 +1459,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // QWP queries run on the configured engine; an /exec or /exp request served before the
             // upgrade may have left its request query engine on the shared context.
             sqlCtx.setQueryEngine(engine.getConfiguration().getSqlQueryEngine());
+            sqlCtx.setSessionResourceGroup(state.getSessionResourceGroup());
             sqlCtx.initNow();
             // The breaker is shared with the plain-HTTP processors that may have served this
             // connection before the upgrade; /exec and /exp set per-statement timeouts on it,
@@ -1502,9 +1507,16 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     sqlCtx.setCacheHit(factory != null);
                     if (factory == null) {
                         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                            final long compileStartNanos = nanosecondClock.getTicks();
-                            CompiledQuery cq = compiler.compile(decoder.sql, sqlCtx);
-                            state.addQueryCompileNanos(nanosecondClock.getTicks() - compileStartNanos);
+                            final CompiledQuery cq;
+                            // Scope the compiler's session support to QWP SQL on the shared HTTP context.
+                            sqlCtx.setSessionScoped(true);
+                            try {
+                                final long compileStartNanos = nanosecondClock.getTicks();
+                                cq = compiler.compile(decoder.sql, sqlCtx);
+                                state.addQueryCompileNanos(nanosecondClock.getTicks() - compileStartNanos);
+                            } finally {
+                                sqlCtx.setSessionScoped(false);
+                            }
                             selectCacheKey.ofCompiled(cq);
                             cacheKey = selectCacheKey.key(typedSql);
                             short type = cq.getType();

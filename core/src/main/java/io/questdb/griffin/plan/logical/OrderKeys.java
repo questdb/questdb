@@ -294,8 +294,9 @@ final class OrderKeys {
             return;
         }
         if (call.isAnd()) {
-            pin(call.argumentAt(0), input);
-            pin(call.argumentAt(1), input);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                pin(call.argumentAt(i), input);
+            }
             return;
         }
         final ColumnExpression pinnedColumn = StorageOrderProof.pinnedColumn(call);

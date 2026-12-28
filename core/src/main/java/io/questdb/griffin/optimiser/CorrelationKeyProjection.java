@@ -344,9 +344,16 @@ final class CorrelationKeyProjection implements OptimiserPass {
             return null;
         }
         if (condition instanceof FunctionExpression call && call.isAnd()) {
-            final BoundExpression left = rewriteFilterCondition(call.argumentAt(0));
-            final BoundExpression right = rewriteFilterCondition(call.argumentAt(1));
-            return context.getRewriter().replaceConjunction(call, left, right);
+            final int n = call.getArgumentCount();
+            final ObjList<BoundExpression> rewritten = new ObjList<>(n);
+            boolean isChanged = false;
+            for (int i = 0; i < n; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                final BoundExpression next = rewriteFilterCondition(argument);
+                rewritten.add(next);
+                isChanged |= next != argument;
+            }
+            return isChanged ? context.getRewriter().replaceConjuncts(call, rewritten) : call;
         }
         return keyConjunct(condition);
     }
@@ -358,9 +365,17 @@ final class CorrelationKeyProjection implements OptimiserPass {
      */
     private @Nullable BoundExpression rewriteJoinCondition(BoundExpression condition) throws SqlException {
         if (condition instanceof FunctionExpression call && call.isAnd()) {
-            final BoundExpression right = rewriteJoinCondition(call.argumentAt(1));
-            final BoundExpression left = rewriteJoinCondition(call.argumentAt(0));
-            return context.getRewriter().replaceConjunction(call, left, right);
+            final int n = call.getArgumentCount();
+            final ObjList<BoundExpression> rewritten = new ObjList<>(n);
+            rewritten.setPos(n);
+            boolean isChanged = false;
+            for (int i = n - 1; i >= 0; i--) {
+                final BoundExpression argument = call.argumentAt(i);
+                final BoundExpression next = rewriteJoinCondition(argument);
+                rewritten.setQuick(i, next);
+                isChanged |= next != argument;
+            }
+            return isChanged ? context.getRewriter().replaceConjuncts(call, rewritten) : call;
         }
         final BoundExpression rewritten = keyConjunct(condition);
         if (rewritten != null && isFallibleOrObserved(rewritten)) {

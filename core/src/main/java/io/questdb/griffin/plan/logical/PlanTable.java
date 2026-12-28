@@ -235,6 +235,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         return hasParquetConvertedColumns;
     }
 
+    @Override
     public boolean hasParquetPartitions() {
         return hasParquetPartitions;
     }

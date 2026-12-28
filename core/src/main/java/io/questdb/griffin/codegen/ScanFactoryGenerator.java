@@ -187,7 +187,12 @@ public final class ScanFactoryGenerator {
             return true;
         }
         if (call.isAnd()) {
-            return countSymbols(call.argumentAt(0), keyIds, counts) && countSymbols(call.argumentAt(1), keyIds, counts);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!countSymbols(call.argumentAt(i), keyIds, counts)) {
+                    return false;
+                }
+            }
+            return true;
         }
         if (call.isOr()) {
             return false;
@@ -360,6 +365,16 @@ public final class ScanFactoryGenerator {
     }
 
     /**
+     * Restricts the key of a scan of one key that a bind variable holds to the lists of its values in the residual, so
+     * that an execution with another value reads no rows.
+     */
+    private static void restrictBoundKey(ObjList<Function> keys, ScanPlan scan) {
+        if (keys.size() == 1 && scan.getIndexKeys().getQuick(0) instanceof BindVariableExpression) {
+            keys.setQuick(0, SymbolKeyExtractor.restrictKey(keys.getQuick(0), scan.getResidual(), scan.getIndexColumnId()));
+        }
+    }
+
+    /**
      * Filters the base, the scan the generator placed at {@code placementLo}, see {@link GenerationFrame#placeScan}.
      */
     private RecordCursorFactory filterScan(GenerationFrame frame, RecordCursorFactory base, ScanPlan scan, BoundExpression residual,
@@ -396,8 +411,8 @@ public final class ScanFactoryGenerator {
             IntervalExtractor scanIntervals = null;
             if (predicate != null && scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId()) >= 0
                     && isIntervalExtractionRequired(scan)) {
-                frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), intervalBounds,
-                        expressionRewriter, scan.getDepth(), executionContext);
+                frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), scan.hasParquetPartitions(),
+                        intervalBounds, expressionRewriter, scan.getDepth(), executionContext);
                 scanIntervals = frame.intervals;
             }
             factory = builder.build(scanIntervals);
@@ -429,6 +444,9 @@ public final class ScanFactoryGenerator {
             }
             final ObjList<Function> keys = frame.ownList(new ObjList<>(keyCount));
             instantiateKeys(values, keys, scan, metadata, executionContext);
+            if (!isExcluded) {
+                restrictBoundKey(keys, scan);
+            }
             final int[] coveringMapping = !isExcluded && isCovering ? buildCoveringMapping(table, indexes.getQuick(keyIndex), indexes) : null;
             frame.untrack(mark, intervalModel);
             final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, intervalModel, table, frameOrder(scan)));
@@ -502,6 +520,9 @@ public final class ScanFactoryGenerator {
             }
             final ObjList<Function> keys = frame.ownList(new ObjList<>());
             instantiateKeys(scan.getIndexKeys(), keys, scan, metadata, executionContext);
+            if (keySubquery == null) {
+                restrictBoundKey(keys, scan);
+            }
             final ObjList<Function> excludedKeys = frame.ownList(new ObjList<>());
             instantiateKeys(scan.getExcludedKeys(), excludedKeys, scan, metadata, executionContext);
             final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan)));

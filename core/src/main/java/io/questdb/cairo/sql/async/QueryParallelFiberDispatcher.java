@@ -679,7 +679,7 @@ public final class QueryParallelFiberDispatcher implements FiberRuntimeConfigura
     }
 
     public boolean tryAcquirePublication() {
-        return !isCurrentFiberOwned() && acquirePublicationPermit();
+        return !isCurrentFiberOwned() && !Fiber.isHoldingLimitedGrant() && acquirePublicationPermit();
     }
 
     private static <T extends AbstractQueryParallelFiberTask> void abortOrRelease(

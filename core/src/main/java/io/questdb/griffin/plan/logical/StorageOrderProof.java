@@ -331,7 +331,12 @@ public final class StorageOrderProof {
             return false;
         }
         if (call.isAnd()) {
-            return isPinnedBy(call.argumentAt(0), input, scan, sourceIndex) || isPinnedBy(call.argumentAt(1), input, scan, sourceIndex);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (isPinnedBy(call.argumentAt(i), input, scan, sourceIndex)) {
+                    return true;
+                }
+            }
+            return false;
         }
         final ColumnExpression column = pinnedColumn(call);
         return column != null && sourceIndex(input, scan, column.getColumnId()) == sourceIndex;

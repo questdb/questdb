@@ -539,7 +539,9 @@ pub fn decode_row_group(
                 progress.chunk(column_idx).discard();
             }
         }
-        decoded = chunk_decoded?;
+        decoded = chunk_decoded?
+            .min(row_group_hi)
+            .saturating_sub(row_group_lo);
 
         if will_copy_varchar_slices && column_chunk_bufs.dict_id == 0 {
             copy_varchar_slices(column_chunk_bufs)?;
@@ -587,7 +589,7 @@ pub fn window_page_bytes(
         parquet_meta_reader,
         col_pairs,
         row_group_index,
-        |col_idx, chunk, col_type, state, buffer, decompressed_pages| {
+        |col_idx, chunk, col_type, state, buffer, zstd_dctx, decompressed_pages| {
             let was_oi = state.has_offset_index;
             let wb = state.window_bytes(
                 chunk,
@@ -595,6 +597,7 @@ pub fn window_page_bytes(
                 row_group_lo,
                 row_group_hi,
                 buffer,
+                zstd_dctx,
                 decompressed_pages,
             )?;
             if was_oi && !state.has_offset_index {
@@ -634,13 +637,14 @@ pub(crate) fn list_missing(
         parquet_meta_reader,
         col_pairs,
         row_group_index,
-        |col_idx, chunk, col_type, state, buffer, decompressed_pages| {
+        |col_idx, chunk, col_type, state, buffer, zstd_dctx, decompressed_pages| {
             if state.has_offset_index {
                 let intact = state.validate_ready_wanted_headers(
                     chunk,
                     col_type,
                     wanted,
                     buffer,
+                    zstd_dctx,
                     decompressed_pages,
                 )?;
                 if !intact {
@@ -700,6 +704,7 @@ fn begin_chunks(
         ColumnType,
         &mut ChunkState,
         &mut Vec<u8>,
+        &mut Option<zstd::zstd_safe::DCtx<'static>>,
         &mut u64,
     ) -> ParquetResult<()>,
 ) -> ParquetResult<()> {
@@ -737,6 +742,7 @@ fn begin_chunks(
             prepared.col_info.column_type,
             allocator,
             &mut ctx.decompress_buffer,
+            &mut ctx.zstd_dctx,
             offset_index.as_deref(),
         )?;
         each(
@@ -745,6 +751,7 @@ fn begin_chunks(
             prepared.col_info.column_type,
             parts.state,
             &mut ctx.decompress_buffer,
+            &mut ctx.zstd_dctx,
             parts.decompressed_pages,
         )?;
     }
@@ -868,6 +875,9 @@ pub fn decode_row_group_range(
     }
 
     source.validate(col_pairs.len())?;
+
+    let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
+    let ctx = ctx_guard.ctx();
 
     let rg_count = parquet_meta_reader.row_group_count() as usize;
     if row_group_hi_idx >= rg_count {
@@ -1888,6 +1898,50 @@ mod tests {
         assert!(
             ctx.varchar_slice_dict_bufs_scratch.is_empty(),
             "a failed filtered decode must release the dict-buffer scratch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_range_error_releases_varchar_slice_bufs() -> ParquetResult<()> {
+        let (parquet_data, parquet_meta_bytes, parquet_meta_file_size) =
+            build_matched_parquet_meta(10)?;
+        let reader =
+            ParquetMetaReader::from_file_size(&parquet_meta_bytes, parquet_meta_file_size)?;
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut ctx = DecodeContext::new(parquet_data.as_ptr(), parquet_data.len() as u64);
+        let mut bufs = RowGroupBuffers::new(allocator);
+
+        // Simulate buffers parked or staged by an in-flight decode.
+        ctx.varchar_slice_buf_pool.park(vec![0u8; 4096]);
+        ctx.varchar_slice_page_bufs_scratch.push(vec![0u8; 1024]);
+        ctx.varchar_slice_dict_bufs_scratch.push(vec![0u8; 1024]);
+
+        // Column 99 doesn't exist, so the range decode fails inside the column loop.
+        let col_pairs = [(99i32, ColumnType::new(ColumnTypeTag::Timestamp, 0))];
+        let res = decode_row_group_range(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunkSource::File(&parquet_data),
+            &reader,
+            &col_pairs,
+            0,
+            0,
+        );
+        assert!(res.is_err());
+        assert!(
+            ctx.varchar_slice_buf_pool.is_empty(),
+            "a failed range decode must release the varchar-slice reuse pool"
+        );
+        assert!(
+            ctx.varchar_slice_page_bufs_scratch.is_empty(),
+            "a failed range decode must release the page-buffer scratch"
+        );
+        assert!(
+            ctx.varchar_slice_dict_bufs_scratch.is_empty(),
+            "a failed range decode must release the dict-buffer scratch"
         );
         Ok(())
     }

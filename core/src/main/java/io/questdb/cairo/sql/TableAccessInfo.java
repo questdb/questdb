@@ -86,6 +86,8 @@ public interface TableAccessInfo {
      */
     boolean hasParquetConvertedColumns();
 
+    boolean hasParquetPartitions();
+
     /**
      * Whether the covering index of the key column includes every other column of {@code columnIndexes}.
      */

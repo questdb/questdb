@@ -160,6 +160,9 @@ public final class NativeExpressionLowering {
             if (operation == ScalarLowering.Operation.LENGTH_STR) {
                 return lowerLength(call.argumentAt(0), scope);
             }
+            if (operation == ScalarLowering.Operation.AND && call.getArgumentCount() > 2) {
+                return (int) lowerConjunction(call, 0, call.getArgumentCount(), scope);
+            }
             final String name = operationName(call, overload, operation);
             final int n = call.getArgumentCount();
             final boolean isSwapped = overload.isSwapped() && n == 2;
@@ -374,6 +377,40 @@ public final class NativeExpressionLowering {
             }
         }
         return operation.name();
+    }
+
+    private static int conjunctionFlags(int leftFlags, int rightFlags) {
+        int flags = leftFlags & rightFlags & BoundExpression.CONSTANT;
+        flags |= (leftFlags | rightFlags) & (BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM
+                | BoundExpression.NO_RANDOM_ACCESS | BoundExpression.NO_PARALLELISM | BoundExpression.SERIAL);
+        flags |= leftFlags & rightFlags & BoundExpression.STABLE_WITHIN_EXECUTION;
+        if ((leftFlags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0
+                && (rightFlags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0
+                && ((leftFlags | rightFlags) & BoundExpression.RUNTIME_CONSTANT) != 0) {
+            flags |= BoundExpression.RUNTIME_CONSTANT;
+        }
+        return flags;
+    }
+
+    /**
+     * Lowers an n-ary AND into a balanced tree of binary AND instructions so left-to-right short-circuit order and
+     * top-level conjunct order stay unchanged while tree depth stays logarithmic.
+     */
+    private static long lowerConjunction(FunctionExpression call, int lo, int hi, NativeLoweringScope scope) throws SqlException {
+        final int count = hi - lo;
+        if (count == 1) {
+            final BoundExpression operand = call.argumentAt(lo);
+            return ((long) operand.getFunctionFlags() << 32) | (scope.lower(operand) & 0xFFFF_FFFFL);
+        }
+        final int mid = lo + (count >>> 1);
+        final long left = lowerConjunction(call, lo, mid, scope);
+        final long right = lowerConjunction(call, mid, hi, scope);
+        final int combinedFlags = conjunctionFlags((int) (left >>> 32), (int) (right >>> 32));
+        final NativeProgramWriter writer = scope.writer();
+        writer.argument((int) left, ColumnType.BOOLEAN);
+        writer.argument((int) right, ColumnType.BOOLEAN);
+        final int instr = writer.call(ScalarLowering.Operation.AND.name(), combinedFlags & NativeExpressions.FLAG_MASK, ColumnType.BOOLEAN, 2);
+        return ((long) combinedFlags << 32) | (instr & 0xFFFF_FFFFL);
     }
 
     /** The number of the locale the names of the dates of {@code call} have, the default one of the server. */

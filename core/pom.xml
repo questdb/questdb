@@ -412,25 +412,22 @@
                     </plugin>
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-javadoc-plugin</artifactId>
-                        <version>3.5.0</version>
+                        <artifactId>maven-jar-plugin</artifactId>
+                        <version>3.0.1</version>
                         <executions>
                             <execution>
                                 <id>attach-javadocs</id>
                                 <goals>
                                     <goal>jar</goal>
                                 </goals>
+                                <configuration>
+                                    <classifier>javadoc</classifier>
+                                    <includes>
+                                        <include>META-INF/LICENSE.txt</include>
+                                    </includes>
+                                </configuration>
                             </execution>
                         </executions>
-                        <configuration>
-                            <doclint>all,-missing</doclint>
-                            <sourceFileExcludes>
-                                <sourceFileExclude>${excludePattern1}</sourceFileExclude>
-                            </sourceFileExcludes>
-                            <additionalOptions>
-                                <additionalOption>--add-exports java.base/jdk.internal.vm=io.questdb</additionalOption>
-                            </additionalOptions>
-                        </configuration>
                     </plugin>
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
@@ -440,10 +437,13 @@
                             <execution>
                                 <id>attach-sources</id>
                                 <goals>
-                                    <goal>jar</goal>
+                                    <goal>jar-no-fork</goal>
                                 </goals>
                             </execution>
                         </executions>
+                        <configuration>
+                            <excludeResources>true</excludeResources>
+                        </configuration>
                     </plugin>
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
@@ -528,6 +528,7 @@
                                     </descriptors>
                                     <finalName>public</finalName>
                                     <appendAssemblyId>false</appendAssemblyId>
+                                    <attach>false</attach>
                                     <outputDirectory>src/main/resources/io/questdb/site</outputDirectory>
                                 </configuration>
                             </execution>

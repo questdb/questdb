@@ -371,12 +371,21 @@ final class SubplanSharing implements OptimiserPass {
      * Lists the scalar sub-queries that the condition compares a value with, alone or as one of several alternatives.
      */
     private void collectComparedScalars(BoundExpression condition, int timestampId) {
-        if (!(condition instanceof FunctionExpression call) || call.getArgumentCount() != 2) {
+        if (!(condition instanceof FunctionExpression call)) {
+            return;
+        }
+        if (call.isAnd()) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                collectComparedScalars(call.argumentAt(i), timestampId);
+            }
+            return;
+        }
+        if (call.getArgumentCount() != 2) {
             return;
         }
         final BoundExpression left = call.argumentAt(0);
         final BoundExpression right = call.argumentAt(1);
-        if (call.isAnd() || call.isOr()) {
+        if (call.isOr()) {
             collectComparedScalars(left, timestampId);
             collectComparedScalars(right, timestampId);
         } else if (call.getComparisonOperator() != null) {
@@ -439,11 +448,20 @@ final class SubplanSharing implements OptimiserPass {
             return context.columnAt(scalarRows.getQuick(scalarsRead.indexOf(cursor.getSubquery())).getOutput(), 0, cursor.getPosition());
         }
         final FunctionExpression call = (FunctionExpression) condition;
+        if (call.isAnd()) {
+            final int n = call.getArgumentCount();
+            final ObjList<BoundExpression> rewritten = new ObjList<>(n);
+            boolean isChanged = false;
+            for (int i = 0; i < n; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                final BoundExpression next = compareColumns(argument, input);
+                rewritten.add(next);
+                isChanged |= next != argument;
+            }
+            return isChanged ? context.getRewriter().replaceConjuncts(call, rewritten) : call;
+        }
         final BoundExpression left = compareColumns(call.argumentAt(0), input);
         final BoundExpression right = compareColumns(call.argumentAt(1), input);
-        if (call.isAnd()) {
-            return context.getRewriter().replaceConjunction(call, left, right);
-        }
         return call.isOr() ? context.getRewriter().newDisjunction(call, left, right)
                 : context.bindCall(call.getName(), call.getPosition(), left, right, input);
     }

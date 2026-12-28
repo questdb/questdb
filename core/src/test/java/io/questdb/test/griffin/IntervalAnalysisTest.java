@@ -394,7 +394,8 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
     public void testIntervalBoundConjuncts() throws Exception {
         // a conjunct bounds the intervals when they implement it, or narrow the rows by it while the residual keeps
         // it: a calendar dateadd inverts to a superset of its rows, and a runtime bound can make an inversion decline
-        // at open. The extraction reads the right conjunct first, so an OR that follows an interval cannot union
+        // at open. IntervalExtractor extracts the last timestamp OR union first regardless of conjunct order, while
+        // an earlier OR union cannot widen the extracted intervals and stays in the residual.
         assertMemoryLeak(() -> {
             createTables();
             try (
@@ -415,8 +416,9 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
                 assertIntervalBounds(compiler, harness, analysis, table + "dateadd('s', 3, ts) < (SELECT max(ts) FROM ia_micro_day)", true);
                 assertIntervalBounds(compiler, harness, analysis, table + "NOT dateadd('s', 3, ts) < now()", true);
                 assertIntervalBounds(compiler, harness, analysis, table + "dateadd('s', 3, ts) != now()", false);
-                assertIntervalBounds(compiler, harness, analysis, table + "(ts IN '2024-01-01' OR ts IN '2024-01-03') AND ts > now()", false, true);
+                assertIntervalBounds(compiler, harness, analysis, table + "(ts IN '2024-01-01' OR ts IN '2024-01-03') AND ts > now()", true, true);
                 assertIntervalBounds(compiler, harness, analysis, table + "ts > now() AND (ts IN '2024-01-01' OR ts IN '2024-01-03')", true, true);
+                assertIntervalBounds(compiler, harness, analysis, table + "(ts IN '2024-01-01' OR ts IN '2024-01-03') AND (ts IN '2024-01-01' OR ts IN '2024-01-05')", false, true);
                 // a projected offset shifts the intervals of the predicate on its input back; a calendar unit clamps the day
                 // of month, so its shift widens them and the residual keeps the predicate
                 final String offset = "SELECT * FROM (SELECT dateadd('%s', %d, ts) ts2, v FROM ia_micro_day) WHERE ts2 ";
@@ -507,7 +509,7 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             Assert.assertNotNull(sql, filter);
             final ScanPlan scan = (ScanPlan) filter.inputAt(0);
             final int timestampType = scan.getNativeTimestampType();
-            analysis.analyse(filter.getPredicate(), scan.getNativeTimestampColumnId(), timestampType, 0, harness.getRewriter());
+            analysis.analyse(filter.getPredicate(), scan.getNativeTimestampColumnId(), timestampType, false, 0, harness.getRewriter());
             if (isStatic != null) {
                 Assert.assertEquals(sql, isStatic, analysis.isStatic());
             }
@@ -554,7 +556,7 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             final FilterPlan filter = scanFilter(compiler.getPlanForTesting());
             Assert.assertNotNull(sql, filter);
             final ScanPlan scan = (ScanPlan) filter.inputAt(0);
-            analysis.analyse(filter.getPredicate(), scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(), 0, harness.getRewriter());
+            analysis.analyse(filter.getPredicate(), scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(), false, 0, harness.getRewriter());
             final ObjList<BoundExpression> conjuncts = new ObjList<>();
             LogicalPlans.collectConjuncts(filter.getPredicate(), conjuncts);
             Assert.assertEquals(sql, isBound.length, conjuncts.size());

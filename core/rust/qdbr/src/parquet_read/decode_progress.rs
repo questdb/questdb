@@ -174,12 +174,22 @@ impl ChunkProgress {
         column_type: ColumnType,
         allocator: &QdbAllocator,
         buffer: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
     ) -> ParquetResult<ProgressParts<'_>> {
-        self.begin_with_offset_index(chunk, row_group, column_type, allocator, buffer, None)
+        self.begin_with_offset_index(
+            chunk,
+            row_group,
+            column_type,
+            allocator,
+            buffer,
+            zstd_dctx,
+            None,
+        )
     }
 
     /// Like [`Self::begin`], seeding the page directory in O(P) from a strictly validated
     /// `OffsetIndex` when present, without reading any data page headers up front.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_with_offset_index(
         &mut self,
         chunk: &ColumnChunk,
@@ -187,6 +197,7 @@ impl ChunkProgress {
         column_type: ColumnType,
         allocator: &QdbAllocator,
         buffer: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
         offset_index: Option<&ValidatedOffsetIndex>,
     ) -> ParquetResult<ProgressParts<'_>> {
         let identity = ChunkIdentity::of(chunk, row_group, column_type, self.generation);
@@ -268,7 +279,13 @@ impl ChunkProgress {
             }
         };
         if !state.has_offset_index {
-            state.read_directory(chunk, column_type, buffer, &mut self.decompressed_pages)?;
+            state.read_directory(
+                chunk,
+                column_type,
+                buffer,
+                zstd_dctx,
+                &mut self.decompressed_pages,
+            )?;
         }
         Ok(ProgressParts {
             state: self.state.insert(state),
@@ -454,6 +471,7 @@ impl ChunkState {
         chunk: &ColumnChunk,
         column_type: ColumnType,
         buffer: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
         decompressed_pages: &mut u64,
     ) -> ParquetResult<()> {
         self.dicts.clear();
@@ -461,7 +479,7 @@ impl ChunkState {
         self.kept = 0..0;
         self.next = Position::default();
         self.has_offset_index = false;
-        self.read_directory(chunk, column_type, buffer, decompressed_pages)
+        self.read_directory(chunk, column_type, buffer, zstd_dctx, decompressed_pages)
     }
 
     /// Lazily parses the dictionary page header when seeded from `OffsetIndex` and its bytes
@@ -475,6 +493,7 @@ impl ChunkState {
         chunk: &ColumnChunk,
         column_type: ColumnType,
         buffer: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
         decompressed_pages: &mut u64,
     ) -> ParquetResult<bool> {
         let Some(dict) = self.dicts.first.as_mut() else {
@@ -504,7 +523,13 @@ impl ChunkState {
             _ => {
                 // Hostile/corrupt OffsetIndex pointed past a non-dict page, truncated header,
                 // or bad header bytes, or more than the dictionary precedes the data pages.
-                self.fallback_to_read_directory(chunk, column_type, buffer, decompressed_pages)?;
+                self.fallback_to_read_directory(
+                    chunk,
+                    column_type,
+                    buffer,
+                    zstd_dctx,
+                    decompressed_pages,
+                )?;
                 Ok(false)
             }
         }
@@ -513,6 +538,7 @@ impl ChunkState {
     /// Validates and hydrates the header of `self.pages[idx]` when seeded from `OffsetIndex`.
     /// Returns `Ok(true)` if valid (or waiting for more bytes), or `Ok(false)` if a corrupt
     /// `OffsetIndex` forced a silent fallback to sequential `read_directory()`.
+    #[allow(clippy::too_many_arguments)]
     fn ensure_page_header_at(
         &mut self,
         idx: usize,
@@ -520,6 +546,7 @@ impl ChunkState {
         column_type: ColumnType,
         is_varchar_slice: bool,
         buffer: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
         decompressed_pages: &mut u64,
     ) -> ParquetResult<bool> {
         let (range, expected_rows) = {
@@ -541,6 +568,7 @@ impl ChunkState {
                             chunk,
                             column_type,
                             buffer,
+                            zstd_dctx,
                             decompressed_pages,
                         )?;
                         return Ok(false);
@@ -551,7 +579,7 @@ impl ChunkState {
                         if !chunk.bytes.is_ready(range.clone()) {
                             return Ok(true);
                         }
-                        let ok = decompress_sliced_data(&page, buffer)
+                        let ok = decompress_sliced_data(&page, buffer, zstd_dctx)
                             .and_then(|data_page| page_row_count(&data_page, column_type))
                             .is_ok_and(|actual_rows| actual_rows == expected_rows);
                         if !ok {
@@ -559,6 +587,7 @@ impl ChunkState {
                                 chunk,
                                 column_type,
                                 buffer,
+                                zstd_dctx,
                                 decompressed_pages,
                             )?;
                             return Ok(false);
@@ -573,7 +602,13 @@ impl ChunkState {
                 Ok(true)
             }
             _ => {
-                self.fallback_to_read_directory(chunk, column_type, buffer, decompressed_pages)?;
+                self.fallback_to_read_directory(
+                    chunk,
+                    column_type,
+                    buffer,
+                    zstd_dctx,
+                    decompressed_pages,
+                )?;
                 Ok(false)
             }
         }
@@ -589,6 +624,7 @@ impl ChunkState {
         column_type: ColumnType,
         range: Range<usize>,
         buffer: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
         decompressed_pages: &mut u64,
     ) -> ParquetResult<bool> {
         if !self.has_offset_index {
@@ -604,6 +640,7 @@ impl ChunkState {
                 column_type,
                 is_varchar_slice,
                 buffer,
+                zstd_dctx,
                 decompressed_pages,
             )? {
                 return Ok(false);
@@ -622,18 +659,27 @@ impl ChunkState {
         column_type: ColumnType,
         wanted: &WantedRows,
         buffer: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
         decompressed_pages: &mut u64,
     ) -> ParquetResult<bool> {
         if !self.has_offset_index {
             return Ok(true);
         }
         if self.dicts.first.is_some() {
-            let _ = self.ensure_dict_header(chunk, column_type, buffer, decompressed_pages)?;
+            let _ =
+                self.ensure_dict_header(chunk, column_type, buffer, zstd_dctx, decompressed_pages)?;
             if !self.has_offset_index {
                 return Ok(false);
             }
         }
-        self.ensure_wanted_page_headers(chunk, column_type, wanted, buffer, decompressed_pages)
+        self.ensure_wanted_page_headers(
+            chunk,
+            column_type,
+            wanted,
+            buffer,
+            zstd_dctx,
+            decompressed_pages,
+        )
     }
 
     /// Hydrates and validates already-ready data page headers strictly for pages overlapping
@@ -646,6 +692,7 @@ impl ChunkState {
         column_type: ColumnType,
         wanted: &WantedRows,
         buffer: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
         decompressed_pages: &mut u64,
     ) -> ParquetResult<bool> {
         if !self.has_offset_index {
@@ -659,7 +706,14 @@ impl ChunkState {
                 }
                 let from = self.pages.partition_point(|p| p.rows().end <= range.start);
                 let to = self.pages[from..].partition_point(|p| p.row < range.end) + from;
-                self.ensure_page_headers(chunk, column_type, from..to, buffer, decompressed_pages)
+                self.ensure_page_headers(
+                    chunk,
+                    column_type,
+                    from..to,
+                    buffer,
+                    zstd_dctx,
+                    decompressed_pages,
+                )
             }
             WantedRows::List { first, offsets } => {
                 if offsets.is_empty() || self.pages.is_empty() {
@@ -693,6 +747,7 @@ impl ChunkState {
                             column_type,
                             is_varchar_slice,
                             buffer,
+                            zstd_dctx,
                             decompressed_pages,
                         )? {
                             return Ok(false);
@@ -740,6 +795,7 @@ impl ChunkState {
                             column_type,
                             is_varchar_slice,
                             buffer,
+                            zstd_dctx,
                             decompressed_pages,
                         )?
                     {
@@ -971,6 +1027,7 @@ impl ChunkState {
         chunk: &ColumnChunk,
         column_type: ColumnType,
         buffer: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
         decompressed_pages: &mut u64,
     ) -> ParquetResult<()> {
         while !self.is_complete(chunk) {
@@ -1001,7 +1058,10 @@ impl ChunkState {
                         None => {
                             *decompressed_pages +=
                                 u64::from(sliced_data_requires_decompression(&page));
-                            page_row_count(&decompress_sliced_data(&page, buffer)?, column_type)?
+                            page_row_count(
+                                &decompress_sliced_data(&page, buffer, zstd_dctx)?,
+                                column_type,
+                            )?
                         }
                     };
                     let row = self.next.row;
@@ -1059,6 +1119,7 @@ impl ChunkState {
     /// the progress holds: the dictionaries, the pages of those rows that the decoded values point
     /// into, and the largest of their other pages, which the decode keeps while its rows continue
     /// past the window.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn window_bytes(
         &mut self,
         chunk: &ColumnChunk,
@@ -1066,18 +1127,31 @@ impl ChunkState {
         first_row: usize,
         end_row: usize,
         buffer: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
         decompressed_pages: &mut u64,
     ) -> ParquetResult<usize> {
         if self.has_offset_index {
             let from = self.pages.partition_point(|p| p.rows().end <= first_row);
             let to = self.pages[from..].partition_point(|p| p.row < end_row) + from;
-            let _ =
-                self.ensure_page_headers(chunk, column_type, from..to, buffer, decompressed_pages)?;
+            let _ = self.ensure_page_headers(
+                chunk,
+                column_type,
+                from..to,
+                buffer,
+                zstd_dctx,
+                decompressed_pages,
+            )?;
             let needs_dict = self.pages[from.min(self.pages.len())..to.min(self.pages.len())]
                 .iter()
                 .any(|p| p.is_dictionary);
             if needs_dict {
-                let _ = self.ensure_dict_header(chunk, column_type, buffer, decompressed_pages)?;
+                let _ = self.ensure_dict_header(
+                    chunk,
+                    column_type,
+                    buffer,
+                    zstd_dctx,
+                    decompressed_pages,
+                )?;
             }
         }
         let from = self.pages.partition_point(|p| p.rows().end <= first_row);
@@ -1243,8 +1317,9 @@ impl Dictionary {
         chunk: &ColumnChunk,
         allocator: &QdbAllocator,
         decompressed_pages: &mut u64,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
     ) -> ParquetResult<()> {
-        self.decompress_for_dict_codes(chunk, allocator, decompressed_pages, true)
+        self.decompress_for_dict_codes(chunk, allocator, decompressed_pages, true, zstd_dctx)
     }
 
     /// Ensures the dictionary page bytes live in an owned [`SharedPage`] whenever compressed, or
@@ -1255,6 +1330,7 @@ impl Dictionary {
         allocator: &QdbAllocator,
         decompressed_pages: &mut u64,
         allow_borrowed_dict: bool,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
     ) -> ParquetResult<()> {
         if self.shared.is_some() {
             return Ok(());
@@ -1264,7 +1340,7 @@ impl Dictionary {
             *decompressed_pages += 1;
             let size = self.bytes;
             self.shared = Some(SharedPage::fill(size, allocator, |buf| {
-                decompress_page(chunk.compression, &[], stored, size, buf)
+                decompress_page(chunk.compression, &[], stored, size, buf, zstd_dctx)
             })?);
         } else if !allow_borrowed_dict {
             self.shared = Some(SharedPage::fill(stored.len(), allocator, |buf| {
@@ -1474,10 +1550,11 @@ impl PageEntry {
         &'a self,
         chunk: &'a ColumnChunk<'_>,
         buffer: &'a mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
     ) -> ParquetResult<DataPage<'a>> {
         match self.shared.as_ref() {
             Some(shared) => self.with_bytes(chunk, shared.bytes()),
-            None => decompress_stored(&self.stored(chunk)?, buffer),
+            None => decompress_stored(&self.stored(chunk)?, buffer, zstd_dctx),
         }
     }
 
@@ -1486,10 +1563,11 @@ impl PageEntry {
         &mut self,
         chunk: &ColumnChunk<'_>,
         allocator: &QdbAllocator,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
     ) -> ParquetResult<()> {
         let page = self.stored(chunk)?;
         let shared = SharedPage::fill(page.uncompressed_size, allocator, |buf| {
-            decompress_stored_into(&page, buf)
+            decompress_stored_into(&page, buf, zstd_dctx)
         })?;
         self.shared = Some(shared);
         Ok(())
@@ -2990,7 +3068,7 @@ mod tests {
         ctx.progress = progress as *mut DecodeProgress;
         let source = ColumnChunkSource::Extents(read.extents());
         assert_eq!(
-            file.rows,
+            hi.min(file.rows).saturating_sub(lo),
             decode_row_group(&mut ctx, &mut bufs, source, &reader, &columns(), 0, lo, hi)?
         );
         file.check(&[(lo, hi)], std::slice::from_ref(&bufs));
@@ -3219,6 +3297,7 @@ mod tests {
                     column_type,
                     &tas.allocator(),
                     &mut Vec::new(),
+                    &mut None,
                 )?;
                 pages = parts.state.pages.len();
                 let mut missing = Vec::new();
@@ -3311,20 +3390,28 @@ mod tests {
         let mut progress = DecodeProgress::default();
         let gen0 = progress.generation();
         {
-            let parts =
-                progress
-                    .chunk(0)
-                    .begin(&chunk, 0, col_type, &tas1.allocator(), &mut Vec::new())?;
+            let parts = progress.chunk(0).begin(
+                &chunk,
+                0,
+                col_type,
+                &tas1.allocator(),
+                &mut Vec::new(),
+                &mut None,
+            )?;
             assert!(!parts.state.pages.is_empty());
         }
         assert!(tas1.tracker_used() > 0);
         // Switching to a different allocator must drop the old AcVec (crediting tas1 to 0)
         // and allocate fresh directory memory on tas2.
         {
-            let parts =
-                progress
-                    .chunk(0)
-                    .begin(&chunk, 0, col_type, &tas2.allocator(), &mut Vec::new())?;
+            let parts = progress.chunk(0).begin(
+                &chunk,
+                0,
+                col_type,
+                &tas2.allocator(),
+                &mut Vec::new(),
+                &mut None,
+            )?;
             assert!(!parts.state.pages.is_empty());
         }
         assert_eq!(tas1.tracker_used(), 0);
@@ -3585,6 +3672,7 @@ mod tests {
             col_type,
             &tas.allocator(),
             &mut Vec::new(),
+            &mut None,
             Some(&bad_oi),
         )?;
         assert!(parts.state.has_offset_index);
@@ -3594,6 +3682,7 @@ mod tests {
             col_type,
             0..1,
             &mut Vec::new(),
+            &mut None,
             &mut decompressed,
         )?;
         assert!(!ok, "corrupt offset index must trigger fallback");
@@ -3827,7 +3916,7 @@ mod tests {
                 400,
                 700,
             )?;
-            assert_eq!(decoded, ROWS);
+            assert_eq!(decoded, 700 - 400);
             file.check(&[(400, 700)], std::slice::from_ref(&bufs));
         }
 
@@ -4177,6 +4266,7 @@ mod tests {
             col_type,
             &alloc,
             &mut Vec::new(),
+            &mut None,
             Some(&bad_oi),
         )?;
         assert!(parts.state.has_offset_index);
@@ -4185,6 +4275,7 @@ mod tests {
             &padded_chunk,
             col_type,
             &mut Vec::new(),
+            &mut None,
             &mut decompressed,
         )?;
         assert!(

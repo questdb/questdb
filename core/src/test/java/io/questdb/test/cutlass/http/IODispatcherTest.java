@@ -152,6 +152,7 @@ import io.questdb.test.tools.TestMicroClock;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -248,10 +249,22 @@ public class IODispatcherTest extends AbstractTest {
 
     @Before
     public void setUp() {
+        // The tests wait for a line that CairoEngine logs, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(CairoEngine.class);
         super.setUp();
         SharedRandom.RANDOM.set(new Rnd());
         testHttpClient.setKeepConnection(false);
         Metrics.ENABLED.clear();
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(CairoEngine.class);
+        }
     }
 
     @Test
@@ -3290,6 +3303,27 @@ public class IODispatcherTest extends AbstractTest {
                 \r
                 58\r
                 {"query":"�������","error":"Bad UTF8 encoding in query text","position":0}\r
+                00\r
+                \r
+                """);
+    }
+
+    @Test
+    public void testJsonQueryBadUtf8InResourceGroup() throws Exception {
+        testJsonQuery(20, """
+                GET /query?query=select+1&resource_group=%C3%28 HTTP/1.1\r
+                Host: localhost:9001\r
+                \r
+                """, """
+                HTTP/1.1 400 Bad request\r
+                Server: questDB/1.0\r
+                Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                Transfer-Encoding: chunked\r
+                Content-Type: application/json; charset=utf-8\r
+                Keep-Alive: timeout=5, max=10000\r
+                \r
+                40\r
+                {"query":"select 1","error":"resource_group is not valid UTF-8"}\r
                 00\r
                 \r
                 """);

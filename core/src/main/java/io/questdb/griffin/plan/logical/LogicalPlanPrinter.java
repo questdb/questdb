@@ -328,7 +328,8 @@ public final class LogicalPlanPrinter {
             return isNegatablePredicate(function.argumentAt(0))
                     ? sqlPrecedence(function.argumentAt(0)) : registry.getOperatorDefinition("not").precedence;
         }
-        if (isPredicate(function) || count == 2 && (isOperator(name) || Chars.equals(name, "and") || Chars.equals(name, "or"))) {
+        if (isPredicate(function) || count == 2 && (isOperator(name) || Chars.equals(name, "or"))
+                || count >= 2 && Chars.equals(name, "and")) {
             final OperatorExpression operator = registry.getOperatorDefinition(name);
             return operator != null ? operator.precedence : 0;
         }
@@ -1052,9 +1053,17 @@ public final class LogicalPlanPrinter {
             sqlOperand(function.argumentAt(0), precedence, false);
         } else {
             final boolean isLogical = Chars.equals(name, "and") || Chars.equals(name, "or");
-            sqlOperand(function.argumentAt(0), precedence, false);
-            sink.put(' ').put(isLogical ? (Chars.equals(name, "and") ? "AND" : "OR") : name).put(' ');
-            sqlOperand(function.argumentAt(1), precedence, !isLogical);
+            final String separator = isLogical ? (Chars.equals(name, "and") ? " AND " : " OR ") : null;
+            for (int i = 0, n = function.getArgumentCount(); i < n; i++) {
+                if (i > 0) {
+                    if (separator != null) {
+                        sink.put(separator);
+                    } else {
+                        sink.put(' ').put(name).put(' ');
+                    }
+                }
+                sqlOperand(function.argumentAt(i), precedence, i > 0 && !isLogical);
+            }
         }
     }
 

@@ -86,4 +86,13 @@ public class HttpKeywordsTest {
             Assert.assertFalse(connection, HttpKeywords.isConnectionClose(new Utf8String(connection)));
         }
     }
+
+    @Test
+    public void testIsDelivered() {
+        Assert.assertTrue(HttpKeywords.isDelivered(new Utf8String("delivered")));
+        Assert.assertTrue(HttpKeywords.isDelivered(new Utf8String("DeLiVeReD")));
+        Assert.assertFalse(HttpKeywords.isDelivered(null));
+        Assert.assertFalse(HttpKeywords.isDelivered(new Utf8String("deliver")));
+        Assert.assertFalse(HttpKeywords.isDelivered(new Utf8String("deliverex")));
+    }
 }

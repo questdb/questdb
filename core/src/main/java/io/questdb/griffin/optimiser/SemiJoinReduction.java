@@ -254,8 +254,13 @@ final class SemiJoinReduction implements OptimiserPass {
             return null;
         }
         if (call.isAnd()) {
-            final BoundExpression value = pinnedValue(call.argumentAt(0), columnId);
-            return value != null ? value : pinnedValue(call.argumentAt(1), columnId);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                final BoundExpression value = pinnedValue(call.argumentAt(i), columnId);
+                if (value != null) {
+                    return value;
+                }
+            }
+            return null;
         }
         final ColumnExpression column = StorageOrderProof.pinnedColumn(call);
         if (column == null || column.getColumnId() != columnId) {

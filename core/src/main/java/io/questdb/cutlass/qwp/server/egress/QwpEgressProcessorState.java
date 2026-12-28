@@ -257,6 +257,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // Rows remaining to skip asynchronously at the start of a ResultBatch stream.
     private long rowWindowToSkip;
     private SecurityContext securityContext;
+    private @Nullable String sessionResourceGroup;
     /**
      * Streaming-state for an in-flight query. Populated when the query starts; cleared
      * (and resources freed) on completion, error, or disconnect. Lets the upgrade
@@ -590,6 +591,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         pendingHandshakeBytes = 0;
         fd = -1;
         securityContext = null;
+        sessionResourceGroup = null;
         negotiatedVersion = QwpConstants.VERSION;
         maxBatchRows = 0;  // reset to "unset"; will be set per-connection in onHeadersReady
         batchBuffer.reset();
@@ -975,6 +977,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return securityContext;
     }
 
+    public @Nullable CharSequence getSessionResourceGroup() {
+        return sessionResourceGroup;
+    }
+
     public long getStreamingBatchSeq() {
         return streamingBatchSeq;
     }
@@ -1343,6 +1349,11 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
     public void setRecvBufferLen(int recvBufferLen) {
         this.recvBufferLen = recvBufferLen;
+    }
+
+    // Keeps a copy: the execution context reuses the sequence that holds its group.
+    public void setSessionResourceGroup(@Nullable CharSequence sessionResourceGroup) {
+        this.sessionResourceGroup = Chars.toString(sessionResourceGroup);
     }
 
     public void setWsHandshakeSent(boolean wsHandshakeSent) {

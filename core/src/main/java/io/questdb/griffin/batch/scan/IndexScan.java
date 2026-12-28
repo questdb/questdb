@@ -48,6 +48,7 @@ import io.questdb.griffin.batch.kernel.NativeKeyRows;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
+import io.questdb.griffin.engine.table.ListedSymbolKeyFunction;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
@@ -676,7 +677,7 @@ public final class IndexScan implements QuietCloseable {
 
     private static int symbolKey(Function value, StaticSymbolTable symbols, TablePageFrameCursor cursor, SqlExecutionContext executionContext) throws SqlException {
         value.init(cursor, executionContext);
-        return symbols.keyOf(value.getStrA(null));
+        return ListedSymbolKeyFunction.keyOf(symbols, value, SymbolTable.VALUE_NOT_FOUND);
     }
 
     /**

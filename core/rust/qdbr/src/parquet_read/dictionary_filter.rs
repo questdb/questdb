@@ -399,6 +399,7 @@ struct Entries {
     probe_scratch: Option<ProbeScratch>,
     /// Reusable page decompression / header scratch passed to `DecodeProgress`.
     page_buf: Vec<u8>,
+    zstd_dctx: Option<zstd::zstd_safe::DCtx<'static>>,
     tier: Tier,
 }
 
@@ -432,6 +433,7 @@ impl DictionaryFilter {
                 scratch: Scratch::new(allocator),
                 probe_scratch: None,
                 page_buf: Vec::new(),
+                zstd_dctx: None,
                 tier: Tier::detect(),
             },
             allocator: allocator.clone(),
@@ -935,6 +937,7 @@ impl Test {
                 &allocator,
                 // the header of a page tells its rows
                 &mut entries.page_buf,
+                &mut entries.zstd_dctx,
                 pages.offset_index.as_deref(),
             )?;
         if !self.is_judged {
@@ -944,6 +947,7 @@ impl Test {
                     chunk,
                     column_type,
                     &mut entries.page_buf,
+                    &mut entries.zstd_dctx,
                     decompressed_pages,
                 )?;
                 if !state.has_offset_index {
@@ -965,7 +969,12 @@ impl Test {
                         state.list_missing_pages(chunk, rows.end, 0, gap_bytes, missing);
                         return Ok(Told::Missing);
                     }
-                    dict.decompress(chunk, &allocator, decompressed_pages)?;
+                    dict.decompress(
+                        chunk,
+                        &allocator,
+                        decompressed_pages,
+                        &mut entries.zstd_dctx,
+                    )?;
                     self.judge(claim.as_deref_mut(), pages, &dict.page(chunk)?, entries)?;
                 }
             }
@@ -999,6 +1008,7 @@ impl Test {
                 column_type,
                 &wanted,
                 &mut entries.page_buf,
+                &mut entries.zstd_dctx,
                 decompressed_pages,
             )?;
             if !intact {
@@ -1028,6 +1038,7 @@ impl Test {
                 column_type,
                 h_from..h_to,
                 &mut entries.page_buf,
+                &mut entries.zstd_dctx,
                 decompressed_pages,
             )? {
                 pages.mark_offset_index_absent(row_group);
@@ -1098,12 +1109,12 @@ impl Test {
             }
             if entry.shared.is_none() && entry.is_compressed() {
                 *decompressed_pages += 1;
-                entry.share(chunk, &allocator)?;
+                entry.share(chunk, &allocator, &mut entries.zstd_dctx)?;
                 keep_page(&mut state.kept, at);
             }
-            let Entries { scratch, tier, page_buf, .. } = entries;
+            let Entries { scratch, tier, page_buf, zstd_dctx, .. } = entries;
             page_buf.clear();
-            let data = entry.data(chunk, page_buf)?;
+            let data = entry.data(chunk, page_buf, zstd_dctx)?;
             let mut test = |set, has_null, out: &mut AcVec<u64>| {
                 test_rows(
                     *tier,

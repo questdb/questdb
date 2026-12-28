@@ -12,6 +12,7 @@ pub mod decode;
 pub mod decode_column;
 pub mod decode_progress;
 pub mod decoders;
+mod decompress;
 pub mod dictionary_filter;
 #[cfg(feature = "jni-exports")]
 pub mod jni;
@@ -72,6 +73,9 @@ pub struct DecodeContext {
     /// for the duration of the decode call; cleared by the caller in `finally`.
     pub dict_columns_ptr: *const u64,
     pub dict_columns_words: usize,
+    /// Lazily created ZSTD decompression context reused across the ZSTD pages this context
+    /// decodes. Remains `None` until the first ZSTD page.
+    pub(crate) zstd_dctx: Option<zstd::zstd_safe::DCtx<'static>>,
 }
 
 impl DecodeContext {
@@ -92,6 +96,7 @@ impl DecodeContext {
             allow_borrowed_data: false,
             dict_columns_ptr: std::ptr::null(),
             dict_columns_words: 0,
+            zstd_dctx: None,
         }
     }
 

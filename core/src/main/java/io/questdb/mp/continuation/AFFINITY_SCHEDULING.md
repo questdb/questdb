@@ -209,6 +209,18 @@ status and consumes the associated park permit before registering a fresh
 ready bit; an ignored interrupt therefore cannot turn idle parking into a
 permanent busy loop.
 
+An idle Worker spins through its yield phase before it naps, which suits
+gaps between requests but wastes a core when a dispatch session holds back
+a Fiber on purpose, for example until a CPU budget refills. Such a session
+calls `SuspensionScope.adviseCarrierNap()` on the carrier that has just
+unmounted the Fiber. At the end of that iteration the Worker moves its idle
+counter to the nap threshold, so the next iteration naps at once if it finds
+no work, and the grant's publication claims the ready bit and unparks it.
+Work that the carrier does after the advice, another Fiber or a Job that finds
+some, cancels it and resets the counter as usual, because the wait may be over
+by then. A Worker whose nap threshold is not below its sleep threshold has no
+nap phase and ignores the advice.
+
 ## Orphan-shard recovery
 
 An orphan is an owner shard whose Worker has exited. It is not a failed or

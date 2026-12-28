@@ -25,6 +25,7 @@
 package io.questdb.cairo;
 
 import io.questdb.ConfigReloader;
+import io.questdb.ConsoleActivity;
 import io.questdb.MessageBus;
 import io.questdb.MessageBusImpl;
 import io.questdb.Metrics;
@@ -315,6 +316,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final BackupSeqPartLock backupSeqPartLock = new BackupSeqPartLock();
     private final BatchTestHooks batchTestHooks = new BatchTestHooks();
     private final DatabaseCheckpointAgent checkpointAgent;
+    private final ConsoleActivity consoleActivity;
     private final CopyExportContext copyExportContext;
     private final CopyImportContext copyImportContext;
     private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>(false);
@@ -484,6 +486,7 @@ public class CairoEngine implements Closeable, WriterSource {
             this.ffCache = new FunctionFactoryCache(configuration, getFunctionFactories());
             this.tableFlagResolver = newTableFlagResolver(configuration);
             this.configuration = configuration;
+            this.consoleActivity = new ConsoleActivity(configuration.getMicrosecondClock());
             LIVE_ENGINES.add(this);
             this.copyImportContext = new CopyImportContext(this, configuration);
             this.copyExportContext = new CopyExportContext(this);
@@ -2562,6 +2565,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public CairoConfiguration getConfiguration() {
         return configuration;
+    }
+
+    public ConsoleActivity getConsoleActivity() {
+        return consoleActivity;
     }
 
     public CopyExportContext getCopyExportContext() {

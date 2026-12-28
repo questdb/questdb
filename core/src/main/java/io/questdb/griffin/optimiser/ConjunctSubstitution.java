@@ -59,6 +59,7 @@ import org.jetbrains.annotations.Nullable;
  */
 final class ConjunctSubstitution implements ConjunctTest {
     private final IntList columnIds = new IntList();
+    private final ObjList<BoundExpression> conjuncts = new ObjList<>();
     private final OptimiserContext context;
     private final NullRowEvaluator nullRowEvaluator;
     // the expression of each column of columnIds over input
@@ -197,10 +198,28 @@ final class ConjunctSubstitution implements ConjunctTest {
     @Nullable
     BoundExpression apply(BoundExpression predicate) throws SqlException {
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            final BoundExpression left = apply(call.argumentAt(0));
-            final BoundExpression right = left != null ? apply(call.argumentAt(1)) : null;
-            return right != null ? context.getRewriter().replaceConjunction(call, left, right) : null;
+            conjuncts.clear();
+            try {
+                LogicalPlans.collectConjuncts(call, conjuncts);
+                boolean isChanged = false;
+                for (int i = 0, n = conjuncts.size(); i < n; i++) {
+                    final BoundExpression conjunct = conjuncts.getQuick(i);
+                    final BoundExpression rewritten = applySingle(conjunct);
+                    if (rewritten == null) {
+                        return null;
+                    }
+                    conjuncts.setQuick(i, rewritten);
+                    isChanged |= rewritten != conjunct;
+                }
+                return isChanged ? context.getRewriter().replaceConjuncts(call, conjuncts) : call;
+            } finally {
+                conjuncts.clear();
+            }
         }
+        return applySingle(predicate);
+    }
+
+    private @Nullable BoundExpression applySingle(BoundExpression predicate) throws SqlException {
         final boolean hasConstant = !predicate.walk(variableReads);
         final BoundExpression overColumns = context.getRewriter().replaceCalls(predicate, convertedReads);
         if (error != null) {
@@ -223,6 +242,7 @@ final class ConjunctSubstitution implements ConjunctTest {
 
     void clear() {
         columnIds.clear();
+        conjuncts.clear();
         values.clear();
         input = null;
         error = null;

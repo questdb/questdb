@@ -24,6 +24,7 @@ use crate::parquet_read::decoders::{
     RleLocalIsGlobalSymbolDictDecoder, F32_MAX_SAFE_FOR_I32, F32_MAX_SAFE_FOR_I64,
     F64_MAX_SAFE_FOR_I64,
 };
+use crate::parquet_read::decompress::zstd_decompress_page;
 use crate::parquet_read::page::{
     split_buffer, DataPage, DictPage, LevelPosition, StoredPage, ValuePosition,
 };
@@ -37,7 +38,7 @@ use parquet2::deserialize::HybridEncoded;
 use std::sync::Arc;
 
 use parquet2::encoding::{uleb128, Encoding};
-use parquet2::page::DataPageHeader;
+use parquet2::page::{DataPageHeader, DataPageHeaderV2};
 use parquet2::read::{SlicedDataPage, SlicedDictPage};
 use parquet2::schema::types::{PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType};
 use qdb_core::col_type::{nulls, ColumnType, ColumnTypeTag, Long128, Long256};
@@ -3788,10 +3789,14 @@ pub(super) fn decompress_page(
     values: &[u8],
     size: usize,
     buffer: &mut Vec<u8>,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<()> {
     make_page_room(buffer, size)?;
     if compression == Compression::Lz4Raw && size > levels.len() {
         return decompress_lz4_page(levels, values, size, buffer);
+    }
+    if compression == Compression::Zstd && size > levels.len() {
+        return zstd_decompress_page(levels, values, size, buffer, zstd_dctx);
     }
     parquet2::compression::decompress_page(compression, levels, values, size, buffer)?;
     Ok(())
@@ -3853,6 +3858,7 @@ fn decompress_lz4_page(
 pub(crate) fn decompress_sliced_dict<'a>(
     page: SlicedDictPage<'a>,
     buffer: &'a mut Vec<u8>,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<DictPage<'a>> {
     let buf = if page.compression != Compression::Uncompressed {
         decompress_page(
@@ -3861,6 +3867,7 @@ pub(crate) fn decompress_sliced_dict<'a>(
             page.buffer,
             page.uncompressed_size,
             buffer,
+            zstd_dctx,
         )?;
         buffer
     } else {
@@ -3876,17 +3883,19 @@ pub(crate) fn decompress_sliced_dict<'a>(
 pub(crate) fn decompress_sliced_data<'a>(
     page: &'a SlicedDataPage<'a>,
     decompress_buffer: &'a mut Vec<u8>,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<DataPage<'a>> {
-    decompress_stored(&page.into(), decompress_buffer)
+    decompress_stored(&page.into(), decompress_buffer, zstd_dctx)
 }
 
 /// The page that a chunk stores as `page`: where it lies, or decompressed into `buffer`.
 pub(super) fn decompress_stored<'a>(
     page: &StoredPage<'a>,
     decompress_buffer: &'a mut Vec<u8>,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<DataPage<'a>> {
     let buffer = if page.is_compressed() {
-        decompress_stored_into(page, decompress_buffer)?;
+        decompress_stored_into(page, decompress_buffer, zstd_dctx)?;
         decompress_buffer
     } else {
         // A V2 page with is_compressed=false is already uncompressed even when
@@ -3906,40 +3915,54 @@ pub(super) fn decompress_stored<'a>(
     Ok(DataPage { buffer, ..page.page })
 }
 
+fn v2_levels_offset(
+    header: &DataPageHeaderV2,
+    uncompressed_size: usize,
+    compressed_len: usize,
+) -> ParquetResult<usize> {
+    let err = || {
+        fmt_err!(
+            Layout,
+            "V2 Page Header reported incorrect offset to compressed data"
+        )
+    };
+    let def_len = usize::try_from(header.definition_levels_byte_length).map_err(|_| err())?;
+    let rep_len = usize::try_from(header.repetition_levels_byte_length).map_err(|_| err())?;
+    let offset = def_len.checked_add(rep_len).ok_or_else(err)?;
+    if offset > uncompressed_size || offset > compressed_len {
+        return Err(err());
+    }
+    Ok(offset)
+}
+
 pub(super) fn decompress_sliced_data_into(
     page: &SlicedDataPage<'_>,
     decompress_buffer: &mut Vec<u8>,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<()> {
-    decompress_stored_into(&page.into(), decompress_buffer)
+    decompress_stored_into(&page.into(), decompress_buffer, zstd_dctx)
 }
 
 pub(super) fn decompress_stored_into(
     page: &StoredPage<'_>,
     decompress_buffer: &mut Vec<u8>,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<()> {
     debug_assert!(page.is_compressed());
     let levels_size = match page.page.header {
         DataPageHeader::V1(_) => 0,
         DataPageHeader::V2(header) => {
-            (header.definition_levels_byte_length + header.repetition_levels_byte_length) as usize
+            v2_levels_offset(header, page.uncompressed_size, page.page.buffer.len())?
         }
     };
-    let (levels, values) = page
-        .page
-        .buffer
-        .split_at_checked(levels_size)
-        .ok_or_else(|| {
-            fmt_err!(
-                Layout,
-                "V2 Page Header reported incorrect offset to compressed data"
-            )
-        })?;
+    let (levels, values) = page.page.buffer.split_at(levels_size);
     decompress_page(
         page.compression,
         levels,
         values,
         page.uncompressed_size,
         decompress_buffer,
+        zstd_dctx,
     )
 }
 
@@ -3997,7 +4020,8 @@ pub(super) fn page_row_count(page: &DataPage, column_type: ColumnType) -> Parque
 mod tests {
     use super::{
         decode_dict_codes_page, decode_dict_codes_page_filtered, decode_page, decode_page_filtered,
-        decompress_page, decompress_sliced_data, decompress_sliced_dict, make_page_room,
+        decompress_page, decompress_sliced_data, decompress_sliced_data_into,
+        decompress_sliced_dict, make_page_room,
     };
     use crate::allocator::{AcVec, TestAllocatorState};
     use crate::parquet::error::{ParquetErrorReason, ParquetResult};
@@ -6660,7 +6684,15 @@ mod tests {
             compress(options, &values, &mut body).unwrap();
             body.truncate(body.len() / 2);
             let mut buf = vec![0xAB_u8; 2_000];
-            decompress_page(options.into(), &[0xCC; 3], &body, 1_003, &mut buf).unwrap_err();
+            decompress_page(
+                options.into(),
+                &[0xCC; 3],
+                &body,
+                1_003,
+                &mut buf,
+                &mut None,
+            )
+            .unwrap_err();
             assert_eq!((0, 2_000), (buf.len(), buf.capacity()), "{options:?}");
             // SAFETY: the vector was created with 2,000 bytes, none of which has become
             // uninitialized since.
@@ -6682,7 +6714,14 @@ mod tests {
                 for held in [0, 500, 2_000] {
                     let page = |body: &[u8], size: usize| {
                         let mut buf = vec![0xAB_u8; held];
-                        let result = decompress_page(options.into(), levels, body, size, &mut buf);
+                        let result = decompress_page(
+                            options.into(),
+                            levels,
+                            body,
+                            size,
+                            &mut buf,
+                            &mut None,
+                        );
                         assert!(result.is_ok() || buf.is_empty(), "{options:?}");
                         result.map(|_| buf).map_err(|error| error.to_string())
                     };
@@ -6711,7 +6750,7 @@ mod tests {
         compress(CompressionOptions::Lz4Raw, &values, &mut body).unwrap();
         for (body, size) in [(&body[..], 999), (&body[..body.len() - 1], 1_000), (&[], 7)] {
             let mut buf = Vec::new();
-            let error = decompress_page(Compression::Lz4Raw, &[], body, size, &mut buf);
+            let error = decompress_page(Compression::Lz4Raw, &[], body, size, &mut buf, &mut None);
             assert_eq!(
                 format!("lz4: the block is malformed or has more than {size} bytes"),
                 error.unwrap_err().to_string()
@@ -6756,7 +6795,8 @@ mod tests {
         let page = v2_uncompressed_page(&body, body.len());
         let mut decompress_buffer = Vec::new();
         {
-            let data_page = decompress_sliced_data(&page, &mut decompress_buffer).unwrap();
+            let data_page =
+                decompress_sliced_data(&page, &mut decompress_buffer, &mut None).unwrap();
             assert_eq!(data_page.buffer, &body[..]);
             assert_eq!(
                 data_page.buffer.as_ptr(),
@@ -6774,7 +6814,7 @@ mod tests {
         // a header whose uncompressed_size disagrees with the body still errors.
         let bad = v2_uncompressed_page(&body, body.len() + 1);
         let mut scratch = Vec::new();
-        let err = decompress_sliced_data(&bad, &mut scratch).unwrap_err();
+        let err = decompress_sliced_data(&bad, &mut scratch, &mut None).unwrap_err();
         assert!(
             err.to_string().contains("incorrect decompressed size"),
             "unexpected error: {err}"
@@ -6814,7 +6854,7 @@ mod tests {
             descriptor: int32_descriptor(),
         };
         let mut decompress_buffer = Vec::new();
-        let data_page = decompress_sliced_data(&page, &mut decompress_buffer).unwrap();
+        let data_page = decompress_sliced_data(&page, &mut decompress_buffer, &mut None).unwrap();
         assert_eq!(data_page.buffer, &values[..]);
     }
 
@@ -6844,7 +6884,7 @@ mod tests {
             descriptor: int32_descriptor(),
         };
         let mut decompress_buffer = Vec::new();
-        let data_page = decompress_sliced_data(&page, &mut decompress_buffer).unwrap();
+        let data_page = decompress_sliced_data(&page, &mut decompress_buffer, &mut None).unwrap();
         let mut expected = levels.to_vec();
         expected.extend_from_slice(&values);
         assert_eq!(data_page.buffer, &expected[..]);
@@ -6864,7 +6904,7 @@ mod tests {
             is_sorted: false,
         };
         let mut buffer = Vec::new();
-        let dict = decompress_sliced_dict(page, &mut buffer).unwrap();
+        let dict = decompress_sliced_dict(page, &mut buffer, &mut None).unwrap();
         assert_eq!(dict.buffer, &values[..]);
         assert_eq!(dict.num_values, 12);
     }
@@ -6890,7 +6930,7 @@ mod tests {
         };
         let mut decompress_buffer = Vec::new();
         assert!(
-            decompress_sliced_data(&page, &mut decompress_buffer).is_err(),
+            decompress_sliced_data(&page, &mut decompress_buffer, &mut None).is_err(),
             "a compressed page whose uncompressed_size under-claims the body must error"
         );
     }
@@ -6922,9 +6962,277 @@ mod tests {
         };
         let mut decompress_buffer = Vec::new();
         assert!(
-            decompress_sliced_data(&page, &mut decompress_buffer).is_err(),
+            decompress_sliced_data(&page, &mut decompress_buffer, &mut None).is_err(),
             "a V2 compressed page whose uncompressed_size under-claims the body must error"
         );
+    }
+
+    #[test]
+    fn decompress_sliced_data_v2_invalid_levels_offset_errors() {
+        fn v2_page(
+            body: &[u8],
+            uncompressed_size: usize,
+            def_len: i32,
+            rep_len: i32,
+        ) -> SlicedDataPage<'_> {
+            SlicedDataPage {
+                header: DataPageHeader::V2(DataPageHeaderV2 {
+                    num_values: 16,
+                    num_nulls: 0,
+                    num_rows: 16,
+                    encoding: Encoding::Plain.into(),
+                    definition_levels_byte_length: def_len,
+                    repetition_levels_byte_length: rep_len,
+                    is_compressed: Some(true),
+                    statistics: None,
+                }),
+                buffer: body,
+                compression: Compression::Snappy,
+                uncompressed_size,
+                descriptor: int32_descriptor(),
+            }
+        }
+
+        // Compressible payload so compressed.len() < values.len(), letting us
+        // isolate `offset > buffer.len()` from `offset > uncompressed_size`.
+        let values = vec![0x42u8; 64];
+        let compressed = snappy_compress(&values);
+        assert!(compressed.len() > 2 && compressed.len() < values.len());
+
+        let cases = [
+            (-1, 0, values.len(), "negative def_len"),
+            (0, -1, values.len(), "negative rep_len"),
+            (-1, 1, values.len(), "cancelling negative def_len + rep_len"),
+            (1, -1, values.len(), "cancelling def_len + negative rep_len"),
+            (i32::MIN, i32::MIN, values.len(), "i32::MIN + i32::MIN"),
+            (i32::MAX, 1, values.len(), "i32::MAX + 1 overflow"),
+            (1, i32::MAX, values.len(), "1 + i32::MAX overflow"),
+            (i32::MAX, i32::MAX, values.len(), "i32::MAX + i32::MAX"),
+            (3, 0, 2, "offset > uncompressed_size"),
+            (
+                compressed.len() as i32 + 1,
+                0,
+                values.len(),
+                "offset > buffer.len()",
+            ),
+        ];
+
+        for (def_len, rep_len, uncompressed_size, label) in cases {
+            let page = v2_page(&compressed, uncompressed_size, def_len, rep_len);
+            let mut into_buf = Vec::new();
+            let mut append_buf = Vec::new();
+            for (path, res) in [
+                (
+                    "decompress_sliced_data",
+                    decompress_sliced_data(&page, &mut into_buf, &mut None).map(|_| ()),
+                ),
+                (
+                    "decompress_sliced_data_into",
+                    decompress_sliced_data_into(&page, &mut append_buf, &mut None),
+                ),
+            ] {
+                let Err(err) = res else {
+                    panic!("{path} should reject {label}");
+                };
+                assert!(
+                    matches!(err.reason(), ParquetErrorReason::Layout),
+                    "{path} ({label}): expected Layout, got {err:?}"
+                );
+                assert!(
+                    err.to_string()
+                        .contains("V2 Page Header reported incorrect offset to compressed data"),
+                    "{path} ({label}): unexpected error: {err}"
+                );
+            }
+        }
+
+        // Valid V2 page with both def and rep levels round-trips through both paths.
+        let levels = [0xAAu8, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut body = levels.to_vec();
+        body.extend_from_slice(&compressed);
+        let valid = v2_page(&body, levels.len() + values.len(), 2, 3);
+        let mut expected = levels.to_vec();
+        expected.extend_from_slice(&values);
+
+        let mut into_buf = Vec::new();
+        let data_page = decompress_sliced_data(&valid, &mut into_buf, &mut None).unwrap();
+        assert_eq!(data_page.buffer, &expected[..]);
+
+        let mut append_buf = Vec::new();
+        decompress_sliced_data_into(&valid, &mut append_buf, &mut None).unwrap();
+        assert_eq!(append_buf, expected);
+    }
+
+    fn compress_with(c: CompressionOptions, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        compress(c, data, &mut out).unwrap();
+        out
+    }
+
+    /// A data page of `compression`: V1 when `levels` is None, otherwise V2 with `levels`
+    /// uncompressed level bytes ahead of the compressed values in `body`.
+    fn codec_page(
+        compression: Compression,
+        body: &[u8],
+        uncompressed_size: usize,
+        levels: Option<usize>,
+    ) -> SlicedDataPage<'_> {
+        let header = match levels {
+            None => DataPageHeader::V1(DataPageHeaderV1 {
+                num_values: 1,
+                encoding: Encoding::Plain.into(),
+                definition_level_encoding: Encoding::Rle.into(),
+                repetition_level_encoding: Encoding::Rle.into(),
+                statistics: None,
+            }),
+            Some(levels) => DataPageHeader::V2(DataPageHeaderV2 {
+                num_values: 1,
+                num_nulls: 0,
+                num_rows: 1,
+                encoding: Encoding::Plain.into(),
+                definition_levels_byte_length: levels as i32,
+                repetition_levels_byte_length: 0,
+                is_compressed: Some(true),
+                statistics: None,
+            }),
+        };
+        SlicedDataPage {
+            header,
+            buffer: body,
+            compression,
+            uncompressed_size,
+            descriptor: int32_descriptor(),
+        }
+    }
+
+    #[test]
+    fn decompress_sliced_data_reuses_its_buffer_and_zstd_context_across_pages() {
+        use crate::parquet_read::decompress::ZSTD_DCTX_CREATED;
+
+        let zstd = CompressionOptions::Zstd(None);
+        let levels = [0x01u8, 0x02, 0x03];
+        let pages: Vec<Vec<u8>> = [5000u32, 300, 2000]
+            .iter()
+            .map(|&len| (0..len).map(|x| (x * 31 % 97) as u8).collect())
+            .collect();
+        for c in [
+            CompressionOptions::Lz4Raw,
+            zstd,
+            CompressionOptions::Snappy,
+            CompressionOptions::Gzip(None),
+            CompressionOptions::Brotli(None),
+        ] {
+            for is_v2 in [false, true] {
+                ZSTD_DCTX_CREATED.set(0);
+                // The buffer holds a previous, longer page.
+                let mut buffer = vec![0xABu8; 8192];
+                let mut zstd_dctx = None;
+                for values in &pages {
+                    let level_bytes: &[u8] = if is_v2 { &levels } else { &[] };
+                    let mut body = level_bytes.to_vec();
+                    body.extend_from_slice(&compress_with(c, values));
+                    let mut expected = level_bytes.to_vec();
+                    expected.extend_from_slice(values);
+                    let page = codec_page(
+                        c.into(),
+                        &body,
+                        expected.len(),
+                        is_v2.then_some(levels.len()),
+                    );
+                    let data = decompress_sliced_data(&page, &mut buffer, &mut zstd_dctx).unwrap();
+                    assert_eq!(
+                        data.buffer,
+                        expected.as_slice(),
+                        "{c:?} V2 {is_v2} len {}",
+                        values.len()
+                    );
+                }
+                assert_eq!(
+                    ZSTD_DCTX_CREATED.get(),
+                    usize::from(c == zstd),
+                    "{c:?} V2 {is_v2}"
+                );
+                assert_eq!(zstd_dctx.is_some(), c == zstd, "{c:?} V2 {is_v2}");
+            }
+        }
+    }
+
+    #[test]
+    fn decompress_sliced_data_checks_zstd_and_lz4_raw_page_sizes_in_a_reused_buffer() {
+        let values: Vec<u8> = (0..1000u32).map(|x| (x % 13) as u8).collect();
+
+        // A ZSTD page whose header declares fewer bytes than its frame holds fails, even when the
+        // reused buffer has room for the whole frame.
+        let zstd = compress_with(CompressionOptions::Zstd(None), &values);
+        let page = codec_page(Compression::Zstd, &zstd, 600, None);
+        let mut buffer = vec![0xABu8; 4096];
+        let err = decompress_sliced_data(&page, &mut buffer, &mut None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("zstd: the page has 1000 bytes instead of 600"),
+            "{err}"
+        );
+
+        // So does a corrupt one.
+        let corrupt = codec_page(Compression::Zstd, &zstd[..zstd.len() / 2], 1000, None);
+        let err = decompress_sliced_data(&corrupt, &mut buffer, &mut None).unwrap_err();
+        assert!(
+            err.to_string().contains("could not decompress ZSTD page"),
+            "{err}"
+        );
+
+        // A size no allocation can hold fails cleanly instead of aborting.
+        for codec in [Compression::Zstd, Compression::Lz4Raw] {
+            let huge = codec_page(codec, &zstd, usize::MAX, None);
+            let err = decompress_sliced_data(&huge, &mut buffer, &mut None).unwrap_err();
+            assert!(
+                matches!(err.reason(), ParquetErrorReason::OutOfMemory(_)),
+                "{codec:?}: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("cannot allocate"),
+                "{codec:?}: {err}"
+            );
+        }
+
+        // An LZ4_RAW block shorter than its header declares fails cleanly instead of exposing
+        // stale bytes from the previous page.
+        let lz4 = compress_with(CompressionOptions::Lz4Raw, &values);
+        let page = codec_page(Compression::Lz4Raw, &lz4, 1500, None);
+        let mut buffer = vec![0xABu8; 4096];
+        let err = decompress_sliced_data(&page, &mut buffer, &mut None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("lz4: the page has 1000 bytes instead of 1500"),
+            "{err}"
+        );
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn decompress_sliced_dict_reuses_its_buffer_and_zstd_context() {
+        use crate::parquet_read::decompress::ZSTD_DCTX_CREATED;
+
+        let zstd = CompressionOptions::Zstd(None);
+        for c in [CompressionOptions::Lz4Raw, zstd, CompressionOptions::Snappy] {
+            ZSTD_DCTX_CREATED.set(0);
+            let mut buffer = vec![0xABu8; 8192];
+            let mut zstd_dctx = None;
+            for len in [3000u32, 100] {
+                let values: Vec<u8> = (0..len).map(|x| (x * 17 % 89) as u8).collect();
+                let compressed = compress_with(c, &values);
+                let page = SlicedDictPage {
+                    buffer: &compressed,
+                    compression: c.into(),
+                    uncompressed_size: values.len(),
+                    num_values: 4,
+                    is_sorted: false,
+                };
+                let dict = decompress_sliced_dict(page, &mut buffer, &mut zstd_dctx).unwrap();
+                assert_eq!(dict.buffer, values.as_slice(), "{c:?} len {len}");
+            }
+            assert_eq!(ZSTD_DCTX_CREATED.get(), usize::from(c == zstd), "{c:?}");
+        }
     }
 
     // Regenerates the committed end-to-end fixture

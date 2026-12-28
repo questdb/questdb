@@ -163,6 +163,24 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testAndChainInOneRegisterWidth() throws Exception {
+        // operands of one width run without short circuits: the conjuncts go on the stack from the last to the first,
+        // and an AND joins the first with each of the others
+        serialize("anint > 1 and anint < 9 and anint != 5");
+        assertIR("(i32 5L)(i32 anint)(<>)(i32 9L)(i32 anint)(<)(i32 1L)(i32 anint)(>)(&&)(&&)(ret)");
+        assertIRStackBalanced();
+
+        serialize("anint > 1 and (anint = 2 or anint = 3) and not anint = 5 and anint in (2, 3, 4) and anint < 9");
+        assertIR("(i32 9L)(i32 anint)(<)" +
+                "(i32 2L)(i32 anint)(=)(i32 3L)(i32 anint)(=)(i32 4L)(i32 anint)(=)(||)(||)" +
+                "(i32 5L)(i32 anint)(<>)" +
+                "(i32 3L)(i32 anint)(=)(i32 2L)(i32 anint)(=)(||)" +
+                "(i32 1L)(i32 anint)(>)" +
+                "(&&)(&&)(&&)(&&)(ret)");
+        assertIRStackBalanced();
+    }
+
+    @Test
     public void testAndChainShortCircuit() throws Exception {
         // Pure AND chain with mixed sizes -> short-circuit with predicate reordering
         serialize("along = 1 and anint = 2");
@@ -170,6 +188,10 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
         serialize("along = 1 and anint = 2 and ashort = 3");
         assertIR("(i64 1L)(i64 along)(=)(&&_sc)(i32 2L)(i32 anint)(=)(&&_sc)(i16 3L)(i16 ashort)(=)(ret)");
+
+        // a disjunction among the conjuncts takes the short circuits away
+        serialize("along = 1 and anint = 2 and (ashort = 3 or abyte = 4)");
+        assertIR("(i8 4L)(i8 abyte)(=)(i16 3L)(i16 ashort)(=)(||)(i32 2L)(i32 anint)(=)(i64 1L)(i64 along)(=)(&&)(&&)(ret)");
 
         // With NOT operator
         serialize("along = 1 and not anint = 2");
@@ -4364,7 +4386,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 expr = "along > anint and not (anint > 7 or along = 8)";
                 options = serialize(ir, expr, false, false, true);
                 assertIR(ir, expr,
-                        "(i64 8L)(i64 along)(<>)(i32 7L)(i32 anint)(!>)(&&)(i32 anint)(sx_i64)(i64 along)(>)(&&)(ret)");
+                        "(i64 8L)(i64 along)(<>)(i32 7L)(i32 anint)(!>)(i32 anint)(sx_i64)(i64 along)(>)(&&)(&&)(ret)");
                 assertOptionsHint(expr, options, OptionsHint.WIDE_LANE);
 
                 expr = "not (anint = 7 and along = 8) and along > anint";
@@ -4399,7 +4421,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 expr = "along > anint and (anint = 7 and along = 8)";
                 options = serialize(ir, expr, false, false, true);
                 assertIR(ir, expr,
-                        "(i64 8L)(i64 along)(=)(i32 7L)(i32 anint)(=)(&&)(i32 anint)(sx_i64)(i64 along)(>)(&&)(ret)");
+                        "(i64 8L)(i64 along)(=)(i32 7L)(i32 anint)(=)(i32 anint)(sx_i64)(i64 along)(>)(&&)(&&)(ret)");
                 assertOptionsHint(expr, options, OptionsHint.WIDE_LANE);
 
                 // Boolean equality between two comparisons is not split by De Morgan and stays ONE
