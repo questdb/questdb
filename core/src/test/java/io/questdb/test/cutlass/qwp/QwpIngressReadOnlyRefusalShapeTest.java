@@ -400,7 +400,167 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
         });
     }
 
-    private static final class StagedDelegateWriter implements io.questdb.cairo.TableWriterAPI, io.questdb.cairo.StagedTableWriter {
+    @Test
+    public void testHappyPathQwpStagedCommitSkipsMetadataPoolLookup() throws Exception {
+        // M1: Happy-path WS QWP commits must perform zero engine.getTableMetadata() / _txn reloads,
+        // while error paths still evaluate DEDUP vs non-DEDUP lazily.
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+            final java.util.concurrent.atomic.AtomicInteger metadataLookups = new java.util.concurrent.atomic.AtomicInteger();
+            final java.util.concurrent.atomic.AtomicBoolean acceptedStaged = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicReference<RuntimeException> commitFailure = new java.util.concurrent.atomic.AtomicReference<>();
+            final io.questdb.cairo.CairoEngine fakeEngine = new io.questdb.cairo.CairoEngine(fakeConfig) {
+                @Override
+                public io.questdb.cairo.sql.TableMetadata getTableMetadata(io.questdb.cairo.TableToken tableToken) {
+                    metadataLookups.incrementAndGet();
+                    return super.getTableMetadata(tableToken);
+                }
+
+                @Override
+                public io.questdb.cairo.TableWriterAPI getTableWriterAPI(io.questdb.cairo.TableToken tableToken, String lockReason) {
+                    return new StagedDelegateWriter(super.getTableWriterAPI(tableToken, lockReason), acceptedStaged, commitFailure);
+                }
+            };
+            try {
+                fakeEngine.execute("CREATE TABLE lazy_non_dedup (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE lazy_dedup (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL DEDUP UPSERT KEYS(timestamp)");
+                final byte[] nonDedupMsg = oneRowMessage("lazy_non_dedup");
+                final byte[] dedupMsg = oneRowMessage("lazy_dedup");
+                final QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, fakeEngine, lineConfig);
+                try {
+                    state.of(1, AllowAllSecurityContext.INSTANCE);
+                    // Prime TUD cache on first commit, then measure steady-state happy-path commits.
+                    Assert.assertFalse(driveBatch(state, nonDedupMsg));
+                    Assert.assertTrue(state.isOk());
+                    Assert.assertFalse(driveBatch(state, dedupMsg));
+                    Assert.assertTrue(state.isOk());
+
+                    metadataLookups.set(0);
+                    for (int i = 0; i < 5; i++) {
+                        Assert.assertFalse(driveBatch(state, nonDedupMsg));
+                        Assert.assertTrue(state.isOk());
+                        Assert.assertFalse(driveBatch(state, dedupMsg));
+                        Assert.assertTrue(state.isOk());
+                    }
+                    Assert.assertEquals("happy-path QWP commits must perform 0 getTableMetadata calls", 0, metadataLookups.get());
+
+                    // Error path must still resolve lazily: non-DEDUP escalates, DEDUP stays retriable.
+                    acceptedStaged.set(true);
+                    commitFailure.set(io.questdb.cairo.EntryUnavailableException.instance("post-accept fault"));
+                    Assert.assertFalse(driveBatch(state, nonDedupMsg));
+                    Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                    Assert.assertTrue("error path must lazily inspect metadata", metadataLookups.get() > 0);
+
+                    state.onDisconnected();
+                    state.clear();
+                    state.of(2, AllowAllSecurityContext.INSTANCE);
+                    Assert.assertFalse(driveBatch(state, dedupMsg));
+                    Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
+                } finally {
+                    state.onDisconnected();
+                    state.close();
+                }
+            } finally {
+                fakeEngine.close();
+            }
+        });
+    }
+
+    @Test
+    public void testPrepareStagedWritersAuthorizesWalTablesBeforeCommitting() throws Exception {
+        // D4: QwpTudCache.prepareStagedWriters() must authorize non-staged WAL tables BEFORE
+        // StagedTableWriterBatch executes, so [Delta_ok, Wal_ok, Wal_deny] commits 0 rows and
+        // throws SECURITY_ERROR (killing any mutation that deletes the WAL authorizeCommit branch).
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+            final java.util.concurrent.atomic.AtomicInteger stagedAccepts = new java.util.concurrent.atomic.AtomicInteger();
+            final io.questdb.cairo.CairoEngine fakeEngine = new io.questdb.cairo.CairoEngine(fakeConfig) {
+                @Override
+                public io.questdb.cairo.TableWriterAPI getTableWriterAPI(io.questdb.cairo.TableToken tableToken, String lockReason) {
+                    final io.questdb.cairo.TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                    if ("d4_staged_ok".equals(tableToken.getTableName())) {
+                        return new StagedDelegateWriter(
+                                delegate,
+                                new java.util.concurrent.atomic.AtomicBoolean(),
+                                new java.util.concurrent.atomic.AtomicReference<>()
+                        ) {
+                            @Override
+                            public void acceptAndPublishStagedCommit() {
+                                stagedAccepts.incrementAndGet();
+                                delegate.commit();
+                            }
+                        };
+                    }
+                    return delegate;
+                }
+            };
+            try {
+                fakeEngine.execute("CREATE TABLE d4_staged_ok (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE d4_wal_ok (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE d4_wal_deny (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                final io.questdb.cairo.security.ReadOnlySecurityContext denyWal3 = new io.questdb.cairo.security.ReadOnlySecurityContext() {
+                    @Override
+                    public void authorizeInsert(io.questdb.cairo.TableToken tableToken) {
+                        if ("d4_wal_deny".equals(tableToken.getTableName())) {
+                            throw CairoException.authorization().put("denied insert on d4_wal_deny");
+                        }
+                    }
+
+                    @Override
+                    public void authorizeTableCreate() {
+                    }
+                };
+                try (io.questdb.cutlass.qwp.server.QwpTudCache cache = new io.questdb.cutlass.qwp.server.QwpTudCache(
+                        fakeEngine,
+                        true,
+                        true,
+                        new io.questdb.cutlass.line.tcp.DefaultColumnTypes(lineConfig),
+                        io.questdb.cairo.PartitionBy.DAY
+                )) {
+                    for (String tbl : new String[]{"d4_staged_ok", "d4_wal_ok", "d4_wal_deny"}) {
+                        final io.questdb.cutlass.line.tcp.WalTableUpdateDetails tud = cache.getTableUpdateDetails(
+                                denyWal3,
+                                new io.questdb.std.str.Utf8String(tbl),
+                                null,
+                                null,
+                                4
+                        );
+                        final io.questdb.cairo.TableWriter.Row row = tud.getWriter().newRow(1_000_000L);
+                        row.putLong(0, 7L);
+                        row.append();
+                    }
+                    try {
+                        cache.commitAll();
+                        Assert.fail("expected authorization error for d4_wal_deny");
+                    } catch (CairoException ce) {
+                        Assert.assertTrue("expected authorization exception, got: " + ce, ce.isAuthorizationError());
+                    } catch (Throwable th) {
+                        throw new AssertionError("unexpected throwable", th);
+                    }
+                }
+                Assert.assertEquals("staged table must not be accepted when sibling WAL ACL check fails", 0, stagedAccepts.get());
+                try (io.questdb.cairo.wal.ApplyWal2TableJob job = new io.questdb.cairo.wal.ApplyWal2TableJob(fakeEngine, 0)) {
+                    while (job.run(io.questdb.mp.Job.RUNNING_STATUS)) {
+                        // drain WAL apply
+                    }
+                }
+                for (String tbl : new String[]{"d4_staged_ok", "d4_wal_ok", "d4_wal_deny"}) {
+                    try (io.questdb.cairo.TableReader reader = fakeEngine.getReader(tbl)) {
+                        Assert.assertEquals("table must have 0 committed rows: " + tbl, 0L, reader.size());
+                    }
+                }
+            } finally {
+                fakeEngine.close();
+            }
+        });
+    }
+
+    private static class StagedDelegateWriter implements io.questdb.cairo.TableWriterAPI, io.questdb.cairo.StagedTableWriter {
         private final java.util.concurrent.atomic.AtomicBoolean acceptedStagedCommit;
         private final java.util.concurrent.atomic.AtomicReference<RuntimeException> commitFailure;
         private final io.questdb.cairo.TableWriterAPI delegate;

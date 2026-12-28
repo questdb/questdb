@@ -49,6 +49,7 @@ import io.questdb.mp.SCSequence;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.network.IODispatcher;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
@@ -104,6 +105,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
     private final Path path = new Path();
     private final MPSequence[] pubSeq;
     private final RingQueue<LineTcpMeasurementEvent>[] queue;
+    private final IntHashSet seenDeferredTableIds = new IntHashSet();
     private final long spinLockTimeoutMs;
     private final StringSink[] tableNameSinks;
     private final TableStructureAdapter tableStructureAdapter;
@@ -818,20 +820,17 @@ public class LineTcpMeasurementScheduler implements Closeable {
 
     private TableUpdateDetails nextDeferredClosingWalTud(long now) {
         synchronized (deferredClosingLock) {
-            outer:
+            seenDeferredTableIds.clear();
             for (int i = 0, n = deferredClosingWalTuds.size(); i < n; i++) {
                 final TableUpdateDetails tud = deferredClosingWalTuds.getQuick(i);
-                if (tud.getNextDeferredCommitMillis() > now) {
-                    continue;
-                }
                 final int tableId = tud.getTableToken().getTableId();
-                for (int j = 0; j < i; j++) {
-                    if (deferredClosingWalTuds.getQuick(j).getTableToken().getTableId() == tableId) {
-                        continue outer;
-                    }
+                // Record every earlier tableId BEFORE checking the retry timestamp so a
+                // later due entry can never leapfrog an earlier in-flight/retrying entry
+                // for the same table (preserving FIFO/DEDUP ordering).
+                if (seenDeferredTableIds.add(tableId) && tud.getNextDeferredCommitMillis() <= now) {
+                    tud.setNextDeferredCommitMillis(Long.MAX_VALUE);
+                    return tud;
                 }
-                tud.setNextDeferredCommitMillis(Long.MAX_VALUE);
-                return tud;
             }
         }
         return null;

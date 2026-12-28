@@ -30,7 +30,6 @@ import io.questdb.network.IODispatcher;
 import io.questdb.network.IOOperation;
 import io.questdb.network.IORequestProcessor;
 import io.questdb.std.Misc;
-import io.questdb.std.ObjList;
 import io.questdb.std.Pool;
 import io.questdb.std.Utf8StringObjHashMap;
 import io.questdb.std.WeakClosableObjectPool;
@@ -38,6 +37,8 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.Utf8String;
 import org.jetbrains.annotations.NotNull;
+
+import java.util.ArrayDeque;
 
 import static io.questdb.network.IODispatcher.DISCONNECT_REASON_RETRY_FAILED;
 import static io.questdb.network.IODispatcher.DISCONNECT_REASON_UNKNOWN_OPERATION;
@@ -48,7 +49,7 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
     private static final int IO_TABLE_BUSY = 2;
     private final static Log LOG = LogFactory.getLog(LineTcpNetworkIOJob.class);
     private static final long TABLE_BUSY_RETRY_DELAY_MS = 2;
-    private final ObjList<LineTcpConnectionContext> deferredContexts = new ObjList<>();
+    private final ArrayDeque<LineTcpConnectionContext> deferredContexts = new ArrayDeque<>();
     private final IODispatcher<LineTcpConnectionContext> dispatcher;
     private final long maintenanceInterval;
     private final MillisecondClock millisecondClock;
@@ -94,10 +95,10 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
             dispatcher.disconnect(busyContext, DISCONNECT_REASON_RETRY_FAILED);
             busyContext = null;
         }
-        for (int i = 0, n = deferredContexts.size(); i < n; i++) {
-            dispatcher.disconnect(deferredContexts.getQuick(i), DISCONNECT_REASON_RETRY_FAILED);
+        LineTcpConnectionContext deferred;
+        while ((deferred = deferredContexts.pollFirst()) != null) {
+            dispatcher.disconnect(deferred, DISCONNECT_REASON_RETRY_FAILED);
         }
-        deferredContexts.clear();
         Misc.free(unusedSymbolCaches);
     }
 
@@ -136,7 +137,7 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
             }
             if (res == IO_TABLE_BUSY) {
                 busyContext.setTableBusyRetryAfterMillis(millisecondClock.getTicks() + TABLE_BUSY_RETRY_DELAY_MS);
-                deferredContexts.add(busyContext);
+                deferredContexts.addLast(busyContext);
             } else {
                 LOG.debug().$("context is no longer waiting on a full queue [fd=").$(busyContext.getFd()).$(']').$();
                 busy = true;
@@ -144,25 +145,23 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
             busyContext = null;
         }
 
-        if (deferredContexts.size() > 0) {
+        if (!deferredContexts.isEmpty()) {
             final long now = millisecondClock.getTicks();
-            for (int i = 0; i < deferredContexts.size(); ) {
-                final LineTcpConnectionContext deferred = deferredContexts.getQuick(i);
+            for (int i = 0, n = deferredContexts.size(); i < n; i++) {
+                final LineTcpConnectionContext deferred = deferredContexts.pollFirst();
                 if (now >= deferred.getTableBusyRetryAfterMillis()) {
                     final int res = handleIO(deferred, dispatcher);
                     if (res == IO_DONE) {
-                        deferredContexts.remove(i);
                         busy = true;
                         continue;
                     }
                     if (res == IO_QUEUE_FULL) {
-                        deferredContexts.remove(i);
                         busyContext = deferred;
                         return true;
                     }
                     deferred.setTableBusyRetryAfterMillis(now + TABLE_BUSY_RETRY_DELAY_MS);
                 }
-                i++;
+                deferredContexts.addLast(deferred);
             }
         }
 
@@ -220,7 +219,7 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
         }
         if (res == IO_TABLE_BUSY) {
             context.setTableBusyRetryAfterMillis(millisecondClock.getTicks() + TABLE_BUSY_RETRY_DELAY_MS);
-            deferredContexts.add(context);
+            deferredContexts.addLast(context);
             return true;
         }
         return true;

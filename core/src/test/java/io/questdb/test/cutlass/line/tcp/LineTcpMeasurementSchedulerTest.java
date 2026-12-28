@@ -184,6 +184,149 @@ public class LineTcpMeasurementSchedulerTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testDeferredContextsQueueFullPreservesAllRemainingContexts() throws Exception {
+        // M3: ArrayDeque-backed deferredContexts must handle IO_QUEUE_FULL mid-pass without losing
+        // or duplicating entries, and drain all remaining deferred contexts in O(C).
+        assertMemoryLeak(() -> {
+            final io.questdb.std.IntList completed = new io.questdb.std.IntList();
+            final java.util.concurrent.atomic.AtomicInteger mode = new java.util.concurrent.atomic.AtomicInteger(0); // 0=busy, 1=queue_full_on_2, 2=done
+            final java.util.concurrent.atomic.AtomicLong nowMillis = new java.util.concurrent.atomic.AtomicLong(1_000L);
+            final io.questdb.std.ObjList<Job> capturedJobs = new io.questdb.std.ObjList<>();
+            final WorkerPool networkPool = new TestWorkerPool(1) {
+                @Override
+                public void assign(int worker, Job job) {
+                    capturedJobs.add(job);
+                    super.assign(worker, job);
+                }
+            };
+            final WorkerPool writePool = new TestWorkerPool(1);
+            final DefaultLineTcpReceiverConfiguration cfg = new DefaultLineTcpReceiverConfiguration(configuration) {
+                @Override
+                public io.questdb.std.datetime.millitime.MillisecondClock getMillisecondClock() {
+                    return nowMillis::get;
+                }
+            };
+            final io.questdb.std.ObjList<LineTcpConnectionContext> pendingIo = new io.questdb.std.ObjList<>();
+            final IODispatcher<LineTcpConnectionContext> fakeDispatcher = new IODispatcher<>() {
+                @Override
+                public void close() {
+                }
+
+                @Override
+                public void disconnect(LineTcpConnectionContext context, int reason) {
+                }
+
+                @Override
+                public int getConnectionCount() {
+                    return 0;
+                }
+
+                @Override
+                public int getPort() {
+                    return 0;
+                }
+
+                @Override
+                public boolean isListening() {
+                    return true;
+                }
+
+                @Override
+                public boolean processIOQueue(io.questdb.network.IORequestProcessor<LineTcpConnectionContext> processor) {
+                    if (pendingIo.size() == 0) {
+                        return false;
+                    }
+                    for (int i = 0, n = pendingIo.size(); i < n; i++) {
+                        processor.onRequest(io.questdb.network.IOOperation.READ, pendingIo.getQuick(i), this);
+                    }
+                    pendingIo.clear();
+                    return true;
+                }
+
+                @Override
+                public void registerChannel(LineTcpConnectionContext context, int operation) {
+                }
+
+                @Override
+                public boolean run(@org.jetbrains.annotations.NotNull Job.WorkerContext workerContext) {
+                    return false;
+                }
+            };
+            final io.questdb.std.ObjList<IODispatcher<LineTcpConnectionContext>> dispatchers = new io.questdb.std.ObjList<>();
+            dispatchers.add(fakeDispatcher);
+            try (LineTcpMeasurementScheduler scheduler = new LineTcpMeasurementScheduler(cfg, engine, networkPool, dispatchers, writePool);
+                 LineTcpConnectionContext ctx1 = new ModeContext(cfg, scheduler, 1, mode, completed);
+                 LineTcpConnectionContext ctx2 = new ModeContext(cfg, scheduler, 2, mode, completed);
+                 LineTcpConnectionContext ctx3 = new ModeContext(cfg, scheduler, 3, mode, completed)) {
+                pendingIo.add(ctx1);
+                pendingIo.add(ctx2);
+                pendingIo.add(ctx3);
+                final Job netIoJob = capturedJobs.getQuick(0);
+
+                // Pass 1: all 3 return TABLE_BUSY and enter deferredContexts [1, 2, 3].
+                netIoJob.run(Job.RUNNING_STATUS);
+                Assert.assertEquals(0, completed.size());
+
+                // Pass 2: ctx1 completes, ctx2 hits QUEUE_FULL (saved to busyContext, early return), ctx3 remains queued.
+                mode.set(1);
+                nowMillis.addAndGet(10L);
+                Assert.assertTrue(netIoJob.run(Job.RUNNING_STATUS));
+                Assert.assertEquals(1, completed.size());
+                Assert.assertEquals(1, completed.getQuick(0));
+
+                // Pass 3: release queue full -> ctx2 (busyContext) completes first, then ctx3 completes; no duplicates.
+                mode.set(2);
+                nowMillis.addAndGet(10L);
+                netIoJob.run(Job.RUNNING_STATUS);
+                Assert.assertEquals(3, completed.size());
+                Assert.assertEquals(1, completed.getQuick(0));
+                Assert.assertEquals(2, completed.getQuick(1));
+                Assert.assertEquals(3, completed.getQuick(2));
+            } finally {
+                networkPool.halt();
+                writePool.halt();
+            }
+        });
+    }
+
+    private static final class ModeContext extends LineTcpConnectionContext {
+        private final io.questdb.std.IntList completed;
+        private final int id;
+        private final java.util.concurrent.atomic.AtomicInteger mode;
+
+        private ModeContext(
+                io.questdb.cutlass.line.tcp.LineTcpReceiverConfiguration configuration,
+                LineTcpMeasurementScheduler scheduler,
+                int id,
+                java.util.concurrent.atomic.AtomicInteger mode,
+                io.questdb.std.IntList completed
+        ) {
+            super(configuration, scheduler);
+            this.id = id;
+            this.mode = mode;
+            this.completed = completed;
+        }
+
+        @Override
+        public IOContextResult handleIO(NetworkIOJob netIoJob) {
+            final int m = mode.get();
+            if (m == 0) {
+                return IOContextResult.TABLE_BUSY;
+            }
+            if (m == 1 && id == 2) {
+                return IOContextResult.QUEUE_FULL;
+            }
+            completed.add(id);
+            return IOContextResult.NEEDS_READ;
+        }
+
+        @Override
+        public boolean invalid() {
+            return false;
+        }
+    }
+
     private static final class OrderRecordingContext extends LineTcpConnectionContext {
         private final java.util.concurrent.atomic.AtomicBoolean busyFlag;
         private final int id;

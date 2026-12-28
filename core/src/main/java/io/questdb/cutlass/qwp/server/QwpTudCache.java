@@ -91,6 +91,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     private final boolean autoCreateNewColumns;
     private final boolean autoCreateNewTables;
     private final long commitInterval;
+    private final ObjList<TableToken> committedTablesInLastBatch = new ObjList<>();
     private final DefaultColumnTypes defaultColumnTypes;
     private final int defaultPartitionBy;
     private final ObjList<WalTableUpdateDetails> droppedTuds = new ObjList<>();
@@ -300,7 +301,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         }
         stagedBatch.clear();
         droppedTuds.clear();
-        hasCommittedNonDedupInLastBatch = false;
+        resetCommittedInLastBatch();
         hasCommittedMatViewRows = false;
     }
 
@@ -350,13 +351,13 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * object-store upload.
      */
     public void commitAll(CommittedTxnConsumer consumer) throws Throwable {
-        hasCommittedNonDedupInLastBatch = false;
+        resetCommittedInLastBatch();
         if (hasMultiTableStagedWriters()) {
             commitAllWithStagedWriters(consumer);
         } else {
             commitAllSinglePass(consumer);
         }
-        hasCommittedNonDedupInLastBatch = false;
+        resetCommittedInLastBatch();
     }
 
     /**
@@ -388,6 +389,12 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         if (hasCommittedNonDedupInLastBatch) {
             return true;
         }
+        for (int i = 0, n = committedTablesInLastBatch.size(); i < n; i++) {
+            if (isNonDedupTable(committedTablesInLastBatch.getQuick(i))) {
+                hasCommittedNonDedupInLastBatch = true;
+                return true;
+            }
+        }
         if (stagedWriterCount == 0) {
             return false;
         }
@@ -396,7 +403,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
             if (tud.getWriter() instanceof StagedTableWriter staged
                     && staged.hasAcceptedStagedCommit()
-                    && isNonDedupTable(tud)) {
+                    && isNonDedupTable(tud.getTableToken())) {
+                hasCommittedNonDedupInLastBatch = true;
                 return true;
             }
         }
@@ -500,7 +508,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * @return whether any surviving table holds uncommitted rows after this pass
      */
     public boolean commitIfMaxUncommittedRowsReached(CommittedTxnConsumer consumer) throws Throwable {
-        hasCommittedNonDedupInLastBatch = false;
+        resetCommittedInLastBatch();
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         Utf8Sequence discardedTableName = null;
         boolean hasUncommittedRows = false;
@@ -565,7 +573,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     .put("dropped table discarded buffered rows, cannot acknowledge: ")
                     .put(discardedTableName);
         }
-        hasCommittedNonDedupInLastBatch = false;
+        resetCommittedInLastBatch();
         return hasUncommittedRows;
     }
 
@@ -576,6 +584,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * (e.g. UDP receivers) where there is no client to report the error to.
      */
     public void commitAllBestEffort() {
+        resetCommittedInLastBatch();
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0; i < keys.size(); ) {
             Utf8Sequence tableName = keys.getQuick(i);
@@ -648,9 +657,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 i++;
             }
         }
+        resetCommittedInLastBatch();
     }
 
     public long commitWalTables(long wallClockMillis) {
+        resetCommittedInLastBatch();
         long minTableNextCommitTime = Long.MAX_VALUE;
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0; i < keys.size(); ) {
@@ -727,6 +738,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 i++;
             }
         }
+        resetCommittedInLastBatch();
         return minTableNextCommitTime;
     }
 
@@ -898,7 +910,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         releasedTableCount = 0;
         stagedBatch.clear();
         droppedTuds.clear();
-        hasCommittedNonDedupInLastBatch = false;
+        resetCommittedInLastBatch();
         hasCommittedMatViewRows = false;
         waitedNanos = 0;
     }
@@ -1502,11 +1514,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         return stagedCount > 0 && bufferedCount > 1;
     }
 
-    private boolean isNonDedupTable(WalTableUpdateDetails tud) {
-        if (tud.getWriter() == null) {
-            return true;
-        }
-        try (TableMetadata meta = engine.getTableMetadata(tud.getTableToken())) {
+    private boolean isNonDedupTable(TableToken token) {
+        try (TableMetadata meta = engine.getTableMetadata(token)) {
             return !TableUtils.hasDedupKeys(meta);
         } catch (CairoException | TableReferenceOutOfDateException ignore) {
             return true;
@@ -1533,9 +1542,20 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     }
 
     private void latchCommittedNonDedup(WalTableUpdateDetails tud) {
-        if (!hasCommittedNonDedupInLastBatch && isNonDedupTable(tud)) {
-            hasCommittedNonDedupInLastBatch = true;
+        if (hasCommittedNonDedupInLastBatch) {
+            return;
         }
+        if (tud.getWriter() == null) {
+            hasCommittedNonDedupInLastBatch = true;
+            return;
+        }
+        final TableToken token = tud.getTableToken();
+        for (int i = 0, n = committedTablesInLastBatch.size(); i < n; i++) {
+            if (committedTablesInLastBatch.getQuick(i) == token) {
+                return;
+            }
+        }
+        committedTablesInLastBatch.add(token);
     }
 
     // Every entry that leaves the map passes through here: getCachedTableUpdateDetails()
@@ -1709,6 +1729,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 seqTxn
         );
         tud.setLastReportedSeqTxn(seqTxn);
+    }
+
+    private void resetCommittedInLastBatch() {
+        hasCommittedNonDedupInLastBatch = false;
+        committedTablesInLastBatch.clear();
     }
 
     /**
