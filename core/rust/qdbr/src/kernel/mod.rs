@@ -122,6 +122,7 @@ pub mod bitmap_index;
 mod boundary;
 pub mod covering;
 pub mod dictionary;
+pub mod encode;
 pub mod error;
 pub mod expr;
 pub mod fill;

@@ -47,12 +47,15 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
+import io.questdb.griffin.batch.BatchProtocolEncoder;
 import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.batch.kernel.NativeEncode;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
 import io.questdb.mp.SCSequence;
+import io.questdb.network.NoSpaceLeftInResponseBufferException;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.std.Decimals;
@@ -119,6 +122,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private final SelectCacheKey selectCacheKey = new SelectCacheKey();
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
     private byte apiVersion = DEFAULT_API_VERSION;
+    private BatchProtocolEncoder batchEncoder;
     private long clientWaitAccumNanos;
     // -1 when not parked; doubles as the isParked flag.
     private long clientWaitStartNanos = -1;
@@ -132,7 +136,6 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private long count;
     private boolean countRows = false;
     private RecordCursor cursor;
-    private ResultBatch resultBatch;
     private boolean cursorHasRows;
     private int errorPosition;
     private long executeStartNanos;
@@ -152,6 +155,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private Record record;
     private long recordCountNanos;
     private RecordCursorFactory recordCursorFactory;
+    private ResultBatch resultBatch;
     private Rnd rnd;
     private long skip;
     private long stop;
@@ -168,6 +172,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         resumeActions.extendAndSet(QUERY_PREFIX, this::onResumeQueryPrefix);
         resumeActions.extendAndSet(QUERY_METADATA, this::onResumeQueryMetadata);
         resumeActions.extendAndSet(QUERY_METADATA_SUFFIX, this::onResumeQueryMetadataSuffix);
+        resumeActions.extendAndSet(QUERY_RECORD_START, this::doNextRecordLoop);
         resumeActions.extendAndSet(QUERY_SEND_RECORDS_LOOP, this::onResumeSendRecordsLoop);
         resumeActions.extendAndSet(QUERY_RECORD_PREFIX, this::onResumeQueryRecordPrefix);
         resumeActions.extendAndSet(QUERY_RECORD, this::onResumeQueryRecord);
@@ -196,6 +201,9 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             columnNames.clear();
             queryTimestampIndex = -1;
             resultBatch = null;
+            if (batchEncoder != null) {
+                batchEncoder.release();
+            }
             cursor = Misc.free(cursor);
             record = null;
             // End the owner before the factory goes back to the select cache. Ending it releases the
@@ -251,6 +259,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     public void close() {
         try {
             resultBatch = null;
+            batchEncoder = Misc.free(batchEncoder);
             cursor = Misc.free(cursor);
             columnSkewList.clear();
             columnTypesAndFlags.clear();
@@ -888,10 +897,61 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         return false;
     }
 
+    private void doNextRecordBatch(HttpChunkedResponse response, int columnCount) {
+        if (count >= stop || response.getWriteAvailable() < 0) {
+            return;
+        }
+        queryState = QUERY_RECORD_START;
+        response.bookmark();
+        final RecordMetadata metadata = recordCursorFactory.getMetadata();
+        while (count < stop && resultBatch.ensureRows(
+                stop == Long.MAX_VALUE ? Long.MAX_VALUE : stop - count
+        )) {
+            if (!resultBatch.canReadByColumn()) {
+                return;
+            }
+            final int rows = (int) Math.min(stop - count, resultBatch.remaining());
+            final BatchProtocolEncoder encoder = getBatchEncoder();
+            final int status = encoder.encodeJson(
+                    resultBatch,
+                    metadata,
+                    columnSkewList,
+                    columnCount,
+                    quoteLargeNum,
+                    count > skip,
+                    rows,
+                    response.getWriteAddress(),
+                    response.getWriteAvailable()
+            );
+            if (status == NativeEncode.STATUS_FALLBACK) {
+                return;
+            }
+            final int written = encoder.getLastRowsWritten();
+            if (written > 0) {
+                response.advanceWritePtr((int) encoder.getLastBytesWritten());
+                response.bookmark();
+                resultBatch.skip(written);
+                count += written;
+                counter.add(written);
+                httpConnectionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+            }
+            if (status == NativeEncode.STATUS_BUFFER_FULL) {
+                if (written > 0 || response.hasBufferedBytes()) {
+                    throw NoSpaceLeftInResponseBufferException.instance(1, response.getWriteAvailable(), 0);
+                }
+                // Single row exceeds the response buffer: fall back to streaming row by row.
+                return;
+            }
+        }
+    }
+
     private void doNextRecordLoop(
             HttpChunkedResponse response,
             int columnCount
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        if (resultBatch != null) {
+            doNextRecordBatch(response, columnCount);
+        }
         if (doQueryNextRecord()) {
             doRecordFetchLoop(response, columnCount);
         } else {
@@ -1108,8 +1168,18 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             doQueryRecordPrefix(response);
             doQueryRecord(response, columnCount);
             doQueryRecordSuffix(response);
+            if (resultBatch != null) {
+                doNextRecordBatch(response, columnCount);
+            }
         } while (doQueryNextRecord());
         onResumeQuerySuffix(response, columnCount);
+    }
+
+    private BatchProtocolEncoder getBatchEncoder() {
+        if (batchEncoder == null) {
+            batchEncoder = new BatchProtocolEncoder();
+        }
+        return batchEncoder;
     }
 
     private long getFd() {
@@ -1322,6 +1392,9 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         // closing cursor here guarantees that by the time an http client finished reading response, the table
         // is released
         resultBatch = null;
+        if (batchEncoder != null) {
+            batchEncoder.release();
+        }
         cursor = Misc.free(cursor);
         NetworkSqlExecutionCircuitBreaker cb = httpConnectionContext.getCircuitBreaker();
         if (cb != null) {

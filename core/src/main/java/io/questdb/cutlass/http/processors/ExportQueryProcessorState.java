@@ -47,6 +47,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionOwner;
+import io.questdb.griffin.batch.BatchProtocolEncoder;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.model.ExportModel;
@@ -105,6 +106,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     long stop;
     CopyExportRequestTask task = new CopyExportRequestTask();
     long timeout;
+    private BatchProtocolEncoder batchEncoder;
     private CreateTableOperation createParquetOp;
     private int errorPosition;
     private String parquetExportTableName;
@@ -172,6 +174,17 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         } else {
             cleanupFailure = Misc.clearBestEffort(cleanupFailure, materializer);
             cleanupFailure = Misc.clearBestEffort(cleanupFailure, materializerColumnData);
+        }
+        if (isClosing) {
+            final BatchProtocolEncoder encoder = this.batchEncoder;
+            this.batchEncoder = null;
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, encoder);
+        } else if (batchEncoder != null) {
+            try {
+                batchEncoder.release();
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+            }
         }
         final RecordCursor cursor = this.cursor;
         this.cursor = null;
@@ -414,6 +427,13 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         }
     }
 
+    BatchProtocolEncoder getBatchEncoder() {
+        if (batchEncoder == null) {
+            batchEncoder = new BatchProtocolEncoder();
+        }
+        return batchEncoder;
+    }
+
     HTTPSerialParquetExporter getOrCreateSerialParquetExporter(
             CairoEngine engine,
             SqlExecutionContextImpl sqlExecutionContext
@@ -447,6 +467,12 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     void putErrorLog(LogRecord log, int errorPosition) {
         queryVariables.putLog(log);
         queryVariables.putLogPosition(log, ", at=", errorPosition);
+    }
+
+    void releaseBatchEncoder() {
+        if (batchEncoder != null) {
+            batchEncoder.release();
+        }
     }
 
     void resumeError(HttpChunkedResponse response) throws PeerIsSlowToReadException, PeerDisconnectedException {

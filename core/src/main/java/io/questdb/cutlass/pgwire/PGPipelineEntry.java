@@ -57,7 +57,9 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.SqlExecutionResources;
+import io.questdb.griffin.batch.BatchProtocolEncoder;
 import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.batch.kernel.NativeEncode;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.bind.ArrayBindVariable;
 import io.questdb.griffin.engine.ops.Operation;
@@ -193,10 +195,10 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private final ObjectPool<PGNonNullVarcharArrayView> varcharArrayViewPool = new ObjectPool<>(PGNonNullVarcharArrayView::new, 1);
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
     boolean isCopy;
+    private BatchProtocolEncoder batchEncoder;
     private boolean cacheHit = false;    // extended protocol cursor resume callback
     private CompiledQueryImpl compiledQuery;
     private RecordCursor cursor;
-    private ResultBatch resultBatch;
     private boolean empty;
     private boolean error = false;
     private int errorMessagePosition;
@@ -222,6 +224,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private Utf8Sequence preparedStatementNameToDeallocate;
     private SqlExecutionResources queryExecutionResources;
     private MemoryTracker queryMemoryTracker;
+    private ResultBatch resultBatch;
     private boolean selectIsCacheable = true;
     private long sqlAffectedRowCount = 0;
     // The count of rows sent that have been sent to the client per fetch. Client can either
@@ -389,6 +392,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         isCopy = false;
         cacheHit = false;
         resultBatch = null;
+        batchEncoder = Misc.free(batchEncoder);
         cursor = Misc.free(cursor);
         error = false;
         empty = false;
@@ -440,6 +444,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     public void closeSuspendedCursor() {
         resultBatch = null;
+        if (batchEncoder != null) {
+            batchEncoder.release();
+        }
         cursor = Misc.free(cursor);
         outResendColumnIndex = 0;
         outResendCursorRecord = false;
@@ -968,6 +975,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             switch (stateSync) {
                 case SYNC_DATA_EXHAUSTED:
                     resultBatch = null;
+                    if (batchEncoder != null) {
+                        batchEncoder.release();
+                    }
                     cursor = Misc.free(cursor);
                     queryCancellation.clear();
                     queryMemoryTracker = null;
@@ -1636,6 +1646,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             lock.unlock();
             engine.getMetrics().pgWireMetrics().markComplete();
         }
+    }
+
+    private BatchProtocolEncoder getBatchEncoder() {
+        if (batchEncoder == null) {
+            batchEncoder = new BatchProtocolEncoder();
+        }
+        return batchEncoder;
     }
 
     private short getPgResultSetColumnFormatCode(int columnIndex) {
@@ -2553,10 +2570,47 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             }
 
             if (resultBatch != null) {
+                final RecordMetadata metadata = factory.getMetadata();
                 while (sqlReturnRowCount < sqlReturnRowCountToBeSent && resultBatch.ensureRows(
                         sqlReturnRowCountToBeSent == Long.MAX_VALUE ? Long.MAX_VALUE : sqlReturnRowCountToBeSent - sqlReturnRowCount
                 )) {
                     final int rows = (int) Math.min(sqlReturnRowCountToBeSent - sqlReturnRowCount, resultBatch.remaining());
+                    final long remaining = utf8Sink.getSendBufferRemaining();
+                    if (resultBatch.canReadByColumn() && remaining >= 0) {
+                        final BatchProtocolEncoder encoder = getBatchEncoder();
+                        final int status = encoder.encodePg(
+                                resultBatch,
+                                metadata,
+                                columnCount,
+                                msgBindSelectFormatCodeCount,
+                                msgBindSelectFormatCodes,
+                                rows,
+                                utf8Sink.getSendBufferPtr(),
+                                remaining
+                        );
+                        if (status != NativeEncode.STATUS_FALLBACK) {
+                            final int written = encoder.getLastRowsWritten();
+                            if (written > 0) {
+                                utf8Sink.bump((int) encoder.getLastBytesWritten());
+                                utf8Sink.bookmark();
+                                recordStartAddress = utf8Sink.getSendBufferPtr();
+                                resultBatch.skip(written);
+                                sqlReturnRowCount += written;
+                                sqlExecutionContext.getCircuitBreaker().statefulThrowExceptionIfTripped();
+                            }
+                            if (status == NativeEncode.STATUS_BUFFER_FULL) {
+                                if (written > 0 || utf8Sink.getWrittenBytes() > 0) {
+                                    throw NoSpaceLeftInResponseBufferException.instance(1, remaining, utf8Sink.getSendBufferSize());
+                                }
+                                // Single row exceeds the send buffer: stream this row through outRecord.
+                                outResendCursorRecord = true;
+                                outResendRecordHeader = true;
+                                outRecord(sqlExecutionContext, utf8Sink, resultBatch.nextRow(), columnCount);
+                                recordStartAddress = utf8Sink.getSendBufferPtr();
+                            }
+                            continue;
+                        }
+                    }
                     for (int i = 0; i < rows; i++) {
                         outResendCursorRecord = true;
                         outResendRecordHeader = true;

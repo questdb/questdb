@@ -1992,6 +1992,12 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
 
         @Override
+        public long getSendBufferRemaining() {
+            final long remaining = sendBufferLimit - sendBufferPtr - 1;
+            return Math.max(0, remaining);
+        }
+
+        @Override
         public long getSendBufferSize() {
             return sendBufferSize;
         }

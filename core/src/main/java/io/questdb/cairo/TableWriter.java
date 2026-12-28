@@ -4938,6 +4938,166 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         commitTxWriter();
     }
 
+    /**
+     * Appends {@code rowCount} NULL values to {@code columnIndex} during a columnar batch write.
+     */
+    public void appendColumnarNulls(int columnIndex, int rowCount) {
+        final Runnable nullSetter = activeNullSetters.getQuick(columnIndex);
+        for (int i = 0; i < rowCount; i++) {
+            nullSetter.run();
+        }
+    }
+
+    /**
+     * Snapshots the current transient row count before writing column data for a columnar run.
+     */
+    public long beginColumnarAppend() {
+        assert isColumnarAppendSupported();
+        return txWriter.getTransientRowCount();
+    }
+
+    /**
+     * Rewinds column append pointers back to {@code savedTransientRowCount} and marks this writer
+     * distressed after a mid-run failure so uncommitted symbol or partition state cannot leak.
+     */
+    public void cancelColumnarAppend(long savedTransientRowCount) {
+        try {
+            rewindAppendPosition(savedTransientRowCount);
+        } finally {
+            distressed = true;
+        }
+    }
+
+    /**
+     * Finalizes a completed columnar run of {@code rowCount} rows with final timestamp {@code maxTimestamp}.
+     */
+    public void commitColumnarAppend(int rowCount, long maxTimestamp) {
+        txWriter.append(rowCount);
+        if (rowAction != ROW_ACTION_NO_TIMESTAMP) {
+            txWriter.updateMaxTimestamp(maxTimestamp);
+        }
+        masterRef += 2L * rowCount;
+    }
+
+    /**
+     * Returns the current max timestamp tracked by {@code txWriter}.
+     */
+    public long getColumnarMaxTimestamp() {
+        return txWriter.getMaxTimestamp();
+    }
+
+    /**
+     * Returns the inclusive upper timestamp bound of the open partition, or {@code Long.MAX_VALUE} if unpartitioned.
+     */
+    public long getColumnarPartitionHi() {
+        return PartitionBy.isPartitioned(partitionBy) ? partitionTimestampHi : Long.MAX_VALUE;
+    }
+
+    /**
+     * Returns the primary append memory for {@code columnIndex} during a columnar run.
+     */
+    public MemoryMA getColumnarPrimary(int columnIndex) {
+        return getPrimaryColumn(columnIndex);
+    }
+
+    /**
+     * Returns the secondary (aux) append memory for {@code columnIndex} during a columnar run.
+     */
+    public MemoryMA getColumnarSecondary(int columnIndex) {
+        return getSecondaryColumn(columnIndex);
+    }
+
+    /**
+     * Marks the writer distressed if {@code failure} is a fatal data-sync failure, mirroring {@link #newRow(long)}.
+     */
+    public void handleColumnarFailure(Throwable failure) {
+        if (engine.isDataSyncFailureFatal(failure)) {
+            distressed = true;
+            engine.handleDataSyncFailure(failure);
+        }
+    }
+
+    /**
+     * Reports whether this writer can accept an in-order columnar append directly into its active partition.
+     */
+    public boolean isColumnarAppendSupported() {
+        return !distressed
+                && !o3InError
+                && !metadata.isWalEnabled()
+                && !isMergeAppendTable()
+                && !isDeduplicationEnabled()
+                && !isLastPartitionAppendBlocked()
+                && !lastOpenPartitionIsReadOnly
+                && txWriter.getLagRowCount() == 0
+                && rowAction != ROW_ACTION_O3
+                && (masterRef & 1) == 0;
+    }
+
+    /**
+     * Reports whether the active partition is open and ready for columnar writes.
+     */
+    public boolean isColumnarPartitionOpen() {
+        return rowAction != ROW_ACTION_OPEN_PARTITION;
+    }
+
+    /**
+     * Reports whether this table has a designated timestamp column.
+     */
+    public boolean isColumnarTimestamped() {
+        return rowAction != ROW_ACTION_NO_TIMESTAMP;
+    }
+
+    /**
+     * Marks the symbol map for {@code columnIndex} as containing a NULL value.
+     */
+    public void markColumnarSymbolNull(int columnIndex) {
+        symbolMapWriters.getQuick(columnIndex).updateNullFlag(true);
+    }
+
+    /**
+     * Opens the initial partition or switches to the partition containing {@code timestamp}.
+     * Returns the inclusive upper timestamp bound of the active partition, or {@code Long.MIN_VALUE}
+     * if the opened partition cannot accept direct columnar appends (read-only or append-blocked).
+     */
+    public long openOrSwitchColumnarPartition(long timestamp) {
+        try {
+            timestampDriver.validateBounds(timestamp);
+            if (rowAction == ROW_ACTION_OPEN_PARTITION) {
+                try {
+                    newRowOpenPartition(timestamp);
+                } catch (Throwable th) {
+                    distressed = true;
+                    throw th;
+                }
+            }
+            if (rowAction == ROW_ACTION_SWITCH_PARTITION
+                    && PartitionBy.isPartitioned(partitionBy)
+                    && timestamp > partitionTimestampHi) {
+                try {
+                    switchPartition(txWriter.getPartitionTimestampByTimestamp(timestamp));
+                } catch (Throwable th) {
+                    distressed = true;
+                    throw th;
+                }
+            }
+            if (lastOpenPartitionIsReadOnly || isLastPartitionAppendBlocked()) {
+                return Long.MIN_VALUE;
+            }
+            return PartitionBy.isPartitioned(partitionBy) ? partitionTimestampHi : Long.MAX_VALUE;
+        } catch (Throwable failure) {
+            handleColumnarFailure(failure);
+            CairoException.rethrowCleanupFailure(failure);
+            return Long.MIN_VALUE;
+        }
+    }
+
+    /**
+     * Interns {@code value} into the symbol map of {@code columnIndex} and returns its key.
+     */
+    public int putColumnarSymbol(int columnIndex, @Nullable CharSequence value) {
+        return putSymbol(columnIndex, value, null);
+    }
+
     @Override
     public Row newRow() {
         return newRow(0L);

@@ -56,6 +56,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     private final Source source;
     private final TaskWait.Sink waitSink;
     private BatchView batch;
+    private long batchSeq;
     private RuntimeException failure;
     private Status status;
     private int nextRow;
@@ -95,6 +96,7 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     public void accept(BatchView batch) {
         output.of(batch);
         this.batch = batch;
+        batchSeq++;
         rowCount = batch.getRowCount();
         nextRow = 0;
     }
@@ -282,6 +284,18 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     public void skip(int count) {
         assert count >= 0 && count <= remaining();
         nextRow += count;
+    }
+
+    BatchView currentBatch() {
+        return batch;
+    }
+
+    long currentBatchSeq() {
+        return batchSeq;
+    }
+
+    int currentRowIndex() {
+        return nextRow;
     }
 
     /** Keeps evaluated result columns across retries until their consumer commits the range. */
