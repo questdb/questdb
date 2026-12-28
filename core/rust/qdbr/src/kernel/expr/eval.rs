@@ -547,6 +547,7 @@ impl Evaluator {
         batch: &Batch,
         memory: &mut Memory,
     ) -> KernelResult<()> {
+        let _index_cache = input::enter_index_cache();
         let root = batch.program.instr(instr as usize)?;
         if let Some((site_info, table)) = batch.ready_dict_table(instr) {
             let desc = batch.column(site_info.column)?;

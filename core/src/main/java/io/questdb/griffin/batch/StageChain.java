@@ -134,6 +134,8 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     private @Nullable IntHashSet resumingStages;
     // the source gave a batch in this execution
     private boolean hasReadBatch;
+    // whether the chain's consumer reads only row counts and no column values
+    private boolean isCountOnly;
     // the consumer of the chain keeps its output batches, see BatchPipeline#retainOutput
     private boolean isOutputRetained;
     // the pool of the stage outputs a later stage or the consumer retains, see BatchOperator#retainsInput
@@ -431,6 +433,10 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         }
     }
 
+    final void setCountOnly() {
+        isCountOnly = true;
+    }
+
     /**
      * The size after the open operators before {@code index}. Only a direct COUNT can use its source's overflow value.
      */
@@ -514,6 +520,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         meter = null;
         nativeRunEnds.clear();
         hasReadBatch = false;
+        isCountOnly = false;
         isOpeningOutputs = false;
         openingOperator = null;
         openingInput = null;
@@ -1230,6 +1237,9 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             for (int i = lo; i < hi; i++) {
                 operators.getQuick(i).addTo(run);
                 isWriting |= slicedInputs.getQuick(i) != null;
+            }
+            if (isCountOnly && hi == operators.size()) {
+                run.markCountOnly();
             }
             run.open(operators.getQuick(hi - 1), executionContext, isWriting, hi - lo);
         } catch (Throwable th) {

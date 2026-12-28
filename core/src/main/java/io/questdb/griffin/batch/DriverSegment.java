@@ -179,6 +179,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private boolean isPipelineOutputRetained;
     // see #serveLongBatches
     private boolean hasLongBatches;
+    // whether the local sink reads only row counts and no column values
+    private boolean isCountOnly;
     // whether the shared BufferPool was opened for this execution
     private boolean isPoolOpen;
     // whether this execution ever opened the shared BufferPool (retained after release for evidence)
@@ -835,6 +837,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             return failure;
         }
         isOpen = false;
+        isCountOnly = false;
         isResumingAfterErrors = false;
         isDriver0LaunchDeferred = false;
         final boolean isSingleFrameBeforeRelease = isSingleFrame;
@@ -1245,6 +1248,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             if (hasLongBatches) {
                 pipeline.serveLongBatches();
             }
+            if (isCountOnly) {
+                pipeline.setCountOnly();
+            }
             driver = new BatchDriver(this, index, pipeline, local);
             drivers.setQuick(index, driver);
         }
@@ -1438,11 +1444,24 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     public void deliverLocally(PipelineSink sink) {
         assert local != null && !isStarted;
         local.setSink(sink, PlanAnalysis.of(context));
+        if (sink.readsNoColumns()) {
+            setCountOnly();
+        }
         if (isSingleFrame) {
             return;
         }
         if (sink.readsLongBatches()) {
             serveLongBatches();
+        }
+    }
+
+    private void setCountOnly() {
+        isCountOnly = true;
+        for (int i = 0, n = drivers.size(); i < n; i++) {
+            final BatchDriver driver = drivers.getQuick(i);
+            if (driver != null) {
+                driver.getPipeline().setCountOnly();
+            }
         }
     }
 

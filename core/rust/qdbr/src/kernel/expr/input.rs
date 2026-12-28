@@ -54,7 +54,8 @@ use crate::kernel::expr::symbols::Symbols;
 use crate::kernel::expr::types::{null_of, tag, SqlType};
 use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
 use crate::kernel::expr::view::{padded, Encoding, Utf16, Utf8, View, ASCII_FLAG, NULL_HEAD};
-use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
+use crate::kernel::prefetch::prefetch_read;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, WORD};
 use alloc_checked::claim::Claim;
 use regex_automata::util::prefilter::Prefilter as MultiPrefilter;
 use regex_automata::Span as RegexSpan;
@@ -65,6 +66,163 @@ use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
 use std::simd::{simd_swizzle, Mask, Select};
 use std::slice;
+
+/// Cached selection-index bounds check entry within an evaluation scope (`expr.md` #1).
+const INDEX_CACHE_SLOTS: usize = 4;
+
+/// Column data size above which sparse gathers prefetch ahead (`join.md` sec. 7).
+const GATHER_PREFETCH_MIN_BYTES: u64 = 32 * 1024;
+
+#[derive(Copy, Clone)]
+struct IndexCacheEntry {
+    ptr: u64,
+    len: usize,
+    max_row: u32,
+}
+
+impl IndexCacheEntry {
+    const EMPTY: Self = Self { ptr: 0, len: 0, max_row: 0 };
+}
+
+/// Active 64-row filter bitmask exposed to fixed-width column reads within a projection call.
+#[derive(Copy, Clone)]
+pub(crate) struct ActiveMask {
+    pub index_ptr: u64,
+    pub base_row: u32,
+    pub total_rows: usize,
+    pub kept_rows: usize,
+    pub words: *const u64,
+}
+
+thread_local! {
+    static INDEX_CACHE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static INDEX_CACHE_NEXT: Cell<usize> = const { Cell::new(0) };
+    static INDEX_CACHE_ENTRIES: [Cell<IndexCacheEntry>; INDEX_CACHE_SLOTS] =
+        const { [const { Cell::new(IndexCacheEntry::EMPTY) }; INDEX_CACHE_SLOTS] };
+    static ACTIVE_MASK: Cell<Option<ActiveMask>> = const { Cell::new(None) };
+}
+
+/// Scoped guard enabling per-batch selection index max caching across column reads.
+pub(crate) struct IndexCacheGuard;
+
+impl Drop for IndexCacheGuard {
+    fn drop(&mut self) {
+        INDEX_CACHE_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            if next == 0 {
+                clear_index_cache();
+            }
+        });
+    }
+}
+
+/// Clears all thread-local index max cache entries.
+#[inline(always)]
+fn clear_index_cache() {
+    INDEX_CACHE_NEXT.with(|next| next.set(0));
+    INDEX_CACHE_ENTRIES.with(|slots| {
+        for slot in slots {
+            slot.set(IndexCacheEntry::EMPTY);
+        }
+    });
+}
+
+/// Enters a per-batch index-bounds cache scope so repeated columns sharing the same selection
+/// index validate its SIMD max once per batch instead of once per column.
+#[inline(always)]
+pub(crate) fn enter_index_cache() -> IndexCacheGuard {
+    INDEX_CACHE_DEPTH.with(|depth| {
+        let cur = depth.get();
+        if cur == 0 {
+            clear_index_cache();
+        }
+        depth.set(cur + 1);
+    });
+    IndexCacheGuard
+}
+
+/// Restores the previous thread-local active filter bitmask on drop.
+pub(crate) struct ActiveMaskGuard {
+    prev: Option<ActiveMask>,
+}
+
+impl Drop for ActiveMaskGuard {
+    fn drop(&mut self) {
+        ACTIVE_MASK.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Activates `mask` on the current thread so fixed-width column reads matching `mask.index_ptr`
+/// use SIMD 64-bit mask compression instead of scalar gather.
+///
+/// # Safety
+/// `mask.words` must remain valid and immutable for the lifetime of the returned guard.
+#[inline(always)]
+pub(crate) unsafe fn enter_active_mask(mask: ActiveMask) -> ActiveMaskGuard {
+    let prev = ACTIVE_MASK.with(|slot| slot.replace(Some(mask)));
+    ActiveMaskGuard { prev }
+}
+
+#[inline(always)]
+fn active_mask() -> Option<ActiveMask> {
+    ACTIVE_MASK.with(Cell::get)
+}
+
+/// Computes the maximum `u32` value in `data` on the active SIMD tier (`expr.md` #1).
+struct MaxU32Task<'a> {
+    data: &'a [i32],
+}
+
+impl SimdTask for MaxU32Task<'_> {
+    type Output = u32;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> u32 {
+        // SAFETY: `i32` and `u32` have identical size and alignment; negative `i32` values
+        // reinterpret as `>= 0x8000_0000`, which exceeds `physical_rows.min(1 << 31)`.
+        let words =
+            unsafe { slice::from_raw_parts(self.data.as_ptr().cast::<u32>(), self.data.len()) };
+        simd.max_u32(words)
+    }
+}
+
+/// Returns the maximum element of `index` as `u32`, caching the result per `(ptr, len)` inside
+/// an active [`enter_index_cache`] scope so multi-column batches scan the index only once.
+#[inline(always)]
+fn index_max_u32(index: &[i32], tier: Tier) -> u32 {
+    if index.is_empty() {
+        return 0;
+    }
+    let ptr = index.as_ptr() as u64;
+    let len = index.len();
+    let is_cached = INDEX_CACHE_DEPTH.with(|depth| depth.get() > 0);
+    if is_cached {
+        let hit = INDEX_CACHE_ENTRIES.with(|slots| {
+            for slot in slots {
+                let entry = slot.get();
+                if entry.ptr == ptr && entry.len == len {
+                    return Some(entry.max_row);
+                }
+            }
+            None
+        });
+        if let Some(max_row) = hit {
+            return max_row;
+        }
+    }
+    let max_row = dispatch(tier, MaxU32Task { data: index });
+    if is_cached {
+        INDEX_CACHE_NEXT.with(|next_cell| {
+            let idx = next_cell.get();
+            next_cell.set((idx + 1) % INDEX_CACHE_SLOTS);
+            INDEX_CACHE_ENTRIES.with(|slots| {
+                slots[idx].set(IndexCacheEntry { ptr, len, max_row });
+            });
+        });
+    }
+    max_row
+}
 
 /// The layouts of `ColumnView`.
 pub mod layout {
@@ -1276,7 +1434,8 @@ unsafe fn fail_errors(desc: &ColumnDesc, column: u32, cx: &mut Cx) -> KernelResu
     };
     // SAFETY: forwarded to the caller; the read checked that the column holds the
     // rows.
-    let mapping = unsafe { Mapping::of(desc, column, u64::MAX, cx.rows, cx.sel) }?;
+    let mapping =
+        unsafe { Mapping::of_with_tier(desc, column, u64::MAX, cx.rows, cx.sel, cx.tier) }?;
     let failures = &mut *cx.failures;
     cx.sel.try_for_each(|row| {
         let physical = mapping.physical(row);
@@ -1313,6 +1472,23 @@ impl<'a> Mapping<'a> {
         rows: usize,
         sel: Sel,
     ) -> KernelResult<Mapping<'a>> {
+        // SAFETY: forwarded to the caller.
+        unsafe { Self::of_with_tier(desc, column, physical_rows, rows, sel, Tier::detect()) }
+    }
+
+    /// As [`Mapping::of`], validating selection index bounds on `tier` and reusing the per-batch
+    /// index-max cache when active.
+    ///
+    /// # Safety
+    /// As for [`load`].
+    unsafe fn of_with_tier(
+        desc: &ColumnDesc,
+        column: u32,
+        physical_rows: u64,
+        rows: usize,
+        sel: Sel,
+        tier: Tier,
+    ) -> KernelResult<Mapping<'a>> {
         let check = |physical: i64| -> KernelResult<usize> {
             if physical >= 0 && (physical as u64) < physical_rows {
                 Ok(physical as usize)
@@ -1330,8 +1506,9 @@ impl<'a> Mapping<'a> {
             check_selection(column, sel, rows)?;
             // SAFETY: Java's index holds an int for every row of the batch.
             let index = unsafe { slice::from_raw_parts(desc.index as *const i32, rows) };
-            // the rows of a batch are checked together, and one by one only to find a wrong one
-            let last = index.iter().fold(0, |last, &row| last.max(row as u32));
+            // the rows of a batch are checked together via SIMD max (cached across columns of the batch),
+            // and one by one only to find a wrong one
+            let last = index_max_u32(index, tier);
             if last as u64 >= physical_rows.min(1 << 31) {
                 sel.try_for_each(|row| {
                     let &physical = index.get(row).ok_or_else(|| {
@@ -1440,7 +1617,7 @@ unsafe fn read_fixed(
     cx: &Cx,
     out: &mut Vector,
 ) -> KernelResult<()> {
-    let &Cx { rows, sel, .. } = cx;
+    let &Cx { rows, sel, tier, .. } = cx;
     let width = out.width();
     if desc.data_size > 0 {
         check_address::<u8>(desc.data, desc.data_size, column, "data")?;
@@ -1448,7 +1625,7 @@ unsafe fn read_fixed(
     let physical_rows = desc.data_size / width as u64;
     let data = desc.data as *const u8;
     // SAFETY: forwarded to the caller.
-    let mapping = unsafe { Mapping::of(desc, column, physical_rows, rows, sel) }?;
+    let mapping = unsafe { Mapping::of_with_tier(desc, column, physical_rows, rows, sel, tier) }?;
     match mapping {
         Mapping::Empty => {
             // SAFETY: an empty vector reads nothing.
@@ -1482,10 +1659,33 @@ unsafe fn read_fixed(
         // SAFETY: the physical row of every selected row is in the column's
         // data, here and below.
         Mapping::Index(index) if let Sel::All(count) = sel => unsafe {
-            gather_all(out, rows, index.get(..count).unwrap_or(index), width, data)
+            if count == rows && width <= 8 && width.is_power_of_two() {
+                if let Some(mask) = active_mask() {
+                    if mask.index_ptr == desc.index
+                        && mask.kept_rows == count
+                        && mask.total_rows > 0
+                        && mask.total_rows <= crate::kernel::BATCH_ROWS
+                        && mask.kept_rows * 10 >= mask.total_rows
+                        && (mask.base_row as u64)
+                            .checked_add(mask.total_rows as u64)
+                            .is_some_and(|end| end <= physical_rows)
+                    {
+                        return compress_masked_fixed(out, width, data, mask, tier);
+                    }
+                }
+            }
+            gather_all(
+                out,
+                rows,
+                index.get(..count).unwrap_or(index),
+                width,
+                data,
+                desc.data_size,
+                tier,
+            )
         },
         Mapping::Index(index) if let Sel::Rows(selected) = sel => unsafe {
-            gather_selected(out, selected, index, width, data)
+            gather_selected(out, selected, index, width, data, desc.data_size, tier)
         },
         _ => unsafe {
             gather(out, rows, sel, width, |row| {
@@ -1534,7 +1734,7 @@ unsafe fn read_compact_widened(
     let physical_rows = desc.data_size / size_of::<i64>() as u64;
     let data = desc.data as *const i64;
     // SAFETY: forwarded to the caller.
-    let mapping = unsafe { Mapping::of(desc, column, physical_rows, rows, sel) }?;
+    let mapping = unsafe { Mapping::of_with_tier(desc, column, physical_rows, rows, sel, tier) }?;
     // SAFETY: the mapping checked every selected physical row lies in `data`.
     let read_i64 = |physical: usize| unsafe { data.add(physical).read_unaligned() };
     match mapping {
@@ -1768,7 +1968,8 @@ unsafe fn write_row_ids(
         _ => desc.data_size / size_of::<u64>() as u64,
     };
     // SAFETY: forwarded to the caller.
-    let mapping = unsafe { Mapping::of(desc, column, physical_rows, ids.len(), sel) }?;
+    let mapping =
+        unsafe { Mapping::of_with_tier(desc, column, physical_rows, ids.len(), sel, tier) }?;
     let first = desc.aux;
     match desc.data {
         0 => dispatch(tier, RowIds { mapping, first, ids }),
@@ -1972,7 +2173,8 @@ unsafe fn entries_of<'a, E: Entries>(
         )));
     }
     // SAFETY: forwarded to the caller.
-    let mapping = unsafe { Mapping::of(desc, column, physical_rows, cx.rows, cx.sel) }?;
+    let mapping =
+        unsafe { Mapping::of_with_tier(desc, column, physical_rows, cx.rows, cx.sel, cx.tier) }?;
     let entries = E::of(Page {
         data: Data { address: desc.data, size: desc.data_size },
         aux: desc.aux,
@@ -6744,9 +6946,173 @@ macro_rules! of_width {
     };
 }
 
+/// Compresses `mask.total_rows` fixed-width elements starting at `mask.base_row` in `data` into
+/// `out` using SIMD 64-bit mask compression (`expr.md` #1).
+///
+/// # Safety
+/// `data` must hold at least `(mask.base_row as usize + mask.total_rows) * width` readable bytes,
+/// `width` must be 1, 2, 4, or 8, and `mask.words` must hold `mask.total_rows.div_ceil(WORD)` words.
+unsafe fn compress_masked_fixed(
+    out: &mut Vector,
+    width: usize,
+    data: *const u8,
+    mask: ActiveMask,
+    tier: Tier,
+) -> KernelResult<()> {
+    struct CompressTask<'a, T> {
+        src: *const T,
+        dst: &'a mut [T],
+        words: *const u64,
+        total_rows: usize,
+    }
+
+    macro_rules! impl_compress_task {
+        ($ty:ty, $method:ident) => {
+            impl SimdTask for CompressTask<'_, $ty> {
+                type Output = ();
+
+                #[inline(always)]
+                fn run<S: Simd>(self, simd: S) {
+                    let Self { src, dst, words, total_rows } = self;
+                    let kept_rows = dst.len();
+                    let dst_ptr = dst.as_mut_ptr();
+                    let full_blocks = total_rows / WORD;
+                    let rem = total_rows % WORD;
+                    let mut written = 0usize;
+                    let mut dst_buf = [0 as $ty; WORD];
+                    // SAFETY: caller verified `src` covers `total_rows` elements and `words` covers
+                    // `total_rows.div_ceil(WORD)` words. Whenever `kept_rows - written < WORD`, we
+                    // compress into the 64-element stack scratch and copy only `k` elements so wide
+                    // SIMD vector stores never write past `dst`.
+                    unsafe {
+                        for b in 0..full_blocks {
+                            let bits = *words.add(b);
+                            if bits == 0 {
+                                continue;
+                            }
+                            let block_src = src.add(b * WORD);
+                            let k = bits.count_ones() as usize;
+                            let avail = kept_rows.saturating_sub(written);
+                            let take = k.min(avail);
+                            if avail >= WORD {
+                                written += simd.$method(block_src, bits, dst_ptr.add(written));
+                            } else if take > 0 {
+                                simd.$method(block_src, bits, dst_buf.as_mut_ptr());
+                                std::ptr::copy_nonoverlapping(
+                                    dst_buf.as_ptr(),
+                                    dst_ptr.add(written),
+                                    take,
+                                );
+                                written += take;
+                            }
+                        }
+                        if rem > 0 {
+                            let bits = *words.add(full_blocks) & ((1u64 << rem) - 1);
+                            if bits != 0 {
+                                let mut src_buf = [0 as $ty; WORD];
+                                std::ptr::copy_nonoverlapping(
+                                    src.add(full_blocks * WORD).cast::<u8>(),
+                                    src_buf.as_mut_ptr().cast::<u8>(),
+                                    rem * size_of::<$ty>(),
+                                );
+                                let k = bits.count_ones() as usize;
+                                let avail = kept_rows.saturating_sub(written);
+                                let take = k.min(avail);
+                                if take > 0 {
+                                    simd.$method(src_buf.as_ptr(), bits, dst_buf.as_mut_ptr());
+                                    std::ptr::copy_nonoverlapping(
+                                        dst_buf.as_ptr(),
+                                        dst_ptr.add(written),
+                                        take,
+                                    );
+                                    written += take;
+                                }
+                            }
+                        }
+                    }
+                    debug_assert_eq!(written, kept_rows);
+                }
+            }
+        };
+    }
+
+    impl_compress_task!(u8, compress_u8_64);
+    impl_compress_task!(u16, compress_u16_64);
+    impl_compress_task!(u32, compress_u32_64);
+    impl_compress_task!(u64, compress_u64_64);
+
+    let base = mask.base_row as usize;
+    let kept = mask.kept_rows;
+    match width {
+        1 => {
+            let dst = out.dense::<u8>(kept)?;
+            // SAFETY: caller verified `base + mask.total_rows <= physical_rows`.
+            let src = unsafe { data.add(base) };
+            dispatch(
+                tier,
+                CompressTask {
+                    src,
+                    dst,
+                    words: mask.words,
+                    total_rows: mask.total_rows,
+                },
+            );
+        }
+        2 => {
+            let dst = out.dense::<u16>(kept)?;
+            // SAFETY: caller verified `base + mask.total_rows <= physical_rows`.
+            let src = unsafe { (data as *const u16).add(base) };
+            dispatch(
+                tier,
+                CompressTask {
+                    src,
+                    dst,
+                    words: mask.words,
+                    total_rows: mask.total_rows,
+                },
+            );
+        }
+        4 => {
+            let dst = out.dense::<u32>(kept)?;
+            // SAFETY: caller verified `base + mask.total_rows <= physical_rows`.
+            let src = unsafe { (data as *const u32).add(base) };
+            dispatch(
+                tier,
+                CompressTask {
+                    src,
+                    dst,
+                    words: mask.words,
+                    total_rows: mask.total_rows,
+                },
+            );
+        }
+        8 => {
+            let dst = out.dense::<u64>(kept)?;
+            // SAFETY: caller verified `base + mask.total_rows <= physical_rows`.
+            let src = unsafe { (data as *const u64).add(base) };
+            dispatch(
+                tier,
+                CompressTask {
+                    src,
+                    dst,
+                    words: mask.words,
+                    total_rows: mask.total_rows,
+                },
+            );
+        }
+        _ => {
+            return Err(KernelError::invalid(format!(
+                "unsupported fixed mask compression width {width}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Copies the values of the physical rows `index` of `data` into the dense storage of `out`, for
 /// the first of a batch of `rows` rows: the loop that reads a column of filtered or joined rows.
-/// It takes two loads and a store for a value, 0.39 ns where [`gather`] takes 0.76.
+/// Uses a 2-instruction SIMD contiguity fast path (vector copy on contiguous runs after weak
+/// filters) and bounded software prefetch ahead on sparse gathers into columns larger than L1.
 ///
 /// # Safety
 /// `data` holds the rows, which are not negative, with values that are `width` bytes wide.
@@ -6756,21 +7122,102 @@ unsafe fn gather_all(
     index: &[i32],
     width: usize,
     data: *const u8,
+    data_size: u64,
+    tier: Tier,
 ) -> KernelResult<()> {
+    struct GatherAllTask<'a, T: Copy> {
+        values: &'a mut [T],
+        index: &'a [i32],
+        data: *const T,
+        is_prefetching: bool,
+    }
+
+    impl<T: Copy> SimdTask for GatherAllTask<'_, T> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _: S) {
+            let Self { values, index, data, is_prefetching } = self;
+            let len = values.len().min(index.len());
+            let values = &mut values[..len];
+            let index = &index[..len];
+            let (val_chunks, val_rem) = values.as_chunks_mut::<8>();
+            let (idx_chunks, idx_rem) = index.as_chunks::<8>();
+            let iota = std::simd::i32x8::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+            for (c, (dst_chunk, idx_chunk)) in val_chunks.iter_mut().zip(idx_chunks).enumerate() {
+                let base = idx_chunk[0];
+                let expected = std::simd::i32x8::splat(base) + iota;
+                if std::simd::i32x8::from_array(*idx_chunk)
+                    .simd_eq(expected)
+                    .all()
+                {
+                    // SAFETY: all 8 indices are contiguous `[base..base+8]` and verified in-bounds;
+                    // copy as raw bytes so unaligned columns (e.g. 4-byte-aligned i64) never violate
+                    // typed alignment preconditions.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.add(base as usize).cast::<u8>(),
+                            dst_chunk.as_mut_ptr().cast::<u8>(),
+                            8 * size_of::<T>(),
+                        );
+                    }
+                } else {
+                    if is_prefetching {
+                        let pf_chunk = c + 2;
+                        if let Some(pf) = idx_chunks.get(pf_chunk) {
+                            // SAFETY: `pf` indices are verified in-bounds and prefetch is non-faulting.
+                            unsafe {
+                                prefetch_read(data.add(pf[0] as usize).cast::<u8>());
+                                prefetch_read(data.add(pf[1] as usize).cast::<u8>());
+                                prefetch_read(data.add(pf[2] as usize).cast::<u8>());
+                                prefetch_read(data.add(pf[3] as usize).cast::<u8>());
+                                prefetch_read(data.add(pf[4] as usize).cast::<u8>());
+                                prefetch_read(data.add(pf[5] as usize).cast::<u8>());
+                                prefetch_read(data.add(pf[6] as usize).cast::<u8>());
+                                prefetch_read(data.add(pf[7] as usize).cast::<u8>());
+                            }
+                        }
+                    }
+                    // SAFETY: forwarded to the caller; the reads tolerate any alignment.
+                    unsafe {
+                        dst_chunk[0] = data.add(idx_chunk[0] as usize).read_unaligned();
+                        dst_chunk[1] = data.add(idx_chunk[1] as usize).read_unaligned();
+                        dst_chunk[2] = data.add(idx_chunk[2] as usize).read_unaligned();
+                        dst_chunk[3] = data.add(idx_chunk[3] as usize).read_unaligned();
+                        dst_chunk[4] = data.add(idx_chunk[4] as usize).read_unaligned();
+                        dst_chunk[5] = data.add(idx_chunk[5] as usize).read_unaligned();
+                        dst_chunk[6] = data.add(idx_chunk[6] as usize).read_unaligned();
+                        dst_chunk[7] = data.add(idx_chunk[7] as usize).read_unaligned();
+                    }
+                }
+            }
+            for (dst, &row) in val_rem.iter_mut().zip(idx_rem) {
+                // SAFETY: forwarded to the caller; the read tolerates any alignment.
+                *dst = unsafe { data.add(row as usize).read_unaligned() };
+            }
+        }
+    }
+
+    let is_prefetching = data_size > GATHER_PREFETCH_MIN_BYTES;
     of_width!(width, T => {
         let values = out.dense::<T>(rows)?;
-        for (value, &row) in values.iter_mut().zip(index) {
-            // SAFETY: forwarded to the caller; the read tolerates any alignment.
-            *value = unsafe { (data as *const T).add(row as usize).read_unaligned() };
-        }
+        dispatch(
+            tier,
+            GatherAllTask {
+                values,
+                index,
+                data: data as *const T,
+                is_prefetching,
+            },
+        );
     });
     Ok(())
 }
 
 /// Copies the values of the physical rows `index` of `data` into the dense storage of `out`, for
 /// the rows `selected` alone: the loop that reads a column of a batch that a filter or a join made
-/// and a later filter thinned out. It takes a load each for the row, its physical row and the
-/// value, and a store.
+/// and a later filter thinned out. Dispatched to the active SIMD tier with bounded software
+/// prefetch on columns larger than L1 (`join.md` sec. 7).
 ///
 /// # Safety
 /// As for [`gather_all`], and `selected` are rows of the index.
@@ -6780,25 +7227,74 @@ unsafe fn gather_selected(
     index: &[i32],
     width: usize,
     data: *const u8,
+    data_size: u64,
+    tier: Tier,
 ) -> KernelResult<()> {
+    struct GatherSelectedTask<'a, T: Copy> {
+        values: &'a mut [T],
+        selected: &'a [u32],
+        index: &'a [i32],
+        data: *const T,
+        is_prefetching: bool,
+    }
+
+    impl<T: Copy> SimdTask for GatherSelectedTask<'_, T> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _: S) {
+            let Self { values, selected, index, data, is_prefetching } = self;
+            let (chunks, rest) = selected.as_chunks::<8>();
+            for (c, rows) in chunks.iter().enumerate() {
+                if is_prefetching {
+                    if let Some(pf_rows) = chunks.get(c + 2) {
+                        // SAFETY: `pf_rows` are valid indices into `index` and physical rows into `data`.
+                        unsafe {
+                            for &r in pf_rows {
+                                let phys = *index.get_unchecked(r as usize) as u32 as usize;
+                                prefetch_read(data.add(phys).cast::<u8>());
+                            }
+                        }
+                    }
+                }
+                for &row in rows {
+                    let row = row as usize;
+                    // SAFETY: forwarded to the caller; the read tolerates any alignment.
+                    unsafe {
+                        let physical = *index.get_unchecked(row) as u32 as usize;
+                        let value = data.add(physical).read_unaligned();
+                        *values.get_unchecked_mut(row) = value;
+                    }
+                }
+            }
+            for &row in rest {
+                let row = row as usize;
+                // SAFETY: forwarded to the caller; the read tolerates any alignment.
+                unsafe {
+                    let physical = *index.get_unchecked(row) as u32 as usize;
+                    let value = data.add(physical).read_unaligned();
+                    *values.get_unchecked_mut(row) = value;
+                }
+            }
+        }
+    }
+
+    let is_prefetching = data_size > GATHER_PREFETCH_MIN_BYTES;
     of_width!(width, T => {
         let values = out.dense::<T>(index.len())?;
         let values = values.get_mut(..index.len()).ok_or_else(|| {
             KernelError::invalid("a vector without room for its rows")
         })?;
-        let mut copy = |&row: &u32| {
-            let row = row as usize;
-            // SAFETY: forwarded to the caller; the read tolerates any alignment.
-            unsafe {
-                let physical = *index.get_unchecked(row) as u32 as usize;
-                let value = (data as *const T).add(physical).read_unaligned();
-                *values.get_unchecked_mut(row) = value;
-            }
-        };
-        // eight at a time, so that the steps of the loop cost next to nothing
-        let (chunks, rest) = selected.as_chunks::<8>();
-        chunks.iter().for_each(|rows| rows.iter().for_each(&mut copy));
-        rest.iter().for_each(&mut copy);
+        dispatch(
+            tier,
+            GatherSelectedTask {
+                values,
+                selected,
+                index,
+                data: data as *const T,
+                is_prefetching,
+            },
+        );
     });
     Ok(())
 }

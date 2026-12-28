@@ -1891,3 +1891,231 @@ fn similar_codes_have_slots_of_their_own() {
         }
     }
 }
+
+/// Verifies adaptive integer array limit lift:
+/// - dense INT range > 1_048_576 (e.g. 0..1_200_000) promotes to `Index::Array` once array bytes
+///   are no larger than hash lines for the present keys;
+/// - adversarial sparse range `{0, 5_000_000}` stays in `Index::Lines` and never blows memory;
+/// - tight `query_limit` keeps dense ranges bounded within the query limit.
+#[test]
+fn wave4a_adaptive_integer_array_limit_lift() {
+    // 1. Adversarial sparse `{0, 5_000_000}` repeated 500_000 times must stay in `Index::Lines`.
+    {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let shape = KeyShape::new(&[part(SqlType::INT)], &allocator).unwrap();
+        let mut map = KeyMap::new(&shape, Tier::detect(), &allocator).unwrap();
+        let mut stored = StoredKeys::new(shape.form(), &allocator);
+        let batch: Vec<i32> = (0..BATCH_ROWS)
+            .map(|i| if i % 2 == 0 { 0 } else { 5_000_000 })
+            .collect();
+        let mut numbers = vec![0u32; batch.len()];
+        for _ in 0..250 {
+            // SAFETY: `batch` holds `i32` keys.
+            unsafe {
+                stored.read(batch.as_ptr() as u64, 4, batch.len()).unwrap();
+                map.number(&mut stored, &mut numbers).unwrap();
+            }
+        }
+        assert_eq!(map.len(), 2);
+        assert!(
+            !map.is_array(),
+            "sparse adversarial range must never allocate a multi-megabyte array"
+        );
+        assert!(
+            tas.rss_mem_used() < 1 << 20,
+            "sparse range allocated too much memory: {}",
+            tas.rss_mem_used()
+        );
+    }
+
+    // 2. Dense INT range `0..1_200_000` (needs 2M entries = 8 MiB array vs 16-32 MiB hash lines):
+    //    must promote to `Index::Array` once enough distinct keys populate the range.
+    {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let shape = KeyShape::new(&[part(SqlType::INT)], &allocator).unwrap();
+        let mut map = KeyMap::new(&shape, Tier::detect(), &allocator).unwrap();
+        let mut stored = StoredKeys::new(shape.form(), &allocator);
+        let total = 1_200_000i32;
+        let mut batch = vec![0i32; BATCH_ROWS];
+        let mut numbers = vec![0u32; BATCH_ROWS];
+        // Insert in two halves so the full range [0, 1_200_000) is visible from batch 0, then
+        // fills densely up to 1_200_000 keys.
+        let mut next = 0i32;
+        while next < total {
+            let len = BATCH_ROWS.min((total - next) as usize);
+            for (i, slot) in batch[..len].iter_mut().enumerate() {
+                *slot = if next == 0 && i == len - 1 {
+                    total - 1
+                } else {
+                    next + i as i32
+                };
+            }
+            // SAFETY: `batch` holds `i32` keys.
+            unsafe {
+                stored.read(batch.as_ptr() as u64, 4, len).unwrap();
+                map.number(&mut stored, &mut numbers[..len]).unwrap();
+            }
+            next += len as i32;
+        }
+        // Push one more batch to trigger `begin_array` once `self.rows >= self.array_from`.
+        for (i, slot) in batch.iter_mut().enumerate() {
+            *slot = i as i32;
+        }
+        for _ in 0..256 {
+            // SAFETY: `batch` holds `i32` keys.
+            unsafe {
+                stored.read(batch.as_ptr() as u64, 4, BATCH_ROWS).unwrap();
+                map.number(&mut stored, &mut numbers).unwrap();
+            }
+            if map.is_array() {
+                break;
+            }
+        }
+        assert_eq!(map.len(), total as usize);
+        assert!(
+            map.is_array(),
+            "dense 1.2M INT range must promote past old 1M MAX_LEN into Index::Array"
+        );
+    }
+
+    // 3. Tight query limit keeps 1.2M dense range out of an 8 MiB array when limit is 64 MiB
+    //    (64 MiB / 16 = 4 MiB max dense array).
+    {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        tas.set_tracker_limit(64 << 20);
+        let allocator = tas.allocator();
+        let shape = KeyShape::new(&[part(SqlType::INT)], &allocator).unwrap();
+        let mut map = KeyMap::new(&shape, Tier::detect(), &allocator).unwrap();
+        let mut stored = StoredKeys::new(shape.form(), &allocator);
+        let mut batch = vec![0i32; BATCH_ROWS];
+        let mut numbers = vec![0u32; BATCH_ROWS];
+        for start in (0..400_000i32).step_by(BATCH_ROWS) {
+            let len = BATCH_ROWS.min((400_000 - start) as usize);
+            for (i, slot) in batch[..len].iter_mut().enumerate() {
+                *slot = if start == 0 && i == 0 {
+                    1_200_000
+                } else {
+                    start + i as i32
+                };
+            }
+            // SAFETY: `batch` holds `i32` keys.
+            unsafe {
+                stored.read(batch.as_ptr() as u64, 4, len).unwrap();
+                map.number(&mut stored, &mut numbers[..len]).unwrap();
+            }
+        }
+        assert!(
+            !map.is_array(),
+            "query_limit share must prevent 8 MiB array allocation under 64 MiB limit"
+        );
+    }
+}
+
+/// Regression test for `[H2]`: when `query_limit < 256 MiB * drivers` (`base_max_len < BASE_MAX_LEN`),
+/// BOTH `Array::cover` and `fits_dense` / `is_array_candidate` must apply the density cost check in
+/// the band `base_max_len < len <= BASE_MAX_LEN` so:
+/// - sparse ranges (e.g. `{0, 524_288}`) stay in `Index::Lines` instead of allocating a 4 MiB array;
+/// - dense ranges (`0..=524_288`) agree between `is_array_candidate` and `Array::cover` and promote.
+#[test]
+fn wave4a_query_limit_band_between_base_and_base_max_len() {
+    // 64 MiB limit, count = 1:
+    //   base_max_len  = 64 MiB / 64 / 4 = 262_144 entries (1 MiB)
+    //   dense_max_len = 64 MiB / 16 / 4 = 1_048_576 entries (4 MiB)
+    // Range `[0, 524_288]` needs `len = 1_048_576`, strictly between `base_max_len` and `BASE_MAX_LEN`.
+    const LIMIT: usize = 64 << 20;
+    const MAX_KEY: i32 = 524_288;
+
+    // 1. Sparse `{0, 524_288}` repeated 500_000 times must stay in `Index::Lines` (not allocate 4 MiB).
+    {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        tas.set_tracker_limit(LIMIT);
+        let allocator = tas.allocator();
+        let shape = KeyShape::new(&[part(SqlType::INT)], &allocator).unwrap();
+        let mut map = KeyMap::new(&shape, Tier::detect(), &allocator).unwrap();
+        let mut stored = StoredKeys::new(shape.form(), &allocator);
+        let batch: Vec<i32> = (0..BATCH_ROWS)
+            .map(|i| if i % 2 == 0 { 0 } else { MAX_KEY })
+            .collect();
+        let mut numbers = vec![0u32; batch.len()];
+        for _ in 0..250 {
+            // SAFETY: `batch` holds `i32` keys.
+            unsafe {
+                stored.read(batch.as_ptr() as u64, 4, batch.len()).unwrap();
+                map.number(&mut stored, &mut numbers).unwrap();
+            }
+        }
+        assert_eq!(map.len(), 2);
+        assert!(
+            !map.is_array(),
+            "sparse range in (base_max_len, BASE_MAX_LEN] must not allocate a 4 MiB array"
+        );
+        assert!(
+            !map.is_array_candidate(2),
+            "is_array_candidate must reject sparse range in (base_max_len, BASE_MAX_LEN]"
+        );
+        assert!(
+            tas.rss_mem_used() < 1 << 20,
+            "sparse range exceeded 1 MiB: {}",
+            tas.rss_mem_used()
+        );
+    }
+
+    // 2. Dense `0..=524_288` (524_289 distinct keys: lines = 16 MiB >= array = 4 MiB):
+    //    `is_array_candidate` must return `true` and `Array::cover` must promote to `Index::Array`.
+    {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        tas.set_tracker_limit(LIMIT);
+        let allocator = tas.allocator();
+        let shape = KeyShape::new(&[part(SqlType::INT)], &allocator).unwrap();
+        let mut map = KeyMap::new(&shape, Tier::detect(), &allocator).unwrap();
+        let mut stored = StoredKeys::new(shape.form(), &allocator);
+        let total = (MAX_KEY + 1) as usize;
+        let mut batch = vec![0i32; BATCH_ROWS];
+        let mut numbers = vec![0u32; BATCH_ROWS];
+        let mut next = 0usize;
+        while next < total {
+            let len = BATCH_ROWS.min(total - next);
+            for (i, slot) in batch[..len].iter_mut().enumerate() {
+                *slot = if next == 0 && i == len - 1 {
+                    MAX_KEY
+                } else {
+                    (next + i) as i32
+                };
+            }
+            // SAFETY: `batch` holds `i32` keys.
+            unsafe {
+                stored.read(batch.as_ptr() as u64, 4, len).unwrap();
+                map.number(&mut stored, &mut numbers[..len]).unwrap();
+            }
+            if next == 0 {
+                // Range `[0, 524_288]` is now observed while still in `Index::Lines`.
+                assert!(!map.is_array());
+                assert!(
+                    map.is_array_candidate(total),
+                    "is_array_candidate must agree with Array::cover for dense range in (base_max_len, BASE_MAX_LEN]"
+                );
+            }
+            next += len;
+        }
+        for (i, slot) in batch.iter_mut().enumerate() {
+            *slot = i as i32;
+        }
+        for _ in 0..256 {
+            // SAFETY: `batch` holds `i32` keys.
+            unsafe {
+                stored.read(batch.as_ptr() as u64, 4, BATCH_ROWS).unwrap();
+                map.number(&mut stored, &mut numbers).unwrap();
+            }
+            if map.is_array() {
+                break;
+            }
+        }
+        assert_eq!(map.len(), total);
+        assert!(
+            map.is_array(),
+            "dense 524K INT range in (base_max_len, BASE_MAX_LEN] must promote to Index::Array"
+        );
+    }
+}

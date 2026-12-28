@@ -302,6 +302,22 @@ pub extern "C" fn qdb_group_create_count_only(
     call(CONTEXT, run)
 }
 
+/// Supplies the estimated total input rows across all drivers (0 when unknown), see
+/// [`Grouping::set_expected_rows`].
+#[no_mangle]
+pub extern "C" fn qdb_group_set_expected_rows(
+    grouping: *const Held<Grouping>,
+    expected_rows: i64,
+) -> i64 {
+    // SAFETY: Java passes a live grouping.
+    let run = || unsafe {
+        let rows = non_negative(expected_rows, "expected rows")?;
+        live(grouping, "grouping")?.value.set_expected_rows(rows);
+        Ok(())
+    };
+    call(CONTEXT, run)
+}
+
 #[no_mangle]
 pub extern "C" fn qdb_group_destroy(grouping: *mut Held<Grouping>) {
     // SAFETY: see `qdb_group_destroy_spec`.

@@ -37,6 +37,8 @@ public final class NativePipelines {
     public static final int KIND_DYNAMIC_FILTER = 3;
     /** Keeps the rows for which the BOOLEAN of a program holds. */
     public static final int KIND_FILTER = 0;
+    /** Counts the rows for which the BOOLEAN of a program holds without materializing row indices. */
+    public static final int KIND_FILTER_COUNT = 4;
     /** Joins the rows with those of a build. */
     public static final int KIND_PROBE = 2;
     /** Returns columns of the input and values of a program. */

@@ -717,8 +717,47 @@ impl AddToLines<'_, '_> {
         let (Some(keys), Some(hashes)) = (keys, chunk.hashes.get(..rows)) else {
             return;
         };
+        let open_rows = open.rows();
         let mut next = first;
-        for &row in open.rows() {
+        let max_row = open_rows.iter().fold(0u32, |max, &row| max.max(row)) as usize;
+        if max_row < rows && open_rows.len() <= new.rows.len() {
+            let tickets_ptr = chunk.tickets.as_mut_ptr();
+            let keys_ptr = keys.as_ptr();
+            let hashes_ptr = hashes.as_ptr();
+            let new_ptr = new.rows.as_mut_ptr();
+            let mut new_count = 0usize;
+            for &row in open_rows {
+                let at = row as usize;
+                // SAFETY: `max_row < rows` proves `at < chunk.tickets.len()`, `keys.len()`, and
+                // `hashes.len()`; `new_count < open_rows.len() <= new.rows.len()`.
+                let (key, hash) = unsafe { (K::of(*keys_ptr.add(at)), *hashes_ptr.add(at)) };
+                let mut line = table.first(hash);
+                let ticket = loop {
+                    let entry = table.line(line);
+                    let ticket = key.ticket(simd, entry);
+                    if ticket != 0 {
+                        break ticket;
+                    }
+                    let slot = K::keys(entry);
+                    if slot < K::PLACES {
+                        // SAFETY: the table is borrowed for this call alone, and `new_count < new.rows.len()`.
+                        unsafe {
+                            table.put(Place { line, at: slot }, key, next);
+                            *new_ptr.add(new_count) = row;
+                        }
+                        new_count += 1;
+                        next += 1;
+                        break next;
+                    }
+                    line = table.next(line);
+                };
+                // SAFETY: `at < chunk.tickets.len()`.
+                unsafe { *tickets_ptr.add(at) = ticket };
+            }
+            new.len = new_count;
+            return;
+        }
+        for &row in open_rows {
             let at = row as usize;
             let (Some(ticket), Some(&key), Some(&hash)) =
                 (chunk.tickets.get_mut(at), keys.get(at), hashes.get(at))

@@ -522,21 +522,21 @@ kernel2!(SUB_DOUBLE: f64, f64 => f64, |a, b| a - b);
 kernel2!(MUL_DOUBLE: f64, f64 => f64, |a, b| a * b);
 kernel2!(DIV_DOUBLE: f64, f64 => f64, |a, b| v_finite(a / b));
 
-kernel1!(NEG_BYTE: i8 => i8, |a| splat(0) - a);
-kernel1!(NEG_SHORT: i16 => i16, |a| splat(0) - a);
+kernel1!(byte NEG_BYTE: i8 => i8, |a| splat(0) - a);
+kernel1!(short NEG_SHORT: i16 => i16, |a| splat(0) - a);
 kernel1!(narrow NEG_INT: i32 => i32, |a| splat(0) - a);
 kernel1!(NEG_LONG: i64 => i64, |a| splat(0) - a);
 kernel1!(narrow NEG_FLOAT: f32 => f32, |a| -a);
 kernel1!(NEG_DOUBLE: f64 => f64, |a| -a);
 
 // Math.abs: the smallest value is its own absolute value, so NULL stays NULL
-kernel1!(ABS_SHORT: i16 => i16, |a| a.abs());
+kernel1!(short ABS_SHORT: i16 => i16, |a| a.abs());
 kernel1!(narrow ABS_INT: i32 => i32, |a| a.abs());
 kernel1!(ABS_LONG: i64 => i64, |a| a.abs());
 kernel1!(ABS_DOUBLE: f64 => f64, |a| a.abs());
 
-kernel1!(SIGN_BYTE: i8 => i8, |a| a.signum());
-kernel1!(SIGN_SHORT: i16 => i16, |a| a.signum());
+kernel1!(byte SIGN_BYTE: i8 => i8, |a| a.signum());
+kernel1!(short SIGN_SHORT: i16 => i16, |a| a.signum());
 kernel1!(narrow SIGN_INT: i32 => i32, |a| a.simd_eq(splat(INT_NULL)).select(a, a.signum()));
 kernel1!(SIGN_LONG: i64 => i64, |a| a.simd_eq(splat(LONG_NULL)).select(a, a.signum()));
 // Math.signum: zero and NaN are their own sign
@@ -1430,5 +1430,71 @@ mod tests {
                 assert_eq!(out.first::<u8>().unwrap(), (val != 1) as u8);
             }
         }
+    }
+
+    #[test]
+    fn wave4a_narrow_unary_kernels_all_tiers() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::output::Values;
+        use crate::kernel::expr::state::Options;
+        use crate::kernel::expr::tests::{fixed, state_on, tiers, values, Writer};
+
+        let tas = TestAllocatorState::new();
+        let byte_pool: [i8; 8] = [i8::MIN, i8::MIN + 1, -42, -1, 0, 1, 42, i8::MAX];
+        let short_pool: [i16; 8] = [i16::MIN, i16::MIN + 1, -1234, -1, 0, 1, 1234, i16::MAX];
+
+        for tier in tiers() {
+            let name = tier.isa().name();
+            for &len in &[0usize, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 131] {
+                let bytes: Vec<i8> = (0..len).map(|i| byte_pool[i % byte_pool.len()]).collect();
+                let shorts: Vec<i16> = (0..len).map(|i| short_pool[i % short_pool.len()]).collect();
+
+                for (op, expected_fn) in [
+                    ("NEG_BYTE", (|v: i8| v.wrapping_neg()) as fn(i8) -> i8),
+                    ("SIGN_BYTE", |v: i8| (v > 0) as i8 - (v < 0) as i8),
+                ] {
+                    let mut w = Writer::default();
+                    let c0 = w.column(0, SqlType::BYTE);
+                    let r = w.call(op, SqlType::BYTE, &[c0]);
+                    w.root(r);
+                    let mut st = state_on(&w, tier, &tas);
+                    st.open().unwrap();
+                    let cols = [fixed(SqlType::BYTE, &bytes)];
+                    let mut out = Values::new(&tas.allocator());
+                    // SAFETY: `cols` points into `bytes`.
+                    let done =
+                        unsafe { st.evaluate_into(&mut out, &cols, len, Options::default()) }
+                            .unwrap();
+                    assert_eq!(done, len);
+                    let got = values::<i8>(&out.outputs()[0], len);
+                    let exp: Vec<i8> = bytes.iter().copied().map(expected_fn).collect();
+                    assert_eq!(got, exp, "{name} {op} len={len}");
+                }
+
+                for (op, expected_fn) in [
+                    ("NEG_SHORT", (|v: i16| v.wrapping_neg()) as fn(i16) -> i16),
+                    ("ABS_SHORT", |v: i16| v.wrapping_abs()),
+                    ("SIGN_SHORT", |v: i16| (v > 0) as i16 - (v < 0) as i16),
+                ] {
+                    let mut w = Writer::default();
+                    let c0 = w.column(0, SqlType::SHORT);
+                    let r = w.call(op, SqlType::SHORT, &[c0]);
+                    w.root(r);
+                    let mut st = state_on(&w, tier, &tas);
+                    st.open().unwrap();
+                    let cols = [fixed(SqlType::SHORT, &shorts)];
+                    let mut out = Values::new(&tas.allocator());
+                    // SAFETY: `cols` points into `shorts`.
+                    let done =
+                        unsafe { st.evaluate_into(&mut out, &cols, len, Options::default()) }
+                            .unwrap();
+                    assert_eq!(done, len);
+                    let got = values::<i16>(&out.outputs()[0], len);
+                    let exp: Vec<i16> = shorts.iter().copied().map(expected_fn).collect();
+                    assert_eq!(got, exp, "{name} {op} len={len}");
+                }
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

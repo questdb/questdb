@@ -42,7 +42,7 @@ use crate::kernel::key_columns::{
 use crate::kernel::lists::{room_for, Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::row_store::{scatter, ColumnReader, Failed, FailedCells, RowBuffer};
-use crate::kernel::simd::{dispatch, KeyRange, Tier};
+use crate::kernel::simd::{dispatch, KeyRange, Simd, SimdTask, Tier};
 use crate::kernel::sort::run::Loop;
 use crate::kernel::BATCH_ROWS;
 use std::sync::Arc;
@@ -78,6 +78,12 @@ pub struct Collected {
     pub values: Option<Box<LinkedCollected, QdbAllocator>>,
     /// The words of the keys, when they are integers.
     pub range: KeyRange,
+    /// Whether all matchable keys collected by this driver arrived in non-decreasing `Ordered`
+    /// place order (non-sentinel signed ascending, with sentinels if any appearing only at the
+    /// end). Allows `Index::Ordered` builds to skip `split_by` (`join.md` F2).
+    pub is_non_decreasing: bool,
+    last_key: Option<i64>,
+    has_seen_sentinel: bool,
     /// The keys of each SYMBOL key column that occurred, a bit for each.
     pub seen: AcVec<AcVec<u64>>,
 }
@@ -97,6 +103,9 @@ impl Renew for Collected {
             values.renew(excess);
         }
         self.range = KeyRange::EMPTY;
+        self.is_non_decreasing = true;
+        self.last_key = None;
+        self.has_seen_sentinel = false;
         self.seen.iter_mut().for_each(|own| own.renew(excess));
     }
 }
@@ -139,6 +148,9 @@ impl Collected {
             apart_failed: FailedCells::new(allocator),
             values,
             range: KeyRange::EMPTY,
+            is_non_decreasing: true,
+            last_key: None,
+            has_seen_sentinel: false,
             seen,
         };
         Ok(Box::try_new_in(collected, allocator.clone())?)
@@ -569,15 +581,61 @@ impl Collected {
                     let key = word as i64;
                     if key == sentinel {
                         range.has_sentinel = true;
+                        self.has_seen_sentinel = true;
                     } else {
                         range.min = range.min.min(key);
                         range.max = range.max.max(key);
+                        if self.is_non_decreasing {
+                            if self.has_seen_sentinel
+                                || self.last_key.is_some_and(|prev| key < prev)
+                            {
+                                self.is_non_decreasing = false;
+                            }
+                            self.last_key = Some(key);
+                        }
                     }
                 }
             } else {
                 let words = keys.chunks();
                 let limit = u64::MAX;
                 dispatch(tier, FoldRange { words, rows, sentinel, limit, range });
+                if self.is_non_decreasing && rows > 0 {
+                    let word_slice = keys.words();
+                    let len = rows.min(word_slice.len());
+                    // SAFETY: `u64` and `i64` have identical size and alignment.
+                    let signed = unsafe {
+                        std::slice::from_raw_parts(word_slice.as_ptr().cast::<i64>(), len)
+                    };
+                    struct NonDecreasingTask<'a> {
+                        values: &'a [i64],
+                        sentinel: i64,
+                        prev: &'a mut Option<i64>,
+                        has_seen_sentinel: &'a mut bool,
+                    }
+                    impl SimdTask for NonDecreasingTask<'_> {
+                        type Output = bool;
+                        #[inline(always)]
+                        fn run<S: Simd>(self, simd: S) -> bool {
+                            simd.is_non_decreasing_i64(
+                                self.values,
+                                self.sentinel,
+                                self.prev,
+                                self.has_seen_sentinel,
+                            )
+                        }
+                    }
+                    if !dispatch(
+                        tier,
+                        NonDecreasingTask {
+                            values: signed,
+                            sentinel,
+                            prev: &mut self.last_key,
+                            has_seen_sentinel: &mut self.has_seen_sentinel,
+                        },
+                    ) {
+                        self.is_non_decreasing = false;
+                    }
+                }
             }
         }
         for (reader, seen) in keys.columns_mut().iter().zip(self.seen.iter_mut()) {

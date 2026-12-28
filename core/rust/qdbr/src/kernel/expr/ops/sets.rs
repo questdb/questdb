@@ -70,6 +70,8 @@ pub struct WordSet {
 
 /// The largest set that compares every element, or every word of its values.
 pub const MAX_LISTED: usize = 16;
+/// Maximum range span (`max - min + 1`) represented as an L1-resident bitmap (`<= 8 KiB`).
+const BITMAP_MAX_SPAN: u64 = 65_536;
 /// The largest set, whose table has slots a hash of 32 bits indexes.
 const MAX_ELEMENTS: usize = 1 << 30;
 
@@ -205,6 +207,355 @@ fn hash(key: V<i64>) -> V<u32> {
     let (low, high) = (key.cast::<u32>(), (key >> splat(32)).cast::<u32>());
     // two of the primes of xxHash
     (low ^ (high * splat(0x9E37_79B1))) * splat(0x85EB_CA77)
+}
+
+/// Spreads 32-bit `key` across all 32 bits for compact 32-bit open-addressed table probing.
+#[inline(always)]
+fn hash_u32<const N: usize>(key: Simd<i32, N>) -> Simd<u32, N> {
+    let h = key.cast::<u32>() * Simd::splat(0x9E37_79B1);
+    (h ^ (h >> Simd::splat(16))) * Simd::splat(0x85EB_CA77)
+}
+
+/// Membership set for 64-bit integer keys (`> MAX_LISTED` elements), accelerating tight-range
+/// sets with an inline 64-bit mask or L1-resident bitmap before falling back to [`WordSet`].
+pub enum LongSet {
+    Mask64 {
+        min: i64,
+        max_diff: u64,
+        bits: u64,
+    },
+    Bitmap {
+        min: i64,
+        max_diff: u64,
+        words: AcVec<u64>,
+    },
+    Table(WordSet),
+}
+
+impl LongSet {
+    pub fn new(mut elements: AcVec<i64>) -> KernelResult<Self> {
+        elements.sort_unstable();
+        dedup(&mut elements, |a, b| a == b);
+        if elements.len() <= MAX_LISTED {
+            return Ok(Self::Table(WordSet::new(elements)?));
+        }
+        let min = elements[0];
+        let max = elements[elements.len() - 1];
+        let max_diff = (max as u64).wrapping_sub(min as u64);
+        if max_diff < 64 {
+            let mut bits = 0u64;
+            for &elem in elements.iter() {
+                bits |= 1u64 << (elem as u64).wrapping_sub(min as u64);
+            }
+            return Ok(Self::Mask64 { min, max_diff, bits });
+        }
+        if max_diff < BITMAP_MAX_SPAN {
+            let word_count = (max_diff as usize) / 64 + 1;
+            let mut words = AcVec::with_capacity_in(word_count, elements.allocator().clone())?;
+            words.resize(word_count, 0u64)?;
+            for &elem in elements.iter() {
+                let d = (elem as u64).wrapping_sub(min as u64) as usize;
+                words[d >> 6] |= 1u64 << (d & 63);
+            }
+            return Ok(Self::Bitmap { min, max_diff, words });
+        }
+        Ok(Self::Table(WordSet::new(elements)?))
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, keys: V<i64>) -> Lanes {
+        match self {
+            Self::Mask64 { min, max_diff, bits } => {
+                let diff = keys.cast::<u64>() - splat(*min as u64);
+                let in_range = diff.simd_le(splat(*max_diff));
+                let shifted = splat(*bits) >> (diff & splat(63));
+                in_range & (shifted & splat(1)).simd_ne(splat(0))
+            }
+            Self::Bitmap { min, max_diff, words } => {
+                let diff = keys.cast::<u64>() - splat(*min as u64);
+                let in_range = diff.simd_le(splat(*max_diff));
+                let word_idx = in_range.select(diff >> splat(6), splat(0));
+                let word = V::from_array(from_fn(
+                    #[inline(always)]
+                    // SAFETY: `words` has `(max_diff / 64) + 1 >= 1` words and `word_idx` is
+                    // masked to `0` whenever `diff > max_diff`.
+                    |lane| unsafe { *words.get_unchecked(word_idx.as_array()[lane] as usize) },
+                ));
+                let shifted = word >> (diff & splat(63));
+                in_range & (shifted & splat(1)).simd_ne(splat(0))
+            }
+            Self::Table(set) => set.contains(keys),
+        }
+    }
+}
+
+/// Compact 32-bit membership set for `INT` and `IPV4` (`> MAX_LISTED` elements), avoiding 64-bit
+/// widening via inline 64-bit bitmask, L1-resident 32-bit bitmap, or compact 32-bit hash table
+/// (`expr.md` sec. 4).
+pub enum IntSet {
+    Mask64 {
+        min: i32,
+        max_diff: u32,
+        lo: u32,
+        hi: u32,
+    },
+    Bitmap {
+        min: i32,
+        max_diff: u32,
+        words: AcVec<u32>,
+    },
+    Table {
+        slots: AcVec<i32>,
+        empty: i32,
+        shift: u32,
+    },
+}
+
+impl IntSet {
+    pub fn new(mut elements: AcVec<i32>) -> KernelResult<Self> {
+        elements.sort_unstable();
+        dedup(&mut elements, |a, b| a == b);
+        let count = elements.len();
+        if count > MAX_ELEMENTS {
+            return Err(KernelError::query(format!(
+                "a set of too many values [count={count}, max={MAX_ELEMENTS}]"
+            )));
+        }
+        if count == 0 {
+            return Ok(Self::Mask64 { min: 0, max_diff: 0, lo: 0, hi: 0 });
+        }
+        let min = elements[0];
+        let max = elements[count - 1];
+        let max_diff = (max as u32).wrapping_sub(min as u32);
+        if max_diff < 64 {
+            let mut bits = 0u64;
+            for &elem in elements.iter() {
+                bits |= 1u64 << (elem as u32).wrapping_sub(min as u32);
+            }
+            return Ok(Self::Mask64 {
+                min,
+                max_diff,
+                lo: bits as u32,
+                hi: (bits >> 32) as u32,
+            });
+        }
+        if (max_diff as u64) < BITMAP_MAX_SPAN {
+            let word_count = (max_diff as usize) / 32 + 1;
+            let mut words = AcVec::with_capacity_in(word_count, elements.allocator().clone())?;
+            words.resize(word_count, 0u32)?;
+            for &elem in elements.iter() {
+                let d = (elem as u32).wrapping_sub(min as u32) as usize;
+                words[d >> 5] |= 1u32 << (d & 31);
+            }
+            return Ok(Self::Bitmap { min, max_diff, words });
+        }
+        // Find an unused `i32` sentinel value starting from 0 (wrapping into negatives if needed).
+        let from = elements.partition_point(|&elem| elem < 0);
+        let mut empty = 0i32;
+        for &elem in elements.iter().skip(from).chain(elements.iter().take(from)) {
+            if elem != empty {
+                break;
+            }
+            empty = empty.wrapping_add(1);
+        }
+        let size = (count * 2).next_power_of_two();
+        let mut slots = AcVec::with_capacity_in(size, elements.allocator().clone())?;
+        slots.resize(size, empty)?;
+        let shift = u32::BITS - size.trailing_zeros();
+        let mask = size - 1;
+        for &elem in elements.iter() {
+            let mut slot = (hash_u32(Simd::<i32, 1>::splat(elem)).as_array()[0] >> shift) as usize;
+            while slots[slot] != empty {
+                slot = (slot + 1) & mask;
+            }
+            slots[slot] = elem;
+        }
+        Ok(Self::Table { slots, empty, shift })
+    }
+
+    #[inline(always)]
+    pub fn contains<const N: usize>(&self, keys: Simd<i32, N>) -> Mask<i32, N> {
+        match self {
+            Self::Mask64 { min, max_diff, lo, hi } => {
+                let diff = keys.cast::<u32>() - Simd::splat(*min as u32);
+                let in_range = diff.simd_le(Simd::splat(*max_diff));
+                let is_hi = diff.simd_ge(Simd::splat(32));
+                let word = is_hi.select(Simd::splat(*hi), Simd::splat(*lo));
+                let shifted = word >> (diff & Simd::splat(31));
+                in_range & (shifted & Simd::splat(1)).simd_ne(Simd::splat(0))
+            }
+            Self::Bitmap { min, max_diff, words } => {
+                let diff = keys.cast::<u32>() - Simd::splat(*min as u32);
+                let in_range = diff.simd_le(Simd::splat(*max_diff));
+                let word_idx = in_range.select(diff >> Simd::splat(5), Simd::splat(0));
+                let word = Simd::from_array(from_fn(
+                    #[inline(always)]
+                    // SAFETY: `words` has `(max_diff / 32) + 1 >= 1` words and `word_idx` is
+                    // masked to `0` whenever `diff > max_diff`.
+                    |lane| unsafe { *words.get_unchecked(word_idx.as_array()[lane] as usize) },
+                ));
+                let shifted = word >> (diff & Simd::splat(31));
+                in_range & (shifted & Simd::splat(1)).simd_ne(Simd::splat(0))
+            }
+            Self::Table { slots, empty, shift } => {
+                let last = Simd::splat(slots.len() as u32 - 1);
+                let empty_v = Simd::splat(*empty);
+                let mut at = hash_u32(keys) >> Simd::splat(*shift);
+                let mut found = Mask::splat(false);
+                let mut open = keys.simd_ne(empty_v);
+                while open.any() {
+                    at &= last;
+                    let probed = Simd::from_array(from_fn(
+                        #[inline(always)]
+                        // SAFETY: `slots` has power-of-two length `last + 1`.
+                        |lane| unsafe { *slots.get_unchecked(at.as_array()[lane] as usize) },
+                    ));
+                    let equal = open & probed.simd_eq(keys);
+                    found |= equal;
+                    open &= probed.simd_ne(keys) & probed.simd_ne(empty_v);
+                    at += Simd::splat(1);
+                }
+                found
+            }
+        }
+    }
+}
+
+/// Full-domain 16-bit membership set for `SHORT` (`i16`) and `CHAR` (`u16`): every possible set
+/// fits either in an inline 64-bit mask or an L1-resident `<= 8 KiB` 16-bit bitmap with zero
+/// widening (`expr.md` sec. 4 & 5).
+pub enum ShortSet {
+    Mask64 {
+        min: u16,
+        max_diff: u16,
+        w: [u16; 4],
+    },
+    Bitmap {
+        min: u16,
+        max_diff: u16,
+        words: AcVec<u16>,
+    },
+}
+
+impl ShortSet {
+    pub fn from_i16(mut elements: AcVec<i16>) -> KernelResult<Self> {
+        elements.sort_unstable();
+        dedup(&mut elements, |a, b| a == b);
+        if elements.is_empty() {
+            return Ok(Self::Mask64 { min: 0, max_diff: 0, w: [0; 4] });
+        }
+        let min = elements[0] as u16;
+        let max = elements[elements.len() - 1] as u16;
+        let max_diff = max.wrapping_sub(min);
+        Self::build(
+            min,
+            max_diff,
+            elements.iter().map(|&e| (e as u16).wrapping_sub(min)),
+            elements.allocator(),
+        )
+    }
+
+    pub fn from_u16(mut elements: AcVec<u16>) -> KernelResult<Self> {
+        elements.sort_unstable();
+        dedup(&mut elements, |a, b| a == b);
+        if elements.is_empty() {
+            return Ok(Self::Mask64 { min: 0, max_diff: 0, w: [0; 4] });
+        }
+        let min = elements[0];
+        let max = elements[elements.len() - 1];
+        let max_diff = max.wrapping_sub(min);
+        Self::build(
+            min,
+            max_diff,
+            elements.iter().map(|&e| e.wrapping_sub(min)),
+            elements.allocator(),
+        )
+    }
+
+    fn build(
+        min: u16,
+        max_diff: u16,
+        diffs: impl Iterator<Item = u16>,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        if max_diff < 64 {
+            let mut bits = 0u64;
+            for d in diffs {
+                bits |= 1u64 << d;
+            }
+            return Ok(Self::Mask64 {
+                min,
+                max_diff,
+                w: [
+                    bits as u16,
+                    (bits >> 16) as u16,
+                    (bits >> 32) as u16,
+                    (bits >> 48) as u16,
+                ],
+            });
+        }
+        let word_count = (max_diff as usize) / 16 + 1;
+        let mut words = AcVec::with_capacity_in(word_count, allocator.clone())?;
+        words.resize(word_count, 0u16)?;
+        for d in diffs {
+            let idx = (d >> 4) as usize;
+            words[idx] |= 1u16 << (d & 15);
+        }
+        Ok(Self::Bitmap { min, max_diff, words })
+    }
+
+    #[inline(always)]
+    pub fn contains_u16<const N: usize>(&self, keys: Simd<u16, N>) -> Mask<i16, N> {
+        match self {
+            Self::Mask64 { min, max_diff, w } => {
+                let diff = keys - Simd::splat(*min);
+                let in_range = diff.simd_le(Simd::splat(*max_diff));
+                let bit4 = (diff & Simd::splat(16)).simd_ne(Simd::splat(0));
+                let bit5 = (diff & Simd::splat(32)).simd_ne(Simd::splat(0));
+                let w01 = bit4.select(Simd::splat(w[1]), Simd::splat(w[0]));
+                let w23 = bit4.select(Simd::splat(w[3]), Simd::splat(w[2]));
+                let word = bit5.select(w23, w01);
+                let shifted = word >> (diff & Simd::splat(15));
+                in_range & (shifted & Simd::splat(1)).simd_ne(Simd::splat(0))
+            }
+            Self::Bitmap { min, max_diff, words } => {
+                let diff = keys - Simd::splat(*min);
+                let in_range = diff.simd_le(Simd::splat(*max_diff));
+                let word_idx = in_range.select(diff >> Simd::splat(4), Simd::splat(0));
+                let word = Simd::from_array(from_fn(
+                    #[inline(always)]
+                    // SAFETY: `words` has `(max_diff / 16) + 1 >= 1` words and `word_idx` is
+                    // masked to `0` whenever `diff > max_diff`.
+                    |lane| unsafe { *words.get_unchecked(word_idx.as_array()[lane] as usize) },
+                ));
+                let shifted = word >> (diff & Simd::splat(15));
+                in_range & (shifted & Simd::splat(1)).simd_ne(Simd::splat(0))
+            }
+        }
+    }
+}
+
+/// Full-domain 8-bit membership lookup table for `BYTE` (`i8`) and `u8` (zero heap allocation).
+pub struct ByteSet {
+    table: [u8; 256],
+}
+
+impl ByteSet {
+    pub fn from_bytes(bytes: impl Iterator<Item = u8>) -> Self {
+        let mut table = [0u8; 256];
+        for b in bytes {
+            table[b as usize] = 1;
+        }
+        Self { table }
+    }
+
+    #[inline(always)]
+    pub fn contains_u8<const N: usize>(&self, keys: Simd<u8, N>) -> Simd<u8, N> {
+        Simd::from_array(from_fn(
+            #[inline(always)]
+            |lane| self.table[keys.as_array()[lane] as usize],
+        ))
+    }
 }
 
 /// The number a map gives a key it does not hold.
@@ -1072,5 +1423,170 @@ mod tests {
         assert_eq!(texts.len() as i32, value.as_array()[0]);
         assert_eq!(ABSENT, absent.as_array()[0]);
         assert!(found.all());
+    }
+
+    #[test]
+    fn wave4a_int_long_short_byte_sets_cover_mask_bitmap_table_and_extremes() {
+        use std::collections::HashSet;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // 1. IntSet: Mask64, Bitmap, and compact 32-bit Table (including overflow-spanning extremes)
+        let int_cases: Vec<Vec<i32>> = vec![
+            // Mask64 near 0 (20 elements)
+            (-10..=25).step_by(2).chain([0, 1, 2]).collect(),
+            // Mask64 at i32::MIN boundary
+            (0..20).map(|i| i32::MIN + i * 3).collect(),
+            // Mask64 at i32::MAX boundary
+            (0..20).map(|i| i32::MAX - i * 3).collect(),
+            // Bitmap (span ~20_000 crossing 0)
+            (-10_000..=10_000).step_by(37).collect(),
+            // Compact 32-bit Table (full i32::MIN..=i32::MAX span + power-of-2 strided + 0)
+            [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX]
+                .into_iter()
+                .chain((1..=60).map(|k| k << 16))
+                .collect(),
+        ];
+        let mut int_probes: Vec<i32> = vec![
+            i32::MIN,
+            i32::MIN + 1,
+            i32::MIN + 63,
+            i32::MIN + 64,
+            -10_001,
+            -10_000,
+            -11,
+            -10,
+            -1,
+            0,
+            1,
+            25,
+            26,
+            10_000,
+            10_001,
+            1 << 16,
+            (1 << 16) + 1,
+            60 << 16,
+            i32::MAX - 64,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        for case in &int_cases {
+            let mut vec = AcVec::new_in(alloc.clone());
+            for &v in case {
+                vec.push(v).unwrap();
+            }
+            let set = IntSet::new(vec).unwrap();
+            let oracle: HashSet<i32> = case.iter().copied().collect();
+            let mut probes = int_probes.clone();
+            probes.extend(case.iter().take(32).copied());
+            probes.resize(probes.len().next_multiple_of(16), 0);
+            for chunk in probes.chunks(8) {
+                let m = set.contains(Simd::<i32, 8>::from_slice(chunk));
+                for (lane, &k) in chunk.iter().enumerate() {
+                    assert_eq!(m.test(lane), oracle.contains(&k), "IntSet8 key={k}");
+                }
+            }
+            for chunk in probes.chunks(16) {
+                let m = set.contains(Simd::<i32, 16>::from_slice(chunk));
+                for (lane, &k) in chunk.iter().enumerate() {
+                    assert_eq!(m.test(lane), oracle.contains(&k), "IntSet16 key={k}");
+                }
+            }
+        }
+        int_probes.clear();
+
+        // 2. LongSet: Mask64, Bitmap, and Table (spanning i64::MIN..=i64::MAX)
+        let long_cases: Vec<Vec<i64>> = vec![
+            (0..22).map(|i| i64::MIN + i * 2).collect(),
+            (0..22).map(|i| i64::MAX - i * 2).collect(),
+            (-5_000..=5_000).step_by(29).collect(),
+            [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX]
+                .into_iter()
+                .chain((1..=40).map(|k| k * 1_000_000_007))
+                .collect(),
+        ];
+        for case in &long_cases {
+            let mut vec = AcVec::new_in(alloc.clone());
+            for &v in case {
+                vec.push(v).unwrap();
+            }
+            let set = LongSet::new(vec).unwrap();
+            let oracle: HashSet<i64> = case.iter().copied().collect();
+            let mut probes: Vec<i64> = vec![
+                i64::MIN,
+                i64::MIN + 1,
+                i64::MIN + 64,
+                -5_001,
+                -5_000,
+                -1,
+                0,
+                1,
+                5_000,
+                5_001,
+                i64::MAX - 64,
+                i64::MAX - 1,
+                i64::MAX,
+            ];
+            probes.extend(case.iter().take(32).copied());
+            probes.resize(probes.len().next_multiple_of(LANES), 0);
+            for chunk in probes.chunks(LANES) {
+                let m = set.contains(V::from_slice(chunk));
+                for (lane, &k) in chunk.iter().enumerate() {
+                    assert_eq!(m.test(lane), oracle.contains(&k), "LongSet key={k}");
+                }
+            }
+        }
+
+        // 3. ShortSet (i16 & u16, Mask64 and full-domain 65_536-value Bitmap at 16 and 32 lanes)
+        for is_full_domain in [false, true] {
+            let elems: Vec<i16> = if is_full_domain {
+                [
+                    i16::MIN,
+                    i16::MIN + 1,
+                    -1,
+                    0,
+                    1,
+                    1000,
+                    i16::MAX - 1,
+                    i16::MAX,
+                ]
+                .into_iter()
+                .chain((-20_000..=20_000).step_by(331))
+                .collect()
+            } else {
+                (-20..=25).step_by(2).collect()
+            };
+            let mut vec = AcVec::new_in(alloc.clone());
+            for &v in &elems {
+                vec.push(v).unwrap();
+            }
+            let set = ShortSet::from_i16(vec).unwrap();
+            let oracle: HashSet<i16> = elems.iter().copied().collect();
+            let all_i16: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+            for chunk in all_i16.chunks(32) {
+                let v = Simd::<i16, 32>::from_slice(chunk).cast::<u16>();
+                let m = set.contains_u16(v);
+                for (lane, &k) in chunk.iter().enumerate() {
+                    assert_eq!(m.test(lane), oracle.contains(&k), "ShortSet32 key={k}");
+                }
+            }
+        }
+
+        // 4. ByteSet (exhaustive all 256 i8 values at 32 and 64 lanes)
+        let byte_elems: Vec<i8> = (-128..=127i16).step_by(5).map(|v| v as i8).collect();
+        let byte_set = ByteSet::from_bytes(byte_elems.iter().map(|&b| b as u8));
+        let byte_oracle: HashSet<i8> = byte_elems.iter().copied().collect();
+        let all_u8: Vec<u8> = (0u8..=255).collect();
+        for chunk in all_u8.chunks(64) {
+            let res = byte_set.contains_u8(Simd::<u8, 64>::from_slice(chunk));
+            for (lane, &b) in chunk.iter().enumerate() {
+                assert_eq!(
+                    res[lane] != 0,
+                    byte_oracle.contains(&(b as i8)),
+                    "ByteSet64 key={b}"
+                );
+            }
+        }
     }
 }

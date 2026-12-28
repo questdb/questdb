@@ -349,8 +349,9 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
     /**
      * Opens the groups for {@code driverCount} drivers of the execution that {@code open} opens. {@code retainsPages}:
      * whether their input stays as long as the groups and {@link BatchSource#retainsNativePages retains its pages}.
+     * {@code expectedRows}: estimated total input rows across all drivers, or negative when unknown.
      */
-    void open(BatchOpen open, int driverCount, boolean retainsPages) throws SqlException {
+    void open(BatchOpen open, int driverCount, boolean retainsPages, long expectedRows) throws SqlException {
         final SqlExecutionContext context = open.getExecutionContext();
         for (int i = 0, n = buildHolds.size(); i < n; i++) {
             buildHolds.getQuick(i).attach(open);
@@ -376,6 +377,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             memory.add(this);
             isKept = true;
         }
+        final long rowHint = Math.max(0L, expectedRows);
         for (int i = 0, n = sets.size(); i < n; i++) {
             final KeyedGroups set = sets.getQuick(i);
             if (set.address == 0) {
@@ -385,6 +387,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, QuietClose
             } else if (driverCount != this.driverCount) {
                 NativeGroups.renew(set.address, driverCount, 0);
             }
+            NativeGroups.setExpectedRows(set.address, rowHint);
         }
         this.driverCount = driverCount;
     }

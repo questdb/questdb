@@ -54,16 +54,17 @@ use crate::kernel::group::spec::GroupSpec;
 use crate::kernel::group::table::{
     add_empty, merge_states, GroupRun, Groups, Merging, StoredGroups,
 };
-use crate::kernel::key_columns::KeyReader;
+use crate::kernel::key_columns::{hash_rows, KeyReader};
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::{pop, Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::progress::Progress;
 use crate::kernel::rounds::{Next, Round, Rounds};
-use crate::kernel::row_store::{RowArray, RowBuffer, RowRun};
+use crate::kernel::row_store::{copy_row, RowArray, RowBuffer, RowRun};
 use crate::kernel::simd::{Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
 use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// When the drivers of a GROUP BY change how they treat their rows.
@@ -139,6 +140,31 @@ const PARALLEL_BYTES: usize = 1 << 22;
 
 /// The rows of a part of a result that is not partitioned.
 const PART_GROUPS: usize = 1 << 16;
+
+/// Keep initial scatter at <= 256 partitions so drivers stay dTLB-friendly. Larger partitions
+/// re-split dynamically during merge into L2-resident sub-partitions.
+const SCATTER_MAX_BITS: u32 = 8;
+
+/// Target L2 memory footprint (4 MiB total: ~2 MiB hash lines + ~2 MiB keys/states, i.e. ~64K
+/// narrow groups) for a single partition merge before triggering a second-level hash re-split
+/// into 8..16 sub-partitions.
+const MERGE_L2_BYTES: usize = 4 << 20;
+const RESPLIT_MIN_GROUPS: usize = 32_768;
+const RESPLIT_MAX_GROUPS: usize = 65_536;
+const RESPLIT_SAMPLE_ROWS: usize = 4_096;
+const RESPLIT_MIN_SAMPLE_RUNS: usize = 1_024;
+const RESPLIT_MIN_BITS: u32 = 3;
+const RESPLIT_MAX_BITS: u32 = 4;
+
+/// Default total memory budget across all drivers' hash tables when no query memory limit is set.
+const DEFAULT_DRIVERS_TABLE_BUDGET: usize = 256 << 20;
+/// Maximum per-driver table budget even with few drivers.
+const MAX_DRIVER_TABLE_BUDGET: usize = 128 << 20;
+const MAX_DYNAMIC_LINE_GROUPS: usize = 2 << 20;
+const MAX_DYNAMIC_ARRAY_GROUPS: usize = 8 << 20;
+/// Minimum hits into `known` required at a small watch checkpoint before trusting the
+/// mark-recapture distinct-group estimate.
+const MIN_RECAPTURE_HITS: usize = 16;
 
 /// The number of runs of one group among the rows with `numbers`, and of those of one of the first
 /// `known` groups.
@@ -316,6 +342,10 @@ pub struct GroupDriver {
     /// The rows in `collected` from which the driver merges those of one key, and not before
     /// [`Limits::compacted_rows`].
     compact_at: usize,
+    /// Total rows pushed to this driver in the current execution.
+    seen_rows: usize,
+    /// Distinct-group estimate recorded at the previous dynamic-growth checkpoint above `cap`.
+    prev_est_groups: usize,
     merger: Option<Box<Merger, QdbAllocator>>,
     /// What the tasks of large merges work in, see [`Waiting::run`].
     counted: AcVec<u64>,
@@ -495,6 +525,8 @@ impl GroupDriver {
             source: None,
             apart: Apart::new(tier, allocator),
             compact_at: 0,
+            seen_rows: 0,
+            prev_est_groups: 0,
             merger: None,
             counted: AcVec::new_in(allocator.clone()),
             is_ended: false,
@@ -522,6 +554,8 @@ impl GroupDriver {
         self.pass = Pass::Group { limit: 0 };
         self.apart.renew(excess);
         self.compact_at = 0;
+        self.seen_rows = 0;
+        self.prev_est_groups = 0;
         self.merger = None;
         self.counted.renew(excess);
         self.is_ended = false;
@@ -697,6 +731,8 @@ impl GroupDriver {
 
     /// Decides what to do with the next batch after one of `rows` rows.
     fn adapt(&mut self, spec: &GroupSpec, grouping: &Grouping, rows: usize) -> KernelResult<()> {
+        self.seen_rows = self.seen_rows.saturating_add(rows);
+        let query_limit = self.allocator().query_limit();
         let Source { groups, collected, .. } = &mut **self.source.as_mut().ok_or_else(ended)?;
         let Some(groups) = groups else {
             return Ok(());
@@ -717,34 +753,93 @@ impl GroupDriver {
                 let grace_cap = cap.saturating_mul(2);
                 if rows < limits.watched_rows {
                     Pass::Watch { known, rows, runs, old }
-                } else if groups.len() < limits.watched_groups
-                    && !(are_new && (is_shared || 2 * runs <= rows))
-                {
-                    // the table of a lone driver is the result, and only a run of several rows
-                    // costs less without it
-                    Pass::Group { limit: limits.watched_groups }
-                } else if groups.len() < cap && old * 10 >= runs {
-                    // the table fits its cache budget and still finds what it has
-                    Pass::Group { limit: (2 * groups.len()).min(cap) }
-                } else if added * 100 < runs && groups.len() < grace_cap {
-                    // nearly all keys are already in the table (<1% new); keep it without spilling
-                    Pass::Group {
-                        limit: groups
-                            .len()
-                            .saturating_add(limits.watched_groups)
-                            .min(grace_cap),
-                    }
                 } else {
-                    collected.add(spec, grouping.partitioning, cap, groups)?;
-                    if are_new {
-                        if is_shared {
-                            self.apart.sample.begin(cap)?;
-                        }
-                        Pass::Skip { rows: limits.skipped_rows }
+                    // Estimate distinct groups `G` via Lincoln-Petersen mark-recapture over the
+                    // fixed `known` set. When `old == 0`, every run was unseen so `G` is treated
+                    // as unbounded.
+                    let est_groups = if old > 0 {
+                        ((known as u128 * runs as u128) / old as u128).min(usize::MAX as u128)
+                            as usize
                     } else {
-                        // hot keys keep hit rate high while cold keys exceed the L2 cap:
-                        // restart from an empty L2-sized table so hot keys keep collapsing in L1/L2
-                        Pass::Group { limit: 0 }
+                        usize::MAX
+                    }
+                    .max(groups.len());
+                    let expected_rows = grouping.expected_rows() as usize;
+                    let driver_rows = if expected_rows > 0 {
+                        (expected_rows / grouping.drivers.max(1)).max(self.seen_rows)
+                    } else {
+                        self.seen_rows
+                    };
+                    let is_array = groups.is_array_candidate(est_groups);
+                    let min_ratio = if is_array { 2usize } else { 5usize };
+                    let index_bytes = if is_array { 4usize } else { 32usize };
+                    let bytes_per_group = spec.row_size().saturating_add(index_bytes).max(1);
+                    let total_budget = match query_limit {
+                        Some(limit) => limit / 4,
+                        None => DEFAULT_DRIVERS_TABLE_BUDGET,
+                    };
+                    let driver_budget =
+                        (total_budget / grouping.drivers.max(1)).min(MAX_DRIVER_TABLE_BUDGET);
+                    let hard_cap = if is_array {
+                        MAX_DYNAMIC_ARRAY_GROUPS
+                    } else {
+                        MAX_DYNAMIC_LINE_GROUPS
+                    };
+                    let mem_max_groups = (driver_budget / bytes_per_group).min(hard_cap);
+                    // Guard against hot+cold Zipf tails where a small hot set keeps `old` high
+                    // while cold unique keys keep inflating `est_groups` proportionally to `known`.
+                    let is_diverging = groups.len() >= cap
+                        && self.prev_est_groups > 0
+                        && added * 10 >= runs
+                        && est_groups > self.prev_est_groups.saturating_mul(8) / 5;
+                    let has_reduction = est_groups < usize::MAX
+                        && driver_rows >= est_groups.saturating_mul(min_ratio);
+                    let is_within_memory =
+                        est_groups <= mem_max_groups && groups.len() < mem_max_groups;
+                    let is_kept = is_shared
+                        && has_reduction
+                        && is_within_memory
+                        && !is_diverging
+                        && (old >= MIN_RECAPTURE_HITS || groups.len() >= cap);
+
+                    if groups.len() < limits.watched_groups
+                        && (is_kept || !(are_new && (is_shared || 2 * runs <= rows)))
+                    {
+                        // the table of a lone driver is the result, and only a run of several rows
+                        // costs less without it
+                        Pass::Group { limit: limits.watched_groups }
+                    } else if groups.len() < cap && (is_kept || old * 10 >= runs) {
+                        // the table fits its cache budget and still finds what it has
+                        Pass::Group { limit: (2 * groups.len()).min(cap) }
+                    } else if is_kept {
+                        // high reduction ratio (N/G >= 5, or >= 2 for dense INT array) and fits
+                        // driver memory share: grow the table instead of spilling early
+                        self.prev_est_groups = est_groups;
+                        let next_limit = (2 * groups.len())
+                            .max(cap.saturating_mul(2))
+                            .min(mem_max_groups);
+                        Pass::Group { limit: next_limit }
+                    } else if added * 100 < runs && groups.len() < grace_cap {
+                        // nearly all keys are already in the table (<1% new); keep it without spilling
+                        Pass::Group {
+                            limit: groups
+                                .len()
+                                .saturating_add(limits.watched_groups)
+                                .min(grace_cap),
+                        }
+                    } else {
+                        self.prev_est_groups = 0;
+                        collected.add(spec, grouping.partitioning, cap, groups)?;
+                        if are_new {
+                            if is_shared {
+                                self.apart.sample.begin(cap)?;
+                            }
+                            Pass::Skip { rows: limits.skipped_rows }
+                        } else {
+                            // hot keys keep hit rate high while cold keys exceed the L2 cap:
+                            // restart from an empty L2-sized table so hot keys keep collapsing in L1/L2
+                            Pass::Group { limit: 0 }
+                        }
                     }
                 }
             }
@@ -859,7 +954,7 @@ struct Grouped {
     partitions: AcVec<UnsafeCell<Merged>>,
     /// Total distinct groups across `whole` or all partitions, populated in both normal and count-only modes.
     group_count: usize,
-    partitioning: Partitioning,
+    pub(super) partitioning: Partitioning,
     /// What the groups point at.
     sources: AcVec<Found>,
 }
@@ -894,6 +989,8 @@ enum Done {
         rows: Spread,
     },
     Merged(Merged),
+    /// Multiple L2-resident sub-partitions produced when a large partition re-split during merge.
+    MergedMany(AcVec<Merged>),
     /// The number of merged groups in one partition in count-only mode.
     Counted(usize),
     MergedStates,
@@ -925,9 +1022,11 @@ struct Merge {
 /// [`GroupDriver`]; then threads run the tasks of each round; then they read the parts.
 pub struct Grouping {
     pub(super) spec: Arc<GroupSpec, QdbAllocator>,
-    partitioning: Partitioning,
+    pub(super) partitioning: Partitioning,
     drivers: usize,
     is_count_only: bool,
+    /// Estimated total input rows across all drivers, or 0 when unknown.
+    expected_rows: AtomicU64,
     pub(super) limits: Limits,
     rounds: Rounds<Found, Merge, Grouped>,
     /// What the drivers of the last execution found, emptied for those of the next.
@@ -991,17 +1090,30 @@ impl Grouping {
         is_count_only: bool,
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
-        let partitioning = Partitioning::new(expected_groups, spec.row_size(), prior_bits)?;
+        let mut partitioning = Partitioning::new(expected_groups, spec.row_size(), prior_bits)?;
+        partitioning.bits = partitioning.bits.min(SCATTER_MAX_BITS);
         let limits = Limits::for_row_size(drivers, spec.row_size());
         Ok(Self {
             spec,
             partitioning,
             drivers,
             is_count_only,
+            expected_rows: AtomicU64::new(0),
             limits,
             rounds: Rounds::new(allocator),
             spare: AcVec::new_in(allocator.clone()),
         })
+    }
+
+    /// Supplies the estimated total input rows across all drivers (0 when unknown) so drivers can
+    /// decide whether growing their hash table past the L2 cap pays off.
+    pub fn set_expected_rows(&self, rows: u64) {
+        self.expected_rows.store(rows, Ordering::Relaxed);
+    }
+
+    /// The estimated total input rows across all drivers, or 0 when unknown.
+    pub fn expected_rows(&self) -> u64 {
+        self.expected_rows.load(Ordering::Relaxed)
     }
 
     /// Makes the grouping as it was when it was new, for the next execution, which has at most
@@ -1009,6 +1121,7 @@ impl Grouping {
     pub fn renew(&mut self, drivers: usize, excess: &mut Excess) {
         (self.drivers, self.limits) =
             (drivers, Limits::for_row_size(drivers, self.spec.row_size()));
+        self.expected_rows.store(0, Ordering::Relaxed);
         let empty = AcVec::new_in(self.spare.allocator().clone());
         let mut sources = std::mem::replace(&mut self.spare, empty);
         sources.clear();
@@ -1220,6 +1333,12 @@ impl Merge {
                     result.group_count += merged.groups.states.len();
                     result.partitions.push(UnsafeCell::new(merged))?;
                 }
+                Done::MergedMany(mut parts) => {
+                    while let Some(merged) = pop(&mut parts) {
+                        result.group_count += merged.groups.states.len();
+                        result.partitions.push(UnsafeCell::new(merged))?;
+                    }
+                }
                 Done::Counted(count) => {
                     result.group_count += count;
                 }
@@ -1279,7 +1398,7 @@ impl Merge {
                 groups.free_table();
                 Ok(Done::Spread { source, groups, rows })
             }
-            Task::Merge { mut tables, buffers } => {
+            Task::Merge { mut tables, mut buffers } => {
                 // Take the merger out of the driver so any OOM/error drops it instead of leaving
                 // half a partition in `driver.merger`.
                 let mut merger = match driver.merger.take() {
@@ -1288,6 +1407,168 @@ impl Merge {
                         Box::try_new_in(Merger::new(spec, tier, allocator)?, allocator.clone())?
                     }
                 };
+                let merge_part = self.result.partitioning;
+                let next_prior = merge_part.prior_bits + merge_part.bits;
+                let row_size = spec.row_size();
+                let resplit_threshold = (MERGE_L2_BYTES / row_size.saturating_add(32))
+                    .clamp(RESPLIT_MIN_GROUPS, RESPLIT_MAX_GROUPS);
+                let max_table_len = tables.iter().map(Groups::len).max().unwrap_or(0);
+                let table_rows: usize = tables.iter().map(Groups::len).sum();
+                let buffer_rows: usize = buffers.iter().map(|b| b.count(row_size)).sum();
+                let total_rows = table_rows.saturating_add(buffer_rows);
+                let has_work_to_resplit =
+                    total_rows > resplit_threshold && !(tables.len() == 1 && buffers.is_empty());
+                let resplit_bits = if has_work_to_resplit && next_prior + RESPLIT_MIN_BITS <= 60 {
+                    let est_groups = if max_table_len >= resplit_threshold {
+                        Some(max_table_len.max(table_rows / 2))
+                    } else if buffer_rows > resplit_threshold {
+                        let Merger { groups: probe, input } = &mut *merger;
+                        probe.clear();
+                        // SAFETY: `buffers` hold packed `(key, state)` rows whose key texts live
+                        // in `result.sources`.
+                        let (_sampled_rows, sampled_runs, distinct) = unsafe {
+                            probe.sample_distinct(
+                                spec,
+                                &mut buffers,
+                                RESPLIT_SAMPLE_ROWS,
+                                &mut input.work,
+                            )
+                        }?;
+                        if sampled_runs >= RESPLIT_MIN_SAMPLE_RUNS
+                            && distinct * 4 >= sampled_runs * 3
+                        {
+                            let collisions = sampled_runs - distinct;
+                            let est = if collisions == 0 {
+                                total_rows
+                            } else {
+                                // Second-order inverse of the occupancy curve:
+                                // E[D]/n = (1 - exp(-n/G)) / (n/G) => G ~= n * (3n - 2c) / (6c).
+                                let n = sampled_runs as u128;
+                                let c = collisions as u128;
+                                let num = n * (3 * n - 2 * c);
+                                let den = 6 * c;
+                                (num / den).clamp(distinct as u128, total_rows as u128) as usize
+                            };
+                            (est > resplit_threshold).then_some(est)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    est_groups.and_then(|est| {
+                        let target_sub = (resplit_threshold / 2).max(4_096);
+                        let sub_bits = est
+                            .div_ceil(target_sub)
+                            .next_power_of_two()
+                            .trailing_zeros()
+                            .clamp(RESPLIT_MIN_BITS, RESPLIT_MAX_BITS)
+                            .min(60 - next_prior);
+                        let needed = total_rows
+                            .saturating_mul(row_size)
+                            .saturating_add((1usize << sub_bits) * 4_096);
+                        allocator.has_room(needed).then_some(sub_bits)
+                    })
+                } else {
+                    None
+                };
+
+                if let Some(sub_bits) = resplit_bits {
+                    let sub = Partitioning { prior_bits: next_prior, bits: sub_bits };
+                    let result = (|| -> KernelResult<Done> {
+                        let mut sub_spread = Spread::of_partitions(sub, allocator)?;
+                        let has_table_texts = tables.iter().any(Groups::has_texts);
+                        for table in tables.iter_mut() {
+                            table.spread(spec, sub, 0, &mut sub_spread)?;
+                            // Free keys, states, and index while retaining `table`'s text arena
+                            // until every sub-partition has copied the key texts it needs.
+                            table.free_table();
+                        }
+                        let mut runs = AcVec::new_in(allocator.clone());
+                        let mut hashes = [0u64; CHUNK];
+                        let mut targets = [0u64; CHUNK];
+                        while let Some(mut buffer) = pop(&mut buffers) {
+                            runs.clear();
+                            buffer.runs(row_size, &mut runs)?;
+                            for run in runs.iter() {
+                                for from in (0..run.rows).step_by(CHUNK) {
+                                    let len = CHUNK.min(run.rows - from);
+                                    let start = run.start as u64 + (from * row_size) as u64;
+                                    // SAFETY: packed `(key, state)` rows start with their key word.
+                                    unsafe {
+                                        hash_rows(
+                                            spec.form(),
+                                            tier,
+                                            start,
+                                            row_size,
+                                            len,
+                                            &mut hashes,
+                                        )
+                                    };
+                                    let targets = targets.get_mut(..len).unwrap_or_default();
+                                    sub_spread.place(sub, &hashes, row_size, targets)?;
+                                    for (i, &target) in targets.iter().enumerate() {
+                                        // SAFETY: distinct buffers, `row_size` bytes per row.
+                                        unsafe {
+                                            copy_row(
+                                                start + (i * row_size) as u64,
+                                                target,
+                                                row_size,
+                                            )
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        let Merger { groups: new, input } = &mut *merger;
+                        input.last = None;
+                        if self.is_count_only {
+                            let mut total_count = 0usize;
+                            let mut heaps = [];
+                            for sub_part in 0..sub.count() {
+                                input.buffers.clear();
+                                sub_spread.take(sub, sub_part, row_size, &mut input.buffers)?;
+                                if input.buffers.is_empty() {
+                                    continue;
+                                }
+                                new.clear();
+                                input.merge_into(new, spec, false, &mut heaps)?;
+                                total_count += new.len();
+                                new.clear();
+                            }
+                            input.last = None;
+                            drop(tables);
+                            return Ok(Done::Counted(total_count));
+                        }
+                        let mut out = AcVec::with_capacity_in(sub.count(), allocator.clone())?;
+                        for sub_part in 0..sub.count() {
+                            input.buffers.clear();
+                            sub_spread.take(sub, sub_part, row_size, &mut input.buffers)?;
+                            if input.buffers.is_empty() {
+                                continue;
+                            }
+                            let mut sub_heaps = new_heaps(spec.aggregations.len(), allocator)?;
+                            sub_heaps.iter_mut().for_each(Heap::defer_large_merges);
+                            new.clear();
+                            input.merge_into(new, spec, has_table_texts, &mut sub_heaps)?;
+                            let (stored, texts) = if has_table_texts {
+                                let (stored, texts) = new.take_with_texts()?;
+                                (stored, Some(texts))
+                            } else {
+                                (new.take()?, None)
+                            };
+                            out.push(Merged { groups: stored, heaps: sub_heaps, texts })?;
+                        }
+                        input.last = None;
+                        drop(tables);
+                        Ok(Done::MergedMany(out))
+                    })();
+                    if result.is_ok() {
+                        driver.merger = Some(merger);
+                    }
+                    return result;
+                }
+
                 if self.is_count_only {
                     let result = (|| -> KernelResult<Done> {
                         if tables.is_empty() && buffers.is_empty() {

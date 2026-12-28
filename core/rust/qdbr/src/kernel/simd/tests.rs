@@ -1818,3 +1818,240 @@ fn simd_call_runs_out_of_line_task_on_same_tier() {
     }
     assert!(tested >= 1);
 }
+
+#[test]
+fn wave4a_max_u32_compress_and_non_decreasing_across_all_tiers() {
+    struct MaxTask<'a>(&'a [u32]);
+    impl SimdTask for MaxTask<'_> {
+        type Output = u32;
+        #[inline(always)]
+        fn run<S: Simd>(self, simd: S) -> u32 {
+            simd.max_u32(self.0)
+        }
+    }
+
+    struct NonDecTask<'a> {
+        values: &'a [i64],
+        sentinel: i64,
+        prev: &'a mut Option<i64>,
+        has_seen_sentinel: &'a mut bool,
+    }
+    impl SimdTask for NonDecTask<'_> {
+        type Output = bool;
+        #[inline(always)]
+        fn run<S: Simd>(self, simd: S) -> bool {
+            simd.is_non_decreasing_i64(
+                self.values,
+                self.sentinel,
+                self.prev,
+                self.has_seen_sentinel,
+            )
+        }
+    }
+
+    struct CompressTask<T> {
+        src: *const T,
+        mask: u64,
+        dst: *mut T,
+    }
+    macro_rules! impl_compress {
+        ($ty:ty, $method:ident) => {
+            impl SimdTask for CompressTask<$ty> {
+                type Output = usize;
+                #[inline(always)]
+                fn run<S: Simd>(self, simd: S) -> usize {
+                    unsafe { simd.$method(self.src, self.mask, self.dst) }
+                }
+            }
+        };
+    }
+    impl_compress!(u8, compress_u8_64);
+    impl_compress!(u16, compress_u16_64);
+    impl_compress!(u32, compress_u32_64);
+    impl_compress!(u64, compress_u64_64);
+
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let test_masks: Vec<u64> = [
+        0u64,
+        u64::MAX,
+        1,
+        1u64 << 63,
+        0x5555_5555_5555_5555,
+        0xAAAA_AAAA_AAAA_AAAA,
+        0x0000_0000_FFFF_FFFF,
+        0xFFFF_FFFF_0000_0000,
+        0x8000_0000_0000_0001,
+        0x0102_0408_1020_4080,
+    ]
+    .into_iter()
+    .chain((0..32).map(|_| rng.random::<u64>()))
+    .collect();
+
+    for tier in all_tiers() {
+        let name = tier.isa().name();
+        // 1. max_u32 across boundary lengths and extreme values
+        for len in [
+            0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130,
+        ] {
+            let mut data: Vec<u32> = (0..len)
+                .map(|_| rng.random::<u32>() & 0x7FFF_FFFF)
+                .collect();
+            let expected = data.iter().copied().max().unwrap_or(0);
+            assert_eq!(dispatch(tier, MaxTask(&data)), expected, "{name} len={len}");
+            if len > 0 {
+                // Verify u32::MAX (e.g. negative i32 sentinel) at every position
+                for pos in [0, len / 2, len - 1] {
+                    let prev = data[pos];
+                    data[pos] = u32::MAX;
+                    assert_eq!(
+                        dispatch(tier, MaxTask(&data)),
+                        u32::MAX,
+                        "{name} max at {pos}/{len}"
+                    );
+                    data[pos] = prev;
+                }
+            }
+        }
+
+        // 2. compress_u{8,16,32,64}_64 both disjoint and in-place overlapping (dst <= src)
+        let src_u8: [u8; 64] = std::array::from_fn(|i| (i * 3 + 7) as u8);
+        let src_u16: [u16; 64] = std::array::from_fn(|i| (i as u16) * 257 + 13);
+        let src_u32: [u32; 64] = std::array::from_fn(|i| (i as u32) * 0x0101_0101 + 17);
+        let src_u64: [u64; 64] = std::array::from_fn(|i| (i as u64) * 0x0100_0001_0001_0001 + 29);
+
+        macro_rules! verify_compress {
+            ($ty:ty, $src:expr, $sentinel:expr) => {
+                for &mask in &test_masks {
+                    let expected: Vec<$ty> = (0..64)
+                        .filter(|&b| (mask >> b) & 1 != 0)
+                        .map(|b| $src[b])
+                        .collect();
+                    // Disjoint destination with non-zero guard sentinel in `dst[64..128]`
+                    // proving zero OOB writes past element 63.
+                    let mut dst = [$sentinel as $ty; 128];
+                    let k = dispatch(
+                        tier,
+                        CompressTask {
+                            src: $src.as_ptr(),
+                            mask,
+                            dst: dst.as_mut_ptr(),
+                        },
+                    );
+                    assert_eq!(k, expected.len(), "{name} mask={mask:#x}");
+                    assert_eq!(
+                        &dst[..k],
+                        expected.as_slice(),
+                        "{name} disjoint mask={mask:#x}"
+                    );
+                    assert!(
+                        dst[64..128].iter().all(|&v| v == $sentinel as $ty),
+                        "{name} compress wrote past element 63 for mask={mask:#x}"
+                    );
+
+                    // In-place overlapping (`dst == src` and `dst < src`)
+                    for offset in [0usize, 1, 7, 16, 33, 64] {
+                        let mut buf = [$sentinel as $ty; 128];
+                        buf[offset..offset + 64].copy_from_slice(&$src);
+                        let src_ptr = buf.as_ptr().wrapping_add(offset);
+                        let dst_ptr = buf.as_mut_ptr();
+                        let k_in =
+                            dispatch(tier, CompressTask { src: src_ptr, mask, dst: dst_ptr });
+                        assert_eq!(k_in, expected.len(), "{name} inplace off={offset}");
+                        assert_eq!(
+                            &buf[..k_in],
+                            expected.as_slice(),
+                            "{name} inplace off={offset} mask={mask:#x}"
+                        );
+                        assert!(
+                            buf[offset + 64..128].iter().all(|&v| v == $sentinel as $ty),
+                            "{name} inplace compress wrote past src tail off={offset} mask={mask:#x}"
+                        );
+                    }
+                }
+            };
+        }
+        verify_compress!(u8, src_u8, 0xA5u8);
+        verify_compress!(u16, src_u16, 0xA5A5u16);
+        verify_compress!(u32, src_u32, 0xA5A5_A5A5u32);
+        verify_compress!(u64, src_u64, 0xA5A5_A5A5_A5A5_A5A5u64);
+
+        // 3. is_non_decreasing_i64 across lengths, extremes, equal runs, sentinels, and single drops
+        for len in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65] {
+            let mut sorted: Vec<i64> = (0..len)
+                .map(|i| (i64::MIN + 1) + ((i / 2) as i64) * 1000)
+                .collect();
+            if len >= 2 {
+                sorted[len - 1] = i64::MAX;
+            }
+            let (mut prev, mut seen_sent) = (None, false);
+            assert!(
+                dispatch(
+                    tier,
+                    NonDecTask {
+                        values: &sorted,
+                        sentinel: i64::MIN,
+                        prev: &mut prev,
+                        has_seen_sentinel: &mut seen_sent,
+                    }
+                ),
+                "{name} sorted len={len}"
+            );
+            assert!(!seen_sent);
+            if len >= 2 {
+                // Trailing sentinels stay non-decreasing in Ordered place order; leading sentinels do not.
+                let mut trailing_null = sorted.clone();
+                trailing_null.push(i64::MIN);
+                trailing_null.push(i64::MIN);
+                let (mut p2, mut s2) = (None, false);
+                assert!(
+                    dispatch(
+                        tier,
+                        NonDecTask {
+                            values: &trailing_null,
+                            sentinel: i64::MIN,
+                            prev: &mut p2,
+                            has_seen_sentinel: &mut s2,
+                        }
+                    ),
+                    "{name} trailing sentinel len={len}"
+                );
+                assert!(s2);
+                let mut leading_null = vec![i64::MIN];
+                leading_null.extend_from_slice(&sorted);
+                let (mut p3, mut s3) = (None, false);
+                assert!(
+                    !dispatch(
+                        tier,
+                        NonDecTask {
+                            values: &leading_null,
+                            sentinel: i64::MIN,
+                            prev: &mut p3,
+                            has_seen_sentinel: &mut s3,
+                        }
+                    ),
+                    "{name} leading sentinel must be rejected len={len}"
+                );
+
+                for drop_at in 1..len {
+                    let mut broken = sorted.clone();
+                    broken[drop_at] = broken[drop_at - 1].saturating_sub(1);
+                    if broken[drop_at] < broken[drop_at - 1] && broken[drop_at] != i64::MIN {
+                        let (mut pb, mut sb) = (None, false);
+                        assert!(
+                            !dispatch(
+                                tier,
+                                NonDecTask {
+                                    values: &broken,
+                                    sentinel: i64::MIN,
+                                    prev: &mut pb,
+                                    has_seen_sentinel: &mut sb,
+                                }
+                            ),
+                            "{name} drop at {drop_at}/{len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

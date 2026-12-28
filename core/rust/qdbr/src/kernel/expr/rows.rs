@@ -37,6 +37,7 @@
 //! keeps, and a [`RowList`] appends the rows of the bits without a branch per
 //! row.
 
+use std::cell::Cell as StdCell;
 use std::marker::PhantomData;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::num::SimdFloat;
@@ -44,13 +45,139 @@ use std::simd::{u8x64, Mask, Select};
 
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::ops::blocks::{equal, Cell};
+use crate::kernel::expr::ops::blocks::{equal, Cell as BlockCell};
 use crate::kernel::expr::ops::kernels::{
     gather, lanes, map_bytes, scatter as scatter_lanes, splat, Lane, Operand, ALL_LANES, LANES, V,
 };
 use crate::kernel::expr::types::{null_of, nulls, tag, SqlType};
 use crate::kernel::expr::vector::{Sel, Value, Vector, MAX_WIDTH};
 use crate::kernel::simd::{dispatch, first_rows, RowList, Simd as Isa, SimdTask, Tier, WORD};
+use crate::kernel::BATCH_ROWS;
+
+/// Maximum number of 64-row bitmask words captured for a single `BATCH_ROWS` filter slice.
+pub const MAX_MASK_WORDS: usize = BATCH_ROWS / WORD;
+
+/// 64-row bitmask words captured alongside a `RowList` write during a pipeline filter step.
+pub struct FilterMaskCapture {
+    pub words: [u64; MAX_MASK_WORDS],
+    pub total_rows: usize,
+    pub kept_rows: usize,
+    pub is_valid: bool,
+}
+
+impl Default for FilterMaskCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FilterMaskCapture {
+    pub const fn new() -> Self {
+        Self {
+            words: [0; MAX_MASK_WORDS],
+            total_rows: 0,
+            kept_rows: 0,
+            is_valid: true,
+        }
+    }
+
+    /// Resets the capture for a fresh filter slice.
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.total_rows = 0;
+        self.kept_rows = 0;
+        self.is_valid = true;
+    }
+
+    #[inline(always)]
+    fn can_append(&self, rows: usize) -> bool {
+        self.is_valid
+            && self.total_rows.is_multiple_of(WORD)
+            && self
+                .total_rows
+                .checked_add(rows)
+                .is_some_and(|end| end <= BATCH_ROWS)
+    }
+
+    #[inline(always)]
+    fn push_word(&mut self, bits: u64, rows: usize) {
+        let idx = self.total_rows / WORD;
+        self.words[idx] = bits;
+        self.total_rows += rows;
+        self.kept_rows += bits.count_ones() as usize;
+    }
+
+    #[inline(always)]
+    fn fill_const(&mut self, is_true: bool, rows: usize) {
+        if !self.can_append(rows) {
+            self.is_valid = false;
+            return;
+        }
+        let full = rows / WORD;
+        let rem = rows % WORD;
+        let fill = if is_true { u64::MAX } else { 0 };
+        for _ in 0..full {
+            self.push_word(fill, WORD);
+        }
+        if rem > 0 {
+            self.push_word(fill & first_rows(rem), rem);
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+enum FilterMode {
+    Normal,
+    CountOnly,
+    CaptureMask(*mut FilterMaskCapture),
+}
+
+thread_local! {
+    static FILTER_MODE: StdCell<FilterMode> = const { StdCell::new(FilterMode::Normal) };
+}
+
+/// Restores the previous thread-local filter capture mode on drop.
+pub(crate) struct FilterModeGuard {
+    prev: FilterMode,
+}
+
+impl Drop for FilterModeGuard {
+    fn drop(&mut self) {
+        FILTER_MODE.with(|mode| mode.set(self.prev));
+    }
+}
+
+/// Enters count-only filter mode on the current thread so `filter::select` counts passing rows
+/// via popcnt without materializing row index lists.
+pub(crate) fn enter_count_only() -> FilterModeGuard {
+    let prev = FILTER_MODE.with(|mode| mode.replace(FilterMode::CountOnly));
+    FilterModeGuard { prev }
+}
+
+/// Enters 64-row bitmask capture mode on the current thread for the lifetime of the returned
+/// guard.
+///
+/// # Safety
+/// `capture` must remain valid and exclusively accessed by this thread until the returned guard
+/// is dropped.
+pub(crate) unsafe fn enter_capture_mask(capture: &mut FilterMaskCapture) -> FilterModeGuard {
+    let prev = FILTER_MODE.with(|mode| mode.replace(FilterMode::CaptureMask(capture as *mut _)));
+    FilterModeGuard { prev }
+}
+
+/// Returns whether the current thread is running a count-only filter pass.
+#[inline(always)]
+pub(crate) fn is_count_only() -> bool {
+    FILTER_MODE.with(|mode| matches!(mode.get(), FilterMode::CountOnly))
+}
+
+#[inline(always)]
+fn active_capture_ptr() -> Option<*mut FilterMaskCapture> {
+    FILTER_MODE.with(|mode| match mode.get() {
+        FilterMode::CaptureMask(ptr) => Some(ptr),
+        _ => None,
+    })
+}
 
 /// The test of a BOOLEAN condition: Java reads a BOOLEAN as `byte == 1`.
 #[inline(always)]
@@ -62,7 +189,7 @@ pub fn holds(values: &[u8; WORD]) -> u64 {
 
 /// A test of the values of a word of rows from `test`, one of [`LANES`] rows.
 #[inline(always)]
-pub fn by_lanes<T: Cell>(
+pub fn by_lanes<T: BlockCell>(
     test: impl Fn(T::Lanes) -> u64 + Copy,
 ) -> impl Fn(&[T; WORD]) -> u64 + Copy {
     #[inline(always)]
@@ -76,14 +203,14 @@ pub fn by_lanes<T: Cell>(
 }
 
 /// A 64-row mask test that can use the active SIMD tier's primitives directly.
-trait WordTest<T: Cell>: Copy {
+trait WordTest<T: BlockCell>: Copy {
     fn test<S: Isa>(self, simd: S, values: &[T; WORD]) -> u64;
 }
 
 #[derive(Copy, Clone)]
 struct FnTest<F>(F);
 
-impl<T: Cell, F: Fn(&[T; WORD]) -> u64 + Copy> WordTest<T> for FnTest<F> {
+impl<T: BlockCell, F: Fn(&[T; WORD]) -> u64 + Copy> WordTest<T> for FnTest<F> {
     #[inline(always)]
     fn test<S: Isa>(self, _simd: S, values: &[T; WORD]) -> u64 {
         (self.0)(values)
@@ -92,7 +219,7 @@ impl<T: Cell, F: Fn(&[T; WORD]) -> u64 + Copy> WordTest<T> for FnTest<F> {
 
 /// Appends to `hit` the rows of `sel` whose value in `value` passes `test`,
 /// and to `miss`, when given, the others, both in ascending order.
-pub fn split<T: Cell, F: Fn(&[T; WORD]) -> u64 + Copy>(
+pub fn split<T: BlockCell, F: Fn(&[T; WORD]) -> u64 + Copy>(
     tier: Tier,
     value: &Vector,
     sel: Sel,
@@ -103,7 +230,7 @@ pub fn split<T: Cell, F: Fn(&[T; WORD]) -> u64 + Copy>(
     split_with::<T, _>(tier, value, sel, FnTest(test), hit, miss)
 }
 
-fn split_with<T: Cell, F: WordTest<T>>(
+fn split_with<T: BlockCell, F: WordTest<T>>(
     tier: Tier,
     value: &Vector,
     sel: Sel,
@@ -150,7 +277,7 @@ fn append_all(
     Ok(())
 }
 
-impl<T: Cell, F: WordTest<T>> SimdTask for Split<'_, T, F> {
+impl<T: BlockCell, F: WordTest<T>> SimdTask for Split<'_, T, F> {
     type Output = KernelResult<()>;
 
     #[inline(always)]
@@ -189,7 +316,7 @@ impl<T: Cell, F: WordTest<T>> SimdTask for Split<'_, T, F> {
 /// Appends the rows of `sel` whose values pass `test` to `kept`, and the others to
 /// `dropped`, when given.
 #[inline(always)]
-fn route<S: Isa, T: Cell, F: WordTest<T>>(
+fn route<S: Isa, T: BlockCell, F: WordTest<T>>(
     simd: S,
     values: &[T],
     sel: Sel,
@@ -324,8 +451,17 @@ pub fn select_from(
         return Err(KernelError::invalid("no room for the rows of a selection"));
     }
     if value.is_scalar() {
-        return if value.first::<u8>()? == 1 {
-            copy_from(sel, first, target)
+        let is_true = value.first::<u8>()? == 1;
+        if let Some(capture_ptr) = active_capture_ptr() {
+            // SAFETY: caller of `enter_capture_mask` keeps `capture_ptr` live on this thread.
+            let capture = unsafe { &mut *capture_ptr };
+            match sel {
+                Sel::All(rows) => capture.fill_const(is_true, rows),
+                Sel::Rows(_) => capture.is_valid = false,
+            }
+        }
+        return if is_true {
+            copy_from_raw(sel, first, target)
         } else {
             Ok(0)
         };
@@ -336,6 +472,18 @@ pub fn select_from(
 /// Writes the rows of `sel`, whose numbers count from `first`, to the start of `target`, which
 /// has room for them, and returns how many there are.
 pub fn copy_from(sel: Sel, first: u32, target: &mut [u32]) -> KernelResult<usize> {
+    if let Some(capture_ptr) = active_capture_ptr() {
+        // SAFETY: caller of `enter_capture_mask` keeps `capture_ptr` live on this thread.
+        let capture = unsafe { &mut *capture_ptr };
+        match sel {
+            Sel::All(rows) => capture.fill_const(true, rows),
+            Sel::Rows(_) => capture.is_valid = false,
+        }
+    }
+    copy_from_raw(sel, first, target)
+}
+
+fn copy_from_raw(sel: Sel, first: u32, target: &mut [u32]) -> KernelResult<usize> {
     let target = target
         .get_mut(..sel.len())
         .ok_or_else(|| KernelError::invalid("no room for the rows of a selection"))?;
@@ -370,6 +518,34 @@ impl SimdTask for TrueRows<'_> {
         let Self { value, sel, first, target } = self;
         let mut kept = RowList::from_row(first, target);
         let values = value.values::<u8>()?;
+        if let Some(capture_ptr) = active_capture_ptr() {
+            // SAFETY: caller of `enter_capture_mask` keeps `capture_ptr` live on this thread.
+            let capture = unsafe { &mut *capture_ptr };
+            match sel {
+                Sel::All(rows) if capture.can_append(rows) => {
+                    let values = values.get(..rows).ok_or_else(|| {
+                        KernelError::invalid("a condition of fewer rows than the batch")
+                    })?;
+                    let (words, tail) = values.as_chunks::<WORD>();
+                    for (at, word_vals) in words.iter().enumerate() {
+                        let bits = holds(word_vals);
+                        capture.push_word(bits, WORD);
+                        kept.put(simd, bits, at * WORD);
+                    }
+                    if !tail.is_empty() {
+                        let mut last = [0u8; WORD];
+                        last[..tail.len()].copy_from_slice(tail);
+                        let bits = holds(&last) & first_rows(tail.len());
+                        capture.push_word(bits, tail.len());
+                        kept.put(simd, bits, words.len() * WORD);
+                    }
+                    return Ok(kept.count());
+                }
+                _ => {
+                    capture.is_valid = false;
+                }
+            }
+        }
         route(simd, values, sel, FnTest(holds), &mut kept, None)?;
         let count = kept.count();
         if matches!(sel, Sel::Rows(_)) && first > 0 {
@@ -962,6 +1138,7 @@ pub fn fill(
 mod tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::ops::blocks::Cell;
     use crate::kernel::expr::registry::GuardFn;
     use crate::kernel::expr::vector::OwnedVector;
     use crate::kernel::expr::view::View;

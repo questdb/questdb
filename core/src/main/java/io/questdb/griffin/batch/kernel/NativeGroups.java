@@ -95,6 +95,7 @@ public final class NativeGroups {
     private static final MethodHandle RENEW = NativeCalls.bind("qdb_group_renew", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
     private static final MethodHandle RENEW_DRIVER = NativeCalls.bind("qdb_group_renew_driver", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_READER = NativeCalls.bind("qdb_group_renew_reader", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle SET_EXPECTED_ROWS = NativeCalls.bind("qdb_group_set_expected_rows", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle TEXT_BYTES = NativeCalls.bindGetter("qdb_group_text_bytes", JAVA_LONG, JAVA_LONG);
 
     private NativeGroups() {
@@ -354,6 +355,15 @@ public final class NativeGroups {
     public static void renewReader(long reader, long excess) {
         try {
             NativeCalls.check((long) RENEW_READER.invokeExact(reader, excess));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Supplies the estimated total input rows across all drivers (0 when unknown). */
+    public static void setExpectedRows(long grouping, long expectedRows) {
+        try {
+            NativeCalls.check((long) SET_EXPECTED_ROWS.invokeExact(grouping, expectedRows));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

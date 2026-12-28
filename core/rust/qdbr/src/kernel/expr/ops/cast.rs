@@ -37,7 +37,9 @@ use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, RowError};
 use crate::kernel::expr::ops::division::{is_small, to_double, to_long, Divisor};
-use crate::kernel::expr::ops::kernels::{boolean, is_true, map1, splat, try_map1, Lane, V};
+use crate::kernel::expr::ops::kernels::{
+    boolean, is_true, map1, map1_by_width, map1_byte, map1_short, splat, try_map1, Lane, V,
+};
 use crate::kernel::expr::ops::{self, convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
@@ -46,7 +48,7 @@ use crate::kernel::expr::vector::Vector;
 use crate::kernel::simd::Tier;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
-use std::simd::{Select, StdFloat};
+use std::simd::{Select, Simd, StdFloat};
 
 const INT_NULL: i32 = nulls::INT;
 const LONG_NULL: i64 = nulls::LONG;
@@ -254,19 +256,19 @@ fn convert(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     match mode {
         Mode::Cast => {
             if to == tag::IPV4 {
-                return lanes!(cx, a, out, |v: V<i32>| {
+                return map1_by_width!(i32 => i32, cx, a, out, |v| {
                     v.simd_eq(splat(INT_NULL)).select(splat(IPV4_NULL), v)
                 });
             }
             if from == tag::IPV4 && to == tag::INT {
-                return lanes!(cx, a, out, |v: V<i32>| {
+                return map1_by_width!(i32 => i32, cx, a, out, |v| {
                     v.simd_eq(splat(IPV4_NULL)).select(splat(INT_NULL), v)
                 });
             }
             primitive(cx, a, out, source, target)
         }
         Mode::Implicit | Mode::Compare => match to {
-            tag::INT if from == tag::IPV4 => same::<i32>(cx, a, out),
+            tag::INT if from == tag::IPV4 => map1_by_width!(i32 => i32, cx, a, out, |v| v),
             tag::LONG if from == tag::IPV4 => lanes!(cx, a, out, |v: V<i32>| v.cast::<i64>()),
             tag::DATE if source.is_timestamp() => primitive(cx, a, out, source, target),
             tag::DATE => number(cx, a, out, source),
@@ -340,11 +342,52 @@ pub(super) fn int_to_long(v: V<i32>) -> V<i64> {
         .select(splat(LONG_NULL), v.cast::<i64>())
 }
 
-/// `Numbers.intToFloat` of each lane.
+/// `Numbers.intToFloat` of each lane at full register width.
 #[inline(always)]
-fn int_to_float(v: V<i32>) -> V<f32> {
+fn int_to_float<const N: usize>(v: Simd<i32, N>) -> Simd<f32, N> {
     v.simd_eq(splat(INT_NULL))
         .select(splat(f32::NAN), v.cast::<f32>())
+}
+
+/// Java's `(int) float` saturating conversion at full register width (`expr.md` sec. 5).
+#[inline(always)]
+fn f2i<const N: usize>(value: Simd<f32, N>) -> Simd<i32, N> {
+    if cfg!(target_arch = "aarch64") {
+        value.cast::<i32>()
+    } else {
+        const END: f32 = i32::MAX as f32; // 2^31 = 2147483648.0
+        let is_ge_max = value.simd_ge(splat(END));
+        let is_in = value.simd_ge(splat(i32::MIN as f32)) & value.simd_lt(splat(END));
+        let safe = is_in.select(value, splat(0.0));
+        // SAFETY: every lane of `safe` lies strictly in [-2^31, 2^31).
+        let converted = unsafe { safe.to_int_unchecked::<i32>() };
+        let is_le_min = value.simd_lt(splat(i32::MIN as f32));
+        let res = is_le_min.select(splat(i32::MIN), converted);
+        is_ge_max.select(splat(i32::MAX), res)
+    }
+}
+
+/// `Numbers.floatToInt` at full register width: `2^31` maps to `i32::MAX`, NaN and values outside
+/// `[-2^31, 2^31]` map to `INT_NULL` (`expr.md` sec. 5).
+#[inline(always)]
+fn float_to_int<const N: usize>(value: Simd<f32, N>) -> Simd<i32, N> {
+    const END: f32 = i32::MAX as f32; // 2^31 = 2147483648.0
+    let in_lo = value.simd_ge(splat(i32::MIN as f32)) & value.simd_lt(splat(END));
+    let is_end = value.simd_eq(splat(END));
+    let safe = in_lo.select(value, splat(0.0));
+    // SAFETY: every lane of `safe` lies strictly in [-2^31, 2^31).
+    let converted = unsafe { safe.to_int_unchecked::<i32>() };
+    is_end.select(splat(i32::MAX), in_lo.select(converted, splat(INT_NULL)))
+}
+
+/// Converts `f32` lanes in `[min, max]` to `i32` (with exact `f32` bounds like `i8`/`i16`),
+/// writing `0` for NaN and out-of-range lanes.
+#[inline(always)]
+fn f2i_small<const N: usize>(value: Simd<f32, N>, min: f32, max: f32) -> Simd<i32, N> {
+    let ok = value.simd_ge(splat(min)) & value.simd_le(splat(max));
+    let safe = ok.select(value, splat(0.0));
+    // SAFETY: every lane of `safe` lies in `[min, max]` within exact `i32` range.
+    unsafe { safe.to_int_unchecked::<i32>() }
 }
 
 /// `Numbers.intToDouble` of each lane.
@@ -586,12 +629,12 @@ fn primitive(
     }
     if source == target || is_integral_widening(from, to) {
         return match (from, to) {
-            (BYTE, BYTE) | (BOOLEAN, BOOLEAN) => same::<u8>(cx, a, out),
-            (SHORT, SHORT) | (CHAR, CHAR) => same::<u16>(cx, a, out),
-            (INT, INT) | (FLOAT, FLOAT) => same::<u32>(cx, a, out),
-            (BYTE, SHORT) => lanes!(cx, a, out, |v: V<i8>| v.cast::<i16>()),
-            (BYTE, INT) => lanes!(cx, a, out, |v: V<i8>| v.cast::<i32>()),
-            (SHORT, INT) => lanes!(cx, a, out, |v: V<i16>| v.cast::<i32>()),
+            (BYTE, BYTE) | (BOOLEAN, BOOLEAN) => map1_byte!(u8 => u8, cx, a, out, |v| v),
+            (SHORT, SHORT) | (CHAR, CHAR) => map1_short!(u16 => u16, cx, a, out, |v| v),
+            (INT, INT) | (FLOAT, FLOAT) => map1_by_width!(u32 => u32, cx, a, out, |v| v),
+            (BYTE, SHORT) => map1_short!(i8 => i16, cx, a, out, |v| v.cast::<i16>()),
+            (BYTE, INT) => map1_by_width!(i8 => i32, cx, a, out, |v| v.cast::<i32>()),
+            (SHORT, INT) => map1_by_width!(i16 => i32, cx, a, out, |v| v.cast::<i32>()),
             (BYTE, LONG) => lanes!(cx, a, out, |v: V<i8>| v.cast::<i64>()),
             (SHORT, LONG) => lanes!(cx, a, out, |v: V<i16>| v.cast::<i64>()),
             _ => same::<i64>(cx, a, out),
@@ -600,11 +643,11 @@ fn primitive(
     // the conversions of `is_direct`; a BYTE or a SHORT is never the INT
     // NULL
     match (from, to) {
-        (SHORT, CHAR) => return lanes!(cx, a, out, |v: V<i16>| v.cast::<u16>()),
+        (SHORT, CHAR) => return map1_short!(i16 => u16, cx, a, out, |v| v.cast::<u16>()),
         (INT, LONG) => return lanes!(cx, a, out, |v| int_to_long(v)),
-        (BYTE, FLOAT) => return lanes!(cx, a, out, |v: V<i8>| v.cast::<f32>()),
-        (SHORT, FLOAT) => return lanes!(cx, a, out, |v: V<i16>| v.cast::<f32>()),
-        (INT, FLOAT) => return lanes!(cx, a, out, |v| int_to_float(v)),
+        (BYTE, FLOAT) => return map1_by_width!(i8 => f32, cx, a, out, |v| v.cast::<f32>()),
+        (SHORT, FLOAT) => return map1_by_width!(i16 => f32, cx, a, out, |v| v.cast::<f32>()),
+        (INT, FLOAT) => return map1_by_width!(i32 => f32, cx, a, out, |v| int_to_float(v)),
         (LONG | DATE | TIMESTAMP, FLOAT) => {
             return if has_long_conversions(cx.tier) {
                 lanes!(cx, a, out, |v| long_to_float::<true>(v))
@@ -626,19 +669,44 @@ fn primitive(
         _ => {}
     }
     if from == FLOAT {
-        return from_floating(cx, a, out, true, to, |v: V<f32>| v.cast::<f64>());
+        return match to {
+            BOOLEAN => map1_by_width!(f32 => u8, cx, a, out, |v| {
+                v.is_finite() & v.simd_ne(splat(0.0f32))
+            }),
+            BYTE => map1_by_width!(f32 => i8, cx, a, out, |v| {
+                f2i_small(v, i8::MIN as f32, i8::MAX as f32).cast::<i8>()
+            }),
+            SHORT => map1_by_width!(f32 => i16, cx, a, out, |v| {
+                f2i_small(v, i16::MIN as f32, i16::MAX as f32).cast::<i16>()
+            }),
+            CHAR => map1_by_width!(f32 => u16, cx, a, out, |v| f2i(v).cast::<u16>()),
+            INT => map1_by_width!(f32 => i32, cx, a, out, |v| float_to_int(v)),
+            _ => from_floating(cx, a, out, true, to, |v: V<f32>| v.cast::<f64>()),
+        };
     }
     if from == DOUBLE {
         return from_floating(cx, a, out, false, to, |v: V<f64>| v);
     }
     if from == BOOLEAN {
         return match to {
-            BYTE => from_boolean::<i8>(cx, a, out, 1, 0),
-            SHORT => from_boolean::<i16>(cx, a, out, 1, 0),
-            CHAR => from_boolean::<u16>(cx, a, out, b'T'.into(), b'F'.into()),
-            INT => from_boolean::<i32>(cx, a, out, 1, 0),
+            BYTE => map1_byte!(u8 => i8, cx, a, out, |v| {
+                is_true(v).select(splat(1i8), splat(0i8))
+            }),
+            SHORT => map1_short!(u8 => i16, cx, a, out, |v| {
+                is_true(v).cast::<i16>().select(splat(1i16), splat(0i16))
+            }),
+            CHAR => map1_short!(u8 => u16, cx, a, out, |v| {
+                is_true(v)
+                    .cast::<i16>()
+                    .select(splat(b'T' as u16), splat(b'F' as u16))
+            }),
+            INT => map1_by_width!(u8 => i32, cx, a, out, |v| {
+                is_true(v).cast::<i32>().select(splat(1i32), splat(0i32))
+            }),
             LONG | DATE | TIMESTAMP => from_boolean::<i64>(cx, a, out, 1, 0),
-            FLOAT => from_boolean::<f32>(cx, a, out, 1.0, 0.0),
+            FLOAT => map1_by_width!(u8 => f32, cx, a, out, |v| {
+                is_true(v).cast::<i32>().select(splat(1.0f32), splat(0.0f32))
+            }),
             DOUBLE => from_boolean::<f64>(cx, a, out, 1.0, 0.0),
             _ => Err(unconverted(source, target, Mode::Cast)),
         };
@@ -671,12 +739,22 @@ fn primitive(
             _ => Err(unconverted(SqlType::CHAR, target, Mode::Cast)),
         };
     }
-    // the value as the long it holds, then narrowed to the target
-    match from {
-        BYTE => narrow(cx, a, out, to, |v: V<i8>| v.cast::<i64>()),
-        SHORT => narrow(cx, a, out, to, |v: V<i16>| v.cast::<i64>()),
-        INT => narrow(cx, a, out, to, int_to_long),
-        LONG | DATE | TIMESTAMP => narrow(cx, a, out, to, |v: V<i64>| v),
+    // Narrow/convert 1/2/4-byte integers directly at full register width without widening to i64.
+    match (from, to) {
+        (BYTE, BOOLEAN) => map1_byte!(i8 => u8, cx, a, out, |v| v.simd_ne(splat(0i8))),
+        (BYTE, CHAR) => map1_short!(i8 => u16, cx, a, out, |v| v.cast::<i16>().cast::<u16>()),
+        (SHORT, BOOLEAN) => map1_short!(i16 => u8, cx, a, out, |v| v.simd_ne(splat(0i16))),
+        (SHORT, BYTE) => map1_short!(i16 => i8, cx, a, out, |v| v.cast::<i8>()),
+        (INT, BOOLEAN) => map1_by_width!(i32 => u8, cx, a, out, |v| {
+            v.simd_ne(splat(INT_NULL)) & v.simd_ne(splat(0i32))
+        }),
+        (INT, BYTE) => map1_by_width!(i32 => i8, cx, a, out, |v| v.cast::<i8>()),
+        (INT, SHORT) => map1_by_width!(i32 => i16, cx, a, out, |v| v.cast::<i16>()),
+        (INT, CHAR) => map1_by_width!(i32 => u16, cx, a, out, |v| v.cast::<u16>()),
+        (BYTE, _) => narrow(cx, a, out, to, |v: V<i8>| v.cast::<i64>()),
+        (SHORT, _) => narrow(cx, a, out, to, |v: V<i16>| v.cast::<i64>()),
+        (INT, _) => narrow(cx, a, out, to, int_to_long),
+        (LONG | DATE | TIMESTAMP, _) => narrow(cx, a, out, to, |v: V<i64>| v),
         _ => Err(unconverted(source, target, Mode::Cast)),
     }
 }
@@ -937,5 +1015,276 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn wave4a_direct_f32_conversions_match_f64_reference_bit_for_bit() {
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        let mut floats: Vec<f32> = vec![
+            f32::NAN,
+            f32::from_bits(0xFFC0_0001),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.5,
+            -0.5,
+            1.9,
+            -1.9,
+            i8::MIN as f32,
+            (i8::MIN as f32).next_down(),
+            i8::MAX as f32,
+            (i8::MAX as f32).next_up(),
+            i16::MIN as f32,
+            (i16::MIN as f32).next_down(),
+            i16::MAX as f32,
+            (i16::MAX as f32).next_up(),
+            i32::MIN as f32,
+            (i32::MIN as f32).next_down(),
+            (i32::MIN as f32).next_up(),
+            (i32::MAX as f32).next_down(), // 2^31 - 128 = 2147483520.0
+            i32::MAX as f32,               // 2^31 = 2147483648.0
+            (i32::MAX as f32).next_up(),   // 2^31 + 256
+            f32::MAX,
+            f32::MIN,
+        ];
+        floats.extend((0..4_000).map(|_| f32::from_bits(rng.next_u32())));
+        floats.resize(floats.len().next_multiple_of(16), 0.0);
+
+        for chunk in floats.chunks(16) {
+            let v16 = Simd::<f32, 16>::from_slice(chunk);
+            let f2i_out = f2i(v16).to_array();
+            let f_to_i_out = float_to_int(v16).to_array();
+            let f_to_b_out = f2i_small(v16, i8::MIN as f32, i8::MAX as f32)
+                .cast::<i8>()
+                .to_array();
+            let f_to_s_out = f2i_small(v16, i16::MIN as f32, i16::MAX as f32)
+                .cast::<i16>()
+                .to_array();
+
+            for half in 0..2 {
+                let d8 = V::<f32>::from_slice(&chunk[half * 8..(half + 1) * 8]).cast::<f64>();
+                let ref_f2i = d2i(d8).to_array();
+                let end = i32::MAX as f32 as f64;
+                let ref_f_to_i =
+                    d2i(in_range(d8, i32::MIN as f64, end, INT_NULL as f64)).to_array();
+                let ref_b = d2i_in(d8, i8::MIN as i32, i8::MAX as i32, 0)
+                    .cast::<i8>()
+                    .to_array();
+                let ref_s = d2i_in(d8, i16::MIN as i32, i16::MAX as i32, 0)
+                    .cast::<i16>()
+                    .to_array();
+                assert_eq!(&f2i_out[half * 8..(half + 1) * 8], &ref_f2i);
+                assert_eq!(&f_to_i_out[half * 8..(half + 1) * 8], &ref_f_to_i);
+                assert_eq!(&f_to_b_out[half * 8..(half + 1) * 8], &ref_b);
+                assert_eq!(&f_to_s_out[half * 8..(half + 1) * 8], &ref_s);
+            }
+        }
+    }
+
+    #[test]
+    fn wave4a_narrow_and_wide_casts_all_tiers() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::output::Values;
+        use crate::kernel::expr::state::Options;
+        use crate::kernel::expr::tests::{fixed, state_on, tiers, values, Writer};
+
+        fn eval_cast<A: Copy, R: Copy>(
+            from_ty: SqlType,
+            to_ty: SqlType,
+            input: &[A],
+            tier: Tier,
+            tas: &TestAllocatorState,
+        ) -> Vec<R> {
+            let mut w = Writer::default();
+            let c0 = w.column(0, from_ty);
+            let cast = w.call("CAST", to_ty, &[c0]);
+            w.root(cast);
+            let mut st = state_on(&w, tier, tas);
+            st.open().unwrap();
+            let cols = [fixed(from_ty, input)];
+            let mut out = Values::new(&tas.allocator());
+            // SAFETY: `cols` points into `input`.
+            let done =
+                unsafe { st.evaluate_into(&mut out, &cols, input.len(), Options::default()) }
+                    .unwrap();
+            assert_eq!(done, input.len());
+            values::<R>(&out.outputs()[0], input.len())
+        }
+
+        let tas = TestAllocatorState::new();
+        let int_pool: [i32; 16] = [
+            INT_NULL,
+            i32::MIN + 1,
+            -65_536,
+            -32_769,
+            -32_768,
+            -129,
+            -128,
+            -1,
+            0,
+            1,
+            127,
+            128,
+            32_767,
+            32_768,
+            65_535,
+            i32::MAX,
+        ];
+        let bool_pool: [u8; 4] = [0, 1, 0, 1];
+        let float_pool: [f32; 20] = [
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            0.5,
+            -0.5,
+            1.9,
+            -1.9,
+            i8::MIN as f32,
+            (i8::MIN as f32) - 1.0,
+            i8::MAX as f32,
+            (i8::MAX as f32) + 1.0,
+            i16::MIN as f32,
+            i16::MAX as f32,
+            i32::MIN as f32,
+            (i32::MAX as f32).next_down(),
+            i32::MAX as f32,
+            f32::MAX,
+        ];
+
+        for tier in tiers() {
+            let name = tier.isa().name();
+            for &len in &[1usize, 15, 33, 65, 131] {
+                let ints: Vec<i32> = (0..len).map(|i| int_pool[i % int_pool.len()]).collect();
+                let bools: Vec<u8> = (0..len).map(|i| bool_pool[i % bool_pool.len()]).collect();
+                let floats: Vec<f32> = (0..len).map(|i| float_pool[i % float_pool.len()]).collect();
+
+                // INT -> BOOLEAN / BYTE / SHORT / CHAR
+                assert_eq!(
+                    eval_cast::<i32, u8>(SqlType::INT, SqlType::BOOLEAN, &ints, tier, &tas),
+                    ints.iter()
+                        .map(|&v| (v != INT_NULL && v != 0) as u8)
+                        .collect::<Vec<_>>(),
+                    "{name} INT->BOOLEAN len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<i32, i8>(SqlType::INT, SqlType::BYTE, &ints, tier, &tas),
+                    ints.iter().map(|&v| v as i8).collect::<Vec<_>>(),
+                    "{name} INT->BYTE len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<i32, i16>(SqlType::INT, SqlType::SHORT, &ints, tier, &tas),
+                    ints.iter().map(|&v| v as i16).collect::<Vec<_>>(),
+                    "{name} INT->SHORT len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<i32, u16>(SqlType::INT, SqlType::CHAR, &ints, tier, &tas),
+                    ints.iter().map(|&v| v as u16).collect::<Vec<_>>(),
+                    "{name} INT->CHAR len={len}"
+                );
+
+                // BOOLEAN -> BYTE / SHORT / CHAR / INT / FLOAT
+                assert_eq!(
+                    eval_cast::<u8, i8>(SqlType::BOOLEAN, SqlType::BYTE, &bools, tier, &tas),
+                    bools.iter().map(|&b| (b != 0) as i8).collect::<Vec<_>>(),
+                    "{name} BOOL->BYTE len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<u8, i16>(SqlType::BOOLEAN, SqlType::SHORT, &bools, tier, &tas),
+                    bools.iter().map(|&b| (b != 0) as i16).collect::<Vec<_>>(),
+                    "{name} BOOL->SHORT len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<u8, u16>(SqlType::BOOLEAN, SqlType::CHAR, &bools, tier, &tas),
+                    bools
+                        .iter()
+                        .map(|&b| if b != 0 { b'T' as u16 } else { b'F' as u16 })
+                        .collect::<Vec<_>>(),
+                    "{name} BOOL->CHAR len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<u8, i32>(SqlType::BOOLEAN, SqlType::INT, &bools, tier, &tas),
+                    bools.iter().map(|&b| (b != 0) as i32).collect::<Vec<_>>(),
+                    "{name} BOOL->INT len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<u8, f32>(SqlType::BOOLEAN, SqlType::FLOAT, &bools, tier, &tas)
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect::<Vec<_>>(),
+                    bools
+                        .iter()
+                        .map(|&b| (if b != 0 { 1.0f32 } else { 0.0f32 }).to_bits())
+                        .collect::<Vec<_>>(),
+                    "{name} BOOL->FLOAT len={len}"
+                );
+
+                // FLOAT -> BOOLEAN / BYTE / SHORT / CHAR / INT
+                assert_eq!(
+                    eval_cast::<f32, u8>(SqlType::FLOAT, SqlType::BOOLEAN, &floats, tier, &tas),
+                    floats
+                        .iter()
+                        .map(|&f| (f.is_finite() && f != 0.0) as u8)
+                        .collect::<Vec<_>>(),
+                    "{name} FLOAT->BOOLEAN len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<f32, i8>(SqlType::FLOAT, SqlType::BYTE, &floats, tier, &tas),
+                    floats
+                        .iter()
+                        .map(|&f| {
+                            if f >= i8::MIN as f32 && f <= i8::MAX as f32 {
+                                f as i8
+                            } else {
+                                0
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                    "{name} FLOAT->BYTE len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<f32, i16>(SqlType::FLOAT, SqlType::SHORT, &floats, tier, &tas),
+                    floats
+                        .iter()
+                        .map(|&f| {
+                            if f >= i16::MIN as f32 && f <= i16::MAX as f32 {
+                                f as i16
+                            } else {
+                                0
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                    "{name} FLOAT->SHORT len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<f32, u16>(SqlType::FLOAT, SqlType::CHAR, &floats, tier, &tas),
+                    floats
+                        .iter()
+                        .map(|&f| (f as i32) as u16)
+                        .collect::<Vec<_>>(),
+                    "{name} FLOAT->CHAR len={len}"
+                );
+                assert_eq!(
+                    eval_cast::<f32, i32>(SqlType::FLOAT, SqlType::INT, &floats, tier, &tas),
+                    floats
+                        .iter()
+                        .map(|&f| {
+                            if f >= i32::MIN as f32 && f <= i32::MAX as f32 {
+                                f as i32
+                            } else {
+                                INT_NULL
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                    "{name} FLOAT->INT len={len}"
+                );
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

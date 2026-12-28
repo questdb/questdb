@@ -558,6 +558,92 @@ impl Groups {
         self.take_with(keys, states)
     }
 
+    /// Whether the map currently uses an integer array or can promote to one for `estimated_groups`.
+    pub fn is_array_candidate(&self, estimated_groups: usize) -> bool {
+        self.map.is_array_candidate(estimated_groups)
+    }
+
+    /// Probes up to `max_rows` keys from `buffers` into the (empty) key map without touching
+    /// aggregate states, returning `(sampled_rows, sampled_runs, distinct_keys)` and clearing the
+    /// map before returning.
+    ///
+    /// # Safety
+    /// Each buffer in `buffers` holds packed `(key, state)` rows of `spec.row_size()` bytes whose
+    /// key texts stay readable for the call.
+    pub unsafe fn sample_distinct(
+        &mut self,
+        spec: &GroupSpec,
+        buffers: &mut [crate::kernel::row_store::RowBuffer],
+        max_rows: usize,
+        work: &mut Merging,
+    ) -> KernelResult<(usize, usize, usize)> {
+        debug_assert!(self.map.is_empty() && self.states.is_empty());
+        let row_size = spec.row_size();
+        let mut runs_buf = AcVec::new_in(self.numbers.allocator().clone());
+        let mut sampled_rows = 0usize;
+        let mut sampled_runs = 0usize;
+        // Spread the sample budget evenly across all driver buffers so cross-driver duplicates
+        // register as collisions instead of reading solely from one deduplicated buffer.
+        let per_buffer = max_rows.div_ceil(buffers.len().max(1)).max(1);
+        let result = (|| -> KernelResult<()> {
+            for buffer in buffers.iter_mut() {
+                if sampled_rows >= max_rows {
+                    break;
+                }
+                runs_buf.clear();
+                buffer.runs(row_size, &mut runs_buf)?;
+                let mut buf_sampled = 0usize;
+                let buf_limit = per_buffer.min(max_rows - sampled_rows);
+                for run in runs_buf.iter() {
+                    let mut from = 0usize;
+                    while from < run.rows && buf_sampled < buf_limit {
+                        let take = (run.rows - from)
+                            .min(BATCH_ROWS)
+                            .min(buf_limit - buf_sampled);
+                        let start = run.start as u64 + (from * row_size) as u64;
+                        let numbers = room_for(take, &mut work.numbers)?;
+                        // SAFETY: forwarded to the caller.
+                        unsafe {
+                            work.keys.read(start, row_size, take)?;
+                            self.map.number(&mut work.keys, numbers)?;
+                        }
+                        if let Some(&first) = numbers.first() {
+                            sampled_runs += 1;
+                            let mut prev = first;
+                            for &n in &numbers[1..] {
+                                sampled_runs += (n != prev) as usize;
+                                prev = n;
+                            }
+                        }
+                        sampled_rows += take;
+                        buf_sampled += take;
+                        from += take;
+                    }
+                    if buf_sampled >= buf_limit {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let distinct = self.map.len();
+        self.map.clear();
+        result?;
+        Ok((sampled_rows, sampled_runs, distinct))
+    }
+
+    /// Hands over the groups and their copied key texts, leaving the table empty with its index
+    /// intact for reuse.
+    pub fn take_with_texts(&mut self) -> KernelResult<(StoredGroups, Arena)> {
+        let states = RowArray::new(self.states.stride(), self.numbers.allocator())?;
+        let states = std::mem::replace(&mut self.states, states);
+        if let Some(cache) = &mut self.dict_cache {
+            cache.invalidate();
+        }
+        let (keys, texts) = self.map.take_with_texts()?;
+        Ok((StoredGroups { keys, states }, texts))
+    }
+
     /// The groups, which take no more rows, and the texts of their keys.
     pub fn end(self) -> (StoredGroups, Arena) {
         let (keys, texts) = self.map.into_keys();

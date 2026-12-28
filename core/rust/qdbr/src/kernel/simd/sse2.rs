@@ -210,6 +210,32 @@ impl Simd for Sse2 {
         }
         written
     }
+
+    #[inline(always)]
+    fn max_u32(self, values: &[u32]) -> u32 {
+        // SAFETY: SSE2 is mandatory on x86-64; loads stay within `values`.
+        unsafe {
+            let bias = _mm_set1_epi32(i32::MIN);
+            let mut acc = bias;
+            let mut ptr = values.as_ptr();
+            let mut rem = values.len();
+            while rem >= 4 {
+                let v = _mm_xor_si128(_mm_loadu_si128(ptr as *const __m128i), bias);
+                let gt = _mm_cmpgt_epi32(v, acc);
+                acc = _mm_or_si128(_mm_and_si128(gt, v), _mm_andnot_si128(gt, acc));
+                ptr = ptr.add(4);
+                rem -= 4;
+            }
+            let unbiased = _mm_xor_si128(acc, bias);
+            let mut buf = [0u32; 4];
+            _mm_storeu_si128(buf.as_mut_ptr() as *mut __m128i, unbiased);
+            let mut max = buf[0].max(buf[1]).max(buf[2]).max(buf[3]);
+            for i in 0..rem {
+                max = max.max(*ptr.add(i));
+            }
+            max
+        }
+    }
 }
 
 /// Set bits of each byte value: SSE2 has no instruction that counts them.

@@ -58,15 +58,18 @@ use crate::kernel::expr::errors::CellErrors;
 use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::output::Lifetime;
 use crate::kernel::expr::pieces::columns_from;
+use crate::kernel::expr::program::flags;
+use crate::kernel::expr::rows::{self, FilterMaskCapture};
 use crate::kernel::expr::state::{Filtered, Known, Options, State};
 use crate::kernel::held::shared;
 use crate::kernel::join::{EitherBuild, EitherProbe};
 use crate::kernel::lists::{pop, renew_room, renew_swapped, Excess, Renew};
 use crate::kernel::pipeline::few::FewRows;
 use crate::kernel::progress::Progress;
-use crate::kernel::row_store::RowBatch;
+use crate::kernel::row_store::{FilterMask, RowBatch};
 use crate::kernel::runtime_filter::probe::ProbeScratch;
 use crate::kernel::runtime_filter::{FilterState, RuntimeFilter};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::BATCH_ROWS;
 use std::ops::Range;
 use std::sync::Arc;
@@ -93,6 +96,9 @@ pub enum Step<'a> {
     /// Keeps the rows for which the only root of the program holds. The values between the
     /// columns and the root may take `share` bytes, see [`Options::share`].
     Filter { state: &'a mut State, share: usize },
+    /// Counts the rows for which the only root of the program holds without materializing a row
+    /// index list or column descriptors when no error can occur (`expr.md` #2).
+    FilterCount { state: &'a mut State, share: usize },
     /// Returns for each of `columns` the input column with this index, or the values of the
     /// root `!column` of the program, which only a step that computes none does without.
     Project {
@@ -221,6 +227,10 @@ struct Input {
     selected: AcVec<u32>,
     /// See [`RowBatch::arrange`].
     scratch: AcVec<ColumnDesc>,
+    /// Scratch column descriptors for pre-filter dense projection evaluation (`expr.md` #1).
+    dense_cols: AcVec<ColumnDesc>,
+    /// 64-row filter bitmask captured alongside `selected` during a filter pass.
+    mask_capture: FilterMaskCapture,
     /// Lazily allocated scratch space for [`Step::DynamicFilter`] stages.
     rf_scratch: Option<Box<ProbeScratch, QdbAllocator>>,
 }
@@ -243,6 +253,8 @@ impl Renew for Stage {
         let allocator = input.rest.allocator();
         renew_swapped(&mut input.selected, allocator, excess);
         renew_swapped(&mut input.scratch, allocator, excess);
+        input.dense_cols.renew(excess);
+        input.mask_capture.reset();
         if let Some(rf_scratch) = &mut input.rf_scratch {
             rf_scratch.renew(excess);
             if excess.takes(size_of::<ProbeScratch>()) {
@@ -387,16 +399,16 @@ impl Pipeline {
                 }
                 is_apart = false;
             } else {
-                let (columns, rows) = match before.last() {
+                let (columns, rows, before_mask) = match before.last() {
                     Some(before) => {
                         let out = before.active_output();
-                        (out.columns(), out.rows())
+                        (out.columns(), out.rows(), out.filter_mask())
                     }
-                    None => (self.columns.as_slice(), self.rows),
+                    None => (self.columns.as_slice(), self.rows, None),
                 };
                 let step = step(at)?;
-                // a projection leaves as many rows as it reads
-                let is_selective = !matches!(step, Step::Project { .. });
+                // a projection leaves as many rows as it reads; a count-only filter emits no columns
+                let is_selective = !matches!(step, Step::Project { .. } | Step::FilterCount { .. });
                 let options = (stage_usage, self.batch_bytes);
                 let had_few = few.as_ref().is_some_and(|sf| sf.few.rows() > 0);
                 // Bound small-batch collection by the caller's LIMIT (`usage.rows`), not `stage_usage.rows`:
@@ -411,7 +423,8 @@ impl Pipeline {
                     let StageFew { few: stage_few, next, next_kept } = &mut **sf;
                     let run_dst = writable_opt(next, next_kept, &self.allocator)?;
                     // SAFETY: forwarded to the caller.
-                    progress = unsafe { input.run(step, columns, rows, options, run_dst) }?;
+                    progress =
+                        unsafe { input.run(step, columns, rows, before_mask, options, run_dst) }?;
                     is_apart = false;
                     let count = run_dst.rows();
                     let is_small = is_selective && count < FEW_ROWS.min(enough);
@@ -458,7 +471,8 @@ impl Pipeline {
                         writable(output, kept, &self.allocator)?
                     };
                     // SAFETY: forwarded to the caller.
-                    progress = unsafe { input.run(step, columns, rows, options, run_dst) }?;
+                    progress =
+                        unsafe { input.run(step, columns, rows, before_mask, options, run_dst) }?;
                     is_apart = false;
                     let count = run_dst.rows();
                     let is_small = is_selective && count < FEW_ROWS.min(enough);
@@ -640,6 +654,8 @@ impl Stage {
                 rest: AcVec::new_in(allocator.clone()),
                 selected: AcVec::new_in(allocator.clone()),
                 scratch: AcVec::new_in(allocator.clone()),
+                dense_cols: AcVec::new_in(allocator.clone()),
+                mask_capture: FilterMaskCapture::new(),
                 rf_scratch: None,
             },
             output: shared(RowBatch::new(allocator), allocator)?,
@@ -772,6 +788,7 @@ impl Input {
         step: Step,
         columns: &[ColumnDesc],
         rows: usize,
+        before_mask: Option<&FilterMask>,
         (usage, batch_bytes): (Use, usize),
         output: &mut RowBatch,
     ) -> KernelResult<Progress> {
@@ -779,6 +796,12 @@ impl Input {
             Step::Filter { state, share } => {
                 // SAFETY: forwarded to the caller.
                 return unsafe { self.filter(state, share, columns, rows, usage.rows, output) };
+            }
+            Step::FilterCount { state, share } => {
+                // SAFETY: forwarded to the caller.
+                return unsafe {
+                    self.filter_count(state, share, columns, rows, usage.rows, output)
+                };
             }
             Step::DynamicFilter { filter, key_columns } => {
                 // SAFETY: forwarded to the caller.
@@ -788,16 +811,51 @@ impl Input {
             }
             Step::Project { state: Some(state), share, columns: picked } => {
                 let most = self.fitting_rows(batch_bytes);
-                let (columns, taken) = take(&mut self.taken, &mut self.rest, columns, rows, most)?;
-                output.clear();
                 let options = Options {
                     share,
                     lifetime: usage.lifetime,
                     ..Options::default()
                 };
+                // Weak-filter dense eval + in-place SIMD mask compaction (`expr.md` #1):
+                // when >= 50% of rows survived the upstream filter and the projection is strictly
+                // infallible, deterministic, non-cutting, and fixed-width, evaluate directly on
+                // lent pre-filter columns (zero gathers) and compact outputs with the 64-row mask.
+                if let Some(mask) = before_mask {
+                    if self.taken == 0
+                        && rows == mask.kept_rows
+                        && most >= rows
+                        && rows > 0
+                        && mask.kept_rows * 2 >= mask.total_rows
+                        && can_eval_dense_masked(state, columns, mask, &mut self.dense_cols)?
+                    {
+                        output.clear();
+                        // SAFETY: forwarded to the caller; `dense_cols` was reconstructed from
+                        // `columns` matching `mask.index_ptr` with verified `mask.base_row`.
+                        if unsafe {
+                            output.evaluate_dense_masked(
+                                state,
+                                &self.dense_cols,
+                                columns,
+                                mask,
+                                options,
+                                picked,
+                            )
+                        }? {
+                            self.taken = rows;
+                            output.end(rows, None)?;
+                            self.row_bytes = Some(output.written().div_ceil(rows));
+                            return Ok(Progress::NeedsInput);
+                        }
+                    }
+                }
+                let active_mask = before_mask
+                    .filter(|mask| self.taken == 0 && rows == mask.kept_rows && most >= rows);
+                let (columns, taken) = take(&mut self.taken, &mut self.rest, columns, rows, most)?;
+                output.clear();
                 // SAFETY: forwarded to the caller.
-                let (mut rows, failure) =
-                    unsafe { output.evaluate(state, columns, taken, options, picked) }?;
+                let (mut rows, failure) = unsafe {
+                    output.evaluate_with_mask(state, columns, taken, options, picked, active_mask)
+                }?;
                 // the rows that took too long for this call are the first of the next
                 let is_done = rows == taken;
                 self.taken -= taken - rows;
@@ -880,6 +938,14 @@ impl Input {
         let enough = wanted.clamp(1, ENOUGH_ROWS);
         let mut count = 0;
         let mut is_slow = false;
+        let is_capturing =
+            !state.program().may_cut() && columns.iter().all(|column| column.error_count == 0);
+        self.mask_capture.reset();
+        let _capture_guard = is_capturing.then(|| {
+            // SAFETY: `self.mask_capture` stays valid and exclusively accessed on this thread
+            // for the duration of the loop below before `_capture_guard` drops.
+            unsafe { rows::enter_capture_mask(&mut self.mask_capture) }
+        });
         for _ in 0..ROUNDS {
             let is_enough = count >= enough || is_slow;
             if self.taken == rows || is_enough || !self.failure.records().is_empty() {
@@ -903,8 +969,10 @@ impl Input {
                 unsafe { self.failure.push(*error) }?;
             }
         }
+        drop(_capture_guard);
         output.clear();
-        if count == self.taken - first {
+        let tested_total = self.taken - first;
+        if count == tested_total {
             for column in columns_at(columns, first, &mut self.rest)? {
                 output.add(*column)?;
             }
@@ -914,7 +982,80 @@ impl Input {
                 // SAFETY: forwarded to the caller.
                 unsafe { output.select(column) }?;
             }
+            if is_capturing
+                && self.failure.records().is_empty()
+                && self.mask_capture.is_valid
+                && self.mask_capture.total_rows == tested_total
+                && self.mask_capture.kept_rows == count
+            {
+                if let Some(base_row) = numbers.checked_add(first as u32) {
+                    let index_ptr = output.rows_ptr();
+                    if index_ptr != 0 {
+                        output.set_filter_mask(FilterMask {
+                            index_ptr,
+                            base_row,
+                            total_rows: self.mask_capture.total_rows,
+                            kept_rows: count,
+                            words: self.mask_capture.words,
+                        });
+                    }
+                }
+            }
         }
+        output.end(count, None)?;
+        Ok(if is_slow || count == 0 && self.taken < rows {
+            Progress::NotDone
+        } else {
+            Progress::NeedsInput
+        })
+    }
+
+    /// Counts rows passing `state`'s filter via popcnt without materializing a selection row list
+    /// or column descriptors (`expr.md` #2). Falls back to [`Self::filter`] if any row can fail.
+    ///
+    /// # Safety
+    /// As for [`Pipeline::next`].
+    unsafe fn filter_count(
+        &mut self,
+        state: &mut State,
+        share: usize,
+        columns: &[ColumnDesc],
+        rows: usize,
+        wanted: usize,
+        output: &mut RowBatch,
+    ) -> KernelResult<Progress> {
+        let program = state.program();
+        if program.can_fail()
+            || program.can_fail_row()
+            || columns.iter().any(|column| column.error_count > 0)
+        {
+            // SAFETY: forwarded to the caller.
+            return unsafe { self.filter(state, share, columns, rows, wanted, output) };
+        }
+        let max_count = wanted.clamp(1, i32::MAX as usize);
+        let mut count = 0usize;
+        let mut is_slow = false;
+        let _count_guard = rows::enter_count_only();
+        for _ in 0..ROUNDS {
+            if self.taken == rows || count >= max_count || is_slow {
+                break;
+            }
+            let at = self.taken;
+            let rem = rows - at;
+            let slice_len = rem.min(BATCH_ROWS).min(max_count - count);
+            let slice_cols = columns_at(columns, at, &mut self.rest)?;
+            let known = Known::default();
+            let start = Filtered::default();
+            // SAFETY: forwarded to the caller; count-only mode never writes to `target`.
+            let Filtered { tested, passed } = unsafe {
+                state.filter_next::<false>(slice_cols, slice_len, share, known, start, &mut [])
+            }?;
+            self.taken = at + tested;
+            is_slow = tested < slice_len;
+            count += passed;
+        }
+        drop(_count_guard);
+        output.clear();
         output.end(count, None)?;
         Ok(if is_slow || count == 0 && self.taken < rows {
             Progress::NotDone
@@ -1043,6 +1184,58 @@ fn first_physical(columns: &[ColumnDesc], rows: usize) -> u32 {
     }
 }
 
+/// Checks whether a projection `state` over `columns` (filtered by `mask`) is safe and eligible
+/// for dense pre-filter evaluation followed by in-place SIMD mask compaction, populating
+/// `dense_cols` with the reconstructed pre-filter column descriptors when eligible.
+fn can_eval_dense_masked(
+    state: &State,
+    columns: &[ColumnDesc],
+    mask: &FilterMask,
+    dense_cols: &mut AcVec<ColumnDesc>,
+) -> KernelResult<bool> {
+    let program = state.program();
+    if program.can_fail()
+        || program.can_fail_row()
+        || program.may_cut()
+        || state.is_by_row()
+        || !program.root_types().iter().all(|ty| !ty.is_variable())
+        || program.instrs().iter().any(|instr| {
+            instr.ty.is_variable() || instr.flags & (flags::NON_DETERMINISTIC | flags::RANDOM) != 0
+        })
+    {
+        return Ok(false);
+    }
+    let Ok(base_start) = i32::try_from(mask.base_row) else {
+        return Ok(false);
+    };
+    if (mask.base_row as usize)
+        .checked_add(mask.total_rows)
+        .is_none_or(|end| end > i32::MAX as usize)
+    {
+        return Ok(false);
+    }
+    dense_cols.clear();
+    dense_cols.reserve(columns.len())?;
+    for col in columns {
+        if col.error_count != 0 {
+            return Ok(false);
+        }
+        if col.layout == layout::ABSENT || (col.index == 0 && col.identity_step == 0) {
+            dense_cols.push(*col)?;
+        } else if col.index == mask.index_ptr {
+            dense_cols.push(ColumnDesc {
+                index: 0,
+                identity_start: base_start,
+                identity_step: 1,
+                ..*col
+            })?;
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Counts `selected`, some of the `rows` rows from row `first` on, from row 0.
 fn shift(selected: &mut [u32], first: usize, rows: usize) -> KernelResult<()> {
     if first == 0 {
@@ -1057,9 +1250,22 @@ fn shift(selected: &mut [u32], first: usize, rows: usize) -> KernelResult<()> {
             "too many rows in a batch [first={first}, rows={rows}]"
         )));
     }
-    for row in selected {
-        *row = row.wrapping_add(first as u32);
+    struct ShiftTask<'a> {
+        selected: &'a mut [u32],
+        delta: u32,
     }
+    impl SimdTask for ShiftTask<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _: S) {
+            let delta = self.delta;
+            for row in self.selected {
+                *row = row.wrapping_add(delta);
+            }
+        }
+    }
+    dispatch(Tier::detect(), ShiftTask { selected, delta: first as u32 });
     Ok(())
 }
 

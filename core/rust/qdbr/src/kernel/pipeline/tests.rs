@@ -1467,3 +1467,439 @@ fn few_rows_collects_trickle_up_to_limit_before_second_filter() {
     // 16 single-row chunks collected into batches of 5 + 5 + 5 + 1 = 4 outputs (not 16 single-row outputs).
     assert_eq!(counts, vec![5, 5, 5, 1]);
 }
+
+#[test]
+fn wave4a_weak_and_moderate_filter_projection_and_filter_count() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let mut rng = StdRng::seed_from_u64(test_seed());
+
+    // Build a multi-width relation covering 1/2/4/8-byte fixed columns + >32 KiB sparse gather.
+    let total_rows = 5_000usize;
+    let types = [
+        SqlType::BYTE,
+        SqlType::SHORT,
+        SqlType::INT,
+        SqlType::LONG,
+        SqlType::LONG,
+    ];
+    let mut raw_rows = Vec::with_capacity(total_rows);
+    for i in 0..total_rows {
+        let key = (i % 100) as i64;
+        let b = (i % 120) as i8;
+        let s = ((i * 7) % 30_000) as i16;
+        let n = (i as i32) * 3 - 500;
+        let l = (i as i64) * 11 + 17;
+        raw_rows.push(vec![
+            Some(vec![b as u8]),
+            Some(s.to_le_bytes().to_vec()),
+            Some(n.to_le_bytes().to_vec()),
+            Some(l.to_le_bytes().to_vec()),
+            Some(key.to_le_bytes().to_vec()),
+        ]);
+    }
+    let rel = Relation::new(types.to_vec(), raw_rows, 1, &mut rng);
+    let batch = rel.batch(&rel.rows, &mut rng);
+
+    // Projection program: compute root 0 = col3 + col4 (infallible), root 1 = col2 + 5 (INT),
+    // and emit duplicate root [!0, !0, !1, 0, 1, 2, 3] to verify duplicate roots compact once.
+    let mut proj_writer = Writer::default();
+    let c2 = proj_writer.column(2, SqlType::INT);
+    let c3 = proj_writer.column(3, SqlType::LONG);
+    let c4 = proj_writer.column(4, SqlType::LONG);
+    let r0 = proj_writer.call("ADD_LONG", SqlType::LONG, &[c3, c4]);
+    let k5 = proj_writer.constant(SqlType::INT, &5i32.to_le_bytes());
+    let r1 = proj_writer.call("ADD_INT", SqlType::INT, &[c2, k5]);
+    proj_writer.root(r0);
+    proj_writer.root(r1);
+    let mut proj_state = state(&proj_writer, &tas);
+    proj_state.open().unwrap();
+    let picked = [!0i32, !0i32, !1i32, 0, 1, 2, 3];
+
+    // Test across 3 selectivity regimes:
+    //   90% kept -> weak-filter dense eval + in-place SIMD compaction
+    //   25% kept -> moderate-filter SIMD 64-bit mask compression
+    //    2% kept -> sparse gather with software prefetch (>32 KiB data_size)
+    // plus 0% and 100% boundary cases!
+    for threshold in [0i64, 2, 25, 90, 100] {
+        let mut flt_writer = Writer::default();
+        let fc4 = flt_writer.column(4, SqlType::LONG);
+        let thr = flt_writer.long(threshold);
+        let cmp = flt_writer.call("LT_LONG", SqlType::BOOLEAN, &[fc4, thr]);
+        flt_writer.root(cmp);
+        let mut flt_state = state(&flt_writer, &tas);
+        flt_state.open().unwrap();
+        let mut flt_count_state = state(&flt_writer, &tas);
+        flt_count_state.open().unwrap();
+
+        let mut expected: Vec<Row> = Vec::new();
+        for i in 0..total_rows {
+            let key = (i % 100) as i64;
+            if key < threshold {
+                let b = (i % 120) as i8;
+                let s = ((i * 7) % 30_000) as i16;
+                let n = (i as i32) * 3 - 500;
+                let l = (i as i64) * 11 + 17;
+                let sum_l = l + key;
+                let sum_n = n + 5;
+                expected.push(vec![
+                    Some(sum_l.to_le_bytes().to_vec()),
+                    Some(sum_l.to_le_bytes().to_vec()),
+                    Some(sum_n.to_le_bytes().to_vec()),
+                    Some(vec![b as u8]),
+                    Some(s.to_le_bytes().to_vec()),
+                    Some(n.to_le_bytes().to_vec()),
+                    Some(l.to_le_bytes().to_vec()),
+                ]);
+            }
+        }
+
+        // Run Filter -> Project through Pipeline
+        let mut pipeline = Pipeline::new(&allocator);
+        let mut target = RowBatch::new(&allocator);
+        let flt_ptr = &raw mut flt_state;
+        let proj_ptr = &raw mut proj_state;
+        let mut make_step = |at: usize| -> KernelResult<Step<'_>> {
+            match at {
+                0 => Ok(Step::Filter { state: unsafe { &mut *flt_ptr }, share: 0 }),
+                _ => Ok(Step::Project {
+                    state: Some(unsafe { &mut *proj_ptr }),
+                    share: 0,
+                    columns: &picked,
+                }),
+            }
+        };
+        let mut actual: Vec<Row> = Vec::new();
+        unsafe { pipeline.begin(&batch.descs, total_rows, 2, UNLIMITED) }.unwrap();
+        loop {
+            let p =
+                unsafe { pipeline.next(&mut make_step, all_rows(Lifetime::Batch), &mut target) }
+                    .unwrap();
+            actual.extend(read(target.columns(), target.rows()));
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        assert_eq!(actual, expected, "mismatch at threshold={threshold}");
+
+        // Run Step::FilterCount and verify exact count without materializing columns
+        let mut count_pipeline = Pipeline::new(&allocator);
+        let mut count_target = RowBatch::new(&allocator);
+        let count_ptr = &raw mut flt_count_state;
+        let mut count_step = |_: usize| -> KernelResult<Step<'_>> {
+            Ok(Step::FilterCount { state: unsafe { &mut *count_ptr }, share: 0 })
+        };
+        let mut counted = 0usize;
+        unsafe { count_pipeline.begin(&batch.descs, total_rows, 1, UNLIMITED) }.unwrap();
+        loop {
+            let p = unsafe {
+                count_pipeline.next(
+                    &mut count_step,
+                    all_rows(Lifetime::Batch),
+                    &mut count_target,
+                )
+            }
+            .unwrap();
+            assert!(count_target.columns().is_empty());
+            counted += count_target.rows();
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        assert_eq!(
+            counted,
+            expected.len(),
+            "FilterCount mismatch at threshold={threshold}"
+        );
+    }
+
+    // Safety guardrail: fallible projection (CHAR -> INT cast where dropped rows have non-digit
+    // CHAR 'X') MUST NOT fail under weak filter (>= 90% kept)!
+    let guard_rows = 1_000usize;
+    let guard_types = [SqlType::LONG, SqlType::CHAR];
+    let mut g_rows = Vec::with_capacity(guard_rows);
+    for i in 0..guard_rows {
+        let keep = (i % 10 != 0) as i64; // 90% kept!
+        let ch: u16 = if keep == 1 { b'5' as u16 } else { b'X' as u16 };
+        g_rows.push(vec![
+            Some(keep.to_le_bytes().to_vec()),
+            Some(ch.to_le_bytes().to_vec()),
+        ]);
+    }
+    let g_rel = Relation::new(guard_types.to_vec(), g_rows, 1, &mut rng);
+    let g_batch = g_rel.batch(&g_rel.rows, &mut rng);
+
+    let mut gf_w = Writer::default();
+    let gc0 = gf_w.column(0, SqlType::LONG);
+    let one = gf_w.long(1);
+    let geq = gf_w.call("EQ_LONG", SqlType::BOOLEAN, &[gc0, one]);
+    gf_w.root(geq);
+    let mut gf_state = state(&gf_w, &tas);
+    gf_state.open().unwrap();
+
+    let mut gp_w = Writer::default();
+    let gch = gp_w.column(1, SqlType::CHAR);
+    let gcast = gp_w.call("CAST", SqlType::INT, &[gch]);
+    gp_w.root(gcast);
+    let mut gp_state = state(&gp_w, &tas);
+    gp_state.open().unwrap();
+    let g_picked = [!0i32];
+
+    let mut g_pipe = Pipeline::new(&allocator);
+    let mut g_target = RowBatch::new(&allocator);
+    let gf_ptr = &raw mut gf_state;
+    let gp_ptr = &raw mut gp_state;
+    let mut g_step = |at: usize| -> KernelResult<Step<'_>> {
+        match at {
+            0 => Ok(Step::Filter { state: unsafe { &mut *gf_ptr }, share: 0 }),
+            _ => Ok(Step::Project {
+                state: Some(unsafe { &mut *gp_ptr }),
+                share: 0,
+                columns: &g_picked,
+            }),
+        }
+    };
+    let mut kept_rows = 0usize;
+    unsafe { g_pipe.begin(&g_batch.descs, guard_rows, 2, UNLIMITED) }.unwrap();
+    loop {
+        let p =
+            unsafe { g_pipe.next(&mut g_step, all_rows(Lifetime::Batch), &mut g_target) }.unwrap();
+        assert_ne!(
+            p,
+            Progress::Failed,
+            "dropped non-digit CHAR must not fail projection"
+        );
+        for row in read(g_target.columns(), g_target.rows()) {
+            assert_eq!(row, vec![Some(5i32.to_le_bytes().to_vec())]);
+            kept_rows += 1;
+        }
+        if p == Progress::NeedsInput {
+            break;
+        }
+    }
+    assert_eq!(kept_rows, 900);
+}
+
+/// Regression test for `[H1]`: a fixed-width root over a variable-width intermediate
+/// (`LENGTH_VARCHAR(UPPER(big_varchar))`) MUST be rejected by `can_eval_dense_masked` so dropped
+/// rows with huge strings never allocate arena memory or trigger spurious OOM under a tight query
+/// memory limit.
+#[test]
+fn wave4a_dense_masked_rejects_variable_intermediates_under_tight_memory_limit() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let total_rows = 1_000usize;
+    let small = b"abcd".to_vec();
+    let huge = vec![b'x'; 64 * 1024]; // 200 dropped rows * 64 KiB = 12.8 MiB if evaluated densely
+    let mut rows = Vec::with_capacity(total_rows);
+    for i in 0..total_rows {
+        let is_kept = i % 5 != 0; // 80% kept (>= 50% weak-filter threshold)
+        rows.push(vec![
+            Some((is_kept as i32).to_le_bytes().to_vec()),
+            Some(if is_kept { small.clone() } else { huge.clone() }),
+        ]);
+    }
+    let rel = Relation::new(vec![SqlType::INT, SqlType::VARCHAR], rows, 1, &mut rng);
+    let batch = rel.batch(&rel.rows, &mut rng);
+
+    // 2 MiB query limit easily fits 800 * 4-byte outputs (~3 KiB), but would immediately OOM if
+    // `UPPER` ran densely on the 200 dropped 64 KiB strings (~12.8 MiB).
+    let tas = TestAllocatorState::new().with_memory_tracker();
+    tas.set_tracker_limit(2 << 20);
+    let allocator = tas.allocator();
+
+    let mut flt_w = Writer::default();
+    let f_flag = flt_w.column(0, SqlType::INT);
+    let f_one = flt_w.constant(SqlType::INT, &1i32.to_le_bytes());
+    let f_eq = flt_w.call("EQ_INT", SqlType::BOOLEAN, &[f_flag, f_one]);
+    flt_w.root(f_eq);
+    let mut flt_state = state(&flt_w, &tas);
+    flt_state.open().unwrap();
+
+    let mut proj_w = Writer::default();
+    let p_vc = proj_w.column(1, SqlType::VARCHAR);
+    let p_upper = proj_w.call("UPPER", SqlType::STRING, &[p_vc]);
+    let p_len = proj_w.call("LENGTH_STR", SqlType::INT, &[p_upper]);
+    proj_w.root(p_len);
+    let mut proj_state = state(&proj_w, &tas);
+    proj_state.open().unwrap();
+
+    // Verify `can_eval_dense_masked` explicitly rejects variable-width intermediates.
+    let dummy_mask = FilterMask {
+        words: [u64::MAX; BATCH_ROWS / 64],
+        base_row: 0,
+        total_rows,
+        kept_rows: 800,
+        index_ptr: 0,
+    };
+    let mut dense_cols = AcVec::new_in(allocator.clone());
+    assert!(
+        !can_eval_dense_masked(&proj_state, &batch.descs, &dummy_mask, &mut dense_cols).unwrap(),
+        "program with variable-width intermediate must not use dense masked evaluation"
+    );
+
+    let picked = [!0i32];
+    let mut pipeline = Pipeline::new(&allocator);
+    let mut target = RowBatch::new(&allocator);
+    let flt_ptr = &raw mut flt_state;
+    let proj_ptr = &raw mut proj_state;
+    let mut step = |at: usize| -> KernelResult<Step<'_>> {
+        match at {
+            0 => Ok(Step::Filter { state: unsafe { &mut *flt_ptr }, share: 0 }),
+            _ => Ok(Step::Project {
+                state: Some(unsafe { &mut *proj_ptr }),
+                share: 0,
+                columns: &picked,
+            }),
+        }
+    };
+    let mut kept = 0usize;
+    unsafe { pipeline.begin(&batch.descs, total_rows, 2, UNLIMITED) }.unwrap();
+    loop {
+        let p =
+            unsafe { pipeline.next(&mut step, all_rows(Lifetime::Batch), &mut target) }.unwrap();
+        assert_ne!(p, Progress::Failed);
+        for row in read(target.columns(), target.rows()) {
+            assert_eq!(row, vec![Some(4i32.to_le_bytes().to_vec())]);
+            kept += 1;
+        }
+        if p == Progress::NeedsInput {
+            break;
+        }
+    }
+    assert_eq!(kept, 800);
+    drop((dense_cols, target, pipeline, proj_state, flt_state));
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Covers `Step::FilterCount` edge cases: fallible filter fallback (`Progress::Failed`),
+/// `wanted < rows` (`LIMIT`), empty batch (`rows == 0`), and long batches exceeding
+/// `ROUNDS * BATCH_ROWS = 16_384` rows.
+#[test]
+fn wave4a_filter_count_edge_cases() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+
+    // 1. Empty batch (`rows == 0`), `wanted < rows` (LIMIT), and long batch (> ROUNDS * BATCH_ROWS).
+    let long_rows = ROUNDS * BATCH_ROWS + 5_000;
+    let mut rows = Vec::with_capacity(long_rows);
+    let mut expected_long = 0usize;
+    for i in 0..long_rows {
+        let v = (i % 7) as i64;
+        if v < 3 {
+            expected_long += 1;
+        }
+        rows.push(vec![Some(v.to_le_bytes().to_vec())]);
+    }
+    let rel = Relation::new(vec![SqlType::LONG], rows, 1, &mut rng);
+    let batch = rel.batch(&rel.rows, &mut rng);
+
+    let mut w = Writer::default();
+    let c0 = w.column(0, SqlType::LONG);
+    let three = w.long(3);
+    let lt = w.call("LT_LONG", SqlType::BOOLEAN, &[c0, three]);
+    w.root(lt);
+    let mut flt = state(&w, &tas);
+    flt.open().unwrap();
+
+    // Empty batch
+    {
+        let mut pipeline = Pipeline::new(&allocator);
+        let mut target = RowBatch::new(&allocator);
+        let ptr = &raw mut flt;
+        let mut step = |_: usize| -> KernelResult<Step<'_>> {
+            Ok(Step::FilterCount { state: unsafe { &mut *ptr }, share: 0 })
+        };
+        unsafe { pipeline.begin(&batch.descs, 0, 1, UNLIMITED) }.unwrap();
+        let p =
+            unsafe { pipeline.next(&mut step, all_rows(Lifetime::Batch), &mut target) }.unwrap();
+        assert_eq!(p, Progress::NeedsInput);
+        assert_eq!(target.rows(), 0);
+        assert!(target.columns().is_empty());
+    }
+
+    // `wanted < rows` (LIMIT 123)
+    {
+        let mut pipeline = Pipeline::new(&allocator);
+        let mut target = RowBatch::new(&allocator);
+        let ptr = &raw mut flt;
+        let mut step = |_: usize| -> KernelResult<Step<'_>> {
+            Ok(Step::FilterCount { state: unsafe { &mut *ptr }, share: 0 })
+        };
+        unsafe { pipeline.begin(&batch.descs, 1_000, 1, UNLIMITED) }.unwrap();
+        let limited = Use { rows: 123, lifetime: Lifetime::Batch };
+        let p = unsafe { pipeline.next(&mut step, limited, &mut target) }.unwrap();
+        assert_eq!(target.rows(), 123);
+        assert!(target.columns().is_empty());
+        assert_eq!(p, Progress::HasOutput);
+    }
+
+    // Long batch > ROUNDS * BATCH_ROWS (20_000 rows)
+    {
+        let mut pipeline = Pipeline::new(&allocator);
+        let mut target = RowBatch::new(&allocator);
+        let ptr = &raw mut flt;
+        let mut step = |_: usize| -> KernelResult<Step<'_>> {
+            Ok(Step::FilterCount { state: unsafe { &mut *ptr }, share: 0 })
+        };
+        let mut total = 0usize;
+        let mut calls = 0usize;
+        unsafe { pipeline.begin(&batch.descs, long_rows, 1, UNLIMITED) }.unwrap();
+        loop {
+            calls += 1;
+            let p = unsafe { pipeline.next(&mut step, all_rows(Lifetime::Batch), &mut target) }
+                .unwrap();
+            assert!(target.columns().is_empty());
+            total += target.rows();
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        assert!(
+            calls >= 2,
+            "long batch exceeding ROUNDS * BATCH_ROWS must span multiple FilterCount calls"
+        );
+        assert_eq!(total, expected_long);
+    }
+
+    // 2. Fallible filter predicate falls back to `filter` and reports `Progress::Failed`.
+    {
+        let fail_rows = 128usize;
+        let mut f_rows = Vec::with_capacity(fail_rows);
+        for i in 0..fail_rows {
+            let ch: u16 = if i == 50 { b'X' as u16 } else { b'5' as u16 };
+            f_rows.push(vec![Some(ch.to_le_bytes().to_vec())]);
+        }
+        let f_rel = Relation::new(vec![SqlType::CHAR], f_rows, 1, &mut rng);
+        let f_batch = f_rel.batch(&f_rel.rows, &mut rng);
+
+        let mut fw = Writer::default();
+        let fc0 = fw.column(0, SqlType::CHAR);
+        let cast = fw.call("CAST", SqlType::INT, &[fc0]);
+        let zero = fw.constant(SqlType::INT, &0i32.to_le_bytes());
+        let gt = fw.call("LT_INT", SqlType::BOOLEAN, &[zero, cast]);
+        fw.root(gt);
+        let mut f_state = state(&fw, &tas);
+        f_state.open().unwrap();
+
+        let mut pipeline = Pipeline::new(&allocator);
+        let mut target = RowBatch::new(&allocator);
+        let ptr = &raw mut f_state;
+        let mut step = |_: usize| -> KernelResult<Step<'_>> {
+            Ok(Step::FilterCount { state: unsafe { &mut *ptr }, share: 0 })
+        };
+        unsafe { pipeline.begin(&f_batch.descs, fail_rows, 1, UNLIMITED) }.unwrap();
+        // Call 1 yields the 50 valid rows preceding the failure, then Call 2 reports `Failed`.
+        let p1 =
+            unsafe { pipeline.next(&mut step, all_rows(Lifetime::Batch), &mut target) }.unwrap();
+        assert_eq!(p1, Progress::HasOutput);
+        assert_eq!(target.rows(), 50);
+        let p2 =
+            unsafe { pipeline.next(&mut step, all_rows(Lifetime::Batch), &mut target) }.unwrap();
+        assert_eq!(p2, Progress::Failed);
+        let err = target.failure().expect("expected cell failure on row 50");
+        assert_eq!(err.row, 50);
+    }
+    drop(flt);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

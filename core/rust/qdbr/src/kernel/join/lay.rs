@@ -111,6 +111,9 @@ fn make_room<T>(list: &mut AcVec<T>, len: usize) -> KernelResult<()> {
 pub struct Collection {
     pub partition: usize,
     pub buffers: AcVec<RowBuffer>,
+    /// Borrowed pre-sliced row runs (used when an `Ordered` build skips `split_by` on
+    /// pre-sorted sources; empty on buffer-owned paths).
+    pub runs: AcVec<RowRun>,
     /// The number of its first row in an [`Ordered`] table: that of the rows in the partitions
     /// before.
     pub first: usize,
@@ -159,6 +162,7 @@ pub unsafe fn lay(
     let Collection {
         partition,
         mut buffers,
+        runs: borrowed_runs,
         first,
         start,
         keys,
@@ -172,6 +176,10 @@ pub unsafe fn lay(
     for buffer in buffers.iter_mut() {
         own_rows += buffer.count(stride);
         buffer.runs(stride, &mut scratch.runs)?;
+    }
+    for &run in borrowed_runs.iter() {
+        own_rows += run.rows;
+        scratch.runs.push(run)?;
     }
     let rows = own_rows + keys.iter().map(|key| key.rows).sum::<usize>();
     let (block, start) = match start {

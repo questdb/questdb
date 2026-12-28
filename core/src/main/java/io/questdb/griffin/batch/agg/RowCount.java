@@ -89,10 +89,10 @@ final class RowCount implements BatchOperator {
         if (groups != null) {
             isInputNeeded = true;
             if (segment != null) {
-                groups.open(open, segment.getActiveDriverCount(), segment.retainsNativePages());
+                groups.open(open, segment.getActiveDriverCount(), segment.retainsNativePages(), segment.rowBound());
                 segment.deliverLocally(groups);
             } else {
-                groups.open(open, 1, open.retainsInputPages());
+                groups.open(open, 1, open.retainsInputPages(), inputSize);
             }
             return;
         }
@@ -244,6 +244,11 @@ final class RowCount implements BatchOperator {
 
         @Override
         public boolean readsLongBatches() {
+            return true;
+        }
+
+        @Override
+        public boolean readsNoColumns() {
             return true;
         }
 

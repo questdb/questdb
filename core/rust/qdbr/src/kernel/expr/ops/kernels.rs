@@ -1288,6 +1288,58 @@ macro_rules! map1_by_width {
     }};
 }
 
+/// [`run_map1_n`] of a light formula of 2-byte values: 32 lanes on 512-bit tiers (AVX-512),
+/// 16 lanes on 128/256-bit tiers (NEON / AVX2).
+macro_rules! map1_short {
+    ($a:ty => $r:ty, $cx:expr, $x:expr, $out:expr, |$value:ident| $body:expr) => {{
+        use $crate::kernel::expr::ops::kernels::{run_map1_n, run_wide1_n};
+        let (cx, a, out) = ($cx, $x, $out);
+        match cx.tier.wide() {
+            Some(tier) => run_wide1_n::<$a, $r, _, _, 32>(
+                tier,
+                cx,
+                a,
+                out,
+                #[inline(always)]
+                move |$value| $body,
+            ),
+            None => run_map1_n::<$a, $r, _, _, true, 16>(
+                cx,
+                a,
+                out,
+                #[inline(always)]
+                move |$value| $body,
+            ),
+        }
+    }};
+}
+
+/// [`run_map1_n`] of a light formula of 1-byte values: 64 lanes on 512-bit tiers (AVX-512),
+/// 32 lanes on 128/256-bit tiers (NEON / AVX2).
+macro_rules! map1_byte {
+    ($a:ty => $r:ty, $cx:expr, $x:expr, $out:expr, |$value:ident| $body:expr) => {{
+        use $crate::kernel::expr::ops::kernels::{run_map1_n, run_wide1_n};
+        let (cx, a, out) = ($cx, $x, $out);
+        match cx.tier.wide() {
+            Some(tier) => run_wide1_n::<$a, $r, _, _, 64>(
+                tier,
+                cx,
+                a,
+                out,
+                #[inline(always)]
+                move |$value| $body,
+            ),
+            None => run_map1_n::<$a, $r, _, _, true, 32>(
+                cx,
+                a,
+                out,
+                #[inline(always)]
+                move |$value| $body,
+            ),
+        }
+    }};
+}
+
 /// [`map1_by_width`] of a formula of two operands.
 macro_rules! map2_by_width {
     ($a:ty, $b:ty => $r:ty, $cx:expr, $x:expr, $y:expr, $out:expr, |$left:ident, $right:ident| $body:expr) => {{
@@ -1356,6 +1408,34 @@ macro_rules! kernel1 {
                 takes_compact: false,
                 run: |cx, args, out| {
                     $crate::kernel::expr::ops::kernels::map1_by_width!(
+                        $a => $r, cx, args.get(0)?, out, |$x| $body
+                    )
+                },
+            };
+    };
+    (short $name:ident: $a:ty => $r:ty, |$x:ident| $body:expr) => {
+        pub const $name: $crate::kernel::expr::registry::Kernel =
+            $crate::kernel::expr::registry::Kernel {
+                can_fail: false,
+                work: 1,
+                role: $crate::kernel::expr::registry::Role::Any,
+                takes_compact: false,
+                run: |cx, args, out| {
+                    $crate::kernel::expr::ops::kernels::map1_short!(
+                        $a => $r, cx, args.get(0)?, out, |$x| $body
+                    )
+                },
+            };
+    };
+    (byte $name:ident: $a:ty => $r:ty, |$x:ident| $body:expr) => {
+        pub const $name: $crate::kernel::expr::registry::Kernel =
+            $crate::kernel::expr::registry::Kernel {
+                can_fail: false,
+                work: 1,
+                role: $crate::kernel::expr::registry::Role::Any,
+                takes_compact: false,
+                run: |cx, args, out| {
+                    $crate::kernel::expr::ops::kernels::map1_byte!(
                         $a => $r, cx, args.get(0)?, out, |$x| $body
                     )
                 },
@@ -1459,4 +1539,4 @@ macro_rules! kernel2 {
     };
 }
 
-pub(crate) use {kernel1, kernel2, map1_by_width, map2_by_width};
+pub(crate) use {kernel1, kernel2, map1_by_width, map1_byte, map1_short, map2_by_width};

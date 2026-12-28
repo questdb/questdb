@@ -60,7 +60,8 @@ const CONTEXT: &str = "native pipeline";
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct StepDesc {
-    /// 0 [`Step::Filter`], 1 [`Step::Project`], 2 [`Step::Probe`], and 3 [`Step::DynamicFilter`].
+    /// 0 [`Step::Filter`], 1 [`Step::Project`], 2 [`Step::Probe`], 3 [`Step::DynamicFilter`],
+    /// and 4 [`Step::FilterCount`].
     pub kind: i64,
     /// The state of the program, that of the residual for a probe, or null.
     pub state: *mut State,
@@ -113,6 +114,7 @@ impl StepDesc {
                         std::slice::from_raw_parts(columns.as_ptr().cast::<u32>(), columns.len());
                     Step::DynamicFilter { filter, key_columns }
                 }
+                4 => Step::FilterCount { state: live_mut(self.state, "state")?, share },
                 kind => return Err(KernelError::invalid(format!("no step {kind}"))),
             })
         }

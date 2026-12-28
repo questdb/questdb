@@ -28,19 +28,39 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::boundary::assert_layout;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{CellError, CellErrors};
-use crate::kernel::expr::input::{layout, ColumnDesc};
+use crate::kernel::expr::input::{
+    enter_active_mask, enter_index_cache, layout, ActiveMask, ColumnDesc,
+};
 use crate::kernel::expr::output::{HeldOutput, OutputBuffer, Values};
+use crate::kernel::expr::rows::MAX_MASK_WORDS;
 use crate::kernel::expr::state::{Options, State};
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::vector::OwnedVector;
 use crate::kernel::expr::view::View;
-use crate::kernel::lists::{renew_room, renew_swapped, room_for, Excess, Renew};
+use crate::kernel::lists::{renew_room, renew_swapped, Excess, Renew};
 use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::columns::{gather, FailedCells};
 use crate::kernel::row_store::layout::RowLayout;
 use crate::kernel::row_store::texts::HeldTexts;
-use std::mem::size_of;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
+use std::mem::{size_of, MaybeUninit};
 use std::sync::Arc;
+
+/// 64-row filter bitmask metadata attached to a [`RowBatch`] produced by a single-pass pipeline
+/// filter step (`expr.md` #1 and #2).
+#[derive(Copy, Clone)]
+pub struct FilterMask {
+    /// Address of the batch's primary selection index (`list.rows.as_ptr() as u64`).
+    pub index_ptr: u64,
+    /// Physical row index corresponding to bit 0 of `words[0]`.
+    pub base_row: u32,
+    /// Number of input rows tested (`<= BATCH_ROWS`).
+    pub total_rows: usize,
+    /// Number of rows kept (`== batch.rows()`).
+    pub kept_rows: usize,
+    /// 64-row bitmask words (bit `r` set iff row `r` in `0..total_rows` passed).
+    pub words: [u64; MAX_MASK_WORDS],
+}
 
 /// The rows that [`RowBatch::gather`] takes through all columns at once when they lie far
 /// apart: their lines fit in the first-level cache.
@@ -121,6 +141,8 @@ pub struct RowBatch {
     /// The bytes that the batch keeps as it is cleared, once it ended.
     own_bytes: usize,
     failure: CellErrors,
+    /// Optional 64-row filter bitmask captured alongside the primary selection list.
+    filter_mask: Option<FilterMask>,
 }
 
 /// How the rows of a batch map onto a column, see [`ColumnDesc`]: the index, the start and
@@ -322,6 +344,7 @@ impl RowBatch {
             arena_bytes: 0,
             own_bytes: 0,
             failure: CellErrors::new(allocator.clone()),
+            filter_mask: None,
         }
     }
 
@@ -395,6 +418,27 @@ impl RowBatch {
         self.values.clear_shared();
         (self.text_bytes, self.arena_bytes) = (0, 0);
         self.failure.clear();
+        self.filter_mask = None;
+    }
+
+    /// Attaches a 64-row filter bitmask captured alongside this batch's selection index.
+    pub fn set_filter_mask(&mut self, mask: FilterMask) {
+        self.filter_mask = Some(mask);
+    }
+
+    /// Returns the attached 64-row filter bitmask, if any.
+    pub fn filter_mask(&self) -> Option<&FilterMask> {
+        self.filter_mask.as_ref()
+    }
+
+    /// Returns the address of the primary selection row list, or 0 when empty.
+    pub fn rows_ptr(&self) -> u64 {
+        // SAFETY: `self.rows` is valid while `self` is borrowed.
+        if unsafe { (&*self.rows).is_empty() } {
+            0
+        } else {
+            self.rows as *const u32 as u64
+        }
     }
 
     /// Ends the batch, which has `rows` rows. `failure` is the error that ended the input
@@ -577,7 +621,38 @@ impl RowBatch {
         options: Options,
         columns: &[i32],
     ) -> KernelResult<(usize, Option<&CellError>)> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.evaluate_with_mask(state, input, rows, options, columns, None) }
+    }
+
+    /// As [`RowBatch::evaluate`], optionally activating a 64-row filter bitmask so fixed-width
+    /// column reads use SIMD mask compression instead of scalar gather.
+    ///
+    /// # Safety
+    /// As for [`RowBatch::evaluate`].
+    pub unsafe fn evaluate_with_mask(
+        &mut self,
+        state: &mut State,
+        input: &[ColumnDesc],
+        rows: usize,
+        options: Options,
+        columns: &[i32],
+        active_mask: Option<&FilterMask>,
+    ) -> KernelResult<(usize, Option<&CellError>)> {
         self.has_values = true;
+        let _index_cache = enter_index_cache();
+        let _mask_guard = active_mask.map(|mask| {
+            // SAFETY: `mask.words` stays alive for the duration of this call.
+            unsafe {
+                enter_active_mask(ActiveMask {
+                    index_ptr: mask.index_ptr,
+                    base_row: mask.base_row,
+                    total_rows: mask.total_rows,
+                    kept_rows: mask.kept_rows,
+                    words: mask.words.as_ptr(),
+                })
+            }
+        });
         // SAFETY: forwarded to the caller.
         let done = unsafe { state.evaluate_into(&mut self.values, input, rows, options) }?;
         for &column in columns {
@@ -594,6 +669,70 @@ impl RowBatch {
             self.add(column)?;
         }
         Ok((done, self.values.failure()))
+    }
+
+    /// Evaluates an infallible fixed-output projection densely on the pre-filter `dense_input`
+    /// columns (borrowing them via `input::lend` with zero gathers), compacts each owned output
+    /// buffer in-place using the 64-row filter `mask`, and passes through input columns from
+    /// `filtered_input`. Returns `Ok(true)` on success or `Ok(false)` if any output could not be
+    /// compacted in-place (caller falls back to [`Self::evaluate_with_mask`]).
+    ///
+    /// # Safety
+    /// `dense_input` must describe valid memory for `mask.total_rows` rows matching `filtered_input`
+    /// filtered by `mask`, and as for [`State::evaluate_into`].
+    pub unsafe fn evaluate_dense_masked(
+        &mut self,
+        state: &mut State,
+        dense_input: &[ColumnDesc],
+        filtered_input: &[ColumnDesc],
+        mask: &FilterMask,
+        options: Options,
+        columns: &[i32],
+    ) -> KernelResult<bool> {
+        self.has_values = true;
+        let _index_cache = enter_index_cache();
+        // SAFETY: forwarded to the caller.
+        let done = unsafe {
+            state.evaluate_into(&mut self.values, dense_input, mask.total_rows, options)
+        }?;
+        if done != mask.total_rows || self.values.failure().is_some() {
+            return Ok(false);
+        }
+        let tier = Tier::detect();
+        let root_count = self.values.outputs().len();
+        for root in 0..root_count {
+            let Some(ty) = state.root_type(root) else {
+                return Ok(false);
+            };
+            let Some(width) = ty.vector_width() else {
+                return Ok(false);
+            };
+            if !self.values.compact_fixed_in_place(
+                root,
+                width,
+                &mask.words,
+                mask.total_rows,
+                mask.kept_rows,
+                tier,
+            ) {
+                return Ok(false);
+            }
+        }
+        for &column in columns {
+            let col = if column < 0 {
+                let root = !column as usize;
+                self.values
+                    .outputs()
+                    .get(root)
+                    .zip(state.root_type(root))
+                    .map(|(output, ty)| output.column(ty))
+            } else {
+                filtered_input.get(column as usize).copied()
+            };
+            let col = col.ok_or_else(|| KernelError::invalid("no such column"))?;
+            self.add(col)?;
+        }
+        Ok(true)
     }
 
     /// Keeps `batch`, at whose memory columns of this one point, until this one is cleared.
@@ -699,12 +838,25 @@ impl RowBatch {
             return Ok(std::ptr::null());
         }
         let first = self.rows_from;
-        let list = room_for(rows_len, &mut self.add_list(mapping)?.rows)?;
-        // SAFETY: `rows_ptr` points to `rows_len` readable `u32` elements disjoint from `list`.
+        let target_vec = &mut self.add_list(mapping)?.rows;
+        target_vec.clear();
+        target_vec.reserve(rows_len)?;
+        // SAFETY: `target_vec` is empty with capacity >= `rows_len`, and `compose_from_uninit`
+        // initializes every slot before `set_len(rows_len)`.
+        let spare = unsafe {
+            std::slice::from_raw_parts_mut(
+                target_vec.as_mut_ptr().cast::<MaybeUninit<u32>>(),
+                rows_len,
+            )
+        };
+        // SAFETY: `rows_ptr` points to `rows_len` readable `u32` elements disjoint from `spare`.
         let rows = unsafe { std::slice::from_raw_parts(rows_ptr, rows_len) };
-        // SAFETY: forwarded to the caller.
-        unsafe { compose_from(mapping, first, rows, list) };
-        Ok(list.as_ptr())
+        // SAFETY: forwarded to the caller; `compose_from_uninit` initializes every slot in `spare`.
+        unsafe {
+            compose_from_uninit(mapping, first, rows, spare, Tier::detect());
+            target_vec.set_len(rows_len);
+        }
+        Ok(target_vec.as_ptr())
     }
 
     /// The memory of `count` more columns, and the place of the first in the batch.
@@ -959,29 +1111,71 @@ fn all_true() -> ColumnDesc {
 /// # Safety
 /// The index of `mapping`, unless it is 0, holds an int for each of `rows`.
 pub unsafe fn compose(mapping: Mapping, rows: &[u32], target: &mut [u32]) {
+    let len = rows.len().min(target.len());
+    // SAFETY: `u32` and `MaybeUninit<u32>` have identical layout; forwarded to the caller.
+    let uninit = unsafe {
+        std::slice::from_raw_parts_mut(target.as_mut_ptr().cast::<MaybeUninit<u32>>(), len)
+    };
     // SAFETY: forwarded to the caller.
-    unsafe { compose_from(mapping, 0, rows, target) }
+    unsafe { compose_from_uninit(mapping, 0, &rows[..len], uninit, Tier::detect()) };
 }
 
-/// As [`compose`], of rows whose numbers count from `first`.
+/// As [`compose`], writing directly into uninitialized `target` slots without prior zeroing,
+/// dispatched to the active SIMD tier (`expr.md` #2).
 ///
 /// # Safety
-/// The index of `mapping`, unless it is 0, holds an int for each of `rows`.
+/// The index of `mapping`, unless it is 0, holds an int for each of `rows`. `rows.len() == target.len()`.
 #[inline]
-unsafe fn compose_from(mapping: Mapping, first: u32, rows: &[u32], target: &mut [u32]) {
-    let (index, start, step) = mapping;
-    if index == 0 {
-        let start = start.wrapping_sub(step.wrapping_mul(first as i32));
-        for (target, &row) in target.iter_mut().zip(rows) {
-            *target = start.wrapping_add(step.wrapping_mul(row as i32)) as u32;
+unsafe fn compose_from_uninit(
+    mapping: Mapping,
+    first: u32,
+    rows: &[u32],
+    target: &mut [MaybeUninit<u32>],
+    tier: Tier,
+) {
+    struct ComposeTask<'a> {
+        mapping: Mapping,
+        first: u32,
+        rows: &'a [u32],
+        target: &'a mut [MaybeUninit<u32>],
+    }
+
+    impl SimdTask for ComposeTask<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _: S) {
+            let Self { mapping: (index, start, step), first, rows, target } = self;
+            if index == 0 {
+                if step == 1 {
+                    let delta = start.wrapping_sub(first as i32) as u32;
+                    for (dst, &row) in target.iter_mut().zip(rows) {
+                        dst.write(row.wrapping_add(delta));
+                    }
+                    return;
+                }
+                if step == -1 {
+                    let base = start.wrapping_add(first as i32) as u32;
+                    for (dst, &row) in target.iter_mut().zip(rows) {
+                        dst.write(base.wrapping_sub(row));
+                    }
+                    return;
+                }
+                let base = start.wrapping_sub(step.wrapping_mul(first as i32));
+                for (dst, &row) in target.iter_mut().zip(rows) {
+                    dst.write(base.wrapping_add(step.wrapping_mul(row as i32)) as u32);
+                }
+                return;
+            }
+            let index = (index as *const u32).wrapping_sub(first as usize);
+            for (dst, &row) in target.iter_mut().zip(rows) {
+                // SAFETY: forwarded to the caller.
+                dst.write(unsafe { index.wrapping_add(row as usize).read_unaligned() });
+            }
         }
-        return;
     }
-    let index = (index as *const u32).wrapping_sub(first as usize);
-    for (target, &row) in target.iter_mut().zip(rows) {
-        // SAFETY: forwarded to the caller.
-        *target = unsafe { index.wrapping_add(row as usize).read_unaligned() };
-    }
+
+    dispatch(tier, ComposeTask { mapping, first, rows, target });
 }
 
 #[cfg(test)]
@@ -1062,6 +1256,45 @@ mod tests {
             );
             assert_ne!(index(1), index(8), "each side has its own");
             assert_eq!(index(2), 0, "a constant column needs none");
+        }
+    }
+
+    #[test]
+    fn wave4a_compose_from_uninit_all_mappings_and_tiers() {
+        use crate::kernel::simd::Isa;
+        let idx_table: Vec<u32> = (0..128).map(|i| (i * 13 + 5) % 97).collect();
+        let rows: Vec<u32> = (0..67).map(|i| (i + 10) as u32).collect();
+        let mappings: [(Mapping, u32); 4] = [
+            ((0, 20, 1), 10),
+            ((0, 100, -1), 10),
+            ((0, 7, 3), 10),
+            ((idx_table.as_ptr() as u64, 0, 0), 10),
+        ];
+        for &isa in Isa::ALL {
+            if !isa.is_supported() {
+                continue;
+            }
+            let tier = Tier::new(isa).unwrap();
+            for &(mapping, first) in &mappings {
+                let mut uninit = vec![MaybeUninit::<u32>::uninit(); rows.len()];
+                unsafe { compose_from_uninit(mapping, first, &rows, &mut uninit, tier) };
+                let out: Vec<u32> = uninit
+                    .into_iter()
+                    .map(|v| unsafe { v.assume_init() })
+                    .collect();
+                let expected: Vec<u32> = rows
+                    .iter()
+                    .map(|&r| {
+                        let local = (r - first) as usize;
+                        if mapping.0 == 0 {
+                            (mapping.1 + mapping.2 * local as i32) as u32
+                        } else {
+                            idx_table[local]
+                        }
+                    })
+                    .collect();
+                assert_eq!(out, expected, "isa={isa:?} mapping={mapping:?}");
+            }
         }
     }
 

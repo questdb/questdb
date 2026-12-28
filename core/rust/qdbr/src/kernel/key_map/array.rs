@@ -35,11 +35,15 @@ use std::hint::select_unpredictable;
 
 /// The entries of the first array.
 const MIN_LEN: u64 = 1 << 6;
-/// The most entries: 4 MiB, of which a kernel touches the pages of its keys alone.
-const MAX_LEN: u64 = 1 << 20;
-/// An array takes at most this part of the memory limit of the query, which counts the
-/// pages without keys too.
-const LIMIT_SHARE: usize = 64;
+/// The fast-start ceiling (4 MiB) where the per-row budget alone justifies an array.
+const BASE_MAX_LEN: u64 = 1 << 20;
+/// Hard safety ceiling (16M entries = 64 MiB) so an adversarial wide range cannot exhaust memory.
+const ABS_MAX_LEN: u64 = 1 << 24;
+/// An array up to [`BASE_MAX_LEN`] takes at most this part of the query memory limit.
+const BASE_LIMIT_SHARE: usize = 64;
+/// Larger dense arrays (when cheaper in bytes than hash lines for the present keys) take at most
+/// this share of the query memory limit across all drivers.
+const DENSE_LIMIT_SHARE: usize = 16;
 /// The entries that a row which looks for its key pays for. Each takes about 0.2 ns: to clear it, to
 /// copy it when the array grows and to give its page back. In an array a row takes about 2 ns less
 /// than in lines when its key is known, and 9 ns less when it is new.
@@ -84,14 +88,17 @@ impl Array {
     }
 
     /// Makes the integers of the array those of `range` and, unless it `is_empty`, those
-    /// it has, when enough of `rows`, all that looked for a key yet, share its cost. Otherwise
-    /// returns the number of rows that would be enough, or [`usize::MAX`] when the integers lie too
-    /// far apart for any.
+    /// it has, when enough of `rows`, all that looked for a key yet, share its cost and (above
+    /// [`BASE_MAX_LEN`]) the array costs no more bytes than hash lines for `present_keys`.
+    /// Otherwise returns the number of rows that would be enough, or [`usize::MAX`] when the
+    /// integers lie too far apart for any.
     pub fn cover(
         &mut self,
         range: KeyRange,
         is_empty: bool,
+        present_keys: usize,
         rows: usize,
+        form: KeyForm,
         allocator: &QdbAllocator,
     ) -> KernelResult<Option<usize>> {
         if range.is_empty() || self.holds(range) {
@@ -112,7 +119,8 @@ impl Array {
             range
         };
         let distance = all.distance();
-        if distance >= max_len(self.count, allocator) {
+        let cap = max_len(self.count, allocator);
+        if distance >= cap {
             return Ok(Some(usize::MAX));
         }
         if is_empty && distance < self.len {
@@ -123,6 +131,27 @@ impl Array {
         let len = (distance + 1).next_power_of_two().max(MIN_LEN);
         if len > MIN_LEN && len > rows as u64 * ROW_LEN {
             return Ok(Some((len / ROW_LEN) as usize));
+        }
+        let base_cap = base_max_len(self.count, allocator);
+        if len > base_cap {
+            // Above the base query-limit share (up to 4 MiB), require the array to cost no more
+            // memory than hash lines for the present keys and to stay within the dense share.
+            let dense_cap = dense_max_len(self.count, allocator);
+            if len > dense_cap {
+                return Ok(Some(usize::MAX));
+            }
+            let array_bytes = (len as usize).saturating_mul(size_of::<u32>());
+            if array_bytes > lines_bytes_for(form, present_keys) {
+                let needed = needed_keys_for_array(form, len).max((len / ROW_LEN) as usize);
+                // If enough rows already passed without filling the range densely, back off
+                // exponentially so sparse adversarial ranges stay in hash lines with O(log N) checks.
+                let retry = if rows >= needed {
+                    rows.max(1).saturating_mul(2)
+                } else {
+                    needed
+                };
+                return Ok(Some(retry));
+            }
         }
         // the free entries go to the side on which the range grew
         let first = if has_integers && range.min < self.first {
@@ -263,12 +292,70 @@ fn first_of(min: i64, len: u64) -> i64 {
     min.min(i64::MAX - (len as i64 - 1))
 }
 
+/// The bytes hash lines allocate for `keys` keys of `form` (~16-32 B/key for 32-bit words,
+/// ~21-42 B/key for 64-bit words).
+pub(super) fn lines_bytes_for(form: KeyForm, keys: usize) -> usize {
+    if keys == 0 {
+        return 0;
+    }
+    let per_line = if form == KeyForm::Word32 {
+        4usize
+    } else {
+        3usize
+    };
+    let lines = keys.div_ceil(per_line).next_power_of_two();
+    lines.saturating_mul(64)
+}
+
+/// The fewest distinct keys whose hash lines take at least `4 * len` bytes.
+fn needed_keys_for_array(form: KeyForm, len: u64) -> usize {
+    let per_line = if form == KeyForm::Word32 {
+        4usize
+    } else {
+        3usize
+    };
+    let lines = ((len as usize).saturating_mul(size_of::<u32>())).div_ceil(64);
+    (lines / 2).saturating_mul(per_line).saturating_add(1)
+}
+
+/// Whether a dense integer range of `distance` fits an array whose memory is at most that of
+/// hash lines for `estimated_keys` within the query memory limit of `count` arrays.
+pub(super) fn fits_dense(
+    distance: u64,
+    estimated_keys: usize,
+    form: KeyForm,
+    count: usize,
+    allocator: &QdbAllocator,
+) -> bool {
+    let cap = max_len(count, allocator);
+    if distance >= cap {
+        return false;
+    }
+    let len = (distance + 1).next_power_of_two().max(MIN_LEN);
+    let base_cap = base_max_len(count, allocator);
+    if len <= base_cap {
+        return true;
+    }
+    len <= dense_max_len(count, allocator)
+        && (len as usize).saturating_mul(size_of::<u32>()) <= lines_bytes_for(form, estimated_keys)
+}
+
+fn base_max_len(count: usize, allocator: &QdbAllocator) -> u64 {
+    let share = |limit| (limit / BASE_LIMIT_SHARE / count.max(1) / size_of::<u32>()) as u64;
+    let len = allocator.query_limit().map_or(BASE_MAX_LEN, share);
+    1u64 << len.clamp(MIN_LEN, BASE_MAX_LEN).ilog2()
+}
+
+fn dense_max_len(count: usize, allocator: &QdbAllocator) -> u64 {
+    let share = |limit| (limit / DENSE_LIMIT_SHARE / count.max(1) / size_of::<u32>()) as u64;
+    let len = allocator.query_limit().map_or(ABS_MAX_LEN, share);
+    1u64 << len.clamp(MIN_LEN, ABS_MAX_LEN).ilog2()
+}
+
 /// The most entries of each of `count` arrays in the query of `allocator`, a power of 2 so
 /// `cover` never allocates beyond the shared part of the limit.
 fn max_len(count: usize, allocator: &QdbAllocator) -> u64 {
-    let share = |limit| (limit / LIMIT_SHARE / count.max(1) / size_of::<u32>()) as u64;
-    let len = allocator.query_limit().map_or(MAX_LEN, share);
-    1u64 << len.clamp(MIN_LEN, MAX_LEN).ilog2()
+    base_max_len(count, allocator).max(dense_max_len(count, allocator))
 }
 
 /// `len` entries and the two after them, all 0.

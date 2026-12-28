@@ -410,6 +410,8 @@ pub struct KeyMap {
     rows: usize,
     /// The number of them from which on the keys try to move from lines to an array.
     array_from: usize,
+    /// The integer key range observed so far when `sentinel.is_some()`.
+    observed_range: KeyRange,
     /// The number of keys from which on a search asks for the memory of those it compares.
     far_keys: usize,
     /// The rows of the last batch that brought a new key, ascending.
@@ -428,6 +430,7 @@ impl Renew for KeyMap {
         self.kind = IndexKind::of(self.form, &self.layout);
         self.is_filling = false;
         (self.rows, self.array_from) = (0, usize::MAX);
+        self.observed_range = KeyRange::EMPTY;
         match (&mut self.index, self.sentinel) {
             (Index::Array(array), _) => array.renew(excess),
             // the next keys may lie closer
@@ -493,6 +496,7 @@ impl KeyMap {
             array_count: 1,
             rows: 0,
             array_from: usize::MAX,
+            observed_range: KeyRange::EMPTY,
             far_keys,
             added: AcVec::new_in(allocator.clone()),
             few: FewKeys::new(allocator),
@@ -905,6 +909,37 @@ impl KeyMap {
         }
     }
 
+    /// Whether the map currently uses an integer array index.
+    pub fn is_array(&self) -> bool {
+        matches!(self.index, Index::Array(_))
+    }
+
+    /// Whether the map uses an integer array or has observed an integer range that will switch to
+    /// an array once `estimated_keys` keys are present.
+    pub fn is_array_candidate(&self, estimated_keys: usize) -> bool {
+        if self.is_array() {
+            return true;
+        }
+        if self.sentinel.is_none() || self.array_from == usize::MAX {
+            return false;
+        }
+        !self.observed_range.is_empty()
+            && array::fits_dense(
+                self.observed_range.distance(),
+                estimated_keys.max(self.keys.len()),
+                self.form,
+                self.array_count,
+                self.added.allocator(),
+            )
+    }
+
+    /// The keys by number, and their texts, leaving an empty map whose index stays allocated.
+    pub fn take_with_texts(&mut self) -> KernelResult<(RowArray, Arena)> {
+        let texts = std::mem::replace(&mut self.texts, Arena::new(self.added.allocator().clone()));
+        let keys = self.take()?;
+        Ok((keys, texts))
+    }
+
     /// Hands over the keys by number, whose texts are not the map's, as with
     /// [`StoredKeys`](crate::kernel::key_columns::StoredKeys), putting `replacement` in their
     /// place. The map is empty then, and keeps the memory of its index.
@@ -976,6 +1011,7 @@ impl KeyMap {
         self.keys.clear();
         self.added.clear();
         self.few.forget();
+        self.observed_range = KeyRange::EMPTY;
     }
 
     fn check(&self, batch: &KeyWords, numbers: &[u32]) -> KernelResult<()> {
@@ -1020,8 +1056,16 @@ impl KeyMap {
         };
         let mut array = self.new_array(sentinel);
         let range = array.range_of(self.form, &self.keys);
+        self.observed_range = self.observed_range.merge(range);
         // with rows for an array twice as long, so that the next keys do not send these back
-        match array.cover(range, true, self.rows / 2, self.added.allocator()) {
+        match array.cover(
+            range,
+            true,
+            self.keys.len(),
+            self.rows / 2,
+            self.form,
+            self.added.allocator(),
+        ) {
             Ok(None) => {
                 array.put_all(self.form, &self.keys);
                 self.index = Index::Array(array);
@@ -1058,8 +1102,17 @@ impl KeyMap {
             range: &mut range,
         };
         dispatch(self.tier, fold);
+        self.observed_range = self.observed_range.merge(range);
         let is_empty = self.keys.is_empty();
-        let Some(rows) = array.cover(range, is_empty, self.rows, allocator)? else {
+        let Some(rows) = array.cover(
+            range,
+            is_empty,
+            self.keys.len(),
+            self.rows,
+            self.form,
+            allocator,
+        )?
+        else {
             return Ok(Reach::InsideOrNull);
         };
         // more than twice as many as yet, so all tries together cost less than the rows

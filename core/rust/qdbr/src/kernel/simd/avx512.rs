@@ -32,7 +32,9 @@
 //! go through pointers to arrays at least as large as the access, as each
 //! block states.
 
-use super::{booleans, number_beside, KeyRange, Simd, SimdTask, Words, CHUNK};
+use super::{
+    booleans, is_non_decreasing_i64_scalar, number_beside, KeyRange, Simd, SimdTask, Words, CHUNK,
+};
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::asm;
 use std::arch::x86_64::*;
@@ -480,6 +482,223 @@ impl Simd for Avx512 {
             _mm256_storeu_si256(out as *mut __m256i, compressed);
         }
         kept.count_ones() as usize
+    }
+
+    #[inline(always)]
+    fn max_u32(self, values: &[u32]) -> u32 {
+        // SAFETY: `Avx512` proves AVX-512F; loads stay within `values`.
+        unsafe {
+            let mut ptr = values.as_ptr();
+            let mut rem = values.len();
+            let mut m0 = _mm512_setzero_si512();
+            let mut m1 = _mm512_setzero_si512();
+            while rem >= 32 {
+                m0 = _mm512_max_epu32(m0, _mm512_loadu_si512(ptr as *const __m512i));
+                m1 = _mm512_max_epu32(m1, _mm512_loadu_si512(ptr.add(16) as *const __m512i));
+                ptr = ptr.add(32);
+                rem -= 32;
+            }
+            let mut m = _mm512_max_epu32(m0, m1);
+            if rem >= 16 {
+                m = _mm512_max_epu32(m, _mm512_loadu_si512(ptr as *const __m512i));
+                ptr = ptr.add(16);
+                rem -= 16;
+            }
+            let mut max = _mm512_reduce_max_epu32(m);
+            for i in 0..rem {
+                max = max.max(*ptr.add(i));
+            }
+            max
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u8_64(self, src: *const u8, mask: u64, dst: *mut u8) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable bytes at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src, dst, 64) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 4 chunks of 16 bytes; before chunk `i`, `written <= i * 16 <= 48`.
+        // Uses AVX-512F only (`vpmovzxbd`, `vpcompressd`, `vpmovdb`), no VBMI2 needed.
+        unsafe {
+            let mut m = mask;
+            for i in 0..4 {
+                let k16 = m as u16;
+                m >>= 16;
+                let v128 = _mm_loadu_si128(src.add(i * 16) as *const __m128i);
+                let v32 = _mm512_cvtepu8_epi32(v128);
+                let c32 = _mm512_maskz_compress_epi32(k16, v32);
+                let c8 = _mm512_cvtepi32_epi8(c32);
+                _mm_storeu_si128(dst.add(written) as *mut __m128i, c8);
+                written += k16.count_ones() as usize;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u16_64(self, src: *const u16, mask: u64, dst: *mut u16) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable elements at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), 64 * 2) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 4 chunks of 16 `u16`s; before chunk `i`, `written <= i * 16 <= 48`.
+        // Uses AVX-512F only (`vpmovzxwd`, `vpcompressd`, `vpmovdw`), no VBMI2 needed.
+        unsafe {
+            let mut m = mask;
+            for i in 0..4 {
+                let k16 = m as u16;
+                m >>= 16;
+                let v256 = _mm256_loadu_si256(src.add(i * 16) as *const __m256i);
+                let v32 = _mm512_cvtepu16_epi32(v256);
+                let c32 = _mm512_maskz_compress_epi32(k16, v32);
+                let c16 = _mm512_cvtepi32_epi16(c32);
+                _mm256_storeu_si256(dst.add(written) as *mut __m256i, c16);
+                written += k16.count_ones() as usize;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u32_64(self, src: *const u32, mask: u64, dst: *mut u32) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable elements at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), 64 * 4) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 4 chunks of 16 `u32`s; before chunk `i`, `written <= i * 16 <= 48`.
+        unsafe {
+            let mut m = mask;
+            for i in 0..4 {
+                let k16 = m as u16;
+                m >>= 16;
+                let v = _mm512_loadu_si512(src.add(i * 16) as *const __m512i);
+                let c = _mm512_maskz_compress_epi32(k16, v);
+                _mm512_storeu_si512(dst.add(written) as *mut __m512i, c);
+                written += k16.count_ones() as usize;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u64_64(self, src: *const u64, mask: u64, dst: *mut u64) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable elements at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), 64 * 8) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 8 chunks of 8 `u64`s; before chunk `i`, `written <= i * 8 <= 56`.
+        unsafe {
+            let mut m = mask;
+            for i in 0..8 {
+                let k8 = m as u8;
+                m >>= 8;
+                let v = _mm512_loadu_si512(src.add(i * 8) as *const __m512i);
+                let c = _mm512_maskz_compress_epi64(k8, v);
+                _mm512_storeu_si512(dst.add(written) as *mut __m512i, c);
+                written += k8.count_ones() as usize;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    fn is_non_decreasing_i64(
+        self,
+        values: &[i64],
+        sentinel: i64,
+        prev: &mut Option<i64>,
+        has_seen_sentinel: &mut bool,
+    ) -> bool {
+        if values.is_empty() {
+            return true;
+        }
+        // SAFETY: `Avx512` proves AVX-512F; loads stay within `values`.
+        unsafe {
+            let sent_v = _mm512_set1_epi64(sentinel);
+            if *has_seen_sentinel {
+                let mut i = 0;
+                while i + 8 <= values.len() {
+                    let v = _mm512_loadu_si512(values.as_ptr().add(i) as *const __m512i);
+                    if _mm512_cmpeq_epi64_mask(v, sent_v) != 0xFF {
+                        return false;
+                    }
+                    i += 8;
+                }
+                return is_non_decreasing_i64_scalar(
+                    &values[i..],
+                    sentinel,
+                    prev,
+                    has_seen_sentinel,
+                );
+            }
+            if !is_non_decreasing_i64_scalar(&values[..1], sentinel, prev, has_seen_sentinel) {
+                return false;
+            }
+            if *has_seen_sentinel {
+                return self.is_non_decreasing_i64(&values[1..], sentinel, prev, has_seen_sentinel);
+            }
+            let mut i = 1usize;
+            while i + 8 <= values.len() {
+                let cur = _mm512_loadu_si512(values.as_ptr().add(i) as *const __m512i);
+                if _mm512_cmpeq_epi64_mask(cur, sent_v) != 0 {
+                    *prev = Some(values[i - 1]);
+                    if !is_non_decreasing_i64_scalar(
+                        &values[i..i + 8],
+                        sentinel,
+                        prev,
+                        has_seen_sentinel,
+                    ) {
+                        return false;
+                    }
+                    i += 8;
+                    if *has_seen_sentinel {
+                        return self.is_non_decreasing_i64(
+                            &values[i..],
+                            sentinel,
+                            prev,
+                            has_seen_sentinel,
+                        );
+                    }
+                    continue;
+                }
+                let prev_v = _mm512_loadu_si512(values.as_ptr().add(i - 1) as *const __m512i);
+                if _mm512_cmplt_epi64_mask(cur, prev_v) != 0 {
+                    return false;
+                }
+                i += 8;
+            }
+            *prev = Some(values[i - 1]);
+            is_non_decreasing_i64_scalar(&values[i..], sentinel, prev, has_seen_sentinel)
+        }
     }
 }
 

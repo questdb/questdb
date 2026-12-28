@@ -108,7 +108,7 @@ final class HashGroupsInput extends ResultInput implements RowRetention {
 
     @Override
     public void openResult(BatchOpen opened) throws SqlException {
-        groups.open(opened, segment.getActiveDriverCount(), segment.retainsNativePages());
+        groups.open(opened, segment.getActiveDriverCount(), segment.retainsNativePages(), segment.rowBound());
     }
 
     @Override

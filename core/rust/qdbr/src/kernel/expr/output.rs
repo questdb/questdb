@@ -70,6 +70,7 @@ use crate::kernel::expr::vector::Vector;
 use crate::kernel::expr::view::{copy_bytes, View};
 use crate::kernel::held::shared;
 use crate::kernel::lists::{renew_room, Excess, Renew};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, WORD};
 use alloc_checked::claim::Claim;
 use std::mem::size_of;
 use std::slice;
@@ -648,6 +649,224 @@ impl Values {
         }
         Ok(None)
     }
+
+    /// Compacts a fixed-width owned output buffer of `root` in-place using 64-row filter bitmask
+    /// `words` (`total_rows` -> `kept_rows`). Returns `false` if the output is borrowed or not
+    /// eligible for in-place compaction (caller must fall back to indexed evaluation).
+    pub(crate) fn compact_fixed_in_place(
+        &mut self,
+        root: usize,
+        width: usize,
+        words: &[u64],
+        total_rows: usize,
+        kept_rows: usize,
+        tier: Tier,
+    ) -> bool {
+        let (Some(buffer), Some(output)) = (self.buffers.get_mut(root), self.outputs.get_mut(root))
+        else {
+            return false;
+        };
+        if output.error_count != 0 {
+            return false;
+        }
+        let elem_width = if output.layout == layout::COMPACT {
+            size_of::<i64>()
+        } else {
+            width
+        };
+        let Some(compact_width) = CompactWidth::of(elem_width) else {
+            return false;
+        };
+        if words.len() < total_rows.div_ceil(WORD) {
+            return false;
+        }
+        // A scalar output (1 value for all rows) needs no compaction; a 1-row non-scalar batch
+        // still compacts cleanly if `kept_rows == 0`.
+        if output.rows == 1 {
+            if total_rows == 1 && kept_rows == 0 {
+                output.rows = 0;
+                output.data_size = 0;
+                self.desc.written = self.desc.written.saturating_sub(elem_width as u64);
+            }
+            return true;
+        }
+        if output.rows as usize != total_rows
+            || !matches!(output.layout, layout::FIXED | layout::COMPACT)
+        {
+            return false;
+        }
+        // Only compact buffers strictly owned by this `OutputBuffer` (never borrowed input memory).
+        let buf_ptr = buffer.data.as_mut_ptr() as *mut u8;
+        if output.data != buf_ptr as u64 {
+            return false;
+        }
+        let buf_bytes = buffer.data.len() * size_of::<u64>();
+        let needed_bytes = total_rows.saturating_mul(elem_width);
+        if buf_bytes < needed_bytes || output.data_size < needed_bytes as u64 {
+            return false;
+        }
+        // SAFETY: `buf_ptr` points to owned writable memory of at least `total_rows * elem_width`
+        // bytes, `kept_rows <= total_rows`, and `words` covers `total_rows.div_ceil(WORD)` words.
+        let compacted =
+            unsafe { compact_bytes_in_place(buf_ptr, compact_width, words, total_rows, tier) };
+        debug_assert_eq!(compacted, kept_rows);
+        output.rows = compacted as i32;
+        output.data_size = (compacted * elem_width) as u64;
+        let dropped_bytes = total_rows
+            .saturating_sub(compacted)
+            .saturating_mul(elem_width) as u64;
+        self.desc.written = self.desc.written.saturating_sub(dropped_bytes);
+        true
+    }
+}
+
+/// Supported element byte widths for [`compact_bytes_in_place`].
+#[derive(Copy, Clone)]
+enum CompactWidth {
+    W1,
+    W2,
+    W4,
+    W8,
+    W16,
+    W32,
+}
+
+impl CompactWidth {
+    fn of(width: usize) -> Option<Self> {
+        match width {
+            1 => Some(Self::W1),
+            2 => Some(Self::W2),
+            4 => Some(Self::W4),
+            8 => Some(Self::W8),
+            16 => Some(Self::W16),
+            32 => Some(Self::W32),
+            _ => None,
+        }
+    }
+}
+
+/// Compacts `total_rows` fixed-width elements of `width` bytes in-place at `ptr` according to
+/// 64-row bitmask `words`, returning the number of kept elements.
+///
+/// # Safety
+/// `ptr` must point to at least `total_rows * width` writable bytes, and `words` must hold at
+/// least `total_rows.div_ceil(WORD)` bitmask words.
+unsafe fn compact_bytes_in_place(
+    ptr: *mut u8,
+    width: CompactWidth,
+    words: &[u64],
+    total_rows: usize,
+    tier: Tier,
+) -> usize {
+    struct CompactTask {
+        ptr: *mut u8,
+        width: CompactWidth,
+        words_ptr: *const u64,
+        total_rows: usize,
+    }
+
+    impl SimdTask for CompactTask {
+        type Output = usize;
+
+        #[inline(always)]
+        fn run<S: Simd>(self, simd: S) -> usize {
+            let Self { ptr, width, words_ptr, total_rows } = self;
+            let full_blocks = total_rows / WORD;
+            let rem = total_rows % WORD;
+            let mut written = 0usize;
+            // SAFETY: caller guarantees `total_rows * width` writable bytes at `ptr` and
+            // `total_rows.div_ceil(WORD)` readable words at `words_ptr`. For every full block
+            // `b`, `written <= b * 64`, so `dst <= src`, and `src + 64 <= total_rows`.
+            unsafe {
+                macro_rules! run_simd {
+                    ($ty:ty, $method:ident) => {{
+                        let base = ptr as *mut $ty;
+                        for b in 0..full_blocks {
+                            let mask = *words_ptr.add(b);
+                            if mask == 0 {
+                                continue;
+                            }
+                            let src = base.add(b * WORD);
+                            let dst = base.add(written);
+                            if mask == u64::MAX && dst == src {
+                                written += WORD;
+                                continue;
+                            }
+                            written += simd.$method(src, mask, dst);
+                        }
+                        if rem > 0 {
+                            let mask = *words_ptr.add(full_blocks) & ((1u64 << rem) - 1);
+                            if mask != 0 {
+                                let src = base.add(full_blocks * WORD);
+                                let mut bits = mask;
+                                while bits != 0 {
+                                    let lane = bits.trailing_zeros() as usize;
+                                    let val = src.add(lane).read_unaligned();
+                                    base.add(written).write_unaligned(val);
+                                    written += 1;
+                                    bits &= bits - 1;
+                                }
+                            }
+                        }
+                    }};
+                }
+                match width {
+                    CompactWidth::W1 => run_simd!(u8, compress_u8_64),
+                    CompactWidth::W2 => run_simd!(u16, compress_u16_64),
+                    CompactWidth::W4 => run_simd!(u32, compress_u32_64),
+                    CompactWidth::W8 => run_simd!(u64, compress_u64_64),
+                    CompactWidth::W16 => {
+                        let base = ptr as *mut [u64; 2];
+                        for b in 0..total_rows.div_ceil(WORD) {
+                            let mut bits = *words_ptr.add(b);
+                            if b == full_blocks && rem > 0 {
+                                bits &= (1u64 << rem) - 1;
+                            }
+                            let src = base.add(b * WORD);
+                            if bits == u64::MAX && written == b * WORD && b < full_blocks {
+                                written += WORD;
+                                continue;
+                            }
+                            while bits != 0 {
+                                let lane = bits.trailing_zeros() as usize;
+                                let val = src.add(lane).read_unaligned();
+                                base.add(written).write_unaligned(val);
+                                written += 1;
+                                bits &= bits - 1;
+                            }
+                        }
+                    }
+                    CompactWidth::W32 => {
+                        let base = ptr as *mut [u64; 4];
+                        for b in 0..total_rows.div_ceil(WORD) {
+                            let mut bits = *words_ptr.add(b);
+                            if b == full_blocks && rem > 0 {
+                                bits &= (1u64 << rem) - 1;
+                            }
+                            let src = base.add(b * WORD);
+                            if bits == u64::MAX && written == b * WORD && b < full_blocks {
+                                written += WORD;
+                                continue;
+                            }
+                            while bits != 0 {
+                                let lane = bits.trailing_zeros() as usize;
+                                let val = src.add(lane).read_unaligned();
+                                base.add(written).write_unaligned(val);
+                                written += 1;
+                                bits &= bits - 1;
+                            }
+                        }
+                    }
+                }
+            }
+            written
+        }
+    }
+
+    dispatch(
+        tier,
+        CompactTask { ptr, width, words_ptr: words.as_ptr(), total_rows },
+    )
 }
 
 #[cold]
@@ -1623,4 +1842,141 @@ unsafe fn live_varchar_bytes(
         })
     }?;
     Some((live, unique))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::state::Options;
+    use crate::kernel::expr::tests::{state_on, tiers, Writer};
+    use crate::kernel::expr::types::SqlType;
+
+    #[test]
+    fn wave4a_compact_fixed_in_place_widths_tails_scalar_and_written() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        for tier in tiers() {
+            for &total_rows in &[1usize, 63, 65, 129] {
+                let word_count = total_rows.div_ceil(WORD);
+                let rem = total_rows % WORD;
+                let mut words = vec![0u64; word_count];
+                let mut expected_rows = Vec::new();
+                for r in 0..total_rows {
+                    if r % 3 != 1 || r == total_rows - 1 {
+                        words[r / WORD] |= 1u64 << (r % WORD);
+                        expected_rows.push(r);
+                    }
+                }
+                // Deliberately poison all stray high bits past `rem` in the tail word to verify
+                // `[H3]` masking across all widths (including 16-byte and 32-byte loops).
+                if rem > 0 {
+                    words[word_count - 1] |= !((1u64 << rem) - 1);
+                }
+                let kept_rows = expected_rows.len();
+
+                for (ty, width) in [
+                    (SqlType::BYTE, 1usize),
+                    (SqlType::SHORT, 2),
+                    (SqlType::INT, 4),
+                    (SqlType::LONG, 8),
+                    (SqlType::UUID, 16),
+                    (SqlType::LONG256, 32),
+                ] {
+                    let mut raw = vec![0u8; total_rows * width];
+                    for r in 0..total_rows {
+                        for b in 0..width {
+                            raw[r * width + b] = ((r * 31 + b * 7 + 13) & 0xFF) as u8;
+                        }
+                    }
+                    let expected_bytes: Vec<u8> = expected_rows
+                        .iter()
+                        .flat_map(|&r| {
+                            (0..width).map(move |b| ((r * 31 + b * 7 + 13) & 0xFF) as u8)
+                        })
+                        .collect();
+
+                    let mut w = Writer::default();
+                    let c0 = w.column(0, ty);
+                    w.root(c0);
+                    let mut st = state_on(&w, tier, &tas);
+                    st.open().unwrap();
+                    let col = ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: ty.code(),
+                        data: raw.as_ptr() as u64,
+                        data_size: raw.len() as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    };
+                    let mut values = Values::new(&allocator);
+                    // `Lifetime::Values` copies the input column into an owned `OutputBuffer`.
+                    let opts = Options { lifetime: Lifetime::Values, ..Options::default() };
+                    // SAFETY: `col` points into `raw` for `total_rows`.
+                    let done =
+                        unsafe { st.evaluate_into(&mut values, &[col], total_rows, opts) }.unwrap();
+                    assert_eq!(done, total_rows);
+                    let written_before = values.desc().written;
+                    assert_eq!(written_before, (total_rows * width) as u64);
+
+                    // Guard `[H3]`: unsupported widths and short masks return `false` cleanly.
+                    assert!(
+                        !values.compact_fixed_in_place(0, 0, &words, total_rows, kept_rows, tier)
+                    );
+                    assert!(
+                        !values.compact_fixed_in_place(0, 3, &words, total_rows, kept_rows, tier)
+                    );
+                    assert!(
+                        !values.compact_fixed_in_place(0, 64, &words, total_rows, kept_rows, tier)
+                    );
+                    assert!(!values.compact_fixed_in_place(
+                        0,
+                        width,
+                        &words[..word_count - 1],
+                        total_rows,
+                        kept_rows,
+                        tier
+                    ));
+                    assert_eq!(values.desc().written, written_before);
+
+                    assert!(values
+                        .compact_fixed_in_place(0, width, &words, total_rows, kept_rows, tier));
+                    let out = values.outputs()[0];
+                    assert_eq!(out.rows as usize, kept_rows);
+                    assert_eq!(out.data_size as usize, kept_rows * width);
+                    // `[M1]`: `desc.written` reflects the compacted byte count.
+                    assert_eq!(values.desc().written, (kept_rows * width) as u64);
+                    // SAFETY: `out.data` holds `kept_rows * width` bytes inside `values`.
+                    let actual = unsafe {
+                        std::slice::from_raw_parts(out.data as *const u8, kept_rows * width)
+                    };
+                    assert_eq!(
+                        actual,
+                        expected_bytes.as_slice(),
+                        "tier={} width={width} total_rows={total_rows}",
+                        tier.isa().name()
+                    );
+                }
+            }
+
+            // Scalar output (`output.rows == 1`) stays scalar and keeps `desc.written` unchanged.
+            let mut w = Writer::default();
+            let k = w.long(0x1234_5678_1234_5678i64);
+            w.root(k);
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let mut values = Values::new(&allocator);
+            let opts = Options { lifetime: Lifetime::Values, ..Options::default() };
+            // SAFETY: no input columns read.
+            let done = unsafe { st.evaluate_into(&mut values, &[], 129, opts) }.unwrap();
+            assert_eq!(done, 129);
+            let written_before = values.desc().written;
+            let words = [0x5555_5555_5555_5555u64; 3];
+            assert!(values.compact_fixed_in_place(0, 8, &words, 129, 65, tier));
+            assert_eq!(values.outputs()[0].rows, 1);
+            assert_eq!(values.desc().written, written_before);
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
 }

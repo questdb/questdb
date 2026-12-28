@@ -464,6 +464,69 @@ pub trait Simd: Bytes {
     /// `out` has room for 8 rows. Those behind the ones that count may change.
     unsafe fn write_kept(self, rows: &[u32; 8], kept: u8, out: *mut u32) -> usize;
 
+    /// Returns the largest value in `values`, or `0` when empty.
+    #[inline(always)]
+    fn max_u32(self, values: &[u32]) -> u32 {
+        values.iter().copied().fold(0, u32::max)
+    }
+
+    /// Compresses the 64 `u8` elements at `src` whose bits are set in `mask` into `dst`,
+    /// preserving order, and returns `mask.count_ones() as usize`.
+    ///
+    /// # Safety
+    /// `src` holds at least 64 readable elements and `dst` has room for at least 64 writable
+    /// elements (elements beyond the returned count may be overwritten as scratch). `src` and
+    /// `dst` must either be disjoint or satisfy `dst <= src`.
+    #[inline(always)]
+    unsafe fn compress_u8_64(self, src: *const u8, mask: u64, dst: *mut u8) -> usize {
+        // SAFETY: forwarded to the caller.
+        unsafe { compress_each_64(src, mask, dst) }
+    }
+
+    /// [`Self::compress_u8_64`] for 16-bit elements.
+    ///
+    /// # Safety
+    /// As for [`Self::compress_u8_64`].
+    #[inline(always)]
+    unsafe fn compress_u16_64(self, src: *const u16, mask: u64, dst: *mut u16) -> usize {
+        // SAFETY: forwarded to the caller.
+        unsafe { compress_each_64(src, mask, dst) }
+    }
+
+    /// [`Self::compress_u8_64`] for 32-bit elements.
+    ///
+    /// # Safety
+    /// As for [`Self::compress_u8_64`].
+    #[inline(always)]
+    unsafe fn compress_u32_64(self, src: *const u32, mask: u64, dst: *mut u32) -> usize {
+        // SAFETY: forwarded to the caller.
+        unsafe { compress_each_64(src, mask, dst) }
+    }
+
+    /// [`Self::compress_u8_64`] for 64-bit elements.
+    ///
+    /// # Safety
+    /// As for [`Self::compress_u8_64`].
+    #[inline(always)]
+    unsafe fn compress_u64_64(self, src: *const u64, mask: u64, dst: *mut u64) -> usize {
+        // SAFETY: forwarded to the caller.
+        unsafe { compress_each_64(src, mask, dst) }
+    }
+
+    /// Returns whether `values` continues a non-decreasing sequence of `Ordered` key places
+    /// (signed non-sentinel keys ascending, with `sentinel` keys sorted at the very end after all
+    /// non-sentinel keys), updating `prev` and `has_seen_sentinel`.
+    #[inline(always)]
+    fn is_non_decreasing_i64(
+        self,
+        values: &[i64],
+        sentinel: i64,
+        prev: &mut Option<i64>,
+        has_seen_sentinel: &mut bool,
+    ) -> bool {
+        is_non_decreasing_i64_scalar(values, sentinel, prev, has_seen_sentinel)
+    }
+
     /// Runs `task` in an out-of-line function compiled with this tier's target features,
     /// sharing one copy per `(tier, task)` across callers without dropping back to baseline SSE2.
     #[inline(never)]
@@ -762,6 +825,64 @@ const fn build_expand<const LANES: usize, const MASKS: usize>() -> [[u8; LANES];
         mask += 1;
     }
     table
+}
+
+/// Scalar fallback for [`Simd::compress_u8_64`]..[`Simd::compress_u64_64`].
+///
+/// # Safety
+/// As for [`Simd::compress_u8_64`].
+#[inline(always)]
+unsafe fn compress_each_64<T: Copy>(src: *const T, mask: u64, dst: *mut T) -> usize {
+    if mask == 0 {
+        return 0;
+    }
+    if mask == u64::MAX {
+        if src != dst {
+            // SAFETY: caller guarantees 64 readable elements at `src` and 64 writable at `dst`;
+            // copy as raw bytes to allow unaligned source/destination columns.
+            unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), 64 * size_of::<T>()) };
+        }
+        return 64;
+    }
+    let mut written = 0usize;
+    let mut bits = mask;
+    while bits != 0 {
+        let lane = bits.trailing_zeros() as usize;
+        // SAFETY: `lane < 64` and `written <= lane < 64`, and caller ensures `dst <= src` or
+        // disjoint buffers with 64 elements each.
+        unsafe {
+            dst.add(written)
+                .write_unaligned(src.add(lane).read_unaligned())
+        };
+        written += 1;
+        bits &= bits - 1;
+    }
+    written
+}
+
+/// Scalar oracle and tail helper for [`Simd::is_non_decreasing_i64`].
+#[inline(always)]
+pub(super) fn is_non_decreasing_i64_scalar(
+    values: &[i64],
+    sentinel: i64,
+    prev: &mut Option<i64>,
+    has_seen_sentinel: &mut bool,
+) -> bool {
+    for &key in values {
+        if key == sentinel {
+            *has_seen_sentinel = true;
+        } else if *has_seen_sentinel {
+            return false;
+        } else if let Some(last) = *prev {
+            if key < last {
+                return false;
+            }
+            *prev = Some(key);
+        } else {
+            *prev = Some(key);
+        }
+    }
+    true
 }
 
 /// Positions of the set bits of each byte value, ascending, then zeros:

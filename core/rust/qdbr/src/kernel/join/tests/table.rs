@@ -1222,3 +1222,141 @@ fn ordered_fold_retains_entries_when_partition_has_duplicate_and_absent_trailing
         }
     }
 }
+
+/// Pre-sorted `Ordered` join builds skip `Step::Spread` across multi-driver, duplicate, heavy-key,
+/// negative, NULL, failed-cell, and multi-type cases (`join.md` F2), matching unsorted builds.
+#[test]
+fn wave4a_presorted_ordered_join_skips_spread_and_matches_unsorted() {
+    let mut rng = rng();
+
+    // 1. Verify pre-sorted Ordered build skips Spread (`rounds.len() == 1`) while unsorted keeps it (`2`).
+    for ty in [
+        SqlType::INT,
+        SqlType::LONG,
+        SqlType::TIMESTAMP_MICRO,
+        SqlType::DATE,
+    ] {
+        let rows = 60_000i64;
+        // Include negative keys and duplicates straddling driver/chunk/partition boundaries.
+        let sorted_keys: Vec<i64> = (0..rows).map(|i| (i / 2) - 10_000).collect();
+        let probe_keys: Vec<i64> = (-10_005..20_005).step_by(37).collect();
+        let build = numbered(ty, sorted_keys.iter().copied());
+        let probe = numbered(ty, probe_keys.iter().copied());
+        let case = join_of(OUTER, ty, probe, build);
+        let way = Way {
+            drivers: 4,
+            has_threads: true,
+            is_renewed: true,
+            ..Way::SERIAL
+        };
+        case.check(way, &mut rng);
+        let (rounds, kept) = case.build_alone(way, &mut rng);
+        assert_eq!(kept, rows as usize, "ty={ty}");
+        assert_eq!(
+            rounds.len(),
+            1,
+            "expected Spread skipped for sorted {ty}, got {rounds:?}"
+        );
+        assert!(
+            rounds[0] >= 4,
+            "expected multi-partition Lay for {ty}, got {rounds:?}"
+        );
+    }
+
+    // 2. Heavy keys in a pre-sorted Ordered build: triggers `Sift` -> `LayHeavy` -> `Fill` with
+    //    `HeavyRows::Borrowed` (zero Spread round), plus failed payload cells!
+    {
+        let mut keys = Vec::with_capacity(320_000);
+        for k in 0..10_000i64 {
+            keys.push(k);
+        }
+        // Heavy key 10_000 repeated 300_000 times (> HEAVY_ROWS = 262_144 and > 2 * average)
+        keys.resize(310_000, 10_000i64);
+        for k in 10_001..20_001i64 {
+            keys.push(k);
+        }
+        let mut build = numbered(SqlType::INT, keys.iter().copied());
+        for at in (0..build.len()).step_by(20_003) {
+            build[at][1] = failed(at as i32);
+        }
+        let probe = numbered(
+            SqlType::INT,
+            [0, 9_999, 10_000, 10_001, 20_000, 99_999].into_iter(),
+        );
+        for (kind, is_counting) in [
+            (JoinKind::INNER, false),
+            (OUTER, true),
+            (JoinKind::Semi, false),
+        ] {
+            let mut case = join_of(kind, SqlType::INT, probe.clone(), build.clone());
+            case.is_counting = is_counting;
+            if is_counting || kind == JoinKind::Semi {
+                case.output.clear();
+            }
+            let way = Way { drivers: 4, has_threads: true, ..Way::SERIAL };
+            case.check(way, &mut rng);
+            let (rounds, kept) = case.build_alone(way, &mut rng);
+            let is_folded = is_counting || kind == JoinKind::Semi;
+            // Sift+Lay in round 0, Fill in round 1 when not folded (no Spread round!)
+            assert_eq!(
+                rounds.len(),
+                if is_folded { 1 } else { 2 },
+                "heavy {kind:?}: {rounds:?}"
+            );
+            if !is_folded {
+                assert_eq!(kept, keys.len());
+            }
+        }
+    }
+
+    // 3. NULL keys: trailing NULLs take sorted fast path; leading NULLs fall back to Spread cleanly.
+    for is_leading_null in [false, true] {
+        let mut build: Vec<Row> = Vec::with_capacity(40_100);
+        if is_leading_null {
+            for i in 0..100 {
+                build.push(vec![null_of(SqlType::INT), long(i)]);
+            }
+        }
+        for i in 0..40_000i64 {
+            build.push(vec![Some((i as i32).to_le_bytes().to_vec()), long(i)]);
+        }
+        if !is_leading_null {
+            for i in 0..100 {
+                build.push(vec![null_of(SqlType::INT), long(40_000 + i)]);
+            }
+        }
+        let mut probe: Vec<Row> = (0..400)
+            .map(|i| vec![Some(((i * 100) as i32).to_le_bytes().to_vec()), long(i)])
+            .collect();
+        probe.push(vec![null_of(SqlType::INT), long(-1)]);
+        let mut case = join_of(OUTER, SqlType::INT, probe, build);
+        case.keys[0].is_null_equal = true;
+        let way = Way { drivers: 4, has_threads: true, ..Way::SERIAL };
+        case.check(way, &mut rng);
+        let (rounds, _) = case.build_alone(way, &mut rng);
+        if is_leading_null {
+            assert_eq!(
+                rounds.len(),
+                2,
+                "leading NULL must fall back to Spread: {rounds:?}"
+            );
+        } else {
+            assert_eq!(
+                rounds.len(),
+                1,
+                "trailing NULL should skip Spread: {rounds:?}"
+            );
+        }
+    }
+
+    // 4. Single-row, 1-key, and empty builds on pre-sorted Ordered path.
+    for keys in [vec![], vec![42i64], vec![7i64; 20_000]] {
+        let build = numbered(SqlType::INT, keys.into_iter());
+        let probe = numbered(SqlType::INT, [0, 7, 42, 100].into_iter());
+        let case = join_of(OUTER, SqlType::INT, probe, build);
+        case.check(
+            Way { drivers: 4, has_threads: true, ..Way::SERIAL },
+            &mut rng,
+        );
+    }
+}

@@ -32,7 +32,8 @@
 //! block states.
 
 use super::{
-    booleans, build_expand, number_beside, KeyRange, Simd, SimdTask, Words, CHUNK, COMPRESS8,
+    booleans, build_expand, is_non_decreasing_i64_scalar, number_beside, KeyRange, Simd, SimdTask,
+    Words, CHUNK, COMPRESS8,
 };
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::x86_64::*;
@@ -564,6 +565,222 @@ impl Simd for Avx2 {
         }
         kept.count_ones() as usize
     }
+
+    #[inline(always)]
+    fn max_u32(self, values: &[u32]) -> u32 {
+        // SAFETY: `Avx2` proves AVX2; all loads stay within `values`.
+        unsafe {
+            let mut ptr = values.as_ptr();
+            let mut rem = values.len();
+            let mut m0 = _mm256_setzero_si256();
+            let mut m1 = _mm256_setzero_si256();
+            while rem >= 16 {
+                m0 = _mm256_max_epu32(m0, _mm256_loadu_si256(ptr as *const __m256i));
+                m1 = _mm256_max_epu32(m1, _mm256_loadu_si256(ptr.add(8) as *const __m256i));
+                ptr = ptr.add(16);
+                rem -= 16;
+            }
+            let mut m = _mm256_max_epu32(m0, m1);
+            if rem >= 8 {
+                m = _mm256_max_epu32(m, _mm256_loadu_si256(ptr as *const __m256i));
+                ptr = ptr.add(8);
+                rem -= 8;
+            }
+            let hi = _mm256_extracti128_si256::<1>(m);
+            let lo = _mm256_castsi256_si128(m);
+            let v4 = _mm_max_epu32(lo, hi);
+            let v2 = _mm_max_epu32(v4, _mm_shuffle_epi32::<0x4E>(v4));
+            let v1 = _mm_max_epu32(v2, _mm_shuffle_epi32::<0xB1>(v2));
+            let mut max = _mm_cvtsi128_si32(v1) as u32;
+            for i in 0..rem {
+                max = max.max(*ptr.add(i));
+            }
+            max
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u8_64(self, src: *const u8, mask: u64, dst: *mut u8) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable bytes at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src, dst, 64) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 8 chunks of 8 bytes; before chunk `i`, `written <= i * 8 <= 56`.
+        unsafe {
+            for (i, byte) in mask.to_le_bytes().into_iter().enumerate() {
+                let v = _mm_loadl_epi64(src.add(i * 8) as *const __m128i);
+                let idx = _mm_loadl_epi64(COMPRESS8[byte as usize].as_ptr() as *const __m128i);
+                let packed = _mm_shuffle_epi8(v, idx);
+                _mm_storel_epi64(dst.add(written) as *mut __m128i, packed);
+                written += byte.count_ones() as usize;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u16_64(self, src: *const u16, mask: u64, dst: *mut u16) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable elements at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), 64 * 2) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 8 chunks of 8 `u16`s (16 bytes); before chunk `i`, `written <= i * 8 <= 56`.
+        unsafe {
+            let ones = _mm_set1_epi8(1);
+            for (i, byte) in mask.to_le_bytes().into_iter().enumerate() {
+                let v = _mm_loadu_si128(src.add(i * 8) as *const __m128i);
+                let p = _mm_loadl_epi64(COMPRESS8[byte as usize].as_ptr() as *const __m128i);
+                let p2 = _mm_add_epi8(p, p);
+                let idx = _mm_unpacklo_epi8(p2, _mm_add_epi8(p2, ones));
+                let packed = _mm_shuffle_epi8(v, idx);
+                _mm_storeu_si128(dst.add(written) as *mut __m128i, packed);
+                written += byte.count_ones() as usize;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u32_64(self, src: *const u32, mask: u64, dst: *mut u32) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable elements at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), 64 * 4) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 8 chunks of 8 `u32`s (32 bytes); before chunk `i`, `written <= i * 8 <= 56`.
+        unsafe {
+            for (i, byte) in mask.to_le_bytes().into_iter().enumerate() {
+                let v = _mm256_loadu_si256(src.add(i * 8) as *const __m256i);
+                let packed = _mm256_permutevar8x32_epi32(v, positions(byte));
+                _mm256_storeu_si256(dst.add(written) as *mut __m256i, packed);
+                written += byte.count_ones() as usize;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u64_64(self, src: *const u64, mask: u64, dst: *mut u64) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable elements at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), 64 * 8) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 16 chunks of 4 `u64`s (32 bytes); before chunk `i`, `written <= i * 4 <= 60`.
+        unsafe {
+            let mut m = mask;
+            for i in 0..16 {
+                let nibble = (m & 15) as usize;
+                m >>= 4;
+                let v = _mm256_loadu_si256(src.add(i * 4) as *const __m256i);
+                let idx = _mm256_loadu_si256(COMPRESS4_U64[nibble].as_ptr() as *const __m256i);
+                let packed = _mm256_permutevar8x32_epi32(v, idx);
+                _mm256_storeu_si256(dst.add(written) as *mut __m256i, packed);
+                written += nibble.count_ones() as usize;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    fn is_non_decreasing_i64(
+        self,
+        values: &[i64],
+        sentinel: i64,
+        prev: &mut Option<i64>,
+        has_seen_sentinel: &mut bool,
+    ) -> bool {
+        if values.is_empty() {
+            return true;
+        }
+        // SAFETY: `Avx2` proves AVX2; loads stay within `values`.
+        unsafe {
+            let sent_v = _mm256_set1_epi64x(sentinel);
+            if *has_seen_sentinel {
+                let mut i = 0;
+                while i + 4 <= values.len() {
+                    let v = _mm256_loadu_si256(values.as_ptr().add(i) as *const __m256i);
+                    let eq = _mm256_cmpeq_epi64(v, sent_v);
+                    if _mm256_movemask_pd(_mm256_castsi256_pd(eq)) != 0xF {
+                        return false;
+                    }
+                    i += 4;
+                }
+                return is_non_decreasing_i64_scalar(
+                    &values[i..],
+                    sentinel,
+                    prev,
+                    has_seen_sentinel,
+                );
+            }
+            if !is_non_decreasing_i64_scalar(&values[..1], sentinel, prev, has_seen_sentinel) {
+                return false;
+            }
+            if *has_seen_sentinel {
+                return self.is_non_decreasing_i64(&values[1..], sentinel, prev, has_seen_sentinel);
+            }
+            let mut i = 1usize;
+            while i + 4 <= values.len() {
+                let cur = _mm256_loadu_si256(values.as_ptr().add(i) as *const __m256i);
+                let sent = _mm256_cmpeq_epi64(cur, sent_v);
+                if _mm256_movemask_pd(_mm256_castsi256_pd(sent)) != 0 {
+                    *prev = Some(values[i - 1]);
+                    if !is_non_decreasing_i64_scalar(
+                        &values[i..i + 4],
+                        sentinel,
+                        prev,
+                        has_seen_sentinel,
+                    ) {
+                        return false;
+                    }
+                    i += 4;
+                    if *has_seen_sentinel {
+                        return self.is_non_decreasing_i64(
+                            &values[i..],
+                            sentinel,
+                            prev,
+                            has_seen_sentinel,
+                        );
+                    }
+                    continue;
+                }
+                let prev_v = _mm256_loadu_si256(values.as_ptr().add(i - 1) as *const __m256i);
+                let fell = _mm256_cmpgt_epi64(prev_v, cur);
+                if _mm256_movemask_pd(_mm256_castsi256_pd(fell)) != 0 {
+                    return false;
+                }
+                i += 4;
+            }
+            *prev = Some(values[i - 1]);
+            is_non_decreasing_i64_scalar(&values[i..], sentinel, prev, has_seen_sentinel)
+        }
+    }
 }
 
 /// The lanes of 32 bits of 4 vectors as 16 bits each, in the order of the instruction.
@@ -591,6 +808,27 @@ unsafe fn positions(mask: u8) -> __m256i {
 
 /// The place that each lane takes, see [`build_expand`].
 static EXPAND8: [[u8; 8]; 256] = build_expand();
+
+/// Permutation indices for compressing 4 `u64` lanes into 32-bit half indices via
+/// `_mm256_permutevar8x32_epi32`.
+static COMPRESS4_U64: [[i32; 8]; 16] = {
+    let mut table = [[0i32; 8]; 16];
+    let mut mask = 0;
+    while mask < 16 {
+        let mut out_lane = 0;
+        let mut bit = 0;
+        while bit < 4 {
+            if (mask >> bit) & 1 != 0 {
+                table[mask][out_lane * 2] = (bit * 2) as i32;
+                table[mask][out_lane * 2 + 1] = (bit * 2 + 1) as i32;
+                out_lane += 1;
+            }
+            bit += 1;
+        }
+        mask += 1;
+    }
+    table
+};
 
 /// [`EXPAND8`] for 4 lanes of 64 bits, as the places of their halves of 32 bits.
 static EXPAND4_U64: [[i32; 8]; 16] = {

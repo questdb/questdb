@@ -121,12 +121,35 @@ impl Partitioning {
     }
 }
 
+/// One partition's [`RowBuffer`], padded to 64 bytes so `parts[part]` indexes by a shift instead
+/// of multiplying by 56 and each partition occupies its own cache line.
+#[repr(align(64))]
+struct Part(RowBuffer);
+
+const _: () = assert!(size_of::<Part>() == 64);
+
+impl std::ops::Deref for Part {
+    type Target = RowBuffer;
+
+    #[inline(always)]
+    fn deref(&self) -> &RowBuffer {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Part {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut RowBuffer {
+        &mut self.0
+    }
+}
+
 /// The rows of one driver, each of which starts with the word of its key: in one buffer
 /// as long as there are few, then in one per partition. Rows of `stride` bytes, the same
 /// for all calls.
 pub struct Spread {
     /// None before the first row.
-    parts: AcVec<RowBuffer>,
+    parts: AcVec<Part>,
     rows: usize,
 }
 
@@ -138,7 +161,7 @@ impl Renew for Spread {
         self.parts.truncate(1);
         self.parts.iter_mut().for_each(|part| part.renew(excess));
         if self.parts.first().is_none_or(|part| !part.has_memory())
-            && excess.takes(self.parts.capacity() * size_of::<RowBuffer>())
+            && excess.takes(self.parts.capacity() * size_of::<Part>())
         {
             self.parts = AcVec::new_in(self.parts.allocator().clone());
         }
@@ -190,7 +213,7 @@ impl Spread {
         }
         let mut parts = AcVec::with_capacity_in(partitioning.count(), allocator.clone())?;
         for &rows in rows.iter().take(partitioning.count()) {
-            parts.push(RowBuffer::with_rows(stride, rows, allocator)?)?;
+            parts.push(Part(RowBuffer::with_rows(stride, rows, allocator)?))?;
         }
         Ok(Self { parts, rows: 0 })
     }
@@ -201,7 +224,7 @@ impl Spread {
 
     /// Total memory currently held by this spread's row buffers.
     pub fn allocated_bytes(&self) -> usize {
-        self.parts.iter().map(RowBuffer::allocated_bytes).sum()
+        self.parts.iter().map(|part| part.allocated_bytes()).sum()
     }
 
     /// Moves everything out, for a task that splits the rows.
@@ -316,17 +339,17 @@ impl Spread {
     /// The one buffer of all rows, until they are in those of their partitions.
     fn only_part(&mut self) -> KernelResult<Option<&mut RowBuffer>> {
         if self.parts.is_empty() {
-            let part = RowBuffer::new(self.parts.allocator());
+            let part = Part(RowBuffer::new(self.parts.allocator()));
             self.parts.push(part)?;
         }
         Ok(match &mut *self.parts {
-            [part] => Some(part),
+            [part] => Some(&mut part.0),
             _ => None,
         })
     }
 
     /// The buffers of the partitions, once the rows are in them.
-    fn parts_of(&mut self, partitioning: Partitioning) -> KernelResult<&mut [RowBuffer]> {
+    fn parts_of(&mut self, partitioning: Partitioning) -> KernelResult<&mut [Part]> {
         let parts = self.parts.get_mut(..partitioning.count());
         parts.ok_or_else(no_partition)
     }
@@ -378,7 +401,7 @@ impl Spread {
             .saturating_add(count.saturating_mul(2 * size_of::<usize>()));
         let needed = count_bytes
             .saturating_add(self.rows.saturating_mul(stride))
-            .saturating_add(count.saturating_mul(size_of::<RowBuffer>()));
+            .saturating_add(count.saturating_mul(size_of::<Part>()));
         if count <= u16::MAX as usize + 1 && allocator.has_room(needed) {
             match self.prepare_counted(count, stride, &runs, &part_of, &allocator) {
                 Ok((own, parts, mut next)) => {
@@ -439,7 +462,7 @@ impl Spread {
         runs: &[RowRun],
         part_of: &impl Fn(u64, usize, &mut [u64; CHUNK]),
         allocator: &QdbAllocator,
-    ) -> KernelResult<(AcVec<u16>, AcVec<RowBuffer>, AcVec<u64>)> {
+    ) -> KernelResult<(AcVec<u16>, AcVec<Part>, AcVec<u64>)> {
         let mut own = AcVec::with_capacity_in(self.rows, allocator.clone())?;
         let mut rows = AcVec::new_in(allocator.clone());
         rows.resize(count, 0usize)?;
@@ -483,7 +506,7 @@ impl Spread {
         let allocator = self.parts.allocator().clone();
         let mut rows = 0;
         for part in self.parts.get_mut(own).unwrap_or_default() {
-            let buffer = std::mem::replace(part, RowBuffer::new(&allocator));
+            let buffer = std::mem::replace(&mut part.0, RowBuffer::new(&allocator));
             let count = buffer.count(stride);
             if count > 0 {
                 rows += count;
@@ -598,9 +621,9 @@ unsafe fn move_rows(
     }
 }
 
-fn empty_parts(count: usize, allocator: &QdbAllocator) -> KernelResult<AcVec<RowBuffer>> {
+fn empty_parts(count: usize, allocator: &QdbAllocator) -> KernelResult<AcVec<Part>> {
     let mut parts = AcVec::with_capacity_in(count, allocator.clone())?;
-    parts.resize_with(count, || RowBuffer::new(allocator))?;
+    parts.resize_with(count, || Part(RowBuffer::new(allocator)))?;
     Ok(parts)
 }
 
@@ -872,7 +895,7 @@ mod tests {
         fill(&mut spread, 2);
         let parts_tail_bytes: usize = spread.parts[1..]
             .iter()
-            .map(RowBuffer::allocated_bytes)
+            .map(|part| part.allocated_bytes())
             .sum();
         assert!(parts_tail_bytes > 0);
         let peak_before_partial = state.rss_mem_used();

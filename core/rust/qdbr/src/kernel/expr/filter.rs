@@ -622,6 +622,9 @@ pub unsafe fn select(
         // SAFETY: forwarded to the caller.
         unsafe { evaluator.evaluate(root, batch, memory) }?;
         let root = memory.vector(root)?;
+        if rows::is_count_only() {
+            return rows::count(evaluator.tier(), root, Sel::All(rows));
+        }
         return rows::select_from(evaluator.tier(), root, Sel::All(rows), first, target);
     }
     // a cell with an error makes the conjuncts fail that read it, and each row
@@ -798,6 +801,12 @@ pub unsafe fn select(
         adaptive.record(sample.rows, sample.kept, sample.nanos);
     }
     let sel = evaluator.sel(sel, rows)?;
+    if rows::is_count_only() {
+        return match kept {
+            Kept::All => Ok(sel.len()),
+            _ => rows::count(evaluator.tier(), kept.rows(&merged, memory)?, sel),
+        };
+    }
     match kept {
         // no conjunct had anything to drop
         Kept::All => rows::copy_from(sel, first, target),

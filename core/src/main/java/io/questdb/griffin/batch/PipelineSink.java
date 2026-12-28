@@ -120,4 +120,12 @@ public interface PipelineSink {
     default boolean readsLongBatches() {
         return false;
     }
+
+    /**
+     * Whether {@link #push} reads only the batch's row count and no column values (e.g. {@code SELECT count(*)}),
+     * allowing trailing filters to count matching rows via popcnt without materializing selection indices.
+     */
+    default boolean readsNoColumns() {
+        return false;
+    }
 }

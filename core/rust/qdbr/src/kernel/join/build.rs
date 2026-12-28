@@ -53,9 +53,12 @@ use crate::kernel::join::heavy::{
 use crate::kernel::join::index::Index;
 use crate::kernel::join::lay::{lay, Collection, Laid, Scratch};
 use crate::kernel::join::numbers::RowNumbers;
+use crate::kernel::join::places::{PlacePartitions, Places};
 use crate::kernel::join::spec::{Extension, JoinSpec, RowUse};
 use crate::kernel::join::table::Table;
-use crate::kernel::key_columns::{with_word, BuildSymbols, KeyForm, SymbolIndex, Translator};
+use crate::kernel::key_columns::{
+    with_word, BuildSymbols, KeyForm, StoredWord, SymbolIndex, Translator,
+};
 use crate::kernel::lists::{pop, Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::rounds::{Next, Round, Rounds};
@@ -472,12 +475,23 @@ enum Done {
     Filled(Filled),
 }
 
+/// Backing memory state for a [`Heavy`] partition awaiting `Step::Fill`.
+enum HeavyRows {
+    /// No `Step::Fill` needed (folded table or already consumed).
+    None,
+    /// Partition-owned buffers copied during `Step::Spread`.
+    Owned(Arc<AcVec<RowBuffer>, QdbAllocator>),
+    /// Borrowed from `table.sources` when `is_sorted_ordered` skipped `Step::Spread`.
+    Borrowed,
+}
+
 /// A range of the rows of a heavy partition, by their indexes.
 struct HeavyRange {
     heavy: usize,
     range: usize,
-    /// The memory of the rows, which the thread frees that drops it last.
-    _rows: Arc<AcVec<RowBuffer>, QdbAllocator>,
+    /// The memory of the rows, which the thread frees that drops it last (`None` when borrowed
+    /// from `table.sources` under `is_sorted_ordered`).
+    _rows: Option<Arc<AcVec<RowBuffer>, QdbAllocator>>,
 }
 
 /// A partition with heavy keys.
@@ -489,7 +503,7 @@ struct Heavy {
     keys: AcVec<HeavyKey>,
     ranges: AcVec<RowRun>,
     /// The collected rows, as long as a later round moves some of them.
-    rows: Option<Arc<AcVec<RowBuffer>, QdbAllocator>>,
+    rows: HeavyRows,
     sifted: AcVec<Sifted>,
 }
 
@@ -535,6 +549,9 @@ struct Merge {
     is_indexed: bool,
     /// Whether some key of a set came twice.
     has_repeats: AtomicBool,
+    /// Whether `Index::Ordered` skipped `Step::Spread` because every source arrived pre-sorted
+    /// (`join.md` F2). When true, `source.rows` stay alive until after `Step::Lay`/`Step::Fill`.
+    is_sorted_ordered: bool,
     /// Whether the number of a key does not tell its rows, see [`Laid::needs_entries`], and the
     /// number of rows that the partitions kept.
     needs_entries: bool,
@@ -560,6 +577,7 @@ impl Renew for Merge {
         self.steps = STEPS.iter();
         self.is_indexed = false;
         self.has_repeats = AtomicBool::new(false);
+        self.is_sorted_ordered = false;
         self.needs_entries = false;
         self.kept = 0;
         self.rows_block = None;
@@ -581,6 +599,7 @@ impl Merge {
             seen: AcVec::new_in(allocator.clone()),
             is_indexed: false,
             has_repeats: AtomicBool::new(false),
+            is_sorted_ordered: false,
             needs_entries: false,
             kept: 0,
             heavy: AcVec::new_in(allocator.clone()),
@@ -617,6 +636,7 @@ impl Merge {
         } = self;
         *rf_mapped_seen = None;
         *rf_symbol_oob_null = false;
+        self.is_sorted_ordered = false;
         let mut incoming_sources = sources;
         table.sources.clear();
         table.sources.reserve(incoming_sources.len())?;
@@ -781,6 +801,12 @@ impl Merge {
 
     /// Completes the table after the last round.
     fn end(&mut self, spec: &JoinSpec) -> KernelResult<()> {
+        if self.is_sorted_ordered {
+            for source in self.table.sources_slice_mut().iter_mut() {
+                source.rows.take_all();
+            }
+            self.is_sorted_ordered = false;
+        }
         if let Index::Ordered(index) = &mut self.table.index {
             index.end(self.kept, self.needs_entries);
         }
@@ -1038,6 +1064,17 @@ impl Merge {
             _ => self.partitioning.bits > 0,
         };
         if has_parts {
+            // Pre-sorted Ordered build fast path (`join.md` F2): when every non-empty source
+            // collected keys in non-decreasing Ordered place order without mid-collection hashing,
+            // skip `split_by` and slice each source's sorted runs per partition in `plan_lay`.
+            if matches!(self.table.index, Index::Ordered(_))
+                && self.table.sources_slice_mut().iter().all(|own| {
+                    own.rows.rows() == 0 || (own.is_non_decreasing && !own.rows.is_partitioned())
+                })
+            {
+                self.is_sorted_ordered = true;
+                return Ok(());
+            }
             for (source, own) in self.table.sources_slice_mut().iter_mut().enumerate() {
                 if own.rows.rows() > 0 && !(is_hashed && own.rows.is_partitioned()) {
                     let rows = own.rows.take_all();
@@ -1075,6 +1112,101 @@ impl Merge {
         let average = self.rows / count;
         let mut first = 0;
         let mut largest = 0;
+        if self.is_sorted_ordered {
+            let Index::Ordered(index) = &table.index else {
+                return Err(KernelError::invalid(
+                    "sorted ordered path without Ordered index",
+                ));
+            };
+            let parts = index.partitions();
+            let places = index.places();
+            let mut part_runs = AcVec::with_capacity_in(count, allocator.clone())?;
+            for _ in 0..count {
+                part_runs.push(AcVec::new_in(allocator.clone()))?;
+            }
+            let mut part_counts = AcVec::with_capacity_in(count, allocator.clone())?;
+            part_counts.resize(count, 0usize)?;
+            let mut src_runs = AcVec::new_in(allocator.clone());
+            for source in table.sources.iter_mut().map(UnsafeCell::get_mut) {
+                if source.rows.rows() == 0 {
+                    continue;
+                }
+                src_runs.clear();
+                source.rows.runs(stride, &mut src_runs)?;
+                with_word!(spec.keys.form(), W => {
+                    // SAFETY: each run holds valid rows of `spec.layout` starting with `W` in
+                    // non-decreasing `Ordered` place order.
+                    unsafe {
+                        slice_sorted_ordered_runs::<W>(
+                            &src_runs,
+                            stride,
+                            places,
+                            parts,
+                            &mut part_runs,
+                            &mut part_counts,
+                        )?;
+                    }
+                });
+            }
+            for partition in 0..count {
+                let rows = part_counts[partition];
+                let own_first = first;
+                let own_start = Some(index.row(first));
+                first += rows;
+                largest = largest.max(rows);
+                let mut runs = AcVec::new_in(allocator.clone());
+                std::mem::swap(&mut runs, &mut part_runs[partition]);
+                if rows >= HEAVY_ROWS && rows > 2 * average {
+                    // SAFETY: the runs are rows of the build.
+                    let keys =
+                        unsafe { find_heavy(spec, &runs, rows, Tier::detect(), &allocator) }?;
+                    if !keys.is_empty() {
+                        let mut ranges = AcVec::new_in(allocator.clone());
+                        for run in runs.iter() {
+                            for range in ranges_of(*run, stride, RANGE_ROWS) {
+                                round.push(Task::Sift(HeavyRange {
+                                    heavy: heavy.len(),
+                                    range: ranges.len(),
+                                    _rows: None,
+                                }))?;
+                                ranges.push(range)?;
+                            }
+                        }
+                        heavy.push(Heavy {
+                            partition,
+                            first: own_first,
+                            start: own_start,
+                            keys,
+                            sifted: AcVec::with_capacity_in(ranges.len(), allocator.clone())?,
+                            ranges,
+                            rows: if table.fold.is_none() {
+                                HeavyRows::Borrowed
+                            } else {
+                                HeavyRows::None
+                            },
+                        })?;
+                        continue;
+                    }
+                }
+                if rows > 0 {
+                    let buffers = AcVec::new_in(allocator.clone());
+                    let keys = AcVec::new_in(allocator.clone());
+                    let failed = None;
+                    let (first, start) = (own_first, own_start);
+                    let task = Collection {
+                        partition,
+                        first,
+                        start,
+                        buffers,
+                        runs,
+                        keys,
+                        failed,
+                    };
+                    round.push(Task::Lay(task))?;
+                }
+            }
+            return Ok(());
+        }
         for partition in 0..count {
             let mut buffers = AcVec::new_in(allocator.clone());
             let mut rows = 0;
@@ -1105,7 +1237,7 @@ impl Merge {
                             round.push(Task::Sift(HeavyRange {
                                 heavy: heavy.len(),
                                 range: ranges.len(),
-                                _rows: Arc::clone(&all),
+                                _rows: Some(Arc::clone(&all)),
                             }))?;
                             ranges.push(range)?;
                         }
@@ -1118,16 +1250,29 @@ impl Merge {
                         sifted: AcVec::with_capacity_in(ranges.len(), allocator.clone())?,
                         ranges,
                         // a table that folds keeps some of the rows that a task sifted
-                        rows: table.fold.is_none().then_some(all),
+                        rows: if table.fold.is_none() {
+                            HeavyRows::Owned(all)
+                        } else {
+                            HeavyRows::None
+                        },
                     })?;
                     continue;
                 }
             }
             if rows > 0 {
+                let runs = AcVec::new_in(allocator.clone());
                 let keys = AcVec::new_in(allocator.clone());
                 let failed = None;
                 let (first, start) = (own_first, own_start);
-                let task = Collection { partition, first, start, buffers, keys, failed };
+                let task = Collection {
+                    partition,
+                    first,
+                    start,
+                    buffers,
+                    runs,
+                    keys,
+                    failed,
+                };
                 round.push(Task::Lay(task))?;
             }
         }
@@ -1174,6 +1319,13 @@ impl Merge {
     }
 
     fn plan_lay_heavy(&mut self) -> KernelResult<()> {
+        if self.heavy.is_empty() && self.is_sorted_ordered {
+            for source in self.table.sources_slice_mut().iter_mut() {
+                source.rows.take_all();
+            }
+            self.is_sorted_ordered = false;
+            return Ok(());
+        }
         let allocator = self.heavy.allocator().clone();
         for heavy in self.heavy.iter_mut() {
             let mut buffers = AcVec::with_capacity_in(heavy.ranges.len(), allocator.clone())?;
@@ -1193,6 +1345,7 @@ impl Merge {
                 first: heavy.first,
                 start: heavy.start,
                 buffers,
+                runs: AcVec::new_in(allocator.clone()),
                 keys,
                 failed: Some(failed),
             }))?;
@@ -1203,15 +1356,21 @@ impl Merge {
     fn plan_fill(&mut self, spec: &JoinSpec) -> KernelResult<()> {
         let stride = spec.layout.stride();
         for (at, heavy) in self.heavy.iter_mut().enumerate() {
-            let Some(rows) = heavy.rows.take() else {
-                continue;
+            let rows = match std::mem::replace(&mut heavy.rows, HeavyRows::None) {
+                HeavyRows::None => continue,
+                HeavyRows::Owned(rows) => Some(rows),
+                HeavyRows::Borrowed => None,
             };
             let mut targets = [0; MOST_KEYS];
             for (target, key) in targets.iter_mut().zip(heavy.keys.iter()) {
                 *target = key.start;
             }
             for (range, sifted) in heavy.sifted.iter().enumerate() {
-                let own = HeavyRange { heavy: at, range, _rows: Arc::clone(&rows) };
+                let own = HeavyRange {
+                    heavy: at,
+                    range,
+                    _rows: rows.as_ref().map(Arc::clone),
+                };
                 self.round.push(Task::Fill(own, targets))?;
                 for (target, count) in targets.iter_mut().zip(sifted.counts) {
                     *target += (count * stride) as u64;
@@ -1427,6 +1586,76 @@ impl Merge {
             .and_then(|heavy| Some((heavy, *heavy.ranges.get(range.range)?)))
             .ok_or_else(|| KernelError::invalid("no such range of a heavy partition"))
     }
+}
+
+/// Slices pre-sorted `src_runs` across `Ordered` partitions via O(log N) binary search, appending
+/// each contiguous partition slice to `part_runs[partition]` and accumulating `part_counts[partition]`.
+///
+/// # Safety
+/// Each run in `src_runs` holds valid build rows of `stride` bytes starting with `W`, ordered in
+/// monotonically non-decreasing `parts.of(places.of(W::read(row).word()))` order.
+unsafe fn slice_sorted_ordered_runs<W: StoredWord>(
+    src_runs: &[RowRun],
+    stride: usize,
+    places: Places,
+    parts: PlacePartitions,
+    part_runs: &mut [AcVec<RowRun>],
+    part_counts: &mut [usize],
+) -> KernelResult<()> {
+    let part_count = part_runs.len();
+    #[inline(always)]
+    unsafe fn part_of<W: StoredWord>(
+        run: RowRun,
+        row: usize,
+        stride: usize,
+        places: Places,
+        parts: PlacePartitions,
+    ) -> usize {
+        // SAFETY: `row < run.rows` and each row starts with `W`.
+        let addr = run.start as u64 + (row * stride) as u64;
+        let word = unsafe { W::read(addr) }.word();
+        parts.of(places.of(word))
+    }
+
+    for &run in src_runs {
+        let mut pos = 0usize;
+        while pos < run.rows {
+            // SAFETY: `pos < run.rows`.
+            let p = unsafe { part_of::<W>(run, pos, stride, places, parts) };
+            if p >= part_count {
+                return Err(KernelError::invalid(format!(
+                    "sorted ordered key partition {p} out of bounds [count={part_count}]"
+                )));
+            }
+            // Fast O(1) path when the remaining tail of this run lies in a single partition.
+            // SAFETY: `run.rows - 1 < run.rows`.
+            let end = if unsafe { part_of::<W>(run, run.rows - 1, stride, places, parts) } == p {
+                run.rows
+            } else {
+                let mut lo = pos + 1;
+                let mut hi = run.rows;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    // SAFETY: `mid < run.rows`.
+                    if unsafe { part_of::<W>(run, mid, stride, places, parts) } <= p {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            };
+            let slice_rows = end - pos;
+            part_runs[p].push(RowRun {
+                // SAFETY: `pos <= run.rows` so `pos * stride` stays within the run allocation.
+                start: unsafe { run.start.add(pos * stride) },
+                rows: slice_rows,
+            })?;
+            part_counts[p] += slice_rows;
+            pos = end;
+        }
+    }
+    Ok(())
 }
 
 /// The ranges of at most `rows` rows of `run`.

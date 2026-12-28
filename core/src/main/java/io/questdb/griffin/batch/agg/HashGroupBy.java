@@ -101,9 +101,9 @@ final class HashGroupBy implements BatchOperator {
         morselSource = spec.isMorselOrdered() && segment == null ? open.getInputSource() : null;
         partCount = -1;
         if (segment != null) {
-            groups.open(open, segment.getActiveDriverCount(), segment.retainsNativePages());
+            groups.open(open, segment.getActiveDriverCount(), segment.retainsNativePages(), segment.rowBound());
         } else {
-            groups.open(open, 1, open.retainsInputPages());
+            groups.open(open, 1, open.retainsInputPages(), inputSize);
         }
         reader.open(input);
         if (segment != null) {

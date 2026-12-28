@@ -84,7 +84,7 @@ mod pages;
 mod texts;
 mod writer;
 
-pub use batch::{ColumnBuffer, Mapping, RowBatch, RowBatchDesc};
+pub use batch::{ColumnBuffer, FilterMask, Mapping, RowBatch, RowBatchDesc};
 pub use block::{
     address_rows, copy_row, copy_rows, fill_rows, Block, RowArray, RowBuffer, RowList, RowRun,
 };

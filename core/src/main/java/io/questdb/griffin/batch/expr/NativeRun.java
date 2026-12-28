@@ -250,6 +250,20 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     }
 
     /**
+     * Turns a trailing {@link NativePipelines#KIND_FILTER} step into {@link NativePipelines#KIND_FILTER_COUNT}
+     * when the consumer reads only the row count and no column values.
+     */
+    public void markCountOnly() {
+        if (stepCount > 0) {
+            final int lastStepKindIdx = (stepCount - 1) * STEP_LONGS;
+            if (steps.getQuick(lastStepKindIdx) == NativePipelines.KIND_FILTER) {
+                steps.setQuick(lastStepKindIdx, NativePipelines.KIND_FILTER_COUNT);
+                origins.clear();
+            }
+        }
+    }
+
+    /**
      * Prepares the calls for the steps added, of which {@code last} has the symbol tables of the output. With
      * {@code isWriting}, a step writes values.
      */

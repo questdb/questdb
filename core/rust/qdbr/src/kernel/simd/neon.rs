@@ -29,7 +29,7 @@
 //! executes; its loads and stores go through pointers to arrays at least as
 //! large as the access, as each block states.
 
-use super::{build_expand, KeyRange, Simd, Words, CHUNK, COMPRESS8};
+use super::{build_expand, is_non_decreasing_i64_scalar, KeyRange, Simd, Words, CHUNK, COMPRESS8};
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::aarch64::*;
 use std::hint::select_unpredictable;
@@ -536,6 +536,239 @@ impl Simd for Neon {
         }
         count + high.count_ones() as usize
     }
+
+    #[inline(always)]
+    fn max_u32(self, values: &[u32]) -> u32 {
+        // SAFETY: NEON is mandatory on AArch64; loads stay within `values`.
+        unsafe {
+            let mut ptr = values.as_ptr();
+            let mut rem = values.len();
+            let mut m0 = vdupq_n_u32(0);
+            let mut m1 = vdupq_n_u32(0);
+            let mut m2 = vdupq_n_u32(0);
+            let mut m3 = vdupq_n_u32(0);
+            while rem >= 16 {
+                m0 = vmaxq_u32(m0, vld1q_u32(ptr));
+                m1 = vmaxq_u32(m1, vld1q_u32(ptr.add(4)));
+                m2 = vmaxq_u32(m2, vld1q_u32(ptr.add(8)));
+                m3 = vmaxq_u32(m3, vld1q_u32(ptr.add(12)));
+                ptr = ptr.add(16);
+                rem -= 16;
+            }
+            let mut m = vmaxq_u32(vmaxq_u32(m0, m1), vmaxq_u32(m2, m3));
+            while rem >= 4 {
+                m = vmaxq_u32(m, vld1q_u32(ptr));
+                ptr = ptr.add(4);
+                rem -= 4;
+            }
+            let mut max = vmaxvq_u32(m);
+            for i in 0..rem {
+                max = max.max(*ptr.add(i));
+            }
+            max
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u8_64(self, src: *const u8, mask: u64, dst: *mut u8) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable bytes at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src, dst, 64) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 8 chunks of 8 bytes; before chunk `i`, `written <= i * 8 <= 56`, so storing
+        // 8 bytes at `dst + written` stays within `dst[..64]` and never clobbers unread `src`
+        // when `dst <= src`.
+        unsafe {
+            let mut counts = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(mask))));
+            for (i, byte) in mask.to_le_bytes().into_iter().enumerate() {
+                let v = vld1_u8(src.add(i * 8));
+                let idx = vld1_u8(COMPRESS8[byte as usize].as_ptr());
+                vst1_u8(dst.add(written), vtbl1_u8(v, idx));
+                written += counts as u8 as usize;
+                counts >>= 8;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u16_64(self, src: *const u16, mask: u64, dst: *mut u16) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable elements at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), 64 * 2) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 8 chunks of 8 `u16`s (16 bytes); before chunk `i`, `written <= i * 8 <= 56`.
+        unsafe {
+            let mut counts = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(mask))));
+            let ones = vdup_n_u8(1);
+            for (i, byte) in mask.to_le_bytes().into_iter().enumerate() {
+                let v = vld1q_u8(src.add(i * 8) as *const u8);
+                let p = vld1_u8(COMPRESS8[byte as usize].as_ptr());
+                let p2 = vadd_u8(p, p);
+                let p2_1 = vadd_u8(p2, ones);
+                let idx = vcombine_u8(vzip1_u8(p2, p2_1), vzip2_u8(p2, p2_1));
+                vst1q_u8(dst.add(written) as *mut u8, vqtbl1q_u8(v, idx));
+                written += counts as u8 as usize;
+                counts >>= 8;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u32_64(self, src: *const u32, mask: u64, dst: *mut u32) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable elements at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), 64 * 4) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 16 chunks of 4 `u32`s (16 bytes); before chunk `i`, `written <= i * 4 <= 60`.
+        unsafe {
+            let mut m = mask;
+            for i in 0..16 {
+                let nibble = (m & 15) as usize;
+                m >>= 4;
+                let v = vld1q_u8(src.add(i * 4) as *const u8);
+                let idx = vld1q_u8(COMPRESS4[nibble].as_ptr());
+                vst1q_u8(dst.add(written) as *mut u8, vqtbl1q_u8(v, idx));
+                written += COUNT4[nibble] as usize;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    unsafe fn compress_u64_64(self, src: *const u64, mask: u64, dst: *mut u64) -> usize {
+        if mask == 0 {
+            return 0;
+        }
+        if mask == u64::MAX {
+            if src != dst {
+                // SAFETY: caller guarantees 64 readable elements at `src` and 64 writable at `dst`.
+                unsafe { std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), 64 * 8) };
+            }
+            return 64;
+        }
+        let mut written = 0usize;
+        // SAFETY: 16 chunks of 4 `u64`s (32 bytes); before chunk `i`, `written <= i * 4 <= 60`.
+        unsafe {
+            let mut m = mask;
+            for i in 0..16 {
+                let nibble = (m & 15) as usize;
+                m >>= 4;
+                let v = vld1q_u8_x2(src.add(i * 4) as *const u8);
+                let idx = vld1q_u8_x2(COMPRESS4_U64[nibble].as_ptr());
+                let out_ptr = dst.add(written) as *mut u8;
+                vst1q_u8(out_ptr, vqtbl2q_u8(v, idx.0));
+                vst1q_u8(out_ptr.add(16), vqtbl2q_u8(v, idx.1));
+                written += COUNT4[nibble] as usize;
+            }
+        }
+        written
+    }
+
+    #[inline(always)]
+    fn is_non_decreasing_i64(
+        self,
+        values: &[i64],
+        sentinel: i64,
+        prev: &mut Option<i64>,
+        has_seen_sentinel: &mut bool,
+    ) -> bool {
+        if values.is_empty() {
+            return true;
+        }
+        // SAFETY: NEON is mandatory on AArch64; loads stay within `values`.
+        unsafe {
+            let sent_v = vdupq_n_s64(sentinel);
+            if *has_seen_sentinel {
+                let mut i = 0;
+                while i + 4 <= values.len() {
+                    let v0 = vld1q_s64(values.as_ptr().add(i));
+                    let v1 = vld1q_s64(values.as_ptr().add(i + 2));
+                    let all_sent = vandq_u64(vceqq_s64(v0, sent_v), vceqq_s64(v1, sent_v));
+                    if vminvq_u32(vreinterpretq_u32_u64(all_sent)) != u32::MAX {
+                        return false;
+                    }
+                    i += 4;
+                }
+                return is_non_decreasing_i64_scalar(
+                    &values[i..],
+                    sentinel,
+                    prev,
+                    has_seen_sentinel,
+                );
+            }
+            if !is_non_decreasing_i64_scalar(&values[..1], sentinel, prev, has_seen_sentinel) {
+                return false;
+            }
+            let mut i = 1usize;
+            if *has_seen_sentinel {
+                return self.is_non_decreasing_i64(&values[1..], sentinel, prev, has_seen_sentinel);
+            }
+            let mut last = prev.unwrap_or(i64::MIN);
+            let mut last_v = vdupq_n_s64(last);
+            while i + 4 <= values.len() {
+                let v0 = vld1q_s64(values.as_ptr().add(i));
+                let v1 = vld1q_s64(values.as_ptr().add(i + 2));
+                let has_sent = vorrq_u64(vceqq_s64(v0, sent_v), vceqq_s64(v1, sent_v));
+                if vmaxvq_u32(vreinterpretq_u32_u64(has_sent)) != 0 {
+                    *prev = Some(last);
+                    if !is_non_decreasing_i64_scalar(
+                        &values[i..i + 4],
+                        sentinel,
+                        prev,
+                        has_seen_sentinel,
+                    ) {
+                        return false;
+                    }
+                    i += 4;
+                    if *has_seen_sentinel {
+                        return self.is_non_decreasing_i64(
+                            &values[i..],
+                            sentinel,
+                            prev,
+                            has_seen_sentinel,
+                        );
+                    }
+                    last = prev.unwrap_or(i64::MIN);
+                    last_v = vdupq_n_s64(last);
+                    continue;
+                }
+                let p0 = vextq_s64::<1>(last_v, v0);
+                let p1 = vextq_s64::<1>(v0, v1);
+                let fell = vorrq_u64(vcgtq_s64(p0, v0), vcgtq_s64(p1, v1));
+                if vmaxvq_u32(vreinterpretq_u32_u64(fell)) != 0 {
+                    return false;
+                }
+                last_v = v1;
+                last = vgetq_lane_s64::<1>(v1);
+                i += 4;
+            }
+            *prev = Some(last);
+            is_non_decreasing_i64_scalar(&values[i..], sentinel, prev, has_seen_sentinel)
+        }
+    }
 }
 
 /// Bit weights for packing 16 lane masks into 2 bytes via `vpaddq_u8`.
@@ -580,6 +813,21 @@ const fn expand_bytes<const BYTES: usize>() -> [[u8; BYTES]; 16] {
 
 static EXPAND4_U64: [[u8; 32]; 16] = expand_bytes();
 static EXPAND4_U32: [[u8; 16]; 16] = expand_bytes();
+
+/// The bytes of the lanes of 8 bytes whose bits each mask of 4 has, in order, then zeros.
+static COMPRESS4_U64: [[u8; 32]; 16] = {
+    let mut table = [[0; 32]; 16];
+    let mut at = 0;
+    while at < 16 * 32 {
+        let (mask, byte) = (at / 32, at % 32);
+        let (lane, found) = (COMPRESS8[mask][byte / 8], mask.count_ones() as usize);
+        if byte / 8 < found {
+            table[mask][byte] = lane * 8 + byte as u8 % 8;
+        }
+        at += 1;
+    }
+    table
+};
 
 /// The set bits of each mask of 4: one load, where the instructions that count bits work on vectors.
 static COUNT4: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
