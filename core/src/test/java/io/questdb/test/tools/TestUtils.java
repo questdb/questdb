@@ -2822,6 +2822,31 @@ public final class TestUtils {
     }
 
     /**
+     * Runs the code on a new thread with a stack of {@code stackSize} bytes, 0 for the default size, and rethrows what
+     * it throws.
+     */
+    public static void runOnStack(long stackSize, LeakProneCode code) throws Exception {
+        final Throwable[] failure = new Throwable[1];
+        final Thread thread = new Thread(null, () -> {
+            try {
+                code.run();
+            } catch (Throwable th) {
+                failure[0] = th;
+            } finally {
+                Path.clearThreadLocals();
+            }
+        }, "sized-stack", stackSize);
+        thread.start();
+        thread.join();
+        if (failure[0] instanceof Exception e) {
+            throw e;
+        }
+        if (failure[0] instanceof Error e) {
+            throw e;
+        }
+    }
+
+    /**
      * Joins all workers against one bounded deadline. Workers still alive at the deadline are interrupted and
      * given a short bounded cleanup window before the method fails.
      */

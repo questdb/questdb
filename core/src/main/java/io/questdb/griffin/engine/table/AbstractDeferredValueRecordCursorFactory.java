@@ -73,7 +73,7 @@ abstract class AbstractDeferredValueRecordCursorFactory extends AbstractPageFram
     }
 
     private boolean lookupDeferredSymbol(PageFrameCursor pageFrameCursor) {
-        symbolKey = pageFrameCursor.getSymbolTable(columnIndex).keyOf(symbolFunc.getStrA(null), symbolKey);
+        symbolKey = ListedSymbolKeyFunction.keyOf(pageFrameCursor.getSymbolTable(columnIndex), symbolFunc, symbolKey);
         if (symbolKey == SymbolTable.VALUE_NOT_FOUND) {
             pageFrameCursor.close();
             return true;

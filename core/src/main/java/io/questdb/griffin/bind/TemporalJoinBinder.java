@@ -944,10 +944,7 @@ final class TemporalJoinBinder implements Mutable {
             final BoundExpression onKeyFilter = bindHorizonKeys(occurrence.getJoinCriteria(), null, horizonSlavePredicates, step,
                     masterOutput, masterAlias, slaveOutput, slaveAlias, executionContext);
             final BoundExpression keyFilter = JoinKeyRules.demoteUnkeyableHorizonKeys(ctx, step, onKeyFilter, masterOutput, slaveOutput, executionContext);
-            ExpressionNode slaveFilter = null;
-            for (int k = 0, m = horizonSlavePredicates.size(); k < m; k++) {
-                slaveFilter = ctx.combinePredicates(slaveFilter, horizonSlavePredicates.getQuick(k));
-            }
+            final ExpressionNode slaveFilter = ctx.combinePredicates(horizonSlavePredicates, 0);
             BoundExpression predicate = keyFilter;
             if (slaveFilter != null) {
                 predicate = keyFilter == null

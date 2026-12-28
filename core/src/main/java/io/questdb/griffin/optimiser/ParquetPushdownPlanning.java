@@ -149,8 +149,9 @@ final class ParquetPushdownPlanning {
         }
         final String name = call.getName();
         if (call.isAnd()) {
-            collect(call.argumentAt(0), input, sourceIndexes, target);
-            collect(call.argumentAt(1), input, sourceIndexes, target);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                collect(call.argumentAt(i), input, sourceIndexes, target);
+            }
         } else if (call.isOr()) {
             final int valueMark = target.valueMark();
             final int columnId = collectOrValues(call, input, sourceIndexes, -1, target);
