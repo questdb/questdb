@@ -264,7 +264,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
      * forward cursor reaches at natural exhaustion over that clamped range, WITHOUT the
      * O(rows) traverse. It is the companion to {@link #selectKthMatch}: it walks gens in
      * forward (cursor) order applying the IDENTICAL per-gen EXACT coverage predicate
-     * (true first/last posting read directly via {@code select*KthValue}, not the slack
+     * (the exact per-gen ordinals {@code clippedOrdinals} resolves, not the slack
      * max bound {@code size()} uses), summing the per-gen counts of fully-covered gens
      * and skipping ALL_DIRTY gens.
      * <p>
@@ -512,8 +512,8 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             int minKey = genLookup.getGenMinKey(g);
             int start = Unsafe.getInt(prefixSumAddr + (long) (key - minKey) * Integer.BYTES);
             int end = Unsafe.getInt(prefixSumAddr + (long) (key - minKey + 1) * Integer.BYTES);
-            // EXACT traverse predicate: the cursor's loadSparseGenByPrefixSum (and
-            // selectSparseKeyCount) record an entry for the key iff start != end. counts[start] > 0
+            // EXACT traverse predicate: the cursor's loadSparseGenByPrefixSum records an entry
+            // for the key iff start != end (clippedOrdinals applies the same test). counts[start] > 0
             // is NOT equivalent: for a key in [minKey, maxKey] but ABSENT from this gen (an SBBF
             // false-positive that reaches here) start == end, yet counts[start] is the NEXT active
             // key's count (> 0) — caching a spurious entry that points at a different key's postings.
@@ -1892,79 +1892,6 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         return lo - start;
     }
 
-    /**
-     * Count of {@code key}'s postings in dense gen {@code gen}. Mirrors the cursor's
-     * {@code getDenseGenKeyCount}: FLAT stride -> prefix {@code end - start}; DELTA stride ->
-     * {@code counts[localKey]}. Returns 0 when the stride is empty or the key absent.
-     */
-    private long selectDenseKeyCount(int key, int gen, int genKeyCount) {
-        if (key >= genKeyCount) {
-            return 0;
-        }
-        int stride = key / PostingIndexUtils.DENSE_STRIDE;
-        int localKey = key % PostingIndexUtils.DENSE_STRIDE;
-        long genAddr = valueMem.addressOf(genLookup.getGenFileOffset(gen));
-        long strideOff = Unsafe.getLong(genAddr + (long) stride * Long.BYTES);
-        long nextStrideOff = Unsafe.getLong(genAddr + (long) (stride + 1) * Long.BYTES);
-        if (nextStrideOff == strideOff) {
-            return 0;
-        }
-        long strideAddr = genAddr + PostingIndexUtils.strideIndexSize(genKeyCount) + strideOff;
-        byte mode = Unsafe.getByte(strideAddr);
-        if (mode == PostingIndexUtils.STRIDE_MODE_FLAT) {
-            long prefixAddr = strideAddr + PostingIndexUtils.STRIDE_FLAT_PREFIX_COUNTS_OFFSET;
-            int start = Unsafe.getInt(prefixAddr + (long) localKey * Integer.BYTES);
-            int end = Unsafe.getInt(prefixAddr + (long) (localKey + 1) * Integer.BYTES);
-            return end - start;
-        }
-        if (mode != PostingIndexUtils.STRIDE_MODE_DELTA) {
-            throw CairoException.critical(0).put(INDEX_CORRUPT).put(" [bad stride mode=").put(mode).put(']');
-        }
-        long countsAddr = strideAddr + PostingIndexUtils.STRIDE_MODE_PREFIX_SIZE;
-        return Unsafe.getInt(countsAddr + (long) localKey * Integer.BYTES);
-    }
-
-    /**
-     * Absolute row id of the 0-based {@code j}-th posting of {@code key} in dense gen {@code gen}.
-     * FLAT stride -> single {@code unpackValue} at {@code startCount + j}; DELTA stride -> resolve
-     * the per-key blob and delegate to {@link #selectKeyBlobOrdinal}. Caller guarantees
-     * {@code 0 <= j < count}.
-     */
-    private long selectDenseKthValue(int key, int gen, int genKeyCount, int j) {
-        int stride = key / PostingIndexUtils.DENSE_STRIDE;
-        int localKey = key % PostingIndexUtils.DENSE_STRIDE;
-        long genFileOffset = genLookup.getGenFileOffset(gen);
-        long genAddr = valueMem.addressOf(genFileOffset);
-        long strideOff = Unsafe.getLong(genAddr + (long) stride * Long.BYTES);
-        int siSize = PostingIndexUtils.strideIndexSize(genKeyCount);
-        long strideAddr = genAddr + siSize + strideOff;
-        long strideFileOffset = genFileOffset + siSize + strideOff;
-        byte mode = Unsafe.getByte(strideAddr);
-        int ks = PostingIndexUtils.keysInStride(genKeyCount, stride);
-        if (mode == PostingIndexUtils.STRIDE_MODE_FLAT) {
-            int bitWidth = Unsafe.getByte(strideAddr + 1) & 0xFF;
-            long baseValue = Unsafe.getLong(strideAddr + PostingIndexUtils.STRIDE_FLAT_BASE_OFFSET);
-            long prefixAddr = strideAddr + PostingIndexUtils.STRIDE_FLAT_PREFIX_COUNTS_OFFSET;
-            int startCount = Unsafe.getInt(prefixAddr + (long) localKey * Integer.BYTES);
-            if (bitWidth == 0) {
-                // Stride-wide FoR with zero range: every value equals baseValue.
-                return baseValue;
-            }
-            long dataAddr = strideAddr + PostingIndexUtils.strideFlatHeaderSize(ks);
-            return BitpackUtils.unpackValue(dataAddr, startCount + j, bitWidth, baseValue);
-        }
-        if (mode != PostingIndexUtils.STRIDE_MODE_DELTA) {
-            throw CairoException.critical(0).put(INDEX_CORRUPT).put(" [bad stride mode=").put(mode).put(']');
-        }
-        long countsAddr = strideAddr + PostingIndexUtils.STRIDE_MODE_PREFIX_SIZE;
-        int count = Unsafe.getInt(countsAddr + (long) localKey * Integer.BYTES);
-        long offsetsBase = countsAddr + (long) ks * Integer.BYTES;
-        long dataOffset = Unsafe.getLong(offsetsBase + (long) localKey * Long.BYTES);
-        long dataEndOffset = Unsafe.getLong(offsetsBase + (long) (localKey + 1) * Long.BYTES);
-        long encodedOffset = strideFileOffset + PostingIndexUtils.strideDeltaHeaderSize(ks) + dataOffset;
-        return selectKeyBlobOrdinal(encodedOffset, dataEndOffset - dataOffset, count, j);
-    }
-
     // Exists so the delta-blob selector is testable against a raw encoded blob, without constructing
     // a file-backed reader. That only works while the impl below stays static; if the selector ever
     // needs instance state, this delegate and its test must be reworked consciously, at compile time.
@@ -2106,56 +2033,6 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             return (high << bitsL) | low;
         }
         return Numbers.LONG_NULL;
-    }
-
-    /**
-     * Count of {@code key}'s postings in sparse gen {@code gen}. Mirrors the cursor's
-     * {@code getSparseGenKeyCount}: prefix-sum {@code start = prefixSum[key - minKey]}, then
-     * {@code counts[start]}. Returns 0 when the key is out of the gen's key range or absent.
-     */
-    private long selectSparseKeyCount(int key, int gen, int activeKeyCount) {
-        int minKey = genLookup.getGenMinKey(gen);
-        int maxKey = genLookup.getGenMaxKey(gen);
-        if (key < minKey || key > maxKey) {
-            return 0;
-        }
-        long genFileOffset = genLookup.getGenFileOffset(gen);
-        long prefixSumAddr = valueMem.addressOf(genLookup.getGenPrefixSumOffset(gen, valueMem));
-        int kk = key - minKey;
-        int start = Unsafe.getInt(prefixSumAddr + (long) kk * Integer.BYTES);
-        int end = Unsafe.getInt(prefixSumAddr + (long) (kk + 1) * Integer.BYTES);
-        // Equivalent to the cursor's start == end empty-key test (PostingIndexFwdReader's
-        // loadSparseGenByPrefixSum): prefix sums are monotonic non-decreasing so start > end
-        // cannot occur; >= is the same check, kept defensive against a corrupt prefix sum.
-        if (start >= end) {
-            return 0;
-        }
-        long countsBase = valueMem.addressOf(genFileOffset) + (long) activeKeyCount * Integer.BYTES;
-        return Unsafe.getInt(countsBase + (long) start * Integer.BYTES);
-    }
-
-    /**
-     * Absolute row id of the 0-based {@code j}-th posting of {@code key} in sparse gen {@code gen}.
-     * Resolves the per-key blob via the prefix-sum {@code start} index (mirroring
-     * {@code loadSparseGenByPrefixSum}) and delegates to {@link #selectKeyBlobOrdinal}.
-     * Caller guarantees {@code 0 <= j < count}.
-     */
-    private long selectSparseKthValue(int key, int gen, int activeKeyCount, int j) {
-        int minKey = genLookup.getGenMinKey(gen);
-        long genFileOffset = genLookup.getGenFileOffset(gen);
-        long prefixSumAddr = valueMem.addressOf(genLookup.getGenPrefixSumOffset(gen, valueMem));
-        int start = Unsafe.getInt(prefixSumAddr + (long) (key - minKey) * Integer.BYTES);
-        long genAddr = valueMem.addressOf(genFileOffset);
-        long countsBase = genAddr + (long) activeKeyCount * Integer.BYTES;
-        int count = Unsafe.getInt(countsBase + (long) start * Integer.BYTES);
-        long offsetsBase = countsBase + (long) activeKeyCount * Integer.BYTES;
-        long dataOffset = Unsafe.getLong(offsetsBase + (long) start * Long.BYTES);
-        int headerSize = PostingIndexUtils.genHeaderSizeSparse(activeKeyCount);
-        long dataEndOffset = start + 1 < activeKeyCount
-                ? Unsafe.getLong(offsetsBase + (long) (start + 1) * Long.BYTES)
-                : genLookup.getGenPrefixSumOffset(gen, valueMem) - genFileOffset - headerSize;
-        long encodedOffset = genFileOffset + headerSize + dataOffset;
-        return selectKeyBlobOrdinal(encodedOffset, dataEndOffset - dataOffset, count, j);
     }
 
     protected static long readVarBlockOffset(long offsetsAddr, int ordinal, boolean longOffsets) {
