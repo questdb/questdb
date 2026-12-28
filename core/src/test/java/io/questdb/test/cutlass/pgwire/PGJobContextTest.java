@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.PropertyKey;
 import io.questdb.ServerMain;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.PartitionBy;
@@ -90,6 +91,7 @@ import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -225,6 +227,8 @@ public class PGJobContextTest extends BasePGTest {
     @Override
     @Before
     public void setUp() {
+        // The tests wait for a line that CairoEngine logs, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(CairoEngine.class);
         super.setUp();
         selectCacheBlockCount = -1;
         sendBufferSize = 512 * (1 + bufferSizeRnd.nextInt(15));
@@ -244,6 +248,16 @@ public class PGJobContextTest extends BasePGTest {
         node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, walEnabled);
         node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
         inputRoot = TestUtils.getCsvRoot();
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(CairoEngine.class);
+        }
     }
 
     @Test

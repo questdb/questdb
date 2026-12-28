@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -73,6 +74,74 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .returns(expected);
+        });
+    }
+
+    @Test
+    public void testPostingIndexDistinctOverListOfTimestamps() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE d_events3 (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO d_events3 VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'A'),
+                        ('2024-01-01T12:00:00.000000Z', 'B'),
+                        ('2024-01-02T00:00:00.000000Z', 'A'),
+                        ('2024-01-02T06:00:00.000000Z', 'C')
+                    """);
+            engine.releaseAllWriters();
+            final String list = "ts IN ('2024-01-01T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T06:00:00.000000Z')";
+            for (String predicate : new String[]{list, list + " AND ts IN '2024-01'", "ts > '2023-12-31' AND " + list}) {
+                // the index would look A, B and C up at each of the timestamps
+                assertQuery("SELECT DISTINCT sym FROM d_events3 WHERE " + predicate + " ORDER BY sym")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("Interval forward scan on: d_events3")
+                        .withPlanNotContaining("PostingIndex")
+                        .returns("sym\nA\nC\n");
+            }
+            // one interval that is a range keeps the index
+            assertQuery("SELECT DISTINCT sym FROM d_events3 WHERE ts = '2024-01-01T00:00:00.000000Z' OR ts IN '2024-01-02' ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("PostingIndex op: distinct on: sym")
+                    .returns("sym\nA\nC\n");
+            // the timestamps a bind variable holds are not known at planning
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosTimestampDriver.floor("2024-01-02T06:00:00.000000Z"));
+            assertQuery("SELECT DISTINCT sym FROM d_events3 WHERE ts = $1 OR ts = '2024-01-01T00:00:00.000000Z' ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("PostingIndex op: distinct on: sym")
+                    .returns("sym\nA\nC\n");
+        });
+    }
+
+    @Test
+    public void testPostingIndexDistinctOverRepeatedTimestamps() throws Exception {
+        assertMemoryLeak(() -> {
+            // 80 rows of 2 symbols, 20 at each of 4 timestamps
+            execute("CREATE TABLE d_events4 (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO d_events4 SELECT ((x - 1) / 20 * 1_000_000)::TIMESTAMP, 'k' || (2 - x % 2) FROM long_sequence(80)");
+            engine.releaseAllWriters();
+            // 2 symbols at 2 timestamps are 4 lookups, one per 20 rows of the table
+            final String two = "'1970-01-01T00:00:01.000000Z', '1970-01-01T00:00:03.000000Z'";
+            assertQuery("SELECT DISTINCT sym FROM d_events4 WHERE ts IN (" + two + ") ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("PostingIndex op: distinct on: sym")
+                    .returns("sym\nk1\nk2\n");
+            // 2 more lookups cost more than the rows
+            assertQuery("SELECT DISTINCT sym FROM d_events4 WHERE ts IN (" + two + ", '1970-01-01T00:00:02.000000Z') ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanNotContaining("PostingIndex")
+                    .returns("sym\nk1\nk2\n");
+            // no timestamp
+            assertQuery("SELECT DISTINCT sym FROM d_events4 WHERE ts IN (" + two + ") AND ts IN '1971'")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .withPlanNotContaining("PostingIndex")
+                    .returns("sym\n");
         });
     }
 
