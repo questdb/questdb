@@ -98,12 +98,15 @@ public final class NativeJoins {
     private static final MethodHandle DESTROY_SPEC = NativeCalls.bind("qdb_join_destroy_spec", null, JAVA_LONG);
     private static final MethodHandle DROP_ROW_NUMBERS = NativeCalls.bind("qdb_join_drop_row_numbers", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FINISH = NativeCalls.bind("qdb_join_finish", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle FREE_PART = NativeCalls.bind("qdb_join_free_part", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle FREE_PART_COUNT = NativeCalls.bindGetter("qdb_join_free_parts", JAVA_LONG);
     private static final MethodHandle HAS_UNIQUE_KEYS = NativeCalls.bindGetter("qdb_join_has_unique_keys", JAVA_LONG);
     private static final MethodHandle IS_DONE_EARLY = NativeCalls.bindGetter("qdb_join_is_done_early", JAVA_LONG);
     private static final MethodHandle MERGE = NativeCalls.bind("qdb_join_merge", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT = NativeCalls.bind("qdb_join_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT_ROUND = NativeCalls.bind("qdb_join_next_round", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle PAIRS = NativeCalls.bindGetter("qdb_join_pairs", JAVA_LONG);
+    private static final MethodHandle PART_BYTES = NativeCalls.bindGetter("qdb_join_part_bytes", JAVA_LONG);
     private static final MethodHandle PUSH = NativeCalls.bind("qdb_join_push", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle READ_NUMBERED = NativeCalls.bind("qdb_join_read_numbered", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle READ_UNIT = NativeCalls.bind("qdb_join_reader_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -281,6 +284,24 @@ public final class NativeJoins {
         }
     }
 
+    /** Frees bulk part {@code part} of a completed build after all probes and readers stop. */
+    public static void freePart(long build, long part) {
+        try {
+            NativeCalls.check((long) FREE_PART.invokeExact(build, part));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Number of independently freeable bulk parts in a completed build, or 0 before completion. */
+    public static long freePartCount(long build) {
+        try {
+            return NativeCalls.check((long) FREE_PART_COUNT.invokeExact(build));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
     /**
      * Whether no two rows of the build have equal keys, where a join reads its rows.
      */
@@ -345,6 +366,15 @@ public final class NativeJoins {
     public static long pairs(long probe) {
         try {
             return NativeCalls.check((long) PAIRS.invokeExact(probe));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** Total bulk native bytes held across all freeable parts of a completed build. */
+    public static long partBytes(long build) {
+        try {
+            return NativeCalls.check((long) PART_BYTES.invokeExact(build));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

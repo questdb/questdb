@@ -488,6 +488,32 @@ pub extern "C" fn qdb_join_units(build: *const Held<EitherBuild>) -> i64 {
     call(CONTEXT, run)
 }
 
+/// Number of independently freeable bulk parts in a completed build (0 before completion).
+#[no_mangle]
+pub extern "C" fn qdb_join_free_parts(build: *const Held<EitherBuild>) -> i64 {
+    // SAFETY: Java passes a live build.
+    let run = || Ok(unsafe { live(build, "build") }?.value.free_parts());
+    read(CONTEXT, run)
+}
+
+/// Total bulk native bytes held across all freeable parts of a completed build.
+#[no_mangle]
+pub extern "C" fn qdb_join_part_bytes(build: *const Held<EitherBuild>) -> i64 {
+    // SAFETY: Java passes a live build.
+    let run = || Ok(unsafe { live(build, "build") }?.value.part_bytes());
+    read(CONTEXT, run)
+}
+
+/// Frees part `part` of a completed build once all probes and readers have finished.
+/// Threads may call this concurrently for distinct `part` indices.
+#[no_mangle]
+pub extern "C" fn qdb_join_free_part(build: *const Held<EitherBuild>, part: i64) -> i64 {
+    // SAFETY: Java calls this during teardown once all probes and readers stopped,
+    // with distinct `part` indices per thread.
+    let run = || unsafe { live(build, "build")?.value.free_part(size(part, "part")?) };
+    call(CONTEXT, run)
+}
+
 /// `is_observed`: 1 for a residual that Java tests and whose tests others observe, else 0.
 #[no_mangle]
 pub extern "C" fn qdb_join_create_probe(

@@ -36,6 +36,7 @@ import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.NativeBatch;
 import io.questdb.griffin.batch.NativeOutputs;
+import io.questdb.griffin.batch.ParallelFree;
 import io.questdb.griffin.batch.PipelineSink;
 import io.questdb.griffin.batch.scan.LateReadRows;
 import io.questdb.cairo.CairoException;
@@ -62,6 +63,8 @@ import java.util.function.LongConsumer;
  * one driver. {@link Reader}s then read the rows and the results in the order of the input, any number at a time.
  */
 final class StoredWindow implements PipelineSink, QuietCloseable {
+    // Transient per-thread context for synchronous `Rows.free()`; deferred frees on other threads see null and run serially.
+    private static final ThreadLocal<@Nullable SqlExecutionContext> FREE_CONTEXT = new ThreadLocal<>();
     // per-driver native batches and reusable scratch buffer for symbol dictionary pointers
     private final DriverBatches batches;
     private final ObjList<Driver> drivers;
@@ -77,6 +80,7 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
     private final WindowStep step;
     // the test hook that takes the bytes of the copies, see BatchTestHooks#setRetainedCopyObserver
     private @Nullable LongConsumer copyObserver;
+    private @Nullable SqlExecutionContext executionContext;
     private @Nullable ExecutionMemory executionMemory;
     private @Nullable ExecutionPin executionPin;
     private boolean isSpecLate;
@@ -178,13 +182,44 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
         }
     }
 
-    private @Nullable Throwable freeRows(@Nullable Throwable failure) {
+    private int countActiveDriverHandles() {
+        int count = 0;
         for (int i = 0, n = drivers.size(); i < n; i++) {
-            drivers.getQuick(i).freeRows();
+            if (drivers.getQuick(i).handle != 0) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private @Nullable Throwable freeRows(@Nullable Throwable failure) {
+        if (countActiveDriverHandles() > 1) {
+            failure = ParallelFree.runBestEffort(executionContext, drivers.size(), i -> drivers.getQuick(i).freeRows(), failure);
+        } else {
+            for (int i = 0, n = drivers.size(); i < n; i++) {
+                drivers.getQuick(i).freeRows();
+            }
         }
         final Rows freed = rows;
         rows = null;
-        return freed != null ? freed.release(failure) : failure;
+        if (freed == null) {
+            return failure;
+        }
+        final SqlExecutionContext context = executionContext;
+        if (context == null) {
+            return freed.release(failure);
+        }
+        final SqlExecutionContext prevContext = FREE_CONTEXT.get();
+        FREE_CONTEXT.set(context);
+        try {
+            return freed.release(failure);
+        } finally {
+            if (prevContext == null) {
+                FREE_CONTEXT.remove();
+            } else {
+                FREE_CONTEXT.set(prevContext);
+            }
+        }
     }
 
     private long getAllocator() {
@@ -234,6 +269,7 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
      * Opens the window for an execution, which then takes rows, about {@code expectedRows}, or -1 when nothing tells.
      */
     void open(SqlExecutionContext executionContext, long expectedRows) throws SqlException {
+        this.executionContext = executionContext;
         tracker = executionContext.getMemoryTracker();
         executionMemory = ExecutionMemory.of(executionContext);
         executionPin = null;
@@ -286,6 +322,7 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
 
     @Nullable Throwable release(@Nullable Throwable failure) {
         failure = freeRows(failure);
+        executionContext = null;
         executionMemory = null;
         executionPin = null;
         readerColumns.release();
@@ -582,6 +619,17 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
             }
             try {
                 if (exec != 0) {
+                    final SqlExecutionContext context = FREE_CONTEXT.get();
+                    if (context != null) {
+                        try {
+                            final int parts = Math.toIntExact(NativeWindow.freePartCount(exec));
+                            if (parts > 1 && NativeWindow.partBytes(exec) >= ParallelFree.MIN_BYTES) {
+                                failure = ParallelFree.runBestEffort(context, parts, part -> NativeWindow.freePart(exec, part), failure);
+                            }
+                        } catch (Throwable th) {
+                            failure = Misc.foldCleanupFailure(failure, th);
+                        }
+                    }
                     NativeWindow.destroy(exec);
                 }
                 for (int i = 0, n = held.size(); i < n; i++) {

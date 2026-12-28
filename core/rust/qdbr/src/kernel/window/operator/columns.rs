@@ -40,6 +40,7 @@ use crate::kernel::window::operator::batches::Batches;
 use crate::kernel::window::operator::spec::WindowSpec;
 use crate::kernel::window::{task_positions, tasks_of};
 use alloc_checked::claim::Claim;
+use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::ptr::copy_nonoverlapping;
 
@@ -66,7 +67,7 @@ pub(super) struct Table {
     /// one of a call on.
     columns: AcVec<Column>,
     /// The memory of the columns that the table has itself.
-    memory: AcVec<Shared<u64>>,
+    memory: AcVec<UnsafeCell<Shared<u64>>>,
     scattered: AcVec<Scattered>,
 }
 
@@ -113,9 +114,34 @@ impl Table {
     fn add_column(&mut self, width: usize, allocator: &QdbAllocator) -> KernelResult<Column> {
         let memory = Shared::new((self.rows * width).div_ceil(8), allocator)?;
         let column = Column { address: memory.address(), width };
-        self.memory.push(memory)?;
+        self.memory.push(UnsafeCell::new(memory))?;
         self.columns.push(column)?;
         Ok(column)
+    }
+
+    /// Number of independently freeable owned column allocations.
+    pub fn column_count(&self) -> usize {
+        self.memory.len()
+    }
+
+    /// Total bytes currently held across owned column allocations.
+    pub fn allocated_bytes(&self) -> usize {
+        // SAFETY: `memory` is not mutated concurrently with `allocated_bytes`.
+        self.memory
+            .iter()
+            .map(|m| unsafe { (*m.get()).allocated_bytes() })
+            .sum()
+    }
+
+    /// Frees owned column allocation `index` once no readers use this table.
+    ///
+    /// # Safety
+    /// No reader reads the table, and no two threads free the same `index` concurrently.
+    pub unsafe fn free_column(&self, index: usize) {
+        if let Some(cell) = self.memory.get(index) {
+            // SAFETY: caller guarantees exclusive access to this slot during teardown.
+            unsafe { *cell.get() = Shared::empty(self.memory.allocator()) };
+        }
     }
 
     /// The tasks that copy values together, or 0 if all are where the calls read them.

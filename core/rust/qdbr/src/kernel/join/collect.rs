@@ -102,6 +102,18 @@ impl Renew for Collected {
 }
 
 impl Collected {
+    /// Total bulk memory currently held by this driver's collected rows, arena, and linked values.
+    pub fn allocated_bytes(&self) -> usize {
+        let linked = self.values.as_ref().map_or(0, |v| v.rows.allocated_bytes());
+        self.rows.allocated_bytes() + self.arena.allocated() + self.apart.allocated_bytes() + linked
+    }
+
+    /// Releases all bulk row, arena, and linked-payload buffers held by this driver's collection.
+    pub fn free(&mut self) {
+        let mut excess = Excess::new(usize::MAX);
+        self.renew(&mut excess);
+    }
+
     pub fn boxed(spec: &JoinSpec, allocator: &QdbAllocator) -> KernelResult<Source> {
         let mut seen = AcVec::with_capacity_in(spec.keys.columns().len(), allocator.clone())?;
         seen.resize_with(spec.keys.columns().len(), || {

@@ -229,6 +229,12 @@ impl SharedOutput {
             && (self.aux_ptr == 0 || self.aux_ptr == desc.aux)
     }
 
+    /// Total memory currently retained by this detached output buffer.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        (self._data.capacity() + self._aux.capacity()) * size_of::<u64>()
+            + self._arena.as_ref().map_or(0, Arena::allocated)
+    }
+
     /// Re-validates that every non-null, non-empty `VARCHAR_SLICE` row in `desc` points into this
     /// shared output's detached arena. Non-`VARCHAR_SLICE` layouts are self-contained once matched.
     ///

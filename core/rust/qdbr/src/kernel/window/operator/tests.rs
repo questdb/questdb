@@ -6322,3 +6322,163 @@ fn dict_layout_passthrough_and_read_columns() {
     drop(allocator);
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn parallel_free_parts_releases_partitioned_and_unpartitioned_window_memory() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let total_rows = 70_000usize;
+    let driver_count = 4usize;
+
+    let keys_col: Vec<i64> = (0..total_rows as i64).map(|i| i % 2048).collect();
+    let vals_col: Vec<i64> = (0..total_rows as i64).map(|i| i * 3).collect();
+
+    for is_partitioned in [true, false] {
+        let keys = if is_partitioned {
+            vec![(0u32, SqlType::LONG)]
+        } else {
+            vec![]
+        };
+        let kept = [
+            Kept { column: 0, ty: SqlType::LONG, is_output: true },
+            Kept { column: 1, ty: SqlType::LONG, is_output: true },
+        ];
+        let order_keys = [KeyDesc {
+            column: 1,
+            ty: SqlType::LONG.code(),
+            flags: 0,
+            symbol_count: 0,
+        }];
+        let orders = [Order {
+            keys: &order_keys,
+            delivered_keys: 0,
+            has_exact_peers: false,
+        }];
+        let calls = [CallOver {
+            family: Family::Count,
+            args: &[1],
+            result: SqlType::LONG,
+            frame: Frame::RUNNING,
+            is_ignoring_nulls: false,
+            params: &[],
+            position: 0,
+            order: 0,
+        }];
+        let spec = Arc::new_in(
+            WindowSpec::new(&keys, &kept, &orders, &calls, None, &allocator).unwrap(),
+            allocator.clone(),
+        );
+        let exec =
+            WindowExecution::new(Arc::clone(&spec), total_rows as u64, 0, &allocator).unwrap();
+
+        // Before completion, free_parts and part_bytes report 0.
+        assert_eq!(exec.free_parts(), 0);
+        assert_eq!(exec.part_bytes(), 0);
+
+        let mut drivers: Vec<_> = (0..driver_count)
+            .map(|_| WindowDriver::new(Arc::clone(&spec), &allocator).unwrap())
+            .collect();
+        let per_driver = total_rows / driver_count;
+        for (d, driver) in drivers.iter_mut().enumerate() {
+            let start = d * per_driver;
+            let end = if d + 1 == driver_count {
+                total_rows
+            } else {
+                start + per_driver
+            };
+            let mut off = start;
+            while off < end {
+                let len = (end - off).min(BATCH_ROWS);
+                let descs = [
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: keys_col[off..off + len].as_ptr() as u64,
+                        data_size: (len * size_of::<i64>()) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: vals_col[off..off + len].as_ptr() as u64,
+                        data_size: (len * size_of::<i64>()) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                ];
+                let input = WindowInput {
+                    columns: &descs,
+                    rows: len,
+                    first_token: off as u64,
+                    lasting: &[0, 0],
+                    owners: &[],
+                };
+                // SAFETY: `descs` point to live slices for the push.
+                assert_eq!(
+                    unsafe { driver.push(&exec, &input) }.unwrap(),
+                    Progress::NeedsInput
+                );
+                off += len;
+            }
+            exec.finish(driver).unwrap();
+        }
+        loop {
+            // SAFETY: no SYMBOL columns.
+            let tasks = unsafe { exec.next_round(&[0, 0]) }.unwrap();
+            if tasks == 0 {
+                break;
+            }
+            for task in 0..tasks {
+                // SAFETY: each task runs once on an exclusive driver.
+                unsafe { exec.run(&mut drivers[task % driver_count], task) }.unwrap();
+            }
+        }
+        drop(drivers);
+
+        let parts = exec.free_parts();
+        let bytes_before = exec.part_bytes();
+        assert!(
+            parts > driver_count,
+            "is_partitioned={is_partitioned}: parts={parts}"
+        );
+        assert!(
+            bytes_before > 0,
+            "is_partitioned={is_partitioned}: bytes_before={bytes_before}"
+        );
+        // Out-of-range part must fail.
+        // SAFETY: `parts` is out of range.
+        assert!(unsafe { exec.free_part(parts) }.is_err());
+
+        // Free all parts concurrently across 4 threads.
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..driver_count {
+                let exec_ref = &exec;
+                let next_ref = &next;
+                scope.spawn(move || loop {
+                    let part = next_ref.fetch_add(1, Relaxed);
+                    if part >= parts {
+                        break;
+                    }
+                    // SAFETY: no readers are active and each thread frees distinct parts.
+                    unsafe { exec_ref.free_part(part) }.unwrap();
+                });
+            }
+        });
+
+        assert_eq!(
+            exec.part_bytes(),
+            0,
+            "is_partitioned={is_partitioned}: bytes remaining after parallel free"
+        );
+        // Idempotent second call on part 0 must succeed.
+        // SAFETY: no concurrent readers.
+        unsafe { exec.free_part(0) }.unwrap();
+
+        drop((exec, spec));
+    }
+
+    drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

@@ -130,6 +130,8 @@ public final class NativeWindow {
     private static final MethodHandle FAILURE = NativeCalls.bindGetter("qdb_window_failure", JAVA_LONG);
     private static final MethodHandle FAMILY = NativeCalls.bindGetter("qdb_window_family", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FINISH = NativeCalls.bind("qdb_window_finish", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle FREE_PART = NativeCalls.bind("qdb_window_free_part", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle FREE_PART_COUNT = NativeCalls.bindGetter("qdb_window_free_parts", JAVA_LONG);
     private static final MethodHandle HAS_TURN = NativeCalls.bindGetter("qdb_stream_window_has_turn", JAVA_LONG, JAVA_INT);
     private static final MethodHandle IS_STREAM = NativeCalls.bindGetter("qdb_window_is_stream", JAVA_LONG);
     private static final MethodHandle IS_STREAM_DONE = NativeCalls.bindGetter("qdb_stream_window_is_done", JAVA_LONG, JAVA_INT);
@@ -139,6 +141,7 @@ public final class NativeWindow {
     private static final MethodHandle NEXT_ROUND = NativeCalls.bind("qdb_window_next_round", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle NEXT_ROWS = NativeCalls.bind("qdb_window_reader_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT_STREAM = NativeCalls.bind("qdb_stream_window_next", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle PART_BYTES = NativeCalls.bindGetter("qdb_window_part_bytes", JAVA_LONG);
     private static final MethodHandle PART_COUNT = NativeCalls.bindGetter("qdb_window_parts", JAVA_LONG);
     private static final MethodHandle PUSH = NativeCalls.bind("qdb_window_push", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle PUSH_STREAM = NativeCalls.bind("qdb_stream_window_push", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG);
@@ -334,6 +337,28 @@ public final class NativeWindow {
     }
 
     /**
+     * Frees bulk part {@code part} of a completed window execution once all readers stop.
+     */
+    public static void freePart(long execution, long part) {
+        try {
+            NativeCalls.check((long) FREE_PART.invokeExact(execution, part));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Number of independently freeable bulk parts in a completed execution, or 0 before completion.
+     */
+    public static long freePartCount(long execution) {
+        try {
+            return NativeCalls.check((long) FREE_PART_COUNT.invokeExact(execution));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
      * Whether the morsel that {@code driver} reads has the turn, and so keeps it to its end.
      */
     public static boolean hasTurn(long stream, int driver) {
@@ -446,6 +471,17 @@ public final class NativeWindow {
     public static int nextStream(long stream, int driver, long batch) {
         try {
             return (int) NativeCalls.check((long) NEXT_STREAM.invokeExact(stream, driver, batch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Total bulk native bytes held across all freeable parts of a completed execution.
+     */
+    public static long partBytes(long execution) {
+        try {
+            return NativeCalls.check((long) PART_BYTES.invokeExact(execution));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

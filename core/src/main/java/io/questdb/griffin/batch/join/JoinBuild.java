@@ -35,6 +35,7 @@ import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.KeptRecords;
 import io.questdb.griffin.batch.NativeBatch;
+import io.questdb.griffin.batch.ParallelFree;
 import io.questdb.griffin.batch.PipelineSink;
 import io.questdb.griffin.batch.SegmentPreparation;
 import io.questdb.griffin.batch.SharedOpen;
@@ -109,6 +110,8 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
     private SqlExecutionCircuitBreaker circuitBreaker;
     // the specification of the execution
     private int current;
+    // execution context of the open run, cleared on release
+    private @Nullable SqlExecutionContext executionContext;
     // the rows that the build in the kernel expects
     private long expectedRows;
     private boolean hasDictionaries;
@@ -446,6 +449,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
 
     private void openRows(BatchOpen open) throws SqlException {
         final SqlExecutionContext executionContext = open.getExecutionContext();
+        this.executionContext = executionContext;
         analysis = PlanAnalysis.of(executionContext);
         circuitBreaker = executionContext.getCircuitBreaker();
         mergeObserver = executionContext.getCairoEngine().getBatchTestHooks().getMergeObserver();
@@ -459,7 +463,19 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         open.then(openDriversStep);
     }
 
+    private int countActiveDriverHandles(int fromIndex) {
+        int count = 0;
+        for (int i = fromIndex, n = drivers.size(); i < n; i++) {
+            if (drivers.getQuick(i).handle != 0) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     private @Nullable Throwable releaseRows(@Nullable Throwable failure) {
+        final SqlExecutionContext context = executionContext;
+        executionContext = null;
         // the drivers of the segment stop first
         failure = input.release(failure);
         for (int i = 0, n = drivers.size(); i < n; i++) {
@@ -468,12 +484,30 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         if (keepsRecords()) {
             failure = records.getQuick(current).release(failure);
         }
+        final long handle = rows;
+        if (handle != 0) {
+            try {
+                final int parts = Math.toIntExact(NativeJoins.freePartCount(handle));
+                if (parts > 1 && NativeJoins.partBytes(handle) >= ParallelFree.MIN_BYTES) {
+                    failure = ParallelFree.runBestEffort(context, parts, part -> NativeJoins.freePart(handle, part), failure);
+                }
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
         if (memory != null && failure == null) {
-            // the first driver collects few rows alone
-            for (int i = drivers.size() - 1; i > 0; i--) {
-                drivers.getQuick(i).destroy();
+            // the first driver collects few rows alone; after completion drivers 1..N are empty shells
+            if (!isComplete && countActiveDriverHandles(1) > 1) {
+                failure = ParallelFree.runBestEffort(context, drivers.size() - 1, i -> drivers.getQuick(i + 1).destroy(), failure);
+            } else {
+                for (int i = drivers.size() - 1; i > 0; i--) {
+                    drivers.getQuick(i).destroy();
+                }
             }
         } else {
+            if (!isComplete && countActiveDriverHandles(0) > 1) {
+                failure = ParallelFree.runBestEffort(context, drivers.size(), i -> drivers.getQuick(i).destroy(), failure);
+            }
             // the objects may have stopped half way
             destroy();
         }

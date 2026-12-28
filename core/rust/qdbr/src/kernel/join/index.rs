@@ -92,6 +92,7 @@ use crate::kernel::partition::Partitioning;
 use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::Block;
 use crate::kernel::simd::{dispatch, KeyRange, Simd, SimdTask, Tier};
+use std::cell::UnsafeCell;
 use std::hint::select_unpredictable;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -150,7 +151,7 @@ pub unsafe fn following<W: StoredWord>(row: u64, stride: usize) -> u64 {
 
 /// The index of a table whose rows lie by hash.
 pub struct Hashed {
-    entries: Block,
+    entries: UnsafeCell<Block>,
     /// The shift that makes the bits of the slot the lowest ones. Above them are those that
     /// every key of the table shares, because its input was partitioned by them.
     shift: u32,
@@ -161,6 +162,11 @@ pub struct Hashed {
     /// Where the rows of each partition end.
     ends: AcVec<AtomicU64>,
 }
+
+// SAFETY: `entries` is mutated exclusively during parallel teardown after all probes finish.
+unsafe impl Send for Hashed {}
+// SAFETY: as above.
+unsafe impl Sync for Hashed {}
 
 /// See [`Hashed::slots`].
 #[derive(Copy, Clone)]
@@ -204,7 +210,7 @@ impl Hashed {
         let mut ends = AcVec::with_capacity_in(1 << partition_bits, allocator.clone())?;
         ends.resize_with(1 << partition_bits, AtomicU64::default)?;
         Ok(Self {
-            entries: Block::zeroed(slots * size_of::<u64>(), allocator)?,
+            entries: UnsafeCell::new(Block::zeroed(slots * size_of::<u64>(), allocator)?),
             shift: 64 - bits - prior_bits,
             mask: slots - 1,
             slot_bits: bits - partition_bits,
@@ -220,11 +226,28 @@ impl Hashed {
     /// What finds an entry, for a loop to keep in registers.
     #[inline(always)]
     pub fn slots(&self) -> Slots {
+        // SAFETY: `entries` is immutable while probes and merge tasks read it.
+        let entries = unsafe { &*self.entries.get() };
         Slots {
-            entries: self.entries.ptr() as *mut u64,
+            entries: entries.ptr() as *mut u64,
             shift: self.shift,
             mask: self.mask,
         }
+    }
+
+    /// Bytes currently allocated for the hash table entries.
+    pub fn allocated_bytes(&self) -> usize {
+        // SAFETY: `entries` is not mutated concurrently with `allocated_bytes`.
+        unsafe { (*self.entries.get()).size() }
+    }
+
+    /// Frees the hash table entry block once no probes read the index.
+    ///
+    /// # Safety
+    /// No other thread reads or mutates this index concurrently.
+    pub unsafe fn free_memory(&self, allocator: &QdbAllocator) {
+        // SAFETY: caller guarantees exclusive access during teardown.
+        unsafe { *self.entries.get() = Block::empty(allocator) };
     }
 
     /// The slots of the partition `partition`.
@@ -235,7 +258,8 @@ impl Hashed {
     /// The entry of `slot`.
     #[inline(always)]
     pub fn entry(&self, slot: usize) -> *mut u64 {
-        debug_assert!(slot * 8 < self.entries.size());
+        // SAFETY: `entries` is immutable during build/probe.
+        debug_assert!(slot * 8 < unsafe { (*self.entries.get()).size() });
         self.slots().entry(slot)
     }
 
@@ -310,10 +334,32 @@ impl Index {
         KeySet::bytes(places) <= rows.saturating_mul(GROWTH * size_of::<u64>()) as u64
     }
 
+    /// Total bulk memory currently held by this index.
+    pub fn allocated_bytes(&self) -> usize {
+        match self {
+            Index::Hashed(index) => index.allocated_bytes(),
+            Index::Set(set) => set.size(),
+            Index::Ordered(index) => index.size(),
+        }
+    }
+
+    /// Frees bulk memory held by this index once no probes read the table.
+    ///
+    /// # Safety
+    /// No other thread reads or mutates this index concurrently.
+    pub unsafe fn free_memory(&self, allocator: &QdbAllocator) {
+        match self {
+            // SAFETY: forwarded to the caller, in all arms.
+            Index::Hashed(index) => unsafe { index.free_memory(allocator) },
+            Index::Set(set) => unsafe { set.free_memory(allocator) },
+            Index::Ordered(index) => unsafe { index.free_memory(allocator) },
+        }
+    }
+
     /// Whether a search asks for memory ahead, in a table of `row_bytes` bytes of rows.
     pub fn is_large(&self, row_bytes: usize) -> bool {
         let bytes = match self {
-            Index::Hashed(index) => index.entries.size() + row_bytes,
+            Index::Hashed(index) => index.allocated_bytes() + row_bytes,
             Index::Set(set) => set.size(),
             Index::Ordered(index) => index.size(),
         };

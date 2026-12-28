@@ -561,6 +561,18 @@ impl<T: Copy> Shared<T> {
         Ok(Self { cells })
     }
 
+    /// An empty shared buffer owning zero bytes.
+    pub fn empty(allocator: &QdbAllocator) -> Self {
+        let cells: Box<[UnsafeCell<MaybeUninit<T>>; 0], QdbAllocator> =
+            Box::new_in([], allocator.clone());
+        Self { cells }
+    }
+
+    /// Bytes currently allocated for this buffer.
+    pub fn allocated_bytes(&self) -> usize {
+        self.cells.len() * size_of::<T>()
+    }
+
     pub fn len(&self) -> usize {
         self.cells.len()
     }

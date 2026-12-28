@@ -199,6 +199,11 @@ impl Spread {
         self.rows
     }
 
+    /// Total memory currently held by this spread's row buffers.
+    pub fn allocated_bytes(&self) -> usize {
+        self.parts.iter().map(RowBuffer::allocated_bytes).sum()
+    }
+
     /// Moves everything out, for a task that splits the rows.
     pub fn take_all(&mut self) -> Self {
         let allocator = self.parts.allocator().clone();

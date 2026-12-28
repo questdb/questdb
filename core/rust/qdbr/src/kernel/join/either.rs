@@ -281,6 +281,34 @@ impl EitherBuild {
         }
     }
 
+    /// See [`Build::free_parts`].
+    pub fn free_parts(&self) -> usize {
+        match self {
+            Self::Keyed(build) => build.free_parts(),
+            Self::Block { .. } => 0,
+        }
+    }
+
+    /// See [`Build::part_bytes`].
+    pub fn part_bytes(&self) -> usize {
+        match self {
+            Self::Keyed(build) => build.part_bytes(),
+            Self::Block { .. } => 0,
+        }
+    }
+
+    /// See [`Build::free_part`].
+    ///
+    /// # Safety
+    /// As for [`Build::free_part`].
+    pub unsafe fn free_part(&self, part: usize) -> KernelResult<()> {
+        match self {
+            // SAFETY: forwarded to the caller.
+            Self::Keyed(build) => unsafe { build.free_part(part) },
+            Self::Block { .. } => Err(KernelError::invalid("no free part of a block join")),
+        }
+    }
+
     /// See [`Build::attach_runtime_filter`].
     pub fn attach_runtime_filter(
         &self,

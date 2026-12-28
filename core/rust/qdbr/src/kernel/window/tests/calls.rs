@@ -344,3 +344,66 @@ fn descriptions_that_are_wrong_are_errors() {
     assert_eq!((family("RANK"), family("rank")), (Family::Rank as i64, -1));
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn window_free_part_ffi_handles_errors_pre_completion_and_partial_teardown() {
+    // Null handle checks across all three FFI entry points.
+    assert_eq!(qdb_window_free_parts(null()), FAILED_CALL);
+    assert_eq!(qdb_window_part_bytes(null()), FAILED_CALL);
+    assert_eq!(qdb_window_free_part(null(), 0), FAILED_CALL);
+
+    let mut rng = StdRng::seed_from_u64(7);
+    let relation = relation(&mut rng);
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let allocator: *const QdbAllocator = &allocator;
+
+    let spec = address(with_description(true, |desc| {
+        qdb_window_create_spec(desc, allocator)
+    }));
+    let execution = address(qdb_window_create(spec, allocator, ROWS as i64, 0));
+    let driver = address(qdb_window_create_driver(spec, allocator));
+    let batch = relation.batch(&relation.rows, &mut rng);
+    assert_eq!(
+        qdb_window_push(execution, driver, &input_of(&batch, ROWS)),
+        NEEDS_INPUT,
+        "{}",
+        failure_message()
+    );
+    batch.end();
+
+    // Before completion: 0 freeable parts, 0 part bytes, and `free_part` fails cleanly.
+    assert_eq!(qdb_window_free_parts(execution), 0);
+    assert_eq!(qdb_window_part_bytes(execution), 0);
+    assert_eq!(qdb_window_free_part(execution, 0), FAILED_CALL);
+    assert!(!failure_message().is_empty());
+
+    // Finish and run rounds to completion.
+    assert_eq!(qdb_window_finish(execution, driver), 0);
+    let symbols = relation.symbols();
+    let symbols = [0, symbols[2], 0];
+    loop {
+        let calls = qdb_window_next_round(execution, symbols.as_ptr(), 3);
+        assert_ne!(calls, FAILED_CALL, "{}", failure_message());
+        if calls == 0 {
+            break;
+        }
+        for call in 0..calls {
+            assert_eq!(qdb_window_run(execution, driver, call), 0);
+        }
+    }
+    qdb_window_destroy_driver(driver);
+
+    let parts = qdb_window_free_parts(execution);
+    assert!(parts >= 1);
+    assert!(qdb_window_part_bytes(execution) > 0);
+    assert_eq!(qdb_window_free_part(execution, -1), FAILED_CALL);
+    assert_eq!(qdb_window_free_part(execution, parts), FAILED_CALL);
+
+    // Partial teardown: free part 0 twice idempotently, leave remaining parts for destroy.
+    assert_eq!(qdb_window_free_part(execution, 0), 0);
+    assert_eq!(qdb_window_free_part(execution, 0), 0);
+    qdb_window_destroy(execution);
+    qdb_window_destroy_spec(spec);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use qdb_core::memory_tracker::{Breach, MemoryScope, MemoryTracker, Workload};
 
+pub mod block_pool;
+
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -490,6 +492,10 @@ impl QdbAllocator {
                 });
                 return Err(AllocError);
             }
+            let headroom = rss_mem_limit - new_rss_mem_used;
+            if block_pool::reserved_bytes() > headroom {
+                block_pool::trim_to(headroom);
+            }
         }
         Ok(())
     }
@@ -714,20 +720,121 @@ impl QdbAllocator {
             self.credit_tracker(bytes);
         }
     }
+    unsafe fn grow_impl(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+        is_zeroed: bool,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        assert!(new_layout.size() > old_layout.size());
+        let delta = new_layout.size() - old_layout.size();
+        let old_aligned = Self::aligned_layout(old_layout)?;
+        let new_aligned = Self::aligned_layout(new_layout)?;
+        let rss_limit = self.mem_tracking().rss_mem_limit.load(Ordering::Relaxed);
+        let allocated = self.reserve_then(delta, || unsafe {
+            match (
+                block_pool::pool_bin(old_aligned),
+                block_pool::pool_bin(new_aligned),
+            ) {
+                (Some(old_bin), Some(new_bin)) if old_bin == new_bin => {
+                    if is_zeroed {
+                        ptr.as_ptr().add(old_layout.size()).write_bytes(0, delta);
+                    }
+                    Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()))
+                }
+                (Some(old_bin), Some(new_bin)) => {
+                    let new_slice = block_pool::alloc_for_grow(
+                        new_bin,
+                        old_layout.size(),
+                        new_layout.size(),
+                        is_zeroed,
+                    )?;
+                    std::ptr::copy_nonoverlapping(
+                        ptr.as_ptr(),
+                        new_slice.as_ptr().cast::<u8>(),
+                        old_layout.size(),
+                    );
+                    #[cfg(test)]
+                    ptr.write_bytes(0xA5, old_aligned.size());
+                    block_pool::free(ptr, old_bin, rss_limit);
+                    Ok(new_slice)
+                }
+                (None, Some(new_bin)) => {
+                    let new_slice = block_pool::alloc_for_grow(
+                        new_bin,
+                        old_layout.size(),
+                        new_layout.size(),
+                        is_zeroed,
+                    )?;
+                    std::ptr::copy_nonoverlapping(
+                        ptr.as_ptr(),
+                        new_slice.as_ptr().cast::<u8>(),
+                        old_layout.size(),
+                    );
+                    #[cfg(test)]
+                    ptr.write_bytes(0xA5, old_aligned.size());
+                    Global.deallocate(ptr, old_aligned);
+                    Ok(new_slice)
+                }
+                (Some(old_bin), None) => {
+                    let new_slice = block_pool::global_alloc_with_retry(|| {
+                        if is_zeroed {
+                            Global.allocate_zeroed(new_aligned)
+                        } else {
+                            Global.allocate(new_aligned)
+                        }
+                    })?;
+                    std::ptr::copy_nonoverlapping(
+                        ptr.as_ptr(),
+                        new_slice.as_ptr().cast::<u8>(),
+                        old_layout.size(),
+                    );
+                    #[cfg(test)]
+                    ptr.write_bytes(0xA5, old_aligned.size());
+                    block_pool::free(ptr, old_bin, rss_limit);
+                    Ok(NonNull::slice_from_raw_parts(
+                        new_slice.cast(),
+                        new_layout.size(),
+                    ))
+                }
+                (None, None) => block_pool::global_alloc_with_retry(|| {
+                    if is_zeroed {
+                        Global.grow_zeroed(ptr, old_aligned, new_aligned)
+                    } else {
+                        Global.grow(ptr, old_aligned, new_aligned)
+                    }
+                }),
+            }
+        })?;
+        self.track_grow(delta);
+        Ok(allocated)
+    }
 }
 
 unsafe impl Allocator for QdbAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let aligned_layout = Self::aligned_layout(layout)?;
-        let allocated = self.reserve_then(layout.size(), || Global.allocate(aligned_layout))?;
+        let allocated = self.reserve_then(layout.size(), || {
+            if let Some(bin) = block_pool::pool_bin(aligned_layout) {
+                block_pool::alloc(bin, layout.size(), false)
+            } else {
+                block_pool::global_alloc_with_retry(|| Global.allocate(aligned_layout))
+            }
+        })?;
         self.track_allocate(layout.size());
         Ok(allocated)
     }
 
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let aligned_layout = Self::aligned_layout(layout)?;
-        let allocated =
-            self.reserve_then(layout.size(), || Global.allocate_zeroed(aligned_layout))?;
+        let allocated = self.reserve_then(layout.size(), || {
+            if let Some(bin) = block_pool::pool_bin(aligned_layout) {
+                block_pool::alloc(bin, layout.size(), true)
+            } else {
+                block_pool::global_alloc_with_retry(|| Global.allocate_zeroed(aligned_layout))
+            }
+        })?;
         self.track_allocate(layout.size());
         Ok(allocated)
     }
@@ -740,7 +847,12 @@ unsafe impl Allocator for QdbAllocator {
             // so that a test sees who still reads the block
             #[cfg(test)]
             ptr.write_bytes(0xA5, aligned.size());
-            Global.deallocate(ptr, aligned);
+            if let Some(bin) = block_pool::pool_bin(aligned) {
+                let rss_limit = self.mem_tracking().rss_mem_limit.load(Ordering::Relaxed);
+                block_pool::free(ptr, bin, rss_limit);
+            } else {
+                Global.deallocate(ptr, aligned);
+            }
             self.track_deallocate(layout.size());
         }
     }
@@ -751,15 +863,7 @@ unsafe impl Allocator for QdbAllocator {
         old_layout: Layout,
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        assert!(new_layout.size() > old_layout.size());
-        let delta = new_layout.size() - old_layout.size();
-        let old_aligned_layout = Self::aligned_layout(old_layout)?;
-        let new_aligned_layout = Self::aligned_layout(new_layout)?;
-        let allocated = self.reserve_then(delta, || unsafe {
-            Global.grow(ptr, old_aligned_layout, new_aligned_layout)
-        })?;
-        self.track_grow(delta);
-        Ok(allocated)
+        self.grow_impl(ptr, old_layout, new_layout, false)
     }
 
     unsafe fn grow_zeroed(
@@ -768,15 +872,7 @@ unsafe impl Allocator for QdbAllocator {
         old_layout: Layout,
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        assert!(new_layout.size() > old_layout.size());
-        let delta = new_layout.size() - old_layout.size();
-        let old_aligned_layout = Self::aligned_layout(old_layout)?;
-        let new_aligned_layout = Self::aligned_layout(new_layout)?;
-        let allocated = self.reserve_then(delta, || unsafe {
-            Global.grow_zeroed(ptr, old_aligned_layout, new_aligned_layout)
-        })?;
-        self.track_grow(delta);
-        Ok(allocated)
+        self.grow_impl(ptr, old_layout, new_layout, true)
     }
 
     unsafe fn shrink(
@@ -787,13 +883,63 @@ unsafe impl Allocator for QdbAllocator {
     ) -> Result<NonNull<[u8]>, AllocError> {
         assert!(new_layout.size() < old_layout.size());
         let delta = old_layout.size() - new_layout.size();
-        let allocated = Global
-            .shrink(
-                ptr,
-                Self::aligned_layout(old_layout)?,
-                Self::aligned_layout(new_layout)?,
-            )
-            .map_err(|error| save_oom_err(error, delta))?;
+        let old_aligned = Self::aligned_layout(old_layout)?;
+        let new_aligned = Self::aligned_layout(new_layout)?;
+        let rss_limit = self.mem_tracking().rss_mem_limit.load(Ordering::Relaxed);
+        let allocated = match (
+            block_pool::pool_bin(old_aligned),
+            block_pool::pool_bin(new_aligned),
+        ) {
+            (Some(old_bin), Some(new_bin)) if old_bin == new_bin => {
+                #[cfg(test)]
+                ptr.as_ptr().add(new_layout.size()).write_bytes(0xA5, delta);
+                NonNull::slice_from_raw_parts(ptr, new_layout.size())
+            }
+            (Some(old_bin), Some(new_bin)) => {
+                let new_slice = block_pool::alloc(new_bin, new_layout.size(), false)
+                    .map_err(|error| save_oom_err(error, delta))?;
+                std::ptr::copy_nonoverlapping(
+                    ptr.as_ptr(),
+                    new_slice.as_ptr().cast::<u8>(),
+                    new_layout.size(),
+                );
+                #[cfg(test)]
+                ptr.write_bytes(0xA5, old_aligned.size());
+                block_pool::free(ptr, old_bin, rss_limit);
+                new_slice
+            }
+            (None, Some(new_bin)) => {
+                let new_slice = block_pool::alloc(new_bin, new_layout.size(), false)
+                    .map_err(|error| save_oom_err(error, delta))?;
+                std::ptr::copy_nonoverlapping(
+                    ptr.as_ptr(),
+                    new_slice.as_ptr().cast::<u8>(),
+                    new_layout.size(),
+                );
+                #[cfg(test)]
+                ptr.write_bytes(0xA5, old_aligned.size());
+                Global.deallocate(ptr, old_aligned);
+                new_slice
+            }
+            (Some(old_bin), None) => {
+                let new_slice =
+                    block_pool::global_alloc_with_retry(|| Global.allocate(new_aligned))
+                        .map_err(|error| save_oom_err(error, delta))?;
+                std::ptr::copy_nonoverlapping(
+                    ptr.as_ptr(),
+                    new_slice.as_ptr().cast::<u8>(),
+                    new_layout.size(),
+                );
+                #[cfg(test)]
+                ptr.write_bytes(0xA5, old_aligned.size());
+                block_pool::free(ptr, old_bin, rss_limit);
+                NonNull::slice_from_raw_parts(new_slice.cast(), new_layout.size())
+            }
+            (None, None) => {
+                block_pool::global_alloc_with_retry(|| Global.shrink(ptr, old_aligned, new_aligned))
+                    .map_err(|error| save_oom_err(error, delta))?
+            }
+        };
         self.track_shrink(delta);
         Ok(allocated)
     }

@@ -289,6 +289,33 @@ impl Group {
         self.sources.len()
     }
 
+    /// Total bulk bytes held by this partition group's row buffers.
+    pub fn allocated_bytes(&self) -> usize {
+        self._buffers.iter().map(RowBuffer::allocated_bytes).sum()
+    }
+
+    /// Releases all row buffers and retained function state held by this group.
+    pub fn free(&mut self) {
+        let allocator = self.allocator().clone();
+        self._buffers = AcVec::new_in(allocator.clone());
+        self.sources = Sources::new(0, &allocator);
+        self.numbering = None;
+        self.partitions = None;
+        self.perm = None;
+        self.prefix_borders = None;
+        self.perm_out = None;
+        *self
+            .large_runs
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = AcVec::new_in(allocator.clone());
+        self.large_sort = None;
+        self.peers = None;
+        self.functions = AcVec::new_in(allocator.clone());
+        self.rests = AcVec::new_in(allocator.clone());
+        self.kept = AcVec::new_in(allocator.clone());
+        self.failed = FailedCells::new(&allocator);
+    }
+
     fn allocator(&self) -> &QdbAllocator {
         self.functions.allocator()
     }

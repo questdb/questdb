@@ -63,6 +63,7 @@ use crate::kernel::row_store::{Block, FailedCells, RowBuffer, RowRun};
 use crate::kernel::runtime_filter::{FilterPartial, FilterState, JoinBuildPlan, RuntimeFilter};
 use crate::kernel::simd::{KeyRange, Tier};
 use crate::kernel::symbol_map::{SymbolMap, SymbolMapDesc};
+use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -227,25 +228,18 @@ impl Build {
         let empty = AcVec::new_in(self.spare_sources.allocator().clone());
         let mut sources = std::mem::replace(&mut self.spare_sources, empty);
         sources.clear();
+        let own = self.spare_sources.allocator().clone();
         if let Some(mut merge) = self.rounds.renew(sources) {
-            std::mem::swap(&mut merge.table.sources, &mut self.spare_sources);
+            while let Some(cell) = pop(&mut merge.table.sources) {
+                let source = cell.into_inner();
+                if self.spare_sources.is_empty() && Box::allocator(&source).shares_accounts(&own) {
+                    let _ = self.spare_sources.push(source);
+                }
+            }
             *spare = Some(merge);
         }
         if let Some(merge) = spare {
             merge.renew(excess);
-        }
-        // Only retain a source whose allocator shares accounts with this build's ExecutionMemory,
-        // never recycling a parallel worker driver's per-execution MemoryTracker source into driver 0.
-        let own = self.spare_sources.allocator().clone();
-        if let Some(at) = self
-            .spare_sources
-            .iter()
-            .position(|source| Box::allocator(source).shares_accounts(&own))
-        {
-            self.spare_sources.swap(0, at);
-            self.spare_sources.truncate(1);
-        } else {
-            self.spare_sources.clear();
         }
         for source in self.spare_sources.iter_mut() {
             source.renew(excess);
@@ -380,6 +374,67 @@ impl Build {
     /// The parts in which threads read the build rows once every probe ended.
     pub fn units(&self) -> KernelResult<usize> {
         Ok(self.table()?.units.len())
+    }
+
+    /// Number of independently freeable bulk parts in a completed build (0 before completion).
+    /// Layout is immutable once built: `0` = index, `1..=sources.len()` = driver sources,
+    /// `1 + sources.len()..` = laid-out partition row blocks.
+    pub fn free_parts(&self) -> usize {
+        match self.rounds.result() {
+            Ok(merge) => 1 + merge.table.sources.len() + merge.table.blocks.len(),
+            Err(_) => 0,
+        }
+    }
+
+    /// Total bulk native bytes across all freeable parts of a completed build (0 before completion).
+    pub fn part_bytes(&self) -> usize {
+        let Ok(merge) = self.rounds.result() else {
+            return 0;
+        };
+        let table = &merge.table;
+        // SAFETY: `part_bytes` runs before parallel `free_part` mutates `sources` or `blocks`.
+        let sources_bytes: usize = unsafe { table.sources_slice() }
+            .iter()
+            .map(|s| s.allocated_bytes())
+            .sum();
+        // SAFETY: `blocks` is not mutated concurrently with `part_bytes`.
+        let blocks_bytes: usize = table
+            .blocks
+            .iter()
+            .map(|b| unsafe { (*b.get()).size() })
+            .sum();
+        table.index.allocated_bytes() + sources_bytes + blocks_bytes
+    }
+
+    /// Frees bulk memory of freeable part `part` once no probes or readers use the table.
+    /// Threads may call this concurrently for distinct `part` indices. Idempotent per part.
+    ///
+    /// # Safety
+    /// No probe, reader, or other thread reads the table, and no two threads call `free_part`
+    /// concurrently with the same `part`.
+    pub unsafe fn free_part(&self, part: usize) -> KernelResult<()> {
+        let table = self.table()?;
+        let sources_len = table.sources.len();
+        let blocks_len = table.blocks.len();
+        let total = 1 + sources_len + blocks_len;
+        if part >= total {
+            return Err(KernelError::invalid(format!(
+                "no free part {part} of a join build"
+            )));
+        }
+        let allocator = table.units.allocator();
+        if part == 0 {
+            // SAFETY: caller guarantees exclusive access to part 0 during teardown.
+            unsafe { table.index.free_memory(allocator) };
+        } else if part <= sources_len {
+            // SAFETY: caller guarantees exclusive access to this source slot during teardown.
+            unsafe { (*table.sources[part - 1].get()).free() };
+        } else {
+            let block_idx = part - 1 - sources_len;
+            // SAFETY: caller guarantees exclusive access to this block slot during teardown.
+            unsafe { *table.blocks[block_idx].get() = Block::empty(allocator) };
+        }
+        Ok(())
     }
 }
 
@@ -562,8 +617,17 @@ impl Merge {
         } = self;
         *rf_mapped_seen = None;
         *rf_symbol_oob_null = false;
-        table.sources = sources;
+        let mut incoming_sources = sources;
+        table.sources.clear();
+        table.sources.reserve(incoming_sources.len())?;
+        while let Some(source) = pop(&mut incoming_sources) {
+            table.sources.push(UnsafeCell::new(source))?;
+        }
         let Table { sources, runs, units, .. } = table;
+        // SAFETY: `&mut self` gives exclusive access to `table.sources`; `UnsafeCell<Source>` is `#[repr(transparent)]`.
+        let sources: &mut [Source] = unsafe {
+            std::slice::from_raw_parts_mut(sources.as_mut_ptr().cast::<Source>(), sources.len())
+        };
         let allocator = units.allocator();
         let stride = spec.layout.stride();
         self.rows = sources.iter().map(|source| source.rows.rows()).sum();
@@ -722,7 +786,9 @@ impl Merge {
         }
         self.table.complete(spec)?;
         self.table.numbers = self.number_rows(spec)?;
-        self.table.blocks.extend(self.rows_block.take())?;
+        if let Some(block) = self.rows_block.take() {
+            self.table.blocks.push(UnsafeCell::new(block))?;
+        }
         if self.rows >= MANY_ROWS {
             self.renew_work(&mut Excess::new(usize::MAX));
         }
@@ -830,7 +896,7 @@ impl Merge {
         let stride = spec.layout.stride();
         let allocator = self.seen.allocator().clone();
         let mut runs = AcVec::new_in(allocator.clone());
-        for source in self.table.sources.iter_mut() {
+        for source in self.table.sources_slice_mut().iter_mut() {
             source.rows.runs(stride, &mut runs)?;
         }
 
@@ -911,7 +977,7 @@ impl Merge {
         }
         let stride = spec.layout.stride();
         let mut runs = AcVec::new_in(self.seen.allocator().clone());
-        for source in self.table.sources.iter_mut() {
+        for source in self.table.sources_slice_mut().iter_mut() {
             source.rows.runs(stride, &mut runs)?;
         }
         if self.rows < MARKED_ROWS {
@@ -948,7 +1014,7 @@ impl Merge {
         if spec.uses == RowUse::Repeated && *has_repeats.get_mut() {
             return self.make_index(spec, false, drivers);
         } else {
-            for source in table.sources.iter_mut() {
+            for source in table.sources_slice_mut().iter_mut() {
                 source.rows.take_all();
             }
         }
@@ -962,7 +1028,7 @@ impl Merge {
             _ => self.partitioning.bits > 0,
         };
         if has_parts {
-            for (source, own) in self.table.sources.iter_mut().enumerate() {
+            for (source, own) in self.table.sources_slice_mut().iter_mut().enumerate() {
                 if own.rows.rows() > 0 && !(is_hashed && own.rows.is_partitioned()) {
                     let rows = own.rows.take_all();
                     self.round.push(Task::Spread { source, rows })?;
@@ -1002,7 +1068,7 @@ impl Merge {
         for partition in 0..count {
             let mut buffers = AcVec::new_in(allocator.clone());
             let mut rows = 0;
-            for source in table.sources.iter_mut() {
+            for source in table.sources_slice_mut().iter_mut() {
                 rows += source
                     .rows
                     .take_of(count, partition, stride, &mut buffers)?;
@@ -1176,7 +1242,7 @@ impl Merge {
                     filters_bypassed = true;
                 }
                 Done::Spread { source, rows, failed } => {
-                    if let Some(own) = table.sources.get_mut(source) {
+                    if let Some(own) = table.sources.get_mut(source).map(UnsafeCell::get_mut) {
                         (own.rows, own.failed) = (rows, failed);
                     }
                 }
@@ -1195,7 +1261,7 @@ impl Merge {
                         .runs
                         .push(RowRun { start: laid.start as *const u8, rows: laid.rows })?;
                     if let Some(block) = laid.block {
-                        table.blocks.push(block)?;
+                        table.blocks.push(UnsafeCell::new(block))?;
                     }
                     *needs_entries |= laid.needs_entries;
                     *kept += laid.rows;
@@ -1240,7 +1306,8 @@ impl Merge {
     ) -> KernelResult<()> {
         self.round.run(task, |task| {
             let Self { partitioning, table, .. } = self;
-            let (sources, fold) = (&table.sources, table.fold);
+            // SAFETY: merge tasks only read `table.sources`; parallel teardown has not started.
+            let (sources, fold) = (unsafe { table.sources_slice() }, table.fold);
             let allocator = scratch.allocator().clone();
             // SAFETY: the rows are those of the build, and each task has its own range or
             // partition of them. The targets are the room that the range counted for itself.

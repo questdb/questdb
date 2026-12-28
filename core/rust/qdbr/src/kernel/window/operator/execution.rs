@@ -604,6 +604,70 @@ impl WindowExecution {
     pub fn text_bytes(&self) -> KernelResult<usize> {
         Ok(self.rounds.result()?.batches.text_bytes())
     }
+
+    /// Number of independently freeable bulk parts in a completed execution (0 before completion).
+    /// Layout is immutable once built: `0..table_cols` = unpartitioned column buffers,
+    /// `table_cols..+drivers` = per-driver batch arenas/shared outputs, rest = partition groups.
+    pub fn free_parts(&self) -> usize {
+        match self.rounds.result() {
+            Ok(eval) => {
+                let table_cols = eval.table.as_ref().map_or(0, Table::column_count);
+                table_cols + eval.batches.driver_count() + eval.groups.len()
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Total bulk native bytes across all freeable parts of a completed execution.
+    pub fn part_bytes(&self) -> usize {
+        let Ok(eval) = self.rounds.result() else {
+            return 0;
+        };
+        let table_bytes = eval.table.as_ref().map_or(0, Table::allocated_bytes);
+        let batch_bytes = eval.batches.allocated_bytes();
+        let group_bytes: usize = eval
+            .groups
+            .iter()
+            .map(|g| {
+                g.read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .allocated_bytes()
+            })
+            .sum();
+        table_bytes + batch_bytes + group_bytes
+    }
+
+    /// Frees bulk memory of freeable part `part` once all readers have stopped.
+    /// Threads may call this concurrently for distinct `part` indices. Idempotent per part.
+    ///
+    /// # Safety
+    /// No reader reads the execution, and no two threads call `free_part` concurrently with
+    /// the same `part`.
+    pub unsafe fn free_part(&self, part: usize) -> KernelResult<()> {
+        let eval = self.rounds.result()?;
+        let table_cols = eval.table.as_ref().map_or(0, Table::column_count);
+        let drivers = eval.batches.driver_count();
+        let groups = eval.groups.len();
+        if part < table_cols {
+            if let Some(table) = &eval.table {
+                // SAFETY: caller guarantees exclusive access to this column slot during teardown.
+                unsafe { table.free_column(part) };
+            }
+        } else if part < table_cols + drivers {
+            // SAFETY: caller guarantees exclusive access to this driver slot during teardown.
+            unsafe { eval.batches.free_driver(part - table_cols) };
+        } else if part < table_cols + drivers + groups {
+            eval.groups[part - table_cols - drivers]
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .free();
+        } else {
+            return Err(KernelError::invalid(format!(
+                "no free part {part} of a window"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Reads the rows with their results.
