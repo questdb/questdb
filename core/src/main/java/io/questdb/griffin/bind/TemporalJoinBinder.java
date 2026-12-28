@@ -1144,6 +1144,7 @@ final class TemporalJoinBinder implements Mutable {
             final CharSequence columnAlias = ctx.selectAlias(model, i);
             final CharSequence columnName = ctx.selectName(model, i);
             if (expression.isWildcard()) {
+                ctx.validateWildcard(expression, output, source);
                 for (int s = 0, m = plan.getSteps().size(); s < m; s++) {
                     final WindowJoinStep step = plan.getSteps().getQuick(s);
                     final OutputSchema slaveOutput = step.getSlave().getOutput();
