@@ -29,7 +29,7 @@
 //! [`segments`] of literals, which [`search`] finds. A NULL pattern has no
 //! kernel to run: the operation has its result without reading the value.
 
-pub(super) mod like;
+pub(in crate::kernel::expr) mod like;
 
 mod case;
 pub(in crate::kernel::expr) mod search;

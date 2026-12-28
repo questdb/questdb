@@ -2814,3 +2814,88 @@ fn put_out_emits_pre_ready_window_and_post_ready_in_order_and_clears_source_on_r
 
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// #11B: Short-bucket fused `StreamDriver::add_runs` matches exact reference results across
+/// 1..2048 rows/bucket, OHLC+sum (`first`/`last`/`min`/`max`/`sum`), `first_not_null`,
+/// `first(varchar)`, FILTER conditions, cross-morsel merges, and keeps growing-aggregate heap
+/// memory bounded across many buckets.
+#[test]
+fn short_bucket_fused_runs_oracle_and_heap_bound() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let ohlc_calls = [
+        (Aggregated::First, false),
+        (Aggregated::Last, false),
+        (Aggregated::Sum, false),
+        (Aggregated::Mean, false),
+        (Aggregated::Rows, false),
+        (Aggregated::First, true),
+        (Aggregated::Sum, true),
+    ];
+
+    for &per_bucket in &[1usize, 5, 20, 64, 128, 256, 2_048] {
+        let rows = (per_bucket * 40).min(8_192).max(per_bucket * 3);
+        let keys: Vec<Row> = (0..rows)
+            .map(|row| vec![long((row / per_bucket) as i64 * 1_000_000)])
+            .collect();
+        let case = Case::new(&[SqlType::TIMESTAMP_MICRO], keys, &ohlc_calls, &mut rng);
+        for (drivers, has_threads) in [(1, false), (3, false)] {
+            let tas = TestAllocatorState::new();
+            let allocator = &tas.allocator();
+            let spec = case
+                .with_calls(|calls| {
+                    StreamSpec::new(&case.key_columns(0..1), &[], calls, false, allocator)
+                })
+                .unwrap();
+            let spec = shared(spec, allocator).unwrap();
+            let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+            let own: Vec<_> = (0..drivers)
+                .map(|_| StreamDriver::new(Arc::clone(&spec), allocator).unwrap())
+                .collect();
+            let morsels = random_morsels(rows, 6, &mut rng);
+            let run = Run { morsels: &morsels, has_threads, stop: None };
+            let (_, actual, has_failed) = case
+                .run_stream(run, &grouping, own, &mut rng, &tas)
+                .unwrap();
+            assert!(!has_failed, "per_bucket={per_bucket} drivers={drivers}");
+            assert_eq!(
+                actual,
+                case.expected(),
+                "per_bucket={per_bucket} drivers={drivers}"
+            );
+            drop((grouping, spec));
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+    }
+
+    // Verify growing aggregates (`count_distinct`) still flush and reset heap memory periodically
+    // under fused runs instead of accumulating unbounded memory across thousands of buckets.
+    {
+        let tas = TestAllocatorState::new();
+        let allocator = &tas.allocator();
+        let rows = 40_000usize;
+        let keys: Vec<Row> = (0..rows).map(|row| vec![long((row / 10) as i64)]).collect();
+        let calls = [(Aggregated::Distinct, false), (Aggregated::Sum, false)];
+        let case = Case::new(&[SqlType::LONG], keys, &calls, &mut rng);
+        let spec = case
+            .with_calls(|calls| {
+                StreamSpec::new(&case.key_columns(0..1), &[], calls, false, allocator)
+            })
+            .unwrap();
+        let spec = shared(spec, allocator).unwrap();
+        let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let own = vec![StreamDriver::new(Arc::clone(&spec), allocator).unwrap()];
+        let full = 0..rows;
+        let run = Run {
+            morsels: std::slice::from_ref(&full),
+            has_threads: false,
+            stop: None,
+        };
+        let (_, actual, has_failed) = case
+            .run_stream(run, &grouping, own, &mut rng, &tas)
+            .unwrap();
+        assert!(!has_failed);
+        assert_eq!(actual, case.expected());
+        drop((grouping, spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}

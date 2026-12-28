@@ -33,7 +33,7 @@
 //! itself, 18 with AVX2, which puts 64-bit products together from three, and 3.4 with
 //! AVX-512, which has them.
 
-use crate::kernel::agg::fold::{argument, each_pair, Column};
+use crate::kernel::agg::fold::{argument, each_pair, gather, Column};
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::hll_bias::{BIASES, RAW_ESTIMATES, THRESHOLDS};
 use crate::kernel::agg::runs::count;
@@ -47,6 +47,7 @@ use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
 use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::num::{SimdFloat, SimdUint};
 use std::simd::Simd;
@@ -456,18 +457,28 @@ impl<T: Hashed, G: Groups> SimdTask for AddValues<'_, T, G> {
         // SAFETY: the rows of the selection are those of the check.
         let state_of = |index: usize| unsafe { groups.state(index) };
         let is_far = groups.is_far();
-        let mut batch = [T::NULL; ROWS];
+        let mut batch = [const { MaybeUninit::<T>::uninit() }; ROWS];
         let mut hashes = [0; ROWS];
         for from in (0..sel.len()).step_by(ROWS) {
             let count = (sel.len() - from).min(ROWS);
-            let (batch, hashes) = (&mut batch[..count], &mut hashes[..count]);
-            for (index, value) in batch.iter_mut().enumerate() {
-                *value = values.at(sel.row(from + index));
-                if is_far {
-                    state_of(from + index).prefetch();
-                }
+            let dense = match sel {
+                Sel::All(_) => values.dense().and_then(|all| all.get(from..from + count)),
+                Sel::Rows(_) => None,
+            };
+            let batch = match dense {
+                Some(slice) => slice,
+                None => gather(
+                    &values,
+                    sel,
+                    from,
+                    batch.get_mut(..count).unwrap_or_default(),
+                ),
+            };
+            if is_far {
+                groups.prefetch(from..from + count);
             }
-            for (hash, &value) in hashes.iter_mut().zip(&*batch) {
+            let hashes = hashes.get_mut(..count).unwrap_or_default();
+            for (hash, &value) in hashes.iter_mut().zip(batch) {
                 *hash = value.hash();
             }
             if is_far || heap.allocated() > NEAR_BYTES {

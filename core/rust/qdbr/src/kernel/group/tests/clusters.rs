@@ -266,3 +266,114 @@ fn aggregates_follow_others_with_as_much_to_do() {
         assert_eq!(of(own).follow(of(others)), follows, "{own:?} {others:?}");
     }
 }
+
+/// F2: 7..=64 groups with tallyable aggregates choose `Way::Tally`, narrow group numbers and count
+/// exact histograms across all SIMD tiers, keep <=6 on `Clusters`, >64 off `Tally`, sorted runs on
+/// `Runs`, selections off `Tally`, and reject out-of-range group numbers.
+#[test]
+fn tally_way_and_histograms_across_all_tiers() {
+    use crate::kernel::simd::Isa;
+
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let tas = TestAllocatorState::new();
+    let tally_calls = Calls::with_tally((0..3).map(|_| (2.0, true, true)));
+
+    for &isa in Isa::ALL {
+        if !isa.is_supported() {
+            continue;
+        }
+        let tier = Tier::new(isa).unwrap();
+        let mut clusters = Clusters::new(tier, &tas.allocator());
+
+        // Tiny batches stay on `Alone` so tally setup cost is not wasted.
+        let tiny: Vec<u32> = (0..17).map(|i| (i % 7) as u32).collect();
+        assert_eq!(
+            clusters.find(tally_calls, Sel::All(17), &tiny, 7).unwrap(),
+            clusters::Way::Alone,
+            "tier={isa:?} tiny batch should stay Alone"
+        );
+
+        for &groups in &[7usize, 8, 16, 32, 64] {
+            for &rows in &[63usize, 64, 127, 511, 512, 513, BATCH_ROWS] {
+                let numbers: Vec<u32> = (0..rows)
+                    .map(|_| rng.random_range(0..groups as u32))
+                    .collect();
+                let way = clusters
+                    .find(tally_calls, Sel::All(rows), &numbers, groups)
+                    .unwrap();
+                assert_eq!(
+                    way,
+                    clusters::Way::Tally,
+                    "tier={isa:?} groups={groups} rows={rows}"
+                );
+                let (bytes, counts) = clusters.tally().expect("tally data must be present");
+                assert_eq!(bytes.len(), rows);
+                assert_eq!(counts.len(), groups);
+                let mut expected_counts = vec![0u32; groups];
+                for (i, &g) in numbers.iter().enumerate() {
+                    assert_eq!(bytes[i], g as u8);
+                    expected_counts[g as usize] += 1;
+                }
+                assert_eq!(counts, expected_counts.as_slice());
+            }
+        }
+
+        // <= 6 groups stay on `Clusters` (list_rows), not `Tally`.
+        let few: Vec<u32> = (0..BATCH_ROWS).map(|_| rng.random_range(0..6)).collect();
+        assert_eq!(
+            clusters
+                .find(tally_calls, Sel::All(BATCH_ROWS), &few, 6)
+                .unwrap(),
+            clusters::Way::Clusters
+        );
+        assert!(clusters.tally().is_none());
+
+        // > 64 groups do not choose `Tally`.
+        let many: Vec<u32> = (0..BATCH_ROWS).map(|_| rng.random_range(0..65)).collect();
+        assert_ne!(
+            clusters
+                .find(tally_calls, Sel::All(BATCH_ROWS), &many, 65)
+                .unwrap(),
+            clusters::Way::Tally
+        );
+
+        // Long sorted runs stay on `Way::Runs`.
+        let runs: Vec<u32> = (0..BATCH_ROWS as u32).map(|r| r / 128).collect();
+        assert_eq!(
+            clusters
+                .find(tally_calls, Sel::All(BATCH_ROWS), &runs, 16)
+                .unwrap(),
+            clusters::Way::Runs
+        );
+
+        // Filtered selections (`Sel::Rows`) do not choose `Way::Tally`.
+        let sel_rows: Vec<u32> = (0..1024).map(|i| i * 2).collect();
+        let rand16: Vec<u32> = (0..BATCH_ROWS).map(|_| rng.random_range(0..16)).collect();
+        assert_ne!(
+            clusters
+                .find(tally_calls, Sel::Rows(&sel_rows), &rand16, 16)
+                .unwrap(),
+            clusters::Way::Tally
+        );
+
+        // Out-of-range group number (`>= groups`) returns an error.
+        let mut bad = vec![0u32; 64];
+        bad[37] = 16;
+        assert!(clusters.find(tally_calls, Sel::All(64), &bad, 16).is_err());
+
+        // `Renew::renew` resets `tally_groups`, `is_moved`, and `rows` so stale state never leaks.
+        assert_eq!(
+            clusters
+                .find(tally_calls, Sel::All(BATCH_ROWS), &rand16, 16)
+                .unwrap(),
+            clusters::Way::Tally
+        );
+        assert!(clusters.tally().is_some());
+        crate::kernel::lists::Renew::renew(
+            &mut clusters,
+            &mut crate::kernel::lists::Excess::new(0),
+        );
+        assert!(clusters.tally().is_none());
+        assert!(matches!(clusters.others(Sel::All(16)), Sel::All(16)));
+    }
+}

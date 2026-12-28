@@ -6641,3 +6641,72 @@ fn group_reader_keep_texts_oom_leaks_no_memory() {
     drop((reader, driver, grouping, spec));
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// #7 (F1) & F2: Tests 512-row far-state chunked multi-aggregate updates across 1, 100, 511, 512,
+/// 513, 2048, 4097 rows and 1..=20,000 groups (fixed + FILTER + growing + failing cells) AND F2
+/// 7..=64 group tallying with NULLs, integer extremes, and mixed non-tallyable aggregates.
+#[test]
+fn wave4b_far_state_chunked_and_tally_groups_oracle() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+
+    // 1. #7 Far-state 512-row chunked path (many groups -> state table > 256 KB and > 1 MB),
+    //    checking exact oracle match across chunk boundaries (1, 100, 511, 512, 513, 2048, 4097)
+    //    with multiple fixed aggregates, FILTER conditions, and mixed growing aggregates.
+    let far_calls = [
+        (Aggregated::Rows, false),
+        (Aggregated::Sum, false),
+        (Aggregated::Mean, false),
+        (Aggregated::Values, false),
+        (Aggregated::Sum, true),
+        (Aggregated::Joined, false),
+        (Aggregated::Distinct, false),
+    ];
+    for &(row_count, group_count) in &[
+        (1usize, 1usize),
+        (100, 100),
+        (511, 511),
+        (512, 512),
+        (513, 513),
+        (2_048, 2_000),
+        (4_097, 3_500),
+        (24_000, 20_000),
+    ] {
+        let keys = random_keys(
+            &[SqlType::LONG],
+            row_count,
+            group_count as u64,
+            true,
+            &mut rng,
+        );
+        let case = Case::new(&[SqlType::LONG], keys, &far_calls, &mut rng);
+        let way = Way {
+            drivers: 1,
+            has_threads: false,
+            expected_groups: group_count as u64,
+            limits: Limits::of(1),
+        };
+        case.check(way, &mut rng);
+    }
+
+    // 2. F2 7..=64 group tally path: test exact group boundaries 6, 7, 8, 16, 32, 64, 65 with
+    //    all-tallyable AND mixed tallyable + non-tallyable + FILTER conditions.
+    let tally_calls = [
+        (Aggregated::Rows, false),
+        (Aggregated::Values, false),
+        (Aggregated::Sum, false),
+        (Aggregated::Mean, false),
+        (Aggregated::First, false),
+        (Aggregated::Sum, true),
+    ];
+    for &group_count in &[6usize, 7, 8, 16, 32, 64, 65] {
+        let keys = random_keys(&[SqlType::LONG], 4_500, group_count as u64, true, &mut rng);
+        let case = Case::new(&[SqlType::LONG], keys, &tally_calls, &mut rng);
+        let way = Way {
+            drivers: 1,
+            has_threads: false,
+            expected_groups: group_count as u64,
+            limits: Limits::of(1),
+        };
+        case.check(way, &mut rng);
+    }
+}

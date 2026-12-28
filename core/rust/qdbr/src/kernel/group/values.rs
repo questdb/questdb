@@ -279,7 +279,7 @@ impl Values {
     }
 
     /// Whether [`Values::add_to_one`] looks for the row of the aggregate at an end of the batch.
-    fn order(&self, aggregation: &Aggregation, input: &GroupInput) -> Option<Order> {
+    pub(super) fn order(&self, aggregation: &Aggregation, input: &GroupInput) -> Option<Order> {
         match aggregation.end {
             Some(is_last) if self.is_intact => Order::of(input.tokens, is_last),
             _ => None,
@@ -498,6 +498,50 @@ impl Values {
         Ok(())
     }
 
+    /// Ensures scratch storage for slicing `Sel::All` arguments into chunks.
+    pub fn prepare_run_args(&mut self, max_args: usize, total: usize) -> KernelResult<()> {
+        grow(&mut self.run_args, max_args, total)
+    }
+
+    /// Lets the states of an already-read non-growing aggregate have a chunk `chunk` of `sel`,
+    /// suppressing per-aggregate prefetching because the caller prefetched the chunk once.
+    ///
+    /// # Safety
+    /// [`Values::read_args`] ran for `aggregation` in this batch, `groups` holds one valid group
+    /// base address per row in `chunk`, and nobody else accesses those states.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn add_chunk_to_each(
+        &mut self,
+        aggregation: &Aggregation,
+        sel: Sel,
+        chunk: Range<usize>,
+        groups: &[u64],
+        offset: usize,
+        heap: &mut Heap,
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        let states = unsafe { States::new_prefetched(groups, offset as u64 + aggregation.offset) };
+        let args = self.args.get(aggregation.arg_range()).unwrap_or_default();
+        let aggregate = &aggregation.aggregate;
+        aggregation.located(match sel {
+            Sel::All(total) => {
+                if chunk.start == 0 && chunk.end == total {
+                    aggregate.update(args, Sel::All(chunk.len()), states, heap)
+                } else {
+                    for (vector, all) in self.run_args.iter_mut().zip(args) {
+                        lend_rows(all, chunk.clone(), vector);
+                    }
+                    let chunk_args = self.run_args.get(..args.len()).unwrap_or_default();
+                    aggregate.update(chunk_args, Sel::All(chunk.len()), states, heap)
+                }
+            }
+            Sel::Rows(rows) => {
+                let chunk_rows = rows.get(chunk).unwrap_or_default();
+                aggregate.update(args, Sel::Rows(chunk_rows), states, heap)
+            }
+        })
+    }
+
     /// Lets the states of an aggregate, which [takes ranges](Aggregation::takes_ranges), have the
     /// rows of a run each.
     ///
@@ -518,6 +562,91 @@ impl Values {
             over_ranges.ok_or_else(|| KernelError::invalid("an aggregate without ranges"))?;
         let args = self.args(aggregation);
         aggregation.located(over_ranges.add_each(args, input.rows, ranges, states))
+    }
+
+    /// Accumulates a dense batch into up to 64 group states using 8-way interleaved tally
+    /// accumulators (or shared per-group counts). Returns `Ok(false)` when this aggregate or
+    /// batch must fall back to row-by-row updates.
+    ///
+    /// # Safety
+    /// As for [`Values::add_to_one`], and `group_states` has one valid state address per group
+    /// in `0..counts.len()`.
+    pub unsafe fn add_tally(
+        &mut self,
+        spec: &GroupSpec,
+        aggregation: &Aggregation,
+        input: &GroupInput,
+        group_bytes: &[u8],
+        counts: &[u32],
+        group_states: &[u64],
+    ) -> KernelResult<bool> {
+        let Some(tally) = aggregation.aggregate.tally() else {
+            return Ok(false);
+        };
+        // SAFETY: forwarded to the caller.
+        unsafe { self.read_args(spec, aggregation, input, 0) }?;
+        let args = self.args(aggregation);
+        // SAFETY: forwarded to the caller.
+        let states = unsafe { States::new(group_states, aggregation.offset) };
+        aggregation.located(tally.tally(args, group_bytes, counts, states))
+    }
+
+    /// Lets the states of a `first`/`last` aggregate (`aggregation.end.is_some()` and
+    /// `aggregation.aggregate.takes().is_some()`) have the winning end row of each run in `runs`,
+    /// batching column picks and aggregate updates in chunks of [`BATCH_ROWS`] runs.
+    ///
+    /// # Safety
+    /// As for [`Values::add_to_one`], and every range in `runs.ranges` is non-empty and within
+    /// `0..input.rows`.
+    pub unsafe fn add_end_runs(
+        &mut self,
+        spec: &GroupSpec,
+        aggregation: &Aggregation,
+        input: &GroupInput,
+        Runs { ranges, states, offset }: Runs,
+        order: Order,
+        heap: &mut Heap,
+    ) -> KernelResult<()> {
+        let aggregate = &aggregation.aggregate;
+        let state_off = offset as u64 + aggregation.offset;
+        let col_idx = aggregation.args.first().copied().unwrap_or(u32::MAX) as usize;
+        for (chunk_ranges, chunk_states) in ranges.chunks(BATCH_ROWS).zip(states.chunks(BATCH_ROWS))
+        {
+            let count = chunk_ranges.len();
+            self.picked_tokens.clear();
+            self.picked_tokens.reserve(count)?;
+            for range in chunk_ranges {
+                let row = if order.is_at_start {
+                    range.start
+                } else {
+                    range.end - 1
+                };
+                self.picked_tokens.push(order.token(row))?;
+            }
+            let picked_rows = chunk_ranges.iter().map(|range| {
+                if order.is_at_start {
+                    range.start
+                } else {
+                    range.end - 1
+                }
+            });
+            // SAFETY: forwarded to the caller. Picked values and tokens stay valid across `update`.
+            unsafe {
+                self.pick(spec, aggregation, input, None, picked_rows)?;
+                let [value, token] = &mut self.pair;
+                if let Some(picked) = self.columns.get(col_idx).and_then(Column::picked) {
+                    lend(picked, value);
+                }
+                token.borrow(
+                    self.picked_tokens.as_ptr() as *const u8,
+                    self.picked_tokens.len(),
+                    false,
+                );
+                let states = States::new(chunk_states, state_off);
+                aggregation.located(aggregate.update(&self.pair, Sel::All(count), states, heap))?;
+            }
+        }
+        Ok(())
     }
 
     /// The arguments of an aggregate that [`Values::read_args`] read, and the order tokens.
@@ -963,7 +1092,7 @@ fn ensure_dict_cache<'a>(
 /// How the order tokens of a batch follow from the places of its rows, and which end of it an
 /// aggregate keeps a row of.
 #[derive(Copy, Clone)]
-struct Order {
+pub(super) struct Order {
     first: u64,
     is_down: bool,
     is_at_start: bool,

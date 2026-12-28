@@ -996,6 +996,24 @@ impl Builder {
             };
             self.converted.push(final_arg)?;
         }
+        if matches!(op, Op::Or) && self.converted.len() == 2 {
+            if let Some((col_arg, pats, pat_count)) =
+                fuse_like_or(&self.instrs, &self.args, &self.constants, &self.converted)
+            {
+                op = Op::Prepared(
+                    crate::kernel::expr::prepared::Preparer::new(
+                        crate::kernel::expr::ops::pattern::like::prepare_multi_contains,
+                        crate::kernel::expr::prepared::SetupArgs::from(1),
+                    )
+                    .on_column(0),
+                );
+                self.converted.clear();
+                self.converted.push(col_arg)?;
+                for &pat in &pats[..pat_count] {
+                    self.converted.push(pat)?;
+                }
+            }
+        }
         if let Op::Prepared(preparer) = &mut op {
             // any other argument than a column evaluates
             preparer.column = preparer.column.filter(|&index| {
@@ -1384,6 +1402,76 @@ pub(crate) fn volatility(function_flags: u16) -> Scope {
     } else {
         Scope::Program
     }
+}
+
+const MAX_FUSED_LIKE_NEEDLES: usize = 64;
+
+/// Fuses `col LIKE '%a%' OR col LIKE '%b%' ...` on one `VARCHAR` column into a single
+/// multi-needle `Prepared` instruction backed by a Teddy prefilter.
+fn fuse_like_or(
+    instrs: &[Instr],
+    args: &[u16],
+    constants: &RefCell<AcVec<Constant>>,
+    converted: &[u16],
+) -> Option<(u16, [u16; MAX_FUSED_LIKE_NEEDLES], usize)> {
+    let extract = |idx: u16| -> Option<(u32, u16, &[u16])> {
+        let instr = instrs.get(idx as usize)?;
+        let Op::Prepared(preparer) = instr.op else {
+            return None;
+        };
+        if preparer.column != Some(0) || instr.arg_count < 2 {
+            return None;
+        }
+        let instr_args = args_of(args, instr);
+        let col_arg = *instr_args.first()?;
+        let col_instr = instrs.get(col_arg as usize)?;
+        let Op::Column { index: col_index } = col_instr.op else {
+            return None;
+        };
+        if col_instr.ty != SqlType::VARCHAR {
+            return None;
+        }
+        if ops::pattern::like::is_multi_contains_like(preparer.prepare) {
+            return Some((col_index, col_arg, &instr_args[1..]));
+        }
+        if !ops::pattern::like::is_utf8_literal_like(preparer.prepare) || instr_args.len() != 2 {
+            return None;
+        }
+        let pat_arg = instr_args[1];
+        let pat_instr = instrs.get(pat_arg as usize)?;
+        if pat_instr.ty != SqlType::STRING || !pat_instr.is_leaf() {
+            return None;
+        }
+        let Op::Constant { at } = pat_instr.op else {
+            return None;
+        };
+        let constant = constants.borrow().get(at as usize).copied()?;
+        let mut raw = [0u8; MAX_WIDTH];
+        for (chunk, word) in raw.as_chunks_mut().0.iter_mut().zip(constant) {
+            *chunk = word.to_le_bytes();
+        }
+        let view = crate::kernel::expr::view::View::of_value_bytes(&raw);
+        if view.is_null() {
+            return None;
+        }
+        // SAFETY: `constant` holds a `SqlType::STRING` `View` pointing into `pool`.
+        let pat_bytes = unsafe { view.bytes(SqlType::STRING) };
+        ops::pattern::like::is_pure_contains_utf16(pat_bytes).then_some((
+            col_index,
+            col_arg,
+            &instr_args[1..2],
+        ))
+    };
+    let (col_l, col_arg_l, pats_l) = extract(*converted.first()?)?;
+    let (col_r, _col_arg_r, pats_r) = extract(*converted.get(1)?)?;
+    let total = pats_l.len() + pats_r.len();
+    if col_l != col_r || total > MAX_FUSED_LIKE_NEEDLES {
+        return None;
+    }
+    let mut pats = [0u16; MAX_FUSED_LIKE_NEEDLES];
+    pats[..pats_l.len()].copy_from_slice(pats_l);
+    pats[pats_l.len()..total].copy_from_slice(pats_r);
+    Some((col_arg_l, pats, total))
 }
 
 struct Reader<'a> {

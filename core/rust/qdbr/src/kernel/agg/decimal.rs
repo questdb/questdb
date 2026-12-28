@@ -35,14 +35,16 @@
 
 use crate::allocator::AcVec;
 use crate::kernel::agg::extreme::{wide, words};
-use crate::kernel::agg::fold::{update_all_fold, update_fold, Fold, FoldKernel};
+use crate::kernel::agg::fold::{
+    fits_i64_simd, tally_fold, update_all_fold, update_fold, Fold, FoldKernel,
+};
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::limbs::{sum_words, SIGN};
 use crate::kernel::agg::ranges::{add_each_fold, add_rising_fold, OverRanges};
 use crate::kernel::agg::runs::BLOCK;
 use crate::kernel::agg::sum::{sum_exactly, sum_shorts, Whole};
 use crate::kernel::agg::types::{numbers, Decimal128, Decimal256, Nullable};
-use crate::kernel::agg::{fail_cell, Aggregate, Finish, SharedStates, State, States};
+use crate::kernel::agg::{fail_cell, Aggregate, Finish, SharedStates, State, States, Tally};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellErrors;
 use crate::kernel::expr::ops::decimal::wide::{
@@ -113,6 +115,13 @@ pub trait StoredTotal: Total + PartialEq {
     const NULL: Self;
 
     fn store(self) -> Self::Out;
+
+    /// Returns whether the stored sum in `state` is [`Self::NULL`], comparing only the high
+    /// 64-bit word first so non-empty wide states skip reading lower words.
+    #[inline(always)]
+    fn is_null_in(state: State) -> bool {
+        state.read::<Self>() == Self::NULL
+    }
 
     /// The sum with one value more, for a sum that is NULL until it has one.
     #[inline(always)]
@@ -194,25 +203,54 @@ impl Total for I256 {
     }
 }
 
-macro_rules! stored_total {
-    ($($ty:ty: $null:expr, $sum:ident => $store:expr, $out:ty;)*) => {$(
-        impl StoredTotal for $ty {
-            type Out = $out;
-            const NULL: Self = $null;
+impl StoredTotal for i64 {
+    type Out = i64;
+    const NULL: Self = i64::MIN;
 
-            #[inline(always)]
-            fn store(self) -> $out {
-                let $sum = self;
-                $store
-            }
-        }
-    )*};
+    #[inline(always)]
+    fn store(self) -> i64 {
+        self
+    }
 }
 
-stored_total! {
-    i64: i64::MIN, sum => sum, i64;
-    i128: i128::MIN, sum => Decimal128(words(sum)), Decimal128;
-    I256: I256::NULL, sum => Decimal256(sum.words()), Decimal256;
+impl StoredTotal for i128 {
+    type Out = Decimal128;
+    const NULL: Self = i128::MIN;
+
+    #[inline(always)]
+    fn store(self) -> Decimal128 {
+        Decimal128(words(self))
+    }
+
+    #[inline(always)]
+    fn is_null_in(state: State) -> bool {
+        // SAFETY: `i128` is 16 bytes; on little-endian targets the high `i64` word is at offset 8.
+        let high = unsafe { state.part(8).read::<i64>() };
+        if high != i64::MIN {
+            return false;
+        }
+        state.read::<u64>() == 0
+    }
+}
+
+impl StoredTotal for I256 {
+    type Out = Decimal256;
+    const NULL: Self = I256::NULL;
+
+    #[inline(always)]
+    fn store(self) -> Decimal256 {
+        Decimal256(self.words())
+    }
+
+    #[inline(always)]
+    fn is_null_in(state: State) -> bool {
+        // SAFETY: `I256::hi` is a 16-byte `i128` whose high `i64` sits at `+8` on little-endian.
+        let high = unsafe { state.part(offset_of!(I256, hi) + 8).read::<i64>() };
+        if high != i64::MIN {
+            return false;
+        }
+        state.read::<I256>() == I256::NULL
+    }
 }
 
 /// The sum of 256-bit decimals.
@@ -483,6 +521,26 @@ impl<D: Decimal<Total: StoredTotal>> Fold for SumDecimal<D> {
     const HAS_RUNS: bool = true;
     const TAKES_COMPACT: bool = size_of::<D>() > size_of::<i64>();
     const SUMS_INTEGERS: bool = size_of::<D>() <= size_of::<i64>();
+    const HAS_NO_NULL_UPDATE: bool = true;
+
+    #[inline(always)]
+    fn has_no_nulls<S: IsaSimd>(simd: S, rows: &[D]) -> bool {
+        D::has_no_nulls(simd, rows)
+    }
+
+    #[inline(always)]
+    fn is_null_row(row: D) -> bool {
+        row.is_null()
+    }
+
+    #[inline(always)]
+    fn add_to_present(self, state: State, value: D) {
+        if !D::Total::is_null_in(state) {
+            value.total().add_to(state);
+        } else {
+            state.write(value.total());
+        }
+    }
 
     #[inline(always)]
     fn integer(value: D) -> i64 {
@@ -505,7 +563,7 @@ impl<D: Decimal<Total: StoredTotal>> Fold for SumDecimal<D> {
 
     #[inline(always)]
     fn add_to(self, state: State, value: D) {
-        if state.read::<D::Total>() != D::Total::NULL {
+        if !D::Total::is_null_in(state) {
             value.added().add_to(state);
         } else if !value.is_null() {
             state.write(value.total());
@@ -591,6 +649,24 @@ impl<D: Decimal<Total: StoredTotal>> Fold for SumDecimal<D> {
             front,
         )
     }
+
+    fn tally_compact(
+        self,
+        tier: Tier,
+        args: &[Vector],
+        group_bytes: &[u8],
+        counts: &[u32],
+        states: States,
+    ) -> KernelResult<bool> {
+        tally_fold(
+            CompactSumDecimal::<D>(PhantomData),
+            tier,
+            args,
+            group_bytes,
+            counts,
+            states,
+        )
+    }
 }
 
 /// [`SumDecimal`] over a compact 64-bit decimal vector, sharing the exact same state.
@@ -604,6 +680,31 @@ impl<D: Decimal<Total: StoredTotal>> Fold for CompactSumDecimal<D> {
 
     const HAS_RUNS: bool = true;
     const SUMS_INTEGERS: bool = true;
+    const HAS_NO_NULL_UPDATE: bool = true;
+
+    #[inline(always)]
+    fn has_no_nulls<S: IsaSimd>(simd: S, rows: &[i64]) -> bool {
+        i64::has_no_nulls(simd, rows)
+    }
+
+    #[inline(always)]
+    fn is_null_row(row: i64) -> bool {
+        row == i64::MIN
+    }
+
+    #[inline(always)]
+    fn fits_tally<S: IsaSimd>(_simd: S, rows: &[i64]) -> bool {
+        fits_i64_simd(rows)
+    }
+
+    #[inline(always)]
+    fn add_to_present(self, state: State, value: i64) {
+        if !D::Total::is_null_in(state) {
+            D::Total::of_i128(value as i128).add_to(state);
+        } else {
+            state.write(D::Total::of_i128(value as i128));
+        }
+    }
 
     /// NULL is the least value.
     #[inline(always)]
@@ -631,7 +732,7 @@ impl<D: Decimal<Total: StoredTotal>> Fold for CompactSumDecimal<D> {
 
     #[inline(always)]
     fn add_to(self, state: State, value: i64) {
-        if state.read::<D::Total>() != D::Total::NULL {
+        if !D::Total::is_null_in(state) {
             let added = select_unpredictable(value == i64::MIN, 0, value);
             D::Total::of_i128(added as i128).add_to(state);
         } else if value != i64::MIN {
@@ -683,6 +784,30 @@ impl<D: Decimal> Fold for SumAndCount<D> {
     const HAS_RUNS: bool = true;
     const TAKES_COMPACT: bool = size_of::<D>() > size_of::<i64>();
     const SUMS_INTEGERS: bool = size_of::<D>() <= size_of::<i64>();
+    const HAS_NO_NULL_UPDATE: bool = true;
+
+    #[inline(always)]
+    fn has_no_nulls<S: IsaSimd>(simd: S, rows: &[D]) -> bool {
+        D::has_no_nulls(simd, rows)
+    }
+
+    #[inline(always)]
+    fn is_null_row(row: D) -> bool {
+        row.is_null()
+    }
+
+    #[inline(always)]
+    fn add_to_present(self, state: State, value: D) {
+        // SAFETY: the state is a `DecimalMean`.
+        let (sum, count) = unsafe {
+            (
+                state.part(offset_of!(Self::State, sum)),
+                state.part(offset_of!(Self::State, count)),
+            )
+        };
+        value.total().add_to(sum);
+        count.write(count.read::<i64>() + 1);
+    }
 
     #[inline(always)]
     fn integer(value: D) -> i64 {
@@ -803,6 +928,24 @@ impl<D: Decimal> Fold for SumAndCount<D> {
             front,
         )
     }
+
+    fn tally_compact(
+        self,
+        tier: Tier,
+        args: &[Vector],
+        group_bytes: &[u8],
+        counts: &[u32],
+        states: States,
+    ) -> KernelResult<bool> {
+        tally_fold(
+            CompactSumAndCount::<D>(PhantomData),
+            tier,
+            args,
+            group_bytes,
+            counts,
+            states,
+        )
+    }
 }
 
 /// [`SumAndCount`] over a compact 64-bit decimal vector, sharing the exact same state.
@@ -816,6 +959,35 @@ impl<D: Decimal> Fold for CompactSumAndCount<D> {
 
     const HAS_RUNS: bool = true;
     const SUMS_INTEGERS: bool = true;
+    const HAS_NO_NULL_UPDATE: bool = true;
+
+    #[inline(always)]
+    fn has_no_nulls<S: IsaSimd>(simd: S, rows: &[i64]) -> bool {
+        i64::has_no_nulls(simd, rows)
+    }
+
+    #[inline(always)]
+    fn is_null_row(row: i64) -> bool {
+        row == i64::MIN
+    }
+
+    #[inline(always)]
+    fn fits_tally<S: IsaSimd>(_simd: S, rows: &[i64]) -> bool {
+        fits_i64_simd(rows)
+    }
+
+    #[inline(always)]
+    fn add_to_present(self, state: State, value: i64) {
+        // SAFETY: the state is a `DecimalMean`.
+        let (sum, count) = unsafe {
+            (
+                state.part(offset_of!(Self::State, sum)),
+                state.part(offset_of!(Self::State, count)),
+            )
+        };
+        D::Total::of_i128(value as i128).add_to(sum);
+        count.write(count.read::<i64>() + 1);
+    }
 
     /// NULL is the least value.
     #[inline(always)]
@@ -1140,6 +1312,10 @@ impl<F: Fold, R: Results<F>> Aggregate for DecimalKernel<F, R> {
 
     fn over_ranges(&self) -> Option<&dyn OverRanges> {
         self.fold.over_ranges()
+    }
+
+    fn tally(&self) -> Option<&dyn Tally> {
+        Aggregate::tally(&self.fold)
     }
 
     fn merge(&self, into: States, from: SharedStates, heap: &mut Heap) -> KernelResult<()> {

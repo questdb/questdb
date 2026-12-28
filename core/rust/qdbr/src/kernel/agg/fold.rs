@@ -58,14 +58,17 @@
 use crate::allocator::AcVec;
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::ranges::OverRanges;
-use crate::kernel::agg::{Aggregate, Finish, SharedState, SharedStates, State, States};
+use crate::kernel::agg::{Aggregate, Finish, SharedState, SharedStates, State, States, Tally};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellErrors;
 use crate::kernel::expr::vector::{OwnedVector, Sel, Value, Vector};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
+use crate::kernel::BATCH_ROWS;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Range;
+use std::simd::num::{SimdFloat, SimdInt, SimdUint};
+use std::simd::Simd as Lanes;
 
 /// A family over fixed types. States and rows pass by value, so a loop keeps
 /// them in registers.
@@ -83,12 +86,41 @@ pub trait Fold: Copy + Send + Sync + 'static {
     const IS_LIGHT: bool = size_of::<Self::State>() <= 8;
     /// Whether a state is made of the sum of [integers](Fold::integer) and their number.
     const SUMS_INTEGERS: bool = false;
+    /// Whether an integer sum wraps modulo 2^64 (so 64-bit tally needs only a no-NULL check,
+    /// not a range check).
+    const WRAPS_INTEGERS: bool = false;
+    /// Whether a state depends only on the count of non-NULL rows (so 7..=64 group tally reuses
+    /// the shared group histogram without a per-row loop).
+    const COUNTS_ONLY: bool = false;
+    /// Whether a state is made of the sum of finite `f64` values and their number.
+    const SUMS_FLOATS: bool = false;
+    /// Whether [`Fold::add_to_present`] skips per-row NULL checks when a batch has no NULLs.
+    const HAS_NO_NULL_UPDATE: bool = false;
     /// Whether the fold accepts compact 64-bit decimal vectors, see [`Vector::is_compact`].
     const TAKES_COMPACT: bool = false;
 
     fn empty(self) -> Self::State;
 
     fn add(self, state: Self::State, row: Self::Row) -> Self::State;
+
+    /// Returns whether no element of `rows` is NULL (for [`Fold::HAS_NO_NULL_UPDATE`]), compiled
+    /// for the CPU's SIMD tier.
+    #[inline(always)]
+    fn has_no_nulls<S: Simd>(_simd: S, _rows: &[Self::Row]) -> bool {
+        false
+    }
+
+    /// Returns whether a single scalar row is NULL.
+    #[inline(always)]
+    fn is_null_row(_row: Self::Row) -> bool {
+        false
+    }
+
+    /// Adds a guaranteed non-NULL row to `state` in memory.
+    #[inline(always)]
+    fn add_to_present(self, state: State, row: Self::Row) {
+        self.add_to(state, row);
+    }
 
     /// What a row adds to the sum of a family that [sums integers](Fold::SUMS_INTEGERS), and
     /// `i64::MIN` for one that the family leaves out.
@@ -102,6 +134,37 @@ pub trait Fold: Copy + Send + Sync + 'static {
     #[inline(always)]
     fn of_sum(self, _sum: i64, _count: i64) -> Self::State {
         self.empty()
+    }
+
+    /// What a row adds to the sum of a family that [sums floats](Fold::SUMS_FLOATS).
+    #[inline(always)]
+    fn float_value(_row: Self::Row) -> f64 {
+        f64::NAN
+    }
+
+    /// The state of `count` finite rows, at least one, whose floats have the sum `sum`.
+    #[inline(always)]
+    fn of_float_sum(self, _sum: f64, _count: i64) -> Self::State {
+        self.empty()
+    }
+
+    /// Returns whether `rows` can be summed in 8-way interleaved tally accumulators (no NULLs,
+    /// and within overflow-safe bounds for exact integer sums or finite for floats).
+    #[inline(always)]
+    fn fits_tally<S: Simd>(simd: S, rows: &[Self::Row]) -> bool {
+        if Self::COUNTS_ONLY {
+            return size_of::<Self::Row>() == 0 || Self::has_no_nulls(simd, rows);
+        }
+        if Self::SUMS_INTEGERS {
+            if size_of::<Self::Row>() <= 4 || Self::WRAPS_INTEGERS {
+                return Self::has_no_nulls(simd, rows);
+            }
+            return fits_tally_integers(rows, Self::integer);
+        }
+        if Self::SUMS_FLOATS {
+            return is_finite_tally_floats(rows, Self::float_value);
+        }
+        false
     }
 
     /// Adds a row to the state of its group in memory. The next row of the group waits for what
@@ -227,6 +290,87 @@ pub trait Fold: Copy + Send + Sync + 'static {
     ) -> KernelResult<()> {
         Err(KernelError::invalid("aggregate takes no compact decimals"))
     }
+
+    /// Tallies up to [`TALLY_SLOTS`] groups from a compact 64-bit decimal vector.
+    fn tally_compact(
+        self,
+        _tier: Tier,
+        _args: &[Vector],
+        _group_bytes: &[u8],
+        _counts: &[u32],
+        _states: States,
+    ) -> KernelResult<bool> {
+        Ok(false)
+    }
+}
+
+/// Maximum number of groups handled by 8-way interleaved tally accumulators.
+pub const TALLY_SLOTS: usize = 64;
+const TALLY_LANES: usize = 8;
+/// Integers in `[-TALLY_LIMIT, TALLY_LIMIT)` sum across up to [`BATCH_ROWS`] rows without overflow.
+const TALLY_LIMIT: i64 = 1 << (i64::BITS - 2 - BATCH_ROWS.ilog2());
+
+/// Checks with SIMD whether up to [`BATCH_ROWS`] integer values have no NULL and fit in
+/// `[-TALLY_LIMIT, TALLY_LIMIT)`.
+#[inline(always)]
+pub(super) fn fits_i64_simd(values: &[i64]) -> bool {
+    let limit = Lanes::<i64, 8>::splat(TALLY_LIMIT);
+    let (chunks, tail) = values.as_chunks::<8>();
+    let mut bits = Lanes::<u64, 8>::splat(0);
+    for chunk in chunks {
+        bits |= (Lanes::from_array(*chunk) + limit).cast::<u64>();
+    }
+    let mut acc = bits.reduce_or();
+    for &v in tail {
+        acc |= v.wrapping_add(TALLY_LIMIT) as u64;
+    }
+    acc < (2 * TALLY_LIMIT as u64)
+}
+
+/// Checks with SIMD whether all `f64` values are finite (neither NaN nor +/-Inf).
+#[inline(always)]
+pub(super) fn is_finite_f64_simd(values: &[f64]) -> bool {
+    let zero = Lanes::<f64, 8>::splat(0.0);
+    let mut acc = zero;
+    let (chunks, tail) = values.as_chunks::<8>();
+    for chunk in chunks {
+        acc += Lanes::from_array(*chunk) * zero;
+    }
+    if acc.reduce_sum().is_nan() {
+        return false;
+    }
+    tail.iter().all(|v| v.is_finite())
+}
+
+#[inline(always)]
+fn fits_tally_integers<R: Copy>(values: &[R], to_int: fn(R) -> i64) -> bool {
+    let limit = Lanes::<i64, 8>::splat(TALLY_LIMIT);
+    let (chunks, tail) = values.as_chunks::<8>();
+    let mut bits = Lanes::<u64, 8>::splat(0);
+    for chunk in chunks {
+        let v = Lanes::from_array(chunk.map(to_int));
+        bits |= (v + limit).cast::<u64>();
+    }
+    let mut acc = bits.reduce_or();
+    for &v in tail {
+        acc |= to_int(v).wrapping_add(TALLY_LIMIT) as u64;
+    }
+    acc < (2 * TALLY_LIMIT as u64)
+}
+
+#[inline(always)]
+fn is_finite_tally_floats<R: Copy>(values: &[R], to_f64: fn(R) -> f64) -> bool {
+    let zero = Lanes::<f64, 8>::splat(0.0);
+    let mut acc = zero;
+    let (chunks, tail) = values.as_chunks::<8>();
+    for chunk in chunks {
+        let v = Lanes::from_array(chunk.map(to_f64));
+        acc += v * zero;
+    }
+    if acc.reduce_sum().is_nan() {
+        return false;
+    }
+    tail.iter().all(|&v| to_f64(v).is_finite())
 }
 
 /// The rows a run copies when they are not one after another in memory.
@@ -884,6 +1028,58 @@ impl<F: Fold> SimdTask for Reduce<'_, F> {
     }
 }
 
+struct UpdateFold<'a, F: Fold> {
+    fold: F,
+    states: States<'a>,
+    columns: <F::Row as Row>::Columns<'a>,
+    sel: Sel<'a>,
+    is_far: bool,
+}
+
+impl<F: Fold> SimdTask for UpdateFold<'_, F> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
+        let Self { fold, states, columns, sel, is_far } = self;
+        if F::HAS_NO_NULL_UPDATE {
+            if let (Sel::All(rows), Some(slice)) = (sel, F::Row::dense(&columns)) {
+                if rows <= slice.len() {
+                    let dense = &slice[..rows];
+                    if F::has_no_nulls(simd, dense) {
+                        states.check(rows)?;
+                        if is_far {
+                            states.each_ahead(
+                                false,
+                                #[inline(always)]
+                                |index, state| {
+                                    // SAFETY: `index < rows == dense.len()`.
+                                    fold.add_to_present(state, unsafe {
+                                        *dense.get_unchecked(index)
+                                    });
+                                },
+                            );
+                        } else {
+                            for (state, &row) in states.iter().zip(dense) {
+                                fold.add_to_present(state, row);
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        each_value::<F::Row>(
+            states,
+            is_far,
+            sel,
+            &columns,
+            #[inline(always)]
+            |state, row| fold.add_to(state, row),
+        )
+    }
+}
+
 /// Runs [`Aggregate::update`] for `fold` over `args`.
 pub(super) fn update_fold<F: Fold>(
     fold: F,
@@ -902,14 +1098,133 @@ pub(super) fn update_fold<F: Fold>(
         true => states.is_out_of_cache(),
         false => states.is_far(),
     };
-    each_value::<F::Row>(
-        states,
-        is_far,
-        sel,
-        &columns,
-        #[inline(always)]
-        |state, row| fold.add_to(state, row),
-    )
+    dispatch(tier, UpdateFold { fold, states, columns, sel, is_far })
+}
+
+struct TallyFold<'a, F: Fold> {
+    fold: F,
+    columns: <F::Row as Row>::Columns<'a>,
+    group_bytes: &'a [u8],
+    counts: &'a [u32],
+    states: States<'a>,
+}
+
+impl<F: Fold> SimdTask for TallyFold<'_, F> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> bool {
+        let Self { fold, columns, group_bytes, counts, states } = self;
+        let rows = group_bytes.len();
+        let groups = counts.len();
+        if groups == 0 || groups > TALLY_SLOTS || rows > BATCH_ROWS {
+            return false;
+        }
+        if F::COUNTS_ONLY {
+            let is_all_present = if size_of::<F::Row>() == 0 {
+                true
+            } else if let Some(shared) = F::Row::shared(&columns) {
+                !F::is_null_row(shared)
+            } else if let Some(slice) = F::Row::dense(&columns).and_then(|s| s.get(..rows)) {
+                F::has_no_nulls(simd, slice)
+            } else {
+                false
+            };
+            if !is_all_present {
+                return false;
+            }
+            for (&count, state) in counts.iter().zip(states.iter()) {
+                if count > 0 {
+                    let added = fold.of_sum(0, count as i64);
+                    state.write(fold.merge(state.read(), added));
+                }
+            }
+            return true;
+        }
+        if F::SUMS_INTEGERS {
+            let Some(values) = F::Row::dense(&columns).and_then(|s| s.get(..rows)) else {
+                return false;
+            };
+            if !F::fits_tally(simd, values) {
+                return false;
+            }
+            let mut acc = [[0i64; TALLY_SLOTS]; TALLY_LANES];
+            let (n_chunks, n_tail) = group_bytes.as_chunks::<TALLY_LANES>();
+            let (v_chunks, v_tail) = values.as_chunks::<TALLY_LANES>();
+            for (n, v) in n_chunks.iter().zip(v_chunks) {
+                for l in 0..TALLY_LANES {
+                    let g = (n[l] as usize) & (TALLY_SLOTS - 1);
+                    acc[l][g] = acc[l][g].wrapping_add(F::integer(v[l]));
+                }
+            }
+            for (&n, &v) in n_tail.iter().zip(v_tail) {
+                let g = (n as usize) & (TALLY_SLOTS - 1);
+                acc[0][g] = acc[0][g].wrapping_add(F::integer(v));
+            }
+            for (g, (&count, state)) in counts.iter().zip(states.iter()).enumerate() {
+                if count > 0 {
+                    let mut sum = 0i64;
+                    for lane in &acc {
+                        sum = sum.wrapping_add(lane[g]);
+                    }
+                    let added = fold.of_sum(sum, count as i64);
+                    state.write(fold.merge(state.read(), added));
+                }
+            }
+            return true;
+        }
+        if F::SUMS_FLOATS {
+            let Some(values) = F::Row::dense(&columns).and_then(|s| s.get(..rows)) else {
+                return false;
+            };
+            if !F::fits_tally(simd, values) {
+                return false;
+            }
+            let mut acc = [[-0.0f64; TALLY_SLOTS]; TALLY_LANES];
+            let (n_chunks, n_tail) = group_bytes.as_chunks::<TALLY_LANES>();
+            let (v_chunks, v_tail) = values.as_chunks::<TALLY_LANES>();
+            for (n, v) in n_chunks.iter().zip(v_chunks) {
+                for l in 0..TALLY_LANES {
+                    let g = (n[l] as usize) & (TALLY_SLOTS - 1);
+                    acc[l][g] += F::float_value(v[l]);
+                }
+            }
+            for (&n, &v) in n_tail.iter().zip(v_tail) {
+                let g = (n as usize) & (TALLY_SLOTS - 1);
+                acc[0][g] += F::float_value(v);
+            }
+            for (g, (&count, state)) in counts.iter().zip(states.iter()).enumerate() {
+                if count > 0 {
+                    let sum = ((acc[0][g] + acc[1][g]) + (acc[2][g] + acc[3][g]))
+                        + ((acc[4][g] + acc[5][g]) + (acc[6][g] + acc[7][g]));
+                    let added = fold.of_float_sum(sum, count as i64);
+                    state.write(fold.merge(state.read(), added));
+                }
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// Runs [`Tally::tally`] for `fold` over `args`.
+pub(super) fn tally_fold<F: Fold>(
+    fold: F,
+    tier: Tier,
+    args: &[Vector],
+    group_bytes: &[u8],
+    counts: &[u32],
+    states: States,
+) -> KernelResult<bool> {
+    if !(F::COUNTS_ONLY || F::SUMS_INTEGERS || F::SUMS_FLOATS) {
+        return Ok(false);
+    }
+    states.check(counts.len())?;
+    let columns = F::Row::columns(args, Sel::All(group_bytes.len()))?;
+    Ok(dispatch(
+        tier,
+        TallyFold { fold, columns, group_bytes, counts, states },
+    ))
 }
 
 /// Runs [`Aggregate::update_all`] for `fold` over `args`.
@@ -978,11 +1293,33 @@ impl<F: Fold> Aggregate for FoldKernel<F> {
         Some(self)
     }
 
+    fn tally(&self) -> Option<&dyn Tally> {
+        const { F::COUNTS_ONLY || F::SUMS_INTEGERS || F::SUMS_FLOATS || F::TAKES_COMPACT }
+            .then_some(self as &dyn Tally)
+    }
+
     fn merge(&self, into: States, from: SharedStates, _heap: &mut Heap) -> KernelResult<()> {
         each_pair(into, from, |into, from| {
             into.write(self.fold.merge(into.read(), from.read()));
             Ok(())
         })
+    }
+}
+
+impl<F: Fold> Tally for FoldKernel<F> {
+    fn tally(
+        &self,
+        args: &[Vector],
+        group_bytes: &[u8],
+        counts: &[u32],
+        states: States,
+    ) -> KernelResult<bool> {
+        if const { F::TAKES_COMPACT } && args.first().is_some_and(Vector::is_compact) {
+            return self
+                .fold
+                .tally_compact(self.tier, args, group_bytes, counts, states);
+        }
+        tally_fold(self.fold, self.tier, args, group_bytes, counts, states)
     }
 }
 

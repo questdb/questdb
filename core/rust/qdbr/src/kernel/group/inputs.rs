@@ -39,10 +39,23 @@ use crate::kernel::group::spec::{Aggregation, GroupSpec};
 use crate::kernel::group::values::{before, Rows, Values};
 use crate::kernel::key_runs::{Starts, Told};
 use crate::kernel::lists::{room_for, Excess, Renew};
+use crate::kernel::prefetch::{prefetch_each, prefetch_read};
 use crate::kernel::row_store::{ColumnReader, RowArray};
 use crate::kernel::simd::{Tier, CHUNK};
 use crate::kernel::tokens::Tokens;
 use std::ops::Range;
+
+/// Rows per L1-resident chunk when updating multiple aggregates on scattered far states.
+const FAR_CHUNK_ROWS: usize = 512;
+/// Total state table span above which 512-row chunking keeps per-chunk states hot in L1.
+const FAR_CHUNK_BYTES: u64 = 256 * 1024;
+/// Total state table span above which states spill L2 and benefit from fused prefetching.
+const FAR_PREFETCH_BYTES: u64 = 1 << 20;
+
+#[cfg(target_arch = "aarch64")]
+const PREFETCH_LINE: u64 = 128;
+#[cfg(not(target_arch = "aarch64"))]
+const PREFETCH_LINE: u64 = 64;
 
 /// A batch of rows to group.
 #[derive(Copy, Clone)]
@@ -164,11 +177,14 @@ struct Route {
     way: Way,
     /// The rows that groups take in one call.
     clusters: Clusters,
-    /// The runs of numbered rows, and the address of the states of each.
+    /// The runs of numbered rows, and the address of the states of each (also holds per-group
+    /// state base addresses for [`Way::Tally`]).
     ranges: AcVec<Range<usize>>,
     states: AcVec<u64>,
     /// The addresses of the states of the others. As long as the largest selection yet.
     addresses: AcVec<u64>,
+    /// Whether `addresses` has been populated for the current selection (deferred on [`Way::Tally`]).
+    has_addresses: bool,
 }
 
 impl Renew for Route {
@@ -177,6 +193,8 @@ impl Renew for Route {
         self.ranges.renew(excess);
         self.states.renew(excess);
         self.addresses.renew(excess);
+        self.way = Way::Alone;
+        self.has_addresses = false;
     }
 }
 
@@ -189,12 +207,14 @@ impl Route {
             ranges: AcVec::new_in(allocator.clone()),
             states: AcVec::new_in(allocator.clone()),
             addresses: AcVec::new_in(allocator.clone()),
+            has_addresses: false,
         }
     }
 
     /// Finds how the rows of `sel`, which `calls` read, get to `target`.
     fn find(&mut self, calls: Calls, sel: Sel, target: Target) -> KernelResult<()> {
         self.clusters.clear();
+        self.has_addresses = false;
         self.way = match (target, sel) {
             (Target::Numbered { numbers, states }, _) => {
                 self.clusters.find(calls, sel, numbers, states.len())?
@@ -211,9 +231,17 @@ impl Route {
                 let numbers = numbers.get(..rows).unwrap_or_default();
                 match self.way {
                     Way::Runs => self.find_ranges(numbers, states)?,
+                    Way::Tally => {
+                        self.states.clear();
+                        self.states.reserve(states.len())?;
+                        for g in 0..states.len() {
+                            self.states.push(states.row(g))?;
+                        }
+                    }
                     _ => {
                         let addresses = room_for(rows, &mut self.addresses)?;
                         states.address_all(self.tier, numbers, addresses);
+                        self.has_addresses = true;
                     }
                 }
             }
@@ -231,13 +259,30 @@ impl Route {
                     }
                     *address = own;
                 }
+                self.has_addresses = true;
             }
             (Sel::Rows(rows), _) => {
                 let addresses = room_for(rows.len(), &mut self.addresses)?;
                 for (address, &row) in addresses.iter_mut().zip(rows) {
                     *address = target.of(row as usize);
                 }
+                self.has_addresses = true;
             }
+        }
+        Ok(())
+    }
+
+    /// Populates `addresses` lazily when an aggregate falls back from [`Way::Tally`] to
+    /// row-by-row updates.
+    fn ensure_addresses(&mut self, sel: Sel, target: Target) -> KernelResult<()> {
+        if self.has_addresses {
+            return Ok(());
+        }
+        if let (Sel::All(rows), Target::Numbered { numbers, states }) = (sel, target) {
+            let numbers = numbers.get(..rows).unwrap_or_default();
+            let addresses = room_for(rows, &mut self.addresses)?;
+            states.address_all(self.tier, numbers, addresses);
+            self.has_addresses = true;
         }
         Ok(())
     }
@@ -322,7 +367,13 @@ impl Inputs {
         let calls_with = |condition: Option<u32>| {
             let calls = spec.aggregations.iter();
             let calls = calls.filter(|call| call.condition == condition);
-            Calls::new(calls.map(|call| (call.aggregate.wait(), call.takes_ranges())))
+            Calls::with_tally(calls.map(|call| {
+                (
+                    call.aggregate.wait(),
+                    call.takes_ranges(),
+                    call.aggregate.tally().is_some(),
+                )
+            }))
         };
         let mut kept = AcVec::with_capacity_in(spec.conditions.len(), allocator.clone())?;
         for index in 0..spec.conditions.len() as u32 {
@@ -406,26 +457,118 @@ impl Inputs {
         // others have a condition that all rows meet
         let mut routed: Option<(Option<u32>, Calls)> = None;
         let mut first: Option<(CellError, u32)> = None;
-        for &at in spec.by_condition.iter() {
-            let (aggregation, heap) = match heaps.get_mut(at as usize) {
-                Some(heap) => (&spec.aggregations[at as usize], heap),
-                None => return Err(KernelError::invalid("an aggregate without a heap")),
+        let mut pos = 0;
+        while pos < spec.by_condition.len() {
+            let at = spec.by_condition[pos];
+            let Some(aggregation) = spec.aggregations.get(at as usize) else {
+                return Err(KernelError::invalid("an aggregate without a heap"));
             };
-            let kept = aggregation.condition.and_then(|at| kept.get(at as usize));
-            let calls = kept.map_or(*calls, |kept| kept.calls);
-            let kept = kept.filter(|kept| kept.count < input.rows);
-            let sel = kept.map_or(Sel::All(input.rows), |kept| {
-                Sel::Rows(kept.rows.get(..kept.count).unwrap_or_default())
+            if heaps.get(at as usize).is_none() {
+                return Err(KernelError::invalid("an aggregate without a heap"));
+            }
+            let kept_entry = aggregation.condition.and_then(|c| kept.get(c as usize));
+            let agg_calls = kept_entry.map_or(*calls, |k| k.calls);
+            let active_kept = kept_entry.filter(|k| k.count < input.rows);
+            let sel = active_kept.map_or(Sel::All(input.rows), |k| {
+                Sel::Rows(k.rows.get(..k.count).unwrap_or_default())
             });
             if sel.is_empty() {
+                pos += 1;
                 continue;
             }
-            let condition = kept.and(aggregation.condition);
-            let is_routed = |(of, others)| of == condition && calls.follow(others);
+            let condition = active_kept.and(aggregation.condition);
+            let is_routed = |(of, others)| of == condition && agg_calls.follow(others);
             if !routed.is_some_and(is_routed) {
-                route.find(calls, sel, target)?;
-                routed = Some((condition, calls));
+                route.find(agg_calls, sel, target)?;
+                routed = Some((condition, agg_calls));
             }
+            // When multiple consecutive non-growing aggregates share scattered states that spill
+            // L1/L2, split into 512-row L1-resident chunks and issue one fused prefetch per chunk
+            // instead of repeating DRAM misses on every aggregate pass.
+            if target.single(aggregation).is_none()
+                && route.way == Way::Alone
+                && route.clusters.is_empty()
+                && is_far_chunk_eligible(aggregation, values)
+            {
+                let (other_sel, groups, offset) = route.others(sel, target);
+                let groups = groups.get(..other_sel.len()).unwrap_or_default();
+                let span = target_state_span(target, groups);
+                let is_far = span > FAR_PREFETCH_BYTES;
+                let is_chunked = span > FAR_CHUNK_BYTES && other_sel.len() > FAR_CHUNK_ROWS;
+                if (is_far || is_chunked)
+                    && !other_sel.is_empty()
+                    && groups.len() == other_sel.len()
+                {
+                    let mut end = pos + 1;
+                    while end < spec.by_condition.len() {
+                        let next_at = spec.by_condition[end];
+                        let Some(next_agg) = spec.aggregations.get(next_at as usize) else {
+                            break;
+                        };
+                        if heaps.get(next_at as usize).is_none() {
+                            break;
+                        }
+                        let next_kept = next_agg
+                            .condition
+                            .and_then(|c| kept.get(c as usize))
+                            .filter(|k| k.count < input.rows);
+                        if next_kept.and(next_agg.condition) != condition {
+                            break;
+                        }
+                        if !is_far_chunk_eligible(next_agg, values) {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    if end - pos >= 2 {
+                        let run = &spec.by_condition[pos..end];
+                        let mut first_off = u64::MAX;
+                        let mut last_off = 0u64;
+                        let mut max_args = 0usize;
+                        for &idx in run {
+                            let agg = &spec.aggregations[idx as usize];
+                            // SAFETY: forwarded to the caller.
+                            unsafe { values.read_args(spec, agg, input, 0) }?;
+                            let start_off = offset as u64 + agg.offset;
+                            let end_off =
+                                start_off.saturating_add(
+                                    agg.aggregate.state_size().saturating_sub(1) as u64,
+                                );
+                            first_off = first_off.min(start_off);
+                            last_off = last_off.max(end_off);
+                            max_args = max_args.max(agg.arg_range().len());
+                        }
+                        values.prepare_run_args(max_args, spec.arg_count())?;
+                        let total = other_sel.len();
+                        let step = if is_chunked { FAR_CHUNK_ROWS } else { total };
+                        for from in (0..total).step_by(step) {
+                            let to = (from + step).min(total);
+                            let chunk_groups = &groups[from..to];
+                            if is_far {
+                                prefetch_chunk_states(chunk_groups, first_off, last_off);
+                            }
+                            for &idx in run {
+                                let agg = &spec.aggregations[idx as usize];
+                                let heap = &mut heaps[idx as usize];
+                                // SAFETY: forwarded to the caller.
+                                unsafe {
+                                    values.add_chunk_to_each(
+                                        agg,
+                                        other_sel,
+                                        from..to,
+                                        chunk_groups,
+                                        offset,
+                                        heap,
+                                    )?;
+                                }
+                            }
+                        }
+                        pos = end;
+                        continue;
+                    }
+                }
+            }
+            let heap = &mut heaps[at as usize];
             let mut args = 0..aggregation.args.len();
             let has_failed = args.any(|arg| !values.errors_of(aggregation, arg).is_empty());
             // SAFETY: forwarded to the caller, in this block.
@@ -436,6 +579,7 @@ impl Inputs {
                     let failure = aggregation.located(failure)?.map(|error| (error, at));
                     let failures = [first, failure].into_iter().flatten();
                     first = failures.min_by_key(|(error, at)| (error.row, *at));
+                    pos += 1;
                     continue;
                 }
                 if let Some(group) = target.single(aggregation) {
@@ -444,11 +588,30 @@ impl Inputs {
                         Sel::Rows(rows) => Rows::Listed(rows),
                     };
                     values.add_to_one(spec, aggregation, input, rows, group, true, heap)?;
+                    pos += 1;
                     continue;
                 }
                 if let Some(runs) = route.runs(target) {
                     values.add_to_runs(spec, aggregation, input, runs)?;
+                    pos += 1;
                     continue;
+                }
+                if route.way == Way::Tally {
+                    if let Some((group_bytes, counts)) = route.clusters.tally() {
+                        let group_states = &route.states[..counts.len()];
+                        if values.add_tally(
+                            spec,
+                            aggregation,
+                            input,
+                            group_bytes,
+                            counts,
+                            group_states,
+                        )? {
+                            pos += 1;
+                            continue;
+                        }
+                    }
+                    route.ensure_addresses(sel, target)?;
                 }
                 let mut failure = None;
                 if let Target::Numbered { states, .. } = target {
@@ -470,6 +633,7 @@ impl Inputs {
                 }
                 failure.map_or(Ok(()), Err)?;
             }
+            pos += 1;
         }
         Ok(first.map(|(error, _)| error))
     }
@@ -506,6 +670,88 @@ impl Inputs {
         }
         Ok(())
     }
+
+    /// Adds multiple contiguous bucket runs of `input` (which has no failed cells) to their
+    /// respective group states, calling each eligible aggregate once for all runs instead of
+    /// once per bucket.
+    ///
+    /// # Safety
+    /// As for [`Inputs::add`], and every range in `runs.ranges` is non-empty and within
+    /// `0..input.rows`.
+    pub unsafe fn add_runs(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+        runs: Runs,
+        heaps: &mut [Heap],
+    ) -> KernelResult<()> {
+        for (aggregation, heap) in spec.aggregations.iter().zip(heaps) {
+            let kept = aggregation
+                .condition
+                .and_then(|index| self.kept.get(index as usize))
+                .filter(|kept| kept.count < input.rows);
+            if kept.is_none() {
+                if aggregation.takes_ranges() {
+                    // SAFETY: forwarded to the caller.
+                    unsafe { self.values.add_to_runs(spec, aggregation, input, runs) }?;
+                    continue;
+                }
+                if aggregation.end.is_some() && aggregation.aggregate.takes().is_some() {
+                    if let Some(order) = self.values.order(aggregation, input) {
+                        // SAFETY: forwarded to the caller.
+                        unsafe {
+                            self.values.add_end_runs(
+                                spec,
+                                aggregation,
+                                input,
+                                runs,
+                                order,
+                                heap,
+                            )?;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let all_kept = kept.map(|kept| kept.rows.get(..kept.count).unwrap_or_default());
+            let mut kept_pos = 0usize;
+            for (range, &group) in runs.ranges.iter().zip(runs.states) {
+                let rows = match all_kept {
+                    Some(all) => {
+                        let tail = all.get(kept_pos..).unwrap_or_default();
+                        let from =
+                            kept_pos + tail.partition_point(|&row| (row as usize) < range.start);
+                        let tail = all.get(from..).unwrap_or_default();
+                        let to = from + tail.partition_point(|&row| (row as usize) < range.end);
+                        kept_pos = to;
+                        let slice = &all[from..to];
+                        if slice.is_empty() {
+                            continue;
+                        }
+                        if slice.len() < range.len() {
+                            Rows::Listed(slice)
+                        } else {
+                            Rows::Run(range.start, range.end)
+                        }
+                    }
+                    None => Rows::Run(range.start, range.end),
+                };
+                // SAFETY: forwarded to the caller.
+                unsafe {
+                    self.values.add_to_one(
+                        spec,
+                        aggregation,
+                        input,
+                        rows,
+                        group + runs.offset as u64,
+                        false,
+                        heap,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Keeps the failure of a cluster in `failure` if it names a row, which other clusters may
@@ -517,6 +763,68 @@ fn note_failure(added: KernelResult<()>, failure: &mut Option<KernelError>) -> K
         added => return added,
     }
     Ok(())
+}
+
+/// Returns whether an aggregate can join a 512-row far-state chunked update pass.
+#[inline(always)]
+fn is_far_chunk_eligible(aggregation: &Aggregation, values: &Values) -> bool {
+    !aggregation.aggregate.grows()
+        && !aggregation.aggregate.can_fail_update()
+        && !(aggregation.has_variable_value && aggregation.aggregate.takes().is_some())
+        && (0..aggregation.args.len()).all(|arg| values.errors_of(aggregation, arg).is_empty())
+}
+
+/// Estimates the byte span covered by the states of `target` / `groups`.
+#[inline(always)]
+fn target_state_span(target: Target, groups: &[u64]) -> u64 {
+    match target {
+        Target::Numbered { states, .. } => {
+            (states.len() as u64).saturating_mul(states.stride() as u64)
+        }
+        _ => {
+            const SAMPLES: usize = 16;
+            if groups.is_empty() {
+                return 0;
+            }
+            let step = (groups.len() / SAMPLES).max(1);
+            let mut range = (u64::MAX, 0u64);
+            for &base in groups.iter().step_by(step) {
+                range = (base.min(range.0), base.max(range.1));
+            }
+            range.1.saturating_sub(range.0)
+        }
+    }
+}
+
+/// Prefetches all cache lines spanning `[first_off, last_off]` of each group in `groups` once.
+#[inline(never)]
+fn prefetch_chunk_states(groups: &[u64], first_off: u64, last_off: u64) {
+    let span = last_off.saturating_sub(first_off);
+    if span < 32 {
+        prefetch_each(
+            groups,
+            #[inline(always)]
+            |base| base.wrapping_add(first_off) as *const u8,
+        );
+    } else if span <= PREFETCH_LINE {
+        prefetch_each(
+            groups,
+            #[inline(always)]
+            |base| {
+                prefetch_read(base.wrapping_add(first_off) as *const u8);
+                base.wrapping_add(last_off) as *const u8
+            },
+        );
+    } else {
+        for &base in groups {
+            let mut off = first_off;
+            while off < last_off {
+                prefetch_read(base.wrapping_add(off) as *const u8);
+                off += PREFETCH_LINE;
+            }
+            prefetch_read(base.wrapping_add(last_off) as *const u8);
+        }
+    }
 }
 
 /// Adds rows one by one, because some of the cells failed, and returns the first error of a
@@ -551,4 +859,45 @@ unsafe fn add_each(
         aggregate.update_all(args, Sel::Rows(&[row as u32]), state, heap)?;
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::BATCH_ROWS;
+
+    #[test]
+    fn route_renew_resets_way_and_addresses() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tier = Tier::detect();
+        let mut route = Route::new(tier, &allocator);
+        let mut states = RowArray::new(16, &allocator).unwrap();
+        states.extend(16).unwrap();
+
+        let numbers: Vec<u32> = (0..BATCH_ROWS as u32).map(|i| i % 16).collect();
+        let tally_calls = Calls::with_tally((0..3).map(|_| (2.0, true, true)));
+        route
+            .find(
+                tally_calls,
+                Sel::All(BATCH_ROWS),
+                Target::Numbered { numbers: &numbers, states: &states },
+            )
+            .unwrap();
+        assert_eq!(route.way, Way::Tally);
+        assert!(route.clusters.tally().is_some());
+        route
+            .ensure_addresses(
+                Sel::All(BATCH_ROWS),
+                Target::Numbered { numbers: &numbers, states: &states },
+            )
+            .unwrap();
+        assert!(route.has_addresses);
+
+        route.renew(&mut Excess::new(0));
+        assert_eq!(route.way, Way::Alone);
+        assert!(!route.has_addresses);
+        assert!(route.clusters.tally().is_none());
+    }
 }

@@ -1415,3 +1415,771 @@ fn review_round1_pattern_and_regex_regressions() {
         }
     }
 }
+
+/// #9: Exhaustive oracle tests across all SIMD tiers for Wave 4B LIKE optimizations:
+/// contiguous/non-contiguous VARCHAR buffer scans, 1/2/3/8/16/64B needles, last-16B tail boundary,
+/// branchless SIMD inlined scanning (1..9B), 8-byte SIMD suffix LIKE/ILIKE (including `end < 8`),
+/// adaptive multi-literal switch across >10K rows, after-conjunct LIKE at 10%/50%/90% selectivity
+/// (including malformed unselected rows), and fused `LIKE '%a%' OR LIKE '%b%' OR ...`.
+#[test]
+fn wave4b_like_suffix_inlined_adaptive_conjunct_and_multi_or_all_tiers() {
+    let tas = TestAllocatorState::new();
+
+    // 1. Suffix LIKE/ILIKE: <8B, ==8B, >8B, inlined, OOL, `end < 8` first row, UTF-8, invalid UTF-8.
+    let suffix_rows: Vec<Bytes> = vec![
+        Some(b"BRASS".to_vec()),                        // inlined 5B, end < 8
+        Some(b"A".to_vec()),                            // inlined 1B
+        Some(b"SMALL POLISHED BRASS".to_vec()),         // OOL 20B match
+        Some(b"STANDARD ANODIZED TIN".to_vec()),        // OOL miss
+        Some(b"12345678".to_vec()),                     // inlined 8B
+        Some(b"prefix_12345678".to_vec()),              // OOL ==8B suffix
+        Some(b"prefix_123456789".to_vec()),             // OOL 9B suffix
+        Some(b"case_brass_BrAsS".to_vec()),             // mixed case
+        Some("caf\u{00E9}".as_bytes().to_vec()),        // UTF-8 inlined
+        Some("prefix_caf\u{00E9}".as_bytes().to_vec()), // UTF-8 OOL
+        Some(b"bad_\xFF_BRASS".to_vec()),               // invalid UTF-8 ending in BRASS
+        Some(Vec::new()),                               // empty
+        None,                                           // NULL
+    ];
+    let mut big_suffix = Vec::with_capacity(260);
+    for i in 0..260 {
+        big_suffix.push(suffix_rows[i % suffix_rows.len()].clone());
+    }
+    let suf_col = Column::varchar(&big_suffix);
+    for &(op, pat) in &[
+        ("LIKE", "%BRASS"),
+        ("LIKE", "%A"),
+        ("LIKE", "%12345678"),
+        ("LIKE", "%123456789"),
+        ("LIKE", "%\u{00E9}"),
+        ("ILIKE", "%brass"),
+        ("ILIKE", "%123456789"),
+    ] {
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::VARCHAR);
+        let p0 = w.constant(SqlType::STRING, &utf16(pat));
+        let direct = w.call(op, SqlType::BOOLEAN, &[c0, p0]);
+        let c1 = w.column(0, SqlType::VARCHAR);
+        let c2 = w.column(0, SqlType::VARCHAR);
+        let comp = w.call("COALESCE", SqlType::VARCHAR, &[c1, c2]);
+        let p1 = w.constant(SqlType::STRING, &utf16(pat));
+        let oracle = w.call(op, SqlType::BOOLEAN, &[comp, p1]);
+        w.root(direct);
+        w.root(oracle);
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let out = evaluate::<u8>(&mut st, &[suf_col.desc()], big_suffix.len());
+            assert_eq!(out[0], out[1], "suffix {op} {pat:?} on {tier:?}");
+        }
+    }
+
+    // 2. Needles of length 1, 2, 3, 4, 8, 9, 16, 17, 64B + hits at buffer end & row boundaries
+    //    + inlined 1..9B rows across non-multiple-of-4 chunk tails.
+    let long64 = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEF";
+    let edge_rows: Vec<Bytes> = vec![
+        Some(b"AIR".to_vec()),
+        Some(b"REG AIR".to_vec()),
+        Some(b"RAIL".to_vec()),
+        Some(b"a".to_vec()),
+        Some(b"ab".to_vec()),
+        Some(b"abc".to_vec()),
+        Some(b"123456789".to_vec()), // max inlined (9B)
+        None,
+        Some(b"row_end_spec".to_vec()),
+        Some(b"ial_row_start".to_vec()), // "spec" + "ial" crosses row boundary -> MUST NOT match!
+        Some(b"0123456789abcdef".to_vec()),
+        Some(b"0123456789abcdefX".to_vec()),
+        Some(long64.as_bytes().to_vec()),
+        Some(format!("pad_{long64}_tail").into_bytes()),
+        Some(b"hit_right_at_end_special".to_vec()), // last row in buffer (within last 16B!)
+    ];
+    let edge_col = Column::varchar(&edge_rows);
+    for pat in [
+        "%a%",
+        "%ab%",
+        "%abc%",
+        "%AIR%",
+        "%special%",
+        "%0123456789abcdef%",
+        "%0123456789abcdefX%",
+        &format!("%{long64}%"),
+    ] {
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::VARCHAR);
+        let p0 = w.constant(SqlType::STRING, &utf16(pat));
+        let direct = w.call("LIKE", SqlType::BOOLEAN, &[c0, p0]);
+        let c1 = w.column(0, SqlType::VARCHAR);
+        let c2 = w.column(0, SqlType::VARCHAR);
+        let comp = w.call("COALESCE", SqlType::VARCHAR, &[c1, c2]);
+        let p1 = w.constant(SqlType::STRING, &utf16(pat));
+        let oracle = w.call("LIKE", SqlType::BOOLEAN, &[comp, p1]);
+        w.root(direct);
+        w.root(oracle);
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let out = evaluate::<u8>(&mut st, &[edge_col.desc()], edge_rows.len());
+            assert_eq!(out[0], out[1], "edge {pat:?} on {tier:?}");
+            if pat == "%special%" {
+                assert_eq!(out[0][8], 0, "boundary-crossing row 8 must not match");
+                assert_eq!(out[0][9], 0, "boundary-crossing row 9 must not match");
+                assert_eq!(out[0][14], 1, "last-row hit must match");
+            }
+        }
+    }
+
+    // 3. Adaptive literal switch (`%common%rare%`) across 10_000 rows (> 4096 probe window).
+    let adapt_n = 10_000usize;
+    let adapt_rows: Vec<Bytes> = (0..adapt_n)
+        .map(|i| {
+            if i % 100 == 0 {
+                Some(b"common_word_and_rare_token_here".to_vec())
+            } else if i % 5 != 0 {
+                Some(b"common_word_without_second_token".to_vec())
+            } else {
+                Some(b"neither_literal_present_at_all".to_vec())
+            }
+        })
+        .collect();
+    let adapt_col = Column::varchar(&adapt_rows);
+    {
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::VARCHAR);
+        let p0 = w.constant(SqlType::STRING, &utf16("%common_word%rare_token%"));
+        let direct = w.call("LIKE", SqlType::BOOLEAN, &[c0, p0]);
+        let c1 = w.column(0, SqlType::VARCHAR);
+        let c2 = w.column(0, SqlType::VARCHAR);
+        let comp = w.call("COALESCE", SqlType::VARCHAR, &[c1, c2]);
+        let p1 = w.constant(SqlType::STRING, &utf16("%common_word%rare_token%"));
+        let oracle = w.call("LIKE", SqlType::BOOLEAN, &[comp, p1]);
+        w.root(direct);
+        w.root(oracle);
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            for start in (0..adapt_n).step_by(2048) {
+                let len = (adapt_n - start).min(2048);
+                let desc = ColumnDesc { identity_start: start as i32, ..adapt_col.desc() };
+                let out = evaluate::<u8>(&mut st, &[desc], len);
+                assert_eq!(out[0], out[1], "adaptive start={start} tier={tier:?}");
+            }
+        }
+    }
+
+    // 4. After-conjunct LIKE at 10%, 50%, 90% selectivity, PLUS malformed aux entry on an
+    //    UNSELECTED row (must NOT error!).
+    let conj_n = 256usize;
+    let nums: Vec<i64> = (0..conj_n as i64).map(|i| i % 100).collect();
+    let conj_rows: Vec<Bytes> = (0..conj_n)
+        .map(|i| {
+            if i % 3 == 0 {
+                Some(b"contains_special_marker_inside".to_vec())
+            } else {
+                Some(b"ordinary_comment_row_no_match".to_vec())
+            }
+        })
+        .collect();
+    let conj_col = Column::varchar(&conj_rows);
+    let mut bad_aux = unsafe {
+        std::slice::from_raw_parts(conj_col.desc().aux as *const u8, conj_n * 16).to_vec()
+    };
+    // Corrupt row 99 (nums[99] == 99 -> unselected for thresh in {10, 50, 90}!) with huge OOL size.
+    let bad_hdr: u32 = 0x7FFF_FFF0;
+    bad_aux[99 * 16..99 * 16 + 4].copy_from_slice(&bad_hdr.to_le_bytes());
+    let bad_desc = ColumnDesc {
+        aux: bad_aux.as_ptr() as u64,
+        aux_size: bad_aux.len() as u64,
+        ..conj_col.desc()
+    };
+    for &thresh in &[10i64, 50, 90] {
+        let mut w = Writer::default();
+        let n_col = w.column(1, SqlType::LONG);
+        let k = w.constant(SqlType::LONG, &thresh.to_le_bytes());
+        let lt = w.call("LT_LONG", SqlType::BOOLEAN, &[n_col, k]);
+        let c0 = w.column(0, SqlType::VARCHAR);
+        let p0 = w.constant(SqlType::STRING, &utf16("%special%"));
+        let lk = w.call("LIKE", SqlType::BOOLEAN, &[c0, p0]);
+        let and_direct = w.call("AND", SqlType::BOOLEAN, &[lt, lk]);
+        w.root(and_direct);
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let out = evaluate::<u8>(&mut st, &[bad_desc, fixed(SqlType::LONG, &nums)], conj_n);
+            assert!(
+                st.errors().is_empty(),
+                "unselected malformed row must not error"
+            );
+            for i in 0..conj_n {
+                let expected = u8::from(nums[i] < thresh && i % 3 == 0);
+                assert_eq!(
+                    out[0][i], expected,
+                    "conjunct thresh={thresh} row={i} tier={tier:?}"
+                );
+            }
+        }
+    }
+
+    // 5. Fused `LIKE '%a%' OR LIKE '%b%' OR LIKE '%c%'` (overlapping/prefix needles `foobar|foo`
+    //    at row boundaries, inlined + OOL + NULLs + UTF-8).
+    let multi_rows: Vec<Bytes> = vec![
+        Some(b"foo".to_vec()),                // inlined prefix needle
+        Some(b"bar".to_vec()),                // inlined
+        Some(b"foobar_prefix_test".to_vec()), // OOL
+        Some(b"ends_with_foo".to_vec()),      // OOL ends with "foo"
+        Some(b"bar_starts_next".to_vec()), // row 3 + row 4 cross-boundary "foobar", row 3 still matches "foo"!
+        Some(b"no_match_here_fo".to_vec()),
+        Some(b"obar_boundary_only".to_vec()), // row 5+6 cross-boundary "foobar" -> MUST NOT match!
+        Some(b"contains_gamma_token".to_vec()),
+        None,
+        Some(Vec::new()),
+        Some("utf8_\u{1F600}_alpha_tail".as_bytes().to_vec()),
+    ];
+    let multi_col = Column::varchar(&multi_rows);
+    {
+        let mut w = Writer::default();
+        let make_or = |w: &mut Writer, use_coalesce: bool| {
+            let pats = ["%foobar%", "%foo%", "%gamma%", "%alpha%"];
+            let mut acc = None;
+            for pat in pats {
+                let src = if use_coalesce {
+                    let a = w.column(0, SqlType::VARCHAR);
+                    let b = w.column(0, SqlType::VARCHAR);
+                    w.call("COALESCE", SqlType::VARCHAR, &[a, b])
+                } else {
+                    w.column(0, SqlType::VARCHAR)
+                };
+                let p = w.constant(SqlType::STRING, &utf16(pat));
+                let l = w.call("LIKE", SqlType::BOOLEAN, &[src, p]);
+                acc = Some(match acc {
+                    None => l,
+                    Some(prev) => w.call("OR", SqlType::BOOLEAN, &[prev, l]),
+                });
+            }
+            acc.unwrap()
+        };
+        let fused = make_or(&mut w, false);
+        let oracle = make_or(&mut w, true);
+        w.root(fused);
+        w.root(oracle);
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let out = evaluate::<u8>(&mut st, &[multi_col.desc()], multi_rows.len());
+            assert_eq!(out[0], out[1], "multi-OR LIKE on {tier:?}");
+            assert_eq!(
+                out[0][3], 1,
+                "row 3 ends with foo -> must match despite boundary foobar"
+            );
+            assert_eq!(out[0][5], 0, "row 5 boundary-only foobar must not match");
+            assert_eq!(out[0][6], 0, "row 6 boundary-only foobar must not match");
+            assert_eq!(out[0][8], 0, "NULL row must not match");
+        }
+    }
+}
+
+/// Regression tests pinning Level-3 review findings for Wave 4B:
+/// - `fuse_like_or` negative & edge cases (ILIKE, `_`/`\`, different columns, NOT, NULL, duplicates, >64 branches)
+/// - `scan_inlined_varchar_chunk` with `min_len < needle.len()` (no underflow) and 1024-row boundary
+/// - `load_substring_matches_counted` returning `None` on STRING, VARCHAR_SLICE, and fallback chunks,
+///   and accurate candidate counts on `Sel::Rows`
+/// - `extract_contiguous_varchar_offsets` reporting the earliest malformed row (block 0 before mixed block 1)
+///   and treating zero-size OOL rows with out-of-range offsets identically to `VarcharEntries::text`
+#[test]
+fn wave4b_review_regressions_fuse_inlined_adaptive_and_malformed() {
+    use crate::kernel::expr::errors::Failures;
+    use crate::kernel::expr::input::{
+        layout, load_substring_matches_counted, PatternHead, TextPred,
+    };
+    use crate::kernel::expr::ops::pattern::search::Needle;
+    use crate::kernel::expr::registry::Cx;
+    use crate::kernel::expr::services::Services;
+    use crate::kernel::expr::vector::{OwnedVector, Sel};
+    use crate::kernel::expr::view::{Utf16, Utf8};
+    use crate::kernel::simd::Simd;
+
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+
+    // 1. `fuse_like_or` negative and edge cases vs non-fused COALESCE oracle across all tiers.
+    let col_a_rows: Vec<Bytes> = vec![
+        Some(b"foo".to_vec()),
+        Some(b"BAR_upper".to_vec()),
+        Some(b"fXo_wild".to_vec()),
+        Some(b"a%b_literal".to_vec()),
+        Some(b"a\\b_slash".to_vec()),
+        Some(b"only_in_b".to_vec()),
+        Some(b"needle_65_hit_end".to_vec()),
+        Some(b"needle_00_hit_start".to_vec()),
+        None,
+        Some(Vec::new()),
+    ];
+    let col_b_rows: Vec<Bytes> = vec![
+        Some(b"miss".to_vec()),
+        Some(b"miss".to_vec()),
+        Some(b"miss".to_vec()),
+        Some(b"miss".to_vec()),
+        Some(b"miss".to_vec()),
+        Some(b"bar_in_col_b".to_vec()),
+        Some(b"miss".to_vec()),
+        Some(b"miss".to_vec()),
+        None,
+        Some(b"bar_in_col_b".to_vec()),
+    ];
+    let col_a = Column::varchar(&col_a_rows);
+    let col_b = Column::varchar(&col_b_rows);
+    let n_or = col_a_rows.len();
+
+    let make_src = |w: &mut Writer, idx: u32, is_oracle: bool| -> u16 {
+        if is_oracle {
+            let a = w.column(idx, SqlType::VARCHAR);
+            let b = w.column(idx, SqlType::VARCHAR);
+            w.call("COALESCE", SqlType::VARCHAR, &[a, b])
+        } else {
+            w.column(idx, SqlType::VARCHAR)
+        }
+    };
+
+    // 1a. ILIKE mixed with LIKE, `_` and `\` wildcards, different columns, NOT, NULL, duplicates.
+    {
+        let mut w = Writer::default();
+        let build_cases = |w: &mut Writer, is_oracle: bool| -> Vec<u16> {
+            let mut roots = Vec::new();
+            // ILIKE mixed with LIKE
+            let c1 = make_src(w, 0, is_oracle);
+            let p1 = w.constant(SqlType::STRING, &utf16("%foo%"));
+            let l1 = w.call("LIKE", SqlType::BOOLEAN, &[c1, p1]);
+            let c2 = make_src(w, 0, is_oracle);
+            let p2 = w.constant(SqlType::STRING, &utf16("%bar%"));
+            let l2 = w.call("ILIKE", SqlType::BOOLEAN, &[c2, p2]);
+            roots.push(w.call("OR", SqlType::BOOLEAN, &[l1, l2]));
+
+            // `_` and `\` wildcards mixed with pure contains
+            let c1 = make_src(w, 0, is_oracle);
+            let p1 = w.constant(SqlType::STRING, &utf16("%f_o%"));
+            let l1 = w.call("LIKE", SqlType::BOOLEAN, &[c1, p1]);
+            let c2 = make_src(w, 0, is_oracle);
+            let p2 = w.constant(SqlType::STRING, &utf16("%a\\%b%"));
+            let l2 = w.call("LIKE", SqlType::BOOLEAN, &[c2, p2]);
+            roots.push(w.call("OR", SqlType::BOOLEAN, &[l1, l2]));
+
+            // Different columns: col 0 LIKE '%foo%' OR col 1 LIKE '%bar%'
+            let c1 = make_src(w, 0, is_oracle);
+            let p1 = w.constant(SqlType::STRING, &utf16("%foo%"));
+            let l1 = w.call("LIKE", SqlType::BOOLEAN, &[c1, p1]);
+            let c2 = make_src(w, 1, is_oracle);
+            let p2 = w.constant(SqlType::STRING, &utf16("%bar%"));
+            let l2 = w.call("LIKE", SqlType::BOOLEAN, &[c2, p2]);
+            roots.push(w.call("OR", SqlType::BOOLEAN, &[l1, l2]));
+
+            // NOT (a LIKE '%foo%' OR a LIKE '%BAR%')
+            let c1 = make_src(w, 0, is_oracle);
+            let p1 = w.constant(SqlType::STRING, &utf16("%foo%"));
+            let l1 = w.call("LIKE", SqlType::BOOLEAN, &[c1, p1]);
+            let c2 = make_src(w, 0, is_oracle);
+            let p2 = w.constant(SqlType::STRING, &utf16("%BAR%"));
+            let l2 = w.call("LIKE", SqlType::BOOLEAN, &[c2, p2]);
+            let or_n = w.call("OR", SqlType::BOOLEAN, &[l1, l2]);
+            roots.push(w.call("NOT", SqlType::BOOLEAN, &[or_n]));
+
+            // NULL pattern: a LIKE '%foo%' OR a LIKE NULL
+            let c1 = make_src(w, 0, is_oracle);
+            let p1 = w.constant(SqlType::STRING, &utf16("%foo%"));
+            let l1 = w.call("LIKE", SqlType::BOOLEAN, &[c1, p1]);
+            let c2 = make_src(w, 0, is_oracle);
+            let p2 = w.null(SqlType::STRING);
+            let l2 = w.call("LIKE", SqlType::BOOLEAN, &[c2, p2]);
+            roots.push(w.call("OR", SqlType::BOOLEAN, &[l1, l2]));
+
+            // Duplicate needles: a LIKE '%foo%' OR a LIKE '%foo%' OR a LIKE '%BAR%'
+            let c1 = make_src(w, 0, is_oracle);
+            let p1 = w.constant(SqlType::STRING, &utf16("%foo%"));
+            let l1 = w.call("LIKE", SqlType::BOOLEAN, &[c1, p1]);
+            let c2 = make_src(w, 0, is_oracle);
+            let p2 = w.constant(SqlType::STRING, &utf16("%foo%"));
+            let l2 = w.call("LIKE", SqlType::BOOLEAN, &[c2, p2]);
+            let or1 = w.call("OR", SqlType::BOOLEAN, &[l1, l2]);
+            let c3 = make_src(w, 0, is_oracle);
+            let p3 = w.constant(SqlType::STRING, &utf16("%BAR%"));
+            let l3 = w.call("LIKE", SqlType::BOOLEAN, &[c3, p3]);
+            roots.push(w.call("OR", SqlType::BOOLEAN, &[or1, l3]));
+
+            // > 64 OR branches (66 distinct needles)
+            let mut acc = None;
+            for k in 0..66 {
+                let c = make_src(w, 0, is_oracle);
+                let pat = format!("%needle_{k:02}%");
+                let p = w.constant(SqlType::STRING, &utf16(&pat));
+                let l = w.call("LIKE", SqlType::BOOLEAN, &[c, p]);
+                acc = Some(match acc {
+                    None => l,
+                    Some(prev) => w.call("OR", SqlType::BOOLEAN, &[prev, l]),
+                });
+            }
+            roots.push(acc.unwrap());
+            roots
+        };
+        let actual_roots = build_cases(&mut w, false);
+        let oracle_roots = build_cases(&mut w, true);
+        let case_count = actual_roots.len();
+        for &r in &actual_roots {
+            w.root(r);
+        }
+        for &r in &oracle_roots {
+            w.root(r);
+        }
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let out = evaluate::<u8>(&mut st, &[col_a.desc(), col_b.desc()], n_or);
+            for case_idx in 0..case_count {
+                assert_eq!(
+                    out[case_idx],
+                    out[case_count + case_idx],
+                    "fuse_like_or case {case_idx} mismatch on {tier:?}"
+                );
+            }
+            // Pin key expectations: >64 branches hits both needle_00 (row 7) and needle_65 (row 6).
+            assert_eq!(out[6][6], 1, "66-branch OR must match needle_65");
+            assert_eq!(out[6][7], 1, "66-branch OR must match needle_00");
+            assert_eq!(out[6][0], 0, "66-branch OR miss");
+        }
+    }
+
+    // 2. HIGH-2: `scan_inlined_varchar_chunk` with `min_len < needle.len()` and exact 1024-row cap.
+    {
+        let mut samples: Vec<Bytes> = Vec::with_capacity(1024);
+        let base_inlined: &[Option<&[u8]>] = &[
+            Some(b""),
+            Some(b"a"),
+            Some(b"ab"),
+            Some(b"abc"),
+            Some(b"ABC"),
+            Some(b"xxabcyy"),
+            Some(b"012345ab_"),
+            Some(b"012345abc"),
+            Some(b"0123456789abc15"), // >9B -> OOL, must be ignored by inlined scanner
+            None,
+        ];
+        for i in 0..1024 {
+            samples.push(base_inlined[i % base_inlined.len()].map(|b| b.to_vec()));
+        }
+        let col = Column::varchar(&samples);
+        let aux_ptr = col.desc().aux as *const u8;
+        let needle_exact = Needle::<Utf8>::new::<false>(b"abc", &allocator).unwrap();
+        let needle_fold = Needle::<Utf8>::new::<true>(b"abc", &allocator).unwrap();
+        for &min_len in &[0usize, 1, 2, 3] {
+            let mut direct_out = vec![0u8; 1024];
+            let mut cands = [0u64; 16];
+            unsafe {
+                needle_exact.scan_inlined_varchar_chunk::<true, false>(
+                    aux_ptr,
+                    1024,
+                    min_len,
+                    15,
+                    &mut direct_out,
+                    &mut cands,
+                );
+                needle_fold.scan_inlined_varchar_chunk::<false, true>(
+                    aux_ptr,
+                    1024,
+                    min_len,
+                    15,
+                    &mut [],
+                    &mut cands,
+                );
+            }
+            for (i, sample) in samples.iter().enumerate() {
+                let exp_exact = sample
+                    .as_deref()
+                    .is_some_and(|b| b.len() <= 9 && b.windows(3).any(|w| w == b"abc"));
+                let exp_fold = sample.as_deref().is_some_and(|b| {
+                    b.len() <= 9 && b.windows(3).any(|w| w.eq_ignore_ascii_case(b"abc"))
+                });
+                assert_eq!(
+                    direct_out[i] != 0,
+                    exp_exact,
+                    "direct min_len={min_len} row={i}"
+                );
+                assert_eq!(
+                    (cands[i >> 6] & (1u64 << (i & 63))) != 0,
+                    exp_fold,
+                    "cands min_len={min_len} row={i}"
+                );
+            }
+        }
+    }
+
+    // 3. MEDIUM-1: `load_substring_matches_counted` returns `None` for STRING, VARCHAR_SLICE,
+    //    and non-contiguous fallback chunks, and returns `Some(hits <= sel.len())` on `Sel::Rows`.
+    {
+        #[derive(Copy, Clone)]
+        struct AlwaysTrue;
+        impl TextPred<u8> for AlwaysTrue {
+            #[inline(always)]
+            fn test<S: Simd>(self, _simd: S, _text: &[u8], _: bool) -> bool {
+                true
+            }
+        }
+        impl TextPred<[u8; 2]> for AlwaysTrue {
+            #[inline(always)]
+            fn test<S: Simd>(self, _simd: S, _text: &[[u8; 2]], _: bool) -> bool {
+                true
+            }
+        }
+        let n_m1 = 128;
+        let rows_u8: Vec<Bytes> = (0..n_m1)
+            .map(|i| {
+                Some(
+                    if i % 4 == 0 {
+                        format!("long_prefix_common_target_row_{i:04}")
+                    } else {
+                        format!("long_prefix_unrelated_value_{i:04}")
+                    }
+                    .into_bytes(),
+                )
+            })
+            .collect();
+        let rows_u16: Vec<Bytes> = rows_u8
+            .iter()
+            .map(|b| b.as_deref().map(|s| utf16(std::str::from_utf8(s).unwrap())))
+            .collect();
+        let vc_col = Column::varchar(&rows_u8);
+        let str_col = Column::strings(&rows_u16);
+        let needle_u8 = Needle::<Utf8>::new::<false>(b"common", &allocator).unwrap();
+        let needle_u16 = Needle::<Utf16>::new::<false>(
+            &[
+                [b'c', 0],
+                [b'o', 0],
+                [b'm', 0],
+                [b'm', 0],
+                [b'o', 0],
+                [b'n', 0],
+            ],
+            &allocator,
+        )
+        .unwrap();
+        let head = PatternHead::new(6, usize::MAX, 0, false, 0, 0);
+
+        // 3a. STRING returns Ok(None) (not Ok(Some(0))).
+        let mut out_vec = OwnedVector::new(1, allocator.clone());
+        let mut failures = Failures::new(allocator.clone());
+        let mut cx = Cx {
+            tier: Tier::detect(),
+            rows: n_m1,
+            sel: Sel::All(n_m1),
+            failures: &mut failures,
+            ty: SqlType::BOOLEAN,
+            imms: &[],
+            services: Services::NONE,
+            texts: None,
+        };
+        let counted_str = unsafe {
+            load_substring_matches_counted::<Utf16, false, false>(
+                &str_col.desc(),
+                0,
+                &mut cx,
+                head,
+                &needle_u16,
+                AlwaysTrue,
+                |_| true,
+                None,
+                out_vec.with_room(n_m1).unwrap(),
+            )
+        }
+        .unwrap();
+        assert_eq!(counted_str, None, "STRING must not report Some(0)");
+
+        // 3b. VARCHAR_SLICE returns Ok(None) (not Ok(Some(0))).
+        let slice_buf = b"0123456789_common_slice_payload_abcdef".to_vec();
+        let slice_entries: Vec<[u64; 2]> = (0..n_m1)
+            .map(|i| {
+                let len = if i % 2 == 0 { slice_buf.len() } else { 10 };
+                [((len as u64) << 4) | 2, slice_buf.as_ptr() as u64]
+            })
+            .collect();
+        let slice_desc = ColumnDesc {
+            layout: layout::VARCHAR_SLICE,
+            ty: SqlType::VARCHAR.code(),
+            data: slice_buf.as_ptr() as u64,
+            data_size: slice_buf.len() as u64,
+            aux: slice_entries.as_ptr() as u64,
+            aux_size: (slice_entries.len() * 16) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        let counted_slice = unsafe {
+            load_substring_matches_counted::<Utf8, false, false>(
+                &slice_desc,
+                0,
+                &mut cx,
+                head,
+                &needle_u8,
+                AlwaysTrue,
+                |_| true,
+                None,
+                out_vec.with_room(n_m1).unwrap(),
+            )
+        }
+        .unwrap();
+        assert_eq!(counted_slice, None, "VARCHAR_SLICE must not report Some(0)");
+
+        // 3c. Non-contiguous VARCHAR with backward OOL offsets hits Fallback -> returns Ok(None).
+        let mut o3_aux = unsafe {
+            std::slice::from_raw_parts(vc_col.desc().aux as *const u8, n_m1 * 16).to_vec()
+        };
+        // Swap aux entries 0 and 1 so offsets go backward -> BufferChunkStatus::Fallback.
+        for b in 0..16 {
+            o3_aux.swap(b, 16 + b);
+        }
+        let o3_desc = ColumnDesc {
+            aux: o3_aux.as_ptr() as u64,
+            aux_size: o3_aux.len() as u64,
+            ..vc_col.desc()
+        };
+        let counted_o3 = unsafe {
+            load_substring_matches_counted::<Utf8, false, false>(
+                &o3_desc,
+                0,
+                &mut cx,
+                head,
+                &needle_u8,
+                AlwaysTrue,
+                |_| true,
+                None,
+                out_vec.with_room(n_m1).unwrap(),
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            counted_o3, None,
+            "Fallback chunk must not return partial candidate count"
+        );
+
+        // 3d. Contiguous VARCHAR under `Sel::Rows` (>50%) counts only selected hits.
+        let sel_rows: Vec<u32> = (0..n_m1 as u32).filter(|r| r % 4 != 3).collect(); // 96 of 128 = 75%
+        cx.sel = Sel::Rows(&sel_rows);
+        let counted_sel = unsafe {
+            load_substring_matches_counted::<Utf8, false, false>(
+                &vc_col.desc(),
+                0,
+                &mut cx,
+                head,
+                &needle_u8,
+                AlwaysTrue,
+                |_| true,
+                None,
+                out_vec.with_room(n_m1).unwrap(),
+            )
+        }
+        .unwrap();
+        assert_eq!(counted_sel, Some(n_m1 / 4));
+    }
+
+    // 4. LOW-1: earliest malformed row (all-OOL block 0 before mixed block 1) + zero-size OOL.
+    {
+        let mut rows_mal: Vec<Bytes> = (0..16)
+            .map(|i| Some(format!("long_ool_row_payload_number_{i:02}").into_bytes()))
+            .collect();
+        // Make block 1 (rows 8..16) mixed by turning row 9 into NULL.
+        rows_mal[9] = None;
+        let mal_col = Column::varchar(&rows_mal);
+        let mut mal_aux = unsafe {
+            std::slice::from_raw_parts(mal_col.desc().aux as *const u8, 16 * 16).to_vec()
+        };
+        let bad_size_hdr: u32 = 0x7FFF_FFF0; // OOL (flags 0) with huge out-of-bounds size
+                                             // Corrupt BOTH row 3 (in all-OOL block 0) AND row 10 (in mixed block 1).
+        mal_aux[3 * 16..3 * 16 + 4].copy_from_slice(&bad_size_hdr.to_le_bytes());
+        mal_aux[10 * 16..10 * 16 + 4].copy_from_slice(&bad_size_hdr.to_le_bytes());
+        let mal_desc = ColumnDesc {
+            aux: mal_aux.as_ptr() as u64,
+            aux_size: mal_aux.len() as u64,
+            ..mal_col.desc()
+        };
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::VARCHAR);
+        let p0 = w.constant(SqlType::STRING, &utf16("%payload%"));
+        let lk = w.call("LIKE", SqlType::BOOLEAN, &[c0, p0]);
+        w.root(lk);
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let err = unsafe { st.evaluate(&[mal_desc], 16) }.unwrap_err();
+            assert!(
+                err.message().contains("physicalRow=3"),
+                "expected earliest malformed physicalRow=3, got: {} on {tier:?}",
+                err.message()
+            );
+        }
+
+        // LOW-1b: contiguous all-OOL block 0 past truncated `data_size` (after row 0) must report
+        // earliest malformed `physicalRow=1` instead of later tail row 8 or mixed block 1 row 8.
+        let trunc_rows_9: Vec<Bytes> = (0..9)
+            .map(|i| Some(format!("long_ool_row_payload_number_{i:02}").into_bytes()))
+            .collect();
+        let row0_len = trunc_rows_9[0].as_ref().unwrap().len() as u64;
+        let trunc_col_9 = Column::varchar(&trunc_rows_9);
+        let trunc_desc_9 = ColumnDesc { data_size: row0_len, ..trunc_col_9.desc() };
+
+        let mut trunc_rows_16: Vec<Bytes> = (0..16)
+            .map(|i| Some(format!("long_ool_row_payload_number_{i:02}").into_bytes()))
+            .collect();
+        trunc_rows_16[9] = None; // makes block 1 (rows 8..16) mixed while row 8 is OOL past EOF
+        let trunc_col_16 = Column::varchar(&trunc_rows_16);
+        let trunc_desc_16 = ColumnDesc { data_size: row0_len, ..trunc_col_16.desc() };
+
+        for (trunc_desc, count) in [(trunc_desc_9, 9usize), (trunc_desc_16, 16usize)] {
+            for tier in tiers() {
+                let mut st = state_on(&w, tier, &tas);
+                st.open().unwrap();
+                let err = unsafe { st.evaluate(&[trunc_desc], count) }.unwrap_err();
+                assert!(
+                    err.message().contains("physicalRow=1"),
+                    "expected earliest malformed physicalRow=1 for n={count}, got: {} on {tier:?}",
+                    err.message()
+                );
+            }
+        }
+
+        // Zero-size OOL rows (`low = VARCHAR_ASCII = 2`, `size = 0`) with out-of-range offset
+        // across row 0 (block 0), mixed block 0 (row 5), and tail (row 9) must succeed cleanly.
+        let mut z_rows: Vec<Bytes> = (0..11)
+            .map(|i| {
+                if i % 3 == 1 {
+                    Some(format!("long_ool_matching_abc_entry_{i:02}").into_bytes())
+                } else {
+                    Some(format!("long_ool_nonmatch_xyz_entry_{i:02}").into_bytes())
+                }
+            })
+            .collect();
+        z_rows[2] = None;
+        let z_col = Column::varchar(&z_rows);
+        let mut z_aux =
+            unsafe { std::slice::from_raw_parts(z_col.desc().aux as *const u8, 11 * 16).to_vec() };
+        let bad_off_high: u64 = (z_col.desc().data_size + 4096) << 16;
+        let zero_ool_low: u64 = 2; // OOL (low & 5 == 0), ASCII flag set, size == 0
+        for &z_idx in &[0usize, 5, 9] {
+            z_aux[z_idx * 16..z_idx * 16 + 8].copy_from_slice(&zero_ool_low.to_le_bytes());
+            z_aux[z_idx * 16 + 8..z_idx * 16 + 16].copy_from_slice(&bad_off_high.to_le_bytes());
+        }
+        let z_desc = ColumnDesc {
+            aux: z_aux.as_ptr() as u64,
+            aux_size: z_aux.len() as u64,
+            ..z_col.desc()
+        };
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::VARCHAR);
+        let p0 = w.constant(SqlType::STRING, &utf16("%abc%"));
+        let lk = w.call("LIKE", SqlType::BOOLEAN, &[c0, p0]);
+        w.root(lk);
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let out = evaluate::<u8>(&mut st, &[z_desc], 11);
+            for (i, &got) in out[0].iter().enumerate().take(11) {
+                let expected = u8::from(i != 0 && i != 2 && i != 5 && i != 9 && i % 3 == 1);
+                assert_eq!(got, expected, "zero-size OOL row {i} on {tier:?}");
+            }
+        }
+    }
+}

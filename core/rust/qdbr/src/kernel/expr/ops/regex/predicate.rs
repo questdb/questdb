@@ -28,10 +28,13 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::Fault;
-use crate::kernel::expr::input::{load_regex_matches_cached, ColumnDesc, DictRegexCache};
+use crate::kernel::expr::input::{
+    load_regex_matches_prefiltered, ColumnDesc, DictRegexCache, RegexPrefilter,
+};
 use crate::kernel::expr::ops::pattern::search::{Needle, SearchEncoding, SHORT};
 use crate::kernel::expr::ops::regex::automaton::{Form, Goal};
 use crate::kernel::expr::ops::regex::matcher::{Matcher, Regex};
+use crate::kernel::expr::ops::regex::scan::ByteSet;
 use crate::kernel::expr::ops::regex::syntax::{Node, Tree};
 use crate::kernel::expr::ops::regex::{
     compile, out_of_steps, own_encoding, setup_text, SubjectEncoding, Unit16,
@@ -50,6 +53,8 @@ use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::Vector;
 use crate::kernel::expr::view::{Utf16, Utf8, View};
 use alloc_checked::claim::Claim;
+use regex_automata::util::prefilter::Prefilter as MultiPrefilter;
+use regex_automata::{MatchKind, Span as RegexSpan};
 use std::simd::cmp::SimdPartialEq;
 use std::simd::Simd;
 
@@ -199,14 +204,21 @@ fn push_span(pool: &mut AcVec<ReqChar>, src: &[ReqChar]) -> KernelResult<ReqSpan
     Ok(ReqSpan { start, len: len as u8 })
 }
 
-/// Extracts a sound required literal that must appear in every text matching `tree`,
-/// or `None` if no non-empty literal is guaranteed.
-fn extract_required_chars(
+type ExtractedPrefilter = (
+    Option<AcVec<ReqChar>>,
+    Option<(MultiPrefilter, usize, bool)>,
+);
+
+/// Extracts either a single required literal or, when a UTF-8 regex has a top-level alternation
+/// (`a|b|c`) whose branches each require an exact non-empty literal, a Teddy multi-needle
+/// prefilter (`(prefilter, min_len, is_exact)`).
+fn extract_required_or_multi(
     tree: &Tree,
+    is_multi_allowed: bool,
     allocator: &QdbAllocator,
-) -> KernelResult<Option<AcVec<ReqChar>>> {
+) -> KernelResult<ExtractedPrefilter> {
     if tree.nodes.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let mut pool: AcVec<ReqChar> = AcVec::new_in(allocator.clone());
     let mut parts: AcVec<ReqSummary> =
@@ -391,15 +403,220 @@ fn extract_required_chars(
         parts.push(summary)?;
     }
     let Some(root) = parts.get(tree.root as usize) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let root_best = span_slice(&pool, root.best);
-    if root_best.is_empty() {
+    if root_best.len() >= 2 {
+        let mut out = AcVec::with_capacity_in(root_best.len(), allocator.clone())?;
+        out.extend_from_slice(root_best)?;
+        return Ok((Some(out), None));
+    }
+    if is_multi_allowed {
+        // Look for a required Choice node at the root or directly inside a root Sequence.
+        let unwrap_id = |mut id: u32| -> u32 {
+            while let Some(node) = tree.nodes.get(id as usize) {
+                match *node {
+                    Node::Group { body, .. } | Node::Atomic(body) => id = body,
+                    _ => break,
+                }
+            }
+            id
+        };
+        let root_id = unwrap_id(tree.root);
+        let mut choice_candidates: AcVec<(&[u32], bool)> = AcVec::new_in(allocator.clone());
+        match tree.nodes.get(root_id as usize) {
+            Some(Node::Choice(branches)) => choice_candidates.push((branches.as_slice(), true))?,
+            Some(Node::Sequence(items)) => {
+                for &item in items {
+                    if let Some(Node::Choice(branches)) = tree.nodes.get(unwrap_id(item) as usize) {
+                        choice_candidates.push((branches.as_slice(), false))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let min_required = if root_best.is_empty() {
+            1
+        } else {
+            root_best.len() + 1
+        };
+        let mut best_bytes: AcVec<u8> = AcVec::new_in(allocator.clone());
+        let mut best_spans: AcVec<std::ops::Range<usize>> = AcVec::new_in(allocator.clone());
+        let mut best_meta: Option<(usize, bool)> = None;
+        let mut cand_bytes: AcVec<u8> = AcVec::new_in(allocator.clone());
+        let mut cand_spans: AcVec<std::ops::Range<usize>> = AcVec::new_in(allocator.clone());
+        for &(branches, is_root_choice) in choice_candidates.iter() {
+            if branches.len() < 2 || branches.len() > 64 {
+                continue;
+            }
+            cand_bytes.clear();
+            cand_spans.clear();
+            let mut min_len = usize::MAX;
+            let mut is_ok = true;
+            let mut is_all_exact = is_root_choice;
+            let mut buf = [0u8; 4];
+            for &branch_id in branches {
+                let Some(summary) = parts.get(branch_id as usize) else {
+                    is_ok = false;
+                    break;
+                };
+                is_all_exact &= summary.is_exact;
+                let lit = span_slice(&pool, summary.best);
+                if lit.is_empty() {
+                    is_ok = false;
+                    break;
+                }
+                let start = cand_bytes.len();
+                for &ch in lit {
+                    match ch {
+                        ReqChar::Exact(c) => {
+                            cand_bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes())?;
+                        }
+                        ReqChar::AsciiFold(_) => {
+                            is_ok = false;
+                            break;
+                        }
+                    }
+                }
+                let end = cand_bytes.len();
+                if !is_ok || end == start {
+                    is_ok = false;
+                    break;
+                }
+                min_len = min_len.min(end - start);
+                cand_spans.push(start..end)?;
+            }
+            if is_ok
+                && min_len >= min_required
+                && best_meta.is_none_or(|(best_min, _)| min_len > best_min)
+            {
+                std::mem::swap(&mut best_bytes, &mut cand_bytes);
+                std::mem::swap(&mut best_spans, &mut cand_spans);
+                best_meta = Some((min_len, is_all_exact));
+            }
+        }
+        if let Some((min_len, is_exact)) = best_meta {
+            let mut slices: AcVec<&[u8]> =
+                AcVec::with_capacity_in(best_spans.len(), allocator.clone())?;
+            for span in best_spans.iter() {
+                slices.push(&best_bytes[span.clone()])?;
+            }
+            if let Some(prefilter) = MultiPrefilter::new(MatchKind::LeftmostFirst, &slices) {
+                return Ok((None, Some((prefilter, min_len, is_exact))));
+            }
+        }
+    }
+    if !root_best.is_empty() {
+        let mut out = AcVec::with_capacity_in(root_best.len(), allocator.clone())?;
+        out.extend_from_slice(root_best)?;
+        return Ok((Some(out), None));
+    }
+    Ok((None, None))
+}
+
+/// Converts a regex character set to an ASCII-only `[u64; 2]` bitmask and popcount when it
+/// contains only ASCII characters (`<= 0x7F`) and is selective (`1..=64` bytes).
+fn selective_ascii_set(ranges: &[(u32, u32)]) -> Option<([u64; 2], u32)> {
+    let mut ascii = [0u64; 2];
+    for &(lo, hi) in ranges {
+        if hi > 0x7F {
+            return None;
+        }
+        for code in lo..=hi {
+            ascii[(code >> 6) as usize] |= 1u64 << (code & 63);
+        }
+    }
+    let size = ascii[0].count_ones() + ascii[1].count_ones();
+    (1..=64).contains(&size).then_some((ascii, size))
+}
+
+/// Extracts a sound required consecutive ASCII character-class run (e.g. `[0-9]{6}`) from `tree`.
+fn extract_class_run(
+    tree: &Tree,
+    allocator: &QdbAllocator,
+) -> KernelResult<Option<(ByteSet, usize)>> {
+    if tree.nodes.is_empty() {
         return Ok(None);
     }
-    let mut out = AcVec::with_capacity_in(root_best.len(), allocator.clone())?;
-    out.extend_from_slice(root_best)?;
-    Ok(Some(out))
+    #[derive(Copy, Clone)]
+    struct RunInfo {
+        /// Exact single-set match (if this node matches 1 char of a selective ASCII set).
+        single_set: Option<([u64; 2], u32)>,
+        /// Best required run of >= 2 consecutive chars from a selective ASCII set inside this node.
+        best: Option<([u64; 2], u32, usize)>,
+    }
+    let score =
+        |(_ascii, size, len): ([u64; 2], u32, usize)| -> (usize, u32) { (len.min(16), 128 - size) };
+    let pick = |cur: &mut Option<([u64; 2], u32, usize)>, cand: Option<([u64; 2], u32, usize)>| {
+        if let Some(c) = cand {
+            if c.2 >= 2 && cur.is_none_or(|b| score(c) > score(b)) {
+                *cur = Some(c);
+            }
+        }
+    };
+    let mut infos: AcVec<RunInfo> = AcVec::with_capacity_in(tree.nodes.len(), allocator.clone())?;
+    for node in &tree.nodes {
+        let info = match node {
+            &Node::Set(set_id) => RunInfo {
+                single_set: selective_ascii_set(&tree.sets[set_id as usize]),
+                best: None,
+            },
+            &Node::Group { body, .. } | &Node::Atomic(body) => infos[body as usize],
+            &Node::Ahead { body, is_negated: false }
+            | &Node::Behind { body, is_negated: false, .. } => {
+                RunInfo { single_set: None, best: infos[body as usize].best }
+            }
+            Node::Repeat(r) => {
+                if r.min == 0 {
+                    RunInfo { single_set: None, best: None }
+                } else {
+                    let b = infos[r.body as usize];
+                    let mut best = b.best;
+                    if r.min >= 2 {
+                        if let Some((ascii, size)) = b.single_set {
+                            pick(&mut best, Some((ascii, size, (r.min as usize).min(64))));
+                        }
+                    }
+                    RunInfo {
+                        single_set: (r.min == 1 && r.max == 1).then_some(b.single_set).flatten(),
+                        best,
+                    }
+                }
+            }
+            Node::Sequence(nodes) => {
+                let mut best = None;
+                let mut run_set: Option<([u64; 2], u32)> = None;
+                let mut run_len = 0usize;
+                for &id in nodes {
+                    let child = infos[id as usize];
+                    pick(&mut best, child.best);
+                    if let Some((ascii, size)) = child.single_set {
+                        if run_set == Some((ascii, size)) {
+                            run_len = run_len.saturating_add(1);
+                        } else {
+                            run_set = Some((ascii, size));
+                            run_len = 1;
+                        }
+                        if run_len >= 2 {
+                            pick(&mut best, Some((ascii, size, run_len.min(64))));
+                        }
+                    } else {
+                        run_set = None;
+                        run_len = 0;
+                    }
+                }
+                RunInfo { single_set: None, best }
+            }
+            _ => RunInfo { single_set: None, best: None },
+        };
+        infos.push(info)?;
+    }
+    let Some(root) = infos.get(tree.root as usize) else {
+        return Ok(None);
+    };
+    Ok(root
+        .best
+        .map(|(ascii, _, len)| (ByteSet::new(ascii, false), len)))
 }
 
 /// Encodes `ReqChar` sequence into a `Needle<E>` (UTF-8 or UTF-16).
@@ -467,29 +684,65 @@ impl ReqNeedleEncoding for Utf16 {
     }
 }
 
+enum OwnedRegexPrefilter<E: SearchEncoding> {
+    Single(Needle<E>),
+    Multi {
+        prefilter: MultiPrefilter,
+        min_len: usize,
+        is_exact: bool,
+    },
+    ClassRun {
+        set: ByteSet,
+        min_run: usize,
+    },
+}
+
+impl<E: SearchEncoding> OwnedRegexPrefilter<E> {
+    fn as_ref(&self) -> RegexPrefilter<'_, E> {
+        match self {
+            Self::Single(needle) => RegexPrefilter::Single(needle),
+            Self::Multi { prefilter, min_len, is_exact } => {
+                RegexPrefilter::Multi { prefilter, min_len: *min_len, is_exact: *is_exact }
+            }
+            Self::ClassRun { set, min_run } => RegexPrefilter::ClassRun { set, min_run: *min_run },
+        }
+    }
+}
+
 fn prepare<E: ReqNeedleEncoding, const NEGATED: bool>(
     cx: &SetupCx,
     args: &Args,
 ) -> Result<Prepared, Fault> {
-    let (regex, required) = match setup_text(args, 1)? {
+    let (regex, prefilter) = match setup_text(args, 1)? {
         Some(pattern) => {
             let tree = compile(cx, pattern, cx.imm(args.len())?)?;
             let regex = Regex::new(&tree, Goal::Test, Form::Chars, cx.allocator)?;
             // Only pre-filter automaton-backed regexes so backtracking step-limit /
             // cancellation behavior on hostile patterns stays unchanged.
-            let required = if regex.has_automaton() {
-                match extract_required_chars(&tree, cx.allocator)? {
-                    Some(chars) => Some(E::build_needle(&chars, cx.allocator)?),
-                    None => None,
+            let is_utf8 = E::TYPE.tag() == tag::VARCHAR;
+            let prefilter = if regex.has_automaton() {
+                let (single, multi) = extract_required_or_multi(&tree, is_utf8, cx.allocator)?;
+                if let Some(chars) = single {
+                    Some(OwnedRegexPrefilter::Single(E::build_needle(
+                        &chars,
+                        cx.allocator,
+                    )?))
+                } else if let Some((prefilter, min_len, is_exact)) = multi {
+                    Some(OwnedRegexPrefilter::Multi { prefilter, min_len, is_exact })
+                } else if is_utf8 {
+                    extract_class_run(&tree, cx.allocator)?
+                        .map(|(set, min_run)| OwnedRegexPrefilter::ClassRun { set, min_run })
+                } else {
+                    None
                 }
             } else {
                 None
             };
-            (Some(regex), required)
+            (Some(regex), prefilter)
         }
         None => (None, None),
     };
-    let kernel = Match::<E, NEGATED> { regex, required };
+    let kernel = Match::<E, NEGATED> { regex, prefilter };
     Ok(Prepared::new(kernel, cx.allocator)?)
 }
 
@@ -497,8 +750,8 @@ struct Match<E: SearchEncoding, const NEGATED: bool> {
     /// The pattern, or `None` when it is NULL: the result is false either way,
     /// without a look at the value.
     regex: Option<Regex>,
-    /// Required literal extracted from the AST for fast batch-buffer pre-filtering.
-    required: Option<Needle<E>>,
+    /// Sound prefilter extracted from the AST for fast batch-buffer pre-filtering.
+    prefilter: Option<OwnedRegexPrefilter<E>>,
 }
 
 struct MatchScratch {
@@ -551,7 +804,8 @@ impl<E: ReqNeedleEncoding, const NEGATED: bool> PreparedKernel for Match<E, NEGA
         let result = (|| -> KernelResult<()> {
             let values = args.get(0)?;
             let views = values.per_row::<View>(cx.rows)?;
-            let required = self.required.as_ref();
+            let prefilter = self.prefilter.as_ref();
+            let tier = cx.tier;
             // the result, or `None` without the steps for it
             let mut test = |row: usize| -> KernelResult<Option<u8>> {
                 matcher.begin_row(row)?;
@@ -562,8 +816,25 @@ impl<E: ReqNeedleEncoding, const NEGATED: bool> PreparedKernel for Match<E, NEGA
                 // SAFETY: the row is selected, and the program converted the
                 // operand to the encoding.
                 let units = unsafe { view.units::<E>() };
-                if let Some(needle) = required {
-                    if needle.find(units, 0).is_none() {
+                if let Some(pf) = prefilter {
+                    let is_passed = match pf {
+                        OwnedRegexPrefilter::Single(needle) => needle.find(units, 0).is_some(),
+                        OwnedRegexPrefilter::Multi { prefilter, min_len, is_exact } => {
+                            let bytes = E::bytes(units);
+                            let is_matched = bytes.len() >= *min_len
+                                && prefilter
+                                    .find(bytes, RegexSpan { start: 0, end: bytes.len() })
+                                    .is_some();
+                            if is_matched && *is_exact && view.is_ascii() {
+                                return Ok(Some((!NEGATED) as u8));
+                            }
+                            is_matched
+                        }
+                        OwnedRegexPrefilter::ClassRun { set, min_run } => {
+                            set.has_run_bytes(tier, E::bytes(units), *min_run)
+                        }
+                    };
+                    if !is_passed {
                         return Ok(Some(NEGATED as u8));
                     }
                 }
@@ -619,11 +890,11 @@ impl<E: ReqNeedleEncoding, const NEGATED: bool> PreparedKernel for Match<E, NEGA
         matcher.begin(regex, cx.tier);
         // SAFETY: forwarded to the caller.
         let result = unsafe {
-            load_regex_matches_cached::<E, NEGATED>(
+            load_regex_matches_prefiltered::<E, NEGATED>(
                 desc,
                 column,
                 cx,
-                self.required.as_ref(),
+                self.prefilter.as_ref().map(OwnedRegexPrefilter::as_ref),
                 Some(&mut scratch.dict),
                 out,
                 |row, units, is_ascii| {

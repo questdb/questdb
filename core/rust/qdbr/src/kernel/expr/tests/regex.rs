@@ -611,3 +611,118 @@ fn a_host_is_what_a_plain_split_finds() {
         }
     }
 }
+
+/// #9: Multi-needle Teddy prefilter (`~ 'a|b|c'`, exact & non-exact, negated `!~`, 1-char common
+/// suffix like `alpha|beta|gamma`, invalid UTF-8) and `ByteSet::members` class-run prefilter
+/// (`[0-9]{6}`, across 64-byte SIMD block & row boundaries) match the View-path oracle across all
+/// SIMD tiers.
+#[test]
+fn wave4b_regex_multi_needle_and_class_run_all_tiers() {
+    let tas = TestAllocatorState::new();
+    let pad60 = "x".repeat(60);
+    let pad61 = "x".repeat(61);
+    let pad62 = "x".repeat(62);
+    let pad63 = "x".repeat(63);
+    let rows: Vec<Bytes> = vec![
+        None,
+        Some(Vec::new()),
+        Some(b"alpha".to_vec()),                          // inlined exact hit
+        Some(b"beta".to_vec()),                           // inlined
+        Some(b"123456".to_vec()),                         // inlined 6-digit class run
+        Some(b"12345".to_vec()),                          // inlined 5-digit miss
+        Some(b"contains_special_and_more_text".to_vec()), // OOL multi hit
+        Some(b"contains_requests_in_comment".to_vec()),   // OOL multi hit
+        Some(b"contains_pending_flag_value".to_vec()),    // OOL multi hit
+        Some(b"contains_alpha_gamma_beta".to_vec()),      // OOL 1-char suffix choice hit
+        Some(b"ends_with_foo".to_vec()),                  // prefix overlap test
+        Some(b"bar_starts_here".to_vec()),                // boundary foobar
+        Some(b"only_fo".to_vec()),
+        Some(b"obar_cross_row".to_vec()), // cross-row foobar -> miss
+        Some(b"three_digits_123".to_vec()),
+        Some(b"456_cross_row_digits".to_vec()), // 123 + 456 crosses row -> miss!
+        Some(format!("{pad60}123456_tail").into_bytes()), // crosses 64B boundary at 60..66
+        Some(format!("{pad61}987654_tail").into_bytes()), // crosses 64B boundary at 61..67
+        Some(format!("{pad62}000000_tail").into_bytes()), // crosses 64B boundary at 62..68
+        Some(format!("{pad63}555555_tail").into_bytes()), // crosses 64B boundary at 63..69
+        Some(b"https://example.com/item/042719/view".to_vec()), // 6-digit run
+        Some(b"https://example.com/item/04271/view".to_vec()), // 5-digit miss
+        Some(b"abcdef1234_hex_run".to_vec()),
+        Some(b"foobaz_seq_choice_hit".to_vec()), // `(foo|bar)baz`
+        Some(b"bad_\xFF_special_123456_alpha".to_vec()), // invalid UTF-8 -> MUST NOT match!
+        Some("utf8_\u{1F600}_alpha_123456".as_bytes().to_vec()), // valid UTF-8 non-ASCII -> MUST match!
+    ];
+    let col = Column::varchar(&rows);
+    let sl_col = Column::slices(&rows);
+
+    let cases: &[(&str, &str)] = &[
+        ("MATCH", "special|requests|pending"),
+        ("NOT_MATCH", "special|requests|pending"),
+        ("MATCH", "alpha|beta|gamma"),
+        ("NOT_MATCH", "alpha|beta|gamma"),
+        ("MATCH", "foobar|foo"),
+        ("MATCH", "(foo|bar)baz"),
+        ("MATCH", "a|b"),
+        ("MATCH", "[0-9]{6}"),
+        ("NOT_MATCH", "[0-9]{6}"),
+        ("MATCH", "[0-9]{6}_tail"),
+        ("MATCH", "[a-f]{4}"),
+    ];
+
+    for &(op, pat) in cases {
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::VARCHAR);
+        let p0 = w.constant(SqlType::STRING, &utf16(pat));
+        let direct = w.instr(
+            op,
+            0,
+            SqlType::BOOLEAN,
+            &[c0, p0],
+            &[
+                SqlType::VARCHAR.code() as i64,
+                SqlType::STRING.code() as i64,
+                0,
+            ],
+        );
+        let c1 = w.column(0, SqlType::VARCHAR);
+        let c2 = w.column(0, SqlType::VARCHAR);
+        let comp = w.call("COALESCE", SqlType::VARCHAR, &[c1, c2]);
+        let p1 = w.constant(SqlType::STRING, &utf16(pat));
+        let oracle = w.instr(
+            op,
+            0,
+            SqlType::BOOLEAN,
+            &[comp, p1],
+            &[
+                SqlType::VARCHAR.code() as i64,
+                SqlType::STRING.code() as i64,
+                0,
+            ],
+        );
+        w.root(direct);
+        w.root(oracle);
+
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let out = evaluate::<u8>(&mut st, &[col.desc()], rows.len());
+            assert_eq!(out[0], out[1], "VARCHAR {op} {pat:?} on {tier:?}");
+            // Invalid UTF-8 row (index 24) must match nothing (treated as NULL -> miss_val).
+            let miss = u8::from(op == "NOT_MATCH");
+            assert_eq!(
+                out[0][24], miss,
+                "invalid UTF-8 row must yield miss={miss} for {op} {pat:?}"
+            );
+            // Cross-row digit boundary rows (14 & 15) must NOT match `[0-9]{6}`.
+            if pat == "[0-9]{6}" {
+                assert_eq!(out[0][14], miss);
+                assert_eq!(out[0][15], miss);
+                assert_eq!(out[0][16], 1 - miss);
+                assert_eq!(out[0][17], 1 - miss);
+                assert_eq!(out[0][18], 1 - miss);
+                assert_eq!(out[0][19], 1 - miss);
+            }
+            let out_sl = evaluate::<u8>(&mut st, &[sl_col.desc()], rows.len());
+            assert_eq!(out_sl[0], out_sl[1], "SLICE {op} {pat:?} on {tier:?}");
+        }
+    }
+}

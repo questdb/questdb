@@ -1285,3 +1285,531 @@ fn fixed_buckets_handles_origin_clamping_and_offset_saturation() {
         }
     }
 }
+
+#[test]
+fn strict_find_runs_fast_path_and_fallbacks() {
+    use crate::kernel::group::edges::StreamGrouping;
+    use crate::kernel::group::stream::{StreamDriver, StreamSpec};
+    use crate::kernel::row_store::RowBatch;
+    use std::sync::Arc;
+
+    const ORDER_ERR: &str = "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order";
+    const NULL_ERR: &str = "SAMPLE BY designated timestamp cannot be NULL";
+    const HOUR_US: i64 = 3_600_000_000;
+    const HOUR_NS: i64 = 3_600_000_000_000;
+
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+
+    let make_col = |ty: SqlType, vals: &[i64]| ColumnDesc {
+        layout: crate::kernel::expr::input::layout::FIXED,
+        ty: ty.code(),
+        data: vals.as_ptr() as u64,
+        data_size: size_of_val(vals) as u64,
+        identity_step: 1,
+        ..ColumnDesc::default()
+    };
+
+    // Helper: expand `computed.runs(0..count)` to per-row bucket keys and compare with `compute`.
+    let assert_runs_match_compute = |ty: SqlType,
+                                     grid: &GridSpec,
+                                     is_filled: bool,
+                                     col: ColumnDesc,
+                                     rows: usize,
+                                     tier: Tier,
+                                     expect_runs: bool| {
+        let key = KeySpec::new(&[(0, ty)], allocator).unwrap();
+        let input = GroupInput {
+            columns: slice::from_ref(&col),
+            rows,
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        let mut s_fast = Sampler::new(ty, true, is_filled, allocator).unwrap();
+        s_fast.lay(grid).unwrap();
+        let mut c_fast =
+            unsafe { ComputedKey::new(Source::Sampler(&mut s_fast), &key, tier, allocator) }
+                .unwrap();
+        let count = unsafe { c_fast.find_runs(&input) }.unwrap();
+        assert_eq!(count > 0, expect_runs, "tier={tier:?} count={count}");
+
+        let mut s_ref = Sampler::new(ty, true, is_filled, allocator).unwrap();
+        s_ref.lay(grid).unwrap();
+        let mut c_ref =
+            unsafe { ComputedKey::new(Source::Sampler(&mut s_ref), &key, tier, allocator) }
+                .unwrap();
+        let out_ref = unsafe { c_ref.compute(&input) }.unwrap();
+        let expected = read_words(&key, out_ref, rows, allocator);
+        if count > 0 {
+            let found = c_fast.runs(0..count);
+            let run_keys = read_words(&key, found.keys, count, allocator);
+            let mut actual = Vec::with_capacity(rows);
+            for (idx, run) in found.runs.iter().enumerate() {
+                let end = found
+                    .runs
+                    .get(idx + 1)
+                    .map_or(rows, |next| next.first as usize);
+                actual.extend((run.first as usize..end).map(|_| run_keys[idx]));
+            }
+            assert_eq!(actual, expected, "tier={tier:?}");
+            assert_eq!(c_fast.last_sample(), c_ref.last_sample(), "tier={tier:?}");
+        }
+    };
+
+    for &isa in crate::kernel::simd::Isa::ALL {
+        if !isa.is_supported() {
+            continue;
+        }
+        let tier = Tier::new(isa).unwrap();
+        for (ty, is_nano, hour) in [
+            (MICRO, false, HOUR_US),
+            (SqlType::TIMESTAMP_NANO, true, HOUR_NS),
+        ] {
+            let grid = GridSpec {
+                is_nano,
+                unit: b'h',
+                stride: 1,
+                clock: Clock::Ahead(0),
+                origin: 0,
+                first: nulls::LONG,
+                end: nulls::LONG,
+            };
+
+            // 1. Strictly ascending (512 rows, 16 buckets): takes `find_runs` fast path.
+            let asc: Vec<i64> = (0..512)
+                .map(|i| (i / 32) * hour + (i % 32) * 1000)
+                .collect();
+            assert_runs_match_compute(ty, &grid, true, make_col(ty, &asc), asc.len(), tier, true);
+
+            // 2. All-equal timestamps: takes `find_runs` fast path (1 run).
+            let eq = vec![5 * hour + 42; 256];
+            assert_runs_match_compute(ty, &grid, true, make_col(ty, &eq), eq.len(), tier, true);
+
+            // 3. Intra-bucket raw dip (legal in FILL(LINEAR)): falls back from `find_runs`,
+            //    and `compute` succeeds.
+            let mut intra = asc.clone();
+            intra[100] = intra[99] - 500; // still inside bucket 3
+            assert_runs_match_compute(
+                ty,
+                &grid,
+                true,
+                make_col(ty, &intra),
+                intra.len(),
+                tier,
+                false,
+            );
+
+            // 4. Strided (`identity_step = 2` and `identity_step = 0`) and indexed ascending columns.
+            let strided_backing: Vec<i64> = (0..1024).map(|i| (i / 64) * hour + i * 100).collect();
+            let strided_col = ColumnDesc { identity_step: 2, ..make_col(ty, &strided_backing) };
+            assert_runs_match_compute(ty, &grid, true, strided_col, 512, tier, true);
+
+            let const_col = ColumnDesc { identity_step: 0, ..make_col(ty, &asc) };
+            assert_runs_match_compute(ty, &grid, true, const_col, 256, tier, true);
+
+            let indices: Vec<i32> = (0..512i32).map(|i| i * 2).collect();
+            let indexed_col = ColumnDesc {
+                index: indices.as_ptr() as u64,
+                ..make_col(ty, &strided_backing)
+            };
+            assert_runs_match_compute(ty, &grid, true, indexed_col, 512, tier, true);
+
+            // 5. Cross-batch dip after `find_runs` succeeded on batch 1 must fail on batch 2.
+            let key = KeySpec::new(&[(0, ty)], allocator).unwrap();
+            let mut sampler = Sampler::new(ty, true, true, allocator).unwrap();
+            sampler.lay(&grid).unwrap();
+            let mut computed =
+                unsafe { ComputedKey::new(Source::Sampler(&mut sampler), &key, tier, allocator) }
+                    .unwrap();
+            let col1 = make_col(ty, &asc);
+            let in1 = GroupInput {
+                columns: slice::from_ref(&col1),
+                rows: asc.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            assert!(unsafe { computed.find_runs(&in1) }.unwrap() > 0);
+            let earlier: Vec<i64> = (0..256).map(|i| (i / 32) * hour + i).collect();
+            let col2 = make_col(ty, &earlier);
+            let in2 = GroupInput {
+                columns: slice::from_ref(&col2),
+                rows: earlier.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            assert_eq!(unsafe { computed.find_runs(&in2) }.unwrap(), 0);
+            let err = unsafe { computed.compute(&in2) }.unwrap_err();
+            assert!(err.is_query());
+            assert_eq!(err.message(), ORDER_ERR);
+
+            // 6. NULL timestamp at start, middle, or end falls back and rejects when filled.
+            for null_pos in [0, 128, 255] {
+                let mut with_null: Vec<i64> = (0..256).map(|i| (i / 32) * hour + i * 100).collect();
+                with_null[null_pos] = nulls::LONG;
+                let mut s = Sampler::new(ty, true, true, allocator).unwrap();
+                s.lay(&grid).unwrap();
+                let mut c =
+                    unsafe { ComputedKey::new(Source::Sampler(&mut s), &key, tier, allocator) }
+                        .unwrap();
+                let col_n = make_col(ty, &with_null);
+                let in_n = GroupInput {
+                    columns: slice::from_ref(&col_n),
+                    rows: with_null.len(),
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                assert_eq!(unsafe { c.find_runs(&in_n) }.unwrap(), 0);
+                let err = unsafe { c.compute(&in_n) }.unwrap_err();
+                assert!(err.is_query());
+                let expected_msg = if null_pos == 0 { NULL_ERR } else { ORDER_ERR };
+                assert_eq!(err.message(), expected_msg, "null_pos={null_pos}");
+            }
+        }
+
+        // 7. Calendar months and DST autumn fall-back timezone (`test/zone`, 30m stride).
+        crate::kernel::expr::tests::time::register();
+        let month_grid = GridSpec {
+            is_nano: false,
+            unit: b'M',
+            stride: 1,
+            clock: Clock::Ahead(0),
+            origin: 0,
+            first: nulls::LONG,
+            end: nulls::LONG,
+        };
+        let month_ts: Vec<i64> = (0..512)
+            .map(|i| 1_700_000_000_000_000i64 + i * 24 * HOUR_US)
+            .collect();
+        assert_runs_match_compute(
+            MICRO,
+            &month_grid,
+            true,
+            make_col(MICRO, &month_ts),
+            month_ts.len(),
+            tier,
+            true,
+        );
+
+        let tz_grid = GridSpec {
+            is_nano: false,
+            unit: b'm',
+            stride: 30,
+            clock: Clock::Zone("test/zone"),
+            origin: 0,
+            first: nulls::LONG,
+            end: nulls::LONG,
+        };
+        // 2024-10-27 00:00:00Z to ~05:00:00Z crosses the 01:00Z autumn DST fall-back in `test/zone`.
+        let dst_start = 1_729_987_200_000_000i64;
+        let dst_ts: Vec<i64> = (0..512).map(|i| dst_start + i * 35_000_000).collect();
+        assert_runs_match_compute(
+            MICRO,
+            &tz_grid,
+            true,
+            make_col(MICRO, &dst_ts),
+            dst_ts.len(),
+            tier,
+            true,
+        );
+
+        // 8a. Near-`i64::MAX` with `Clock::Ahead(+2h)` and `FROM 0` saturates monotonically in
+        //     `shift_within_range`; `find_runs` matches `compute` on every row.
+        let high_grid = GridSpec {
+            is_nano: false,
+            unit: b'h',
+            stride: 1,
+            clock: Clock::Ahead(2 * HOUR_US),
+            origin: 0,
+            first: 0,
+            end: nulls::LONG,
+        };
+        let mut high_ts: Vec<i64> = (0..256).map(|i| (i / 32) * HOUR_US + i * 1000).collect();
+        high_ts[255] = i64::MAX - HOUR_US;
+        assert_runs_match_compute(
+            MICRO,
+            &high_grid,
+            true,
+            make_col(MICRO, &high_ts),
+            high_ts.len(),
+            tier,
+            true,
+        );
+
+        // 8b. Near-`i64::MIN + 1` with `Clock::Ahead(-2h)` and unbounded `first = LONG_NULL`
+        //     underflows to `LONG_NULL`; `find_runs` falls back and `compute` rejects it.
+        let low_grid = GridSpec {
+            is_nano: false,
+            unit: b'h',
+            stride: 1,
+            clock: Clock::Ahead(-2 * HOUR_US),
+            origin: 0,
+            first: nulls::LONG,
+            end: nulls::LONG,
+        };
+        let mut low_ts: Vec<i64> = (0..256).map(|i| (i / 32) * HOUR_US + i * 1000).collect();
+        low_ts[0] = i64::MIN + 1;
+        let key = KeySpec::new(&[(0, MICRO)], allocator).unwrap();
+        let mut s = Sampler::new(MICRO, true, true, allocator).unwrap();
+        s.lay(&low_grid).unwrap();
+        let mut c =
+            unsafe { ComputedKey::new(Source::Sampler(&mut s), &key, tier, allocator) }.unwrap();
+        let col_low = make_col(MICRO, &low_ts);
+        let in_low = GroupInput {
+            columns: slice::from_ref(&col_low),
+            rows: low_ts.len(),
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        let mut s_ref = Sampler::new(MICRO, true, true, allocator).unwrap();
+        s_ref.lay(&low_grid).unwrap();
+        let mut c_ref =
+            unsafe { ComputedKey::new(Source::Sampler(&mut s_ref), &key, tier, allocator) }
+                .unwrap();
+        let ref_err = unsafe { c_ref.compute(&in_low) }.unwrap_err();
+        assert!(ref_err.is_query());
+        match unsafe { c.find_runs(&in_low) } {
+            Ok(0) => {
+                let err = unsafe { c.compute(&in_low) }.unwrap_err();
+                assert!(err.is_query());
+                assert_eq!(err.message(), ref_err.message());
+            }
+            Err(err) => {
+                assert!(err.is_query());
+                assert_eq!(err.message(), ref_err.message());
+            }
+            Ok(count) => panic!("expected error or fallback, got {count} runs"),
+        }
+    }
+
+    // 9. Keyed strict `StreamDriver` with a cell error in a non-timestamp key column (`add_apart`):
+    //    `read(..., check_order = false)` must not advance `sampler.last` and cause a false
+    //    ascending-order error when `add_apart` replays rows from row 0.
+    {
+        use crate::kernel::expr::errors::CellError;
+        let spec = Arc::try_new_in(
+            StreamSpec::new(&[(0, MICRO)], &[(1, SqlType::LONG)], &[], false, allocator).unwrap(),
+            allocator.clone(),
+        )
+        .unwrap();
+        let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let grid = GridSpec {
+            is_nano: false,
+            unit: b'h',
+            stride: 1,
+            clock: Clock::Ahead(0),
+            origin: 0,
+            first: nulls::LONG,
+            end: nulls::LONG,
+        };
+        let mut sampler = Sampler::new(MICRO, true, true, allocator).unwrap();
+        sampler.lay(&grid).unwrap();
+        let mut driver = StreamDriver::new(Arc::clone(&spec), allocator).unwrap();
+        unsafe { driver.sample_key(&mut sampler).unwrap() };
+        driver.begin(0).unwrap();
+
+        let ts: Vec<i64> = (0..256).map(|i| (i / 32) * HOUR_US + i * 100).collect();
+        let keys: Vec<i64> = (0..256).map(|i| i % 4).collect();
+        let cell_err = CellError {
+            row: 100,
+            kind: 1,
+            position: 7,
+            ..CellError::default()
+        };
+        let col_ts = make_col(MICRO, &ts);
+        let col_key = ColumnDesc {
+            layout: crate::kernel::expr::input::layout::FIXED,
+            ty: SqlType::LONG.code(),
+            data: keys.as_ptr() as u64,
+            data_size: size_of_val(keys.as_slice()) as u64,
+            identity_step: 1,
+            errors: (&cell_err as *const CellError) as u64,
+            error_count: 1,
+            ..ColumnDesc::default()
+        };
+        let cols = [col_ts, col_key];
+        let input = GroupInput {
+            columns: &cols,
+            rows: ts.len(),
+            tokens: Tokens::From(0),
+            lasting: &[],
+        };
+        let mut out = RowBatch::new(allocator);
+        // Must report the cell error at position 7 (or drain complete buckets before it), NOT
+        // a spurious ascending-order error from `add_apart` advancing `sampler.last`.
+        let mut got_pos = None;
+        loop {
+            match unsafe { driver.push(&grouping, &input, &mut out) } {
+                Ok(crate::kernel::progress::Progress::HasOutput) => {}
+                Ok(crate::kernel::progress::Progress::NeedsInput) => break,
+                Ok(crate::kernel::progress::Progress::Failed) => {
+                    got_pos = out.failure().map(|f| f.position);
+                    break;
+                }
+                Ok(other) => panic!("unexpected progress from push: {other:?}"),
+                Err(e) => panic!("spurious kernel error instead of cell error: {e:?}"),
+            }
+        }
+        if got_pos.is_none() {
+            driver.end(None).unwrap();
+            loop {
+                match unsafe { driver.next(&grouping, &mut out) } {
+                    Ok(crate::kernel::progress::Progress::HasOutput) => {}
+                    Ok(crate::kernel::progress::Progress::NeedsInput) => break,
+                    Ok(crate::kernel::progress::Progress::Failed) => {
+                        got_pos = out.failure().map(|f| f.position);
+                        break;
+                    }
+                    Ok(other) => panic!("unexpected progress from next: {other:?}"),
+                    Err(e) => panic!("spurious kernel error instead of cell error: {e:?}"),
+                }
+            }
+        }
+        assert_eq!(got_pos, Some(7), "must propagate cell error at position 7");
+    }
+}
+
+/// #11A: `CutRuns` covers short-bucket linear SIMD (`avg < 64`), 16-bucket anchor-grouped search
+/// (`avg >= 64, count >= 4`), few-bucket fallback (`count < 4`), ASC & DESC order, irregular gaps,
+/// empty buckets, extreme timestamps, and indexed/strided columns across all SIMD tiers.
+#[test]
+fn cut_runs_short_and_grouped_all_tiers() {
+    use crate::kernel::simd::{Isa, Tier};
+
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    let key = KeySpec::new(&[(0, MICRO)], allocator).unwrap();
+    let stride_us = 1_000_000i64; // 1s buckets
+
+    for &isa in Isa::ALL {
+        if !isa.is_supported() {
+            continue;
+        }
+        let tier = Tier::new(isa).unwrap();
+
+        for &(avg_per_bucket, total_rows, expect_runs) in &[
+            (1usize, 50usize, false),
+            (2, 128, false),
+            (10, 400, true),
+            (32, 1_024, true),
+            (63, 1_260, true),
+            (64, 1_536, true),
+            (65, 1_600, true),
+            (128, 2_560, true),
+            (400, 4_000, true),
+            (1_200, 2_400, true),
+        ] {
+            for desc in [false, true] {
+                for indexed in [false, true] {
+                    // Generate irregular ascending timestamps with occasional empty-bucket gaps.
+                    let mut ts = Vec::with_capacity(total_rows);
+                    let mut cur = 1_704_067_200_000_000i64;
+                    let step = (stride_us / avg_per_bucket as i64).max(1);
+                    for i in 0..total_rows {
+                        if i > 0 && i % (avg_per_bucket * 5).max(7) == 0 {
+                            cur += stride_us * 3; // skip 2 empty buckets
+                        } else {
+                            cur += rng.random_range(0..=(step * 2));
+                        }
+                        ts.push(cur);
+                    }
+                    if desc {
+                        ts.reverse();
+                    }
+                    let indices: Vec<i32> = (0..total_rows as i32).collect();
+                    let col = ColumnDesc {
+                        layout: crate::kernel::expr::input::layout::FIXED,
+                        ty: MICRO.code(),
+                        data: ts.as_ptr() as u64,
+                        data_size: size_of_val(ts.as_slice()) as u64,
+                        index: if indexed { indices.as_ptr() as u64 } else { 0 },
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    };
+                    let mut owner = floor_key("TIMESTAMP_FLOOR", "1s", &tas);
+                    // SAFETY: `owner`, `ts`, `indices` outlive `computed`.
+                    let mut computed =
+                        unsafe { ComputedKey::new(owner.source(), &key, tier, allocator) }.unwrap();
+                    let mut expected = Vec::with_capacity(total_rows);
+                    for from in (0..total_rows).step_by(BATCH_ROWS) {
+                        let mut moved = AcVec::new_in(allocator.clone());
+                        let input = GroupInput {
+                            columns: columns_from(slice::from_ref(&col), from, &mut moved).unwrap(),
+                            rows: BATCH_ROWS.min(total_rows - from),
+                            tokens: Tokens::From(0),
+                            lasting: &[],
+                        };
+                        let computed_col = unsafe { computed.compute(&input) }.unwrap();
+                        expected.extend(read_words(&key, computed_col, input.rows, allocator));
+                    }
+                    let input = GroupInput {
+                        columns: slice::from_ref(&col),
+                        rows: total_rows,
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    };
+                    let count = unsafe { computed.find_runs(&input) }.unwrap();
+                    if !expect_runs {
+                        assert_eq!(count, 0, "isa={isa:?} avg={avg_per_bucket} desc={desc}");
+                        continue;
+                    }
+                    assert!(count >= 1, "isa={isa:?} avg={avg_per_bucket} desc={desc}");
+                    let found = computed.runs(0..count);
+                    let starts: Vec<usize> =
+                        found.runs.iter().map(|run| run.first as usize).collect();
+                    assert_eq!(starts[0], 0);
+                    let ends = starts[1..].iter().copied().chain([total_rows]);
+                    let keys = read_words(&key, found.keys, count, allocator);
+                    let mut actual = Vec::with_capacity(total_rows);
+                    for ((&s, e), word) in starts.iter().zip(ends).zip(keys) {
+                        assert!(s < e, "empty run in CutRuns");
+                        actual.extend((s..e).map(|_| word));
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "isa={isa:?} avg={avg_per_bucket} rows={total_rows} desc={desc} indexed={indexed}"
+                    );
+                }
+            }
+        }
+
+        // Extreme timestamps near i64::MIN+1, crossing 0, and near i64::MAX (tests overflow-free
+        // order_u64 diff in `CutRuns` with >= 128 rows and ~16 rows/bucket).
+        for base in [i64::MIN + 1_000_000_000, -8_000_000, i64::MAX - 20_000_000] {
+            let extreme: Vec<i64> = (0..256i64).map(|i| base + i * 62_500).collect();
+            let col = ColumnDesc {
+                layout: crate::kernel::expr::input::layout::FIXED,
+                ty: MICRO.code(),
+                data: extreme.as_ptr() as u64,
+                data_size: size_of_val(extreme.as_slice()) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            let mut owner = floor_key("TIMESTAMP_FLOOR", "1s", &tas);
+            let mut computed =
+                unsafe { ComputedKey::new(owner.source(), &key, tier, allocator) }.unwrap();
+            let input = GroupInput {
+                columns: slice::from_ref(&col),
+                rows: extreme.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            let expected_col = unsafe { computed.compute(&input) }.unwrap();
+            let expected = read_words(&key, expected_col, extreme.len(), allocator);
+            let count = unsafe { computed.find_runs(&input) }.unwrap();
+            assert!(count >= 1, "extreme base={base} on {isa:?}");
+            let found = computed.runs(0..count);
+            let starts: Vec<usize> = found.runs.iter().map(|run| run.first as usize).collect();
+            let ends = starts[1..].iter().copied().chain([extreme.len()]);
+            let keys = read_words(&key, found.keys, count, allocator);
+            let mut actual = Vec::with_capacity(extreme.len());
+            for ((&s, e), word) in starts.iter().zip(ends).zip(keys) {
+                actual.extend((s..e).map(|_| word));
+            }
+            assert_eq!(
+                actual, expected,
+                "extreme timestamps base={base} on {isa:?}"
+            );
+        }
+    }
+}

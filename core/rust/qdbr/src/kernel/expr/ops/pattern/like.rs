@@ -37,8 +37,10 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::input::{
-    fail_column_errors, load_pattern_matches, load_pattern_matches_cached, load_substring_matches,
-    load_substring_matches_cached, ColumnDesc, DictBitCache, PatternHead, TextPred,
+    fail_column_errors, load_multi_contains_matches_cached, load_pattern_matches,
+    load_pattern_matches_cached, load_substring_matches, load_substring_matches_cached,
+    load_substring_matches_counted, load_suffix_matches_cached, ColumnDesc, DictBitCache,
+    PatternHead, TextPred,
 };
 use crate::kernel::expr::ops::kernels::{boolean, splat, ALL_LANES, V};
 use crate::kernel::expr::ops::pattern::case::{lower_text, lower_unit};
@@ -60,6 +62,8 @@ use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::Vector;
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View, LEN_MASK};
 use crate::kernel::simd::Simd as Isa;
+use regex_automata::util::prefilter::Prefilter as MultiPrefilter;
+use regex_automata::{MatchKind, Span as RegexSpan};
 use std::marker::PhantomData;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::Mask;
@@ -506,6 +510,77 @@ fn parse_set(pattern: &[u8]) -> Option<(ByteSet, &[u8])> {
     Some((set, rest))
 }
 
+/// Tracks candidate hit rates across up to 4 required literals of a `Shape::General` pattern
+/// (e.g. `'%special%requests%'`) over initial batches and locks onto the lowest-hit-rate literal.
+struct AdaptiveLiteral {
+    probe_idx: u8,
+    locked: u8,
+    rows: [u64; 4],
+    candidates: [u64; 4],
+}
+
+impl AdaptiveLiteral {
+    const PROBE_ROWS: u64 = 4_096;
+
+    fn new() -> Self {
+        Self {
+            probe_idx: 0,
+            locked: u8::MAX,
+            rows: [0; 4],
+            candidates: [0; 4],
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    #[inline(always)]
+    fn is_locked(&self) -> bool {
+        self.locked != u8::MAX
+    }
+
+    #[inline(always)]
+    fn pick(&self, count: usize) -> usize {
+        if self.locked != u8::MAX {
+            (self.locked as usize).min(count - 1)
+        } else {
+            (self.probe_idx as usize).min(count - 1)
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, count: usize, batch_rows: u64, hits: u64) {
+        if self.locked != u8::MAX || count <= 1 {
+            return;
+        }
+        let idx = (self.probe_idx as usize).min(count - 1);
+        self.rows[idx] = self.rows[idx].saturating_add(batch_rows);
+        self.candidates[idx] = self.candidates[idx].saturating_add(hits);
+        if self.rows[idx] >= Self::PROBE_ROWS {
+            if idx + 1 < count {
+                self.probe_idx = (idx + 1) as u8;
+            } else {
+                let mut best = 0usize;
+                for k in 1..count {
+                    // Compare candidates[k] / rows[k] < candidates[best] / rows[best] exactly.
+                    let lhs = (self.candidates[k] as u128) * (self.rows[best].max(1) as u128);
+                    let rhs = (self.candidates[best] as u128) * (self.rows[k].max(1) as u128);
+                    if lhs < rhs {
+                        best = k;
+                    }
+                }
+                self.locked = best as u8;
+            }
+        }
+    }
+}
+
+struct TextMatchScratch {
+    dict: DictBitCache,
+    adaptive: AdaptiveLiteral,
+}
+
 /// LIKE, or ILIKE of ASCII letters.
 struct TextMatch<E: Encoding> {
     /// The pattern, or `None` when it is NULL or empty: no value matches.
@@ -518,11 +593,105 @@ impl<E: PatternEncoding> PreparedKernel for TextMatch<E>
 where
     Chars: Steps<E>,
 {
-    type Scratch = DictBitCache;
+    type Scratch = TextMatchScratch;
 
     fn reads_operands(&self) -> bool {
         self.segments.is_some()
     }
+
+    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<TextMatchScratch> {
+        Ok(TextMatchScratch {
+            dict: DictBitCache::new(allocator.clone()),
+            adaptive: AdaptiveLiteral::new(),
+        })
+    }
+
+    fn open(
+        &self,
+        scratch: &mut TextMatchScratch,
+        _services: &crate::kernel::expr::services::Services,
+    ) -> KernelResult<()> {
+        scratch.dict.clear();
+        scratch.adaptive.clear();
+        Ok(())
+    }
+
+    fn renew(
+        &self,
+        scratch: &mut TextMatchScratch,
+        excess: &mut crate::kernel::lists::Excess,
+    ) -> bool {
+        scratch.adaptive.clear();
+        scratch.dict.renew(excess)
+    }
+
+    fn run(
+        &self,
+        cx: &mut Cx,
+        args: &Args,
+        _: &mut TextMatchScratch,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let Some(segments) = &self.segments else {
+            return out.set_scalar(0u8);
+        };
+        let values = args.get(0)?;
+        if self.is_checked {
+            match_texts::<E, Chars, true>(cx, values, segments, out)
+        } else {
+            match_texts::<E, Chars, false>(cx, values, segments, out)
+        }
+    }
+
+    unsafe fn run_on(
+        &self,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        scratch: &mut TextMatchScratch,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        // When `segments` is `None`, `reads_operands()` is `false`: Java does not touch column 0.
+        let Some(segments) = &self.segments else {
+            return out.set_scalar(0u8);
+        };
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            if self.is_checked {
+                match_column::<E, Chars, true>(
+                    desc,
+                    column,
+                    cx,
+                    segments,
+                    &mut scratch.dict,
+                    Some(&mut scratch.adaptive),
+                    out,
+                )
+            } else {
+                match_column::<E, Chars, false>(
+                    desc,
+                    column,
+                    cx,
+                    segments,
+                    &mut scratch.dict,
+                    Some(&mut scratch.adaptive),
+                    out,
+                )
+            }
+        }
+    }
+}
+
+/// Fused `col LIKE '%a%' OR col LIKE '%b%' ...` on one `VARCHAR` column using a single Teddy
+/// multi-needle prefilter pass.
+struct MultiContainsMatch {
+    prefilter: Option<MultiPrefilter>,
+    needles: AcVec<Needle<Utf8>>,
+    min_len: usize,
+}
+
+impl PreparedKernel for MultiContainsMatch {
+    type Scratch = DictBitCache;
 
     fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<DictBitCache> {
         Ok(DictBitCache::new(allocator.clone()))
@@ -548,15 +717,34 @@ where
         _: &mut DictBitCache,
         out: &mut Vector,
     ) -> KernelResult<()> {
-        let Some(segments) = &self.segments else {
-            return out.set_scalar(0u8);
-        };
         let values = args.get(0)?;
-        if self.is_checked {
-            match_texts::<E, Chars, true>(cx, values, segments, out)
-        } else {
-            match_texts::<E, Chars, false>(cx, values, segments, out)
+        let views = values.per_row::<View>(cx.rows)?;
+        let test = |row: usize| -> u8 {
+            let view = views.at(row);
+            if view.is_null() {
+                return 0;
+            }
+            // SAFETY: argument 0 is VARCHAR.
+            let bytes = unsafe { view.units::<Utf8>() };
+            if bytes.len() < self.min_len {
+                return 0;
+            }
+            if let Some(pf) = &self.prefilter {
+                if pf
+                    .find(bytes, RegexSpan { start: 0, end: bytes.len() })
+                    .is_none()
+                {
+                    return 0;
+                }
+            }
+            self.needles.iter().any(|n| n.find(bytes, 0).is_some()) as u8
+        };
+        if values.is_scalar() {
+            return out.set_scalar(test(0));
         }
+        let out_slice = out.dense::<u8>(cx.rows)?;
+        cx.sel.for_each(|row| out_slice[row] = test(row));
+        Ok(())
     }
 
     unsafe fn run_on(
@@ -567,19 +755,124 @@ where
         cache: &mut DictBitCache,
         out: &mut Vector,
     ) -> KernelResult<()> {
-        // When `segments` is `None`, `reads_operands()` is `false`: Java does not touch column 0.
-        let Some(segments) = &self.segments else {
-            return out.set_scalar(0u8);
-        };
-        // SAFETY: forwarded to the caller.
-        unsafe {
-            if self.is_checked {
-                match_column::<E, Chars, true>(desc, column, cx, segments, cache, out)
-            } else {
-                match_column::<E, Chars, false>(desc, column, cx, segments, cache, out)
+        if let Some(pf) = &self.prefilter {
+            // SAFETY: forwarded to the caller.
+            return unsafe {
+                load_multi_contains_matches_cached(
+                    desc,
+                    column,
+                    cx,
+                    pf,
+                    self.min_len,
+                    &self.needles,
+                    Some(cache),
+                    out,
+                )
+            };
+        }
+        #[derive(Copy, Clone)]
+        struct NeedlesPred<'a>(&'a [Needle<Utf8>]);
+        impl TextPred<u8> for NeedlesPred<'_> {
+            #[inline(always)]
+            fn test<S: Isa>(self, simd: S, text: &[u8], _: bool) -> bool {
+                self.0.iter().any(|n| n.find_with(simd, text, 0).is_some())
             }
         }
+        let head = PatternHead::new(self.min_len, usize::MAX, 0, false, 0, 0);
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            load_pattern_matches_cached::<Utf8, false>(
+                desc,
+                column,
+                cx,
+                head,
+                NeedlesPred(&self.needles),
+                |_| true,
+                Some(cache),
+                out,
+            )
+        }
     }
+}
+
+/// Returns whether `prepare` is the case-sensitive UTF-8 literal `LIKE` preparer.
+pub(in crate::kernel::expr) fn is_utf8_literal_like(prepare: PrepareFn) -> bool {
+    std::ptr::fn_addr_eq(prepare, prepare_literal::<Utf8, false> as PrepareFn)
+}
+
+/// Returns whether `prepare` is the fused multi-needle `LIKE '%a%' OR LIKE '%b%'` preparer.
+pub(in crate::kernel::expr) fn is_multi_contains_like(prepare: PrepareFn) -> bool {
+    std::ptr::fn_addr_eq(prepare, prepare_multi_contains as PrepareFn)
+}
+
+/// Returns whether a UTF-16 `STRING` constant pattern is strictly `'%<non-empty-literal>%'`
+/// with no `_` or `\` wildcards (so it compiles to exact UTF-8 `Shape::Contains`).
+pub(in crate::kernel::expr) fn is_pure_contains_utf16(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 || !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    let units = crate::kernel::expr::view::units_of::<Utf16>(bytes);
+    const PCT: Unit16 = [b'%', 0];
+    let Some(mid) = units
+        .strip_prefix(&[PCT])
+        .and_then(|u| u.strip_suffix(&[PCT]))
+    else {
+        return false;
+    };
+    if mid.is_empty() {
+        return false;
+    }
+    !mid.iter()
+        .any(|&u| u[1] == 0 && matches!(u[0], b'%' | b'_' | b'\\'))
+}
+
+/// Prepares a fused multi-needle `MultiContainsMatch` kernel from setup args `1..args.len()`,
+/// each a UTF-16 `'%<literal>%'` pattern constant.
+pub(in crate::kernel::expr) fn prepare_multi_contains(
+    cx: &SetupCx,
+    args: &Args,
+) -> Result<Prepared, Fault> {
+    const PCT: Unit16 = [b'%', 0];
+    let count = args.len().saturating_sub(1);
+    let mut needles = AcVec::with_capacity_in(count, cx.allocator.clone())?;
+    let mut encoded = AcVec::new_in(cx.allocator.clone());
+    let mut min_len = usize::MAX;
+    for idx in 1..args.len() {
+        let view = args.get(idx)?.first::<View>()?;
+        // SAFETY: setup evaluated each pattern constant as STRING.
+        let pat = unsafe { view.units::<Utf16>() };
+        let mid = pat
+            .strip_prefix(&[PCT])
+            .and_then(|u| u.strip_suffix(&[PCT]))
+            .unwrap_or(pat);
+        encoded.clear();
+        Utf8::encode(mid, &mut encoded)?;
+        if encoded.is_empty() {
+            continue;
+        }
+        min_len = min_len.min(encoded.len());
+        let needle = Needle::<Utf8>::new::<false>(&encoded, cx.allocator)?;
+        if !needles
+            .iter()
+            .any(|existing: &Needle<Utf8>| existing.units() == needle.units())
+        {
+            needles.push(needle)?;
+        }
+    }
+    if min_len == usize::MAX {
+        min_len = 0;
+    }
+    let prefilter = {
+        let mut slices = AcVec::with_capacity_in(needles.len(), cx.allocator.clone())?;
+        for needle in needles.iter() {
+            slices.push(needle.units())?;
+        }
+        MultiPrefilter::new(MatchKind::LeftmostFirst, &slices)
+    };
+    Ok(Prepared::new(
+        MultiContainsMatch { prefilter, needles, min_len },
+        cx.allocator,
+    )?)
 }
 
 /// GLOB.
@@ -636,7 +929,7 @@ impl PreparedKernel for GlobMatch {
         match &self.segments {
             // SAFETY: forwarded to the caller.
             Some(segments) => unsafe {
-                match_column::<Utf8, Units, false>(desc, column, cx, segments, cache, out)
+                match_column::<Utf8, Units, false>(desc, column, cx, segments, cache, None, out)
             },
             None => out.set_scalar(0u8),
         }
@@ -867,6 +1160,7 @@ unsafe fn match_column<E: PatternEncoding, S: Steps<E>, const CHECKED: bool>(
     cx: &mut Cx,
     segments: &Segments<E>,
     cache: &mut DictBitCache,
+    adaptive: Option<&mut AdaptiveLiteral>,
     out: &mut Vector,
 ) -> KernelResult<()> {
     let literal = segments.literal();
@@ -911,16 +1205,35 @@ unsafe fn match_column<E: PatternEncoding, S: Steps<E>, const CHECKED: bool>(
                 Some(cache),
                 out,
             ),
-            Shape::Suffix => load_pattern_matches_cached::<E, CHECKED>(
-                desc,
-                column,
-                cx,
-                column_head(segments, false),
-                SuffixPred(literal, len),
-                E::is_valid,
-                Some(cache),
-                out,
-            ),
+            Shape::Suffix => {
+                if let Some(utf8_lit) = E::as_utf8(literal) {
+                    let is_valid_u8 =
+                        #[inline(always)]
+                        |bytes: &[u8]| E::is_valid(crate::kernel::expr::view::units_of::<E>(bytes));
+                    load_suffix_matches_cached::<CHECKED>(
+                        desc,
+                        column,
+                        cx,
+                        column_head(segments, false),
+                        utf8_lit,
+                        SuffixPred(utf8_lit, utf8_lit.len()),
+                        is_valid_u8,
+                        Some(cache),
+                        out,
+                    )
+                } else {
+                    load_pattern_matches_cached::<E, CHECKED>(
+                        desc,
+                        column,
+                        cx,
+                        column_head(segments, false),
+                        SuffixPred(literal, len),
+                        E::is_valid,
+                        Some(cache),
+                        out,
+                    )
+                }
+            }
             Shape::Contains => load_substring_matches_cached::<E, CHECKED, true>(
                 desc,
                 column,
@@ -936,18 +1249,55 @@ unsafe fn match_column<E: PatternEncoding, S: Steps<E>, const CHECKED: bool>(
                 let head = column_head(segments, false);
                 let check = GeneralPred::<E, S>(segments, PhantomData);
                 if head.prefix_bytes == 0 {
-                    if let Some(required) = segments.required_literal() {
-                        return load_substring_matches_cached::<E, CHECKED, false>(
-                            desc,
-                            column,
-                            cx,
-                            head,
-                            required,
-                            check,
-                            E::is_valid,
-                            Some(cache),
-                            out,
-                        );
+                    let (lits, count) = segments.required_literals();
+                    if count == 1 {
+                        if let Some(required) = lits[0] {
+                            return load_substring_matches_cached::<E, CHECKED, false>(
+                                desc,
+                                column,
+                                cx,
+                                head,
+                                required,
+                                check,
+                                E::is_valid,
+                                Some(cache),
+                                out,
+                            );
+                        }
+                    } else if count >= 2 {
+                        let pick_idx = adaptive.as_deref().map_or(0, |a| a.pick(count));
+                        if let Some(required) = lits[pick_idx] {
+                            let is_probing = adaptive.as_deref().is_some_and(|a| !a.is_locked());
+                            if is_probing {
+                                let hits = load_substring_matches_counted::<E, CHECKED, false>(
+                                    desc,
+                                    column,
+                                    cx,
+                                    head,
+                                    required,
+                                    check,
+                                    E::is_valid,
+                                    Some(cache),
+                                    out,
+                                )?;
+                                if let (Some(a), Some(hits)) = (adaptive, hits) {
+                                    a.record(count, cx.sel.len() as u64, hits as u64);
+                                }
+                            } else {
+                                load_substring_matches_cached::<E, CHECKED, false>(
+                                    desc,
+                                    column,
+                                    cx,
+                                    head,
+                                    required,
+                                    check,
+                                    E::is_valid,
+                                    Some(cache),
+                                    out,
+                                )?;
+                            }
+                            return Ok(());
+                        }
                     }
                 }
                 load_pattern_matches_cached::<E, CHECKED>(

@@ -76,7 +76,7 @@ use crate::kernel::group::edges::{
     BucketKey, Exchange, Held, InlineBytes, Piece, Run, StreamGrouping, INLINE_KEY_BYTES,
     INLINE_STATE_BYTES,
 };
-use crate::kernel::group::inputs::{GroupInput, Inputs, Target};
+use crate::kernel::group::inputs::{GroupInput, Inputs, Runs, Target};
 use crate::kernel::group::read::GroupColumns;
 use crate::kernel::group::spec::{AggregateCall, GroupSpec};
 use crate::kernel::group::table::{add_empty, address_run, StoredGroups};
@@ -571,6 +571,8 @@ pub struct StreamDriver {
     buckets: AcVec<u32>,
     groups: AcVec<u32>,
     addresses: AcVec<u64>,
+    /// Row ranges for batched bucket updates in [`StreamDriver::add_runs`].
+    run_ranges: AcVec<Range<usize>>,
     /// 0, 1, 2 and so on: the rows of a batch.
     all_rows: AcVec<u32>,
     is_equal: AcVec<bool>,
@@ -616,6 +618,7 @@ impl Renew for StreamDriver {
         self.buckets.renew(excess);
         self.groups.renew(excess);
         self.addresses.renew(excess);
+        self.run_ranges.renew(excess);
         self.all_rows.renew(excess);
         self.is_equal.renew(excess);
         self.failure.renew(excess);
@@ -682,6 +685,7 @@ impl StreamDriver {
             buckets: AcVec::new_in(allocator.clone()),
             groups: AcVec::new_in(allocator.clone()),
             addresses: AcVec::new_in(allocator.clone()),
+            run_ranges: AcVec::new_in(allocator.clone()),
             all_rows: AcVec::new_in(allocator.clone()),
             is_equal: AcVec::new_in(allocator.clone()),
             is_broken: false,
@@ -1508,8 +1512,8 @@ impl StreamDriver {
             let failed = if let Some(computed) = &mut self.computed {
                 // without other keys, the driver looked for the runs of the whole input
                 let count = match self.others {
-                    Some(_) => computed.find_runs(input)?,
-                    None => 0,
+                    Some(_) if check_order => computed.find_runs(input)?,
+                    _ => 0,
                 };
                 if count > 0 {
                     self.read_runs(spec, 0..count, 0)?;
@@ -1770,6 +1774,50 @@ impl StreamDriver {
     ) -> KernelResult<usize> {
         let states = &self.window.states;
         let known = states.len() - self.starts.len();
+        if !spec.groups.can_fail_update {
+            self.run_ranges.clear();
+            self.addresses.clear();
+            let mut from = rows.start;
+            loop {
+                let next = self.starts.get(start).map_or(rows.end, |&row| row as usize);
+                let to = next.min(rows.end);
+                if from < to {
+                    let bucket = known + start - 1;
+                    self.run_ranges.push(from - rows.start..to - rows.start)?;
+                    self.addresses.push(states.row(bucket))?;
+                }
+                if next >= rows.end {
+                    break;
+                }
+                (from, start) = (to, start + 1);
+            }
+            if self.run_ranges.len() >= 2 {
+                let runs = Runs {
+                    ranges: &self.run_ranges,
+                    states: &self.addresses,
+                    offset: 0,
+                };
+                // SAFETY: forwarded to the caller; every pushed range has `from < to <= rows.end`.
+                unsafe {
+                    self.inputs
+                        .add_runs(&spec.groups, batch, runs, &mut self.exchange.heaps)?;
+                }
+            } else if let (Some(run), Some(&state)) =
+                (self.run_ranges.first(), self.addresses.first())
+            {
+                // SAFETY: forwarded to the caller.
+                unsafe {
+                    self.inputs.add_run(
+                        &spec.groups,
+                        batch,
+                        run.clone(),
+                        state,
+                        &mut self.exchange.heaps,
+                    )?;
+                }
+            }
+            return Ok(start);
+        }
         let mut from = rows.start;
         loop {
             let next = self.starts.get(start).map_or(rows.end, |&row| row as usize);

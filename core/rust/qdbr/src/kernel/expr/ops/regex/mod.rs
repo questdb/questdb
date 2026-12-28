@@ -51,11 +51,11 @@ mod grapheme;
 mod machine;
 pub(crate) mod matcher;
 mod program;
-mod scan;
+pub(in crate::kernel::expr) mod scan;
 mod set;
 #[cfg(test)]
 mod tests;
-mod text;
+pub(in crate::kernel::expr) mod text;
 pub mod unicode;
 
 use crate::allocator::AcVec;

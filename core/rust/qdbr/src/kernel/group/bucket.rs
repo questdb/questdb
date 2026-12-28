@@ -54,11 +54,13 @@ use crate::kernel::group::inputs::GroupInput;
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::prefetch::prefetch_read;
-use crate::kernel::sample_by::Sampler;
+use crate::kernel::sample_by::{is_ascending_i64, is_ascending_ptr, Sampler};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::BATCH_ROWS;
 use std::mem::{offset_of, swap};
 use std::ops::{Range, RangeInclusive};
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::Simd as StdSimd;
 use std::slice;
 
 /// The rows from one that a step of the search reads to the next.
@@ -72,6 +74,10 @@ const NEAR_ROWS: usize = 32;
 /// the bucket so many further on, as the processor sees no pattern in the ends.
 const FAR_ROWS: usize = 64;
 const BUCKETS_AHEAD: usize = 4;
+/// Average rows per bucket below which a contiguous SIMD scan beats per-bucket binary search.
+const LINEAR_AVG_ROWS: usize = 64;
+/// Bucket boundaries searched together in one prefetched group for anchor-interpolated cuts.
+const CUT_GROUP: usize = 16;
 /// The numbers of rows to search.
 const INPUT_ROWS: RangeInclusive<usize> = 128..=BATCH_ROWS * BATCH_ROWS;
 
@@ -228,18 +234,18 @@ impl ComputedKey {
     }
 
     /// Computes the key of each row of `input`, enforcing strict ascending sampler order when
-    /// `check_order` is true.
+    /// `is_order_checked` is true.
     ///
     /// # Safety
     /// As for [`ComputedKey::compute`].
     pub unsafe fn compute_with_order(
         &mut self,
         input: &GroupInput,
-        check_order: bool,
+        is_order_checked: bool,
     ) -> KernelResult<ColumnDesc> {
         let column = self.input_of(input)?;
         // SAFETY: forwarded to the caller.
-        let keys = unsafe { self.evaluate(column, input.rows, check_order) }?;
+        let keys = unsafe { self.evaluate(column, input.rows, is_order_checked) }?;
         Ok(ColumnDesc {
             layout: keys.layout,
             ty: self.ty.code(),
@@ -255,15 +261,36 @@ impl ComputedKey {
 
     /// Finds the runs of `input`, which has any number of rows, for [`ComputedKey::runs`], and
     /// returns their number. Returns 0 when they are so short that it takes less time to
-    /// compute the key of each row, when a cell of the column failed, when strict ascending
-    /// order must be validated on every row, or for a number of rows out of [`INPUT_ROWS`].
+    /// compute the key of each row, when a cell of the column failed, when a strict sampler sees
+    /// non-ascending or NULL raw timestamps (so per-row validation allows intra-bucket dips and
+    /// rejects cross-bucket dips), or for a number of rows out of [`INPUT_ROWS`].
     ///
     /// # Safety
     /// As for [`ComputedKey::compute`].
     pub unsafe fn find_runs(&mut self, input: &GroupInput) -> KernelResult<usize> {
         let column = self.input_of(input)?;
-        if self.is_strict() || !INPUT_ROWS.contains(&input.rows) || column.error_count > 0 {
+        if !INPUT_ROWS.contains(&input.rows) || column.error_count > 0 {
             return Ok(0);
+        }
+        let is_strict = self.is_strict();
+        if is_strict {
+            if !self.has_values(&column)
+                // SAFETY: forwarded to the caller.
+                || !unsafe { is_strict_ascending_column(self.tier, &column, input.rows) }
+            {
+                return Ok(0);
+            }
+            // SAFETY: `is_strict_ascending_column` validated every row in `0..input.rows`.
+            let Some(last_raw) = (unsafe { value_at(&column, input.rows - 1) }) else {
+                return Ok(0);
+            };
+            let Some(Source::Sampler(sampler)) = self.source else {
+                return Ok(0);
+            };
+            // SAFETY: nobody else uses the sampler (`ComputedKey::new`).
+            if !unsafe { (*sampler).is_monotone_end(last_raw) } {
+                return Ok(0);
+            }
         }
         // SAFETY: forwarded to the caller, in both arms, which read keys of that width.
         let is_found = unsafe {
@@ -273,7 +300,26 @@ impl ComputedKey {
                 self.search::<u32>(&column, input.rows)
             }
         }?;
-        Ok(if is_found { self.runs.len() } else { 0 })
+        if !is_found {
+            return Ok(0);
+        }
+        if is_strict {
+            let (Some(first_run), Some(last_run)) = (self.runs.first(), self.runs.last()) else {
+                return Ok(0);
+            };
+            let first_bucket = first_run.key as i64;
+            let last_bucket = last_run.key as i64;
+            let prev_last = self.last_sample();
+            if first_bucket == nulls::LONG
+                || last_bucket == nulls::LONG
+                || first_bucket < prev_last
+                || last_bucket < first_bucket
+            {
+                return Ok(0);
+            }
+            self.restore_sample(last_bucket);
+        }
+        Ok(self.runs.len())
     }
 
     /// The runs `runs` of those that [`ComputedKey::find_runs`] found last.
@@ -489,7 +535,17 @@ impl ComputedKey {
         self.runs.clear();
         self.runs.reserve(count as usize + 1)?;
         let runs = &mut self.runs;
-        let cut = CutRuns { column, rows, first, last, width, runs };
+        let near = &mut self.rows;
+        let cut = CutRuns {
+            column,
+            rows,
+            first,
+            last,
+            width,
+            count: count as usize,
+            runs,
+            near,
+        };
         dispatch(self.tier, cut)?;
         Ok(true)
     }
@@ -588,14 +644,14 @@ impl ComputedKey {
         &mut self,
         column: ColumnDesc,
         rows: usize,
-        check_order: bool,
+        is_order_checked: bool,
     ) -> KernelResult<OutputDesc> {
         let state = match self.source {
             Some(Source::Expression(state)) => state,
             Some(Source::Sampler(sampler)) => {
                 // SAFETY: nobody else uses the sampler (`ComputedKey::new`); the rest is
                 // forwarded to the caller.
-                let (keys, errors) = if check_order {
+                let (keys, errors) = if is_order_checked {
                     unsafe { (*sampler).read_ordered(&column, rows) }?
                 } else {
                     unsafe { (*sampler).read(&column, rows) }?
@@ -652,7 +708,9 @@ struct CutRuns<'a> {
     first: i64,
     last: i64,
     width: i64,
+    count: usize,
     runs: &'a mut AcVec<KeyRun>,
+    near: &'a mut AcVec<u32>,
 }
 
 impl SimdTask for CutRuns<'_> {
@@ -663,21 +721,399 @@ impl SimdTask for CutRuns<'_> {
         let data = self.column.data as *const i64;
         let start = self.column.identity_start as isize;
         let step = self.column.identity_step as isize;
+        let avg = self.rows / (self.count + 1);
         // SAFETY: the column has a value for each row of the input, in all arms.
         unsafe {
-            if self.column.index != 0 {
+            if self.column.index == 0 && step == 1 {
+                let ptr = data.offset(start);
+                if avg < LINEAR_AVG_ROWS {
+                    self.cut_linear_simd(ptr)
+                } else if self.count >= 4 {
+                    self.cut_grouped_contiguous(ptr)
+                } else {
+                    self.cut_contiguous(ptr)
+                }
+            } else if self.column.index != 0 {
                 let index = self.column.index as *const i32;
-                self.cut(|row| data.offset(*index.add(row) as isize))
-            } else if step == 1 {
-                self.cut(|row| data.offset(start + row as isize))
+                let value_of = #[inline(always)]
+                |row| data.offset(*index.add(row) as isize);
+                if self.count >= 4 && avg >= LINEAR_AVG_ROWS {
+                    self.cut_grouped(value_of)
+                } else {
+                    self.cut(value_of)
+                }
             } else {
-                self.cut(|row| data.offset(start + step * row as isize))
+                let value_of = #[inline(always)]
+                |row| data.offset(start + step * row as isize);
+                if self.count >= 4 && avg >= LINEAR_AVG_ROWS {
+                    self.cut_grouped(value_of)
+                } else {
+                    self.cut(value_of)
+                }
             }
         }
     }
 }
 
+/// Maps signed `i64` order monotonically to unsigned `u64` order without signed overflow.
+#[inline(always)]
+fn order_u64(v: i64) -> u64 {
+    (v as u64) ^ (1u64 << 63)
+}
+
 impl CutRuns<'_> {
+    /// Scans contiguous timestamps 8 at a time with SIMD when buckets are short (`avg < 64`),
+    /// avoiding per-bucket binary search overhead.
+    ///
+    /// # Safety
+    /// `ptr` points to `self.rows` readable `i64` values.
+    #[inline(always)]
+    unsafe fn cut_linear_simd(self, ptr: *const i64) -> KernelResult<()> {
+        let Self { rows, first, last, width, count, runs, .. } = self;
+        let (step, turn) = if first < last {
+            (width, 0i64)
+        } else {
+            (-width, -1i64)
+        };
+        let width_u = width as u64;
+        let first_bound = if turn == 0 {
+            first + width
+        } else {
+            !(first - 1)
+        };
+        let b0_ord = order_u64(first_bound);
+        let turn_v = StdSimd::<i64, 8>::splat(turn);
+
+        let mut k = 0usize;
+        let mut key = first;
+        let mut bound = first_bound;
+        let mut bound_v = StdSimd::<i64, 8>::splat(bound);
+        let mut start_row = 0usize;
+        let mut row = 0usize;
+
+        while row + 8 <= rows && k < count {
+            // SAFETY: `row + 8 <= rows`.
+            let x = unsafe { ptr.add(row).cast::<StdSimd<i64, 8>>().read_unaligned() };
+            let turned = if turn == 0 { x } else { x ^ turn_v };
+            let mut mask = turned.simd_ge(bound_v).to_bitmask();
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                let r = row + lane;
+                if r > start_row {
+                    runs.push(KeyRun {
+                        first: start_row as u32,
+                        last: r as u32 - 1,
+                        key: key as u64,
+                    })?;
+                    start_row = r;
+                }
+                // SAFETY: `r < rows`.
+                let val_ord = order_u64(unsafe { ptr.add(r).read_unaligned() } ^ turn);
+                let next_k = k + 1;
+                if next_k >= count
+                    || val_ord < b0_ord.wrapping_add((next_k as u64).wrapping_mul(width_u))
+                {
+                    k = next_k;
+                } else {
+                    k = (((val_ord - b0_ord) / width_u) as usize + 1).min(count);
+                }
+                if k >= count {
+                    key = last;
+                    break;
+                }
+                key = first.wrapping_add((k as i64).wrapping_mul(step));
+                bound = first_bound.wrapping_add((k as i64).wrapping_mul(width));
+                bound_v = StdSimd::splat(bound);
+                mask = turned.simd_ge(bound_v).to_bitmask() & (!0u64 << (lane + 1));
+            }
+            row += 8;
+        }
+        while row < rows && k < count {
+            // SAFETY: `row < rows`.
+            let val = unsafe { ptr.add(row).read_unaligned() } ^ turn;
+            if val >= bound {
+                if row > start_row {
+                    runs.push(KeyRun {
+                        first: start_row as u32,
+                        last: row as u32 - 1,
+                        key: key as u64,
+                    })?;
+                    start_row = row;
+                }
+                let val_ord = order_u64(val);
+                let next_k = k + 1;
+                if next_k >= count
+                    || val_ord < b0_ord.wrapping_add((next_k as u64).wrapping_mul(width_u))
+                {
+                    k = next_k;
+                } else {
+                    k = (((val_ord - b0_ord) / width_u) as usize + 1).min(count);
+                }
+                if k >= count {
+                    key = last;
+                    break;
+                }
+                key = first.wrapping_add((k as i64).wrapping_mul(step));
+                bound = first_bound.wrapping_add((k as i64).wrapping_mul(width));
+            }
+            row += 1;
+        }
+        runs.push(KeyRun {
+            first: start_row as u32,
+            last: (rows - 1) as u32,
+            key: key as u64,
+        })?;
+        Ok(())
+    }
+
+    /// Interpolates boundary guesses from prefetched anchors, then searches 16 bucket boundaries
+    /// per prefetched group using SIMD 32-row window scans over contiguous timestamps.
+    ///
+    /// # Safety
+    /// `ptr` points to `self.rows` readable `i64` values.
+    #[inline(always)]
+    unsafe fn cut_grouped_contiguous(self, ptr: *const i64) -> KernelResult<()> {
+        let Self { rows, first, last, width, count, runs, near, .. } = self;
+        let (step_key, turn) = if first < last {
+            (width, 0i64)
+        } else {
+            (-width, -1i64)
+        };
+        let end = rows - 1;
+        let first_bound = if turn == 0 {
+            first + width
+        } else {
+            !(first - 1)
+        };
+        let width_u = width as u64;
+        let b0_ord = order_u64(first_bound);
+
+        let anchor_step = ((rows / (count + 1)) * 2).clamp(256, 4096);
+        let na = rows.div_ceil(anchor_step) + 1;
+        near.clear();
+        near.resize(count + 1, 0)?;
+
+        for a in 0..na {
+            // SAFETY: `(a * anchor_step).min(end) < rows`.
+            prefetch_read(unsafe { ptr.add((a * anchor_step).min(end)) });
+        }
+        let mut k = 1usize;
+        let mut a0 = 0usize;
+        // SAFETY: `rows > 0`.
+        let mut t0_ord = order_u64(unsafe { ptr.read_unaligned() } ^ turn);
+        for a in 1..na {
+            let r = (a * anchor_step).min(end);
+            // SAFETY: `r < rows`.
+            let t_ord = order_u64(unsafe { ptr.add(r).read_unaligned() } ^ turn);
+            let dt = t_ord.saturating_sub(t0_ord).max(1) as f64;
+            let slope = (r - a0) as f64 / dt;
+            while k <= count {
+                let b_ord = b0_ord.wrapping_add(((k - 1) as u64).wrapping_mul(width_u));
+                if b_ord > t_ord {
+                    break;
+                }
+                let guess = if b_ord <= t0_ord {
+                    a0
+                } else {
+                    (a0 as f64 + (b_ord - t0_ord) as f64 * slope) as usize
+                };
+                near[k] = guess.min(end) as u32;
+                k += 1;
+            }
+            a0 = r;
+            t0_ord = t_ord;
+        }
+        while k <= count {
+            near[k] = end as u32;
+            k += 1;
+        }
+
+        // Prefetch the first group of 32-row search windows.
+        for j in 1..=(CUT_GROUP.min(count)) {
+            let from = (near[j] as usize).saturating_sub(NEAR_ROWS / 2);
+            for ahead in (0..NEAR_ROWS + 8).step_by(8) {
+                // SAFETY: `end.min(from + ahead) < rows`.
+                prefetch_read(unsafe { ptr.add(end.min(from + ahead)) });
+            }
+        }
+
+        let mut row = 0usize;
+        let mut key = first;
+        for g in (1..=count).step_by(CUT_GROUP) {
+            let ge = (g + CUT_GROUP).min(count + 1);
+            for j in ge..(ge + CUT_GROUP).min(count + 1) {
+                let from = (near[j] as usize).saturating_sub(NEAR_ROWS / 2);
+                for ahead in (0..NEAR_ROWS + 8).step_by(8) {
+                    // SAFETY: `end.min(from + ahead) < rows`.
+                    prefetch_read(unsafe { ptr.add(end.min(from + ahead)) });
+                }
+            }
+            for j in g..ge {
+                let bound = first_bound.wrapping_add(((j - 1) as i64).wrapping_mul(width));
+                // SAFETY: `row <= end < rows`.
+                let next =
+                    unsafe { first_from_contiguous(ptr, row, end, near[j] as usize, turn, bound) };
+                if next > row {
+                    runs.push(KeyRun {
+                        first: row as u32,
+                        last: next as u32 - 1,
+                        key: key as u64,
+                    })?;
+                    row = next;
+                }
+                key = key.wrapping_add(step_key);
+            }
+        }
+        runs.push(KeyRun {
+            first: row as u32,
+            last: end as u32,
+            key: last as u64,
+        })?;
+        Ok(())
+    }
+
+    /// Searches a small number of fixed buckets (`count < 4`) over contiguous timestamps using
+    /// SIMD 32-row window scans.
+    ///
+    /// # Safety
+    /// `ptr` points to `self.rows` readable `i64` values.
+    #[inline(always)]
+    unsafe fn cut_contiguous(self, ptr: *const i64) -> KernelResult<()> {
+        let Self { rows, first, last, width, runs, .. } = self;
+        let (step, turn) = if first < last {
+            (width, 0i64)
+        } else {
+            (-width, -1i64)
+        };
+        let end = rows - 1;
+        // SAFETY: `rows > 0`.
+        let span =
+            unsafe { ptr.read_unaligned() }.abs_diff(unsafe { ptr.add(end).read_unaligned() });
+        let mean = end as f64 * width as f64 / span as f64;
+        let mut lengths = 8 * (mean as usize).clamp(1, end);
+        let (mut row, mut key) = (0, first);
+        while key != last {
+            let bound = if turn == 0 { key + width } else { !(key - 1) };
+            let length = lengths / 8;
+            // SAFETY: `row <= end < rows`.
+            let next = unsafe { first_from_contiguous(ptr, row, end, row + length, turn, bound) };
+            if next > row {
+                if row > 0 {
+                    lengths += next - row;
+                    lengths -= length;
+                }
+                runs.push(KeyRun {
+                    first: row as u32,
+                    last: next as u32 - 1,
+                    key: key as u64,
+                })?;
+                row = next;
+            }
+            key += step;
+        }
+        runs.push(KeyRun {
+            first: row as u32,
+            last: end as u32,
+            key: last as u64,
+        })?;
+        Ok(())
+    }
+
+    /// Anchor-interpolated 16-bucket batched search for strided or indexed timestamp columns.
+    ///
+    /// # Safety
+    /// `value_of` returns a readable pointer for every `row` in `0..self.rows`.
+    #[inline(always)]
+    unsafe fn cut_grouped(self, value_of: impl Fn(usize) -> *const i64) -> KernelResult<()> {
+        let Self { rows, first, last, width, count, runs, near, .. } = self;
+        let (step_key, turn) = if first < last {
+            (width, 0i64)
+        } else {
+            (-width, -1i64)
+        };
+        let end = rows - 1;
+        let first_bound = if turn == 0 {
+            first + width
+        } else {
+            !(first - 1)
+        };
+        let width_u = width as u64;
+        let b0_ord = order_u64(first_bound);
+
+        let anchor_step = ((rows / (count + 1)) * 2).clamp(256, 4096);
+        let na = rows.div_ceil(anchor_step) + 1;
+        near.clear();
+        near.resize(count + 1, 0)?;
+
+        for a in 0..na {
+            prefetch_read(value_of((a * anchor_step).min(end)));
+        }
+        let mut k = 1usize;
+        let mut a0 = 0usize;
+        // SAFETY: forwarded to the caller.
+        let mut t0_ord = order_u64(unsafe { value_of(0).read_unaligned() } ^ turn);
+        for a in 1..na {
+            let r = (a * anchor_step).min(end);
+            // SAFETY: forwarded to the caller.
+            let t_ord = order_u64(unsafe { value_of(r).read_unaligned() } ^ turn);
+            let dt = t_ord.saturating_sub(t0_ord).max(1) as f64;
+            let slope = (r - a0) as f64 / dt;
+            while k <= count {
+                let b_ord = b0_ord.wrapping_add(((k - 1) as u64).wrapping_mul(width_u));
+                if b_ord > t_ord {
+                    break;
+                }
+                let guess = if b_ord <= t0_ord {
+                    a0
+                } else {
+                    (a0 as f64 + (b_ord - t0_ord) as f64 * slope) as usize
+                };
+                near[k] = guess.min(end) as u32;
+                k += 1;
+            }
+            a0 = r;
+            t0_ord = t_ord;
+        }
+        while k <= count {
+            near[k] = end as u32;
+            k += 1;
+        }
+
+        let mut row = 0usize;
+        let mut key = first;
+        for g in (1..=count).step_by(CUT_GROUP) {
+            let ge = (g + CUT_GROUP).min(count + 1);
+            for j in ge..(ge + CUT_GROUP).min(count + 1) {
+                let from = (near[j] as usize).saturating_sub(NEAR_ROWS / 2);
+                for ahead in (0..NEAR_ROWS + 8).step_by(8) {
+                    prefetch_read(value_of(end.min(from + ahead)));
+                }
+            }
+            for j in g..ge {
+                let bound = first_bound.wrapping_add(((j - 1) as i64).wrapping_mul(width));
+                // SAFETY: forwarded to the caller.
+                let is_behind = #[inline(always)]
+                |r| unsafe { value_of(r).read_unaligned() } ^ turn >= bound;
+                let next = first_from(row, end, near[j] as usize, is_behind);
+                if next > row {
+                    runs.push(KeyRun {
+                        first: row as u32,
+                        last: next as u32 - 1,
+                        key: key as u64,
+                    })?;
+                    row = next;
+                }
+                key = key.wrapping_add(step_key);
+            }
+        }
+        runs.push(KeyRun {
+            first: row as u32,
+            last: end as u32,
+            key: last as u64,
+        })?;
+        Ok(())
+    }
+
     /// Expects as many rows in a bucket as the last ones had. When the rows come at random
     /// times, their mean is a better guess than the length of the last bucket, and saves a
     /// quarter of the time.
@@ -712,7 +1148,8 @@ impl CutRuns<'_> {
                 }
             }
             // SAFETY: forwarded to the caller.
-            let is_behind = |row| unsafe { value_of(row).read_unaligned() } ^ turn >= bound;
+            let is_behind = #[inline(always)]
+            |row| unsafe { value_of(row).read_unaligned() } ^ turn >= bound;
             let next = first_from(row, end, row + length, is_behind);
             // a bucket may have no rows
             if next > row {
@@ -739,24 +1176,45 @@ impl CutRuns<'_> {
     }
 }
 
-/// The first row from `low` on that lies behind, as `high` and all rows after the first one
-/// do. `near` is a guess: the search takes a few comparisons when it is right, and otherwise
-/// the longer the further away the row is.
+/// Like [`first_from`], scanning the `NEAR_ROWS = 32` window around `near` with 4x `i64x8` SIMD.
+///
+/// # Safety
+/// `ptr` points to at least `high + 1` readable `i64` values.
 #[inline(always)]
-fn first_from(
+unsafe fn first_from_contiguous(
+    ptr: *const i64,
     mut low: usize,
     mut high: usize,
     near: usize,
-    is_behind: impl Fn(usize) -> bool,
+    turn: i64,
+    bound: i64,
 ) -> usize {
+    let is_behind = #[inline(always)]
+    |row: usize| unsafe { ptr.add(row).read_unaligned() } ^ turn >= bound;
     let near = near.min(high);
     if near > low && is_behind(near) && !is_behind(near - 1) {
         return near;
     }
-    // all at once, as nothing tells how far away the row is, or on which side
     let from = near.saturating_sub(NEAR_ROWS / 2).max(low);
     let to = high.min(from + NEAR_ROWS);
-    let before: usize = (from..to).map(|row| !is_behind(row) as usize).sum();
+    let before: usize = if to - from == NEAR_ROWS {
+        let turn_v = StdSimd::<i64, 8>::splat(turn);
+        let bound_v = StdSimd::<i64, 8>::splat(bound);
+        let mut count = 0usize;
+        for chunk in 0..4 {
+            // SAFETY: `from + 32 == to <= high`, and `ptr` holds `high + 1` elements.
+            let x = unsafe {
+                ptr.add(from + chunk * 8)
+                    .cast::<StdSimd<i64, 8>>()
+                    .read_unaligned()
+            };
+            let turned = if turn == 0 { x } else { x ^ turn_v };
+            count += turned.simd_lt(bound_v).to_bitmask().count_ones() as usize;
+        }
+        count
+    } else {
+        (from..to).map(|row| !is_behind(row) as usize).sum()
+    };
     let mut reach = NEAR_ROWS;
     if before == to - from {
         low = to;
@@ -792,6 +1250,141 @@ fn first_from(
         }
     }
     low
+}
+
+/// The first row from `low` on that lies behind, as `high` and all rows after the first one
+/// do. `near` is a guess: the search takes a few comparisons when it is right, and otherwise
+/// the longer the further away the row is.
+#[inline(always)]
+fn first_from(
+    mut low: usize,
+    mut high: usize,
+    near: usize,
+    is_behind: impl Fn(usize) -> bool,
+) -> usize {
+    let near = near.min(high);
+    if near > low && is_behind(near) && !is_behind(near - 1) {
+        return near;
+    }
+    // all at once, as nothing tells how far away the row is, or on which side
+    let from = near.saturating_sub(NEAR_ROWS / 2).max(low);
+    let to = high.min(from + NEAR_ROWS);
+    let mut before = 0usize;
+    for row in from..to {
+        before += !is_behind(row) as usize;
+    }
+    let mut reach = NEAR_ROWS;
+    if before == to - from {
+        low = to;
+        while low < high {
+            let row = high.min(low + reach);
+            if is_behind(row) {
+                high = row;
+                break;
+            }
+            low = row + 1;
+            reach *= 2;
+        }
+    } else if before > 0 || from == low {
+        return from + before;
+    } else {
+        high = from;
+        while low < high {
+            let row = high.saturating_sub(reach).max(low);
+            if !is_behind(row) {
+                low = row + 1;
+                break;
+            }
+            high = row;
+            reach *= 2;
+        }
+    }
+    while low < high {
+        let row = low.midpoint(high);
+        if is_behind(row) {
+            high = row;
+        } else {
+            low = row + 1;
+        }
+    }
+    low
+}
+
+/// Checks with SIMD whether all `rows` raw `i64` values in `column` are in bounds, non-NULL,
+/// and monotonically non-decreasing (`ts[i] <= ts[i + 1]`).
+///
+/// # Safety
+/// As for [`ComputedKey::compute`].
+unsafe fn is_strict_ascending_column(tier: Tier, column: &ColumnDesc, rows: usize) -> bool {
+    if rows == 0 || column.data == 0 {
+        return false;
+    }
+    let max_rows = column.data_size / size_of::<i64>() as u64;
+    let data = column.data as *const i64;
+    if column.index == 0 {
+        let start = column.identity_start as i64;
+        let step = column.identity_step as i64;
+        let Some(last) = step
+            .checked_mul((rows - 1) as i64)
+            .and_then(|delta| start.checked_add(delta))
+        else {
+            return false;
+        };
+        if start < 0 || (start as u64) >= max_rows || last < 0 || (last as u64) >= max_rows {
+            return false;
+        }
+        // SAFETY: `start` is within `0..max_rows`.
+        let first = unsafe { data.add(start as usize).read_unaligned() };
+        if first == nulls::LONG {
+            return false;
+        }
+        if step == 1 {
+            // SAFETY: `start..start + rows` lies within `0..max_rows`.
+            return unsafe { is_ascending_ptr(tier, data.add(start as usize), rows) };
+        }
+        if step == 0 {
+            return true;
+        }
+        let mut buf = [0i64; 256];
+        let mut prev = first;
+        let mut row = 0usize;
+        while row < rows {
+            let count = (rows - row).min(buf.len());
+            for (slot, offset) in buf[..count].iter_mut().zip(0..count) {
+                let physical = (start + step * (row + offset) as i64) as usize;
+                // SAFETY: `start` and `last` are within `0..max_rows`, so every intermediate
+                // linear step lies within `0..max_rows`.
+                *slot = unsafe { data.add(physical).read_unaligned() };
+            }
+            if buf[0] < prev || !is_ascending_i64(tier, &buf[..count]) {
+                return false;
+            }
+            prev = buf[count - 1];
+            row += count;
+        }
+        return true;
+    }
+    if !(column.index as usize).is_multiple_of(align_of::<i32>()) {
+        return false;
+    }
+    // SAFETY: caller guarantees `column.index` has `rows` i32 entries and alignment is checked.
+    let indices = unsafe { slice::from_raw_parts(column.index as *const i32, rows) };
+    let mut buf = [0i64; 256];
+    let mut prev = nulls::LONG + 1;
+    for chunk in indices.chunks(buf.len()) {
+        for (slot, &idx) in buf[..chunk.len()].iter_mut().zip(chunk) {
+            if idx < 0 || (idx as u64) >= max_rows {
+                return false;
+            }
+            // SAFETY: `idx` is within `0..max_rows`.
+            *slot = unsafe { data.add(idx as usize).read_unaligned() };
+        }
+        if buf[0] < prev || !is_ascending_i64(tier, &buf[..chunk.len()]) {
+            return false;
+        }
+        prev = buf[chunk.len() - 1];
+    }
+    true
 }
 
 /// The value of the row `row` in `column`, which has an `i64` for each, or none for a row outside

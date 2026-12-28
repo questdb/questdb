@@ -802,3 +802,119 @@ fn compact_decimal_sums_and_averages_match_wide() {
         }
     }
 }
+
+/// F3: `StoredTotal::is_null_in` compares the high 64-bit word first and only reads lower words
+/// when `high == i64::MIN`, so non-NULL states whose high word equals `i64::MIN` (with non-zero
+/// low bits) must NOT be mistaken for NULL; and dense no-NULL batches match NULL-containing ones
+/// across every SIMD tier.
+#[test]
+fn stored_total_high_word_null_boundary_and_f3_no_null_paths() {
+    use crate::kernel::agg::decimal::StoredTotal;
+    use crate::kernel::agg::State;
+    use crate::kernel::expr::ops::decimal::wide::I256;
+
+    // 1. Direct `StoredTotal::is_null_in` boundary tests on i128 and I256.
+    for &(val, expect_null) in &[
+        (i128::MIN, true),
+        (i128::MIN + 1, false),
+        (i128::MIN + (1i128 << 63), false),
+        (0i128, false),
+        (-1i128, false),
+        (i128::MAX, false),
+    ] {
+        let mut slot = val;
+        // SAFETY: `slot` holds an initialized `i128`.
+        let st = unsafe { State::at(&raw mut slot as *mut u8) };
+        assert_eq!(i128::is_null_in(st), expect_null, "i128={val}");
+    }
+    for &(val, expect_null) in &[
+        (I256::NULL, true),
+        (I256 { hi: i128::MIN, lo: 1 }, false),
+        (I256 { hi: i128::MIN + 1, lo: 0 }, false),
+        (I256 { hi: i128::MIN + 1, lo: u128::MAX }, false),
+        (I256::of(0), false),
+        (I256::of(-1), false),
+    ] {
+        let mut slot = val;
+        // SAFETY: `slot` holds an initialized `I256`.
+        let st = unsafe { State::at(&raw mut slot as *mut u8) };
+        assert_eq!(I256::is_null_in(st), expect_null, "I256={val:?}");
+    }
+
+    // 2. End-to-end F3 no-NULL vs 1-NULL-at-start/middle/end vs all-NULL across DECIMAL64/128/256
+    //    (both Sum and Avg) and compact 64-bit vectors across all SIMD tiers.
+    let rows = 530usize;
+    let non_null_vals: Vec<Option<Paper>> = (0..rows)
+        .map(|i| Some(Paper::of(((i as i128 % 97) - 48) * 100)))
+        .collect();
+    let mut null_start = non_null_vals.clone();
+    null_start[0] = None;
+    let mut null_mid = non_null_vals.clone();
+    null_mid[rows / 2] = None;
+    let mut null_end = non_null_vals.clone();
+    null_end[rows - 1] = None;
+    let all_null = vec![None; rows];
+
+    for (in_ty, out_ty, func) in [
+        (
+            SqlType::decimal(18, 2),
+            SqlType::decimal(38, 2),
+            Function::Sum,
+        ),
+        (
+            SqlType::decimal(18, 2),
+            SqlType::decimal(18, 2),
+            Function::Avg,
+        ),
+        (
+            SqlType::decimal(38, 4),
+            SqlType::decimal(76, 4),
+            Function::Sum,
+        ),
+        (
+            SqlType::decimal(38, 4),
+            SqlType::decimal(38, 4),
+            Function::Avg,
+        ),
+    ] {
+        for batch in [&non_null_vals, &null_start, &null_mid, &null_end, &all_null] {
+            let col = column(in_ty, batch);
+            let group_of: Vec<usize> = (0..rows).map(|r| r % 19).collect();
+            for tier in tiers() {
+                let bench = Bench::new();
+                let agg = create(tier, func, in_ty, out_ty);
+                let mut heap = Heap::new(bench.tas.allocator());
+                let cols = [col.clone()];
+                let args = bench.vectors(&cols);
+                let mut g_batch = Groups::new(&*agg, 19, 0);
+                let bases = g_batch.bases(&group_of);
+                agg.update(&args, Sel::All(rows), g_batch.states(&bases), &mut heap)
+                    .unwrap();
+
+                // Oracle: row-by-row `update_all` with 1-row selection.
+                let mut g_ref = Groups::new(&*agg, 19, 0);
+                for (r, &g) in group_of.iter().enumerate() {
+                    agg.update_all(&args, Sel::Rows(&[r as u32]), g_ref.state(g), &mut heap)
+                        .unwrap();
+                }
+
+                let checks = Checks {
+                    name: format!("f3 {func:?} {in_ty}"),
+                    aggregate: &*agg,
+                    columns: vec![],
+                    result: out_ty,
+                    is_ordered: false,
+                    merges: false,
+                };
+                let all_groups: Vec<usize> = (0..19).collect();
+                let gb = g_batch.bases(&all_groups);
+                let rb = g_ref.bases(&all_groups);
+                assert_eq!(
+                    bench.results(&checks, g_batch.states(&gb), &mut heap),
+                    bench.results(&checks, g_ref.states(&rb), &mut heap),
+                    "tier={tier:?} fn={func:?} ty={in_ty}"
+                );
+            }
+        }
+    }
+}

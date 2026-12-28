@@ -165,6 +165,12 @@ impl Buckets {
     pub fn fixed_width(&self, least: i64, most: i64) -> Option<i64> {
         each_unit!(self, lines => lines.fixed_width(least, most))
     }
+
+    /// Whether flooring `last_raw` stays within the grid's representable range (before `first`
+    /// clamping), so any ascending non-NULL sequence ending at `last_raw` floors monotonically.
+    pub fn is_monotone_end(&self, last_raw: i64) -> bool {
+        each_unit!(self, lines => lines.is_monotone_end(last_raw))
+    }
 }
 
 /// The lines of a grid over timestamps of the precision `U`.
@@ -281,6 +287,33 @@ impl<U: ZoneUnit> Lines<U> {
             ZoneRef::Fixed(offset) => first_lane(shift_within_range(splat(instant), splat(offset))),
             ZoneRef::Rules(zone) => zone.at(ZoneFn::HighWater, instant),
         }
+    }
+
+    /// Whether flooring `last_raw` does not overflow the grid's representable range before
+    /// `first` clamping.
+    fn is_monotone_end(&self, last_raw: i64) -> bool {
+        if last_raw == LONG_NULL {
+            return false;
+        }
+        let local = Self::local(self.zone, last_raw);
+        if local == LONG_NULL {
+            return false;
+        }
+        let floored = match self.steps {
+            Steps::Fixed { grid, .. } => {
+                let v = splat(local);
+                first_lane(floor_with_remainder(v, grid.remainder(v)))
+            }
+            Steps::Months { grid, .. } => first_lane(grid.floor::<U>(splat(local))),
+        };
+        if floored == LONG_NULL {
+            return false;
+        }
+        let utc = match self.zone {
+            ZoneRef::Fixed(offset) => shift_within_range_scalar(floored, -offset),
+            ZoneRef::Rules(zone) => zone.at(ZoneFn::FirstInstant, floored),
+        };
+        utc != LONG_NULL
     }
 
     /// The signed line index of a local time.

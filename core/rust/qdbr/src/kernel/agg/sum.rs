@@ -29,7 +29,7 @@
 //! what is added to it, so a sum of values that are all -0.0 is -0.0 in any split
 //! of its rows.
 
-use crate::kernel::agg::fold::{each_pair, Fold, Row};
+use crate::kernel::agg::fold::{each_pair, fits_i64_simd, is_finite_f64_simd, Fold, Row};
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::limbs::{sum_words, SIGN};
 use crate::kernel::agg::runs::{count, reduce, reduce_present, BLOCK, LANES};
@@ -282,6 +282,27 @@ impl<T: Whole> Fold for SumCounted<T> {
 
     const HAS_RUNS: bool = true;
     const SUMS_INTEGERS: bool = true;
+    const WRAPS_INTEGERS: bool = true;
+    const HAS_NO_NULL_UPDATE: bool = true;
+
+    #[inline(always)]
+    fn has_no_nulls<S: IsaSimd>(simd: S, rows: &[T]) -> bool {
+        T::has_no_nulls(simd, rows)
+    }
+
+    #[inline(always)]
+    fn is_null_row(row: T) -> bool {
+        row.is_null()
+    }
+
+    #[inline(always)]
+    fn add_to_present(self, state: State, value: T) {
+        let held = state.read::<Counted>();
+        state.write(Counted {
+            sum: held.sum.wrapping_add(value.widen()),
+            count: held.count + 1,
+        });
+    }
 
     #[inline(always)]
     fn integer(value: T) -> i64 {
@@ -341,6 +362,24 @@ impl<T: Whole> Fold for SumNarrow<T> {
 
     const HAS_RUNS: bool = true;
     const SUMS_INTEGERS: bool = true;
+    const HAS_NO_NULL_UPDATE: bool = true;
+
+    #[inline(always)]
+    fn has_no_nulls<S: IsaSimd>(simd: S, rows: &[T]) -> bool {
+        T::has_no_nulls(simd, rows)
+    }
+
+    #[inline(always)]
+    fn is_null_row(row: T) -> bool {
+        row.is_null()
+    }
+
+    #[inline(always)]
+    fn add_to_present(self, state: State, value: T) {
+        let held = state.read::<i64>();
+        let start = if held == LONG_NULL { 0 } else { held };
+        state.write(start.wrapping_add(value.widen()));
+    }
 
     #[inline(always)]
     fn integer(value: T) -> i64 {
@@ -457,6 +496,28 @@ macro_rules! sum_float {
             type Out = $ty;
 
             const HAS_RUNS: bool = true;
+            const SUMS_FLOATS: bool = size_of::<$ty>() == size_of::<f64>();
+
+            #[inline(always)]
+            fn float_value(row: $ty) -> f64 {
+                row as f64
+            }
+
+            #[inline(always)]
+            fn of_float_sum(self, sum: f64, _count: i64) -> $ty {
+                sum as $ty
+            }
+
+            #[inline(always)]
+            fn fits_tally<S: IsaSimd>(_simd: S, rows: &[$ty]) -> bool {
+                if size_of::<$ty>() != size_of::<f64>() {
+                    return false;
+                }
+                // SAFETY: `size_of::<$ty>() == size_of::<f64>()` only for `f64`.
+                let floats =
+                    unsafe { std::slice::from_raw_parts(rows.as_ptr() as *const f64, rows.len()) };
+                is_finite_f64_simd(floats)
+            }
 
             fn empty(self) -> $ty {
                 Self::NONE
@@ -559,6 +620,22 @@ impl<T: Whole> Fold for AvgNarrow<T> {
     const HAS_RUNS: bool = true;
     const IS_LIGHT: bool = true;
     const SUMS_INTEGERS: bool = true;
+    const HAS_NO_NULL_UPDATE: bool = true;
+
+    #[inline(always)]
+    fn has_no_nulls<S: IsaSimd>(simd: S, rows: &[T]) -> bool {
+        T::has_no_nulls(simd, rows)
+    }
+
+    #[inline(always)]
+    fn is_null_row(row: T) -> bool {
+        row.is_null()
+    }
+
+    #[inline(always)]
+    fn add_to_present(self, state: State, value: T) {
+        self.0.add_to_present(state, value);
+    }
 
     #[inline(always)]
     fn integer(value: T) -> i64 {
@@ -637,6 +714,34 @@ impl<T: Averaged> Fold for AvgWhole<T> {
 
     const HAS_RUNS: bool = true;
     const SUMS_INTEGERS: bool = true;
+    const HAS_NO_NULL_UPDATE: bool = true;
+
+    #[inline(always)]
+    fn has_no_nulls<S: IsaSimd>(simd: S, rows: &[T]) -> bool {
+        T::has_no_nulls(simd, rows)
+    }
+
+    #[inline(always)]
+    fn is_null_row(row: T) -> bool {
+        row.is_null()
+    }
+
+    #[inline(always)]
+    fn add_to_present(self, state: State, value: T) {
+        state.write(state.read::<Mean>().plus(value.widen() as f64, 1));
+    }
+
+    #[inline(always)]
+    fn fits_tally<S: IsaSimd>(simd: S, rows: &[T]) -> bool {
+        if size_of::<T>() <= 4 {
+            T::has_no_nulls(simd, rows)
+        } else {
+            // SAFETY: `Averaged` is implemented only for `i32` and `i64`.
+            let longs =
+                unsafe { std::slice::from_raw_parts(rows.as_ptr() as *const i64, rows.len()) };
+            fits_i64_simd(longs)
+        }
+    }
 
     #[inline(always)]
     fn integer(value: T) -> i64 {
@@ -686,6 +791,22 @@ impl Fold for AvgDouble {
     type Out = f64;
 
     const HAS_RUNS: bool = true;
+    const SUMS_FLOATS: bool = true;
+
+    #[inline(always)]
+    fn float_value(row: f64) -> f64 {
+        row
+    }
+
+    #[inline(always)]
+    fn of_float_sum(self, sum: f64, count: i64) -> Mean {
+        Mean { sum, count }
+    }
+
+    #[inline(always)]
+    fn fits_tally<S: IsaSimd>(_simd: S, rows: &[f64]) -> bool {
+        is_finite_f64_simd(rows)
+    }
 
     fn empty(self) -> Mean {
         Mean::EMPTY

@@ -42,7 +42,10 @@ use crate::kernel::boundary::assert_layout;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::ops::kernels::{boolean, gather as simd_gather, splat, Lane, LANES, V};
-use crate::kernel::expr::ops::pattern::search::{Needle as SearchNeedle, SearchEncoding};
+use crate::kernel::expr::ops::pattern::search::{
+    bitmask_64, has_any_64, Needle as SearchNeedle, SearchEncoding,
+};
+use crate::kernel::expr::ops::regex::scan::ByteSet as RegexByteSet;
 use crate::kernel::expr::ops::sets::{TextSet, MAX_FEW};
 use crate::kernel::expr::ops::settle;
 use crate::kernel::expr::ops::text::utf::count_chars;
@@ -53,12 +56,14 @@ use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
 use crate::kernel::expr::view::{padded, Encoding, Utf16, Utf8, View, ASCII_FLAG, NULL_HEAD};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use alloc_checked::claim::Claim;
+use regex_automata::util::prefilter::Prefilter as MultiPrefilter;
+use regex_automata::Span as RegexSpan;
 use std::array;
 use std::cell::Cell;
 use std::mem::{align_of, size_of};
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
-use std::simd::{Mask, Select};
+use std::simd::{simd_swizzle, Mask, Select};
 use std::slice;
 
 /// The layouts of `ColumnView`.
@@ -647,6 +652,50 @@ pub unsafe fn load_pattern_matches_cached<E: Encoding, const CHECKED: bool>(
     Ok(())
 }
 
+/// Evaluates a suffix pattern (`LIKE '%suffix'`) directly over a `VARCHAR` column with an
+/// inline 8-byte tail compare per row, falling back to [`load_pattern_matches_cached`] for
+/// other layouts.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn load_suffix_matches_cached<const CHECKED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    head: PatternHead,
+    needle: &SearchNeedle<Utf8>,
+    f: impl TextPred<u8>,
+    is_valid: impl Fn(&[u8]) -> bool + Copy,
+    cache: Option<&mut DictBitCache>,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if desc.layout == layout::ABSENT {
+        out.set_scalar(0u8)?;
+        // SAFETY: forwarded to the caller.
+        return unsafe { fail_column_errors(desc, column, cx) };
+    }
+    if desc.ty != Utf8::TYPE.code() {
+        return Err(another_type(desc, column, Utf8::TYPE));
+    }
+    if desc.layout == layout::VARCHAR && !needle.is_empty() {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            match_varchar_suffix::<CHECKED>(desc, column, cx, head, needle, is_valid, out)?;
+            if desc.error_count > 0 {
+                fail_errors(desc, column, cx)?;
+            }
+        }
+        return Ok(());
+    }
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        load_pattern_matches_cached::<Utf8, CHECKED>(
+            desc, column, cx, head, f, is_valid, cache, out,
+        )
+    }
+}
+
 /// Evaluates a substring-prefiltered pattern directly against column `desc` using a single
 /// contiguous SIMD scan per chunk over native `VARCHAR`, `STRING`, and contiguous `VARCHAR_SLICE`
 /// data buffers.
@@ -702,28 +751,72 @@ pub unsafe fn load_substring_matches_cached<
     cache: Option<&mut DictBitCache>,
     out: &mut Vector,
 ) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        load_substring_matches_counted::<E, CHECKED, EXACT_CONTAINS>(
+            desc, column, cx, head, needle, f, is_valid, cache, out,
+        )
+    }?;
+    Ok(())
+}
+
+/// As [`load_substring_matches_cached`], returning the number of candidate rows that matched the
+/// prefilter needle (or `None` when the buffer scan did not run). Used by adaptive literal
+/// selection for multi-literal patterns such as `'%a%b%'`.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn load_substring_matches_counted<
+    E: SearchEncoding,
+    const CHECKED: bool,
+    const EXACT_CONTAINS: bool,
+>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    head: PatternHead,
+    needle: &SearchNeedle<E>,
+    f: impl TextPred<E::Unit>,
+    is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
+    cache: Option<&mut DictBitCache>,
+    out: &mut Vector,
+) -> KernelResult<Option<usize>> {
     if desc.layout == layout::ABSENT {
         out.set_scalar(0u8)?;
         // SAFETY: forwarded to the caller.
-        return unsafe { fail_column_errors(desc, column, cx) };
+        unsafe { fail_column_errors(desc, column, cx) }?;
+        return Ok(None);
     }
     if desc.ty != E::TYPE.code() {
         return Err(another_type(desc, column, E::TYPE));
     }
-    let Sel::All(rows) = cx.sel else {
+    // Use the fast buffer scan on `Sel::All`, and also on `Sel::Rows` when at least half of the
+    // batch survives an earlier conjunct (avoids slow per-row scanning at high selectivity).
+    let is_dense_sel = match cx.sel {
+        Sel::All(_) => true,
+        Sel::Rows(sel_rows) => {
+            E::TYPE.tag() == tag::VARCHAR
+                && desc.layout == layout::VARCHAR
+                && cx.rows >= 64
+                && sel_rows.len().saturating_mul(2) >= cx.rows
+        }
+    };
+    if !is_dense_sel {
         // SAFETY: forwarded to the caller.
-        return unsafe {
+        unsafe {
             load_pattern_matches_cached::<E, CHECKED>(
                 desc, column, cx, head, f, is_valid, cache, out,
-            )
-        };
-    };
-    if rows == 0 {
+            )?;
+        }
+        return Ok(None);
+    }
+    if cx.rows == 0 {
         out.dense::<u8>(0)?;
-        return Ok(());
+        return Ok(None);
     }
     // SAFETY: forwarded to the caller.
-    let handled = unsafe {
+    let outcome = unsafe {
         match (E::TYPE.tag(), desc.layout) {
             (tag::VARCHAR, layout::VARCHAR) => {
                 let Some(utf8_needle) = E::as_utf8(needle) else {
@@ -744,7 +837,7 @@ pub unsafe fn load_substring_matches_cached<
                 let Some(utf16_needle) = E::as_utf16(needle) else {
                     return Err(another_layout(desc, column, E::TYPE));
                 };
-                match_string_buffer::<E, CHECKED, EXACT_CONTAINS>(
+                if match_string_buffer::<E, CHECKED, EXACT_CONTAINS>(
                     desc,
                     column,
                     cx,
@@ -753,13 +846,17 @@ pub unsafe fn load_substring_matches_cached<
                     f,
                     is_valid,
                     out,
-                )?
+                )? {
+                    BufferOutcome::Handled(None)
+                } else {
+                    BufferOutcome::Unhandled
+                }
             }
             (tag::VARCHAR, layout::VARCHAR_SLICE) if desc.data != 0 && desc.data_size > 0 => {
                 let Some(utf8_needle) = E::as_utf8(needle) else {
                     return Err(another_layout(desc, column, E::TYPE));
                 };
-                match_slice_buffer::<E, CHECKED, EXACT_CONTAINS>(
+                if match_slice_buffer::<E, CHECKED, EXACT_CONTAINS>(
                     desc,
                     column,
                     cx,
@@ -768,34 +865,128 @@ pub unsafe fn load_substring_matches_cached<
                     f,
                     is_valid,
                     out,
-                )?
+                )? {
+                    BufferOutcome::Handled(None)
+                } else {
+                    BufferOutcome::Unhandled
+                }
             }
-            _ => false,
+            _ => BufferOutcome::Unhandled,
         }
     };
-    if !handled {
+    let BufferOutcome::Handled(candidate_count) = outcome else {
         // SAFETY: forwarded to the caller.
-        return unsafe {
+        unsafe {
             load_pattern_matches_cached::<E, CHECKED>(
                 desc, column, cx, head, f, is_valid, cache, out,
-            )
-        };
-    }
+            )?;
+        }
+        return Ok(None);
+    };
     if desc.error_count > 0 {
         // SAFETY: forwarded to the caller.
         unsafe { fail_errors(desc, column, cx)? };
     }
-    Ok(())
+    Ok(candidate_count)
+}
+
+/// Evaluates an OR-chain of `LIKE '%lit%'` predicates on one `VARCHAR` column using a single
+/// Teddy multi-needle prefilter pass over contiguous buffers, verifying exact needle matches only
+/// on candidate rows.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn load_multi_contains_matches_cached(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    prefilter: &MultiPrefilter,
+    min_len: usize,
+    needles: &[SearchNeedle<Utf8>],
+    cache: Option<&mut DictBitCache>,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    if desc.layout == layout::ABSENT {
+        out.set_scalar(0u8)?;
+        // SAFETY: forwarded to the caller.
+        return unsafe { fail_column_errors(desc, column, cx) };
+    }
+    if desc.ty != Utf8::TYPE.code() {
+        return Err(another_type(desc, column, Utf8::TYPE));
+    }
+    let is_dense_sel = match cx.sel {
+        Sel::All(_) => true,
+        Sel::Rows(sel_rows) => cx.rows >= 64 && sel_rows.len().saturating_mul(2) >= cx.rows,
+    };
+    if desc.layout == layout::VARCHAR && is_dense_sel {
+        if cx.rows == 0 {
+            out.dense::<u8>(0)?;
+            return Ok(());
+        }
+        // SAFETY: forwarded to the caller.
+        if unsafe {
+            match_varchar_multi_buffer(desc, column, cx, prefilter, min_len, needles, out)?
+        } {
+            if desc.error_count > 0 {
+                // SAFETY: forwarded to the caller.
+                unsafe { fail_errors(desc, column, cx)? };
+            }
+            return Ok(());
+        }
+    }
+    #[derive(Copy, Clone)]
+    struct MultiPred<'a>(&'a MultiPrefilter, &'a [SearchNeedle<Utf8>]);
+    impl TextPred<u8> for MultiPred<'_> {
+        #[inline(always)]
+        fn test<S: Simd>(self, simd: S, text: &[u8], _: bool) -> bool {
+            if self
+                .0
+                .find(text, RegexSpan { start: 0, end: text.len() })
+                .is_none()
+            {
+                return false;
+            }
+            self.1.iter().any(|n| n.find_with(simd, text, 0).is_some())
+        }
+    }
+    let head = PatternHead::new(min_len, usize::MAX, 0, false, 0, 0);
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        load_pattern_matches_cached::<Utf8, false>(
+            desc,
+            column,
+            cx,
+            head,
+            MultiPred(prefilter, needles),
+            |_| true,
+            cache,
+            out,
+        )
+    }
+}
+
+/// Batch-buffer prefilter strategy for regular expression predicates.
+pub enum RegexPrefilter<'a, E: SearchEncoding> {
+    /// Single required literal substring (`Needle<E>`).
+    Single(&'a SearchNeedle<E>),
+    /// Multi-needle Teddy prefilter for top-level alternations (`a|b|c`) over UTF-8.
+    Multi {
+        prefilter: &'a MultiPrefilter,
+        min_len: usize,
+        is_exact: bool,
+    },
+    /// Required consecutive character-class run (e.g. `[0-9]{6}`) over UTF-8.
+    ClassRun {
+        set: &'a RegexByteSet,
+        min_run: usize,
+    },
 }
 
 /// Evaluates a regex predicate directly against column `desc`, optionally pre-filtering batches
 /// with a single contiguous SIMD scan for `required` over `VARCHAR`, `STRING`, and contiguous
 /// `VARCHAR_SLICE` data buffers, and caching evaluated dictionary codes per `dict_id` in `cache`
 /// for [`layout::DICT`] columns.
-///
-/// `verify(row, units, is_ascii)` runs in strict ascending row order on candidate rows and
-/// returns `Ok(Some(is_match))`, `Ok(None)` when the row exceeded `MAX_STEPS` (the caller records
-/// `on_out_of_steps`), or `Err(cut)` to suspend the batch.
 ///
 /// # Safety
 /// As for [`load`].
@@ -805,6 +996,37 @@ pub unsafe fn load_regex_matches_cached<E: SearchEncoding, const NEGATED: bool>(
     column: u32,
     cx: &mut Cx,
     required: Option<&SearchNeedle<E>>,
+    cache: Option<&mut DictRegexCache>,
+    out: &mut Vector,
+    verify: impl FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
+    on_out_of_steps: impl Fn() -> crate::kernel::expr::errors::RowError,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        load_regex_matches_prefiltered::<E, NEGATED>(
+            desc,
+            column,
+            cx,
+            required.map(RegexPrefilter::Single),
+            cache,
+            out,
+            verify,
+            on_out_of_steps,
+        )
+    }
+}
+
+/// As [`load_regex_matches_cached`], accepting a generalized [`RegexPrefilter`] (single literal,
+/// multi-needle Teddy alternation, or character-class run).
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn load_regex_matches_prefiltered<E: SearchEncoding, const NEGATED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &mut Cx,
+    prefilter: Option<RegexPrefilter<'_, E>>,
     cache: Option<&mut DictRegexCache>,
     out: &mut Vector,
     mut verify: impl FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
@@ -820,6 +1042,10 @@ pub unsafe fn load_regex_matches_cached<E: SearchEncoding, const NEGATED: bool>(
     if desc.ty != E::TYPE.code() {
         return Err(another_type(desc, column, E::TYPE));
     }
+    let single = match prefilter {
+        Some(RegexPrefilter::Single(needle)) => Some(needle),
+        _ => None,
+    };
     // SAFETY: forwarded to the caller.
     unsafe {
         match (E::TYPE.tag(), desc.layout) {
@@ -834,7 +1060,7 @@ pub unsafe fn load_regex_matches_cached<E: SearchEncoding, const NEGATED: bool>(
                     entries,
                     &mapping,
                     cx,
-                    required,
+                    prefilter,
                     out,
                     miss_val,
                     hit_val,
@@ -853,7 +1079,7 @@ pub unsafe fn load_regex_matches_cached<E: SearchEncoding, const NEGATED: bool>(
                     entries,
                     &mapping,
                     cx,
-                    required,
+                    single,
                     out,
                     miss_val,
                     hit_val,
@@ -871,7 +1097,7 @@ pub unsafe fn load_regex_matches_cached<E: SearchEncoding, const NEGATED: bool>(
                     column,
                     &dict,
                     cx,
-                    required,
+                    single,
                     cache,
                     out,
                     miss_val,
@@ -891,7 +1117,7 @@ pub unsafe fn load_regex_matches_cached<E: SearchEncoding, const NEGATED: bool>(
                     entries,
                     &mapping,
                     cx,
-                    required,
+                    single,
                     out,
                     miss_val,
                     hit_val,
@@ -2856,6 +3082,204 @@ unsafe fn match_varchar_pattern<const PREFIX_MODE: u8, const CHECKED: bool>(
     run_pattern(desc, column, entries, cx, &mapping, out, step)
 }
 
+struct VarcharSuffixStep<'a, Valid, const CHECKED: bool> {
+    entries: VarcharEntries,
+    min_len: V<u32>,
+    max_len: V<u32>,
+    tail_val: u64,
+    tail_fold: u64,
+    tail_mask: u64,
+    tail_val_hi: V<u64>,
+    tail_fold_hi: V<u64>,
+    tail_mask_hi: V<u64>,
+    tail_bytes: usize,
+    is_short: bool,
+    needle: &'a SearchNeedle<Utf8>,
+    is_valid: Valid,
+}
+
+impl<Valid: Fn(&[u8]) -> bool + Copy, const CHECKED: bool> PatternStep
+    for VarcharSuffixStep<'_, Valid, CHECKED>
+{
+    #[inline(always)]
+    fn matches<S: Simd>(&self, simd: S, rows: &[usize; LANES]) -> Option<Mask<i8, LANES>> {
+        let entries = self.entries;
+        let readable = entries.data.readable();
+        let mut raw = [[0u64; 2]; LANES];
+        for (entry, &row) in raw.iter_mut().zip(rows) {
+            // SAFETY: `mapping` guarantees `row` lies in `entries`.
+            *entry = unsafe { read_at::<[u64; 2]>(entries.aux, row * VarcharEntries::SIZE) };
+        }
+        let (a, b) = raw.as_flattened().split_at(LANES);
+        let (low_v, high_v) = V::from_slice(a).deinterleave(V::from_slice(b));
+        let first = low_v.cast::<u32>();
+        let is_null = (first & splat(VARCHAR_NULL as u32)).simd_ne(splat(0));
+        let is_inlined = (first & splat(VARCHAR_INLINED as u32)).simd_ne(splat(0));
+        let raw_len = first >> splat(4);
+        let len = is_inlined.select(raw_len & splat(0xF), raw_len);
+        let found = !is_null & len.simd_ge(self.min_len) & len.simd_le(self.max_len);
+        let mut bits = found.to_bitmask();
+        if bits == 0 {
+            return Some(Mask::splat(false));
+        }
+        // Branchless SIMD fast path when all lanes in this vector are valid OOL rows with end >= 8.
+        if !is_inlined.any() && found.all() && entries.data.address != 0 {
+            let offs = high_v >> splat(16u64);
+            let sizes = len.cast::<u64>();
+            let ends = offs + sizes;
+            let all_safe =
+                ends.simd_ge(offs) & ends.simd_le(splat(readable)) & ends.simd_ge(splat(8u64));
+            if all_safe.all() {
+                let end_arr = ends.to_array();
+                let mut words = [0u64; LANES];
+                for lane in 0..LANES {
+                    // SAFETY: `all_safe.all()` guarantees `8 <= end <= readable` and `address != 0`.
+                    words[lane] = unsafe {
+                        read_at::<u64>(entries.data.address, (end_arr[lane] - 8) as usize)
+                    };
+                }
+                let tail_ok = ((V::from_array(words) | self.tail_fold_hi) & self.tail_mask_hi)
+                    .simd_eq(self.tail_val_hi);
+                let is_all_ascii = !CHECKED
+                    || (first & splat(VARCHAR_ASCII as u32))
+                        .simd_ne(splat(0))
+                        .all();
+                if self.is_short && is_all_ascii {
+                    return Some(tail_ok.cast::<i8>());
+                }
+                if !tail_ok.any() {
+                    return Some(Mask::splat(false));
+                }
+                let needle_len = self.needle.len();
+                let mut cand = tail_ok.to_bitmask();
+                let mut result_bits = 0u64;
+                while cand != 0 {
+                    let lane = cand.trailing_zeros() as usize;
+                    cand &= cand - 1;
+                    let [low, high] = raw[lane];
+                    let is_ascii = low & VARCHAR_ASCII != 0;
+                    if self.is_short && (!CHECKED || is_ascii) {
+                        result_bits |= 1u64 << lane;
+                        continue;
+                    }
+                    let size = ((low >> 4) as usize) & VARCHAR_MAX_SIZE;
+                    let off = high >> 16;
+                    let addr = entries.data.address + off;
+                    // SAFETY: `all_safe.all()` verified `off + size <= readable`.
+                    let text = unsafe { slice::from_raw_parts(addr as *const u8, size) };
+                    if (self.is_short || self.needle.is_at(simd, text, size - needle_len))
+                        && (!CHECKED || is_ascii || (self.is_valid)(text))
+                    {
+                        result_bits |= 1u64 << lane;
+                    }
+                }
+                return Some(Mask::from_bitmask(result_bits));
+            }
+        }
+        let tail_bytes = self.tail_bytes;
+        let needle_len = self.needle.len();
+        let mut result_bits = 0u64;
+        while bits != 0 {
+            let lane = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let [low, high] = raw[lane];
+            let is_ascii = low & VARCHAR_ASCII != 0;
+            if low & VARCHAR_INLINED != 0 {
+                let size = ((low >> 4) & 0xF) as usize;
+                let shift = (1 + size - tail_bytes) * 8;
+                let word = (((low as u128) | ((high as u128) << 64)) >> shift) as u64;
+                if ((word | self.tail_fold) & self.tail_mask) != self.tail_val {
+                    continue;
+                }
+                let is_ok = if self.is_short && (!CHECKED || is_ascii) {
+                    true
+                } else {
+                    let mut buf = [0u8; 16];
+                    buf[..8].copy_from_slice(&low.to_le_bytes());
+                    buf[8..].copy_from_slice(&high.to_le_bytes());
+                    let text = &buf[1..1 + size];
+                    (self.is_short || self.needle.is_at(simd, text, size - needle_len))
+                        && (!CHECKED || is_ascii || (self.is_valid)(text))
+                };
+                if is_ok {
+                    result_bits |= 1u64 << lane;
+                }
+            } else {
+                let size = ((low >> 4) as usize) & VARCHAR_MAX_SIZE;
+                let off = high >> 16;
+                let end = off.checked_add(size as u64).filter(|&e| e <= readable)?;
+                if entries.data.address == 0 {
+                    return None;
+                }
+                let word = if end >= 8 {
+                    // SAFETY: `end <= readable` and `end >= 8`, so `[end - 8..end]` lies in `data`.
+                    let raw_word =
+                        unsafe { read_at::<u64>(entries.data.address, (end - 8) as usize) };
+                    raw_word >> ((8 - tail_bytes) * 8)
+                } else {
+                    let start_addr = entries.data.address + end - tail_bytes as u64;
+                    // SAFETY: `end >= size >= tail_bytes` and `end <= readable`.
+                    let tail_slice =
+                        unsafe { slice::from_raw_parts(start_addr as *const u8, tail_bytes) };
+                    first_word(tail_slice)
+                };
+                if ((word | self.tail_fold) & self.tail_mask) != self.tail_val {
+                    continue;
+                }
+                let is_ok = if self.is_short && (!CHECKED || is_ascii) {
+                    true
+                } else {
+                    let addr = entries.data.address + off;
+                    // SAFETY: `off + size == end <= readable`.
+                    let text = unsafe { slice::from_raw_parts(addr as *const u8, size) };
+                    (self.is_short || self.needle.is_at(simd, text, size - needle_len))
+                        && (!CHECKED || is_ascii || (self.is_valid)(text))
+                };
+                if is_ok {
+                    result_bits |= 1u64 << lane;
+                }
+            }
+        }
+        Some(Mask::from_bitmask(result_bits))
+    }
+}
+
+/// Evaluates a suffix pattern (`LIKE '%suffix'`) directly over `VarcharEntries` with inline 8-byte
+/// tail checks.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn match_varchar_suffix<const CHECKED: bool>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    head: PatternHead,
+    needle: &SearchNeedle<Utf8>,
+    is_valid: impl Fn(&[u8]) -> bool + Copy,
+    out: &mut Vector,
+) -> KernelResult<()> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
+    let (tail_val, tail_fold, tail_mask, tail_bytes) = needle.suffix_tail();
+    let shift = (8 - tail_bytes) * 8;
+    let step = VarcharSuffixStep::<_, CHECKED> {
+        entries,
+        min_len: splat(head.min_len.max(needle.len() as u32)),
+        max_len: splat(head.max_len),
+        tail_val,
+        tail_fold,
+        tail_mask,
+        tail_val_hi: splat(tail_val << shift),
+        tail_fold_hi: splat(tail_fold << shift),
+        tail_mask_hi: splat(tail_mask << shift),
+        tail_bytes,
+        is_short: needle.len() <= 8,
+        needle,
+        is_valid,
+    };
+    run_pattern(desc, column, entries, cx, &mapping, out, step)
+}
+
 struct SlicePatternStep<C, const CHECKED: bool> {
     entries: SliceEntries,
     min_len: V<u32>,
@@ -3032,6 +3456,7 @@ unsafe fn match_string_pattern<const CHECKED: bool>(
 /// Chunk size (in rows) for contiguous batch-buffer substring scanning so stack arrays stay in L1.
 const BUFFER_CHUNK: usize = 1024;
 const CANDIDATE_WORDS: usize = BUFFER_CHUNK / 64;
+const OFFS_LEN: usize = BUFFER_CHUNK + 16;
 
 enum BufferChunkStatus {
     /// All rows in the chunk were handled (either resolved directly or recorded in `candidates`).
@@ -3040,6 +3465,253 @@ enum BufferChunkStatus {
     Fallback,
     /// Physical row `usize` had a malformed out-of-bounds entry.
     Malformed(usize),
+}
+
+enum ContiguousVarchar {
+    /// All out-of-line entries form one contiguous slice starting at `base` of length `total`
+    /// bytes, with `offs[i]..offs[i+1]` giving row `i`'s byte range (empty for NULL/inlined rows).
+    Contiguous {
+        base: u64,
+        total: usize,
+        has_inlined: bool,
+        is_all_ascii: bool,
+    },
+    /// Entries had gaps, out-of-order writes, or span > `u32::MAX`.
+    NonContiguous,
+    /// Physical row `usize` had a malformed out-of-bounds entry.
+    Malformed(usize),
+}
+
+/// Extracts relative `u32` offsets for `0 < n <= BUFFER_CHUNK` native `VARCHAR` entries using
+/// 8-entry SIMD deinterleave (`Simd<u64, 8>`) and single-vector contiguity verification
+/// (`end[i-1] == off[i]`).
+///
+/// # Safety
+/// `0 < n && n <= BUFFER_CHUNK`, and `start + n` lies within `entries.aux`.
+#[inline(always)]
+unsafe fn extract_contiguous_varchar_offsets(
+    entries: VarcharEntries,
+    start: usize,
+    n: usize,
+    min_len: usize,
+    max_len: usize,
+    offs: &mut [u32; OFFS_LEN],
+) -> ContiguousVarchar {
+    type V8 = std::simd::Simd<u64, 8>;
+    type U32x8 = std::simd::Simd<u32, 8>;
+
+    debug_assert!(n > 0 && n <= BUFFER_CHUNK);
+    if n == 0 || n > BUFFER_CHUNK {
+        return ContiguousVarchar::NonContiguous;
+    }
+
+    let readable = entries.data.readable();
+    let aux_base = entries.aux + (start * VarcharEntries::SIZE) as u64;
+    // SAFETY: `0 < n` and `start + n` lies within `entries.aux`.
+    let first_entry = unsafe { read_at::<[u64; 2]>(aux_base, 0) };
+    let mut has_ool = (first_entry[0] & 5) == 0 && ((first_entry[0] as u32) >> 4) > 0;
+    let mut base = if has_ool { first_entry[1] >> 16 } else { 0 };
+    let mut end_prev = 0u32;
+    let mut has_inlined = false;
+    let mut bad = Mask::<i32, 8>::splat(false);
+    let mut non_ascii = Mask::<i32, 8>::splat(false);
+    let min_v = U32x8::splat(min_len.min(u32::MAX as usize) as u32);
+    let max_v = U32x8::splat(max_len.min(u32::MAX as usize) as u32);
+    let ascii_bit = U32x8::splat(VARCHAR_ASCII as u32);
+
+    let full_chunks = n / 8;
+    let mut scanned_end = full_chunks * 8;
+    for c in 0..full_chunks {
+        // SAFETY: `(c + 1) * 8 <= n`, so 16 `u64` words lie within `entries.aux`.
+        let raw = unsafe { read_at::<[u64; 16]>(aux_base, c * 8 * VarcharEntries::SIZE) };
+        let (lo, hi) = V8::from_slice(&raw[..8]).deinterleave(V8::from_slice(&raw[8..]));
+        let w = lo.cast::<u32>();
+        let null_or_inl = (w & U32x8::splat(5)).simd_ne(U32x8::splat(0));
+        if !null_or_inl.any() && has_ool {
+            let raw_off = hi >> V8::splat(16);
+            let diff = raw_off - V8::splat(base);
+            let overflow = (diff >> V8::splat(32)).simd_ne(V8::splat(0)).cast::<i32>();
+            let off = diff.cast::<u32>();
+            let size = w >> U32x8::splat(4);
+            let end = off + size;
+            let wrap = end.simd_lt(off);
+            let before = simd_swizzle!(end, U32x8::splat(end_prev), [8, 0, 1, 2, 3, 4, 5, 6]);
+            bad |= before.simd_ne(off) | overflow | wrap;
+            let is_oob = entries.data.address == 0
+                || base.checked_add(end[7] as u64).is_none_or(|e| e > readable);
+            if bad.any() || is_oob {
+                bad = Mask::splat(true);
+                scanned_end = (c + 1) * 8;
+                break;
+            }
+            non_ascii |= (w & ascii_bit).simd_eq(U32x8::splat(0));
+            off.copy_to_slice(&mut offs[c * 8..c * 8 + 8]);
+            end_prev = end[7];
+        } else if null_or_inl.all() {
+            U32x8::splat(end_prev).copy_to_slice(&mut offs[c * 8..c * 8 + 8]);
+            let is_inl = (w & U32x8::splat(5)).simd_eq(U32x8::splat(1));
+            let sz = (w >> U32x8::splat(4)) & U32x8::splat(15);
+            if (is_inl & sz.simd_ge(min_v) & sz.simd_le(max_v)).any() {
+                has_inlined = true;
+            }
+            non_ascii |= is_inl & (w & ascii_bit).simd_eq(U32x8::splat(0));
+        } else {
+            // Mixed OOL + NULL/inlined in this 8-entry block.
+            for j in 0..8 {
+                let idx = c * 8 + j;
+                // SAFETY: `idx < n`.
+                let [low, high] =
+                    unsafe { read_at::<[u64; 2]>(aux_base, idx * VarcharEntries::SIZE) };
+                if low & 5 != 0 {
+                    offs[idx] = end_prev;
+                    if low & 5 == 1 {
+                        if low & VARCHAR_ASCII == 0 {
+                            non_ascii = Mask::splat(true);
+                        }
+                        let size = ((low >> 4) & 0xF) as usize;
+                        if size >= min_len && size <= max_len {
+                            has_inlined = true;
+                        }
+                    }
+                } else {
+                    if low & VARCHAR_ASCII == 0 {
+                        non_ascii = Mask::splat(true);
+                    }
+                    let size = (low as u32) >> 4;
+                    if size == 0 {
+                        offs[idx] = end_prev;
+                        continue;
+                    }
+                    let raw_off = high >> 16;
+                    if entries.data.address == 0
+                        || raw_off
+                            .checked_add(size as u64)
+                            .is_none_or(|e| e > readable)
+                    {
+                        return ContiguousVarchar::Malformed(start + idx);
+                    }
+                    if !has_ool {
+                        base = raw_off;
+                        has_ool = true;
+                    } else if raw_off != base.wrapping_add(end_prev as u64) {
+                        return ContiguousVarchar::NonContiguous;
+                    }
+                    let Some(next_end) = end_prev.checked_add(size) else {
+                        return ContiguousVarchar::NonContiguous;
+                    };
+                    offs[idx] = end_prev;
+                    end_prev = next_end;
+                }
+            }
+        }
+    }
+    if bad.any() {
+        // Report the earliest malformed row (if any) in `0..scanned_end`, matching
+        // `VarcharEntries::text` (zero-size OOL rows are valid regardless of offset).
+        for i in 0..scanned_end {
+            // SAFETY: `i < scanned_end <= n`.
+            let [low, high] = unsafe { read_at::<[u64; 2]>(aux_base, i * VarcharEntries::SIZE) };
+            if low & 5 == 0 {
+                let size = (low >> 4) & (VARCHAR_MAX_SIZE as u64);
+                if size == 0 {
+                    continue;
+                }
+                let off = high >> 16;
+                if entries.data.address == 0 || off.checked_add(size).is_none_or(|e| e > readable) {
+                    return ContiguousVarchar::Malformed(start + i);
+                }
+            }
+        }
+        return ContiguousVarchar::NonContiguous;
+    }
+    let mut is_all_ascii = !non_ascii.any();
+    for (i, slot) in offs.iter_mut().enumerate().take(n).skip(full_chunks * 8) {
+        // SAFETY: `i < n`.
+        let [low, high] = unsafe { read_at::<[u64; 2]>(aux_base, i * VarcharEntries::SIZE) };
+        if low & 5 != 0 {
+            *slot = end_prev;
+            if low & 5 == 1 {
+                is_all_ascii &= low & VARCHAR_ASCII != 0;
+                let size = ((low >> 4) & 0xF) as usize;
+                if size >= min_len && size <= max_len {
+                    has_inlined = true;
+                }
+            }
+        } else {
+            is_all_ascii &= low & VARCHAR_ASCII != 0;
+            let size = (low as u32) >> 4;
+            if size == 0 {
+                *slot = end_prev;
+                continue;
+            }
+            let raw_off = high >> 16;
+            if entries.data.address == 0
+                || raw_off
+                    .checked_add(size as u64)
+                    .is_none_or(|e| e > readable)
+            {
+                return ContiguousVarchar::Malformed(start + i);
+            }
+            if !has_ool {
+                base = raw_off;
+                has_ool = true;
+            } else if raw_off != base.wrapping_add(end_prev as u64) {
+                return ContiguousVarchar::NonContiguous;
+            }
+            let Some(next_end) = end_prev.checked_add(size) else {
+                return ContiguousVarchar::NonContiguous;
+            };
+            *slot = end_prev;
+            end_prev = next_end;
+        }
+    }
+    let total = end_prev as usize;
+    if total > 0
+        && (entries.data.address == 0
+            || base.checked_add(total as u64).is_none_or(|e| e > readable))
+    {
+        for i in 0..n {
+            // SAFETY: `i < n`.
+            let [low, high] = unsafe { read_at::<[u64; 2]>(aux_base, i * VarcharEntries::SIZE) };
+            if low & 5 == 0 {
+                let size = (low >> 4) & (VARCHAR_MAX_SIZE as u64);
+                if size == 0 {
+                    continue;
+                }
+                let off = high >> 16;
+                if entries.data.address == 0 || off.checked_add(size).is_none_or(|e| e > readable) {
+                    return ContiguousVarchar::Malformed(start + i);
+                }
+            }
+        }
+        return ContiguousVarchar::NonContiguous;
+    }
+    offs[n..n + 16].fill(end_prev);
+    ContiguousVarchar::Contiguous { base, total, has_inlined, is_all_ascii }
+}
+
+/// Finds the last row `r < n` with `offs[r] <= h` (so `offs[r] <= h < offs[r + 1]`), using 8-wide
+/// SIMD comparisons for nearby hits and binary search when a hit jumps far ahead.
+#[inline(always)]
+fn row_of_contiguous(offs: &[u32; OFFS_LEN], mut r: usize, n: usize, h: u32) -> usize {
+    if r + 64 < n && offs[r + 64] <= h {
+        r += offs[r + 1..=n].partition_point(|&o| o <= h);
+        return r;
+    }
+    let hv = std::simd::Simd::<u32, 8>::splat(h);
+    loop {
+        let v = std::simd::Simd::<u32, 8>::from_slice(&offs[r + 1..r + 9]);
+        let le = v.simd_le(hv);
+        // `offs` is monotonically non-decreasing, so the leading run of `<= h` equals the count.
+        #[cfg(target_arch = "aarch64")]
+        let c = (-le.to_simd().reduce_sum()) as usize;
+        #[cfg(not(target_arch = "aarch64"))]
+        let c = le.to_bitmask().count_ones() as usize;
+        r += c;
+        if c < 8 || r >= n {
+            return r;
+        }
+    }
 }
 
 /// Advances `row_idx` to the first entry with `ool_ends[row_idx] > hit`, using binary search
@@ -3059,9 +3731,10 @@ fn advance_ool_row(ool_ends: &[u32], mut row_idx: usize, hit: usize) -> usize {
 
 /// SIMD task that scans one chunk of native `VARCHAR` entries for `needle`.
 ///
-/// When `DIRECT_WRITE` is true (`EXACT_CONTAINS && !CHECKED`), writes `1` directly into
-/// `direct_out[i]` on a hit and leaves `candidates` untouched. Otherwise sets bit `i` in
-/// `candidates` for every row containing `needle` so the caller can verify in ascending row order.
+/// Fast path uses 8-wide SIMD offset extraction (`extract_contiguous_varchar_offsets`), 4-entry
+/// 64-byte SIMD inlined scanning, and 128-place 64-bit mask-walking with 3 probe bytes and inline
+/// 16-byte masked SIMD verification. Falls back seamlessly to monotonic-with-gaps scanning when
+/// offsets are not strictly contiguous.
 struct VarcharBufferScan<'a, const DIRECT_WRITE: bool, const HAS_FOLD: bool> {
     entries: VarcharEntries,
     start: usize,
@@ -3073,13 +3746,159 @@ struct VarcharBufferScan<'a, const DIRECT_WRITE: bool, const HAS_FOLD: bool> {
     candidates: &'a mut [u64; CANDIDATE_WORDS],
 }
 
-impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
-    for VarcharBufferScan<'_, DIRECT_WRITE, HAS_FOLD>
-{
-    type Output = BufferChunkStatus;
-
+impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> VarcharBufferScan<'_, DIRECT_WRITE, HAS_FOLD> {
+    /// 128-place SIMD mask-walking scan with `PROBES` (1, 2, or 3) probe bytes and inline 16-byte
+    /// verification over a contiguous buffer `[t .. t + total)`.
+    ///
+    /// # Safety
+    /// `t` points to at least `readable_from_base >= total` readable bytes, and `offs[0..=n]`
+    /// partitions `0..total` monotonically with sentinel `offs[n..n + 16] == total`.
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
+    unsafe fn scan_contiguous_ool<const PROBES: usize>(
+        needle: &SearchNeedle<Utf8>,
+        t: *const u8,
+        total: usize,
+        readable_from_base: usize,
+        offs: &[u32; OFFS_LEN],
+        n: usize,
+        min_len: usize,
+        max_len: usize,
+        direct_out: &mut [u8],
+        candidates: &mut [u64; CANDIDATE_WORDS],
+    ) {
+        type B64 = std::simd::Simd<u8, 64>;
+        let len = needle.len();
+        if total < len {
+            return;
+        }
+        let last = total - len;
+        let units = needle.units();
+        let folds = needle.folds();
+        let [p0, p1, p2] = needle.probes3();
+        let (u0, f0) = (B64::splat(units[p0]), B64::splat(folds[p0]));
+        let (u1, f1) = (B64::splat(units[p1]), B64::splat(folds[p1]));
+        let (u2, f2) = (B64::splat(units[p2]), B64::splat(folds[p2]));
+
+        let eq = #[inline(always)]
+        |pos: usize| -> Mask<i8, 64> {
+            // SAFETY: caller ensures `pos + 64 + max_probe <= readable_from_base`.
+            let ld = #[inline(always)]
+            |off: usize| unsafe { t.add(pos + off).cast::<B64>().read_unaligned() };
+            let m0 = if HAS_FOLD {
+                (ld(p0) | f0).simd_eq(u0)
+            } else {
+                ld(p0).simd_eq(u0)
+            };
+            if PROBES == 1 {
+                return m0;
+            }
+            let m1 = if HAS_FOLD {
+                (ld(p1) | f1).simd_eq(u1)
+            } else {
+                ld(p1).simd_eq(u1)
+            };
+            let m01 = m0 & m1;
+            if PROBES == 2 {
+                return m01;
+            }
+            let m2 = if HAS_FOLD {
+                (ld(p2) | f2).simd_eq(u2)
+            } else {
+                ld(p2).simd_eq(u2)
+            };
+            m01 & m2
+        };
+
+        let mut r = 0usize;
+        let mut least = 0usize;
+        let mut at = 0usize;
+        let safe_pad = len.max(16);
+        while at <= last {
+            if at + 128 + safe_pad > readable_from_base {
+                // SAFETY: `total <= readable_from_base`.
+                let buf = unsafe { slice::from_raw_parts(t, total) };
+                let mut q = at.max(least);
+                while q <= last {
+                    if needle.is_at_bytes::<HAS_FOLD>(buf, q) {
+                        r = row_of_contiguous(offs, r, n, q as u32);
+                        let row_start = offs[r] as usize;
+                        let row_end = offs[r + 1] as usize;
+                        if q + len <= row_end {
+                            let row_len = row_end - row_start;
+                            if row_len >= min_len && row_len <= max_len {
+                                if DIRECT_WRITE {
+                                    direct_out[r] = 1;
+                                } else {
+                                    candidates[r >> 6] |= 1u64 << (r & 63);
+                                }
+                            }
+                        }
+                        q = row_end;
+                        continue;
+                    }
+                    q += 1;
+                }
+                return;
+            }
+            let m0 = eq(at);
+            let m1 = eq(at + 64);
+            if !has_any_64(m0 | m1) {
+                at += 128;
+                continue;
+            }
+            for (half, mask) in [(0usize, m0), (64usize, m1)] {
+                let from = at + half;
+                if least >= from + 64 || !has_any_64(mask) {
+                    continue;
+                }
+                let mut bits = bitmask_64(mask);
+                if least > from {
+                    bits &= u64::MAX << (least - from);
+                }
+                while bits != 0 {
+                    let q = from + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if q > last {
+                        return;
+                    }
+                    // SAFETY: `q < at + 128` and `at + 128 + len.max(16) <= readable_from_base`,
+                    // and `q <= last = total - len`, so `len.max(16)` bytes are readable at `t + q`.
+                    let is_hit = PROBES == 1 && len == 1
+                        || PROBES == 2 && len == 2
+                        || PROBES == 3 && len == 3
+                        || unsafe { needle.verify_fast_16::<HAS_FOLD>(t.add(q)) };
+                    if is_hit {
+                        r = row_of_contiguous(offs, r, n, q as u32);
+                        let row_start = offs[r] as usize;
+                        let row_end = offs[r + 1] as usize;
+                        if q + len <= row_end {
+                            let row_len = row_end - row_start;
+                            if row_len >= min_len && row_len <= max_len {
+                                if DIRECT_WRITE {
+                                    direct_out[r] = 1;
+                                } else {
+                                    candidates[r >> 6] |= 1u64 << (r & 63);
+                                }
+                            }
+                        }
+                        least = row_end;
+                        let skip = row_end - from;
+                        bits = if skip >= 64 {
+                            0
+                        } else {
+                            bits & (u64::MAX << skip)
+                        };
+                    }
+                }
+            }
+            at = (at + 128).max(least);
+        }
+    }
+
+    /// Fallback buffer scanner for monotonic non-contiguous chunks (e.g. small gaps / padding).
+    #[inline(always)]
+    fn scan_with_gaps<S: Simd>(self, simd: S) -> BufferChunkStatus {
         let Self {
             entries,
             start,
@@ -3092,9 +3911,6 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
         } = self;
         let readable = entries.data.readable();
         let needle_len = needle.len();
-        if needle_len == 0 {
-            return BufferChunkStatus::Fallback;
-        }
         let mut ool_rows = [0u16; BUFFER_CHUNK];
         let mut ool_offs = [0u32; BUFFER_CHUNK];
         let mut ool_ends = [0u32; BUFFER_CHUNK];
@@ -3117,7 +3933,7 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
                 if size < min_len || size > max_len {
                     continue;
                 }
-                if needle.find_inlined_varchar(simd, low, high, size) {
+                if needle.find_inlined_varchar_impl::<HAS_FOLD>(low, high, size) {
                     if DIRECT_WRITE {
                         direct_out[i] = 1;
                     } else {
@@ -3183,7 +3999,6 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
                 continue;
             }
             if hit + needle_len > r_end {
-                // Boundary-crossing hit: advance to the start of the next row.
                 row_idx += 1;
                 if row_idx >= ool_count {
                     break;
@@ -3202,6 +4017,316 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
                 break;
             }
             search_pos = ool_offs[row_idx] as usize;
+        }
+        BufferChunkStatus::Done
+    }
+}
+
+/// Out-of-line SIMD task wrapper for [`VarcharBufferScan::scan_with_gaps`] so the gap fallback
+/// stays off the contiguous fast path's stack frame while keeping full AVX2 / AVX-512 codegen.
+struct VarcharGapBufferScan<'a, const DIRECT_WRITE: bool, const HAS_FOLD: bool>(
+    VarcharBufferScan<'a, DIRECT_WRITE, HAS_FOLD>,
+);
+
+impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
+    for VarcharGapBufferScan<'_, DIRECT_WRITE, HAS_FOLD>
+{
+    type Output = BufferChunkStatus;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
+        self.0.scan_with_gaps(simd)
+    }
+}
+
+impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
+    for VarcharBufferScan<'_, DIRECT_WRITE, HAS_FOLD>
+{
+    type Output = BufferChunkStatus;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
+        let needle_len = self.needle.len();
+        if needle_len == 0 || self.n == 0 {
+            return if self.n == 0 {
+                BufferChunkStatus::Done
+            } else {
+                BufferChunkStatus::Fallback
+            };
+        }
+        let mut offs = [0u32; OFFS_LEN];
+        // SAFETY: caller verified `start + n` lies within `entries.aux`.
+        let layout = unsafe {
+            extract_contiguous_varchar_offsets(
+                self.entries,
+                self.start,
+                self.n,
+                self.min_len,
+                self.max_len,
+                &mut offs,
+            )
+        };
+        let (base, total, has_inlined) = match layout {
+            ContiguousVarchar::Contiguous { base, total, has_inlined, .. } => {
+                (base, total, has_inlined)
+            }
+            ContiguousVarchar::Malformed(physical) => {
+                return BufferChunkStatus::Malformed(physical);
+            }
+            ContiguousVarchar::NonContiguous => return simd.call(VarcharGapBufferScan(self)),
+        };
+        if has_inlined {
+            let aux_ptr =
+                (self.entries.aux + (self.start * VarcharEntries::SIZE) as u64) as *const u8;
+            // SAFETY: caller verified `start + n` lies within `entries.aux`.
+            unsafe {
+                self.needle
+                    .scan_inlined_varchar_chunk::<DIRECT_WRITE, HAS_FOLD>(
+                        aux_ptr,
+                        self.n,
+                        self.min_len,
+                        self.max_len,
+                        self.direct_out,
+                        self.candidates,
+                    );
+            }
+        }
+        if total >= needle_len {
+            let readable_from_base = (self.entries.data.readable() - base) as usize;
+            let t = (self.entries.data.address + base) as *const u8;
+            // SAFETY: `extract_contiguous_varchar_offsets` confirmed `base + total <= readable`
+            // and `entries.data.address != 0`.
+            unsafe {
+                match needle_len {
+                    1 => Self::scan_contiguous_ool::<1>(
+                        self.needle,
+                        t,
+                        total,
+                        readable_from_base,
+                        &offs,
+                        self.n,
+                        self.min_len,
+                        self.max_len,
+                        self.direct_out,
+                        self.candidates,
+                    ),
+                    2 => Self::scan_contiguous_ool::<2>(
+                        self.needle,
+                        t,
+                        total,
+                        readable_from_base,
+                        &offs,
+                        self.n,
+                        self.min_len,
+                        self.max_len,
+                        self.direct_out,
+                        self.candidates,
+                    ),
+                    _ => Self::scan_contiguous_ool::<3>(
+                        self.needle,
+                        t,
+                        total,
+                        readable_from_base,
+                        &offs,
+                        self.n,
+                        self.min_len,
+                        self.max_len,
+                        self.direct_out,
+                        self.candidates,
+                    ),
+                }
+            }
+        }
+        BufferChunkStatus::Done
+    }
+}
+
+/// SIMD task that scans one contiguous native `VARCHAR` chunk with a Teddy multi-needle prefilter.
+struct VarcharMultiBufferScan<'a> {
+    entries: VarcharEntries,
+    start: usize,
+    n: usize,
+    min_len: usize,
+    prefilter: &'a MultiPrefilter,
+    candidates: &'a mut [u64; CANDIDATE_WORDS],
+    is_all_ascii: &'a mut bool,
+}
+
+impl SimdTask for VarcharMultiBufferScan<'_> {
+    type Output = BufferChunkStatus;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> BufferChunkStatus {
+        let Self {
+            entries,
+            start,
+            n,
+            min_len,
+            prefilter,
+            candidates,
+            is_all_ascii,
+        } = self;
+        *is_all_ascii = false;
+        if n == 0 || min_len == 0 {
+            return if n == 0 {
+                *is_all_ascii = true;
+                BufferChunkStatus::Done
+            } else {
+                BufferChunkStatus::Fallback
+            };
+        }
+        let mut offs = [0u32; OFFS_LEN];
+        // SAFETY: caller verified `start + n` lies within `entries.aux`.
+        let layout = unsafe {
+            extract_contiguous_varchar_offsets(entries, start, n, min_len, usize::MAX, &mut offs)
+        };
+        let (base, total, has_inlined, ascii) = match layout {
+            ContiguousVarchar::Contiguous { base, total, has_inlined, is_all_ascii: ascii } => {
+                (base, total, has_inlined, ascii)
+            }
+            ContiguousVarchar::Malformed(physical) => {
+                return BufferChunkStatus::Malformed(physical);
+            }
+            ContiguousVarchar::NonContiguous => return BufferChunkStatus::Fallback,
+        };
+        *is_all_ascii = ascii;
+        if has_inlined {
+            let aux_base = entries.aux + (start * VarcharEntries::SIZE) as u64;
+            for i in 0..n {
+                // SAFETY: `i < n`.
+                let [low, high] =
+                    unsafe { read_at::<[u64; 2]>(aux_base, i * VarcharEntries::SIZE) };
+                if low & 5 == 1 {
+                    let size = ((low >> 4) & 0xF) as usize;
+                    if size >= min_len {
+                        let mut buf = [0u8; 16];
+                        buf[..8].copy_from_slice(&low.to_le_bytes());
+                        buf[8..].copy_from_slice(&high.to_le_bytes());
+                        let text = &buf[1..1 + size];
+                        if prefilter
+                            .find(text, RegexSpan { start: 0, end: size })
+                            .is_some()
+                        {
+                            candidates[i >> 6] |= 1u64 << (i & 63);
+                        }
+                    }
+                }
+            }
+        }
+        if total >= min_len {
+            // SAFETY: `extract_contiguous_varchar_offsets` confirmed `base + total <= readable`.
+            let buf =
+                unsafe { slice::from_raw_parts((entries.data.address + base) as *const u8, total) };
+            let mut pos = 0usize;
+            let mut r = 0usize;
+            while pos < total {
+                let Some(span) = prefilter.find(buf, RegexSpan { start: pos, end: total }) else {
+                    break;
+                };
+                r = row_of_contiguous(&offs, r, n, span.start as u32);
+                let row_start = offs[r] as usize;
+                let row_end = offs[r + 1] as usize;
+                let row_len = row_end - row_start;
+                if row_len >= min_len {
+                    if span.end <= row_end {
+                        candidates[r >> 6] |= 1u64 << (r & 63);
+                    } else if prefilter
+                        .find(
+                            &buf[span.start..row_end],
+                            RegexSpan { start: 0, end: row_end - span.start },
+                        )
+                        .is_some()
+                    {
+                        // A boundary-crossing match may shadow a shorter needle inside row `r`.
+                        candidates[r >> 6] |= 1u64 << (r & 63);
+                    }
+                }
+                pos = row_end;
+                r += 1;
+            }
+        }
+        BufferChunkStatus::Done
+    }
+}
+
+/// SIMD task that scans one contiguous native `VARCHAR` chunk for runs of `>= min_run` consecutive
+/// bytes in `set` (e.g. `[0-9]{6}`) using `ByteSet::members` bit-shift prefiltering.
+struct VarcharClassRunBufferScan<'a> {
+    entries: VarcharEntries,
+    start: usize,
+    n: usize,
+    set: &'a RegexByteSet,
+    min_run: usize,
+    candidates: &'a mut [u64; CANDIDATE_WORDS],
+}
+
+impl SimdTask for VarcharClassRunBufferScan<'_> {
+    type Output = BufferChunkStatus;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
+        let Self { entries, start, n, set, min_run, candidates } = self;
+        if n == 0 || min_run < 2 {
+            return if n == 0 {
+                BufferChunkStatus::Done
+            } else {
+                BufferChunkStatus::Fallback
+            };
+        }
+        let mut offs = [0u32; OFFS_LEN];
+        // SAFETY: caller verified `start + n` lies within `entries.aux`.
+        let layout = unsafe {
+            extract_contiguous_varchar_offsets(entries, start, n, min_run, usize::MAX, &mut offs)
+        };
+        let (base, total, has_inlined) = match layout {
+            ContiguousVarchar::Contiguous { base, total, has_inlined, .. } => {
+                (base, total, has_inlined)
+            }
+            ContiguousVarchar::Malformed(physical) => {
+                return BufferChunkStatus::Malformed(physical);
+            }
+            ContiguousVarchar::NonContiguous => return BufferChunkStatus::Fallback,
+        };
+        if has_inlined {
+            let aux_base = entries.aux + (start * VarcharEntries::SIZE) as u64;
+            for i in 0..n {
+                // SAFETY: `i < n`.
+                let [low, high] =
+                    unsafe { read_at::<[u64; 2]>(aux_base, i * VarcharEntries::SIZE) };
+                if low & 5 == 1 {
+                    let size = ((low >> 4) & 0xF) as usize;
+                    if size >= min_run {
+                        let mut buf = [0u8; 16];
+                        buf[..8].copy_from_slice(&low.to_le_bytes());
+                        buf[8..].copy_from_slice(&high.to_le_bytes());
+                        if set
+                            .find_run_bytes(simd, &buf[1..1 + size], 0, min_run)
+                            .is_some()
+                        {
+                            candidates[i >> 6] |= 1u64 << (i & 63);
+                        }
+                    }
+                }
+            }
+        }
+        if total >= min_run {
+            // SAFETY: `extract_contiguous_varchar_offsets` confirmed `base + total <= readable`.
+            let buf =
+                unsafe { slice::from_raw_parts((entries.data.address + base) as *const u8, total) };
+            let mut pos = 0usize;
+            let mut r = 0usize;
+            while pos + min_run <= total {
+                let Some(hit) = set.find_run_bytes(simd, buf, pos, min_run) else {
+                    break;
+                };
+                r = row_of_contiguous(&offs, r, n, hit as u32);
+                let row_end = offs[r + 1] as usize;
+                if hit + min_run <= row_end {
+                    candidates[r >> 6] |= 1u64 << (r & 63);
+                }
+                pos = row_end;
+                r += 1;
+            }
         }
         BufferChunkStatus::Done
     }
@@ -3512,8 +4637,42 @@ fn for_each_candidate(
     Ok(())
 }
 
-/// Evaluates `load_substring_matches` over native `VarcharEntries`. Returns `Ok(false)` when
-/// the mapping is not a unit-stride run so the caller falls back to `load_pattern_matches`.
+/// Slices the ascending `sel_rows` entries belonging to `[chunk_start, chunk_end)` and advances
+/// `pos`.
+#[inline(always)]
+fn next_chunk_sel<'a>(sel_rows: &'a [u32], pos: &mut usize, chunk_end: usize) -> &'a [u32] {
+    let start = *pos;
+    let mut end = start;
+    while end < sel_rows.len() && (sel_rows[end] as usize) < chunk_end {
+        end += 1;
+    }
+    *pos = end;
+    &sel_rows[start..end]
+}
+
+/// Builds a 1024-bit mask of rows in `chunk_sel` relative to `chunk_start`.
+#[inline(always)]
+fn build_chunk_sel_mask(chunk_sel: &[u32], chunk_start: usize) -> [u64; CANDIDATE_WORDS] {
+    let mut mask = [0u64; CANDIDATE_WORDS];
+    for &r in chunk_sel {
+        let i = r as usize - chunk_start;
+        mask[i >> 6] |= 1u64 << (i & 63);
+    }
+    mask
+}
+
+/// Outcome of attempting a buffer-oriented substring match fast path.
+enum BufferOutcome {
+    /// The layout or mapping is ineligible; fall back to row-by-row `load_pattern_matches_cached`.
+    Unhandled,
+    /// The buffer path populated `out`. Holds `Some(candidate_count)` when every chunk ran the
+    /// candidate prefilter without fallback, or `None` when no exact candidate count was measured.
+    Handled(Option<usize>),
+}
+
+/// Evaluates `load_substring_matches` over native `VarcharEntries`. Returns
+/// `Ok(BufferOutcome::Unhandled)` when the mapping is not a unit-stride run so the caller falls
+/// back to `load_pattern_matches`.
 ///
 /// # Safety
 /// As for [`load`].
@@ -3531,11 +4690,11 @@ unsafe fn match_varchar_buffer<
     f: impl TextPred<E::Unit>,
     is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
     out: &mut Vector,
-) -> KernelResult<bool> {
+) -> KernelResult<BufferOutcome> {
     // SAFETY: forwarded to the caller.
     let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
     let Mapping::Run { start, step: 1 } = mapping else {
-        return Ok(false);
+        return Ok(BufferOutcome::Unhandled);
     };
     let start = start as usize;
     let rows = cx.rows;
@@ -3543,9 +4702,21 @@ unsafe fn match_varchar_buffer<
     values.fill(0);
     let min_len = head.min_len as usize;
     let max_len = head.max_len as usize;
+    let sel_rows = match cx.sel {
+        Sel::All(_) => None,
+        Sel::Rows(list) => Some(list),
+    };
+    let mut sel_pos = 0usize;
+    let mut candidate_total = 0usize;
+    let mut has_fallback = false;
     let mut chunk_start = 0usize;
     while chunk_start < rows {
         let n = (rows - chunk_start).min(BUFFER_CHUNK);
+        let chunk_sel = sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
+        if chunk_sel.is_some_and(|list| list.is_empty()) {
+            chunk_start += n;
+            continue;
+        }
         let mut candidates = [0u64; CANDIDATE_WORDS];
         let direct_out = &mut values[chunk_start..chunk_start + n];
         let status = match (EXACT_CONTAINS && !CHECKED, needle.has_fold()) {
@@ -3603,14 +4774,19 @@ unsafe fn match_varchar_buffer<
             ),
         };
         match status {
-            BufferChunkStatus::Malformed(physical) => return Err(outside(desc, column, physical)),
-            BufferChunkStatus::Fallback => {
+            BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
+                return Err(outside(desc, column, physical));
+            }
+            BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
+                has_fallback = true;
                 direct_out.fill(0);
                 if let Err(physical) = dispatch(
                     cx.tier,
                     VarcharBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
                         entries,
                         start: start + chunk_start,
+                        chunk_start,
+                        chunk_sel,
                         min_len,
                         max_len,
                         direct_out,
@@ -3625,11 +4801,22 @@ unsafe fn match_varchar_buffer<
                 }
             }
             BufferChunkStatus::Done if !(EXACT_CONTAINS && !CHECKED) => {
+                if let Some(list) = chunk_sel {
+                    let mask = build_chunk_sel_mask(list, chunk_start);
+                    for w in 0..CANDIDATE_WORDS {
+                        candidates[w] &= mask[w];
+                    }
+                }
+                for &word in &candidates {
+                    candidate_total += word.count_ones() as usize;
+                }
                 if let Err(physical) = dispatch(
                     cx.tier,
                     VarcharBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
                         entries,
                         start: start + chunk_start,
+                        chunk_start,
+                        chunk_sel: None,
                         min_len,
                         max_len,
                         direct_out,
@@ -3647,12 +4834,128 @@ unsafe fn match_varchar_buffer<
         }
         chunk_start += n;
     }
+    let measured = if has_fallback || (EXACT_CONTAINS && !CHECKED) {
+        None
+    } else {
+        Some(candidate_total)
+    };
+    Ok(BufferOutcome::Handled(measured))
+}
+
+/// Evaluates `load_multi_contains_matches_cached` over contiguous native `VarcharEntries`.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn match_varchar_multi_buffer(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    prefilter: &MultiPrefilter,
+    min_len: usize,
+    needles: &[SearchNeedle<Utf8>],
+    out: &mut Vector,
+) -> KernelResult<bool> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
+    let Mapping::Run { start, step: 1 } = mapping else {
+        return Ok(false);
+    };
+    let start = start as usize;
+    let rows = cx.rows;
+    let values = out.dense::<u8>(rows)?;
+    values.fill(0);
+    let sel_rows = match cx.sel {
+        Sel::All(_) => None,
+        Sel::Rows(list) => Some(list),
+    };
+    #[derive(Copy, Clone)]
+    struct MultiVerify<'a>(&'a [SearchNeedle<Utf8>]);
+    impl TextPred<u8> for MultiVerify<'_> {
+        #[inline(always)]
+        fn test<S: Simd>(self, simd: S, text: &[u8], _: bool) -> bool {
+            self.0.iter().any(|n| n.find_with(simd, text, 0).is_some())
+        }
+    }
+    let mut sel_pos = 0usize;
+    let mut chunk_start = 0usize;
+    while chunk_start < rows {
+        let n = (rows - chunk_start).min(BUFFER_CHUNK);
+        let chunk_sel = sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
+        if chunk_sel.is_some_and(|list| list.is_empty()) {
+            chunk_start += n;
+            continue;
+        }
+        let mut candidates = [0u64; CANDIDATE_WORDS];
+        let direct_out = &mut values[chunk_start..chunk_start + n];
+        let mut is_all_ascii = false;
+        let status = dispatch(
+            cx.tier,
+            VarcharMultiBufferScan {
+                entries,
+                start: start + chunk_start,
+                n,
+                min_len,
+                prefilter,
+                candidates: &mut candidates,
+                is_all_ascii: &mut is_all_ascii,
+            },
+        );
+        match status {
+            BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
+                return Err(outside(desc, column, physical));
+            }
+            BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
+                if let Err(physical) = dispatch(
+                    cx.tier,
+                    VarcharBufferVerify::<Utf8, _, _, false, false> {
+                        entries,
+                        start: start + chunk_start,
+                        chunk_start,
+                        chunk_sel,
+                        min_len,
+                        max_len: usize::MAX,
+                        direct_out,
+                        candidates: &candidates,
+                        is_fallback: true,
+                        f: MultiVerify(needles),
+                        is_valid: #[inline(always)]
+                        |_: &[u8]| true,
+                        encoding: std::marker::PhantomData,
+                    },
+                ) {
+                    return Err(outside(desc, column, physical));
+                }
+            }
+            BufferChunkStatus::Done => {
+                if let Some(list) = chunk_sel {
+                    let mask = build_chunk_sel_mask(list, chunk_start);
+                    for w in 0..CANDIDATE_WORDS {
+                        candidates[w] &= mask[w];
+                    }
+                }
+                // `MultiPrefilter::new` matches the exact literal needles without truncation,
+                // so every candidate row is already confirmed.
+                for (word_idx, &word) in candidates.iter().enumerate() {
+                    let mut bits = word;
+                    let base = word_idx << 6;
+                    while bits != 0 {
+                        let i = base + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        direct_out[i] = 1;
+                    }
+                }
+            }
+        }
+        chunk_start += n;
+    }
     Ok(true)
 }
 
 struct VarcharBufferVerify<'a, E, F, V, const CHECKED: bool, const EXACT_CONTAINS: bool> {
     entries: VarcharEntries,
     start: usize,
+    chunk_start: usize,
+    chunk_sel: Option<&'a [u32]>,
     min_len: usize,
     max_len: usize,
     direct_out: &'a mut [u8],
@@ -3676,13 +4979,15 @@ impl<
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> Result<(), usize> {
         if self.is_fallback {
-            for (i, slot) in self.direct_out.iter_mut().enumerate() {
+            let out_len = self.direct_out.len();
+            let mut eval_one = #[inline(always)]
+            |i: usize| -> Result<(), usize> {
                 let physical = self.start + i;
                 // SAFETY: `mapping` guarantees `physical` lies in `entries`.
                 let first =
                     unsafe { read_at::<u32>(self.entries.aux, physical * VarcharEntries::SIZE) };
                 if first & (VARCHAR_NULL as u32) != 0 {
-                    continue;
+                    return Ok(());
                 }
                 let is_inlined = first & (VARCHAR_INLINED as u32) != 0;
                 let len = if is_inlined {
@@ -3691,7 +4996,7 @@ impl<
                     first >> 4
                 } as usize;
                 if len < self.min_len || len > self.max_len {
-                    continue;
+                    return Ok(());
                 }
                 // SAFETY: `physical` lies in `entries`.
                 let Some((bytes, is_ascii)) = (unsafe { self.entries.text(physical) }) else {
@@ -3700,7 +5005,17 @@ impl<
                 let units = crate::kernel::expr::view::units_of::<E>(bytes);
                 let matched = self.f.test(simd, units, is_ascii)
                     && (!CHECKED || is_ascii || (self.is_valid)(units));
-                *slot = matched as u8;
+                self.direct_out[i] = matched as u8;
+                Ok(())
+            };
+            if let Some(list) = self.chunk_sel {
+                for &r in list {
+                    eval_one(r as usize - self.chunk_start)?;
+                }
+            } else {
+                for i in 0..out_len {
+                    eval_one(i)?;
+                }
             }
             return Ok(());
         }
@@ -4168,13 +5483,29 @@ unsafe fn regex_over_varchar<
     entries: VarcharEntries,
     mapping: &Mapping,
     cx: &mut Cx,
-    required: Option<&SearchNeedle<E>>,
+    prefilter: Option<RegexPrefilter<'_, E>>,
     out: &mut Vector,
     miss_val: u8,
     hit_val: u8,
     verify: &mut F,
     on_out_of_steps: &impl Fn() -> crate::kernel::expr::errors::RowError,
 ) -> KernelResult<()> {
+    let tier = cx.tier;
+    let prefilter_passes = |bytes: &[u8], units: &[E::Unit]| -> bool {
+        match &prefilter {
+            None => true,
+            Some(RegexPrefilter::Single(needle)) => needle.find(units, 0).is_some(),
+            Some(RegexPrefilter::Multi { prefilter, min_len, .. }) => {
+                bytes.len() >= *min_len
+                    && prefilter
+                        .find(bytes, RegexSpan { start: 0, end: bytes.len() })
+                        .is_some()
+            }
+            Some(RegexPrefilter::ClassRun { set, min_run }) => {
+                set.has_run_bytes(tier, bytes, *min_run)
+            }
+        }
+    };
     let eval_row = |row: usize,
                     physical: usize,
                     verify: &mut F,
@@ -4205,10 +5536,8 @@ unsafe fn regex_over_varchar<
             }
         };
         let units = crate::kernel::expr::view::units_of::<E>(bytes);
-        if let Some(needle) = required {
-            if needle.find(units, 0).is_none() {
-                return Ok(miss_val);
-            }
+        if !prefilter_passes(bytes, units) {
+            return Ok(miss_val);
         }
         match verify(row, units, is_ascii)? {
             Some(is_match) => Ok(if is_match { hit_val } else { miss_val }),
@@ -4231,10 +5560,8 @@ unsafe fn regex_over_varchar<
             return Err(outside(desc, column, physical));
         };
         let units = crate::kernel::expr::view::units_of::<E>(bytes);
-        if let Some(needle) = required {
-            if needle.find(units, 0).is_none() {
-                return out.set_scalar(miss_val);
-            }
+        if !prefilter_passes(bytes, units) {
+            return out.set_scalar(miss_val);
         }
         return match verify(0, units, is_ascii)? {
             Some(is_match) => out.set_scalar(if is_match { hit_val } else { miss_val }),
@@ -4248,82 +5575,168 @@ unsafe fn regex_over_varchar<
     }
 
     let values = out.dense::<u8>(cx.rows)?;
-    if let (Some(needle), Sel::All(rows), &Mapping::Run { start, step: 1 }) =
-        (required.and_then(E::as_utf8), cx.sel, mapping)
+    let is_dense_sel = match cx.sel {
+        Sel::All(_) => true,
+        Sel::Rows(sel_rows) => cx.rows >= 64 && sel_rows.len().saturating_mul(2) >= cx.rows,
+    };
+    if let (Some(pf), true, &Mapping::Run { start, step: 1 }) = (&prefilter, is_dense_sel, mapping)
     {
-        values.fill(miss_val);
-        let start = start as usize;
-        let min_len = needle.len();
-        let max_len = usize::MAX;
-        let mut chunk_start = 0usize;
-        let failures = &mut *cx.failures;
-        while chunk_start < rows {
-            let n = (rows - chunk_start).min(BUFFER_CHUNK);
-            let mut candidates = [0u64; CANDIDATE_WORDS];
-            let chunk_out = &mut values[chunk_start..chunk_start + n];
-            let status = if needle.has_fold() {
-                dispatch(
-                    cx.tier,
-                    VarcharBufferScan::<false, true> {
-                        entries,
-                        start: start + chunk_start,
-                        n,
-                        min_len,
-                        max_len,
-                        needle,
-                        direct_out: chunk_out,
-                        candidates: &mut candidates,
-                    },
-                )
-            } else {
-                dispatch(
-                    cx.tier,
-                    VarcharBufferScan::<false, false> {
-                        entries,
-                        start: start + chunk_start,
-                        n,
-                        min_len,
-                        max_len,
-                        needle,
-                        direct_out: chunk_out,
-                        candidates: &mut candidates,
-                    },
-                )
+        let is_bufferable = match pf {
+            RegexPrefilter::Single(needle) => E::as_utf8(needle).is_some(),
+            RegexPrefilter::Multi { .. } | RegexPrefilter::ClassRun { .. } => {
+                E::TYPE.tag() == tag::VARCHAR
+            }
+        };
+        if is_bufferable {
+            values.fill(miss_val);
+            let start = start as usize;
+            let rows = cx.rows;
+            let sel_rows = match cx.sel {
+                Sel::All(_) => None,
+                Sel::Rows(list) => Some(list),
             };
-            match status {
-                BufferChunkStatus::Malformed(physical) => {
-                    return Err(outside(desc, column, physical));
+            let mut sel_pos = 0usize;
+            let mut chunk_start = 0usize;
+            let failures = &mut *cx.failures;
+            while chunk_start < rows {
+                let n = (rows - chunk_start).min(BUFFER_CHUNK);
+                let chunk_sel =
+                    sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
+                if chunk_sel.is_some_and(|list| list.is_empty()) {
+                    chunk_start += n;
+                    continue;
                 }
-                BufferChunkStatus::Fallback => {
-                    for (i, slot) in chunk_out.iter_mut().enumerate() {
-                        let row = chunk_start + i;
-                        *slot = eval_row(row, start + row, verify, failures)?;
-                    }
-                }
-                BufferChunkStatus::Done => {
-                    for_each_candidate(&candidates, |i| {
-                        let row = chunk_start + i;
-                        let physical = start + row;
-                        let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
-                            return Err(outside(desc, column, physical));
+                let mut candidates = [0u64; CANDIDATE_WORDS];
+                let chunk_out = &mut values[chunk_start..chunk_start + n];
+                let mut is_exact_multi_ascii = false;
+                let status = match pf {
+                    RegexPrefilter::Single(needle) => {
+                        let Some(utf8_needle) = E::as_utf8(needle) else {
+                            return Err(another_layout(desc, column, E::TYPE));
                         };
-                        let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                        match verify(row, units, is_ascii)? {
-                            Some(is_match) => {
-                                chunk_out[i] = if is_match { hit_val } else { miss_val };
+                        let min_len = utf8_needle.len();
+                        let max_len = usize::MAX;
+                        if utf8_needle.has_fold() {
+                            dispatch(
+                                tier,
+                                VarcharBufferScan::<false, true> {
+                                    entries,
+                                    start: start + chunk_start,
+                                    n,
+                                    min_len,
+                                    max_len,
+                                    needle: utf8_needle,
+                                    direct_out: chunk_out,
+                                    candidates: &mut candidates,
+                                },
+                            )
+                        } else {
+                            dispatch(
+                                tier,
+                                VarcharBufferScan::<false, false> {
+                                    entries,
+                                    start: start + chunk_start,
+                                    n,
+                                    min_len,
+                                    max_len,
+                                    needle: utf8_needle,
+                                    direct_out: chunk_out,
+                                    candidates: &mut candidates,
+                                },
+                            )
+                        }
+                    }
+                    RegexPrefilter::Multi { prefilter, min_len, is_exact } => {
+                        let mut is_all_ascii = false;
+                        let st = dispatch(
+                            tier,
+                            VarcharMultiBufferScan {
+                                entries,
+                                start: start + chunk_start,
+                                n,
+                                min_len: *min_len,
+                                prefilter,
+                                candidates: &mut candidates,
+                                is_all_ascii: &mut is_all_ascii,
+                            },
+                        );
+                        is_exact_multi_ascii = *is_exact && is_all_ascii;
+                        st
+                    }
+                    RegexPrefilter::ClassRun { set, min_run } => dispatch(
+                        tier,
+                        VarcharClassRunBufferScan {
+                            entries,
+                            start: start + chunk_start,
+                            n,
+                            set,
+                            min_run: *min_run,
+                            candidates: &mut candidates,
+                        },
+                    ),
+                };
+                match status {
+                    BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
+                        return Err(outside(desc, column, physical));
+                    }
+                    BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
+                        if let Some(list) = chunk_sel {
+                            for &r in list {
+                                let row = r as usize;
+                                chunk_out[row - chunk_start] =
+                                    eval_row(row, start + row, verify, failures)?;
                             }
-                            None => {
-                                chunk_out[i] = 0;
-                                failures.fail(row, on_out_of_steps())?;
+                        } else {
+                            for (i, slot) in chunk_out.iter_mut().enumerate() {
+                                let row = chunk_start + i;
+                                *slot = eval_row(row, start + row, verify, failures)?;
                             }
                         }
-                        Ok(())
-                    })?;
+                    }
+                    BufferChunkStatus::Done => {
+                        if let Some(list) = chunk_sel {
+                            let mask = build_chunk_sel_mask(list, chunk_start);
+                            for w in 0..CANDIDATE_WORDS {
+                                candidates[w] &= mask[w];
+                            }
+                        }
+                        if is_exact_multi_ascii {
+                            for (word_idx, &word) in candidates.iter().enumerate() {
+                                let mut bits = word;
+                                let base = word_idx << 6;
+                                while bits != 0 {
+                                    let i = base + bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    chunk_out[i] = hit_val;
+                                }
+                            }
+                        } else {
+                            for_each_candidate(&candidates, |i| {
+                                let row = chunk_start + i;
+                                let physical = start + row;
+                                let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) })
+                                else {
+                                    return Err(outside(desc, column, physical));
+                                };
+                                let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                                match verify(row, units, is_ascii)? {
+                                    Some(is_match) => {
+                                        chunk_out[i] = if is_match { hit_val } else { miss_val };
+                                    }
+                                    None => {
+                                        chunk_out[i] = 0;
+                                        failures.fail(row, on_out_of_steps())?;
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                        }
+                    }
                 }
+                chunk_start += n;
             }
-            chunk_start += n;
+            return Ok(());
         }
-        return Ok(());
     }
 
     let failures = &mut *cx.failures;

@@ -27,6 +27,7 @@
 
 use crate::kernel::agg::fold::Fold;
 use crate::kernel::agg::types::Nullable;
+use crate::kernel::agg::State;
 use crate::kernel::expr::vector::Sel;
 use crate::kernel::simd::Simd;
 use std::hint::select_unpredictable;
@@ -43,6 +44,12 @@ impl Fold for CountRows {
     type Out = i64;
 
     const HAS_RUNS: bool = true;
+    const COUNTS_ONLY: bool = true;
+
+    #[inline(always)]
+    fn of_sum(self, _sum: i64, count: i64) -> i64 {
+        count
+    }
 
     fn empty(self) -> i64 {
         0
@@ -87,6 +94,23 @@ impl<T: Nullable + Send + Sync> Fold for Count<T> {
 
     const HAS_RUNS: bool = true;
     const SUMS_INTEGERS: bool = true;
+    const COUNTS_ONLY: bool = true;
+    const HAS_NO_NULL_UPDATE: bool = true;
+
+    #[inline(always)]
+    fn has_no_nulls<S: Simd>(simd: S, rows: &[T]) -> bool {
+        T::has_no_nulls(simd, rows)
+    }
+
+    #[inline(always)]
+    fn is_null_row(row: T) -> bool {
+        row.is_null()
+    }
+
+    #[inline(always)]
+    fn add_to_present(self, state: State, _row: T) {
+        state.write(state.read::<i64>() + 1);
+    }
 
     #[inline(always)]
     fn integer(value: T) -> i64 {
@@ -133,6 +157,12 @@ impl Fold for ConstantGeomean {
     type Out = f64;
 
     const HAS_RUNS: bool = true;
+    const COUNTS_ONLY: bool = true;
+
+    #[inline(always)]
+    fn of_sum(self, _sum: i64, count: i64) -> i64 {
+        count
+    }
 
     fn empty(self) -> i64 {
         CountRows.empty()

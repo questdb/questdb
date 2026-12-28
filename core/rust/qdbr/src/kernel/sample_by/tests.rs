@@ -488,6 +488,73 @@ mod calls {
 }
 
 #[test]
+fn is_ascending_i64_all_tiers_and_boundaries() {
+    use crate::kernel::simd::{Isa, Tier};
+    for &isa in Isa::ALL {
+        if !isa.is_supported() {
+            continue;
+        }
+        let tier = Tier::new(isa).unwrap();
+        for len in [0, 1, 2, 7, 8, 9, 15, 16, 17, 255, 256, 257, 520] {
+            let asc: Vec<i64> = (0..len as i64).map(|i| i * 10).collect();
+            assert!(is_ascending_i64(tier, &asc), "tier={tier:?} len={len}");
+
+            let eq = vec![42i64; len];
+            assert!(is_ascending_i64(tier, &eq), "tier={tier:?} eq len={len}");
+
+            if len >= 2 {
+                let extremes: Vec<i64> = (0..len)
+                    .map(|i| match i {
+                        0 => i64::MIN,
+                        j if j + 1 == len => i64::MAX,
+                        j => j as i64 - (len as i64 / 2),
+                    })
+                    .collect();
+                assert!(
+                    is_ascending_i64(tier, &extremes),
+                    "tier={tier:?} extremes len={len}"
+                );
+
+                let mut positions = vec![0, len - 2];
+                for p in [1, 7, 8, 9, 15, 16, 254, 255, 256, 257] {
+                    if p + 1 < len {
+                        positions.push(p);
+                    }
+                }
+                for pos in positions {
+                    let mut dipped = asc.clone();
+                    dipped[pos + 1] = dipped[pos] - 1;
+                    assert!(
+                        !is_ascending_i64(tier, &dipped),
+                        "tier={tier:?} len={len} dip at {pos}"
+                    );
+                }
+
+                // Unaligned pointer check via byte-shifted backing buffer.
+                let mut bytes = vec![0u8; len * size_of::<i64>() + 3];
+                let unaligned = unsafe { bytes.as_mut_ptr().add(3) };
+                for (i, &v) in asc.iter().enumerate() {
+                    unsafe { (unaligned as *mut i64).add(i).write_unaligned(v) };
+                }
+                assert!(
+                    unsafe { is_ascending_ptr(tier, unaligned as *const i64, len) },
+                    "tier={tier:?} unaligned asc len={len}"
+                );
+                unsafe {
+                    (unaligned as *mut i64)
+                        .add(len - 1)
+                        .write_unaligned(asc[len - 2] - 1);
+                }
+                assert!(
+                    !unsafe { is_ascending_ptr(tier, unaligned as *const i64, len) },
+                    "tier={tier:?} unaligned dip len={len}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn sampler_renew_resets_state_and_frees_excess() {
     use crate::kernel::lists::{Excess, Renew};
 
@@ -569,4 +636,82 @@ fn sampler_renew_resets_state_and_frees_excess() {
         qdb_sample_by_destroy(handle);
         assert_eq!(tas.rss_mem_used(), 0);
     }
+}
+
+/// F5: `Sampler::push` uses SIMD ascending checks across scalar, contiguous, clamping, and strict
+/// rejection paths on every SIMD tier.
+#[test]
+fn sampler_push_simd_ascending_and_fallbacks_all_tiers() {
+    use crate::kernel::simd::{Isa, Tier};
+
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let mut rng = StdRng::seed_from_u64(42);
+    let grid = tens(false);
+
+    for &isa in Isa::ALL {
+        if !isa.is_supported() {
+            continue;
+        }
+        let tier = Tier::new(isa).unwrap();
+
+        // 1. Strict ascending across multiple batches (exact fast path) + empty batch.
+        let mut s = Sampler::new(MICRO, true, false, allocator).unwrap();
+        s.tier = tier;
+        s.lay(&grid).unwrap();
+        let asc1: Vec<i64> = (0..67).map(|i| 3 + i * 10 + (i % 3)).collect();
+        let out1 = push(&mut s, &asc1, &mut rng).unwrap();
+        let exp1: Vec<i64> = asc1.iter().map(|&v| 3 + ((v - 3) / 10) * 10).collect();
+        assert_eq!(out1, exp1, "tier={isa:?}");
+        assert_eq!(push(&mut s, &[], &mut rng).unwrap(), Vec::<i64>::new());
+        // Second batch starts at previous last bucket and continues ascending.
+        let asc2: Vec<i64> = (66..140).map(|i| 3 + i * 10).collect();
+        let out2 = push(&mut s, &asc2, &mut rng).unwrap();
+        assert_eq!(out2, asc2, "tier={isa:?}");
+
+        // 2. Scalar constant column (`identity_step = 0`) ascending vs descending.
+        let mut s_const = Sampler::new(MICRO, true, false, allocator).unwrap();
+        s_const.tier = tier;
+        s_const.lay(&grid).unwrap();
+        let c_val = [105i64];
+        let c_desc = ColumnDesc {
+            layout: crate::kernel::expr::input::layout::FIXED,
+            ty: MICRO.code(),
+            data: c_val.as_ptr() as u64,
+            data_size: 8,
+            identity_step: 0,
+            ..ColumnDesc::default()
+        };
+        let mut buf = [0i64; 19];
+        // SAFETY: `c_val` stays alive for the call.
+        assert!(unsafe { s_const.push(&c_desc, &mut buf) }
+            .unwrap()
+            .is_none());
+        assert_eq!(buf, [103; 19]);
+        let lower_val = [95i64];
+        let lower_desc = ColumnDesc { data: lower_val.as_ptr() as u64, ..c_desc };
+        // SAFETY: `lower_val` stays alive for the call.
+        let err = unsafe { s_const.push(&lower_desc, &mut buf) }.unwrap_err();
+        assert!(err.is_query());
+        assert!(err.message().contains("ascending"));
+
+        // 3. Non-strict dip mid-batch clamps buckets to running maximum, while strict rejects.
+        let mut dip: Vec<i64> = (0..40).map(|i| 3 + i * 10).collect();
+        dip[25] = 3 + 10 * 10;
+        let mut s_nonstrict = Sampler::new(MICRO, false, false, allocator).unwrap();
+        s_nonstrict.tier = tier;
+        s_nonstrict.lay(&grid).unwrap();
+        let clamped = push(&mut s_nonstrict, &dip, &mut rng).unwrap();
+        assert_eq!(clamped[24], 3 + 24 * 10);
+        assert_eq!(clamped[25], 3 + 24 * 10);
+        assert_eq!(clamped[26], 3 + 26 * 10);
+
+        let mut s_strict = Sampler::new(MICRO, true, false, allocator).unwrap();
+        s_strict.tier = tier;
+        s_strict.lay(&grid).unwrap();
+        let err = push(&mut s_strict, &dip, &mut rng).unwrap_err();
+        assert!(err.is_query());
+        assert!(err.message().contains("ascending"));
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
 }

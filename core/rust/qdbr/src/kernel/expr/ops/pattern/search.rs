@@ -41,7 +41,8 @@ use crate::kernel::error::KernelResult;
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8};
 use crate::kernel::simd::{dispatch, has_any, Simd as Isa, SimdTask, Tier};
 use std::simd::cmp::SimdPartialEq;
-use std::simd::Simd;
+use std::simd::num::SimdInt;
+use std::simd::{Mask, Simd};
 
 /// The longest literal whose comparison costs a constant.
 pub(crate) const SHORT: usize = 32;
@@ -522,8 +523,15 @@ pub struct Needle<E: Encoding> {
     units: AcVec<E::Unit>,
     /// What folding sets in the unit of the text at each place.
     folds: AcVec<E::Unit>,
-    /// The places of the two units the search looks for first.
-    probes: [usize; 2],
+    /// The places of up to three rarest units the search probes: `probes[0] <= probes[1]` for
+    /// 2-probe paths, and `probes[2]` is the 3rd rarest when `units.len() >= 3`.
+    probes: [usize; 3],
+    /// Minimum frequency score across all units of the literal (lower is rarer).
+    rarest_freq: u8,
+    /// Pre-padded 16-byte unit, fold, and valid-byte masks for inline 16-byte SIMD verification.
+    verify_units: [u8; 16],
+    verify_folds: [u8; 16],
+    verify_mask: [u8; 16],
     /// Whether any unit in `folds` is non-zero.
     has_fold: bool,
     /// For each length of a matched start, the longest shorter start that
@@ -573,8 +581,27 @@ impl<E: SearchEncoding> Needle<E> {
                 borders[at + 1] = border as u32;
             }
         }
+        let probes = probes::<E>(units);
+        let rarest_freq = units
+            .iter()
+            .map(|&unit| E::frequency(unit))
+            .min()
+            .unwrap_or(u8::MAX);
+        let mut verify_units = [0u8; 16];
+        let mut verify_folds = [0u8; 16];
+        let mut verify_mask = [0u8; 16];
+        let unit_bytes = E::bytes(units);
+        let fold_bytes = E::bytes(&folds);
+        let copy_len = unit_bytes.len().min(16);
+        verify_units[..copy_len].copy_from_slice(&unit_bytes[..copy_len]);
+        verify_folds[..copy_len].copy_from_slice(&fold_bytes[..copy_len]);
+        verify_mask[..copy_len].fill(0xFF);
         Ok(Self {
-            probes: probes::<E>(units),
+            probes,
+            rarest_freq,
+            verify_units,
+            verify_folds,
+            verify_mask,
             units: own,
             folds,
             has_fold,
@@ -590,9 +617,19 @@ impl<E: SearchEncoding> Needle<E> {
     /// Frequency score of the rarest probe unit (lower is rarer).
     #[inline(always)]
     pub fn rarest_frequency(&self) -> u8 {
-        self.units
-            .get(self.probes[0])
-            .map_or(u8::MAX, |&unit| E::frequency(unit))
+        self.rarest_freq
+    }
+
+    /// The three probe indices `[p0, p1, p2]` (with `p0 <= p1`; `p2` distinct when `len >= 3`).
+    #[inline(always)]
+    pub fn probes3(&self) -> [usize; 3] {
+        self.probes
+    }
+
+    /// The per-unit fold masks.
+    #[inline(always)]
+    pub fn folds(&self) -> &[E::Unit] {
+        &self.folds
     }
 
     #[inline(always)]
@@ -750,7 +787,7 @@ impl<E: SearchEncoding> Needle<E> {
         from: usize,
         last: usize,
     ) -> Option<usize> {
-        let [first, second] = self.probes;
+        let [first, second, _] = self.probes;
         let probe = #[inline(always)]
         |at: usize| Some((*self.units.get(at)?, *self.folds.get(at)?));
         let ((unit0, fold0), (unit1, fold1)) = (probe(first)?, probe(second)?);
@@ -945,53 +982,348 @@ impl<E: SearchEncoding> SimdTask for FindScalar<'_, E> {
     }
 }
 
+/// Returns whether any lane of a 64-byte mask is set, using a 4-instruction NEON reduction on
+/// AArch64 and native `any()` (`vptest` / `kortestq`) on x86-64.
+#[inline(always)]
+pub fn has_any_64(m: Mask<i8, 64>) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let lanes = m.to_simd().to_array();
+        // SAFETY: `[i8; 64]` has the exact layout of four `uint8x16_t` registers.
+        let [a, b, c, d]: [uint8x16_t; 4] = unsafe { std::mem::transmute(lanes) };
+        // SAFETY: NEON is baseline on AArch64.
+        unsafe { vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) != 0 }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        m.any()
+    }
+}
+
+/// Extracts a 64-bit bitmask from a 64-byte mask, using NEON pairwise adds on AArch64 and
+/// native `to_bitmask()` (`vpmovmskb` / `kmovq`) on x86-64.
+#[inline(always)]
+pub fn bitmask_64(m: Mask<i8, 64>) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let lanes = m.to_simd().to_array();
+        // SAFETY: `[i8; 64]` has the exact layout of four `uint8x16_t` registers.
+        let v: [uint8x16_t; 4] = unsafe { std::mem::transmute(lanes) };
+        // SAFETY: NEON is baseline on AArch64.
+        unsafe {
+            let w = vld1q_u8(WEIGHTS.as_ptr());
+            let v = v.map(|x| vandq_u8(x, w));
+            let s = vpaddq_u8(vpaddq_u8(v[0], v[1]), vpaddq_u8(v[2], v[3]));
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(s, s)))
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        m.to_bitmask()
+    }
+}
+
+/// Bitmask of valid start lanes `1..=count` inside a 16-byte inlined VARCHAR aux entry.
+const INLINED_VALID_BITS: [u16; 16] = [
+    0x0000, 0x0002, 0x0006, 0x000E, 0x001E, 0x003E, 0x007E, 0x00FE, 0x01FE, 0x03FE, 0x07FE, 0x0FFE,
+    0x1FFE, 0x3FFE, 0x7FFE, 0xFFFE,
+];
+
+/// Byte-lane mask for valid start lanes `1..=count` inside a 16-byte inlined VARCHAR aux entry.
+const INLINED_VALID_MASK: [[u8; 16]; 16] = {
+    let mut table = [[0u8; 16]; 16];
+    let mut count = 1usize;
+    while count < 16 {
+        let mut lane = 1usize;
+        while lane <= count && lane < 16 {
+            table[count][lane] = 0xFF;
+            lane += 1;
+        }
+        count += 1;
+    }
+    table
+};
+
 impl Needle<Utf8> {
-    /// Searches an inlined 16-byte native VARCHAR aux entry `[low, high]` whose
-    /// `size` bytes (`<= 15`, typically `<= 9`) sit in `bytes[1..1 + size]`.
+    /// Returns `(tail_val, tail_fold, tail_mask, tail_bytes)` for the last `min(len, 8)` bytes
+    /// of this needle, packed in little-endian low bits for inline suffix matching.
+    pub fn suffix_tail(&self) -> (u64, u64, u64, usize) {
+        let len = self.units.len();
+        let tail_bytes = len.min(8);
+        if tail_bytes == 0 {
+            return (0, 0, 0, 0);
+        }
+        let start = len - tail_bytes;
+        let mut val = [0u8; 8];
+        let mut fold = [0u8; 8];
+        val[..tail_bytes].copy_from_slice(&self.units[start..]);
+        fold[..tail_bytes].copy_from_slice(&self.folds[start..]);
+        let mask = if tail_bytes == 8 {
+            u64::MAX
+        } else {
+            (1u64 << (8 * tail_bytes)) - 1
+        };
+        (
+            u64::from_le_bytes(val),
+            u64::from_le_bytes(fold),
+            mask,
+            tail_bytes,
+        )
+    }
+
+    /// Inline 16-byte masked SIMD verification at `ptr`.
+    ///
+    /// # Safety
+    /// At least `self.len().max(16)` readable bytes must exist starting at `ptr`.
     #[inline(always)]
-    pub fn find_inlined_varchar<S: Isa>(&self, simd: S, low: u64, high: u64, size: usize) -> bool {
+    pub unsafe fn verify_fast_16<const HAS_FOLD: bool>(&self, ptr: *const u8) -> bool {
+        // SAFETY: caller guarantees at least 16 readable bytes at `ptr`.
+        let x = unsafe { ptr.cast::<Simd<u8, 16>>().read_unaligned() };
+        let folded = if HAS_FOLD {
+            x | Simd::from_array(self.verify_folds)
+        } else {
+            x
+        };
+        let diff =
+            (folded ^ Simd::from_array(self.verify_units)) & Simd::from_array(self.verify_mask);
+        if diff != Simd::splat(0) {
+            return false;
+        }
+        if self.units.len() <= 16 {
+            return true;
+        }
+        // SAFETY: caller guarantees at least `self.units.len()` readable bytes at `ptr`.
+        let tail = unsafe { std::slice::from_raw_parts(ptr.add(16), self.units.len() - 16) };
+        equals_folded_inline(tail, &self.units[16..], &self.folds[16..])
+    }
+
+    /// Inline verification against a bounded byte slice at `at` (safe near buffer end).
+    #[inline(always)]
+    pub fn is_at_bytes<const HAS_FOLD: bool>(&self, text: &[u8], at: usize) -> bool {
+        let Some(slice) = at
+            .checked_add(self.units.len())
+            .and_then(|end| text.get(at..end))
+        else {
+            return false;
+        };
+        if HAS_FOLD {
+            equals_folded_inline(slice, &self.units, &self.folds)
+        } else {
+            slice == &self.units[..]
+        }
+    }
+
+    /// Branchless shifted-vector SIMD test on one 16-byte inlined VARCHAR aux entry `[low, high]`
+    /// whose `size` bytes (`<= 15`) sit in `bytes[1..1 + size]`.
+    #[inline(always)]
+    pub fn find_inlined_varchar<S: Isa>(&self, _simd: S, low: u64, high: u64, size: usize) -> bool {
+        if self.has_fold {
+            self.find_inlined_varchar_impl::<true>(low, high, size)
+        } else {
+            self.find_inlined_varchar_impl::<false>(low, high, size)
+        }
+    }
+
+    #[inline(always)]
+    pub fn find_inlined_varchar_impl<const HAS_FOLD: bool>(
+        &self,
+        low: u64,
+        high: u64,
+        size: usize,
+    ) -> bool {
         let len = self.units.len();
         if len == 0 {
             return true;
         }
-        if size < len {
+        if size < len || size > 15 {
             return false;
         }
         let mut bytes = [0u8; 16];
         bytes[..8].copy_from_slice(&low.to_le_bytes());
         bytes[8..].copy_from_slice(&high.to_le_bytes());
         let v = Simd::<u8, 16>::from_array(bytes);
-        let [p0, p1] = self.probes;
-        let (u0, f0) = (self.units[p0], self.folds[p0]);
-        let m0 = if self.has_fold {
-            (v | Simd::splat(f0)).simd_eq(Simd::splat(u0)).to_bitmask()
-        } else {
-            v.simd_eq(Simd::splat(u0)).to_bitmask()
+        let valid_count = size + 1 - len;
+        let cmp = #[inline(always)]
+        |vec: Simd<u8, 16>, k: usize| -> Mask<i8, 16> {
+            let u = Simd::splat(self.units[k]);
+            if HAS_FOLD {
+                (vec | Simd::splat(self.folds[k])).simd_eq(u)
+            } else {
+                vec.simd_eq(u)
+            }
         };
-        let valid = ((1u64 << (size + 1 - len)) - 1) << 1;
-        let mut hits = (m0 >> p0) & valid;
-        if len == 1 || hits == 0 {
-            return hits != 0;
-        }
-        let (u1, f1) = (self.units[p1], self.folds[p1]);
-        let m1 = if self.has_fold {
-            (v | Simd::splat(f1)).simd_eq(Simd::splat(u1)).to_bitmask()
-        } else {
-            v.simd_eq(Simd::splat(u1)).to_bitmask()
+        let eq = match len {
+            1 => cmp(v, 0),
+            2 => cmp(v, 0) & cmp(v.shift_elements_left::<1>(0), 1),
+            3 => {
+                cmp(v, 0)
+                    & cmp(v.shift_elements_left::<1>(0), 1)
+                    & cmp(v.shift_elements_left::<2>(0), 2)
+            }
+            4 => {
+                cmp(v, 0)
+                    & cmp(v.shift_elements_left::<1>(0), 1)
+                    & cmp(v.shift_elements_left::<2>(0), 2)
+                    & cmp(v.shift_elements_left::<3>(0), 3)
+            }
+            5 => {
+                cmp(v, 0)
+                    & cmp(v.shift_elements_left::<1>(0), 1)
+                    & cmp(v.shift_elements_left::<2>(0), 2)
+                    & cmp(v.shift_elements_left::<3>(0), 3)
+                    & cmp(v.shift_elements_left::<4>(0), 4)
+            }
+            6 => {
+                cmp(v, 0)
+                    & cmp(v.shift_elements_left::<1>(0), 1)
+                    & cmp(v.shift_elements_left::<2>(0), 2)
+                    & cmp(v.shift_elements_left::<3>(0), 3)
+                    & cmp(v.shift_elements_left::<4>(0), 4)
+                    & cmp(v.shift_elements_left::<5>(0), 5)
+            }
+            7 => {
+                cmp(v, 0)
+                    & cmp(v.shift_elements_left::<1>(0), 1)
+                    & cmp(v.shift_elements_left::<2>(0), 2)
+                    & cmp(v.shift_elements_left::<3>(0), 3)
+                    & cmp(v.shift_elements_left::<4>(0), 4)
+                    & cmp(v.shift_elements_left::<5>(0), 5)
+                    & cmp(v.shift_elements_left::<6>(0), 6)
+            }
+            8 => {
+                cmp(v, 0)
+                    & cmp(v.shift_elements_left::<1>(0), 1)
+                    & cmp(v.shift_elements_left::<2>(0), 2)
+                    & cmp(v.shift_elements_left::<3>(0), 3)
+                    & cmp(v.shift_elements_left::<4>(0), 4)
+                    & cmp(v.shift_elements_left::<5>(0), 5)
+                    & cmp(v.shift_elements_left::<6>(0), 6)
+                    & cmp(v.shift_elements_left::<7>(0), 7)
+            }
+            9 => {
+                cmp(v, 0)
+                    & cmp(v.shift_elements_left::<1>(0), 1)
+                    & cmp(v.shift_elements_left::<2>(0), 2)
+                    & cmp(v.shift_elements_left::<3>(0), 3)
+                    & cmp(v.shift_elements_left::<4>(0), 4)
+                    & cmp(v.shift_elements_left::<5>(0), 5)
+                    & cmp(v.shift_elements_left::<6>(0), 6)
+                    & cmp(v.shift_elements_left::<7>(0), 7)
+                    & cmp(v.shift_elements_left::<8>(0), 8)
+            }
+            _ => {
+                let text = &bytes[1..1 + size];
+                for at in 0..=size - len {
+                    if self.is_at_bytes::<HAS_FOLD>(text, at) {
+                        return true;
+                    }
+                }
+                return false;
+            }
         };
-        hits &= m1 >> p1;
-        if len == 2 || hits == 0 {
-            return hits != 0;
+        let masked = eq.to_simd().cast::<u8>() & Simd::from_array(INLINED_VALID_MASK[valid_count]);
+        masked.simd_ne(Simd::splat(0)).any()
+    }
+
+    /// Scans `n` contiguous 16-byte native VARCHAR aux entries at `aux_ptr` for inlined matches,
+    /// processing 4 entries per 64-byte SIMD step (full NEON / AVX2 / AVX-512 width) via shifted
+    /// unaligned loads without cross-lane shuffles.
+    ///
+    /// # Safety
+    /// `aux_ptr` must point to at least `n` readable 16-byte `[u64; 2]` aux entries;
+    /// `direct_out.len() >= n` when `DIRECT_WRITE` is true; and `n <= candidates.len() * 64`
+    /// (1024) when `DIRECT_WRITE` is false.
+    #[inline(always)]
+    pub unsafe fn scan_inlined_varchar_chunk<const DIRECT_WRITE: bool, const HAS_FOLD: bool>(
+        &self,
+        aux_ptr: *const u8,
+        n: usize,
+        min_len: usize,
+        max_len: usize,
+        direct_out: &mut [u8],
+        candidates: &mut [u64; 16],
+    ) {
+        let len = self.units.len();
+        let min_len = min_len.max(len);
+        if len == 0 || len > 15 || min_len > 15 || min_len > max_len {
+            return;
         }
-        let text = &bytes[1..1 + size];
-        while hits != 0 {
-            let pos = hits.trailing_zeros() as usize;
-            hits &= hits - 1;
-            if self.verify_at(simd, text, pos - 1) {
-                return true;
+        debug_assert!(DIRECT_WRITE || n <= candidates.len() * 64);
+        let n = if DIRECT_WRITE {
+            n.min(direct_out.len())
+        } else {
+            n.min(candidates.len() * 64)
+        };
+        let mut i = 0usize;
+        if len <= 9 {
+            let cmp64 = #[inline(always)]
+            |base: *const u8, k: usize| -> Mask<i8, 64> {
+                // SAFETY: caller loop bounds `i + 5 <= n`, so `base + k + 64 <= aux_ptr + n * 16`.
+                let x = unsafe { base.add(k).cast::<Simd<u8, 64>>().read_unaligned() };
+                let u = Simd::splat(self.units[k]);
+                if HAS_FOLD {
+                    (x | Simd::splat(self.folds[k])).simd_eq(u)
+                } else {
+                    x.simd_eq(u)
+                }
+            };
+            // Keep at least 1 trailing entry (16 bytes >= len) so `base + k + 64` stays in bounds.
+            while i + 5 <= n {
+                // SAFETY: `i + 5 <= n`, so `aux_ptr + (i + 4) * 16 + 16 <= aux_ptr + n * 16`.
+                let base = unsafe { aux_ptr.add(i * 16) };
+                let mut m = cmp64(base, 0);
+                for k in 1..len {
+                    m &= cmp64(base, k);
+                }
+                if has_any_64(m) {
+                    let bits = bitmask_64(m);
+                    for lane in 0..4 {
+                        let lane_bits = (bits >> (lane * 16)) as u16;
+                        if lane_bits == 0 {
+                            continue;
+                        }
+                        // SAFETY: `i + lane < n`.
+                        let hdr = unsafe { base.add(lane * 16).read() };
+                        if hdr & 5 == 1 {
+                            let size = (hdr >> 4) as usize;
+                            if size >= min_len && size <= max_len {
+                                let valid = INLINED_VALID_BITS[size + 1 - len];
+                                if lane_bits & valid != 0 {
+                                    let row = i + lane;
+                                    if DIRECT_WRITE {
+                                        direct_out[row] = 1;
+                                    } else {
+                                        candidates[row >> 6] |= 1u64 << (row & 63);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 4;
             }
         }
-        false
+        while i < n {
+            // SAFETY: `i < n`.
+            let [low, high] = unsafe { aux_ptr.add(i * 16).cast::<[u64; 2]>().read_unaligned() };
+            if low & 5 == 1 {
+                let size = ((low >> 4) & 0xF) as usize;
+                if size >= min_len
+                    && size <= max_len
+                    && self.find_inlined_varchar_impl::<HAS_FOLD>(low, high, size)
+                {
+                    if DIRECT_WRITE {
+                        direct_out[i] = 1;
+                    } else {
+                        candidates[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+            }
+            i += 1;
+        }
     }
 }
 
@@ -1084,20 +1416,21 @@ fn equals_folded_inline(text: &[u8], literal: &[u8], folds: &[u8]) -> bool {
     }
 }
 
-/// The places of the two rarest units of `units`, ascending. They differ when
-/// the literal has two units or more.
-fn probes<E: SearchEncoding>(units: &[E::Unit]) -> [usize; 2] {
-    let rarest = |except: Option<usize>| {
+/// The places of up to three rarest units of `units`: the first two are sorted ascending
+/// (`p0 <= p1`), and `p2` is the third rarest distinct place when `units.len() >= 3`.
+fn probes<E: SearchEncoding>(units: &[E::Unit]) -> [usize; 3] {
+    let rarest = |ex0: Option<usize>, ex1: Option<usize>| {
         units
             .iter()
             .enumerate()
-            .filter(|(at, _)| Some(*at) != except)
+            .filter(|(at, _)| Some(*at) != ex0 && Some(*at) != ex1)
             .min_by_key(|(_, unit)| E::frequency(**unit))
             .map(|(at, _)| at)
     };
-    let first = rarest(None).unwrap_or(0);
-    let second = rarest(Some(first)).unwrap_or(first);
-    [first.min(second), first.max(second)]
+    let first = rarest(None, None).unwrap_or(0);
+    let second = rarest(Some(first), None).unwrap_or(first);
+    let third = rarest(Some(first), Some(second)).unwrap_or(second);
+    [first.min(second), first.max(second), third]
 }
 
 #[cfg(test)]

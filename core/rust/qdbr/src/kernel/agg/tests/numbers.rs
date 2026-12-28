@@ -2796,3 +2796,173 @@ fn statistics_merges_multiply_counts_as_doubles() {
     assert_eq!(f64::from_bits(corr_dst[4]), -6e9);
     assert_eq!(corr_dst[5] as i64, 2 * count);
 }
+
+/// F3 & F2: Tests dispatched `UpdateFold` no-NULL fast paths and `Tally::tally` across all SIMD
+/// tiers with 0 NULLs, 1 NULL at start/middle/end, all NULLs, integer overflow boundaries,
+/// `-0.0`/`+0.0`/`NaN`/`+/-Inf` floats, and empty/non-empty states.
+#[test]
+fn f2_tally_and_f3_no_null_fold_paths_all_tiers() {
+    use super::Groups;
+
+    let rows = 520usize;
+    let groups = 16usize;
+    let group_of: Vec<usize> = (0..rows).map(|i| (i * 7 + 3) % groups).collect();
+    let group_bytes: Vec<u8> = group_of.iter().map(|&g| g as u8).collect();
+    let mut counts = vec![0u32; groups];
+    for &g in &group_of {
+        counts[g] += 1;
+    }
+    let all_groups: Vec<usize> = (0..groups).collect();
+
+    // 1. i64 batches: no-NULL, NULL at 0 / mid / end, all-NULL, huge values (wrapping vs exact).
+    let base_i64: Vec<i64> = (0..rows).map(|i| (i as i64 * 13) - 2000).collect();
+    let mut null0_i64 = base_i64.clone();
+    null0_i64[0] = i64::MIN;
+    let mut nullm_i64 = base_i64.clone();
+    nullm_i64[rows / 2] = i64::MIN;
+    let mut nulle_i64 = base_i64.clone();
+    nulle_i64[rows - 1] = i64::MIN;
+    let all_null_i64 = vec![i64::MIN; rows];
+    let huge_i64: Vec<i64> = (0..rows)
+        .map(|i| {
+            if i % 2 == 0 {
+                i64::MAX - 5
+            } else {
+                i64::MIN + 6
+            }
+        })
+        .collect();
+
+    for tier in tiers() {
+        let bench = Bench::new();
+        let mut heap = Heap::new(bench.tas.allocator());
+
+        for (tag, data) in [
+            ("dense", &base_i64),
+            ("null0", &null0_i64),
+            ("nullm", &nullm_i64),
+            ("nulle", &nulle_i64),
+            ("all_null", &all_null_i64),
+            ("huge", &huge_i64),
+        ] {
+            let cols = [Column::of(data)];
+            let args = bench.vectors(&cols);
+
+            // Count<i64>, SumCounted<i64>, AvgWhole<i64>
+            let cnt = FoldKernel::new(Count::<i64>::default(), tier);
+            let sum = FoldKernel::new(SumCounted::<i64>::default(), tier);
+            let avg = FoldKernel::new(AvgWhole::<i64>::default(), tier);
+
+            for (name, agg, out_ty, is_exact_i64) in [
+                ("count", &cnt as &dyn Aggregate, SqlType::LONG, false),
+                ("sum", &sum as &dyn Aggregate, SqlType::LONG, false),
+                ("avg", &avg as &dyn Aggregate, SqlType::DOUBLE, true),
+            ] {
+                let mut g_upd = Groups::new(agg, groups, 0);
+                let bases = g_upd.bases(&group_of);
+                agg.update(&args, Sel::All(rows), g_upd.states(&bases), &mut heap)
+                    .unwrap();
+
+                let mut g_ref = Groups::new(agg, groups, 0);
+                for (r, &g) in group_of.iter().enumerate() {
+                    agg.update_all(&args, Sel::Rows(&[r as u32]), g_ref.state(g), &mut heap)
+                        .unwrap();
+                }
+
+                let checks = Checks {
+                    name: format!("{name}-{tag}"),
+                    aggregate: agg,
+                    columns: vec![],
+                    result: out_ty,
+                    is_ordered: false,
+                    merges: false,
+                };
+                let ub = g_upd.bases(&all_groups);
+                let rb = g_ref.bases(&all_groups);
+                let res_u = bench.results(&checks, g_upd.states(&ub), &mut heap);
+                let res_r = bench.results(&checks, g_ref.states(&rb), &mut heap);
+                assert_eq!(res_u, res_r, "F3 {name} {tag} tier={tier:?}");
+
+                // Verify `Tally::tally` returns `true` iff eligible, and matches oracle!
+                let tally = agg.tally().expect("should support tally");
+                let mut g_tal = Groups::new(agg, groups, 0);
+                let tb = g_tal.bases(&all_groups);
+                let tallied = tally
+                    .tally(&args, &group_bytes, &counts, g_tal.states(&tb))
+                    .unwrap();
+                let expect_tallied = match tag {
+                    "dense" => true,
+                    "huge" => !is_exact_i64,
+                    _ => false,
+                };
+                assert_eq!(tallied, expect_tallied, "F2 {name} {tag} tier={tier:?}");
+                if tallied {
+                    let res_t = bench.results(&checks, g_tal.states(&tb), &mut heap);
+                    assert_eq!(res_t, res_r, "F2 oracle {name} {tag} tier={tier:?}");
+                }
+            }
+        }
+
+        // 2. Float tally `-0.0` sign preservation & `NaN`/`Inf` fallback.
+        let neg_zero_f64 = vec![-0.0f64; rows];
+        let mut mixed_zero = neg_zero_f64.clone();
+        // Put +0.0 into group 1 so group 1 becomes +0.0 while all other groups stay -0.0!
+        if let Some(pos) = group_of.iter().position(|&g| g == 1) {
+            mixed_zero[pos] = 0.0;
+        }
+        let mut with_inf = neg_zero_f64.clone();
+        with_inf[17] = f64::INFINITY;
+        let mut with_nan = neg_zero_f64.clone();
+        with_nan[17] = f64::NAN;
+
+        let sum_f = FoldKernel::new(SumFloat::<f64>::default(), tier);
+        let avg_f = FoldKernel::new(AvgDouble, tier);
+        for (agg, name) in [
+            (&sum_f as &dyn Aggregate, "sum_f64"),
+            (&avg_f as &dyn Aggregate, "avg_f64"),
+        ] {
+            let tally = agg.tally().unwrap();
+            let cols = [Column::of(&mixed_zero)];
+            let args = bench.vectors(&cols);
+            let mut g_tal = Groups::new(agg, groups, 0);
+            let tb = g_tal.bases(&all_groups);
+            assert!(tally
+                .tally(&args, &group_bytes, &counts, g_tal.states(&tb))
+                .unwrap());
+            let checks = Checks {
+                name: name.to_string(),
+                aggregate: agg,
+                columns: vec![],
+                result: SqlType::DOUBLE,
+                is_ordered: false,
+                merges: false,
+            };
+            let res = bench.results(&checks, g_tal.states(&tb), &mut heap);
+            for (g, out) in res.iter().enumerate() {
+                let Outcome::Bytes(v) = out else {
+                    panic!("expected double for group {g}");
+                };
+                let got = f64::from_le_bytes(v.as_slice().try_into().unwrap());
+                if g == 1 {
+                    assert_eq!(got.to_bits(), 0.0f64.to_bits(), "{name} g=1 must be +0.0");
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        (-0.0f64).to_bits(),
+                        "{name} g={g} must keep -0.0"
+                    );
+                }
+            }
+            // Inf and NaN must reject tally cleanly so caller falls back.
+            for bad in [&with_inf, &with_nan] {
+                let bcols = [Column::of(bad)];
+                let bargs = bench.vectors(&bcols);
+                let mut g_bad = Groups::new(agg, groups, 0);
+                let bb = g_bad.bases(&all_groups);
+                assert!(!tally
+                    .tally(&bargs, &group_bytes, &counts, g_bad.states(&bb))
+                    .unwrap());
+            }
+        }
+    }
+}

@@ -32,7 +32,7 @@
 //! The sets here have ASCII characters, and all of the other units or none
 //! ([`Text`] tells no others apart).
 
-use crate::kernel::expr::ops::regex::text::Text;
+use crate::kernel::expr::ops::regex::text::{Bytes, Text};
 use crate::kernel::simd::Simd as Isa;
 use std::simd::prelude::*;
 
@@ -276,6 +276,128 @@ impl ByteSet {
         let count = 64.min(text.len() - at);
         by_kind!(self, S, test => places::<S, T, 64>(simd, test, text, at, count))
     }
+
+    /// Finds the first offset `>= from` where `text` contains at least `min_run` consecutive
+    /// units in this set, using 64-byte SIMD `members` + `O(log2 k)` doubling bit-shifts.
+    #[inline(always)]
+    pub fn find_run<S: Isa, T: Text>(
+        &self,
+        simd: S,
+        text: T,
+        from: usize,
+        min_run: usize,
+    ) -> Option<usize> {
+        let len = text.len();
+        if min_run == 0 {
+            return (from <= len).then_some(from);
+        }
+        if from.saturating_add(min_run) > len {
+            return None;
+        }
+        if min_run == 1 {
+            let at = self.first(simd, text, from);
+            return (at < len).then_some(at);
+        }
+        let k = min_run.min(64);
+        by_kind!(self, S, test => find_run_with::<S, T>(simd, test, text, from, k))
+    }
+
+    /// Finds the first offset `>= from` in raw UTF-8 `bytes` where at least `min_run`
+    /// consecutive bytes lie in this set.
+    #[inline(always)]
+    pub fn find_run_bytes<S: Isa>(
+        &self,
+        simd: S,
+        bytes: &[u8],
+        from: usize,
+        min_run: usize,
+    ) -> Option<usize> {
+        self.find_run(simd, Bytes(bytes), from, min_run)
+    }
+
+    /// Returns whether `text` contains at least `min_run` consecutive units in this set,
+    /// dispatching to the active SIMD tier.
+    #[inline]
+    pub fn has_run_bytes(
+        &self,
+        tier: crate::kernel::simd::Tier,
+        text: &[u8],
+        min_run: usize,
+    ) -> bool {
+        if min_run == 0 {
+            return true;
+        }
+        if text.len() < min_run {
+            return false;
+        }
+        struct HasRun<'a> {
+            set: &'a ByteSet,
+            text: &'a [u8],
+            min_run: usize,
+        }
+        impl crate::kernel::simd::SimdTask for HasRun<'_> {
+            type Output = bool;
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) -> bool {
+                self.set
+                    .find_run(simd, Bytes(self.text), 0, self.min_run)
+                    .is_some()
+            }
+        }
+        crate::kernel::simd::dispatch(tier, HasRun { set: self, text, min_run })
+    }
+}
+
+/// Returns a bitmask with bit `i` set iff bits `i..i + k` (`2 <= k <= 64`) of `m` are all set.
+#[inline(always)]
+fn run_starts(mut m: u64, k: usize) -> u64 {
+    let mut rem = k - 1;
+    let mut shift = 1usize;
+    while rem > 0 {
+        let step = shift.min(rem);
+        m &= m >> step;
+        rem -= step;
+        shift <<= 1;
+    }
+    m
+}
+
+#[inline(always)]
+fn find_run_with<S: Isa, T: Text>(
+    simd: S,
+    test: impl Test,
+    text: T,
+    from: usize,
+    k: usize,
+) -> Option<usize> {
+    let len = text.len();
+    let mut at = from;
+    let mut carry = 0usize;
+    while at < len {
+        let count = 64.min(len - at);
+        let m = places::<S, T, 64>(simd, test, text, at, count);
+        if carry > 0 {
+            let lead = (!m).trailing_zeros() as usize;
+            if carry + lead >= k {
+                return Some(at - carry);
+            }
+        }
+        if m != 0 {
+            let starts = run_starts(m, k);
+            if starts != 0 {
+                return Some(at + starts.trailing_zeros() as usize);
+            }
+            carry = if m == u64::MAX {
+                (carry + 64).min(k)
+            } else {
+                (!m).leading_zeros() as usize
+            };
+        } else {
+            carry = 0;
+        }
+        at += 64;
+    }
+    None
 }
 
 /// The first `unit` of `text`, an ASCII character, from `at` on, or the end of the text.

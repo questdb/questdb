@@ -107,6 +107,7 @@ const PREFETCH_ROWS: usize = 24;
 pub struct States<'a> {
     bases: &'a [u64],
     offset: u64,
+    is_prefetched: bool,
 }
 
 impl<'a> States<'a> {
@@ -118,7 +119,16 @@ impl<'a> States<'a> {
     /// aggregate made, unless the call is [`Aggregate::init`]. Nobody else reads or
     /// writes them for `'a`.
     pub unsafe fn new(bases: &'a [u64], offset: u64) -> Self {
-        Self { bases, offset }
+        Self { bases, offset, is_prefetched: false }
+    }
+
+    /// Like [`States::new`], marking the states as already prefetched by the caller so each
+    /// aggregate skips redundant per-row prefetch hints.
+    ///
+    /// # Safety
+    /// As for [`States::new`].
+    pub unsafe fn new_prefetched(bases: &'a [u64], offset: u64) -> Self {
+        Self { bases, offset, is_prefetched: true }
     }
 
     pub fn len(&self) -> usize {
@@ -154,17 +164,18 @@ impl<'a> States<'a> {
         Self {
             bases: self.bases.get(..len).unwrap_or(self.bases),
             offset: self.offset,
+            is_prefetched: self.is_prefetched,
         }
     }
 
     /// Whether the states are likely not in the L2 cache of a core.
     pub fn is_far(&self) -> bool {
-        self.is_wider_than(1 << 20)
+        !self.is_prefetched && self.is_wider_than(1 << 20)
     }
 
     /// Whether the states are likely in none of the caches.
     pub fn is_out_of_cache(&self) -> bool {
-        self.is_wider_than(1 << 24)
+        !self.is_prefetched && self.is_wider_than(1 << 24)
     }
 
     /// Whether a sample of the states lies further apart than `bytes`.
@@ -273,7 +284,7 @@ impl<'a> SharedStates<'a> {
     /// aggregate the caller passes the states to made. Nobody writes them for `'a`, and
     /// nobody else uses them from now on if the aggregate [grows](Aggregate::grows).
     pub unsafe fn new(bases: &'a [u64], offset: u64) -> Self {
-        Self(States { bases, offset })
+        Self(States { bases, offset, is_prefetched: false })
     }
 
     pub fn len(&self) -> usize {
@@ -553,6 +564,12 @@ pub trait Aggregate: Finish {
         None
     }
 
+    /// For an aggregate whose states can accumulate 7..=64 groups via 8-way interleaved
+    /// stack accumulators (or shared per-group counts) without moving rows.
+    fn tally(&self) -> Option<&dyn Tally> {
+        None
+    }
+
     /// For an aggregate that keeps the value of one row per group and decides by
     /// the other arguments and the state which: moves the states on to the rows
     /// they take, lists the places of those rows in the selection in `taken`, and
@@ -561,6 +578,21 @@ pub trait Aggregate: Finish {
     fn takes(&self) -> Option<&dyn Takes> {
         None
     }
+}
+
+/// See [`Aggregate::tally`].
+pub trait Tally {
+    /// Accumulates a dense batch (`group_bytes.len()` rows) into `states` (`counts.len()` group
+    /// states, at most [`fold::TALLY_SLOTS`]) using 8-way interleaved accumulators or shared
+    /// `counts`. Returns `Ok(false)` when the batch cannot be tallied (NULLs, out-of-range
+    /// integers, NaN/Inf, or non-dense input) so the caller falls back to row-by-row updates.
+    fn tally(
+        &self,
+        args: &[Vector],
+        group_bytes: &[u8],
+        counts: &[u32],
+        states: States,
+    ) -> KernelResult<bool>;
 }
 
 /// See [`Aggregate::takes`].

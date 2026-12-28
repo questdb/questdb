@@ -49,7 +49,9 @@ use crate::kernel::expr::ops::time::buckets::{Buckets, FixedBuckets, GridSpec};
 use crate::kernel::expr::types::{nulls, SqlType};
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::row_store::ColumnReader;
-use crate::kernel::simd::Tier;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::{Mask, Simd as StdSimd};
 
 /// The buckets of rows on a grid, which one thread computes.
 pub struct Sampler {
@@ -133,6 +135,14 @@ impl Sampler {
             last,
             grid.fixed_width(first.min(last), first.max(last))?,
         )
+    }
+
+    /// Whether the sampler has a laid grid whose floor is monotone up to `last_raw`.
+    #[inline(always)]
+    pub fn is_monotone_end(&self, last_raw: i64) -> bool {
+        self.grid
+            .as_ref()
+            .is_some_and(|grid| grid.is_monotone_end(last_raw))
     }
 
     /// The first timestamp of the `rows` rows of `column` that is not NULL.
@@ -228,14 +238,15 @@ impl Sampler {
         let buckets = self.timestamps.vector().values::<i64>()?;
         let errors = self.timestamps.errors();
         if self.is_strict && errors.is_empty() && !buckets.is_empty() {
-            let mut last = self.last;
-            let mut is_ordered = true;
-            for &bucket in buckets {
-                is_ordered &= bucket >= last;
-                last = last.max(bucket);
-            }
-            self.last = last;
-            if !is_ordered {
+            let is_ordered = buckets[0] >= self.last && is_ascending_i64(self.tier, buckets);
+            if is_ordered {
+                self.last = buckets[buckets.len() - 1];
+            } else {
+                let mut last = self.last;
+                for &bucket in buckets {
+                    last = last.max(bucket);
+                }
+                self.last = last;
                 return Err(KernelError::query(
                     "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order",
                 ));
@@ -258,16 +269,34 @@ impl Sampler {
         column: &ColumnDesc,
         buckets: &mut [i64],
     ) -> KernelResult<Option<&CellError>> {
-        let (mut last, mut is_ordered) = (self.last, true);
         // SAFETY: forwarded to the caller.
         let (own, errors) = unsafe { self.read(column, buckets.len()) }?;
         if !errors.is_empty() {
             return Ok(self.timestamps.errors().first());
         }
+        if buckets.is_empty() {
+            return Ok(None);
+        }
         match own {
-            &[one] => buckets.fill(one),
+            &[one] => {
+                let is_ordered = one >= self.last;
+                let clamped = self.last.max(one);
+                buckets.fill(clamped);
+                self.last = clamped;
+                if self.is_strict && !is_ordered {
+                    return Err(KernelError::query(
+                        "SAMPLE BY FILL(LINEAR) requires ascending designated timestamp order",
+                    ));
+                }
+                return Ok(None);
+            }
             own => buckets.copy_from_slice(own.get(..buckets.len()).unwrap_or_default()),
         }
+        if buckets[0] >= self.last && is_ascending_i64(self.tier, buckets) {
+            self.last = buckets[buckets.len() - 1];
+            return Ok(None);
+        }
+        let (mut last, mut is_ordered) = (self.last, true);
         for bucket in buckets {
             is_ordered &= *bucket >= last;
             last = last.max(*bucket);
@@ -280,5 +309,70 @@ impl Sampler {
             ));
         }
         Ok(None)
+    }
+}
+
+/// Checks with SIMD whether `values` is monotonically non-decreasing (`values[i] <= values[i + 1]`).
+#[inline(always)]
+pub(crate) fn is_ascending_i64(tier: Tier, values: &[i64]) -> bool {
+    // SAFETY: `values` holds `values.len()` readable `i64` elements.
+    unsafe { is_ascending_ptr(tier, values.as_ptr(), values.len()) }
+}
+
+/// Checks with SIMD whether `len` contiguous (possibly unaligned) `i64` values at `ptr` are
+/// monotonically non-decreasing (`v[i] <= v[i + 1]`).
+///
+/// # Safety
+/// `ptr` must point to at least `len` readable `i64` values.
+#[inline(always)]
+pub(crate) unsafe fn is_ascending_ptr(tier: Tier, ptr: *const i64, len: usize) -> bool {
+    if len <= 1 {
+        return true;
+    }
+    dispatch(tier, IsAscendingPtr { ptr, len })
+}
+
+struct IsAscendingPtr {
+    ptr: *const i64,
+    len: usize,
+}
+
+impl SimdTask for IsAscendingPtr {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        const CHUNK_PAIRS: usize = 256;
+        let pairs = self.len - 1;
+        let mut i = 0usize;
+        while i < pairs {
+            let end = (i + CHUNK_PAIRS).min(pairs);
+            let mut bad = Mask::<i64, 8>::splat(false);
+            while i + 8 <= end {
+                // SAFETY: `i + 8 <= pairs = len - 1`, so offsets `i..i + 9` lie within `len`.
+                let a = unsafe { self.ptr.add(i).cast::<StdSimd<i64, 8>>().read_unaligned() };
+                let b = unsafe {
+                    self.ptr
+                        .add(i + 1)
+                        .cast::<StdSimd<i64, 8>>()
+                        .read_unaligned()
+                };
+                bad |= b.simd_lt(a);
+                i += 8;
+            }
+            if bad.any() {
+                return false;
+            }
+            while i < end {
+                // SAFETY: `i < pairs = len - 1`, so offsets `i` and `i + 1` lie within `len`.
+                let a = unsafe { self.ptr.add(i).read_unaligned() };
+                let b = unsafe { self.ptr.add(i + 1).read_unaligned() };
+                if b < a {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        true
     }
 }

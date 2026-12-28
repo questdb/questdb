@@ -328,42 +328,67 @@ impl<E: SearchEncoding> Segments<E> {
         }
     }
 
-    /// Best non-empty literal that every matching text must contain, for
-    /// batch-buffer pre-filtering of `Shape::Contains` and `Shape::General`.
-    pub fn required_literal(&self) -> Option<&Needle<E>> {
+    /// Up to 4 distinct non-empty literals that every matching text must contain, ranked by
+    /// static selectivity score (best first). Used by adaptive literal selection for patterns
+    /// such as `'%a%b%'`.
+    pub fn required_literals(&self) -> ([Option<&Needle<E>>; 4], usize) {
+        let mut out: [Option<&Needle<E>>; 4] = [None; 4];
+        let mut scores = [(0usize, 0u8, 0usize); 4];
+        let mut count = 0usize;
         match self.shape {
-            Shape::Never | Shape::Always => None,
+            Shape::Never | Shape::Always => return (out, 0),
             Shape::Contains => {
                 let lit = self.literal();
-                (!lit.is_empty()).then_some(lit)
+                if !lit.is_empty() {
+                    out[0] = Some(lit);
+                    count = 1;
+                }
+                return (out, count);
             }
-            _ => {
-                let mut best: Option<&Needle<E>> = None;
-                let mut best_score = (0usize, 0u8, 0usize);
-                let all_segments = std::iter::once(&self.first)
-                    .chain(self.middle.iter())
-                    .chain(self.last.iter());
-                for segment in all_segments {
-                    for piece in segment.pieces.iter() {
-                        if let Piece::Literal { needle, .. } = piece {
-                            if needle.is_empty() {
-                                continue;
-                            }
-                            let score = (
-                                needle.len().min(4),
-                                u8::MAX - needle.rarest_frequency(),
-                                needle.len(),
-                            );
-                            if best.is_none() || score > best_score {
-                                best = Some(needle);
-                                best_score = score;
-                            }
-                        }
+            _ => {}
+        }
+        let all_segments = std::iter::once(&self.first)
+            .chain(self.middle.iter())
+            .chain(self.last.iter());
+        for segment in all_segments {
+            for piece in segment.pieces.iter() {
+                let Piece::Literal { needle, .. } = piece else {
+                    continue;
+                };
+                if needle.is_empty() {
+                    continue;
+                }
+                // Deduplicate identical literals so adaptive probing does not test twice.
+                let is_dup = out[..count].iter().flatten().any(|existing| {
+                    existing.units() == needle.units() && existing.folds() == needle.folds()
+                });
+                if is_dup {
+                    continue;
+                }
+                let score = (
+                    needle.len().min(4),
+                    u8::MAX - needle.rarest_frequency(),
+                    needle.len(),
+                );
+                let mut insert_at = count;
+                while insert_at > 0 && score > scores[insert_at - 1] {
+                    insert_at -= 1;
+                }
+                if insert_at < 4 {
+                    let shift_end = count.min(3);
+                    for j in (insert_at..shift_end).rev() {
+                        out[j + 1] = out[j];
+                        scores[j + 1] = scores[j];
+                    }
+                    out[insert_at] = Some(needle);
+                    scores[insert_at] = score;
+                    if count < 4 {
+                        count += 1;
                     }
                 }
-                best
             }
         }
+        (out, count)
     }
 
     /// Whether `text` matches the pattern, using the active SIMD tier.

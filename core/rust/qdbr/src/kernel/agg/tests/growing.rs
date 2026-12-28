@@ -4005,3 +4005,92 @@ fn texts_borrowers_settle_oom_disarms_remaining_and_visit_short_circuits() {
     }
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// F5: `ApproxCountDistinct` uses zero-copy dense slicing and `fold::gather` without per-row
+/// bounds checks across `Sel::All`, `Sel::Rows`, scalar, NULLs, and >256-row multi-chunk batches.
+#[test]
+fn hll_gather_dense_sparse_and_scalar_all_tiers() {
+    let rows = 600usize;
+    let mut vals: Vec<i64> = (0..rows as i64).map(|i| (i * 19) % 300).collect();
+    vals[0] = i64::MIN;
+    vals[255] = i64::MIN;
+    vals[256] = i64::MIN;
+    vals[599] = i64::MIN;
+    let selected: Vec<u32> = (0..rows as u32).filter(|r| r % 3 != 0).collect();
+    let group_of_all: Vec<usize> = (0..rows).map(|r| r % 5).collect();
+    let group_of_sel: Vec<usize> = (0..selected.len()).map(|i| i % 5).collect();
+    let all_groups = [0, 1, 2, 3, 4];
+
+    for tier in tiers() {
+        let bench = Bench::new();
+        let agg = create_on(
+            tier,
+            Function::ApproxCountDistinct,
+            &[SqlType::LONG],
+            SqlType::LONG,
+            &[12],
+        );
+        let mut heap = Heap::new(bench.tas.allocator());
+        let cols = [Column::of(&vals)];
+        let args = bench.vectors(&cols);
+
+        // 1. Sel::All vs single-row oracle.
+        let mut g_all = Groups::new(&*agg, 5, 0);
+        let b_all = g_all.bases(&group_of_all);
+        agg.update(&args, Sel::All(rows), g_all.states(&b_all), &mut heap)
+            .unwrap();
+        let mut g_ref = Groups::new(&*agg, 5, 0);
+        for (r, &g) in group_of_all.iter().enumerate() {
+            agg.update_all(&args, Sel::Rows(&[r as u32]), g_ref.state(g), &mut heap)
+                .unwrap();
+        }
+        let checks = Checks {
+            name: "hll-all".to_string(),
+            aggregate: &*agg,
+            columns: vec![],
+            result: SqlType::LONG,
+            is_ordered: false,
+            merges: false,
+        };
+        let ba = g_all.bases(&all_groups);
+        let br = g_ref.bases(&all_groups);
+        assert_eq!(
+            bench.results(&checks, g_all.states(&ba), &mut heap),
+            bench.results(&checks, g_ref.states(&br), &mut heap),
+            "HLL Sel::All tier={tier:?}"
+        );
+
+        // 2. Sel::Rows (exercises `fold::gather`) vs single-row oracle.
+        let mut g_sel = Groups::new(&*agg, 5, 0);
+        let b_sel = g_sel.bases(&group_of_sel);
+        agg.update(&args, Sel::Rows(&selected), g_sel.states(&b_sel), &mut heap)
+            .unwrap();
+        let mut g_sref = Groups::new(&*agg, 5, 0);
+        for (&r, &g) in selected.iter().zip(&group_of_sel) {
+            agg.update_all(&args, Sel::Rows(&[r]), g_sref.state(g), &mut heap)
+                .unwrap();
+        }
+        let bs = g_sel.bases(&all_groups);
+        let bsr = g_sref.bases(&all_groups);
+        assert_eq!(
+            bench.results(&checks, g_sel.states(&bs), &mut heap),
+            bench.results(&checks, g_sref.states(&bsr), &mut heap),
+            "HLL Sel::Rows tier={tier:?}"
+        );
+
+        // 3. Scalar constant vector (exercises `gather` shared path).
+        let mut scalar_vec = Vector::new(size_of::<i64>());
+        let one = 777i64;
+        // SAFETY: `one` lives across the call.
+        unsafe { scalar_vec.borrow(&raw const one as *const u8, 1, true) };
+        let s_args = [scalar_vec];
+        let mut g_sc = Groups::new(&*agg, 5, 0);
+        let b_sc = g_sc.bases(&group_of_all);
+        agg.update(&s_args, Sel::All(rows), g_sc.states(&b_sc), &mut heap)
+            .unwrap();
+        let bsc = g_sc.bases(&all_groups);
+        for res in bench.results(&checks, g_sc.states(&bsc), &mut heap) {
+            assert_eq!(res, Outcome::of(1i64));
+        }
+    }
+}

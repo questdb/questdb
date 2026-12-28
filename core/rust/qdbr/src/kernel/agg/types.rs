@@ -41,12 +41,24 @@ pub trait Nullable: Value + PartialEq {
     /// a type without one.
     const NULL: Self;
 
+    /// Whether any value of this type can be NULL.
+    const CAN_BE_NULL: bool = true;
+
     fn is_null(self) -> bool;
 
     /// The values of `values` that are not NULL.
     #[inline(always)]
     fn count_run<S: Simd>(_simd: S, values: &[Self]) -> i64 {
         values.iter().filter(|value| !value.is_null()).count() as i64
+    }
+
+    /// Returns whether no element of `values` is NULL, compiled for the CPU's SIMD tier.
+    #[inline(always)]
+    fn has_no_nulls<S: Simd>(_simd: S, values: &[Self]) -> bool {
+        if !Self::CAN_BE_NULL {
+            return true;
+        }
+        values.iter().all(|value| !value.is_null())
     }
 }
 
@@ -119,9 +131,10 @@ fn is_same<const W: usize>(a: [u64; W], b: [u64; W]) -> bool {
 }
 
 macro_rules! nullable {
-    ($($ty:ty: $null:expr, $value:ident => $is_null:expr, $nulls:expr;)*) => {$(
+    ($($ty:ty: $can_be_null:expr, $null:expr, $value:ident => $is_null:expr, $nulls:expr;)*) => {$(
         impl Nullable for $ty {
             const NULL: Self = $null;
+            const CAN_BE_NULL: bool = $can_be_null;
 
             #[inline(always)]
             fn is_null(self) -> bool {
@@ -133,18 +146,26 @@ macro_rules! nullable {
             fn count_run<S: Simd>(_simd: S, values: &[Self]) -> i64 {
                 (values.len() - $nulls(numbers(values), Self::NULL.0)) as i64
             }
+
+            #[inline(always)]
+            fn has_no_nulls<S: Simd>(_simd: S, values: &[Self]) -> bool {
+                if !Self::CAN_BE_NULL {
+                    return true;
+                }
+                $nulls(numbers(values), Self::NULL.0) == 0
+            }
         }
     )*};
 }
 
 nullable! {
-    Bool: Self(0), _value => false, |_, _| 0;
-    Byte: Self(0), _value => false, |_, _| 0;
-    Short: Self(0), _value => false, |_, _| 0;
-    Uuid: Self([NULL_WORD; 2]), value => is_same(value.0, Self::NULL.0), count_numbers;
-    Decimal128: Self([NULL_WORD, 0]), value => is_same(value.0, Self::NULL.0), count_numbers;
-    Long256: Self([NULL_WORD; 4]), value => is_same(value.0, Self::NULL.0), count_numbers;
-    Decimal256: Self([NULL_WORD, 0, 0, 0]), value => is_same(value.0, Self::NULL.0), count_numbers;
+    Bool: false, Self(0), _value => false, |_, _| 0;
+    Byte: false, Self(0), _value => false, |_, _| 0;
+    Short: false, Self(0), _value => false, |_, _| 0;
+    Uuid: true, Self([NULL_WORD; 2]), value => is_same(value.0, Self::NULL.0), count_numbers;
+    Decimal128: true, Self([NULL_WORD, 0]), value => is_same(value.0, Self::NULL.0), count_numbers;
+    Long256: true, Self([NULL_WORD; 4]), value => is_same(value.0, Self::NULL.0), count_numbers;
+    Decimal256: true, Self([NULL_WORD, 0, 0, 0]), value => is_same(value.0, Self::NULL.0), count_numbers;
 }
 
 macro_rules! nullable_number {
@@ -173,6 +194,32 @@ macro_rules! nullable_number {
                     |values| values.simd_eq(Lanes::splat(null)),
                 );
                 values.len() as i64 - nulls
+            }
+
+            #[inline(always)]
+            fn has_no_nulls<S: Simd>(_simd: S, values: &[Self]) -> bool {
+                const N: usize = 64 / size_of::<$stored>();
+                // SAFETY: the type is the number it wraps.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(values.as_ptr() as *const $stored, values.len())
+                };
+                // SAFETY: as above.
+                let null: $stored = unsafe { std::mem::transmute_copy(&Self::NULL) };
+                let splat = Lanes::<$stored, N>::splat(null);
+                let (chunks, tail) = raw.as_chunks::<N>();
+                let mut found = std::simd::Mask::splat(false);
+                for chunk in chunks {
+                    found |= Lanes::from_array(*chunk).simd_eq(splat);
+                }
+                if found.any() {
+                    return false;
+                }
+                for &v in tail {
+                    if v == null {
+                        return false;
+                    }
+                }
+                true
             }
         }
     )*};
@@ -222,6 +269,22 @@ macro_rules! nullable_float {
                     |values| simd.$is_nonfinite(values),
                 );
                 values.len() as i64 - nulls
+            }
+
+            #[inline(always)]
+            fn has_no_nulls<S: Simd>(simd: S, values: &[Self]) -> bool {
+                const N: usize = 64 / size_of::<$ty>();
+                let (chunks, tail) = values.as_chunks::<N>();
+                for block in chunks.chunks(32) {
+                    let mut nonfinite = std::simd::Mask::splat(false);
+                    for chunk in block {
+                        nonfinite |= simd.$is_nonfinite(Lanes::from_array(*chunk));
+                    }
+                    if nonfinite.any() {
+                        return false;
+                    }
+                }
+                tail.iter().all(|v| v.is_finite())
             }
         }
     )*};
