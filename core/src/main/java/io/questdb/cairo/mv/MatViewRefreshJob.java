@@ -1872,7 +1872,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             @Nullable LongList refreshIntervals,
             long refreshIntervalsBaseTxn,
             int baseTableId,
-            @Nullable CharSequence backlogLostReason
+            @Nullable CharSequence backlogLostReason,
+            boolean hasTruncateKeptIntervals
     ) {
         MatViewCommitFence.resetMatViewState(
                 engine,
@@ -1885,7 +1886,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 refreshIntervals,
                 refreshIntervalsBaseTxn,
                 baseTableId,
-                backlogLostReason
+                backlogLostReason,
+                hasTruncateKeptIntervals
         );
     }
 
@@ -1908,7 +1910,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 viewState.getRefreshIntervals(),
                 viewState.getRefreshIntervalsBaseTxn(),
                 viewState.getBaseTableId(),
-                viewState.getBacklogLostReason()
+                viewState.getBacklogLostReason(),
+                viewState.hasTruncateKeptIntervals()
         );
     }
 
@@ -4447,7 +4450,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 viewState.getRefreshIntervals(),
                 viewState.getRefreshIntervalsBaseTxn(),
                 viewState.getBaseTableId(),
-                viewState.getBacklogLostReason()
+                viewState.getBacklogLostReason(),
+                viewState.hasTruncateKeptIntervals()
         );
     }
 
@@ -5245,7 +5249,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         viewState.getRefreshIntervals(),
                         viewState.getRefreshIntervalsBaseTxn(),
                         viewState.getBaseTableId(),
-                        viewState.getBacklogLostReason()
+                        viewState.getBacklogLostReason(),
+                        viewState.hasTruncateKeptIntervals()
                 );
             } catch (CairoException refused) {
                 // A demote landed between the eager check above and the fence's in-lock re-check, so the
@@ -5588,7 +5593,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     null,
                     -1,
                     viewState.getBaseTableId(),
-                    viewState.getBacklogLostReason()
+                    viewState.getBacklogLostReason(),
+                    false
             );
         }
         viewState.refreshSuccessNoRows(
@@ -5668,7 +5674,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 null,
                 -1,
                 viewState.getBaseTableId(),
-                viewState.getBacklogLostReason()
+                viewState.getBacklogLostReason(),
+                false
         );
     }
 
@@ -5803,7 +5810,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 viewState.getRefreshIntervals(),
                 viewState.getRefreshIntervalsBaseTxn(),
                 viewState.getBaseTableId(),
-                viewState.getBacklogLostReason()
+                viewState.getBacklogLostReason(),
+                viewState.hasTruncateKeptIntervals()
         );
     }
 
@@ -6081,7 +6089,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         viewState.getRefreshIntervals(),
                         viewState.getRefreshIntervalsBaseTxn(),
                         baseTableToken.getTableId(),
-                        viewState.getBacklogLostReason()
+                        viewState.getBacklogLostReason(),
+                        viewState.hasTruncateKeptIntervals()
                 );
                 viewState.setBaseTableId(baseTableToken.getTableId());
                 LOG.info().$("persisted base table id of materialized view [view=").$(viewDefinition.getMatViewToken())

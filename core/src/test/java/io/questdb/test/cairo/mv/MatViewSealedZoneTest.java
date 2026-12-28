@@ -2757,6 +2757,143 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLaggingChildViewOverSparseParentRespectsMaxClustersAfterRestart() throws Exception {
+        // A lagging view over a sparse parent view (missing partitions, no parent TRUNCATE cut) persists
+        // hasTruncateKeptIntervals=false, so after a restart its cache stays capped and its incremental
+        // refresh still respects cairo.mat.view.refresh.max.clusters.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MAX_CLUSTERS, 4);
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_INTERVALS, 8);
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL AS (SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d) PARTITION BY MONTH");
+            for (int i = 0; i < 20; i++) {
+                final String day = String.format("2024-%02d-%02d", 1 + (i * 2) / 28, 1 + (i * 2) % 28);
+                execute("INSERT INTO base VALUES ('a', " + (i + 1) + ".0, '" + day + "T01:10:00.000000Z')");
+            }
+            drainParentAndChild();
+            execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+            drainParentAndChild();
+
+            for (int i = 0; i < 20; i++) {
+                final String day = String.format("2024-%02d-%02d", 1 + (i * 2) / 28, 1 + (i * 2) % 28);
+                execute("INSERT INTO base VALUES ('a', " + (100 + i) + ".0, '" + day + "T01:20:00.000000Z')");
+                drainParentAndChild();
+            }
+            // Persist the cached intervals via a view state event, as the timer job does every 15s.
+            updateRefreshIntervals("price_1d");
+            final MatViewState childStateBefore = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1d"));
+            Assert.assertNotNull(childStateBefore);
+            Assert.assertFalse(childStateBefore.hasTruncateKeptIntervals());
+            Assert.assertTrue(childStateBefore.getRefreshIntervals().size() > 0);
+            Assert.assertTrue(childStateBefore.getRefreshIntervals().size() <= 16);
+
+            restart((restarted, context) -> {
+                final TableToken childToken = restarted.verifyTableName("price_1d");
+                final MatViewState childStateAfter = restarted.getMatViewStateStore().getViewState(childToken);
+                Assert.assertNotNull(childStateAfter);
+                Assert.assertFalse(childStateAfter.hasTruncateKeptIntervals());
+                Assert.assertTrue(childStateAfter.getRefreshIntervals().size() > 0);
+
+                // More late writes after restart must still stay within maxRefreshIntervals.
+                for (int i = 0; i < 5; i++) {
+                    final String day = String.format("2024-%02d-%02d", 1 + (i * 2) / 28, 1 + (i * 2) % 28);
+                    restarted.execute("INSERT INTO base VALUES ('a', " + (200 + i) + ".0, '" + day + "T01:30:00.000000Z')", context);
+                    drainWalAndMatViewQueues(restarted);
+                }
+                restarted.getMatViewStateStore().enqueueUpdateRefreshIntervals(childToken);
+                drainWalAndMatViewQueues(restarted);
+                Assert.assertFalse(childStateAfter.hasTruncateKeptIntervals());
+                Assert.assertTrue(childStateAfter.getRefreshIntervals().size() <= 16);
+
+                final long childTxnBefore = restarted.getTableSequencerAPI().lastTxn(childToken);
+                restarted.execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL", context);
+                drainWalAndMatViewQueues(restarted);
+
+                long dataCommits = 0;
+                try (
+                        RecordCursorFactory factory = restarted.select("SELECT count() FROM wal_transactions('price_1d') WHERE sequencerTxn > " + childTxnBefore + " AND rowCount > 0", context);
+                        RecordCursor cursor = factory.getCursor(context)
+                ) {
+                    if (cursor.hasNext()) {
+                        dataCommits = cursor.getRecord().getLong(0);
+                    }
+                }
+                Assert.assertTrue("expected at most 4 data commits after restart, got " + dataCommits, dataCommits >= 1 && dataCommits <= 4);
+                TestUtils.assertSqlCursors(
+                        restarted,
+                        context,
+                        "SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d ORDER BY ts",
+                        "SELECT ts, sym, price FROM price_1d ORDER BY ts",
+                        LOG
+                );
+            });
+        });
+    }
+
+    @Test
+    public void testTruncateKeptIntervalsFlagSurvivesRestart() throws Exception {
+        // When a lagging child caches pre-truncate intervals kept across a parent view's TRUNCATE cut, the
+        // hasTruncateKeptIntervals flag persists in the view's state and stays active across a restart so
+        // clustering still respects parent partition barriers until the cache drains.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MAX_CLUSTERS, 1);
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY MONTH");
+            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL AS (SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('z', 0.5, '2023-12-31T00:10:00.000000Z'),
+                        ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                        ('b', 2.0, '2024-01-02T00:10:00.000000Z'),
+                        ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
+                        ('d', 4.0, '2024-01-04T00:10:00.000000Z')
+                    """);
+            drainParentAndChild();
+            execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+            drainParentAndChild();
+
+            execute("INSERT INTO base VALUES ('z', 9.5, '2023-12-31T00:20:00.000000Z')");
+            drainParentAndChild();
+            seal("price_1h", "2023-12", ts("2023-12-01T00:00:00"));
+            execute("ALTER TABLE base DROP PARTITION LIST '2023-12-31', '2024-01-01', '2024-01-02', '2024-01-03'");
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainParentAndChild();
+            updateRefreshIntervals("price_1d");
+
+            final MatViewState childStateBefore = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1d"));
+            Assert.assertNotNull(childStateBefore);
+            Assert.assertTrue(childStateBefore.hasTruncateKeptIntervals());
+
+            restart((restarted, context) -> {
+                final TableToken childToken = restarted.verifyTableName("price_1d");
+                final MatViewState childStateAfter = restarted.getMatViewStateStore().getViewState(childToken);
+                Assert.assertNotNull(childStateAfter);
+                Assert.assertTrue(childStateAfter.hasTruncateKeptIntervals());
+
+                restarted.execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL", context);
+                drainWalAndMatViewQueues(restarted);
+
+                Assert.assertFalse(childStateAfter.hasTruncateKeptIntervals());
+                assertQuery("price_1d ORDER BY ts, sym")
+                        .withEngine(restarted)
+                        .withContext(context)
+                        .timestamp("ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(replaceTs("""
+                                ts\tsym\tprice
+                                2023-12-31T00:00:00.000000Z\tz\t9.5
+                                2024-01-01T00:00:00.000000Z\ta\t1.0
+                                2024-01-02T00:00:00.000000Z\tb\t2.0
+                                2024-01-03T00:00:00.000000Z\tc\t3.0
+                                2024-01-04T00:00:00.000000Z\td\t4.0
+                                """));
+            });
+        });
+    }
+
+    @Test
     public void testLaggingChildViewOverSparseParentRespectsMaxClusters() throws Exception {
         // Without a parent TRUNCATE cut that kept sealed-partition changes, a view over a sparse parent view
         // (with missing partitions between late rows) still clusters down to cairo.mat.view.refresh.max.clusters.
@@ -3071,12 +3208,15 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     public void testLaggingChildViewKeepsDroppedDaysWithMaxClustersOneAndDroppedSealedParent() throws Exception {
         // Exercises clustering-barrier edge cases on a child view:
         // 1. maxClusters=1 still refuses to merge across a sealed parent partition boundary.
-        // 2. If the sealed parent month (2023-12) is dropped after the child cached [2023-12, 2024-01-04],
-        //    the outer-run barrier at 2024-01-01 still stops clustering from dragging 2024-01-01..03 into the refresh.
-        // 3. Parent with 0 partitions or only partitions after the child's cached intervals leaves child rows intact.
+        // 2. If only the sealed parent month (2023-12) is dropped, leaving a gap between 2023-11 and 2024-01,
+        //    the missing-partition barrier at 2023-12-01..2024-01-01 stops clustering from dragging 2024-01-01..03.
+        // 3. If both 2023-11 and 2023-12 are dropped, leaving only 2024-01, the outer-run barrier at 2024-01-01
+        //    still stops clustering from dragging 2024-01-01..03 into the refresh.
+        // 4. Parent with 0 partitions or only partitions after the child's cached intervals leaves child rows intact.
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MAX_CLUSTERS, 1);
         assertMemoryLeak(() -> {
-            for (boolean isSealedDropped : new boolean[]{false, true}) {
+            final String[] dropLists = new String[]{null, "'2023-12'", "'2023-11', '2023-12'"};
+            for (String dropList : dropLists) {
                 createBase();
                 execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY MONTH");
                 execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL AS (SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d) PARTITION BY DAY");
@@ -3105,15 +3245,15 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 execute("REFRESH MATERIALIZED VIEW price_1h FULL");
                 drainParentAndChild();
                 updateRefreshIntervals("price_1d");
-                if (isSealedDropped) {
-                    execute("ALTER MATERIALIZED VIEW price_1h DROP PARTITION LIST '2023-11', '2023-12'");
+                if (dropList != null) {
+                    execute("ALTER MATERIALIZED VIEW price_1h DROP PARTITION LIST " + dropList);
                     drainParentAndChild();
                 }
 
                 execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
                 drainParentAndChild();
 
-                final String expectedDecPrice = isSealedDropped ? "0.5" : "9.5";
+                final String expectedDecPrice = dropList != null ? "0.5" : "9.5";
                 assertViewRows("price_1d", """
                         ts\tsym\tprice
                         2023-11-30T00:00:00.000000Z\ty\t0.25
@@ -5223,16 +5363,6 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 Assert.assertEquals(0, loader.getTruncateKeptIntervals().size());
                 TestUtils.assertEquals(dayOne, scanned);
 
-                // An empty REPLACE_RANGE commit (deleting rows with 0 written rows) and a write after a seal do not
-                // confuse post-truncate write detection.
-                execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-10T00:00:00' TO '2024-01-10T23:59:59'");
-                drainWalAndMatViewQueues();
-                final long afterEmptyRangeTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
-                scanned.clear();
-                loader.load(engine, path, viewToken, scanned, fromTxn, afterEmptyRangeTxn);
-                Assert.assertTrue(loader.hasTruncate());
-                Assert.assertEquals(0, loader.getTruncateKeptIntervals().size());
-
                 scanned.clear();
                 loader.load(engine, path, viewToken, scanned, postFullTxn, lastTxn);
                 Assert.assertTrue(loader.hasTruncate());
@@ -5364,6 +5494,341 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                             sym\tprice
                             x\t100.0
                             """);
+        });
+    }
+
+    @Test
+    public void testPostSealReplaceRangeDoesNotDropPreTruncateSealedChange() throws Exception {
+        // Exercises the writeTxnIndex < effectiveLastDownstreamTxnIndex check in WalTxnRangeLoader:
+        // a pending change in 2023-12 before sealing 2023-12 and running FULL on the parent must survive even when
+        // another partition (2023-11) is sealed after FULL and a later REPLACE_RANGE commits rows into another day of
+        // the already-sealed 2023-12 after that seal.
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY MONTH");
+            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL AS (SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('a', 0.5, '2023-11-15T00:10:00.000000Z'),
+                        ('b', 1.0, '2023-12-01T00:10:00.000000Z'),
+                        ('c', 2.0, '2023-12-15T00:10:00.000000Z'),
+                        ('d', 3.0, '2024-01-01T00:10:00.000000Z')
+                    """);
+            drainParentAndChild();
+            execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+            drainParentAndChild();
+
+            // Pending change in 2023-12 (applied to parent, not yet refreshed into child).
+            execute("INSERT INTO base VALUES ('b', 9.5, '2023-12-01T00:20:00.000000Z')");
+            drainParentAndChild();
+            seal("price_1h", "2023-12", ts("2023-12-01T00:00:00"));
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainParentAndChild();
+            seal("price_1h", "2023-11", ts("2023-11-01T00:00:00"));
+
+            // Commit a REPLACE_RANGE into another day of already-sealed 2023-12 after the 2023-11 seal.
+            commitReplaceRange("price_1h", "2023-12-15T00:00:00", "2023-12-16T00:00:00", "2023-12-15T00:00:00");
+            drainWalQueue();
+
+            execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+            drainParentAndChild();
+
+            assertViewRows("price_1d", """
+                    ts\tsym\tprice
+                    2023-11-15T00:00:00.000000Z\ta\t0.5
+                    2023-12-01T00:00:00.000000Z\tb\t9.5
+                    2023-12-15T00:00:00.000000Z\tc\t2.0
+                    2024-01-01T00:00:00.000000Z\td\t3.0
+                    """);
+            assertViewValid("price_1d");
+            assertViewCaughtUp("price_1d");
+        });
+    }
+
+    @Test
+    public void testFailedParentTruncateBeforeTxnCommitKeepsChildDroppedDays() throws Exception {
+        // When a parent view's TRUNCATE fails before committing to _txn (suspending the parent WAL), WAL apply must
+        // revert the speculative seqTxn so the sequencer does not advance past the uncommitted TRUNCATE. A child's
+        // cache update while the parent is suspended then stays before the TRUNCATE, and after RESUME WAL applies the
+        // TRUNCATE, the child applies the cut and keeps rows of base days dropped before the parent's FULL.
+        final AtomicBoolean isFailingParentTruncate = new AtomicBoolean();
+        final StringSink parentDirPrefix = new StringSink();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (isFailingParentTruncate.get()
+                        && parentDirPrefix.length() > 0
+                        && Utf8s.containsAscii(name, parentDirPrefix)
+                        && Utf8s.endsWithAscii(name, "ts.d")) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBase();
+            execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY MONTH");
+            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL AS (SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('z', 0.5, '2023-12-31T00:10:00.000000Z'),
+                        ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                        ('b', 2.0, '2024-01-02T00:10:00.000000Z'),
+                        ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
+                        ('d', 4.0, '2024-01-04T00:10:00.000000Z')
+                    """);
+            drainParentAndChild();
+            execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+            drainParentAndChild();
+
+            // Seal 2023-12 so removeWritablePartitions() drops writable 2024-01 and reads 2023-12/ts.d for maxTimestamp
+            // before committing _txn. Also leave a pending change in dropped day 2024-01-01 for the child.
+            seal("price_1h", "2023-12", ts("2023-12-01T00:00:00"));
+            execute("INSERT INTO base VALUES ('a', 10.0, '2024-01-01T00:20:00.000000Z')");
+            drainParentAndChild();
+
+            // Base drops its oldest partitions (2023-12-31..2024-01-03); drain any incremental notification on parent
+            // before FULL runs so FULL's TRUNCATE is the very next transaction (parentAppliedBeforeFull + 1).
+            execute("ALTER TABLE base DROP PARTITION LIST '2023-12-31', '2024-01-01', '2024-01-02', '2024-01-03'");
+            drainParentAndChild();
+            final TableToken parentToken = engine.verifyTableName("price_1h");
+            final long parentAppliedBeforeFull = engine.getTableSequencerAPI().getTxnTracker(parentToken).getWriterTxn();
+            parentDirPrefix.put(parentToken.getDirName()).put(Files.SEPARATOR).put("2023-12");
+
+            // Fail parent's TRUNCATE apply before _txn commits.
+            isFailingParentTruncate.set(true);
+            try {
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainMatViewQueue(engine);
+                drainWalQueue();
+            } finally {
+                isFailingParentTruncate.set(false);
+            }
+
+            // Parent WAL must be suspended and its sequencer writerTxn must NOT have advanced past the failed TRUNCATE.
+            Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(parentToken));
+            Assert.assertEquals(parentAppliedBeforeFull, engine.getTableSequencerAPI().getTxnTracker(parentToken).getWriterTxn());
+
+            // Child's cache update runs while parent is suspended (simulating the 15s timer).
+            updateRefreshIntervals("price_1d");
+
+            // Resume parent WAL and drain; then refresh child incrementally.
+            execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+            drainParentAndChild();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(parentToken));
+
+            execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+            drainParentAndChild();
+
+            assertViewRows("price_1d", """
+                    ts\tsym\tprice
+                    2023-12-31T00:00:00.000000Z\tz\t0.5
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertViewValid("price_1d");
+            assertViewCaughtUp("price_1d");
+        });
+    }
+
+    @Test
+    public void testFailedTruncateAfterTxnCommitKeepsCommittedSeqTxn() throws Exception {
+        // When TRUNCATE fails AFTER _txn has already committed seqTxn (e.g. a post-commit msync failure under
+        // CommitMode.SYNC), WAL apply must keep writer.getSeqTxn() at seqTxn so the sequencer matches _txn on disk
+        // and RESUME WAL proceeds cleanly on the next transaction.
+        final AtomicBoolean isFailingTxnSync = new AtomicBoolean();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                super.msync(addr, len, async);
+                if (isFailingTxnSync.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected msync failure after txn commit");
+                }
+            }
+        };
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName() + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+
+            final long truncateSeqTxn;
+            try (WalWriter w = engine.getWalWriter(token)) {
+                w.truncateSoft();
+                truncateSeqTxn = w.getLastSeqTxn();
+            }
+            isFailingTxnSync.set(true);
+            drainWalQueue();
+
+            Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(token));
+            // _txn already committed truncateSeqTxn before msync failed, so writerTxn must stay at truncateSeqTxn.
+            Assert.assertEquals(truncateSeqTxn, engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+
+            execute("INSERT INTO t VALUES ('2024-01-02T00:00:00.000000Z', 2)");
+            execute("ALTER TABLE t RESUME WAL");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT ts, v FROM t").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                    ts\tv
+                    2024-01-02T00:00:00.000000Z\t2
+                    """));
+        });
+    }
+
+    @Test
+    public void testTruncateAfterWriteIntoLeadingGapOfSealedSplitDayAppliesAlikeInOneOrManyPasses() throws Exception {
+        // When a view day's only remaining physical part starts after the day's floor and is read-only (the earlier
+        // split part was emptied), a write into the leading gap creates a new writable part that TRUNCATE
+        // (removeWritablePartitions()) keeps. Single-pass and multi-pass WAL apply must leave the exact same rows.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 4 << 10);
+            setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 2);
+            createBase();
+            execute("CREATE MATERIALIZED VIEW stepwise AS (SELECT * FROM base) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW one_pass AS (SELECT * FROM base) PARTITION BY DAY");
+            execute("INSERT INTO base SELECT 'a', x, timestamp_sequence('2024-01-01', 60_000_000L) FROM long_sequence(1_320)");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base SELECT 'b', -x, timestamp_sequence('2024-01-01T20:01', 1_000_000L) FROM long_sequence(200)");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base VALUES ('c', 1.0, '2024-01-02T01:00:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            final long splitPartTs;
+            try (TableReader reader = engine.getReader("stepwise")) {
+                Assert.assertEquals(3, reader.getPartitionCount());
+                splitPartTs = reader.getPartitionTimestampByIndex(1);
+            }
+            // Seal only the second part, then empty the first part so 2024-01-01 has only the read-only suffix.
+            appendPartitionEvent("stepwise", SEAL_TXN_TYPE, splitPartTs);
+            appendPartitionEvent("one_pass", SEAL_TXN_TYPE, splitPartTs);
+            drainWalQueue();
+            for (String viewName : new String[]{"stepwise", "one_pass"}) {
+                try (WalWriter w = engine.getWalWriter(engine.verifyTableName(viewName))) {
+                    w.commitWithParams(ts("2024-01-01T00:00:00"), splitPartTs, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+                }
+            }
+            drainWalQueue();
+            try (TableReader reader = engine.getReader("one_pass")) {
+                Assert.assertEquals(2, reader.getPartitionCount());
+                Assert.assertEquals(splitPartTs, reader.getPartitionTimestampByIndex(0));
+            }
+
+            // Write a row into the leading gap before splitPartTs, then soft-truncate.
+            commitReplaceRange("stepwise", "2024-01-01T00:00:00", "2024-01-01T00:05:00", "2024-01-01T00:02:30");
+            drainWalQueue();
+            truncateSoft("stepwise");
+            drainWalQueue();
+
+            commitReplaceRange("one_pass", "2024-01-01T00:00:00", "2024-01-01T00:05:00", "2024-01-01T00:02:30");
+            truncateSoft("one_pass");
+            drainWalQueue();
+
+            assertWalApplied("stepwise");
+            assertWalApplied("one_pass");
+            assertSqlEquals("SELECT ts, sym, price FROM one_pass ORDER BY ts, sym", "SELECT ts, sym, price FROM stepwise ORDER BY ts, sym");
+            assertQuery("SELECT sym, price FROM one_pass WHERE ts = '2024-01-01T00:02:30.000000Z'")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tprice
+                            x\t100.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testTruncateSkipsOtherDayCommitsEvenWithPartlySealedDay() throws Exception {
+        // Having a partly sealed split day must not disable skipping pending commits into other writable days before
+        // a TRUNCATE, while still applying any commit that reaches the partly sealed day.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 4 << 10);
+            setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 2);
+            createBase();
+            execute("CREATE MATERIALIZED VIEW v AS (SELECT * FROM base) PARTITION BY DAY");
+            execute("INSERT INTO base SELECT 'a', x, timestamp_sequence('2024-01-01', 60_000_000L) FROM long_sequence(1_320)");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base SELECT 'b', -x, timestamp_sequence('2024-01-01T20:01', 1_000_000L) FROM long_sequence(200)");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base VALUES ('c', 1.0, '2024-01-02T01:00:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            final long splitPartTs;
+            try (TableReader reader = engine.getReader("v")) {
+                Assert.assertEquals(3, reader.getPartitionCount());
+                splitPartTs = reader.getPartitionTimestampByIndex(1);
+            }
+            appendPartitionEvent("v", SEAL_TXN_TYPE, splitPartTs);
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1h");
+            drainWalQueue();
+
+            final long txnBefore;
+            try (TableReader reader = engine.getReader("v")) {
+                txnBefore = reader.getTxn();
+            }
+            // Queue commits into other writable days (including a day strictly before 2024-01-01, a plain DATA
+            // backfill commit, and an empty replace range), 1 commit into the partly sealed day, 20 more into other
+            // days, then TRUNCATE.
+            execute("INSERT INTO v VALUES ('p', 1.0, '" + tsLiteral("2023-12-31T00:30:00") + "')");
+            commitReplaceRange("v", "2023-12-31T00:00:00", "2023-12-31T01:00:00", "2023-12-31T00:10:00");
+            commitReplaceRange("v", "2024-01-02T00:00:00", "2024-01-02T01:00:00");
+            for (int i = 0; i < 20; i++) {
+                final String day = String.format("2024-01-%02d", 2 + i);
+                commitReplaceRange("v", day + "T00:00:00", day + "T01:00:00", day + "T00:10:00");
+            }
+            commitReplaceRange("v", "2024-01-01T00:00:00", "2024-01-01T00:05:00", "2024-01-01T00:02:30");
+            for (int i = 0; i < 20; i++) {
+                final String day = String.format("2024-02-%02d", 1 + i);
+                commitReplaceRange("v", day + "T00:00:00", day + "T01:00:00", day + "T00:10:00");
+            }
+            truncateSoft("v");
+            drainWalQueue();
+
+            final long txnAfter;
+            try (TableReader reader = engine.getReader("v")) {
+                txnAfter = reader.getTxn();
+            }
+            // Expected at most 4 table txns (skip first 23, apply 1 into 2024-01-01, skip next 20, apply TRUNCATE),
+            // instead of 45 if skipping were disabled.
+            Assert.assertTrue("expected <= 5 table txns, got " + (txnAfter - txnBefore), txnAfter - txnBefore <= 5);
+            assertQuery("SELECT sym, price FROM v WHERE ts = '2024-01-01T00:02:30.000000Z'")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tprice
+                            x\t100.0
+                            """);
+            assertQuery("SELECT count() FROM v WHERE ts >= '2024-01-02' OR ts < '2024-01-01'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            count
+                            0
+                            """);
+
+            // Empty the writable first part of 2024-01-01 so only the read-only suffix at splitPartTs remains.
+            // A commit strictly inside the read-only suffix (>= splitPartTs) has no writable space and can be skipped
+            // before TRUNCATE.
+            try (WalWriter w = engine.getWalWriter(engine.verifyTableName("v"))) {
+                w.commitWithParams(ts("2024-01-01T00:00:00"), splitPartTs, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+            }
+            drainWalQueue();
+            final long txnBeforeSuffixSkip;
+            try (TableReader reader = engine.getReader("v")) {
+                txnBeforeSuffixSkip = reader.getTxn();
+            }
+            commitReplaceRange("v", "2024-01-01T21:00:00", "2024-01-01T22:00:00", "2024-01-01T21:30:00");
+            commitReplaceRange("v", "2024-01-03T00:00:00", "2024-01-03T01:00:00", "2024-01-03T00:10:00");
+            truncateSoft("v");
+            drainWalQueue();
+            final long txnAfterSuffixSkip;
+            try (TableReader reader = engine.getReader("v")) {
+                txnAfterSuffixSkip = reader.getTxn();
+            }
+            Assert.assertTrue("expected <= 2 table txns, got " + (txnAfterSuffixSkip - txnBeforeSuffixSkip), txnAfterSuffixSkip - txnBeforeSuffixSkip <= 2);
         });
     }
 

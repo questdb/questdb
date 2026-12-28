@@ -113,7 +113,8 @@ public final class MatViewCommitFence {
             @Nullable LongList refreshIntervals,
             long refreshIntervalsBaseTxn,
             int baseTableId,
-            @Nullable CharSequence backlogLostReason
+            @Nullable CharSequence backlogLostReason,
+            boolean hasTruncateKeptIntervals
     ) {
         final Lock lock = acquire(engine);
         try {
@@ -126,7 +127,8 @@ public final class MatViewCommitFence {
                     refreshIntervals,
                     refreshIntervalsBaseTxn,
                     baseTableId,
-                    backlogLostReason
+                    backlogLostReason,
+                    hasTruncateKeptIntervals
             );
         } finally {
             lock.unlock();

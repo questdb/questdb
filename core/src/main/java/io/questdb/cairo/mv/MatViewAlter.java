@@ -316,7 +316,8 @@ public final class MatViewAlter {
                         viewState.getRefreshIntervals(),
                         viewState.getRefreshIntervalsBaseTxn(),
                         viewState.getBaseTableId(),
-                        backlogLostReason
+                        backlogLostReason,
+                        viewState.hasTruncateKeptIntervals()
                 );
                 viewState.markAsInvalid(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
                 if (hasRefreshed) {

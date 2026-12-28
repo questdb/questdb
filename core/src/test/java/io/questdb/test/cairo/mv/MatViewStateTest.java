@@ -230,6 +230,99 @@ public class MatViewStateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHasTruncateKeptIntervalsRoundTrip() throws Exception {
+        // The intervals block ends with hasTruncateKeptIntervals, which earlier builds did not write.
+        // A file with the flag loads it; a legacy block without it defaults to false; reader-based append preserves
+        // it; clear() resets it; and initFromReader clears it when intervals are empty.
+        assertMemoryLeak(() -> {
+            execute("create table base_tok (ts timestamp) timestamp(ts) partition by DAY WAL");
+            final TableToken token = engine.verifyTableName("base_tok");
+            final FilesFacade ff = configuration.getFilesFacade();
+            final int commitMode = configuration.getCommitMode();
+            final LongList intervals = new LongList();
+            intervals.add(100L, 200L);
+            try (Path path = new Path(); BlockFileReader br = new BlockFileReader(configuration)) {
+                path.of(configuration.getDbRoot());
+                final int rootLen = path.size();
+                final MatViewStateReader reader = new MatViewStateReader();
+
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_trunc_kept_true").$(), writer ->
+                        MatViewState.append(1_000L, 7L, false, null, 50L, intervals, 9L, Long.MIN_VALUE, Numbers.LONG_NULL, 0, Long.MIN_VALUE, 3, null, true, writer)
+                );
+                br.of(path.$());
+                reader.of(br, token);
+                assertTrue(reader.hasTruncateKeptIntervals());
+                final MatViewState loadedTrue = new MatViewState(new MatViewDefinition(), null);
+                loadedTrue.initFromReader(reader);
+                assertTrue(loadedTrue.hasTruncateKeptIntervals());
+
+                // reader-based append preserves the flag
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_trunc_kept_copy").$(), writer -> MatViewState.append(reader, writer));
+                br.of(path.$());
+                assertTrue(new MatViewStateReader().of(br, token).hasTruncateKeptIntervals());
+
+                // flag false round-trips as false even with non-empty intervals
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_trunc_kept_false").$(), writer ->
+                        MatViewState.append(1_000L, 7L, false, null, 50L, intervals, 9L, Long.MIN_VALUE, Numbers.LONG_NULL, 0, Long.MIN_VALUE, 3, null, false, writer)
+                );
+                br.of(path.$());
+                reader.of(br, token);
+                assertFalse(reader.hasTruncateKeptIntervals());
+                final MatViewState loadedFalse = new MatViewState(new MatViewDefinition(), null);
+                loadedFalse.initFromReader(reader);
+                assertFalse(loadedFalse.hasTruncateKeptIntervals());
+
+                // empty intervals never leave hasTruncateKeptIntervals true on MatViewState
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_trunc_kept_empty").$(), writer ->
+                        MatViewState.append(1_000L, 7L, false, null, 50L, null, -1L, Long.MIN_VALUE, Numbers.LONG_NULL, 0, Long.MIN_VALUE, 3, null, true, writer)
+                );
+                br.of(path.$());
+                reader.of(br, token);
+                assertTrue(reader.hasTruncateKeptIntervals());
+                final MatViewState loadedEmpty = new MatViewState(new MatViewDefinition(), null);
+                loadedEmpty.initFromReader(reader);
+                assertFalse(loadedEmpty.hasTruncateKeptIntervals());
+
+                // 3-arg appendRefreshIntervals defaults hasTruncateKeptIntervals to false
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_trunc_kept_3arg").$(), writer -> {
+                    appendFirstBlock(writer);
+                    final AppendableBlock block = writer.append();
+                    MatViewState.appendRefreshIntervals(intervals, 9L, block);
+                    block.commit(MatViewState.MAT_VIEW_STATE_FORMAT_EXTRA_INTERVALS_MSG_TYPE);
+                    writer.commit();
+                });
+                br.of(path.$());
+                reader.of(br, token);
+                assertFalse(reader.hasTruncateKeptIntervals());
+                assertEquals(2, reader.getRefreshIntervals().size());
+
+                // legacy intervals block without the trailing flag defaults to false
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_trunc_kept_legacy").$(), writer -> {
+                    appendFirstBlock(writer);
+                    final AppendableBlock block = writer.append();
+                    block.putLong(9L);
+                    block.putInt(2);
+                    block.putLong(100L);
+                    block.putLong(200L);
+                    block.commit(MatViewState.MAT_VIEW_STATE_FORMAT_EXTRA_INTERVALS_MSG_TYPE);
+                    writer.commit();
+                });
+                br.of(path.$());
+                reader.of(br, token);
+                assertFalse(reader.hasTruncateKeptIntervals());
+                assertEquals(2, reader.getRefreshIntervals().size());
+
+                // clear() resets the flag
+                br.of(path.trimTo(rootLen).concat("mv_trunc_kept_true").$());
+                reader.of(br, token);
+                assertTrue(reader.hasTruncateKeptIntervals());
+                reader.clear();
+                assertFalse(reader.hasTruncateKeptIntervals());
+            }
+        });
+    }
+
+    @Test
     public void testBackfillBucketEndsAreMonotonic() {
         final MatViewState state = new MatViewState(new MatViewDefinition(), null);
         assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillBucketEnd());

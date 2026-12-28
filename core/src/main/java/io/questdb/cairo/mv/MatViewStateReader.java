@@ -50,6 +50,7 @@ public class MatViewStateReader implements Mutable {
     private long frozenBoundaryFloor = Numbers.LONG_NULL;
     private int frozenBoundaryLimitHoursOrMonths;
     private boolean hasBacklogLostReason;
+    private boolean hasTruncateKeptIntervals;
     private boolean invalid;
     private long lastPeriodHi = Numbers.LONG_NULL;
     private long lastRefreshBaseTxn = -1;
@@ -81,6 +82,7 @@ public class MatViewStateReader implements Mutable {
         lastPeriodHi = Numbers.LONG_NULL;
         refreshIntervalsBaseTxn = -1;
         refreshIntervals.clear();
+        hasTruncateKeptIntervals = false;
         backfillFrontier = Long.MIN_VALUE;
         frozenBoundaryFloor = Numbers.LONG_NULL;
         frozenBoundaryLimitHoursOrMonths = 0;
@@ -150,6 +152,10 @@ public class MatViewStateReader implements Mutable {
         return refreshIntervalsBaseTxn;
     }
 
+    public boolean hasTruncateKeptIntervals() {
+        return hasTruncateKeptIntervals;
+    }
+
     public boolean isInvalid() {
         return invalid;
     }
@@ -163,6 +169,7 @@ public class MatViewStateReader implements Mutable {
         // Mat view data commit means that cached intervals were applied and should be evicted.
         refreshIntervalsBaseTxn = -1;
         refreshIntervals.clear();
+        hasTruncateKeptIntervals = false;
         // WAL events don't carry the frozen-zone runtime state; reset to defaults so the
         // caller (WalUtils.readMatViewState) can overlay it from the _mv.s state file.
         backfillFrontier = Long.MIN_VALUE;
@@ -187,6 +194,7 @@ public class MatViewStateReader implements Mutable {
         refreshIntervalsBaseTxn = info.getRefreshIntervalsBaseTxn();
         refreshIntervals.clear();
         refreshIntervals.addAll(info.getRefreshIntervals());
+        hasTruncateKeptIntervals = info.hasTruncateKeptIntervals();
         // WAL events don't carry the frozen-zone runtime state; reset to defaults so the
         // caller (WalUtils.readMatViewState) can overlay it from the _mv.s state file.
         backfillFrontier = Long.MIN_VALUE;
@@ -248,6 +256,7 @@ public class MatViewStateReader implements Mutable {
                     refreshIntervals.add(block.getLong(offset));
                     offset += Long.BYTES;
                 }
+                hasTruncateKeptIntervals = block.length() >= offset + Byte.BYTES && block.getBool(offset);
                 // keep going, because the frozen-zone block might follow
                 continue;
             }

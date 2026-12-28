@@ -172,7 +172,14 @@ public final class MatViewBacklog {
                 .I$();
         if (walWriter != null && !engine.isReadOnlyMode()) {
             try {
-                persist(engine, walWriter, viewState, viewState.getRefreshIntervals(), viewState.getRefreshIntervalsBaseTxn());
+                persist(
+                        engine,
+                        walWriter,
+                        viewState,
+                        viewState.getRefreshIntervals(),
+                        viewState.getRefreshIntervalsBaseTxn(),
+                        viewState.hasTruncateKeptIntervals()
+                );
             } catch (Throwable th) {
                 engine.handleDataSyncFailure(th);
                 LOG.error().$("could not persist lost materialized view backlog, keeping the marker in memory [view=").$(viewToken)
@@ -303,8 +310,11 @@ public final class MatViewBacklog {
                 } else {
                     capIntervals(configuration, intervals, null);
                 }
+                final boolean hasTruncateKeptIntervals = hasTruncate
+                        ? txnRangeLoader.hasTruncateKeptChanges()
+                        : (intervals.size() > 0 && viewState.hasTruncateKeptIntervals());
                 if (isCachePersisted) {
-                    persist(engine, walWriter, viewState, intervals, scanToTxn);
+                    persist(engine, walWriter, viewState, intervals, scanToTxn, hasTruncateKeptIntervals);
                 }
                 viewState.setRefreshIntervals(intervals);
                 if (hasTruncate) {
@@ -330,7 +340,8 @@ public final class MatViewBacklog {
             WalWriter walWriter,
             MatViewState viewState,
             LongList refreshIntervals,
-            long refreshIntervalsBaseTxn
+            long refreshIntervalsBaseTxn,
+            boolean hasTruncateKeptIntervals
     ) {
         MatViewCommitFence.resetMatViewState(
                 engine,
@@ -343,7 +354,8 @@ public final class MatViewBacklog {
                 refreshIntervals,
                 refreshIntervalsBaseTxn,
                 viewState.getBaseTableId(),
-                viewState.getBacklogLostReason()
+                viewState.getBacklogLostReason(),
+                hasTruncateKeptIntervals
         );
     }
 

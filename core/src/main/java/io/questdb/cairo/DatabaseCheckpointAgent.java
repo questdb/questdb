@@ -1159,7 +1159,9 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                         final LongList capBarriers;
                         if (hasTruncate) {
                             capBarriers = walTxnRangeLoader.hasTruncateKeptChanges() ? walTxnRangeLoader.getTruncateBarriers() : null;
-                        } else if (baseTxReader != null && intervals.size() > (configuration.getMatViewMaxRefreshIntervals() << 1)) {
+                        } else if (baseTxReader != null
+                                && matViewStateReader.hasTruncateKeptIntervals()
+                                && intervals.size() > (configuration.getMatViewMaxRefreshIntervals() << 1)) {
                             MatViewRefreshJob.collectBaseViewClusterBarriers(baseTxReader, intervals, barriers);
                             capBarriers = barriers;
                         } else {
@@ -1167,6 +1169,10 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                         }
                         MatViewBacklog.capIntervals(configuration, intervals, capBarriers);
                     }
+
+                    final LongList finalIntervals = intervals.size() > 0 || hasTruncate ? intervals : matViewStateReader.getRefreshIntervals();
+                    final boolean hasTruncateKeptIntervals = finalIntervals.size() > 0
+                            && (hasTruncate ? walTxnRangeLoader.hasTruncateKeptChanges() : matViewStateReader.hasTruncateKeptIntervals());
 
                     // Rewrite the mat view state with updated intervals
                     path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(matViewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
@@ -1177,7 +1183,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                             matViewStateReader.isInvalid(),
                             matViewStateReader.getInvalidationReason(),
                             matViewStateReader.getLastPeriodHi(),
-                            intervals.size() > 0 || hasTruncate ? intervals : matViewStateReader.getRefreshIntervals(),
+                            finalIntervals,
                             checkpointBaseSeqTxn,
                             matViewStateReader.getBackfillFrontier(),
                             matViewStateReader.getFrozenBoundaryFloor(),
@@ -1185,6 +1191,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                             matViewStateReader.getBackfillBucketEnd(),
                             baseTableId,
                             matViewStateReader.getBacklogLostReason(),
+                            hasTruncateKeptIntervals,
                             matViewFileWriter
                     );
 

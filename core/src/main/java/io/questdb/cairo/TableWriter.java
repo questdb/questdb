@@ -4343,6 +4343,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return txWriter.getRowCount();
     }
 
+    public long getCommittedSeqTxn() {
+        return txWriter.getCommittedSeqTxn();
+    }
+
     public long getSeqTxn() {
         return txWriter.getSeqTxn();
     }
@@ -4756,18 +4760,34 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
-     * Returns true when any logical partition is split across at least one read-only physical part and at least one
-     * writable physical part. {@link #removeWritablePartitions()} keeps the writable parts of such a logical
-     * partition, so WAL apply cannot skip earlier data transactions before a {@code TRUNCATE} when this is true.
+     * Returns true when {@code [loTs, hiTsExcl)} reaches a logical partition that has at least one read-only physical
+     * part and room for new rows: either an existing writable part, or a first physical part that starts strictly after
+     * the logical partition's floor (leaving a writable leading gap). {@link #removeWritablePartitions()} keeps the
+     * entire logical partition whenever it has a read-only part, so WAL apply cannot skip a data commit reaching such
+     * a partition before a {@code TRUNCATE}.
      */
-    public boolean hasPartlyReadOnlyPartition() {
-        int i = 0;
+    public boolean overlapsReadOnlyPartitionWithWritableSpace(long loTs, long hiTsExcl) {
         final int n = txWriter.getPartitionCount();
+        if (n == 0 || partitionBy == PartitionBy.NONE || loTs >= hiTsExcl) {
+            return false;
+        }
+        int i;
+        if (loTs <= txWriter.getPartitionTimestampByIndex(0)) {
+            i = 0;
+        } else {
+            final long startLogicalLo = txWriter.getLogicalPartitionTimestamp(loTs);
+            final int lookup = txWriter.findAttachedPartitionIndexByLoTimestamp(startLogicalLo);
+            i = lookup < 0 ? -lookup - 1 : lookup;
+        }
         while (i < n) {
-            final long logicalTs = txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i));
+            final long firstPartTs = txWriter.getPartitionTimestampByIndex(i);
+            final long logicalLo = txWriter.getLogicalPartitionTimestamp(firstPartTs);
+            if (logicalLo >= hiTsExcl) {
+                return false;
+            }
             boolean hasReadOnly = false;
             boolean hasWritable = false;
-            while (i < n && txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i)) == logicalTs) {
+            while (i < n && txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i)) == logicalLo) {
                 if (txWriter.isPartitionReadOnly(i)) {
                     hasReadOnly = true;
                 } else {
@@ -4775,7 +4795,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 }
                 i++;
             }
-            if (hasReadOnly && hasWritable) {
+            if (hasReadOnly && (hasWritable || (firstPartTs > logicalLo && loTs < firstPartTs))) {
                 return true;
             }
         }

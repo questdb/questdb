@@ -301,8 +301,8 @@ public class MatViewState implements QuietCloseable {
     // skips its monitor. Written under the monitor.
     private volatile boolean hasParkedRangeRefreshes;
     // True when refreshIntervals may hold pre-truncate changes kept across a parent materialized view's TRUNCATE
-    // cut (or loaded from disk after a restart/restore with non-empty cached intervals). Only then does a child
-    // view's refresh or cache cap enforce parent partition barriers, keeping sparse views over views at maxClusters.
+    // cut. Only then does a child view's refresh or cache cap enforce parent partition barriers, keeping sparse
+    // views over views at maxClusters. Persisted with the intervals block in _mv.s and MAT_VIEW_INVALIDATE events.
     // Protected by this.latch (and cleared with refreshIntervals).
     private volatile boolean hasTruncateKeptIntervals;
     private volatile boolean invalid;
@@ -569,6 +569,42 @@ public class MatViewState implements QuietCloseable {
             @Nullable CharSequence backlogLostReason,
             @NotNull BlockFileWriter writer
     ) {
+        append(
+                lastRefreshTimestamp,
+                lastRefreshBaseTxn,
+                invalid,
+                invalidationReason,
+                lastPeriodHi,
+                refreshIntervals,
+                refreshIntervalsBaseTxn,
+                backfillFrontier,
+                frozenBoundaryFloor,
+                frozenBoundaryLimitHoursOrMonths,
+                backfillBucketEnd,
+                baseTableId,
+                backlogLostReason,
+                false,
+                writer
+        );
+    }
+
+    public static void append(
+            long lastRefreshTimestamp,
+            long lastRefreshBaseTxn,
+            boolean invalid,
+            @Nullable CharSequence invalidationReason,
+            long lastPeriodHi,
+            @Nullable LongList refreshIntervals,
+            long refreshIntervalsBaseTxn,
+            long backfillFrontier,
+            long frozenBoundaryFloor,
+            int frozenBoundaryLimitHoursOrMonths,
+            long backfillBucketEnd,
+            int baseTableId,
+            @Nullable CharSequence backlogLostReason,
+            boolean hasTruncateKeptIntervals,
+            @NotNull BlockFileWriter writer
+    ) {
         AppendableBlock block = writer.append();
         appendState(lastRefreshBaseTxn, invalid, invalidationReason, block);
         block.commit(MAT_VIEW_STATE_FORMAT_MSG_TYPE);
@@ -579,7 +615,7 @@ public class MatViewState implements QuietCloseable {
         appendPeriodHi(lastPeriodHi, block);
         block.commit(MAT_VIEW_STATE_FORMAT_EXTRA_PERIOD_MSG_TYPE);
         block = writer.append();
-        appendRefreshIntervals(refreshIntervals, refreshIntervalsBaseTxn, block);
+        appendRefreshIntervals(refreshIntervals, refreshIntervalsBaseTxn, hasTruncateKeptIntervals, block);
         block.commit(MAT_VIEW_STATE_FORMAT_EXTRA_INTERVALS_MSG_TYPE);
         block = writer.append();
         appendFrozenZoneState(backfillFrontier, frozenBoundaryFloor, frozenBoundaryLimitHoursOrMonths, backfillBucketEnd, block);
@@ -607,6 +643,7 @@ public class MatViewState implements QuietCloseable {
                     refreshState.getBackfillBucketEnd(),
                     refreshState.getBaseTableId(),
                     refreshState.getBacklogLostReason(),
+                    refreshState.hasTruncateKeptIntervals(),
                     writer
             );
         } else {
@@ -657,6 +694,16 @@ public class MatViewState implements QuietCloseable {
             long refreshIntervalsBaseTxn,
             @NotNull AppendableBlock block
     ) {
+        appendRefreshIntervals(refreshIntervals, refreshIntervalsBaseTxn, false, block);
+    }
+
+    // kept public for tests
+    public static void appendRefreshIntervals(
+            @Nullable LongList refreshIntervals,
+            long refreshIntervalsBaseTxn,
+            boolean hasTruncateKeptIntervals,
+            @NotNull AppendableBlock block
+    ) {
         block.putLong(refreshIntervalsBaseTxn);
         if (refreshIntervals != null) {
             block.putInt(refreshIntervals.size());
@@ -666,6 +713,7 @@ public class MatViewState implements QuietCloseable {
         } else {
             block.putInt(-1);
         }
+        block.putBool(hasTruncateKeptIntervals);
     }
 
     // kept public for tests
@@ -1582,15 +1630,19 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
-     * Returns true when the view keeps a backlog that is not known to be lost: it has completed a refresh, its state
-     * knows the id of its base table, and no lost cause is set. While such a view is invalid, it keeps recording its
-     * base table's changes in its refresh-interval cache, and holds back base WAL purging at its cache position, see
-     * {@link MatViewBacklog}.
+     * Returns true when the cached refresh intervals may hold pre-truncate changes kept across a parent materialized
+     * view's TRUNCATE cut, so clustering and cache capping must stop at parent partition boundaries.
      */
     public boolean hasTruncateKeptIntervals() {
         return hasTruncateKeptIntervals;
     }
 
+    /**
+     * Returns true when the view keeps a backlog that is not known to be lost: it has completed a refresh, its state
+     * knows the id of its base table, and no lost cause is set. While such a view is invalid, it keeps recording its
+     * base table's changes in its refresh-interval cache, and holds back base WAL purging at its cache position, see
+     * {@link MatViewBacklog}.
+     */
     public boolean hasTrackedBacklog() {
         return lastRefreshBaseTxn != -1 && baseTableId != BASE_TABLE_ID_UNKNOWN && backlogLostReason == null;
     }
@@ -1615,9 +1667,7 @@ public class MatViewState implements QuietCloseable {
         this.lastPeriodHi = reader.getLastPeriodHi();
         this.refreshIntervalsBaseTxn = reader.getRefreshIntervalsBaseTxn();
         setRefreshIntervals(reader.getRefreshIntervals());
-        // After a restart or checkpoint restore, persisted intervals may include pre-truncate changes kept
-        // across a parent view's TRUNCATE cut; keep partition barriers active until this cache drains.
-        this.hasTruncateKeptIntervals = reader.getRefreshIntervals().size() > 0;
+        this.hasTruncateKeptIntervals = reader.hasTruncateKeptIntervals() && reader.getRefreshIntervals().size() > 0;
         // Restore the frozen-zone runtime state. Defaults (MIN_VALUE / LONG_NULL) when the
         // state file predates the frozen-zone feature or no backfill/refresh has persisted it.
         final long frontier = reader.getBackfillFrontier();
