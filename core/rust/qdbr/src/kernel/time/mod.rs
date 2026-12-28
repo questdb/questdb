@@ -63,6 +63,7 @@
 
 pub mod asof;
 pub(crate) mod clocks;
+#[cfg(feature = "jni-exports")]
 mod ffi;
 pub mod horizon;
 pub mod horizon_agg;

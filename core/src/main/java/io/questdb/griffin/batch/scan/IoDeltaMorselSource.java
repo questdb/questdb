@@ -1303,7 +1303,8 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                     return false;
                 }
                 subHi = subLo;
-                subLo = (int) Math.max(0L, subHi - subframeSize);
+                // subframes start at multiples of their size in either direction, so the first one read may be short
+                subLo = (int) ((subHi - 1) / subframeSize * subframeSize);
             } else {
                 if (subHi >= logicalRows) {
                     return false;

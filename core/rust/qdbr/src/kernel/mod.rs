@@ -118,7 +118,6 @@
 
 pub mod agg;
 pub mod bitmap_index;
-#[cfg(feature = "jni-exports")]
 mod boundary;
 pub mod covering;
 pub mod dictionary;
@@ -129,7 +128,6 @@ pub mod fill;
 mod fixtures;
 pub mod group;
 pub mod hash;
-#[cfg(feature = "jni-exports")]
 pub mod held;
 pub mod join;
 pub mod key_columns;

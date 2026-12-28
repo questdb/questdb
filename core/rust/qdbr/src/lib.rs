@@ -25,6 +25,8 @@
 #![feature(allocator_api)]
 #![feature(maybe_uninit_fill)]
 #![feature(portable_simd)]
+// Enterprise links the crate without the entry points, which are the only users of some of it.
+#![cfg_attr(not(feature = "jni-exports"), allow(dead_code, unused_imports))]
 extern crate core;
 pub extern crate jni;
 

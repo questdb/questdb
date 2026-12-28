@@ -54,6 +54,7 @@ use alloc_checked::claim::Claim;
 use json::Elements;
 use std::simd::Simd;
 
+#[cfg(feature = "jni-exports")]
 pub mod ffi;
 mod json;
 #[cfg(test)]
