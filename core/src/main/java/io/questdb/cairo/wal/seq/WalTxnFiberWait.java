@@ -39,6 +39,7 @@ import io.questdb.std.Os;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 /**
  * Cooperatively parks a mounted fiber on a timer or writer-event queue until a wake signal,
@@ -51,21 +52,27 @@ public final class WalTxnFiberWait {
     }
 
     /**
+     * Parks the mounted fiber on {@code eventQueue} with a bounded {@code waitMs} timer backstop,
+     * re-checking {@code wakeSeqSupplier.getAsLong() != observedSeq} after arming the queue so no
+     * signal can be lost. Returns {@code false} when no suspendable fiber is mounted.
+     */
+    public static boolean parkEvent(
+            CairoEngine engine, FiberEventWaitQueue eventQueue, LongSupplier wakeSeqSupplier,
+            long observedSeq, long waitMs, boolean checkCancellation
+    ) {
+        return parkInternal(engine.getConfiguration(), engine.getTimerShards(), null, null, eventQueue,
+                wakeSeqSupplier, observedSeq, waitMs, checkCancellation, "Transaction publication wait aborted, connection closing");
+    }
+
+    /**
      * Parks the mounted fiber until {@code waitMs} elapses or cancellation/shutdown fires.
      * Uses {@code engine.getTimerShards()} directly so protocols that do not bind a query
      * circuit breaker (ILP/HTTP, QWP) still park cooperatively. Returns {@code false} when no
      * suspendable fiber is mounted.
      */
     public static boolean parkTimer(CairoEngine engine, long waitMs) {
-        return parkInternal(
-                engine.getConfiguration(),
-                engine.getTimerShards(),
-                null,
-                null,
-                null,
-                waitMs,
-                "Transaction publication wait aborted, connection closing"
-        );
+        return parkInternal(engine.getConfiguration(), engine.getTimerShards(), null, null, null,
+                null, 0L, waitMs, true, "Transaction publication wait aborted, connection closing");
     }
 
     /**
@@ -75,20 +82,10 @@ public final class WalTxnFiberWait {
      * suspendable fiber is mounted.
      */
     public static boolean parkWriterEvent(
-            CairoEngine engine,
-            TableToken tableToken,
-            FiberEventWaitQueue eventQueue,
-            long waitMs
+            CairoEngine engine, TableToken tableToken, FiberEventWaitQueue eventQueue, long waitMs
     ) {
-        return parkInternal(
-                engine.getConfiguration(),
-                engine.getTimerShards(),
-                engine,
-                tableToken,
-                eventQueue,
-                waitMs,
-                "Transaction publication wait aborted, connection closing"
-        );
+        return parkInternal(engine.getConfiguration(), engine.getTimerShards(), engine, tableToken, eventQueue,
+                null, 0L, waitMs, true, "Transaction publication wait aborted, connection closing");
     }
 
     /**
@@ -107,7 +104,10 @@ public final class WalTxnFiberWait {
             @Nullable CairoEngine engine,
             @Nullable TableToken tableToken,
             @Nullable FiberEventWaitQueue eventQueue,
+            @Nullable LongSupplier wakeSeqSupplier,
+            long observedSeq,
             long waitMs,
+            boolean checkCancellation,
             String abortMessage
     ) {
         if (!SuspensionScope.isFiberMode() || !Fiber.isMounted()) {
@@ -117,30 +117,32 @@ public final class WalTxnFiberWait {
         if (fiber == null || timerShards == null) {
             return false;
         }
-        final CancellationBinding.Source cancellationSource = SuspensionScope.getCancellationSource();
-        FiberCancellationSignal cancellationSignal = SuspensionScope.getCancellationSignal();
-        long cancellationSignalGeneration = SuspensionScope.getCancellationSignalGeneration();
-        FiberCancellationSignal supplementalCancellationSignal = SuspensionScope.getSupplementalCancellationSignal();
-        final long supplementalCancellationSignalGeneration = SuspensionScope.getSupplementalCancellationSignalGeneration();
-        if (cancellationSignal == null && cancellationSource != null) {
-            final CancellationBinding binding = SuspensionScope.getCancellationBindingScratch();
-            cancellationSource.copyCancelledFlagTo(binding);
-            final AtomicBoolean cancelledFlag = binding.getFlag();
-            if (cancelledFlag instanceof FiberCancellationSignal signal) {
-                cancellationSignal = signal;
-                cancellationSignalGeneration = binding.getGeneration(signal);
+        final CancellationBinding.Source cancellationSource = checkCancellation ? SuspensionScope.getCancellationSource() : null;
+        FiberCancellationSignal cancellationSignal = checkCancellation ? SuspensionScope.getCancellationSignal() : null;
+        long cancellationSignalGeneration = checkCancellation ? SuspensionScope.getCancellationSignalGeneration() : 0L;
+        FiberCancellationSignal supplementalCancellationSignal = checkCancellation ? SuspensionScope.getSupplementalCancellationSignal() : null;
+        final long supplementalCancellationSignalGeneration = checkCancellation ? SuspensionScope.getSupplementalCancellationSignalGeneration() : 0L;
+        if (checkCancellation) {
+            if (cancellationSignal == null && cancellationSource != null) {
+                final CancellationBinding binding = SuspensionScope.getCancellationBindingScratch();
+                cancellationSource.copyCancelledFlagTo(binding);
+                final AtomicBoolean cancelledFlag = binding.getFlag();
+                if (cancelledFlag instanceof FiberCancellationSignal signal) {
+                    cancellationSignal = signal;
+                    cancellationSignalGeneration = binding.getGeneration(signal);
+                }
             }
+            if (supplementalCancellationSignal == cancellationSignal) {
+                supplementalCancellationSignal = null;
+            }
+            throwIfCancelled(
+                    cancellationSource,
+                    cancellationSignal,
+                    cancellationSignalGeneration,
+                    supplementalCancellationSignal,
+                    supplementalCancellationSignalGeneration
+            );
         }
-        if (supplementalCancellationSignal == cancellationSignal) {
-            supplementalCancellationSignal = null;
-        }
-        throwIfCancelled(
-                cancellationSource,
-                cancellationSignal,
-                cancellationSignalGeneration,
-                supplementalCancellationSignal,
-                supplementalCancellationSignalGeneration
-        );
         final long wakeIntervalMillis = Math.max(1, configuration.getQueryContinuationWakeIntervalMillis());
         final long chunk = Math.max(1, Math.min(waitMs, wakeIntervalMillis));
         final int sourceCount = 1
@@ -167,8 +169,8 @@ public final class WalTxnFiberWait {
             if (!coordinator.armTimer(waitToken, timerShards, configuration.getMillisecondClock(), chunk)) {
                 throw CairoException.nonCritical().put(abortMessage);
             }
-            if (eventQueue != null && engine != null && tableToken != null
-                    && (!engine.isWriterBusy(tableToken) || engine.isReadOnlyMode())) {
+            if (eventQueue != null && ((wakeSeqSupplier != null && wakeSeqSupplier.getAsLong() != observedSeq)
+                    || (engine != null && tableToken != null && (!engine.isWriterBusy(tableToken) || engine.isReadOnlyMode())))) {
                 if (coordinator.preferPendingCancel(waitToken, FiberWaitCoordinator.REASON_NONE) == FiberWaitCoordinator.REASON_CANCEL) {
                     throwCancelled(cancellationSource);
                 }

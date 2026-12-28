@@ -435,6 +435,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             // the cache needs its own hook into recordCommittedTable to keep
             // durable-ack bookkeeping in sync with a salvaged txn.
             this.tudCache.setCommittedTxnConsumer(committedTxnConsumer);
+            // WebSocket QWP acknowledges batches with STATUS_OK only after rows
+            // are committed to storage (never while sitting solely in RAM).
+            this.tudCache.setAwaitBufferedCommit(true);
             // Each table keeps its schema parse on its cache entry, so the parses
             // never outlive the tables this connection holds open.
             this.streamingDecoder.setSchemaCache(tudCache);
@@ -1691,10 +1694,12 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
 
         // Drop any durable-ack state; the connection is going away, so even if
-        // uploads complete later, there is nobody left to notify.
+        // uploads complete later, there is nobody left to notify. Keep
+        // awaitBufferedCommit enabled so pooled state reuse preserves WebSocket
+        // flush-before-OK semantics.
         durableAckEnabled = false;
         if (tudCache != null) {
-            tudCache.setAwaitBufferedCommit(false);
+            tudCache.setAwaitBufferedCommit(true);
         }
         durableAckTiers = DurabilityTier.NONE;
         pendingAckSeqTxns.clear();
@@ -2051,11 +2056,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     public void reject(Status status, CharSequence errorText, long fd) {
         if (!roleChangeClosePending
                 && (status == Status.INTERNAL_ERROR || status == Status.NOT_ACCEPTING_WRITES || status == Status.DICTIONARY_GAP)
-                && tudCache != null && tudCache.hasCommittedAnyInLastBatch()) {
-            // An earlier staged table in this unacked frame or deferred group already committed;
+                && tudCache != null && tudCache.hasCommittedNonDedupInLastBatch()) {
+            // An earlier non-DEDUP staged table in this unacked frame or deferred group already committed;
             // escalate retriable statuses to terminal SCHEMA_MISMATCH to prevent replay duplication.
-            // Never escalate transient role-change refusals (roleChangeClosePending == true):
-            // store-and-forward clients must reconnect on failover rather than permanently halting.
+            // Tables with DEDUP keys absorb replays idempotently, and transient role-change refusals
+            // (roleChangeClosePending == true) must reconnect on failover rather than permanently halting.
             status = Status.SCHEMA_MISMATCH;
             tudCache.setDistressed();
         }
@@ -2085,9 +2090,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     public void setDurableAckEnabled(boolean durableAckEnabled) {
         this.durableAckEnabled = durableAckEnabled;
-        if (tudCache != null) {
-            tudCache.setAwaitBufferedCommit(durableAckEnabled);
-        }
     }
 
     public void setDurableAckTiers(int tiers) {

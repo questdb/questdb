@@ -41,6 +41,8 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
+import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.WalWriter;
@@ -107,13 +109,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     private final StagedTableWriterBatch.CommitCallback<WalTableUpdateDetails> stagedCommitCallback = new StagedTableWriterBatch.CommitCallback<>() {
         @Override
         public @Nullable Throwable afterFinish(StagedTableWriterBatch<WalTableUpdateDetails> batch, @Nullable Throwable primaryFailure) {
-            if (batch.hasAcceptedAny()) {
-                hasCommittedAnyInLastBatch = true;
-            }
             Throwable reportFailure = null;
             for (int i = 0, n = batch.size(); i < n; i++) {
                 final WalTableUpdateDetails tud = batch.getTag(i);
                 if (batch.isAccepted(i)) {
+                    latchCommittedNonDedup(tud);
                     advanceStructureCheckGate(tud);
                     if (tud.isWal() && tud.getTableToken() != engine.getTableTokenIfExists(tud.getTableToken().getTableName())) {
                         tud.setWriterInError();
@@ -167,6 +167,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     };
     private CommittedTxnConsumer activeCommitConsumer;
     private Utf8Sequence activeDiscardedTableName;
+    private boolean awaitBufferedCommit;
     private volatile int cachedTableCount;
     // Optional callback mirroring commitAll(consumer)'s: invoked after a
     // successful salvage commit (see salvageBufferedRows), which bypasses
@@ -177,12 +178,12 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // tud.commitIfMaxUncommittedRowsCountReached()) also has no direct consumer
     // hook; the commit entry points reconcile that advance through
     // reportCommittedTxn() before acknowledging the frame.
-    private boolean awaitBufferedCommit;
     private CommittedTxnConsumer committedTxnConsumer;
     private MemoryMARW ddlMem;
     private LowerCaseCharSequenceObjHashMap<String> failedSchemaFeedback;
-    // Latched once any table in a staged multi-table commit crosses acceptance; prevents replay duplication.
-    private boolean hasCommittedAnyInLastBatch = false;
+    // Latched once any non-DEDUP table in a staged multi-table commit or deferred group crosses acceptance;
+    // prevents replay duplication while letting DEDUP-only groups retry idempotently.
+    private boolean hasCommittedNonDedupInLastBatch = false;
     // Latched when any materialized view commits rows on this connection until
     // QwpIngressProcessorState advances the cumulative ack watermark over them (or
     // clears/resets the cache). A managed-zone refusal while committed view rows stay
@@ -313,7 +314,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 }
             }
         }
-        hasCommittedAnyInLastBatch = false;
+        hasCommittedNonDedupInLastBatch = false;
     }
 
     public void clearCommittedMatViewRows() {
@@ -394,8 +395,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         reportCommittedTxn(tud, consumer);
     }
 
-    public boolean hasCommittedAnyInLastBatch() {
-        if (hasCommittedAnyInLastBatch) {
+    public boolean hasCommittedNonDedupInLastBatch() {
+        if (hasCommittedNonDedupInLastBatch) {
             return true;
         }
         if (stagedWriterCount == 0) {
@@ -406,7 +407,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
             if (tud.getWriter() instanceof StagedTableWriter staged
                     && (staged.hasAcceptedStagedCommit()
-                    || staged.getStagedCommitCount() > tud.getLastReportedStagedCommitCount())) {
+                    || staged.getStagedCommitCount() > tud.getLastReportedStagedCommitCount())
+                    && isNonDedupTable(tud)) {
                 return true;
             }
         }
@@ -532,7 +534,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                         tud.commitIfMaxUncommittedRowsCountReached();
                         stagedCommitted = tud.getWriter() instanceof StagedTableWriter && tud.isFirstRow();
                         if (stagedCommitted) {
-                            hasCommittedAnyInLastBatch = true;
+                            latchCommittedNonDedup(tud);
                         }
                         advanceStructureCheckGate(tud);
                     }
@@ -909,16 +911,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         releasedTableCount = 0;
         stagedBatch.clear();
         droppedTuds.clear();
-        hasCommittedAnyInLastBatch = false;
+        hasCommittedNonDedupInLastBatch = false;
         hasCommittedMatViewRows = false;
         waitedNanos = 0;
     }
 
-    /**
-     * Registers the callback invoked after a successful salvage commit in
-     * {@link #salvageBufferedRows}, called from both {@link #evictStaleTud}
-     * and {@link #applyPendingStructureChanges}. See {@link #committedTxnConsumer}.
-     */
     public void setAwaitBufferedCommit(boolean await) {
         this.awaitBufferedCommit = await;
         if (stagedWriterCount == 0) {
@@ -930,6 +927,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         }
     }
 
+    /**
+     * Registers the callback invoked after a successful salvage commit in
+     * {@link #salvageBufferedRows}, called from both {@link #evictStaleTud}
+     * and {@link #applyPendingStructureChanges}. See {@link #committedTxnConsumer}.
+     */
     public void setCommittedTxnConsumer(CommittedTxnConsumer consumer) {
         this.committedTxnConsumer = consumer;
     }
@@ -1184,7 +1186,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         waitedNanos = 0;
         Utf8Sequence discardedTableName = activeDiscardedTableName;
         // Commit buffered staged tables before WAL tables so full-buffer busy refusals happen first;
-        // once any staged table commits or crosses acceptance, hasCommittedAnyInLastBatch stays latched
+        // once any non-DEDUP staged table commits or crosses acceptance, hasCommittedNonDedupInLastBatch stays latched
         // for any subsequent failure in this pass so QWP answers terminally instead of replaying.
         if (stagedWriterCount > 0) {
             discardedTableName = commitAllSinglePass0(consumer, true, discardedTableName);
@@ -1222,7 +1224,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     tud.commit(false);
                     stagedCommitted = hadBufferedRows && tud.getWriter() instanceof StagedTableWriter;
                     if (stagedCommitted) {
-                        hasCommittedAnyInLastBatch = true;
+                        latchCommittedNonDedup(tud);
                     }
                     advanceStructureCheckGate(tud);
                     reportCommittedTxn(tud, consumer);
@@ -1305,7 +1307,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             }
             try {
                 tud.commitUnderRoleSwitchFence();
-                hasCommittedAnyInLastBatch = true;
+                latchCommittedNonDedup(tud);
                 advanceStructureCheckGate(tud);
                 if (tud.isWal() && tud.getTableToken() != engine.getTableTokenIfExists(tud.getTableToken().getTableName())) {
                     tud.setWriterInError();
@@ -1513,6 +1515,17 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         return stagedCount > 0 && bufferedCount > 1;
     }
 
+    private boolean isNonDedupTable(WalTableUpdateDetails tud) {
+        if (tud.getWriter() == null) {
+            return true;
+        }
+        try (TableMetadata meta = engine.getTableMetadata(tud.getTableToken())) {
+            return !TableUtils.hasDedupKeys(meta);
+        } catch (CairoException | TableReferenceOutOfDateException ignore) {
+            return true;
+        }
+    }
+
     private boolean isTableTokenStale(WalTableUpdateDetails tud) {
         final TableToken cachedToken = tud.getTableToken();
         final TableToken byName = engine.getTableTokenIfExists(cachedToken.getTableName());
@@ -1532,6 +1545,12 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         return byName != null || engine.getTableTokenByDirName(cachedToken.getDirName()) == null;
     }
 
+    private void latchCommittedNonDedup(WalTableUpdateDetails tud) {
+        if (!hasCommittedNonDedupInLastBatch && isNonDedupTable(tud)) {
+            hasCommittedNonDedupInLastBatch = true;
+        }
+    }
+
     // Every entry that leaves the map passes through here: getCachedTableUpdateDetails()
     // serves lastCachedTud without checking that it is still mapped.
     private void onEntryRemoved(WalTableUpdateDetails tud) {
@@ -1546,7 +1565,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             assert stagedWriterCount >= 0;
             if (staged.hasAcceptedStagedCommit()
                     || staged.getStagedCommitCount() > tud.getLastReportedStagedCommitCount()) {
-                hasCommittedAnyInLastBatch = true;
+                latchCommittedNonDedup(tud);
             }
         }
         cachedTableCount = tableUpdateDetails.size();
@@ -1601,7 +1620,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
 
     private boolean recordStagedAcceptanceIfAny(WalTableUpdateDetails tud, boolean stagedCommitted) {
         if (stagedCommitted || (tud.getWriter() instanceof StagedTableWriter staged && staged.hasAcceptedStagedCommit())) {
-            hasCommittedAnyInLastBatch = true;
+            latchCommittedNonDedup(tud);
             return true;
         }
         return false;

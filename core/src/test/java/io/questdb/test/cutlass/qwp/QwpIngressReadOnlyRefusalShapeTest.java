@@ -337,6 +337,24 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
                     stagedCommits.incrementAndGet();
                     state.reject(QwpIngressProcessorState.Status.SECURITY_ERROR, "access denied", 3);
                     Assert.assertEquals(QwpIngressProcessorState.Status.SECURITY_ERROR, state.getStatus());
+
+                    // 4. DEDUP-only staged commits must NOT escalate transient refusals to SCHEMA_MISMATCH
+                    // because replaying the group deduplicates cleanly (D1).
+                    state.onDisconnected();
+                    fakeEngine.execute("CREATE TABLE staged_dedup (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL DEDUP UPSERT KEYS(timestamp)");
+                    final byte[] dedupMsg = oneRowMessage("staged_dedup");
+                    state.clear();
+                    state.of(4, AllowAllSecurityContext.INSTANCE);
+                    addNativeData(state, dedupMsg);
+                    state.processMessage();
+                    Assert.assertTrue(state.isOk());
+                    stagedCommits.incrementAndGet();
+                    state.reject(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, "other table dropped", 4);
+                    Assert.assertEquals(
+                            "DEDUP-only committed group must remain retriable instead of terminal SCHEMA_MISMATCH",
+                            QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES,
+                            state.getStatus()
+                    );
                 } finally {
                     state.onDisconnected();
                     state.close();
