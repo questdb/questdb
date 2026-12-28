@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch.scan;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -45,19 +46,14 @@ final class MorselStoragePool<S extends PooledStorage> {
     private final ObjectFactory<S> factory;
     private final ObjList<S> spareStorages = new ObjList<>(0);
     private final ObjList<S> warmStorages = new ObjList<>(0);
-    // the storages the execution took when the pool kept none, which the pool built
-    private long builtStorages;
     // the memory the warm storages keep at most, the window budget of the execution
     private long byteLimit;
-    // the storages the execution took without the memory of an earlier window
-    private long freshStorages;
     // the execution the pool serves, which each storage it hands out takes, see PooledStorage#generation
     private int generation;
     // whether a storage the open execution releases keeps the memory of its window for a later one
     private boolean isKeepingMemory;
     private boolean isOpen;
-    // the storages that release() forgot at the end of the last execution
-    private long releasedStorages;
+    private @Nullable PlanAnalysis metrics;
     // the tracker of the open execution, which a released storage compares its own with
     private @Nullable MemoryTracker tracker;
     private long warmBytes;
@@ -80,18 +76,6 @@ final class MorselStoragePool<S extends PooledStorage> {
         return failure;
     }
 
-    long getBuiltStorages() {
-        return builtStorages;
-    }
-
-    long getFreshStorages() {
-        return freshStorages;
-    }
-
-    long getReleasedStorages() {
-        return releasedStorages;
-    }
-
     /**
      * The execution keeps the memory of the storages it releases for its later windows again.
      */
@@ -105,13 +89,15 @@ final class MorselStoragePool<S extends PooledStorage> {
      * later windows.
      */
     synchronized void open(@Nullable MemoryTracker tracker) {
+        open(tracker, null);
+    }
+
+    synchronized void open(@Nullable MemoryTracker tracker, @Nullable PlanAnalysis metrics) {
         this.tracker = tracker;
+        this.metrics = metrics;
         generation++;
         isOpen = true;
         isKeepingMemory = true;
-        builtStorages = 0;
-        freshStorages = 0;
-        releasedStorages = 0;
     }
 
     /**
@@ -150,15 +136,20 @@ final class MorselStoragePool<S extends PooledStorage> {
         spareStorages.addAll(warmStorages);
         warmStorages.clear();
         warmBytes = 0;
+        long released = 0;
         for (int i = 0, n = spareStorages.size(); i < n; i++) {
             final S spare = spareStorages.getQuick(i);
             if (spare.generation == generation) {
-                releasedStorages++;
+                released++;
                 failure = spare.forgetExecution(failure);
             }
         }
+        if (released > 0 && metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.RELEASED_STORAGES, released);
+        }
         isKeepingMemory = false;
         isOpen = false;
+        metrics = null;
         tracker = null;
         return failure;
     }
@@ -192,11 +183,15 @@ final class MorselStoragePool<S extends PooledStorage> {
             warmBytes -= warm.getKeptBytes();
             return warm;
         }
-        freshStorages++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.FRESH_STORAGES, 1);
+        }
         final int spareCount = spareStorages.size();
         final S spare;
         if (spareCount == 0) {
-            builtStorages++;
+            if (metrics != null) {
+                metrics.addMetric(PlanAnalysis.Metric.BUILT_STORAGES, 1);
+            }
             spare = factory.newInstance();
         } else {
             spare = spareStorages.getQuick(spareCount - 1);

@@ -65,6 +65,8 @@ public final class ExplainNode implements Plannable {
     private long dictionaryDroppedRows;
     // the physical node whose objects put out the rows of the operation, see PhysicalNode#showAs
     private @Nullable PhysicalNode<?> emitter;
+    // execution metrics snapshot populated by PlanAnalysis#writeTo on the root node, or null
+    private long @Nullable [] executionMetrics;
     private boolean hasPredicate;
     // the operation puts out one row for each row of its inputs
     private boolean isRowPreserving;
@@ -168,6 +170,10 @@ public final class ExplainNode implements Plannable {
         return emitter;
     }
 
+    long @Nullable [] getExecutionMetrics() {
+        return executionMetrics;
+    }
+
     long getNanos() {
         return nanos;
     }
@@ -218,6 +224,10 @@ public final class ExplainNode implements Plannable {
 
     public void setCpuNanos(long nanos) {
         cpuNanos = nanos;
+    }
+
+    public void setExecutionMetrics(long @Nullable [] metrics) {
+        executionMetrics = metrics;
     }
 
     void setEmitter(PhysicalNode<?> emitter) {

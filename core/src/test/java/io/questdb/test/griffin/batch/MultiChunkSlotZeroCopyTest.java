@@ -69,7 +69,6 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
     @After
     public void tearDown() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
         engine.getBatchTestHooks().setTextSlotZeroCopyObserver(null);
@@ -185,8 +184,7 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
     public void testWideParquetWindowRatioGuardAndNarrowParquetZeroCopyInIoAndDirectIo() throws Exception {
         for (boolean isDirect : new boolean[]{false, true}) {
             assertMemoryLeak(() -> {
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4_000);
 

@@ -316,7 +316,6 @@ final class JoinOrderSolver implements Mutable {
                 join.getNestedGroups().add(inputs.getQuick(hintedOrder.getQuick(hintedGroups.getQuick(i))));
                 join.getNestedGroups().add(inputs.getQuick(hintedOrder.getQuick(hintedGroups.getQuick(i + 1) - 1)));
             }
-            join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, bestOrder.size()));
         } finally {
             clear();
         }
@@ -583,7 +582,7 @@ final class JoinOrderSolver implements Mutable {
      * step, LATERAL or of a sub-query predicate, only joins after the inputs it reads.
      */
     private @Nullable String firstInputReason(JoinPlan join, boolean isTimestampRequired) {
-        if (isTimestampRequired && join.getOutput().getTimestampIndex() >= 0 || join.hasExplicitTimestamp()) {
+        if (isTimestampRequired && LogicalPlans.joinTimestampColumnId(join, join.getInputs().size()) >= 0 || join.hasExplicitTimestamp()) {
             return PlanHints.TIMESTAMP_READ;
         }
         for (int i = 0, n = joinTypes.size(); i < n; i++) {
@@ -1257,7 +1256,7 @@ final class JoinOrderSolver implements Mutable {
         joinTypes.clear();
         this.graph = graph;
         this.dependencies = graph.getDependencies();
-        isFirstInputFixed = isTimestampRequired && join.getOutput().getTimestampIndex() >= 0 || join.hasExplicitTimestamp()
+        isFirstInputFixed = isTimestampRequired && LogicalPlans.joinTimestampColumnId(join, join.getInputs().size()) >= 0 || join.hasExplicitTimestamp()
                 || graph.getLateralDependencies().size() > 0;
         final ObjList<JoinInput> inputs = join.getInputs();
         for (int i = 0, n = inputs.size(); i < n; i++) {

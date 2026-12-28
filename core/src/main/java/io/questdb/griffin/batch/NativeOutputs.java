@@ -366,14 +366,6 @@ public final class NativeOutputs implements ExecutionMemory.Kept, QuietCloseable
         }
     }
 
-    /**
-     * Charges the memory to {@code tracker}: only outputs without memory change theirs.
-     */
-    synchronized void setMemoryTracker(@Nullable MemoryTracker tracker) {
-        assert address == 0 || this.tracker == tracker;
-        this.tracker = tracker;
-    }
-
     private void destroyNative(long addr) {
         switch (kind) {
             case ROWS -> NativeRowBatch.destroy(addr);

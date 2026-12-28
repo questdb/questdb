@@ -282,9 +282,6 @@ final class Decorrelation implements OptimiserPass {
                 project.getExpressions().add(context.column(columnId, input.getColumnType(i), position));
                 project.getOutput().addColumnAs(input, i, context.newColumnId(), input.getColumnName(i),
                         input.isVisible(i), input.getColumnQualifier(i));
-                if (i == input.getTimestampIndex()) {
-                    project.getOutput().setTimestampIndex(project.getOutput().getColumnCount() - 1);
-                }
             }
         }
         for (int k = 0, m = domains.outerIds().size(); k < m; k++) {
@@ -1051,7 +1048,6 @@ final class Decorrelation implements OptimiserPass {
                 projected.add(columnId, output.getColumnName(i), outerType, false);
             }
         }
-        projected.setTimestampIndex(output.getTimestampIndex());
         return project;
     }
 

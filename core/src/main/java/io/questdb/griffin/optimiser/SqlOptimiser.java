@@ -43,6 +43,7 @@ import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanHints;
 import io.questdb.griffin.plan.logical.PlanNodePools;
@@ -363,11 +364,14 @@ public final class SqlOptimiser implements Mutable {
      */
     private LogicalPlan apply(@Nullable PlanVerifier activeVerifier, OptimiserPass pass, LogicalPlan plan) throws SqlException {
         if (activeVerifier == null) {
-            return pass.apply(plan);
+            final LogicalPlan rewritten = pass.apply(plan);
+            LogicalPlans.deriveTimestamps(rewritten);
+            return rewritten;
         }
         activeVerifier.requireStage(plan, pass.getRequiredStage(), pass.getName());
         pass.record(plan, activeVerifier);
         final LogicalPlan rewritten = pass.apply(plan);
+        LogicalPlans.deriveTimestamps(rewritten);
         pass.verify(rewritten, activeVerifier);
         reachStage(activeVerifier, rewritten, pass.getProducedStage(), pass.getName());
         return rewritten;

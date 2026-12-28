@@ -37,7 +37,6 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.Function;
@@ -63,9 +62,10 @@ import io.questdb.griffin.batch.BatchExecution;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchTestHooks;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.Handle;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.griffin.engine.QueryProgress;
@@ -5239,7 +5239,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
      * {@code -Dquestdb.test.batch.read.mode=io}, rather than mapping them.
      */
     private static boolean isExplicitRead() {
-        return configuration.getBatchReadMode() == ColumnReadMode.IO;
+        return configuration.getBatchReadMode().isExplicit();
     }
 
     /**
@@ -5351,13 +5351,17 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             counts.take();
             final RecordCursorFactory batch = plan.getBaseFactory();
             final ObjList<RecordCursor> cursors = new ObjList<>(contexts.size());
+            final ObjList<PlanAnalysis> cursorMetrics = new ObjList<>(contexts.size());
             final IntList drivers;
             try {
                 for (int i = 0; i < contexts.size(); i++) {
-                    cursors.add(batch.getCursor(contexts.getQuick(i)));
+                    try (BatchMetrics m = BatchMetrics.open()) {
+                        cursors.add(batch.getCursor(contexts.getQuick(i)));
+                        cursorMetrics.add(m.metrics());
+                    }
                     assertOpenInstantiates("open " + i, counts.take(), i > 0 ? instantiations : null, i);
                 }
-                drivers = readByTurns(batch, cursors, expected, hasOrder(sql));
+                drivers = readByTurns(batch, cursors, cursorMetrics, expected, hasOrder(sql));
             } finally {
                 Misc.freeObjList(cursors);
             }
@@ -5411,15 +5415,16 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     /**
      * Reads the open {@code cursors} of {@code plan}, each on a thread of its own, by turns of a hundred rows, asserts
      * that each returns {@code expected}, sorted unless {@code isOrdered}, and returns the drivers of each one's
-     * execution, see {@link ExchangeEvidence#getDrivers()}.
+     * execution.
      */
-    private static IntList readByTurns(RecordCursorFactory plan, ObjList<RecordCursor> cursors, String expected, boolean isOrdered) throws Exception {
+    private static IntList readByTurns(RecordCursorFactory plan, ObjList<RecordCursor> cursors, ObjList<PlanAnalysis> cursorMetrics, String expected, boolean isOrdered) throws Exception {
         final CyclicBarrier turns = new CyclicBarrier(cursors.size());
         final IntList drivers = new IntList(cursors.size());
         try (ExecutorService threads = Executors.newFixedThreadPool(cursors.size())) {
             final ObjList<Future<Integer>> reads = new ObjList<>(cursors.size());
             for (int i = 0; i < cursors.size(); i++) {
                 final RecordCursor cursor = cursors.getQuick(i);
+                final PlanAnalysis metrics = cursorMetrics.getQuick(i);
                 reads.add(threads.submit(() -> {
                     final StringSink sink = new StringSink();
                     CursorPrinter.println(plan.getMetadata(), sink);
@@ -5430,9 +5435,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         CursorPrinter.println(cursor.getRecord(), plan.getMetadata(), sink);
                     }
                     TestUtils.assertEquals(expected, isOrdered ? sink : sortedRows(sink));
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
-                    BatchExecution.readExchangeEvidence(cursor, evidence);
-                    return evidence.getDrivers();
+                    return (int) metrics.getMetric(Metric.DRIVERS);
                 }));
             }
             for (int i = 0; i < reads.size(); i++) {
@@ -5444,18 +5447,17 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
 
     /**
      * Reads an execution of {@code plan}, a batch plan's factory, for {@code context}, asserts it returns
-     * {@code expected}, sorted unless {@code isOrdered}, and returns the drivers its execution ran, see
-     * {@link ExchangeEvidence#getDrivers()}.
+     * {@code expected}, sorted unless {@code isOrdered}, and returns the drivers its execution ran.
      */
     private static int readDrivers(RecordCursorFactory plan, SqlExecutionContext context, String expected, boolean isOrdered) throws SqlException {
         final StringSink sink = new StringSink();
-        final ExchangeEvidence evidence = new ExchangeEvidence();
-        try (RecordCursor cursor = plan.getCursor(context)) {
+        final PlanAnalysis evidence;
+        try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = plan.getCursor(context)) {
             CursorPrinter.println(cursor, plan.getMetadata(), sink);
-            BatchExecution.readExchangeEvidence(cursor, evidence);
+            evidence = metrics.metrics();
         }
         TestUtils.assertEquals(expected, isOrdered ? sink : sortedRows(sink));
-        return evidence.getDrivers();
+        return (int) evidence.getMetric(Metric.DRIVERS);
     }
 
     private static void assertRemainingIds(RecordCursor cursor, long first) {

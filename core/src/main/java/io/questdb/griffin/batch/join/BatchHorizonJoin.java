@@ -28,11 +28,11 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptDriver;
 import io.questdb.griffin.batch.NativeBatch;
 import io.questdb.griffin.batch.NativeOutputs;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -77,6 +77,8 @@ final class BatchHorizonJoin implements BatchOperator {
     private SymbolTableSource input;
     // whether the driver has a batch that it did not finish
     private boolean isBegun;
+    private @Nullable PlanAnalysis metrics;
+    private long reportedRowsRead;
     // the descriptions of the slaves of the execution, whose memory stays
     private long sides;
     private @Nullable SharedSpec spec;
@@ -123,6 +125,8 @@ final class BatchHorizonJoin implements BatchOperator {
         final MemoryTracker tracker = executionContext.getMemoryTracker();
         this.input = input;
         circuitBreaker = executionContext.getCircuitBreaker();
+        metrics = PlanAnalysis.metricsOf(executionContext);
+        reportedRowsRead = 0;
         isBegun = false;
         master.open(tracker);
         for (int i = 0, n = slaves.size(); i < n; i++) {
@@ -179,6 +183,7 @@ final class BatchHorizonJoin implements BatchOperator {
             }
             return join(batch, output);
         } finally {
+            reportRowsRead();
             exitStep(entered);
         }
     }
@@ -229,20 +234,10 @@ final class BatchHorizonJoin implements BatchOperator {
     }
 
     @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        long decodes = 0;
-        for (int i = 0, n = readers.size(); i < n; i++) {
-            final FrameReader reader = readers.getQuick(i);
-            if (reader != null) {
-                decodes += reader.getDecodeCount();
-                reader.readEvidence(sink);
-            }
-        }
-        sink.addSearch(decodes, driver != 0 ? NativeTimeJoins.horizonRowsRead(driver) : 0);
-    }
-
-    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
+        reportRowsRead();
+        metrics = null;
+        reportedRowsRead = 0;
         driver = 0;
         state.release();
         for (int i = 0, n = slaves.size(); i < n; i++) {
@@ -298,6 +293,16 @@ final class BatchHorizonJoin implements BatchOperator {
             final FrameReader reader = readers.getQuick(i);
             if (reader != null) {
                 reader.exitStep();
+            }
+        }
+    }
+
+    private void reportRowsRead() {
+        if (metrics != null && driver != 0) {
+            final long read = NativeTimeJoins.horizonRowsRead(driver);
+            if (read > reportedRowsRead) {
+                metrics.addMetric(PlanAnalysis.Metric.SEARCHED_ROWS, read - reportedRowsRead);
+                reportedRowsRead = read;
             }
         }
     }

@@ -38,8 +38,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.mp.WorkerPoolMode;
@@ -100,8 +99,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         super.setUp();
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : readMode);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 4_096);
@@ -439,14 +437,17 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                 final String baseSql = stripRfHint(rfSql);
                 assertRowsBothParallelism(rfSql, baseSql, compiler, context);
 
-                final ExchangeEvidence rfEvidence = runWithEvidence(rfSql, compiler, context);
-                final ExchangeEvidence baseEvidence = runWithEvidence(baseSql, compiler, context);
+                final PlanAnalysis rfEvidence = runWithEvidence(rfSql, compiler, context);
+                final PlanAnalysis baseEvidence = runWithEvidence(baseSql, compiler, context);
+                final long rfDictDropped = rfEvidence.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS);
+                final long rfDecomp = rfEvidence.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                final long baseDecomp = baseEvidence.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
                 Assert.assertTrue(
                         col + " expected dictionary pruning or reduced decompressed pages: rfDictDropped="
-                                + rfEvidence.getDictionaryDroppedRows()
-                                + ", rfDecomp=" + rfEvidence.getDecompressedPages()
-                                + ", baseDecomp=" + baseEvidence.getDecompressedPages(),
-                        rfEvidence.getDictionaryDroppedRows() > 0 || rfEvidence.getDecompressedPages() < baseEvidence.getDecompressedPages()
+                                + rfDictDropped
+                                + ", rfDecomp=" + rfDecomp
+                                + ", baseDecomp=" + baseDecomp,
+                        rfDictDropped > 0 || rfDecomp < baseDecomp
                 );
             }
         });
@@ -577,18 +578,23 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE rf_l3_fact CONVERT PARTITION TO PARQUET LIST '2024-01-01'", context);
             assertRowsBothParallelism(rfSql, baseSql, compiler, context);
 
-            final ExchangeEvidence rfEvidence = runWithEvidence(rfSql, compiler, context);
-            final ExchangeEvidence baseEvidence = runWithEvidence(baseSql, compiler, context);
+            final PlanAnalysis rfEvidence = runWithEvidence(rfSql, compiler, context);
+            final PlanAnalysis baseEvidence = runWithEvidence(baseSql, compiler, context);
+            final long rfLateWindows = rfEvidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS);
+            final long rfRead = rfEvidence.getMetric(PlanAnalysis.Metric.READ_BYTES);
+            final long baseRead = baseEvidence.getMetric(PlanAnalysis.Metric.READ_BYTES);
+            final long rfDecomp = rfEvidence.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+            final long baseDecomp = baseEvidence.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue(
                     "expected lateWindows > 0 or reduced payload IO under " + readMode + " (direct=" + isDirect + "):"
-                            + " lateWindows=" + rfEvidence.getLateWindows()
-                            + ", rfRead=" + rfEvidence.getReadBytes()
-                            + ", baseRead=" + baseEvidence.getReadBytes()
-                            + ", rfDecomp=" + rfEvidence.getDecompressedPages()
-                            + ", baseDecomp=" + baseEvidence.getDecompressedPages(),
-                    rfEvidence.getLateWindows() > 0
-                            || rfEvidence.getDecompressedPages() < baseEvidence.getDecompressedPages()
-                            || (baseEvidence.getReadBytes() > 0 && rfEvidence.getReadBytes() < baseEvidence.getReadBytes())
+                            + " lateWindows=" + rfLateWindows
+                            + ", rfRead=" + rfRead
+                            + ", baseRead=" + baseRead
+                            + ", rfDecomp=" + rfDecomp
+                            + ", baseDecomp=" + baseDecomp,
+                    rfLateWindows > 0
+                            || rfDecomp < baseDecomp
+                            || (baseRead > 0 && rfRead < baseRead)
             );
         });
     }
@@ -1595,9 +1601,9 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     JOIN rf_dict_dim d ON g.v = d.v
                     """;
             assertRowsBothParallelism(groupSql, stripRfHint(groupSql), compiler, context);
-            final ExchangeEvidence groupEvidence = runWithEvidence(groupSql, compiler, context);
+            final PlanAnalysis groupEvidence = runWithEvidence(groupSql, compiler, context);
             Assert.assertTrue("LAYOUT_DICT must activate with runtime_filter on GROUP BY v",
-                    groupEvidence.getDictEncodedColumns() > 0);
+                    groupEvidence.getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0);
             final String groupAnalyze = explain("EXPLAIN ANALYZE " + groupSql, QueryEngine.BATCH, compiler, context);
             TestUtils.assertContains(groupAnalyze, "dynamic filter:");
             TestUtils.assertContains(groupAnalyze, "dynamic filter stats:");
@@ -1609,9 +1615,9 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     JOIN rf_dict_dim d ON g.v = d.v
                     """;
             assertRowsBothParallelism(distinctSql, stripRfHint(distinctSql), compiler, context);
-            final ExchangeEvidence distinctEvidence = runWithEvidence(distinctSql, compiler, context);
+            final PlanAnalysis distinctEvidence = runWithEvidence(distinctSql, compiler, context);
             Assert.assertTrue("LAYOUT_DICT must activate with runtime_filter on DISTINCT v",
-                    distinctEvidence.getDictEncodedColumns() > 0);
+                    distinctEvidence.getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0);
 
             // 3. COUNT(DISTINCT v): RF on grouping key k alongside LAYOUT_DICT v (exercising late columns + LAYOUT_DICT).
             //    The filter reads its windows late from the first one on. The 5 keys of rf_dict_dim keep every 40th row: the
@@ -1624,19 +1630,19 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     """;
             assertRowsBothParallelism(countDistinctSql, stripRfHint(countDistinctSql), compiler, context);
             Assert.assertTrue("late windows on COUNT(DISTINCT v) of few rows",
-                    runWithEvidence(countDistinctSql, compiler, context).getLateWindows() > 0);
+                    runWithEvidence(countDistinctSql, compiler, context).getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             final String countDistinctKeysSql = """
                     SELECT /*+ leading(g d) runtime_filter */ g.k, g.dc
                     FROM (SELECT k, count(DISTINCT v) dc FROM rf_dict_fact GROUP BY k) g
                     JOIN rf_dict_keys d ON g.k = d.k
                     """;
             assertRowsBothParallelism(countDistinctKeysSql, stripRfHint(countDistinctKeysSql), compiler, context);
-            final ExchangeEvidence cdEvidence = runWithEvidence(countDistinctKeysSql, compiler, context);
-            Assert.assertTrue("late windows on COUNT(DISTINCT v)", cdEvidence.getLateWindows() > 0);
+            final PlanAnalysis cdEvidence = runWithEvidence(countDistinctKeysSql, compiler, context);
+            Assert.assertTrue("late windows on COUNT(DISTINCT v)", cdEvidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
             // 8_640 rows of the Parquet partition in row groups of 2_000: v comes as codes from each of the 5, whether its
             // window is late or not
             Assert.assertEquals("LAYOUT_DICT must activate with runtime_filter on COUNT(DISTINCT v)",
-                    5, cdEvidence.getDictEncodedColumns());
+                    5, cdEvidence.getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS));
 
             // 4. Early LAYOUT_DICT RF column (v) with late payload column (id) -> exercises LateFilterRows over LAYOUT_DICT.
             final String latePayloadDictSql = """
@@ -1647,9 +1653,9 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             engine.getBatchTestHooks().setDictionaryFiltersDeclined(true);
             try {
                 assertRowsBothParallelism(latePayloadDictSql, stripRfHint(latePayloadDictSql), compiler, context);
-                final ExchangeEvidence lateEvidence = runWithEvidence(latePayloadDictSql, compiler, context);
+                final PlanAnalysis lateEvidence = runWithEvidence(latePayloadDictSql, compiler, context);
                 Assert.assertTrue("LAYOUT_DICT must activate with LateFilterRows + runtime_filter",
-                        lateEvidence.getDictEncodedColumns() > 0);
+                        lateEvidence.getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0);
                 final String lateAnalyze = explain("EXPLAIN ANALYZE " + latePayloadDictSql, QueryEngine.BATCH, compiler, context);
                 TestUtils.assertContains(lateAnalyze, "dynamic filter:");
                 TestUtils.assertContains(lateAnalyze, "dynamic filter stats:");
@@ -1671,11 +1677,11 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     assertRowsBothParallelism(countDistinctSql, stripRfHint(countDistinctSql), compiler, context);
                     assertRowsBothParallelism(fusedNativeRunDictSql, stripRfHint(fusedNativeRunDictSql), compiler, context);
                     Assert.assertTrue("fused NativeRun Step::DynamicFilter must preserve LAYOUT_DICT on GROUP BY v",
-                            runWithEvidence(groupSql, compiler, context).getDictEncodedColumns() > 0);
+                            runWithEvidence(groupSql, compiler, context).getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0);
                     Assert.assertTrue("fused NativeRun Step::DynamicFilter must preserve LAYOUT_DICT on DISTINCT v",
-                            runWithEvidence(distinctSql, compiler, context).getDictEncodedColumns() > 0);
+                            runWithEvidence(distinctSql, compiler, context).getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0);
                     Assert.assertTrue("2-stage fused NativeRun (DynamicFilter + length(v) > 0) must preserve LAYOUT_DICT",
-                            runWithEvidence(fusedNativeRunDictSql, compiler, context).getDictEncodedColumns() > 0);
+                            runWithEvidence(fusedNativeRunDictSql, compiler, context).getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0);
                 } finally {
                     engine.getBatchTestHooks().setRuntimeFilterAdaptiveBypass(false, 0, 0, null);
                 }
@@ -1693,7 +1699,7 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     Assert.assertTrue("expected adaptive bypass over LAYOUT_DICT, got " + bypassedBatches.get(),
                             bypassedBatches.get() > 0);
                     Assert.assertTrue("LAYOUT_DICT must stay active under adaptive bypass",
-                            runWithEvidence(allBucketsSql, compiler, context).getDictEncodedColumns() > 0);
+                            runWithEvidence(allBucketsSql, compiler, context).getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0);
                     final String bypassAnalyze = explain("EXPLAIN ANALYZE " + allBucketsSql, QueryEngine.BATCH, compiler, context);
                     TestUtils.assertContains(bypassAnalyze, "bypassed ");
                 } finally {
@@ -2390,10 +2396,11 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     + " FROM read_parquet('" + pqName + "') p"
                     + " JOIN rf_m9m3_rp_dim d ON p.tag = d.tag";
             assertRowsBothParallelism(rpDictSql, stripRfHint(rpDictSql), compiler, context);
-            final ExchangeEvidence rpEv = runWithEvidence(rpDictSql, compiler, context);
+            final PlanAnalysis rpEv = runWithEvidence(rpDictSql, compiler, context);
+            final long dropped = rpEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS);
             Assert.assertTrue(
-                    "read_parquet() Level 2B RF dictionary filter must drop rows, got " + rpEv.getDictionaryDroppedRows(),
-                    rpEv.getDictionaryDroppedRows() > 0
+                    "read_parquet() Level 2B RF dictionary filter must drop rows, got " + dropped,
+                    dropped > 0
             );
         });
     }
@@ -2565,20 +2572,21 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
         }
     }
 
-    private static ExchangeEvidence runWithEvidence(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+    private static PlanAnalysis runWithEvidence(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
-        final ExchangeEvidence evidence = new ExchangeEvidence();
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+        try (
+                BatchMetrics metrics = BatchMetrics.open();
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()
+        ) {
             try (RecordCursor cursor = factory.getCursor(context)) {
                 final StringSink sink = new StringSink();
                 CursorPrinter.println(cursor, factory.getMetadata(), sink);
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
             }
+            return metrics.metrics();
         } finally {
             context.setQueryEngine(previousEngine);
         }
-        return evidence;
     }
 
     private static String sortedRows(RecordCursor cursor, RecordCursorFactory factory) {

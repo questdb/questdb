@@ -66,8 +66,6 @@ public final class FileReadPool implements QuietCloseable {
     private final FilesFacade ff;
     // the work of a queue the workers run at once at which the queue yields to the queues below it
     private final int inFlightLimit;
-    // stateless queue executing reads and tasks directly on the submitting thread without touching lock or workers
-    private final FileReadQueue inlineQueue;
     private final Object lock = new Object();
     private final ObjList<FileReadQueue> spareQueues = new ObjList<>();
     private final ObjList<Thread> workers;
@@ -101,7 +99,6 @@ public final class FileReadPool implements QuietCloseable {
         this.workers = new ObjList<>(workerCount);
         this.inFlightLimit = Math.max(1, workerCount / 2);
         this.defaultQueue = new FileReadQueue(this);
-        this.inlineQueue = new FileReadQueue(this, true);
         this.isQueueOpen = workerCount > 0;
         for (int i = 0; i < workerCount; i++) {
             final Worker worker = new Worker();
@@ -213,14 +210,6 @@ public final class FileReadPool implements QuietCloseable {
     }
 
     /**
-     * Returns a stateless queue that runs submitted reads and tasks synchronously on the calling thread without
-     * acquiring the pool lock or waking worker threads.
-     */
-    public FileReadQueue inlineQueue() {
-        return inlineQueue;
-    }
-
-    /**
      * Whether the pool runs and holds no work: every read and task submitted before has executed and its completion has
      * returned, so that what the completions release, such as the files of a partition that a released window handed to
      * its reads, see {@link FileWindow#release}, or that a running open closes, see {@link IoPartition#release()}, is
@@ -310,33 +299,6 @@ public final class FileReadPool implements QuietCloseable {
                 queue.isReleased = true;
             }
         }
-    }
-
-    void executeReadBatchInline(FileRead head) {
-        FileRead current = head;
-        while (current != null) {
-            final FileRead next = current.next;
-            current.prev = null;
-            current.next = null;
-            assert !current.isPending : "file read resubmitted before its listener ran";
-            current.isPending = true;
-            executeRead(current);
-            completeRead(current);
-            current = next;
-        }
-    }
-
-    void executeReadInline(FileRead read) {
-        assert !read.isPending : "file read resubmitted before its listener ran";
-        read.isPending = true;
-        executeRead(read);
-        completeRead(read);
-    }
-
-    void executeTaskInline(FileTask task) {
-        task.submitted();
-        executeTask(task);
-        completeTask(task);
     }
 
     void submit(FileReadQueue queue, FileRead read) {

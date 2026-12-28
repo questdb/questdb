@@ -103,6 +103,7 @@ final class OrderPlanning implements OptimiserPass {
     public LogicalPlan apply(LogicalPlan plan) {
         markMarkoutHorizons(plan);
         final LogicalPlan root = removeReorderedSorts(plan);
+        LogicalPlans.deriveTimestamps(root);
         LogicalPlans.deriveColumnReferenceCounts(root, columnIds);
         require(root, requirements.next());
         return root;
@@ -121,14 +122,6 @@ final class OrderPlanning implements OptimiserPass {
     @Override
     public PlanStage getProducedStage() {
         return PlanStage.REWRITTEN;
-    }
-
-    private static void deriveJoinTimestamps(JoinPlan join) {
-        final ObjList<JoinInput> steps = join.getOrderedInputs();
-        for (int i = 0, n = steps.size(); i < n; i++) {
-            steps.getQuick(i).getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, i + 1));
-        }
-        join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, steps.size()));
     }
 
     private static boolean hasNestedUnionAll(LogicalPlan plan) {
@@ -307,14 +300,13 @@ final class OrderPlanning implements OptimiserPass {
             case SortPlan sort when isUnreadTemporalOrder(sort) -> {
                 return removeUnreadOrder(sort.getChild());
             }
-            case FilterPlan filter when LogicalPlans.isOrderTransparent(filter) ->
-                    filter.replaceInput(0, removeUnreadOrder(filter.getChild()));
+            case FilterPlan filter when LogicalPlans.isOrderTransparent(filter) -> {
+                filter.replaceInput(0, removeUnreadOrder(filter.getChild()));
+                LogicalPlans.deriveNodeTimestamp(filter);
+            }
             case ProjectPlan project when LogicalPlans.isOrderTransparent(project) -> {
                 project.replaceInput(0, removeUnreadOrder(project.getChild()));
-                if (project.getOutput().getTimestampIndex() < 0) {
-                    project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project,
-                            project.getChild().getOutput().getTimestampColumnId()));
-                }
+                LogicalPlans.deriveNodeTimestamp(project);
             }
             default -> {
             }
@@ -414,6 +406,7 @@ final class OrderPlanning implements OptimiserPass {
                 final LogicalPlan input = removeReorderedSorts0(sort.getChild(), Reordering.RESORTED, sort.isMarkoutHorizon(), sortedAggregate);
                 if (sort.isSharedProducer() || source instanceof WindowPlan) {
                     sort.replaceInput(0, input);
+                    LogicalPlans.deriveNodeTimestamp(sort);
                     return sort;
                 }
                 if (reordering.isReordered() && !sort.isMarkoutHorizon() && (reordering == Reordering.SET_BRANCH && !(source instanceof FillPlan)
@@ -426,25 +419,32 @@ final class OrderPlanning implements OptimiserPass {
                     return input;
                 }
                 sort.replaceInput(0, input);
+                LogicalPlans.deriveNodeTimestamp(sort);
                 return sort;
             }
             case ProjectPlan project -> {
                 final boolean isSorted = project.getChild() instanceof SortPlan;
-                replaceReorderedInput(project, LogicalPlans.isOrderTransparent(project) ? reordering : Reordering.NONE, isTimestampRead,
-                        resortedAggregate);
+                project.replaceInput(0, removeReorderedSorts0(project.getChild(),
+                        LogicalPlans.isOrderTransparent(project) ? reordering : Reordering.NONE, isTimestampRead, resortedAggregate));
                 if (isSorted && project.getChild() instanceof ProjectPlan inner && isHiddenSortKeyPrefix(project, inner)) {
                     final ObjList<BoundExpression> innerExpressions = inner.getExpressions();
                     final int keptCount = project.getExpressions().size();
                     innerExpressions.set(keptCount, innerExpressions.size(), null);
                     innerExpressions.setPos(keptCount);
                     inner.getOutput().copyFrom(project.getOutput());
+                    if (project.hasTimestampDeclaration()) {
+                        inner.markTimestampDeclaration();
+                    } else if (project.isTimestampSuppressed()) {
+                        inner.markTimestampSuppressed();
+                    }
+                    LogicalPlans.deriveNodeTimestamp(inner);
                     return inner;
                 }
             }
-            case FilterPlan filter -> replaceReorderedInput(filter, reordering, isTimestampRead, resortedAggregate);
-            case WindowPlan window -> replaceReorderedInput(window,
+            case FilterPlan filter -> filter.replaceInput(0, removeReorderedSorts0(filter.getChild(), reordering, isTimestampRead, resortedAggregate));
+            case WindowPlan window -> window.replaceInput(0, removeReorderedSorts0(window.getChild(),
                     reordering.isReordered() && LogicalPlans.isInputOrderIgnored(window) ? Reordering.RESORTED : Reordering.NONE,
-                    isTimestampRead || hasTimestampWindowFunction(window), resortedAggregate);
+                    isTimestampRead || hasTimestampWindowFunction(window), resortedAggregate));
             case JoinPlan join -> {
                 if (reordering.isReordered() && !isTimestampRead) {
                     removeUnreadTemporalOrder(join);
@@ -458,7 +458,6 @@ final class OrderPlanning implements OptimiserPass {
                                 isTimestampRead, resortedAggregate));
                     }
                 }
-                deriveJoinTimestamps(join);
             }
             case HorizonJoinPlan horizon -> {
                 if (reordering.isReordered() && !isTimestampRead) {
@@ -470,18 +469,14 @@ final class OrderPlanning implements OptimiserPass {
                 }
             }
             case AggregatePlan aggregate when aggregate == resortedAggregate && LogicalPlans.isAggregateOrderIndependent(aggregate) ->
-                    replaceReorderedInput(aggregate, reordering.isReordered() ? Reordering.RESORTED : Reordering.NONE, isTimestampRead,
-                            resortedAggregate);
+                    aggregate.replaceInput(0, removeReorderedSorts0(aggregate.getChild(),
+                            reordering.isReordered() ? Reordering.RESORTED : Reordering.NONE, isTimestampRead, resortedAggregate));
             case SetOperationPlan operation -> {
-                final int previousTimestampId = operation.getLeft().getOutput().getTimestampColumnId();
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
                     final LogicalPlan input = plan.inputAt(i);
                     final Reordering branchReordering = i == 0 && !operation.getOperation().isUnion() ? reordering
                             : reordering.isReordered() ? Reordering.SET_BRANCH : Reordering.NONE;
                     plan.replaceInput(input, removeReorderedSorts0(input, branchReordering, isTimestampRead, resortedAggregate));
-                }
-                if (operation.getLeft().getOutput().getTimestampColumnId() != previousTimestampId) {
-                    operation.getOutput().setTimestampIndex(operation.derivedTimestampIndex());
                 }
             }
             default -> {
@@ -491,31 +486,8 @@ final class OrderPlanning implements OptimiserPass {
                 }
             }
         }
+        LogicalPlans.deriveNodeTimestamp(plan);
         return plan;
-    }
-
-    /**
-     * Replaces the input of the plan with the one {@link #removeReorderedSorts0} leaves, and designates the input's new
-     * timestamp where the plan designated none or forwarded the input's previous one, see
-     * {@link LogicalPlans#isTimestampForwarded}: a projection designates the column that selects it, none when it
-     * selects none, unless it declares its own, and a window designates it.
-     */
-    private void replaceReorderedInput(LogicalPlan plan, Reordering reordering, boolean isTimestampRead, AggregatePlan resortedAggregate) {
-        final int previousTimestampId = plan.inputAt(0).getOutput().getTimestampColumnId();
-        final boolean isForwarded = LogicalPlans.isTimestampForwarded(plan, 0, previousTimestampId);
-        final LogicalPlan replacement = removeReorderedSorts0(plan.inputAt(0), reordering, isTimestampRead, resortedAggregate);
-        plan.replaceInput(0, replacement);
-        final int timestampId = replacement.getOutput().getTimestampColumnId();
-        if (timestampId == previousTimestampId || plan.getOutput().getTimestampIndex() >= 0 && !isForwarded) {
-            return;
-        }
-        if (plan instanceof ProjectPlan project) {
-            if (!project.hasTimestampDeclaration()) {
-                project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project, timestampId));
-            }
-        } else if (plan instanceof WindowPlan) {
-            plan.getOutput().setTimestampColumnId(timestampId);
-        }
     }
 
     /**
@@ -938,7 +910,7 @@ final class OrderPlanning implements OptimiserPass {
         }
         if (hasTemporalStep) {
             steps.getQuick(0).setInput(removeUnreadOrder(steps.getQuick(0).getInput()));
-            deriveJoinTimestamps(join);
+            LogicalPlans.deriveNodeTimestamp(join);
         }
     }
 
@@ -950,7 +922,7 @@ final class OrderPlanning implements OptimiserPass {
         for (int i = 0, n = horizon.inputCount(); i < n; i++) {
             horizon.replaceInput(i, removeUnreadOrder(horizon.inputAt(i)));
         }
-        horizon.getOutput().setTimestampIndex(horizon.getMaster().getOutput().getTimestampIndex());
+        LogicalPlans.deriveNodeTimestamp(horizon);
     }
 
     /**

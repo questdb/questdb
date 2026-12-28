@@ -292,14 +292,6 @@ final class WindowTopN implements OptimiserPass {
         return colId;
     }
 
-    private static void deriveJoinTimestamps(JoinPlan join) {
-        final ObjList<JoinInput> steps = join.getOrderedInputs();
-        for (int i = 0, n = steps.size(); i < n; i++) {
-            steps.getQuick(i).getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, i + 1));
-        }
-        join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, steps.size()));
-    }
-
     private static boolean hasTemporalJoinStep(JoinPlan join) {
         final ObjList<JoinInput> steps = join.getOrderedInputs();
         for (int i = 1, n = steps.size(); i < n; i++) {
@@ -321,24 +313,6 @@ final class WindowTopN implements OptimiserPass {
             }
         }
         return false;
-    }
-
-    private static int projectedTimestampIndex(ProjectPlan project, int childTsColId) {
-        if (childTsColId < 0) {
-            return -1;
-        }
-        final ObjList<BoundExpression> expressions = project.getExpressions();
-        final OutputSchema output = project.getOutput();
-        for (int i = 0, n = expressions.size(); i < n; i++) {
-            if (expressions.getQuick(i) instanceof ColumnExpression col
-                    && col.isDirectReference()
-                    && !col.isCast()
-                    && col.getColumnId() == childTsColId
-                    && ColumnType.isTimestamp(output.getColumnType(i))) {
-                return i;
-            }
-        }
-        return -1;
     }
 
     private LogicalPlan rewrite(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
@@ -465,15 +439,19 @@ final class WindowTopN implements OptimiserPass {
                 project.getOutput().addColumnFrom(windowOut, i);
             }
         }
-        project.getOutput().setTimestampIndex(windowOut.getTimestampIndex());
         if (projections.size() > 0) {
             projections.getLast().replaceInput(0, project);
         } else {
             filter.replaceInput(0, project);
         }
+        LogicalPlans.deriveNodeTimestamp(project);
+        for (int i = projections.size() - 1; i >= 0; i--) {
+            LogicalPlans.deriveNodeTimestamp(projections.getQuick(i));
+        }
         if (conjuncts.size() == 1) {
             return filter.getChild();
         }
+        LogicalPlans.deriveNodeTimestamp(filter);
         return filter;
     }
 
@@ -522,19 +500,11 @@ final class WindowTopN implements OptimiserPass {
         );
         limit.deriveOutput();
         window.replaceInput(0, limit);
-        final int newTsColId = limit.getOutput().getTimestampColumnId();
-        if (window.getOutput().getTimestampColumnId() != newTsColId) {
-            window.getOutput().setTimestampColumnId(newTsColId);
-            LogicalPlan child = window;
-            for (int i = projections.size() - 1; i >= 0; i--) {
-                final ProjectPlan project = projections.getQuick(i);
-                project.getOutput().setTimestampIndex(
-                        projectedTimestampIndex(project, child.getOutput().getTimestampColumnId())
-                );
-                child = project;
-            }
-            filter.deriveOutput();
+        LogicalPlans.deriveNodeTimestamp(window);
+        for (int i = projections.size() - 1; i >= 0; i--) {
+            LogicalPlans.deriveNodeTimestamp(projections.getQuick(i));
         }
+        LogicalPlans.deriveNodeTimestamp(filter);
         return filter;
     }
 
@@ -542,10 +512,8 @@ final class WindowTopN implements OptimiserPass {
         final boolean isProtected = plan.isMaterialized() || plan.isSharedProducer();
         final boolean isEffectiveRequired = isTimestampRequired || isProtected;
         final boolean isTemporalJoin = plan instanceof JoinPlan join && hasTemporalJoinStep(join);
-        boolean isInputTimestampChanged = false;
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
             final LogicalPlan child = plan.inputAt(i);
-            final int prevTsColId = child.getOutput().getTimestampColumnId();
             final boolean isChildTimestampRequired = switch (plan) {
                 case SampleByPlan _, FillPlan _, LatestByPlan _, HorizonJoinPlan _, WindowJoinPlan _,
                      GuardedReadPlan _, SetOperationPlan _ -> true;
@@ -566,23 +534,8 @@ final class WindowTopN implements OptimiserPass {
             if (rewritten != child) {
                 plan.replaceInput(i, rewritten);
             }
-            if (rewritten.getOutput().getTimestampColumnId() != prevTsColId) {
-                isInputTimestampChanged = true;
-            }
         }
-        if (isInputTimestampChanged) {
-            if (plan instanceof ForwardingPlan forwarding) {
-                forwarding.deriveOutput();
-            } else if (plan instanceof ProjectPlan project && !project.hasTimestampDeclaration()) {
-                project.getOutput().setTimestampIndex(
-                        projectedTimestampIndex(project, project.getChild().getOutput().getTimestampColumnId())
-                );
-            } else if (plan instanceof WindowPlan window) {
-                window.getOutput().setTimestampColumnId(window.getChild().getOutput().getTimestampColumnId());
-            } else if (plan instanceof JoinPlan join) {
-                deriveJoinTimestamps(join);
-            }
-        }
+        LogicalPlans.deriveNodeTimestamp(plan);
         return rewrite(plan, isEffectiveRequired);
     }
 }

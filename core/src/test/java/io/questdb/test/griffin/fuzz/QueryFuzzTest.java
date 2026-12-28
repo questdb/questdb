@@ -31,7 +31,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableReader;
-import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -72,6 +72,7 @@ import io.questdb.test.griffin.fuzz.types.IntKeyType;
 import io.questdb.test.griffin.fuzz.types.StringType;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
 import io.questdb.test.griffin.fuzz.types.TimestampType;
+import io.questdb.test.griffin.batch.BatchMetrics;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -2975,11 +2976,11 @@ public class QueryFuzzTest extends AbstractCairoTest {
             Assert.assertTrue(sql, base instanceof BatchRecordCursorFactory);
             final TextPlanSink sink = new TextPlanSink();
             sink.of(factory, sqlExecutionContext);
-            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 while (cursor.hasNext()) {
                     cursor.getRecord();
                 }
-                return QueryRunner.batchPlanStopsFaultAtLimit(sink, (BatchRecordCursorFactory) base);
+                return QueryRunner.batchPlanStopsFaultAtLimit(sink, metrics.metrics());
             }
         }
     }
@@ -3764,7 +3765,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
         }
         // Guard the explicit reads against going vacuous: a run that reads explicitly but plans most queries over mapped
         // pages tests the mapped path twice.
-        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH && engine.getConfiguration().getBatchReadMode() == ColumnReadMode.IO
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH && engine.getConfiguration().getBatchReadMode().isExplicit()
                 && differentialGen >= MIN_QUERIES_FOR_ZERO_GUARD) {
             Assert.assertTrue(
                     runner.getExplicitReadQueries() + " of " + differentialGen + " differential queries read a table explicitly, want "

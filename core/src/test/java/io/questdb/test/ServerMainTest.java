@@ -853,8 +853,6 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.adaptive.epoch.max.rows\tQDB_CAIRO_ADAPTIVE_EPOCH_MAX_ROWS\t5000000\tdefault\tfalse\tfalse\n" +
                                     "cairo.attach.partition.copy\tQDB_CAIRO_ATTACH_PARTITION_COPY\tfalse\tdefault\tfalse\tfalse\n" +
                                     "cairo.attach.partition.suffix\tQDB_CAIRO_ATTACH_PARTITION_SUFFIX\t.attachable\tdefault\tfalse\tfalse\n" +
-                                    "cairo.batch.scan.profile.enabled\tQDB_CAIRO_BATCH_SCAN_PROFILE_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
-                                    "cairo.batch.scan.profile.evict.partition.multiplier\tQDB_CAIRO_BATCH_SCAN_PROFILE_EVICT_PARTITION_MULTIPLIER\t2\tdefault\tfalse\tfalse\n" +
                                     "cairo.character.store.capacity\tQDB_CAIRO_CHARACTER_STORE_CAPACITY\t1024\tdefault\tfalse\tfalse\n" +
                                     "cairo.character.store.sequence.pool.capacity\tQDB_CAIRO_CHARACTER_STORE_SEQUENCE_POOL_CAPACITY\t64\tdefault\tfalse\tfalse\n" +
                                     "cairo.column.indexer.queue.capacity\tQDB_CAIRO_COLUMN_INDEXER_QUEUE_CAPACITY\t64\tdefault\tfalse\tfalse\n" +

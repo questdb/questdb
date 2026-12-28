@@ -127,11 +127,6 @@ public final class BatchUnionAllSource implements BatchSource {
     }
 
     @Override
-    public @Nullable BatchView nextBuffered() {
-        return index < branches.size() ? branches.getQuick(index).nextBuffered() : null;
-    }
-
-    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         for (int i = 0, n = branches.size(); i < n; i++) {
             failure = BatchSource.releaseSafely(branches.getQuick(i), failure);

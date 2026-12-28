@@ -53,12 +53,12 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.scan.DeltaLocators;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.mp.WorkerPoolMode;
@@ -216,12 +216,12 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
 
             // 1. Local Delta table with supportsExplicitIo() == true -> EXPLICIT READ_MODE (both direct=false & direct=true).
             for (boolean isDirect : new boolean[]{false, true}) {
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
                 assertDeltaReadPath(true, false, "io", isDirect, "EXPLICIT READ_MODE");
             }
 
             // 2. Local Delta table with supportsExplicitIo() == false -> MAPPED CATALOG_PARTITIONS.
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
             assertDeltaReadPath(false, false, "io", false, "MAPPED CATALOG_PARTITIONS");
 
             // 3. Delta table with a remote partition -> MAPPED CATALOG_PARTITIONS even if supportsExplicitIo() == true.
@@ -319,8 +319,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
         // Batch engine reads Delta partitions via Path.EXPLICIT (IoTableScan / IoDeltaMorselSource / IoDeltaRowFetch)
         // across all three Delta state modes: mmap (delta state maps base, batch uses explicit extent pipeline),
         // io (direct=false), and direct_io (direct=true). In mmap mode we also assert legacy PartitionFrameWindowContext parity!
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
 
@@ -672,6 +671,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                 // 3. Verify toTop() cursor re-execution and concurrent cursors!
                 withQueryEngine(QueryEngine.BATCH, ctx, () -> {
                     try (RecordCursorFactory factory = compiler.compile("SELECT k, d, vc, ts FROM " + table + " WHERE f = 1 ORDER BY d DESC LIMIT 10", ctx).getRecordCursorFactory();
+                         BatchMetrics metrics = BatchMetrics.open();
                          RecordCursor c1 = factory.getCursor(ctx);
                          RecordCursor c2 = factory.getCursor(ctx)) {
                         final StringSink s1 = new StringSink();
@@ -683,9 +683,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
                         CursorPrinter.println(c1, factory.getMetadata(), s1Rewind, true, false);
                         TestUtils.assertEquals(s1, s2);
                         TestUtils.assertEquals(s1, s1Rewind);
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                        Assert.assertTrue("explicit batch scan must record decode windows", evidence.getDecodeWindows() > 0);
+                        Assert.assertTrue("explicit batch scan must record decode windows", metrics.get(Metric.DECODE_WINDOWS) > 0);
                     }
                 });
 
@@ -895,8 +893,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
     }
 
     private void runDropPartitionAndCancellationTest(boolean isDirect) throws Exception {
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
 
@@ -1035,8 +1032,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
 
     private void runMultiWindowAndBaseOnlyTest(boolean isParquet, boolean isDirect) throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
 
@@ -1212,8 +1208,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
     }
 
     private void runSchemaEvolutionAndHistoricalDedupTest(boolean isDirect) throws Exception {
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
 
         final String table = "delta_evol_" + (isDirect ? "dio" : "io");
@@ -1356,8 +1351,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
     }
 
     private void runDeltaActiveZeroDeltaAndBaseRowsZeroTest(boolean isDirect) throws Exception {
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
 
         final String tableA = "delta_act_zero_" + (isDirect ? "dio" : "io");
@@ -1482,7 +1476,6 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
     private void runMultiWorkerContentionAndReleaseObserverTest() throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 25);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 4);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
 
@@ -1666,7 +1659,6 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
     private void runMemoryTrackerOomMidPhasesTest(boolean isParquet) throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
 
@@ -1804,8 +1796,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
     }
 
     private void runCorruptRunFaultInjectionAndUnalignedEofTest(boolean isDirect) throws Exception {
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
 
         final String table = "delta_fault_" + (isDirect ? "dio" : "io");
@@ -1989,7 +1980,6 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
     private void runCursorReuseAndBindVariablesTest(boolean isParquet) throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 40);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
 
@@ -2311,7 +2301,6 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
         // gather with rebased NULL/inlined offsets, validated by TestDeltaHarness.validateVarcharAuxBounds).
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
 
             final String table = "delta_m6_sparse_nat";
@@ -2467,7 +2456,6 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
         //    zero open FDs or memory leaks.
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 1);
 
             final String table = "delta_m6_ext_err";
@@ -2673,7 +2661,6 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
 
             final String table = "delta_m6_pq_prune";
@@ -2852,8 +2839,7 @@ public class DeltaExplicitIoBatchTest extends AbstractCairoTest {
 
     private void runCompactSelectedColumnRebaseTest(boolean isDirect) throws Exception {
         assertMemoryLeak(() -> {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
 
             final String table = "delta_m6_r2_c1_" + (isDirect ? "dio" : "io");

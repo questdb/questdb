@@ -1402,13 +1402,11 @@ public class BatchSubquerySpliceTest extends BasePGTest {
                     SELECT l.id, l.k, l.v, r.id rid, r.w
                     FROM (SELECT id, k, v + 1 v, ts FROM wl) l
                     SPLICE JOIN (SELECT id, k, w + 1 w, ts FROM wr) r ON (k)""";
-            for (String directIo : new String[]{"false", "true"}) {
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, directIo);
+            for (String mode : new String[]{"io", "direct_io"}) {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
                 try {
                     assertMatchesLegacyTwoPass(compiler, context, walSql);
                 } finally {
-                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
                     setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
                 }
             }

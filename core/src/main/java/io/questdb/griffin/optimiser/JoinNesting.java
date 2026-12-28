@@ -113,7 +113,6 @@ final class JoinNesting implements OptimiserPass {
         join.nestSteps(start, end, nested, joinInputs.next().of(nested, JoinKind.CROSS, null, first.getPosition()), occurrence);
         nested.setExplicitTimestamp(start == 0 && join.hasExplicitTimestamp());
         nested.setRuntimeFilterHint(join.getRuntimeFilterHint());
-        nested.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(nested, end - start + 1));
     }
 
     @Override

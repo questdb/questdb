@@ -150,21 +150,6 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
      * that of the build, which stays for the next execution then, or null. Takes {@code input}, unless it fails.
      */
     JoinBuild(BatchPipeline input, @Nullable DriverSegment segment, @Nullable PhysicalJoinBuild.SideChoice sides, ObjList<JoinSpec> specs, boolean isGate,
-              @Nullable ExecutionMemory memory) {
-        this(input, segment, sides, specs, isGate, null, memory);
-    }
-
-    JoinBuild(BatchPipeline input, @Nullable DriverSegment segment, @Nullable PhysicalJoinBuild.SideChoice sides, ObjList<JoinSpec> specs, boolean isGate,
-              @Nullable ObjList<RuntimeFilter> runtimeFilters, @Nullable ExecutionMemory memory) {
-        this(input, segment, sides, specs, isGate, runtimeFilters, memory, specs.getQuick(0).isMasterBuilt());
-    }
-
-    JoinBuild(BatchPipeline input, @Nullable DriverSegment segment, @Nullable PhysicalJoinBuild.SideChoice sides, ObjList<JoinSpec> specs, boolean isGate,
-              @Nullable ObjList<RuntimeFilter> runtimeFilters, @Nullable ExecutionMemory memory, boolean isDefaultMasterBuilt) {
-        this(input, segment, sides, specs, isGate, runtimeFilters, memory, isDefaultMasterBuilt, false, false);
-    }
-
-    JoinBuild(BatchPipeline input, @Nullable DriverSegment segment, @Nullable PhysicalJoinBuild.SideChoice sides, ObjList<JoinSpec> specs, boolean isGate,
               @Nullable ObjList<RuntimeFilter> runtimeFilters, @Nullable ExecutionMemory memory, boolean isDefaultMasterBuilt,
               boolean isMasterBuildUnfiltered, boolean isSlaveBuildUnfiltered) {
         assert specs.size() == (sides != null ? 2 : 1);

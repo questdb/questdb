@@ -41,19 +41,12 @@ import org.jetbrains.annotations.Nullable;
 public final class EmittedBatches {
     // the rows of the batch at hand, or 0 before it began
     private int batchRows;
-    private long peakBytes;
+    private @Nullable PlanAnalysis metrics;
     // the bytes of a row, 0 while nothing tells
     private long rowBytes;
     private int rows = BatchRuntime.BATCH_ROW_COUNT;
     // charges the memory of the open execution, or null
     private @Nullable MemoryTracker tracker;
-
-    /**
-     * The most bytes a batch of the execution took, with the memory its read-back kept.
-     */
-    public long getPeakBytes() {
-        return peakBytes;
-    }
 
     /**
      * Caps the batch size to {@code maxRows} after an out-of-memory retry with a smaller slice.
@@ -86,7 +79,9 @@ public final class EmittedBatches {
         assert rowCount > 0;
         batchRows = 0;
         final long bytes = valueBytes + (fetch != null ? fetch.getHeldBytes() : 0);
-        peakBytes = Math.max(peakBytes, bytes);
+        if (metrics != null) {
+            metrics.maxMetric(PlanAnalysis.Metric.EMITTED_BATCH_BYTES, bytes);
+        }
         final long byteLimit = byteLimit();
         if (byteLimit > 0) {
             rowBytes = Math.max(Numbers.ceilDiv(bytes, rowCount), fetch != null ? fetch.getRowBytes() : 0);
@@ -99,14 +94,14 @@ public final class EmittedBatches {
      * at {@code rowBytes} a row, and what {@code fetch}, which reads their values or is null, takes besides, or, where the
      * operator cannot tell the width of its rows, -1, a few rows, which tell it.
      */
-    public void open(@Nullable MemoryTracker tracker, long rowBytes, @Nullable RowFetch fetch) {
+    public void open(@Nullable MemoryTracker tracker, long rowBytes, @Nullable RowFetch fetch, @Nullable PlanAnalysis metrics) {
         this.tracker = tracker;
+        this.metrics = metrics;
         if (rowBytes >= 0 && fetch != null) {
             rowBytes += fetch.getListBytes();
         }
         final long byteLimit = byteLimit();
         batchRows = 0;
-        peakBytes = 0;
         this.rowBytes = Math.max(rowBytes, 0);
         rows = byteLimit <= 0 ? BatchRuntime.BATCH_ROW_COUNT : DriverSegment.firstBatchRows(byteLimit, rowBytes);
     }

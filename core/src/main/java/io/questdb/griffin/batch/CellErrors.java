@@ -88,18 +88,6 @@ public final class CellErrors implements QuietCloseable {
         NativeExpressions.copyError(getErrors(), row, error);
     }
 
-    /** Adds copies of the errors of the first {@code count} rows of {@code source}, as those of the rows from {@code firstRow} on. */
-    void copyRows(int firstRow, ColumnView source, int count) {
-        if (source.hasRowErrors()) {
-            for (int i = 0; i < count; i++) {
-                final long error = source.errorAddress(i);
-                if (error != 0) {
-                    copy(firstRow + i, error);
-                }
-            }
-        }
-    }
-
     public int getCount() {
         return address != 0 ? (int) Unsafe.getLong(address + NativeExpressions.CELL_ERRORS_DESC_COUNT_OFFSET) : 0;
     }

@@ -57,16 +57,13 @@ public final class BufferPool {
     // allocations drained from shelves inside release() and ended outside this pool monitor
     private final ObjList<Allocation> released = new ObjList<>(0);
     private final Shelf valueShelf = new Shelf();
-    // the buffers the pool made in this execution, for the evidence of where they are
+    // the buffers the pool made in this execution
     private int bufferCount;
-    // the buffers of columns, native outputs among them, and the mappings the pool made in this execution, where none of
-    // an earlier execution stood for them
-    private int freshColumnCount;
-    private int freshMappingCount;
     // each release ends one; volatile, as a buffer's last holder compares it before it takes the lock
     private volatile long generation;
     // that of the columns the Rust engine writes, or null
     private @Nullable ExecutionMemory memory;
+    private @Nullable PlanAnalysis metrics;
     // the capacity of the pooled buffers
     private long spareBytes;
     private @Nullable MemoryTracker tracker;
@@ -83,33 +80,21 @@ public final class BufferPool {
      * Opens the pool for an execution under {@code context}.
      */
     public void open(SqlExecutionContext context) {
-        open(context.getMemoryTracker(), ExecutionMemory.of(context));
+        open(context.getMemoryTracker(), ExecutionMemory.of(context), null);
+    }
+
+    /**
+     * Opens the pool for an execution under {@code context} and records buffer metrics to {@code metrics}, if any.
+     */
+    void open(SqlExecutionContext context, @Nullable PlanAnalysis metrics) {
+        open(context.getMemoryTracker(), ExecutionMemory.of(context), metrics);
     }
 
     /**
      * Opens the pool for buffers that {@code tracker} pays for.
      */
     public void open(@Nullable MemoryTracker tracker) {
-        open(tracker, null);
-    }
-
-    /**
-     * Adds to {@code sink} the buffers of this execution that a batch or a view still holds, the capacity of those
-     * back in the pool, the buffers it made, the spent ones it held when it opened, and by how many the most buffers of
-     * each kind held at once exceeded the spent ones of the kind: the pool makes a buffer only when none of the kind is
-     * back in it or spent, so the buffers it makes are that excess.
-     */
-    public synchronized void readEvidence(ExchangeEvidence sink) {
-        int pooledCount = 0;
-        int spent = 0;
-        int excess = 0;
-        for (int i = 0, n = shelves.size(); i < n; i++) {
-            final Shelf shelf = shelves.getQuick(i);
-            pooledCount += shelf.free.size();
-            spent += shelf.spentAtOpen;
-            excess += Math.max(0, shelf.heldPeak - shelf.spentAtOpen);
-        }
-        sink.addBuffers(bufferCount - pooledCount, spareBytes, freshColumnCount, freshMappingCount, spent, excess);
+        open(tracker, null, null);
     }
 
     /**
@@ -122,6 +107,7 @@ public final class BufferPool {
             generation++;
             tracker = null;
             memory = null;
+            metrics = null;
             if (bufferCount == 0) {
                 // no buffer of this execution exists, as at the close after the execution ended
                 return failure;
@@ -139,8 +125,6 @@ public final class BufferPool {
                 free.clear();
             }
             bufferCount = 0;
-            freshColumnCount = 0;
-            freshMappingCount = 0;
             spareBytes = 0;
         }
         // End freed allocations outside this pool monitor so FFI teardown and ExecutionMemory
@@ -222,7 +206,9 @@ public final class BufferPool {
                 throw CairoException.nonCritical().put("buffer pool closed while allocating column buffer");
             }
             allocation = new ColumnAllocation(this, shelf, fresh);
-            freshColumnCount++;
+            if (metrics != null) {
+                metrics.addMetric(PlanAnalysis.Metric.FRESH_COLUMNS, 1);
+            }
             bufferCount++;
             lend(allocation);
             return allocation.buffer;
@@ -240,7 +226,9 @@ public final class BufferPool {
                     allocation = (MappingAllocation) mappingShelf.takeSpent();
                 } else {
                     allocation = new MappingAllocation(this, mappingShelf, rows);
-                    freshMappingCount++;
+                    if (metrics != null) {
+                        metrics.addMetric(PlanAnalysis.Metric.FRESH_MAPPINGS, 1);
+                    }
                 }
                 // the mapping holds no memory yet, which the tracker would charge
                 allocation.mapping.setMemoryTracker(tracker);
@@ -276,7 +264,9 @@ public final class BufferPool {
                 taken = takeSpentOutputs(shelf);
                 if (taken == null) {
                     taken = new OutputsAllocation(this, shelf, kind);
-                    freshColumnCount++;
+                    if (metrics != null) {
+                        metrics.addMetric(PlanAnalysis.Metric.FRESH_COLUMNS, 1);
+                    }
                 }
                 openMemory = memory;
                 openTracker = tracker;
@@ -356,17 +346,32 @@ public final class BufferPool {
         allocation.generation = generation;
         allocation.tracker = tracker;
         allocation.acquire();
-        final Shelf shelf = allocation.shelf;
-        shelf.held++;
-        shelf.heldPeak = Math.max(shelf.heldPeak, shelf.held);
+        if (metrics != null) {
+            final Shelf shelf = allocation.shelf;
+            shelf.held++;
+            if (shelf.held > shelf.heldPeak) {
+                shelf.heldPeak = shelf.held;
+                if (shelf.heldPeak > shelf.spentAtOpen) {
+                    metrics.addMetric(PlanAnalysis.Metric.HELD_PEAK_EXCESS, 1);
+                }
+            }
+            metrics.addMetric(PlanAnalysis.Metric.HELD_BUFFERS, 1);
+        }
     }
 
-    private synchronized void open(@Nullable MemoryTracker tracker, @Nullable ExecutionMemory memory) {
+    private synchronized void open(@Nullable MemoryTracker tracker, @Nullable ExecutionMemory memory, @Nullable PlanAnalysis metrics) {
         this.tracker = tracker;
         this.memory = memory;
+        this.metrics = metrics;
         writerCount = 1;
-        for (int i = 0, n = shelves.size(); i < n; i++) {
-            shelves.getQuick(i).open();
+        if (metrics != null) {
+            int spent = 0;
+            for (int i = 0, n = shelves.size(); i < n; i++) {
+                spent += shelves.getQuick(i).open();
+            }
+            if (spent > 0) {
+                metrics.addMetric(PlanAnalysis.Metric.SPENT_BUFFERS, spent);
+            }
         }
     }
 
@@ -397,12 +402,19 @@ public final class BufferPool {
                 } else {
                     final long capacity = allocation.getCapacity();
                     if (!hasRoom(capacity)) {
-                        allocation.shelf.held--;
+                        if (metrics != null) {
+                            allocation.shelf.held--;
+                            metrics.addMetric(PlanAnalysis.Metric.HELD_BUFFERS, -1);
+                        }
                         bufferCount--;
                         detachedSource = allocation.detachSource();
                         isOverRoom = true;
                     } else {
-                        allocation.shelf.held--;
+                        if (metrics != null) {
+                            allocation.shelf.held--;
+                            metrics.addMetric(PlanAnalysis.Metric.HELD_BUFFERS, -1);
+                            metrics.addMetric(PlanAnalysis.Metric.POOLED_BUFFER_BYTES, capacity);
+                        }
                         allocation.shelf.free.add(allocation);
                         spareBytes += capacity;
                         return failure;
@@ -464,7 +476,10 @@ public final class BufferPool {
         }
         synchronized (this) {
             if (isRecycled(allocation)) {
-                allocation.shelf.held--;
+                if (metrics != null) {
+                    allocation.shelf.held--;
+                    metrics.addMetric(PlanAnalysis.Metric.HELD_BUFFERS, -1);
+                }
                 bufferCount--;
             }
             allocation.shelf.spent.add(allocation);
@@ -477,7 +492,11 @@ public final class BufferPool {
             return null;
         }
         final Allocation allocation = shelf.free.popLast();
-        spareBytes -= allocation.getCapacity();
+        final long capacity = allocation.getCapacity();
+        spareBytes -= capacity;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.POOLED_BUFFER_BYTES, -capacity);
+        }
         return allocation;
     }
 
@@ -829,10 +848,11 @@ public final class BufferPool {
         // the spent buffers when the execution opened
         private int spentAtOpen;
 
-        private void open() {
+        private int open() {
             held = 0;
             heldPeak = 0;
             spentAtOpen = spent.size();
+            return spentAtOpen;
         }
 
         private @Nullable Allocation takeSpent() {

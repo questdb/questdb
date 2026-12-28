@@ -24,13 +24,12 @@
 
 package io.questdb.cairo.read;
 
-import io.questdb.cairo.CairoConfiguration;
 import io.questdb.std.Chars;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Effective three-state read mode of a batch engine scan: mapped page frames ({@link #MMAP}),
- * buffered explicit I/O ({@link #IO}), or direct explicit I/O ({@link #DIRECT_IO}).
+ * How the batch engine reads the files of a partition, the column files of a native one or the file of a Parquet one:
+ * mapped page frames ({@link #MMAP}), buffered explicit I/O ({@link #IO}), or direct explicit I/O ({@link #DIRECT_IO}).
  */
 public enum ScanReadMode {
     MMAP("mmap"),
@@ -42,13 +41,6 @@ public enum ScanReadMode {
 
     ScanReadMode(String name) {
         this.name = name;
-    }
-
-    public static ScanReadMode fromConfiguration(CairoConfiguration configuration) {
-        if (configuration.getBatchReadMode() != ColumnReadMode.IO) {
-            return MMAP;
-        }
-        return configuration.isBatchReadDirectIoEnabled() ? DIRECT_IO : IO;
     }
 
     public static @Nullable ScanReadMode of(@Nullable CharSequence name) {

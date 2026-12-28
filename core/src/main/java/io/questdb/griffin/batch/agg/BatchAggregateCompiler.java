@@ -309,20 +309,6 @@ public final class BatchAggregateCompiler {
         };
     }
 
-    /** Whether every call declares a family. */
-    static boolean isRouted(ObjList<FunctionExpression> calls) {
-        for (int i = 0, n = calls.size(); i < n; i++) {
-            FunctionFactoryDescriptor overload = calls.getQuick(i).getOverload();
-            while (overload.getImplementation() instanceof FilteredAggregateFactory filter) {
-                overload = filter.getBase();
-            }
-            if (overload.getAggregateLowering() == null) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /**
      * How a SAMPLE BY whose one fill is LINEAR interpolates the result of {@code call}, a call that has a kernel, in the
      * gaps between its buckets, as legacy's function declares it: haversine_dist_deg() interpolates its state, a call

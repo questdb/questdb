@@ -28,10 +28,10 @@ import io.questdb.griffin.batch.BatchDriver;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.NativeOutputs;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.SlicedInput;
 import io.questdb.griffin.batch.join.JoinSpec;
 import io.questdb.cairo.CairoException;
@@ -94,15 +94,13 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     private final IntList types = new IntList();
     // the address of the descriptions in the open execution
     private long address;
-    // the batches that the run read in the execution
-    private long batchCount;
-    // the batches with rows that it handed on
-    private long outputCount;
     private SqlExecutionCircuitBreaker circuitBreaker;
     // whether Rust has rows of the batch that it did not finish
     private boolean isBegun;
+    private boolean isFirstBatch;
     // whether a step writes values
     private boolean isWriting;
+    private @Nullable PlanAnalysis metrics;
     private long pipeline;
     // trailing fused GroupDriver::push sink, or null
     private @Nullable GroupPushTarget groupTarget;
@@ -278,16 +276,6 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     }
 
     /**
-     * Forgets what the last execution counted: a driver that gets no rows in this one never opens the run.
-     */
-    public void clearEvidence() {
-        batchCount = outputCount = 0;
-        if (slicedInput != null) {
-            slicedInput.open();
-        }
-    }
-
-    /**
      * What gives the run its input part by part, as it does to a stage that writes values, or null when no step does.
      */
     public @Nullable SlicedInput getSlicedInput() {
@@ -333,8 +321,13 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     public void open(SymbolTableSource last, SqlExecutionContext context, boolean isWriting, int stageCount) {
         this.stageCount = stageCount;
         this.isWriting = isWriting;
-        if (isWriting && slicedInput == null) {
-            slicedInput = new SlicedInput();
+        isFirstBatch = true;
+        metrics = PlanAnalysis.metricsOf(context);
+        if (isWriting) {
+            if (slicedInput == null) {
+                slicedInput = new SlicedInput();
+            }
+            slicedInput.open(metrics);
         }
         circuitBreaker = context.getCircuitBreaker();
         nativeStepObserver = context.getCairoEngine().getBatchTestHooks().getNativeStepObserver();
@@ -397,18 +390,12 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
         }
     }
 
-    public void readEvidence(ExchangeEvidence sink) {
-        sink.addNativeRun(batchCount, outputCount);
-        if (isWriting) {
-            slicedInput.readEvidence(sink);
-        }
-    }
-
     /**
      * Forgets the steps and frees what the run holds, unless the {@link ExecutionMemory} has it or {@code retainScratch}
      * tells to keep it for the next execution.
      */
     public @Nullable Throwable release(@Nullable Throwable failure, boolean retainScratch) {
+        metrics = null;
         failure = NativeDictionary.releaseAll(dictionaries, failure);
         if (memory == null && !retainScratch) {
             destroy();
@@ -492,9 +479,12 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
                 Unsafe.putByte(address + groupLastingOffset + i, lasts);
             }
         }
-        NativePipelines.begin(pipeline, inputAddress(0), types.size(), rowCount, stepCount, batchByteLimit, batchCount == 0);
+        NativePipelines.begin(pipeline, inputAddress(0), types.size(), rowCount, stepCount, batchByteLimit, isFirstBatch);
         isBegun = true;
-        batchCount++;
+        isFirstBatch = false;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.NATIVE_RUN_BATCHES, 1);
+        }
     }
 
     /**
@@ -528,7 +518,9 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
         final int rowCount = NativeRowBatch.rowCount(batch);
         output.setRowCount(rowCount);
         output.clearRowIds();
-        outputCount += rowCount > 0 ? 1 : 0;
+        if (rowCount > 0 && metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.NATIVE_RUN_OUTPUTS, 1);
+        }
         // Rust describes the columns of a batch with rows alone
         for (int i = 0, n = rowCount > 0 ? origins.size() : 0; i < n; i++) {
             final long descriptor = NativeRowBatch.column(batch, i);

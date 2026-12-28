@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.batch.scan;
 
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
@@ -128,8 +127,6 @@ final class IoRetainedRows implements RetainedRows {
     private final LongList valueRows = new LongList();
     // the open execution of the consumer, or null
     private @Nullable SqlExecutionContext context;
-    // the bytes a copy of a row takes in the bound execution, see getCopyRowBytes()
-    private long copyRowBytes = -1;
     private boolean isBound;
     // see #revisit, 0 for an execution that does not
     private long maxCachedBytes;
@@ -177,15 +174,6 @@ final class IoRetainedRows implements RetainedRows {
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, path));
     }
 
-    /**
-     * Known once the scan bound the execution when every column of variable size the consumer copies was measured, see
-     * {@link #bind}.
-     */
-    @Override
-    public long getCopyRowBytes() {
-        return copyRowBytes;
-    }
-
     @Override
     public @Nullable IntHashSet getEarlyColumns() {
         return earlyColumns;
@@ -225,17 +213,6 @@ final class IoRetainedRows implements RetainedRows {
         maxCachedBytes = 0;
         for (int i = 0, n = fetches.size(); i < n; i++) {
             fetches.get(i).open(executionContext);
-        }
-    }
-
-    /**
-     * Adds the bytes the fetches read back against the bytes their rows needed, the rows they published and the
-     * partitions they opened to {@code sink}.
-     */
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        for (int i = 0, n = fetches.size(); i < n; i++) {
-            fetches.get(i).readEvidence(sink);
         }
     }
 
@@ -326,15 +303,8 @@ final class IoRetainedRows implements RetainedRows {
             }
         }
         readRowBytes = measureReadRowBytes();
-        copyRowBytes = 0;
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            final long columnBytes = columnBytes(columns.getQuick(i), locatedColumns.getQuick(i) >= 0);
-            // the bind measured each column of variable size it copies, as the measure decided to copy it
-            assert columnBytes >= 0 : "copy of an unmeasured column";
-            copyRowBytes += columnBytes;
-        }
         if (locatedTableColumns.size() > 0) {
-            reader.of(tableReader, locatedTableColumns, false, scan.isDirectIo(), scan.getBoundQueue());
+            reader.of(tableReader, locatedTableColumns, false, scan.isDirectIo(), scan.getQueue());
             TablePageFrameCursor.buildColumnMapping(locatedMapping, locatedTableColumns, tableReader.getMetadata());
             locatedTypes.clear();
             for (int i = 0, n = locatedScanColumns.size(); i < n; i++) {
@@ -388,12 +358,6 @@ final class IoRetainedRows implements RetainedRows {
 
     IoTableScan getScan() {
         return scan;
-    }
-
-    void setQueue(@Nullable FileReadQueue queue) {
-        if (locatedTableColumns.size() > 0) {
-            reader.setQueue(queue);
-        }
     }
 
     /**

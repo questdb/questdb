@@ -26,8 +26,8 @@ package io.questdb.griffin.batch.scan;
 
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ParquetMetaFileReader;
@@ -84,9 +84,7 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
     // whether the pending fetch grouped its rows, for which the files of its Parquet partitions have to be open
     private boolean isPlanned;
     private int maxOpenPartitions;
-    private long neededBytes;
-    private long partitionOpens;
-    private long publishedRows;
+    private @Nullable PlanAnalysis metrics;
     private long readBytes;
     private @Nullable MemoryTracker tracker;
     // the windows of the pending fetch
@@ -131,7 +129,9 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         fetched.setOutput(output);
         gather();
         fetched.end(output);
-        publishedRows += output.getRowCount();
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.REFETCHED_ROWS, output.getRowCount());
+        }
         heldBytes = getCapacity();
         CairoException.rethrowCleanupFailure(closeLeastRecentPartitions(endFetch(null)));
     }
@@ -184,6 +184,7 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
      */
     void open(SqlExecutionContext executionContext) {
         context = executionContext;
+        metrics = PlanAnalysis.metricsOf(executionContext);
         tracker = executionContext.getMemoryTracker();
         maxOpenPartitions = executionContext.getCairoEngine().getConfiguration().getBatchReadLocatorOpenPartitions();
         fetched.open(tracker, null, false);
@@ -196,27 +197,16 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         for (int i = 0, n = windows.size(); i < n; i++) {
             windows.getQuick(i).open(tracker);
         }
-        rowGroups.open(tracker);
+        rowGroups.open(tracker, metrics);
         rowGroups.setMaxBytes(rowGroupBytes());
         if (rows.getScan().getTableReader().getTxFile().hasDeltaState()) {
             if (deltaFetch == null) {
                 deltaFetch = new IoDeltaRowFetch(configuration, rows, fetched, this::wake);
             }
-            deltaFetch.open(tracker);
+            deltaFetch.open(tracker, metrics);
         }
         heldBytes = 0;
-        neededBytes = 0;
-        partitionOpens = 0;
-        publishedRows = 0;
         readBytes = 0;
-    }
-
-    void readEvidence(ExchangeEvidence sink) {
-        sink.addRefetch(readBytes, neededBytes, publishedRows, partitionOpens);
-        rowGroups.addReadEvidence(sink);
-        if (deltaFetch != null) {
-            deltaFetch.addReadEvidence(sink);
-        }
     }
 
     long getReadBytes() {
@@ -347,8 +337,12 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
                 final ColumnWindow columns = window.window;
                 // the reads taken back read no bytes
                 columns.dropQueuedReads();
-                readBytes += columns.getReadBytes();
-                neededBytes += columns.getNeededBytes();
+                final long read = columns.getReadBytes();
+                readBytes += read;
+                if (metrics != null) {
+                    metrics.addMetric(PlanAnalysis.Metric.REFETCH_BYTES, read);
+                    metrics.addMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES, columns.getNeededBytes());
+                }
                 try {
                     if (!columns.release(window)) {
                         windows.setQuick(i, new FetchWindow(tracker));
@@ -532,7 +526,9 @@ final class IoRowFetch implements RowFetch, FileWindow.Listener, QuietCloseable 
         }
         final IoPartition partition = rows.acquirePartition(partitionIndex);
         partitions.add(partition);
-        partitionOpens++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS, 1);
+        }
         return partition;
     }
 

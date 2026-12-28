@@ -30,10 +30,9 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * The source of one driver of a {@link MorselScan}: it claims a morsel of the scan, opens it and serves its rows in
- * batches, see {@link DriverSource}, and hands the kernels that match the values of a dictionary once the dictionaries
- * of the scan's table, see {@link ScanSymbols}.
+ * batches, see {@link DriverSource}.
  */
-public interface MorselReader extends DriverSource, ScanSymbols {
+public interface MorselReader extends DriverSource {
 
     /**
      * Detaches any late filter bound through {@link #openLateFilter}.

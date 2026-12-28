@@ -24,11 +24,12 @@
 
 package io.questdb.griffin.batch.agg;
 
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.ProgressWait;
 import io.questdb.cairo.sql.async.AsyncQueryProgressState;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The timestamp of the first row of an execution that has one, which anchors the grid of a SAMPLE BY ALIGN TO FIRST
@@ -46,14 +47,11 @@ public final class FirstObservation {
     private final IntList waiting = new IntList();
     private boolean isAlone;
     private boolean isOpen;
-    // evidence counters for the current execution, preserved across release() until the next open()
-    private long openCount;
-    private long peekCount;
+    private @Nullable PlanAnalysis metrics;
     // the morsel after the last one that ended without a timestamp
     private int passedEnd;
     // written once per execution: either seeded single-threaded before drivers start, or under the lock
     private volatile long timestamp = Numbers.LONG_NULL;
-    private long waitCount;
 
     /**
      * Returns the first observation, once {@code timestamp} is the first one that the driver of morsel {@code ordinal} finds
@@ -103,7 +101,9 @@ public final class FirstObservation {
             waiting.clear();
             passedEnd = 0;
             timestamp = Numbers.LONG_NULL;
-            openCount++;
+            if (metrics != null) {
+                metrics.addMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS, 1);
+            }
         }
     }
 
@@ -142,16 +142,12 @@ public final class FirstObservation {
         progress.signalProgress();
     }
 
-    synchronized void readEvidence(ExchangeEvidence sink) {
-        sink.addFirstObservation(openCount, peekCount, waitCount);
-    }
-
     /**
-     * Ends the execution, once its drivers stopped, clearing execution state while keeping evidence counters until the
-     * next {@link #resetForOpen()}.
+     * Ends the execution, once its drivers stopped, clearing execution state.
      */
     synchronized void release() {
         isOpen = false;
+        metrics = null;
         open.clear();
         waiting.clear();
         passedEnd = 0;
@@ -159,18 +155,16 @@ public final class FirstObservation {
     }
 
     /**
-     * Resets state and evidence counters on the owner thread before an execution opens its drivers.
+     * Resets state on the owner thread before an execution opens its drivers.
      */
-    void resetForOpen() {
+    void resetForOpen(@Nullable PlanAnalysis metrics) {
+        this.metrics = metrics;
         isOpen = false;
         isAlone = false;
         open.clear();
         waiting.clear();
         passedEnd = 0;
         timestamp = Numbers.LONG_NULL;
-        openCount = 0;
-        peekCount = 0;
-        waitCount = 0;
     }
 
     /**
@@ -180,7 +174,9 @@ public final class FirstObservation {
         assert origin != Numbers.LONG_NULL : "seeded first observation must be non-null";
         assert isOpen && !isAlone : "seeding requires an open multi-driver first observation";
         timestamp = origin;
-        peekCount++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS, 1);
+        }
     }
 
     /**
@@ -211,7 +207,9 @@ public final class FirstObservation {
                 if (!waiting.contains(ordinal)) {
                     waiting.add(ordinal);
                 }
-                waitCount++;
+                if (metrics != null) {
+                    metrics.addMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS, 1);
+                }
                 return Numbers.LONG_NULL;
             }
             this.timestamp = timestamp;

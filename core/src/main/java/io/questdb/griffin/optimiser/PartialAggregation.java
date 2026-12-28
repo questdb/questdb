@@ -477,9 +477,6 @@ final class PartialAggregation implements OptimiserPass {
                     project.getExpressions().add(context.columnAt(input, index, project.getPosition()));
                     output.addColumnFrom(input, index);
                 }
-                if (output.getColumnIndexById(output.getTimestampColumnId()) < 0 || input.getTimestampColumnId() < 0) {
-                    output.setTimestampColumnId(-1);
-                }
             }
             case FilterPlan filter -> filter.deriveOutput();
             case JoinPlan join -> join.deriveOutput();

@@ -37,9 +37,8 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.MemoryTracker;
@@ -240,21 +239,28 @@ public class BatchWave5BPart2Test extends AbstractCairoTest {
                 }
                 engine.getBatchTestHooks().setGroupPushFusionDeclined(false);
 
-                // 2) Verify ExchangeEvidence proves NativeRun executed fused batches without materializing outputs to Java
+                // 2) Verify BatchMetrics proves NativeRun executed fused batches without materializing outputs to Java
                 //    when enabled, vs emitting intermediate batches when declined.
-                final String evidenceSql = "SELECT k, sum(v) s FROM t_push WHERE id % 4 = 0 GROUP BY k";
-                for (SqlExecutionContext ctx : new SqlExecutionContext[]{context, serialCtx}) {
-                    ctx.setQueryEngine(QueryEngine.BATCH);
-                    engine.getBatchTestHooks().setGroupPushFusionDeclined(false);
-                    final ExchangeEvidence fusedEv = runAndReadEvidence(compiler, ctx, evidenceSql);
-                    Assert.assertTrue("expected NativeRun batches when fused: " + fusedEv, fusedEv.getNativeRunBatches() > 0);
-                    Assert.assertEquals("expected 0 NativeRun intermediate outputs when fused into GroupPush: " + fusedEv,
-                            0, fusedEv.getNativeRunOutputs());
+                //    Pin read_mode(mmap) on the filter-only query because explicit I/O absorbs the sole filter into
+                //    IoTableScan late materialization, and also verify a multi-stage Join + Project query in the active read mode.
+                final String[] evidenceQueries = {
+                        "SELECT /*+ read_mode(mmap) */ k, sum(v) s FROM t_push WHERE id % 4 = 0 GROUP BY k",
+                        "SELECT p.v, sum(p.k + d.w) s FROM t_push p JOIN t_dim d ON p.k = d.k WHERE p.v < 50 GROUP BY p.v"
+                };
+                for (String evidenceSql : evidenceQueries) {
+                    for (SqlExecutionContext ctx : new SqlExecutionContext[]{context, serialCtx}) {
+                        ctx.setQueryEngine(QueryEngine.BATCH);
+                        engine.getBatchTestHooks().setGroupPushFusionDeclined(false);
+                        final long[] fusedEv = runAndReadNativeRunMetrics(compiler, ctx, evidenceSql);
+                        Assert.assertTrue("expected NativeRun batches when fused (" + evidenceSql + "): " + fusedEv[0], fusedEv[0] > 0);
+                        Assert.assertEquals("expected 0 NativeRun intermediate outputs when fused into GroupPush (" + evidenceSql + ")",
+                                0L, fusedEv[1]);
 
-                    engine.getBatchTestHooks().setGroupPushFusionDeclined(true);
-                    final ExchangeEvidence unfusedEv = runAndReadEvidence(compiler, ctx, evidenceSql);
-                    Assert.assertTrue("expected NativeRun outputs when GroupPush fusion declined: " + unfusedEv,
-                            unfusedEv.getNativeRunOutputs() > 0);
+                        engine.getBatchTestHooks().setGroupPushFusionDeclined(true);
+                        final long[] unfusedEv = runAndReadNativeRunMetrics(compiler, ctx, evidenceSql);
+                        Assert.assertTrue("expected NativeRun outputs when GroupPush fusion declined (" + evidenceSql + "): " + unfusedEv[1],
+                                unfusedEv[1] > 0);
+                    }
                 }
                 engine.getBatchTestHooks().setGroupPushFusionDeclined(false);
 
@@ -435,11 +441,11 @@ public class BatchWave5BPart2Test extends AbstractCairoTest {
                         engine.getBatchTestHooks().setGroupPushFusionDeclined(false);
                         ctx.setQueryEngine(QueryEngine.BATCH);
                         assertToTopAndReexecute(compiler, ctx, sql, expected);
-                        final ExchangeEvidence ev = runAndReadEvidence(compiler, ctx, sql);
-                        Assert.assertTrue("expected NativeRun batches on REGCLASS/REGPROCEDURE GroupPush: " + ev,
-                                ev.getNativeRunBatches() > 0);
-                        Assert.assertEquals("expected 0 intermediate outputs on REGCLASS/REGPROCEDURE GroupPush: " + ev,
-                                0, ev.getNativeRunOutputs());
+                        final long[] ev = runAndReadNativeRunMetrics(compiler, ctx, sql);
+                        Assert.assertTrue("expected NativeRun batches on REGCLASS/REGPROCEDURE GroupPush: " + ev[0],
+                                ev[0] > 0);
+                        Assert.assertEquals("expected 0 intermediate outputs on REGCLASS/REGPROCEDURE GroupPush",
+                                0L, ev[1]);
                         assertZeroTrackedMemory(ctx);
 
                         engine.getBatchTestHooks().setGroupPushFusionDeclined(true);
@@ -491,11 +497,11 @@ public class BatchWave5BPart2Test extends AbstractCairoTest {
                     ctx.setQueryEngine(QueryEngine.BATCH);
                     engine.getBatchTestHooks().setGroupPushFusionDeclined(false);
                     assertToTopAndReexecute(compiler, ctx, m2mFusedSql, expectedFused);
-                    final ExchangeEvidence ev = runAndReadEvidence(compiler, ctx, m2mFusedSql);
-                    Assert.assertTrue("expected NativeRun batches on expanding m2m join -> GroupPush: " + ev,
-                            ev.getNativeRunBatches() > 0);
-                    Assert.assertEquals("expected 0 intermediate outputs on expanding m2m join -> GroupPush: " + ev,
-                            0, ev.getNativeRunOutputs());
+                    final long[] ev = runAndReadNativeRunMetrics(compiler, ctx, m2mFusedSql);
+                    Assert.assertTrue("expected NativeRun batches on expanding m2m join -> GroupPush: " + ev[0],
+                            ev[0] > 0);
+                    Assert.assertEquals("expected 0 intermediate outputs on expanding m2m join -> GroupPush",
+                            0L, ev[1]);
                     assertZeroTrackedMemory(ctx);
 
                     final String expectedKey = runSql(compiler, ctx, QueryEngine.LEGACY, m2mKeySql);
@@ -522,11 +528,11 @@ public class BatchWave5BPart2Test extends AbstractCairoTest {
                     engine.getBatchTestHooks().setGroupPushFusionDeclined(false);
                     final String actual = runSql(compiler, ctx, QueryEngine.BATCH, compactSql);
                     TestUtils.assertEquals("mid-batch compaction GroupPush mismatch", expectedCompact, actual);
-                    final ExchangeEvidence ev = runAndReadEvidence(compiler, ctx, compactSql);
-                    Assert.assertTrue("expected NativeRun batches during compaction resume: " + ev,
-                            ev.getNativeRunBatches() > 0);
-                    Assert.assertEquals("expected 0 intermediate outputs during compaction resume: " + ev,
-                            0, ev.getNativeRunOutputs());
+                    final long[] ev = runAndReadNativeRunMetrics(compiler, ctx, compactSql);
+                    Assert.assertTrue("expected NativeRun batches during compaction resume: " + ev[0],
+                            ev[0] > 0);
+                    Assert.assertEquals("expected 0 intermediate outputs during compaction resume",
+                            0L, ev[1]);
                     assertZeroTrackedMemory(ctx);
                 }
             } finally {
@@ -1204,23 +1210,21 @@ public class BatchWave5BPart2Test extends AbstractCairoTest {
         }
     }
 
-    private static ExchangeEvidence runAndReadEvidence(
+    private static long[] runAndReadNativeRunMetrics(
             SqlCompiler compiler,
             SqlExecutionContext ctx,
             String sql
     ) throws SqlException {
-        try (RecordCursorFactory factory = compileBatch(compiler, ctx, sql)) {
-            final BatchRecordCursorFactory batchFactory = factory instanceof BatchRecordCursorFactory
-                    ? (BatchRecordCursorFactory) factory
-                    : (BatchRecordCursorFactory) factory.getBaseFactory();
-            final ExchangeEvidence evidence = new ExchangeEvidence();
+        try (BatchMetrics metrics = BatchMetrics.open(); RecordCursorFactory factory = compileBatch(compiler, ctx, sql)) {
             try (RecordCursor cursor = factory.getCursor(ctx)) {
                 while (cursor.hasNext()) {
                     cursor.getRecord().getLong(0);
                 }
-                batchFactory.readExchangeEvidence(evidence);
             }
-            return evidence;
+            return new long[]{
+                    metrics.get(PlanAnalysis.Metric.NATIVE_RUN_BATCHES),
+                    metrics.get(PlanAnalysis.Metric.NATIVE_RUN_OUTPUTS)
+            };
         }
     }
 

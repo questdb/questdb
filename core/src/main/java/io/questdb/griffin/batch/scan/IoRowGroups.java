@@ -24,7 +24,7 @@
 
 package io.questdb.griffin.batch.scan;
 
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ParquetMetaFileReader;
@@ -92,8 +92,7 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
     private boolean isSearching;
     private boolean isSlicingActive;
     private @Nullable ParquetMetaFileReader metadata;
-    // cumulative explicit-IO bytes read by PageIndexTask in the current execution
-    private volatile long pageIndexReadBytes;
+    private @Nullable PlanAnalysis metrics;
     private @Nullable IoPartition partition;
     private int rowGroup;
     private long rowGroupHi;
@@ -126,13 +125,6 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
     @Override
     public void onReadsComplete(FileWindow window) {
         scan.wakeReaders();
-    }
-
-    void addReadEvidence(ExchangeEvidence sink) {
-        final long bytes = pageIndexReadBytes;
-        if (bytes > 0) {
-            sink.addReads(bytes, bytes, 0, 0);
-        }
     }
 
     int getRowGroup() {
@@ -330,7 +322,11 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
         isLoadingPageIndex = false;
         int pruneCount = -1;
         try {
-            pageIndexReadBytes += indexTask.getReadBytes();
+            final long bytes = indexTask.getReadBytes();
+            if (bytes > 0 && metrics != null) {
+                metrics.addMetric(PlanAnalysis.Metric.READ_BYTES, bytes);
+                metrics.addMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES, bytes);
+            }
             indexTask.check();
             if (indexTask.hasOom()) {
                 isPageIndexOom = true;
@@ -410,10 +406,10 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
      * Binds the row groups to an execution over {@code reader}, whose memory {@code tracker} charges, and to the
      * {@code conditions} pushed to the scan, or null.
      */
-    void open(TableReader reader, @Nullable ObjList<PushdownFilterCondition> conditions, @Nullable MemoryTracker tracker) {
+    void open(TableReader reader, @Nullable ObjList<PushdownFilterCondition> conditions, @Nullable MemoryTracker tracker, @Nullable PlanAnalysis metrics) {
         filterState.open(conditions, tracker);
         this.tracker = tracker;
-        this.pageIndexReadBytes = 0;
+        this.metrics = metrics;
         this.isPageIndexOom = false;
         final int timestampIndex = reader.getMetadata().getTimestampIndex();
         timestampMapping.clear();

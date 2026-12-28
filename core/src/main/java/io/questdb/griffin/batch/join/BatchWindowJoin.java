@@ -28,7 +28,6 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptDriver;
 import io.questdb.griffin.batch.NativeBatch;
@@ -183,11 +182,6 @@ final class BatchWindowJoin implements BatchOperator {
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return columnIndex < masterColumnCount ? input.newSymbolTable(columnIndex) : newResultSymbols(columnIndex - masterColumnCount);
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        slave.readEvidence(sink);
     }
 
     @Override

@@ -56,8 +56,6 @@ interface MorselCoordinator {
 
     int getFailedMorsel();
 
-    int getHeldClaimCount();
-
     int getPhase();
 
     boolean hasClaimWaiters();
@@ -78,7 +76,11 @@ interface MorselCoordinator {
 
     void openPhases(int openPhases, @Nullable ObjList<BatchDriver> wakeups);
 
-    void reset(SegmentDelivery delivery, SegmentRows rows);
+    default void reset(SegmentDelivery delivery, SegmentRows rows) {
+        reset(delivery, rows, null);
+    }
+
+    void reset(SegmentDelivery delivery, SegmentRows rows, @Nullable PlanAnalysis metrics);
 
     void resumeClaims(int consumed, ObjList<BatchDriver> wakeups);
 

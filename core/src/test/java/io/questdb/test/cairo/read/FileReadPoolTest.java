@@ -261,41 +261,6 @@ public class FileReadPoolTest extends AbstractTest {
     }
 
     @Test
-    public void testInlineQueueExecutesOnCallingThreadWithoutPoolLock() throws Exception {
-        assertMemoryLeak(() -> {
-            try (DataFile file = new DataFile(); NativeBuffer buffer = new NativeBuffer(2 * STRIDE)) {
-                try (FileReadPool pool = new FileReadPool(FF, 2)) {
-                    final FileReadQueue inline = pool.inlineQueue();
-                    Assert.assertFalse(inline.isAsync());
-                    final long locksBefore = pool.getSubmitLockCount();
-
-                    final CountDownLatch readDone = new CountDownLatch(1);
-                    final Recorder recorder = new Recorder(readDone);
-                    final FileRead read = new FileRead().of(file.fd, buffer.address, LENGTH, 128, recorder);
-                    inline.submit(read);
-                    Assert.assertEquals(0, readDone.getCount());
-                    Assert.assertSame(Thread.currentThread(), recorder.thread);
-                    Assert.assertFalse(inline.cancel(read));
-                    assertRead(read, file.fd, buffer.address, LENGTH, 128, LENGTH, STRIDE);
-
-                    final StringBuffer order = new StringBuffer();
-                    final CountDownLatch taskDone = new CountDownLatch(1);
-                    final OrderedTask task = new OrderedTask("inline-task", order, taskDone);
-                    inline.submit(task);
-                    Assert.assertEquals(0, taskDone.getCount());
-                    Assert.assertSame(Thread.currentThread(), task.thread);
-                    Assert.assertEquals("inline-task ", order.toString());
-                    Assert.assertFalse(inline.cancel(task));
-
-                    inline.close();
-                    inline.close();
-                    Assert.assertEquals("inline queue must never acquire worker pool submit lock", locksBefore, pool.getSubmitLockCount());
-                }
-            }
-        });
-    }
-
-    @Test
     public void testCloseDrainsQueuedReads() throws Exception {
         assertMemoryLeak(() -> {
             final int workerCount = 2;

@@ -62,8 +62,7 @@ final class UnionInput implements SegmentInput {
     private int begunCount;
     private SqlExecutionContext context;
     private int driverLimit;
-    // the branches whose preparation began beside that of another one or beside its readers
-    private int overlappedCount;
+    private @Nullable PlanAnalysis metrics;
 
     /**
      * Takes {@code branches}.
@@ -96,8 +95,9 @@ final class UnionInput implements SegmentInput {
     @Override
     public void beginOpen(BatchOpen open) throws SqlException {
         final int n = branches.size();
-        claimedBranch = claimedMorsels = begunCount = overlappedCount = 0;
+        claimedBranch = claimedMorsels = begunCount = 0;
         context = open.getExecutionContext();
+        metrics = PlanAnalysis.metricsOf(context);
         driverLimit = Math.min(branches.getQuick(0).rows.getDriverCount(), BatchRuntime.executionDriverCount(context));
         wait.of(context);
         for (int i = 0; i < n; i++) {
@@ -325,14 +325,6 @@ final class UnionInput implements SegmentInput {
     }
 
     @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        sink.addOverlappedPreparations(overlappedCount);
-        for (int i = 0, n = branches.size(); i < n; i++) {
-            branches.getQuick(i).rows.readEvidence(sink);
-        }
-    }
-
-    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         for (int i = 0, n = branches.size(); i < n; i++) {
             final Branch branch = branches.getQuick(i);
@@ -499,8 +491,8 @@ final class UnionInput implements SegmentInput {
                     if (i > index && busyDriverCount(index) >= driverLimit) {
                         break;
                     }
-                    if (i > index || index > 0 && hasOuterWork) {
-                        overlappedCount++;
+                    if ((i > index || index > 0 && hasOuterWork) && metrics != null) {
+                        metrics.addMetric(PlanAnalysis.Metric.OVERLAPPED_PREPARATIONS, 1);
                     }
                     begunCount++;
                 } else if (branch.isPrepared || branch.isWaiting()) {
@@ -637,13 +629,6 @@ final class UnionInput implements SegmentInput {
         }
 
         @Override
-        public void addDecodeEvidence(ExchangeEvidence sink) {
-            for (int i = 0, n = pipelines.size(); i < n; i++) {
-                pipelines.getQuick(i).getSource().addDecodeEvidence(sink);
-            }
-        }
-
-        @Override
         public void beginOpen(BatchOpen open) throws SqlException {
             super.beginOpen(open);
             branch = 0;
@@ -699,13 +684,6 @@ final class UnionInput implements SegmentInput {
         @Override
         public void openMorsel(int ordinal) {
             pipeline.openMorsel(this.ordinal);
-        }
-
-        @Override
-        public void readEvidence(ExchangeEvidence sink) {
-            for (int i = 0, n = pipelines.size(); i < n; i++) {
-                pipelines.getQuick(i).readEvidence(sink);
-            }
         }
 
         @Override

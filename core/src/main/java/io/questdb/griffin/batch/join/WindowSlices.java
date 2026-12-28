@@ -28,7 +28,6 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchPipeline;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptRecords;
 import io.questdb.griffin.batch.NativeBatch;
@@ -61,7 +60,6 @@ final class WindowSlices implements WindowSlave {
     private final TableRows rows;
     private final WindowJoinSpec window;
     private SqlExecutionCircuitBreaker circuitBreaker;
-    private long driver;
     // whether the driver has master rows whose slice it did not finish
     private boolean isBegun;
 
@@ -80,7 +78,6 @@ final class WindowSlices implements WindowSlave {
 
     @Override
     public int begin(long driver, long columns, int columnCount, int rowCount) {
-        this.driver = driver;
         rows.enterStep(NativeWindowJoins.slices(driver));
         try {
             if (!isBegun) {
@@ -157,13 +154,7 @@ final class WindowSlices implements WindowSlave {
     }
 
     @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        rows.getTable().readEvidence(sink);
-    }
-
-    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
-        driver = 0;
         isBegun = false;
         failure = batch.release(input.release(failure));
         if (records != null) {

@@ -797,13 +797,6 @@ public final class ScanFactoryGenerator {
     }
 
     /**
-     * The frames of a scan whose intervals planning computed, or which reads every partition, in the scan's order.
-     */
-    public static PartitionFrameCursorFactory newFrames(ScanPlan scan, PlanTable table) {
-        return newFrames(scan, table.getTableDescriptor(), table.getPartitionedBy());
-    }
-
-    /**
      * The frames of a scan whose intervals planning computed, or which reads every partition, in the scan's order, of
      * the table that {@code descriptor} describes, partitioned by {@code partitionBy}.
      */

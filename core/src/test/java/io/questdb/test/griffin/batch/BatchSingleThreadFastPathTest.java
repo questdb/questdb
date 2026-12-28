@@ -42,8 +42,9 @@ import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.DriverSegment;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.batch.join.JoinTestHooks;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.LaunchResult;
@@ -130,8 +131,8 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
     @Test(timeout = 60_000)
     public void testRuntimeActiveDriverOneFastPathsOnCachedMultiDriverPlan() throws Exception {
         // SpliceInput single-driver width matches TimeJoinWave3Test while planRanges(1) collapses to a single range
-        Assert.assertEquals(2, BatchTestHooks.planSpliceWidth(1, true));
-        Assert.assertEquals(2, BatchTestHooks.planSpliceWidth(1, false));
+        Assert.assertEquals(2, JoinTestHooks.planSpliceWidth(1, true));
+        Assert.assertEquals(2, JoinTestHooks.planSpliceWidth(1, false));
 
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000_000);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 100_000);
@@ -169,8 +170,8 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
                 // Pass 1: 1_000 rows -> activeDriverCount == 1, 0 fiber launches, 0 join/sort merge tasks, 0 FirstObservation ops
                 engine.getBatchTestHooks().setMergeObserver((build, task, tasks) -> mergeTasks.incrementAndGet());
                 try {
-                    final ExchangeEvidence spliceEvidence = new ExchangeEvidence();
-                    final ExchangeEvidence sampleByEvidence = new ExchangeEvidence();
+                    final PlanAnalysis spliceEvidence = PlanAnalysis.forMetrics();
+                    final PlanAnalysis sampleByEvidence = PlanAnalysis.forMetrics();
                     for (int i = 0; i < queries.length; i++) {
                         final String expected = rows(compiler, context, QueryEngine.LEGACY, queries[i]);
                         final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED);
@@ -187,18 +188,18 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
                                 launches, runtime.getLaunchCount(LaunchResult.LAUNCHED));
                     }
                     // Verify runtime SpliceInput collapsed to 1 range on activeDriverCount == 1
-                    Assert.assertEquals("expected 1 splice range on single driver", 1, spliceEvidence.getMorsels());
+                    Assert.assertEquals("expected 1 splice range on single driver", 1, spliceEvidence.getMetric(PlanAnalysis.Metric.MORSELS));
                     Assert.assertEquals("merge tasks should not run on 1-driver executions", 0, mergeTasks.get());
-                    Assert.assertEquals("FirstObservation must not open on activeDriverCount == 1", 0, sampleByEvidence.getFirstObservationOpens());
-                    Assert.assertEquals("FirstObservation must not peek on activeDriverCount == 1", 0, sampleByEvidence.getFirstObservationPeeks());
-                    Assert.assertEquals("FirstObservation must not wait on activeDriverCount == 1", 0, sampleByEvidence.getFirstObservationWaits());
+                    Assert.assertEquals("FirstObservation must not open on activeDriverCount == 1", 0, sampleByEvidence.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                    Assert.assertEquals("FirstObservation must not peek on activeDriverCount == 1", 0, sampleByEvidence.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                    Assert.assertEquals("FirstObservation must not wait on activeDriverCount == 1", 0, sampleByEvidence.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
                 } finally {
                     engine.getBatchTestHooks().setMergeObserver(null);
                 }
 
                 // Pass 2: grow to 40_000 rows -> multi-driver execution on the SAME factories
                 engine.execute("INSERT INTO t SELECT (x % 30)::INT, x + 1_000, timestamp_sequence('2024-01-02', 1_000_000) FROM long_sequence(39_000)", context);
-                final ExchangeEvidence sampleByParallelEvidence = new ExchangeEvidence();
+                final PlanAnalysis sampleByParallelEvidence = PlanAnalysis.forMetrics();
                 for (int i = 0; i < queries.length; i++) {
                     final String expected = rows(compiler, context, QueryEngine.LEGACY, queries[i]);
                     context.setQueryEngine(QueryEngine.BATCH);
@@ -210,14 +211,14 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
                         TestUtils.assertEquals(queries[i] + " (40_000 rows)", expected, actual);
                     }
                 }
-                Assert.assertEquals("FirstObservation should open once on multi-driver execution", 1, sampleByParallelEvidence.getFirstObservationOpens());
-                Assert.assertEquals("FirstObservation should seed via O(1) scan peek on multi-driver execution", 1, sampleByParallelEvidence.getFirstObservationPeeks());
-                Assert.assertEquals("FirstObservation should incur zero waits when seeded", 0, sampleByParallelEvidence.getFirstObservationWaits());
+                Assert.assertEquals("FirstObservation should open once on multi-driver execution", 1, sampleByParallelEvidence.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("FirstObservation should seed via O(1) scan peek on multi-driver execution", 1, sampleByParallelEvidence.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals("FirstObservation should incur zero waits when seeded", 0, sampleByParallelEvidence.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
 
                 // Pass 3: truncate back to 500 rows -> back to activeDriverCount == 1 with 0 fiber launches
                 engine.execute("TRUNCATE TABLE t", context);
                 engine.execute("INSERT INTO t SELECT (x % 30)::INT, x, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(500)", context);
-                final ExchangeEvidence sampleByShrinkEvidence = new ExchangeEvidence();
+                final PlanAnalysis sampleByShrinkEvidence = PlanAnalysis.forMetrics();
                 for (int i = 0; i < queries.length; i++) {
                     final String expected = rows(compiler, context, QueryEngine.LEGACY, queries[i]);
                     final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED);
@@ -232,9 +233,9 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
                     Assert.assertEquals(queries[i] + " launched fibers after shrinking back to 500 rows",
                             launches, runtime.getLaunchCount(LaunchResult.LAUNCHED));
                 }
-                Assert.assertEquals("FirstObservation must stay bypassed after shrinking back to 1 driver", 0, sampleByShrinkEvidence.getFirstObservationOpens());
-                Assert.assertEquals("FirstObservation must not peek after shrinking back to 1 driver", 0, sampleByShrinkEvidence.getFirstObservationPeeks());
-                Assert.assertEquals("FirstObservation must not wait after shrinking back to 1 driver", 0, sampleByShrinkEvidence.getFirstObservationWaits());
+                Assert.assertEquals("FirstObservation must stay bypassed after shrinking back to 1 driver", 0, sampleByShrinkEvidence.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("FirstObservation must not peek after shrinking back to 1 driver", 0, sampleByShrinkEvidence.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals("FirstObservation must not wait after shrinking back to 1 driver", 0, sampleByShrinkEvidence.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
             } finally {
                 for (RecordCursorFactory factory : factories) {
                     Misc.free(factory);
@@ -391,30 +392,31 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory factory = select(sql)) {
                         final StringSink actual = new StringSink();
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final PlanAnalysis evidence;
+                        try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             CursorPrinter.println(cursor, factory.getMetadata(), actual);
-                            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                            evidence = metrics.metrics();
                         }
                         TestUtils.assertEquals(sql, expected, actual);
-                        Assert.assertEquals(sql + " fresh columns", 0, evidence.getFreshColumns());
-                        Assert.assertEquals(sql + " fresh mappings", 0, evidence.getFreshMappings());
+                        Assert.assertEquals(sql + " fresh columns", 0, evidence.getMetric(PlanAnalysis.Metric.FRESH_COLUMNS));
+                        Assert.assertEquals(sql + " fresh mappings", 0, evidence.getMetric(PlanAnalysis.Metric.FRESH_MAPPINGS));
                     }
                 }
                 // Top-level SelectOutput keeps output retention safe for retainData() while reusing a single pooled buffer
                 try (RecordCursorFactory factory = select("SELECT v + 1 a FROM t WHERE v % 2 = 0")) {
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    final PlanAnalysis evidence;
                     long rowsRead = 0;
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         while (cursor.hasNext()) {
                             rowsRead++;
                         }
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                        evidence = metrics.metrics();
                     }
                     Assert.assertEquals(25_000, rowsRead);
-                    Assert.assertTrue("expected pooled buffer reuse <= 1 fresh column, got " + evidence.getFreshColumns(),
-                            evidence.getFreshColumns() <= 1);
-                    Assert.assertEquals("fresh mappings", 0, evidence.getFreshMappings());
+                    final long freshColumns = evidence.getMetric(PlanAnalysis.Metric.FRESH_COLUMNS);
+                    Assert.assertTrue("expected pooled buffer reuse <= 1 fresh column, got " + freshColumns,
+                            freshColumns <= 1);
+                    Assert.assertEquals("fresh mappings", 0, evidence.getMetric(PlanAnalysis.Metric.FRESH_MAPPINGS));
                 }
 
                 // Retaining ResultBatch consumer (retainData across next() calls) still pins valid data without corruption
@@ -688,12 +690,12 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
                 final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                     final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                     TestUtils.assertEquals(sql, expected, rowsWithEvidence(factory, context, evidence));
                     Assert.assertEquals(sql, launches, runtime.getLaunchCount(LaunchResult.LAUNCHED));
-                    Assert.assertTrue(sql, evidence.getDrivers() > 1);
-                    Assert.assertEquals(sql, 1, evidence.getActiveDrivers());
+                    Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.DRIVERS) > 1);
+                    Assert.assertEquals(sql, 1, evidence.getMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS));
                 }
             }
         });
@@ -718,7 +720,7 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
      */
     @Test(timeout = 60_000)
     public void testGuardedSourceDirectionFrameScanAndGuardFlipsOnSingleThread() throws Exception {
-        BatchTestHooks.verifyGuardedSourceMetadata();
+        BatchWhiteBoxVerifiers.verifyGuardedSourceMetadata();
         assertMemoryLeak(() -> {
             execute("CREATE TABLE gd AS (SELECT x::INT k, x * 2 w FROM long_sequence(10))");
             execute("CREATE TABLE gt AS (SELECT (x % 10)::INT k, x v, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY DAY");
@@ -761,7 +763,7 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
     @Test(timeout = 60_000)
     public void testBatchRoundsReuseParquetLimitAndLazyPartOnSingleThread() throws Exception {
         assertMemoryLeak(() -> {
-            BatchTestHooks.verifyBatchRoundsEarlyEndAndLazyPart(sqlExecutionContext);
+            BatchOperatorWhiteBoxVerifiers.verifyBatchRoundsEarlyEndAndLazyPart(sqlExecutionContext);
 
             execute("CREATE TABLE br AS (SELECT (x % 8)::INT k, ('s' || (x % 8))::SYMBOL s, x v, rpad('v' || x, 32, 'z')::VARCHAR txt, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("ALTER TABLE br CONVERT PARTITION TO PARQUET WHERE ts >= 0");
@@ -822,7 +824,7 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
                 Assert.assertEquals("expected single box in 1T BuildSide.SMALLER plan:\n" + plan, 3, countSeparatorLines(plan));
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    BatchTestHooks.assertSerialJoinSidesWithoutFanOut(factory);
+                    BatchWhiteBoxVerifiers.assertSerialJoinSidesWithoutFanOut(factory);
                     final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED);
                     TestUtils.assertEquals(sql, expected, rows(factory, context));
                     Assert.assertEquals("expected 0 launches for " + sql, launches, runtime.getLaunchCount(LaunchResult.LAUNCHED));
@@ -836,7 +838,7 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
             final String exp1 = rows(compiler, context, QueryEngine.LEGACY, flipSql.replace("/*+ parallel(1) */ ", ""));
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(flipSql, context).getRecordCursorFactory()) {
-                BatchTestHooks.assertSerialJoinSidesWithoutFanOut(factory);
+                BatchWhiteBoxVerifiers.assertSerialJoinSidesWithoutFanOut(factory);
                 TestUtils.assertEquals("flip run 1 (a smaller)", exp1, rows(factory, context));
                 engine.execute("INSERT INTO flip_a SELECT (x % 15)::INT, x * 10 FROM long_sequence(150)", context);
                 final String exp2 = rows(compiler, context, QueryEngine.LEGACY, flipSql.replace("/*+ parallel(1) */ ", ""));
@@ -854,7 +856,7 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql)) {
-                BatchTestHooks.assertSerialJoinSidesWithoutFanOut(factory);
+                BatchWhiteBoxVerifiers.assertSerialJoinSidesWithoutFanOut(factory);
                 TestUtils.assertEquals(expected, rows(factory, sqlExecutionContext));
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
@@ -995,13 +997,13 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
         return rowsWithEvidence(factory, context, null);
     }
 
-    private static String rowsWithEvidence(RecordCursorFactory factory, SqlExecutionContext context, ExchangeEvidence evidence) throws SqlException {
+    private static String rowsWithEvidence(RecordCursorFactory factory, SqlExecutionContext context, PlanAnalysis evidence) throws SqlException {
         final StringSink sink = new StringSink();
-        try (RecordCursor cursor = factory.getCursor(context)) {
+        try (
+                BatchMetrics ignored = evidence != null ? BatchMetrics.open(evidence) : null;
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
             CursorPrinter.println(cursor, factory.getMetadata(), sink);
-            if (evidence != null) {
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            }
         }
         return sink.toString();
     }

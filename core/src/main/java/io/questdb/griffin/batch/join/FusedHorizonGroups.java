@@ -512,10 +512,6 @@ public final class FusedHorizonGroups implements ExecutionMemory.Kept, PipelineS
             return outputMetadata;
         }
 
-        public boolean isCostly(int column) {
-            return costlyColumns.contains(column);
-        }
-
         public boolean isSingleGroup() {
             return sinkMode == NativeTimeJoins.HORIZON_AGG_MODE_DIRECT_SINGLE;
         }
@@ -967,10 +963,6 @@ public final class FusedHorizonGroups implements ExecutionMemory.Kept, PipelineS
         @Override
         public ExplainNode explain() {
             return explainOver(segment.explain(), null);
-        }
-
-        public RecordMetadata getMetadata() {
-            return metadata;
         }
 
         @Override

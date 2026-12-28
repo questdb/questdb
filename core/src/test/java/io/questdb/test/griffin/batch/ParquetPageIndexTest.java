@@ -41,8 +41,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.mp.WorkerPoolMode;
@@ -116,8 +115,7 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         super.setUp();
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : readMode);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 4_096);
@@ -181,66 +179,76 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     final SqlExecutionContext context = sqlExecutionContext;
                     final String baseWhere = "WHERE ts IN '2024-01-01'";
-                    final ExchangeEvidence fullEv = readEvidence(compiler, context,
+                    final PlanAnalysis fullEv = readEvidence(compiler, context,
                             "SELECT k, rev, d, s, payload FROM " + tbl + " " + baseWhere);
-                    Assert.assertTrue("expected multi-page Parquet RG, decompressed=" + fullEv.getDecompressedPages(),
-                            fullEv.getDecompressedPages() >= 20);
+                    final long fullPages = fullEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                    final long fullRead = fullEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
+                    Assert.assertTrue("expected multi-page Parquet RG, decompressed=" + fullPages,
+                            fullPages >= 20);
 
                     // 1. Selective range filter (hits ~1-2 pages out of ~40) -- forward AND backward!
-                    final ExchangeEvidence rangeFwd = readEvidence(compiler, context,
+                    final PlanAnalysis rangeFwd = readEvidence(compiler, context,
                             "SELECT k, s, payload FROM " + tbl + " " + baseWhere + " AND k BETWEEN 10_000 AND 10_100");
-                    final ExchangeEvidence rangeBwd = readEvidence(compiler, context,
+                    final PlanAnalysis rangeBwd = readEvidence(compiler, context,
                             "SELECT k, s, payload FROM " + tbl + " " + baseWhere + " AND k BETWEEN 10_000 AND 10_100 ORDER BY ts DESC");
+                    final long rangeFwdPages = rangeFwd.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                    final long rangeBwdPages = rangeBwd.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                    final long rangeFwdRead = rangeFwd.getMetric(PlanAnalysis.Metric.READ_BYTES);
+                    final long rangeBwdRead = rangeBwd.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     Assert.assertTrue("forward page pruning must drop decompressedPages sharply [pruned="
-                                    + rangeFwd.getDecompressedPages() + ", full=" + fullEv.getDecompressedPages() + ']',
-                            rangeFwd.getDecompressedPages() * 4 < fullEv.getDecompressedPages());
+                                    + rangeFwdPages + ", full=" + fullPages + ']',
+                            rangeFwdPages * 4 < fullPages);
                     Assert.assertTrue("backward page pruning must drop decompressedPages sharply [pruned="
-                                    + rangeBwd.getDecompressedPages() + ", full=" + fullEv.getDecompressedPages() + ']',
-                            rangeBwd.getDecompressedPages() * 4 < fullEv.getDecompressedPages());
+                                    + rangeBwdPages + ", full=" + fullPages + ']',
+                            rangeBwdPages * 4 < fullPages);
                     if ("io".equals(readMode)) {
                         Assert.assertTrue("explicit IO range pruning must cut readBytes sharply [pruned="
-                                        + rangeFwd.getReadBytes() + ", full=" + fullEv.getReadBytes() + ']',
-                                rangeFwd.getReadBytes() * 4 < fullEv.getReadBytes());
+                                        + rangeFwdRead + ", full=" + fullRead + ']',
+                                rangeFwdRead * 4 < fullRead);
                         Assert.assertTrue("explicit IO backward range pruning must cut readBytes sharply [pruned="
-                                        + rangeBwd.getReadBytes() + ", full=" + fullEv.getReadBytes() + ']',
-                                rangeBwd.getReadBytes() * 4 < fullEv.getReadBytes());
+                                        + rangeBwdRead + ", full=" + fullRead + ']',
+                                rangeBwdRead * 4 < fullRead);
                     }
 
                     // 2. Selective equality filter.
-                    final ExchangeEvidence eqEv = readEvidence(compiler, context,
+                    final PlanAnalysis eqEv = readEvidence(compiler, context,
                             "SELECT k, d, s, payload FROM " + tbl + " " + baseWhere + " AND k = 15_432");
+                    final long eqPages = eqEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                    final long eqRead = eqEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     Assert.assertTrue("equality pruning must cut decompressedPages sharply [pruned="
-                                    + eqEv.getDecompressedPages() + ", full=" + fullEv.getDecompressedPages() + ']',
-                            eqEv.getDecompressedPages() * 4 < fullEv.getDecompressedPages());
+                                    + eqPages + ", full=" + fullPages + ']',
+                            eqPages * 4 < fullPages);
                     if ("io".equals(readMode)) {
                         Assert.assertTrue("explicit IO equality pruning must cut readBytes sharply [pruned="
-                                        + eqEv.getReadBytes() + ", full=" + fullEv.getReadBytes() + ']',
-                                eqEv.getReadBytes() * 4 < fullEv.getReadBytes());
+                                        + eqRead + ", full=" + fullRead + ']',
+                                eqRead * 4 < fullRead);
                     }
 
                     // 3. Disjoint multi-column conjunctive filter: RG min/max [1, 20_000] cannot skip RG,
                     //    but page-level intersection of (k <= 2_000) AND (rev <= 2_000) is EMPTY -> 0 data reads, 0 decompressions!
-                    final ExchangeEvidence emptyEv = readEvidence(compiler, context,
+                    final PlanAnalysis emptyEv = readEvidence(compiler, context,
                             "SELECT k, rev, payload FROM " + tbl + " " + baseWhere + " AND k <= 2_000 AND rev <= 2_000");
-                    Assert.assertEquals("disjoint page intersection must decompress 0 pages", 0, emptyEv.getDecompressedPages());
-                    Assert.assertEquals("disjoint page intersection must decode 0 windows", 0, emptyEv.getDecodeWindows());
+                    final long emptyPages = emptyEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                    final long emptyRead = emptyEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
+                    Assert.assertEquals("disjoint page intersection must decompress 0 pages", 0, emptyPages);
+                    Assert.assertEquals("disjoint page intersection must decode 0 windows", 0, emptyEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
                     if ("io".equals(readMode)) {
                         // Only the compact page-index tail is read (zero data chunks read).
                         Assert.assertTrue("disjoint page intersection must skip all chunk data reads [empty="
-                                        + emptyEv.getReadBytes() + ", full=" + fullEv.getReadBytes() + ']',
-                                emptyEv.getReadBytes() * 20 < fullEv.getReadBytes());
+                                        + emptyRead + ", full=" + fullRead + ']',
+                                emptyRead * 20 < fullRead);
                     }
                     LOG.info().$("PAGE_INDEX_METRICS_PRUNE [mode=").$(readMode).$(", direct=").$(isDirect)
                             .$(", wal=").$(isWal)
-                            .$(", fullPages=").$(fullEv.getDecompressedPages())
-                            .$(", rangeFwdPages=").$(rangeFwd.getDecompressedPages())
-                            .$(", rangeBwdPages=").$(rangeBwd.getDecompressedPages())
-                            .$(", eqPages=").$(eqEv.getDecompressedPages())
-                            .$(", emptyPages=").$(emptyEv.getDecompressedPages())
-                            .$(", fullReadBytes=").$(fullEv.getReadBytes())
-                            .$(", rangeFwdReadBytes=").$(rangeFwd.getReadBytes())
-                            .$(", eqReadBytes=").$(eqEv.getReadBytes())
-                            .$(", emptyReadBytes=").$(emptyEv.getReadBytes())
+                            .$(", fullPages=").$(fullPages)
+                            .$(", rangeFwdPages=").$(rangeFwdPages)
+                            .$(", rangeBwdPages=").$(rangeBwdPages)
+                            .$(", eqPages=").$(eqPages)
+                            .$(", emptyPages=").$(emptyPages)
+                            .$(", fullReadBytes=").$(fullRead)
+                            .$(", rangeFwdReadBytes=").$(rangeFwdRead)
+                            .$(", eqReadBytes=").$(eqRead)
+                            .$(", emptyReadBytes=").$(emptyRead)
                             .$(']').$();
 
                     // 4. Null-matching & edge-value semantics: IS NULL, IS NOT NULL, !=, NOT IN, -0.0, 4-byte UTF-8.
@@ -286,31 +294,34 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             final String relPath = Path.of(root).relativize(parquetFile).toString().replace('\\', '/');
             final String src = "read_parquet('" + relPath + "')";
 
-            final ExchangeEvidence fullEv = readEvidence(compiler, context,
+            final PlanAnalysis fullEv = readEvidence(compiler, context,
                     "SELECT k, payload FROM " + src);
-            Assert.assertTrue("expected multi-page read_parquet file", fullEv.getDecompressedPages() >= 20);
+            final long fullPages = fullEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+            Assert.assertTrue("expected multi-page read_parquet file", fullPages >= 20);
 
-            final ExchangeEvidence prunedEv = readEvidence(compiler, context,
+            final PlanAnalysis prunedEv = readEvidence(compiler, context,
                     "SELECT k, payload FROM " + src + " WHERE k BETWEEN 12_000 AND 12_150");
+            final long prunedPages = prunedEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("read_parquet page pruning must sharply cut decompressedPages [pruned="
-                            + prunedEv.getDecompressedPages() + ", full=" + fullEv.getDecompressedPages() + ']',
-                    prunedEv.getDecompressedPages() * 4 < fullEv.getDecompressedPages());
+                            + prunedPages + ", full=" + fullPages + ']',
+                    prunedPages * 4 < fullPages);
 
             // every 100th row leaves a row in each page: the short first window and the ones after it decompress the pages
             // of the filter column and those of the kept rows once, as the read of all rows does
-            final ExchangeEvidence lateEv = readEvidence(compiler, context,
+            final PlanAnalysis lateEv = readEvidence(compiler, context,
                     "SELECT k, payload FROM " + src + " WHERE k % 100 = 0");
-            assertBetween(lateEv.getDecodeWindows(), 2, Long.MAX_VALUE);
-            Assert.assertEquals(lateEv.getDecodeWindows(), lateEv.getLateWindows());
-            Assert.assertEquals(fullEv.getDecompressedPages(), lateEv.getDecompressedPages());
+            assertBetween(lateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), 2, Long.MAX_VALUE);
+            Assert.assertEquals(lateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), lateEv.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+            Assert.assertEquals(fullPages, lateEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
 
             // Intra-RG parallel page slicing on single-RG read_parquet().
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 2_000);
             try {
-                final ExchangeEvidence slicedEv = readEvidence(compiler, context,
+                final PlanAnalysis slicedEv = readEvidence(compiler, context,
                         "SELECT g, count() n, sum(k) s, max(length(payload)) ml FROM " + src + " GROUP BY g ORDER BY g");
-                Assert.assertTrue("expected read_parquet intra-RG slicing morsels > 1, got " + slicedEv.getMorsels(),
-                        slicedEv.getMorsels() > 1);
+                final long slicedMorsels = slicedEv.getMetric(PlanAnalysis.Metric.MORSELS);
+                Assert.assertTrue("expected read_parquet intra-RG slicing morsels > 1, got " + slicedMorsels,
+                        slicedMorsels > 1);
                 readEvidence(compiler, context, "SELECT k, payload FROM " + src + " ORDER BY k DESC LIMIT 20");
                 readEvidence(compiler, context, "SELECT k, payload FROM " + src + " LIMIT -15");
             } finally {
@@ -349,26 +360,30 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 final int leastWindows = limit == 0 ? partitions + 1 : 5 * partitions;
                 // a filter by the keys of a build joins the scan as a driver has begun its first frame, and decides for the
                 // rest of that frame, too. An explicit read of the native row is a window that may come before the filter
-                final ExchangeEvidence few = readEvidence(compiler, context, join + "few b ON lw.k = b.k", limit);
-                assertBetween(few.getDecodeWindows(), leastWindows, Long.MAX_VALUE);
-                assertBetween(few.getLateWindows(), few.getDecodeWindows() - 1, few.getDecodeWindows());
-                final ExchangeEvidence most = readEvidence(compiler, context, join + "most b ON lw.k = b.k", limit);
-                assertBetween(most.getDecodeWindows(), leastWindows, Long.MAX_VALUE);
-                assertBetween(most.getLateWindows(), 1, most.getDecodeWindows() - 1);
+                final PlanAnalysis few = readEvidence(compiler, context, join + "few b ON lw.k = b.k", limit);
+                assertBetween(few.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), leastWindows, Long.MAX_VALUE);
+                assertBetween(few.getMetric(PlanAnalysis.Metric.LATE_WINDOWS),
+                        few.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) - 1,
+                        few.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+                final PlanAnalysis most = readEvidence(compiler, context, join + "most b ON lw.k = b.k", limit);
+                assertBetween(most.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), leastWindows, Long.MAX_VALUE);
+                assertBetween(most.getMetric(PlanAnalysis.Metric.LATE_WINDOWS), 1,
+                        most.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) - 1);
                 for (String order : new String[]{"", " ORDER BY ts DESC"}) {
                     // the filter keeps most rows: each driver finds out in its first window
-                    final ExchangeEvidence dense = readEvidence(compiler, context, sql + "k % 10 <> 0" + order, limit);
-                    assertBetween(dense.getDecodeWindows(), leastWindows, Long.MAX_VALUE);
-                    assertBetween(dense.getLateWindows(), 1, drivers);
+                    final PlanAnalysis dense = readEvidence(compiler, context, sql + "k % 10 <> 0" + order, limit);
+                    assertBetween(dense.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), leastWindows, Long.MAX_VALUE);
+                    assertBetween(dense.getMetric(PlanAnalysis.Metric.LATE_WINDOWS), 1, drivers);
                     // it keeps few: every window decodes the other columns for the rows it kept alone
-                    final ExchangeEvidence sparse = readEvidence(compiler, context, sql + "k % 100 = 0" + order, limit);
-                    assertBetween(sparse.getDecodeWindows(), leastWindows, Long.MAX_VALUE);
-                    Assert.assertEquals(sparse.getDecodeWindows(), sparse.getLateWindows());
+                    final PlanAnalysis sparse = readEvidence(compiler, context, sql + "k % 100 = 0" + order, limit);
+                    assertBetween(sparse.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), leastWindows, Long.MAX_VALUE);
+                    Assert.assertEquals(sparse.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), sparse.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
                     if (limit != 0) {
                         // it keeps all rows of one half and few of the other: each row group has windows of both kinds
                         for (String half : new String[]{"k % 50_000 < 25_000", "k % 50_000 >= 25_000"}) {
-                            final ExchangeEvidence mixed = readEvidence(compiler, context, sql + half + " OR k % 100 = 0" + order, limit);
-                            assertBetween(mixed.getLateWindows(), partitions, mixed.getDecodeWindows() - partitions);
+                            final PlanAnalysis mixed = readEvidence(compiler, context, sql + half + " OR k % 100 = 0" + order, limit);
+                            assertBetween(mixed.getMetric(PlanAnalysis.Metric.LATE_WINDOWS), partitions,
+                                    mixed.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) - partitions);
                         }
                     }
                 }
@@ -448,29 +463,33 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             engine.execute("INSERT INTO packed_pi VALUES ('2024-03-02T00:00:00.000000Z', 0, 't', 't')", context);
             engine.execute("ALTER TABLE packed_pi CONVERT PARTITION TO PARQUET LIST '2024-03-01'", context);
 
-            final ExchangeEvidence fullEv = readEvidence(compiler, context,
+            final PlanAnalysis fullEv = readEvidence(compiler, context,
                     "SELECT tag, p1, p2 FROM packed_pi WHERE ts IN '2024-03-01'");
+            final long fullPages = fullEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+            final long fullRead = fullEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
 
             parquetReadCalls.set(0);
             parquetReadBytes.set(0);
-            final ExchangeEvidence sparseEv = readEvidence(compiler, context,
+            final PlanAnalysis sparseEv = readEvidence(compiler, context,
                     "SELECT tag, p1, p2 FROM packed_pi WHERE ts IN '2024-03-01' AND tag = 777");
+            final long sparsePages = sparseEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+            final long sparseRead = sparseEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
             Assert.assertTrue("sparse late-materialized packed decode must decompress far fewer pages [sparse="
-                            + sparseEv.getDecompressedPages() + ", full=" + fullEv.getDecompressedPages() + ']',
-                    sparseEv.getDecompressedPages() * 2 < fullEv.getDecompressedPages());
+                            + sparsePages + ", full=" + fullPages + ']',
+                    sparsePages * 2 < fullPages);
             if ("io".equals(readMode)) {
                 Assert.assertTrue("sparse packed explicit IO must skip unread payload pages [sparseRead="
-                                + sparseEv.getReadBytes() + ", fullRead=" + fullEv.getReadBytes() + ']',
-                        sparseEv.getReadBytes() * 2 < fullEv.getReadBytes());
+                                + sparseRead + ", fullRead=" + fullRead + ']',
+                        sparseRead * 2 < fullRead);
                 // OffsetIndex eliminates iterative header-probe loops: total preads stay tiny (1 tail + filter + surviving payload pages).
                 Assert.assertTrue("expected low non-zero pread count with OffsetIndex, got " + parquetReadCalls.get(),
                         parquetReadCalls.get() > 0 && parquetReadCalls.get() <= 10);
             }
             LOG.info().$("PAGE_INDEX_METRICS_PACKED [mode=").$(readMode).$(", direct=").$(isDirect)
-                    .$(", fullPages=").$(fullEv.getDecompressedPages())
-                    .$(", sparsePages=").$(sparseEv.getDecompressedPages())
-                    .$(", fullReadBytes=").$(fullEv.getReadBytes())
-                    .$(", sparseReadBytes=").$(sparseEv.getReadBytes())
+                    .$(", fullPages=").$(fullPages)
+                    .$(", sparsePages=").$(sparsePages)
+                    .$(", fullReadBytes=").$(fullRead)
+                    .$(", sparseReadBytes=").$(sparseRead)
                     .$(", preadCalls=").$(parquetReadCalls.get())
                     .$(']').$();
         }, configuration, LOG));
@@ -513,27 +532,31 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     FROM long_sequence(80)""", context);
 
             // Baseline unsliced decompression count (default 65_536 > 20_000 -> 1 morsel for day 1).
-            final ExchangeEvidence unslicedEv = readEvidence(compiler, context,
+            final PlanAnalysis unslicedEv = readEvidence(compiler, context,
                     "SELECT sum(k), sum(length(wide)) FROM slice_t WHERE ts IN '2024-04-01'");
-            Assert.assertEquals("without slicing, 1-RG partition must emit 1 morsel", 1, unslicedEv.getMorsels());
+            final long unslicedMorsels = unslicedEv.getMetric(PlanAnalysis.Metric.MORSELS);
+            final long unslicedPages = unslicedEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+            Assert.assertEquals("without slicing, 1-RG partition must emit 1 morsel", 1, unslicedMorsels);
 
             // Enable intra-RG parallel page slicing at 2,000 rows/slice across 4 workers.
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 2_000);
             try {
-                final ExchangeEvidence slicedEv = readEvidence(compiler, context,
+                final PlanAnalysis slicedEv = readEvidence(compiler, context,
                         "SELECT sum(k), sum(length(wide)) FROM slice_t WHERE ts IN '2024-04-01'");
-                Assert.assertTrue("intra-RG slicing must emit multiple morsels for 1-RG table, got " + slicedEv.getMorsels(),
-                        slicedEv.getMorsels() >= 4);
+                final long slicedMorsels = slicedEv.getMetric(PlanAnalysis.Metric.MORSELS);
+                final long slicedPages = slicedEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                Assert.assertTrue("intra-RG slicing must emit multiple morsels for 1-RG table, got " + slicedMorsels,
+                        slicedMorsels >= 4);
                 // Widest driving column (`wide`) is sliced strictly on its OffsetIndex page boundaries -> 0 duplicate
                 // decompression on `wide`; only small fixed columns (`k`, `ts`) may straddle a cut boundary.
                 Assert.assertTrue("intra-RG slicing must not cause wide duplicate decompression [sliced="
-                                + slicedEv.getDecompressedPages() + ", unsliced=" + unslicedEv.getDecompressedPages() + ']',
-                        slicedEv.getDecompressedPages() <= unslicedEv.getDecompressedPages() + 16);
+                                + slicedPages + ", unsliced=" + unslicedPages + ']',
+                        slicedPages <= unslicedPages + 16);
                 LOG.info().$("PAGE_INDEX_METRICS_SLICE [mode=").$(readMode).$(", direct=").$(isDirect)
-                        .$(", unslicedMorsels=").$(unslicedEv.getMorsels())
-                        .$(", slicedMorsels=").$(slicedEv.getMorsels())
-                        .$(", unslicedPages=").$(unslicedEv.getDecompressedPages())
-                        .$(", slicedPages=").$(slicedEv.getDecompressedPages())
+                        .$(", unslicedMorsels=").$(unslicedMorsels)
+                        .$(", slicedMorsels=").$(slicedMorsels)
+                        .$(", unslicedPages=").$(unslicedPages)
+                        .$(", slicedPages=").$(slicedPages)
                         .$(']').$();
 
                 // Verify ALL SQL shapes match LEGACY identically (including exact rowIdOffset preservation):
@@ -1008,29 +1031,32 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             }
 
             final String w = "WHERE ts IN '2024-09-01' AND ";
-            final ExchangeEvidence fullEv = readEvidence(compiler, context,
+            final PlanAnalysis fullEv = readEvidence(compiler, context,
                     "SELECT count(), sum(sh), max(length(pad)) FROM all_types_pi WHERE ts IN '2024-09-01'");
-            Assert.assertTrue("expected multi-page partition, got " + fullEv.getDecompressedPages(),
-                    fullEv.getDecompressedPages() >= 20);
+            final long fullPages = fullEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+            Assert.assertTrue("expected multi-page partition, got " + fullPages,
+                    fullPages >= 20);
 
             // Decimal widths 8/16/32/64/128/256
             readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d8 = 5.0::DECIMAL(2,1)");
             readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d16 BETWEEN 30.00::DECIMAL(4,2) AND 35.00::DECIMAL(4,2)");
-            final ExchangeEvidence dec32Ev = readEvidence(compiler, context,
+            final PlanAnalysis dec32Ev = readEvidence(compiler, context,
                     "SELECT count(), max(pad) FROM all_types_pi " + w + "d32 BETWEEN 7000.000::DECIMAL(9,3) AND 7100.000::DECIMAL(9,3)");
+            final long dec32Pages = dec32Ev.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("DECIMAL32 pruning must drop decompressed pages [pruned="
-                            + dec32Ev.getDecompressedPages() + ", full=" + fullEv.getDecompressedPages() + ']',
-                    dec32Ev.getDecompressedPages() * 3 < fullEv.getDecompressedPages());
+                            + dec32Pages + ", full=" + fullPages + ']',
+                    dec32Pages * 3 < fullPages);
             readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d64 BETWEEN 80000.0000::DECIMAL(18,4) AND 81000.0000::DECIMAL(18,4)");
             readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d128 BETWEEN 800000.00000::DECIMAL(38,5) AND 810000.00000::DECIMAL(38,5)");
             readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "d256 BETWEEN 8000000.000000::DECIMAL(76,6) AND 8100000.000000::DECIMAL(76,6)");
 
             // IPv4 including unsigned > 0x7FFFFFFF (200.1.x.y)
-            final ExchangeEvidence ipv4Ev = readEvidence(compiler, context,
+            final PlanAnalysis ipv4Ev = readEvidence(compiler, context,
                     "SELECT count(), min(ip), max(ip), max(pad) FROM all_types_pi " + w + "ip >= '200.1.15.0'::IPV4 AND ip <= '200.1.16.0'::IPV4");
+            final long ipv4Pages = ipv4Ev.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("IPv4 > 0x7FFFFFFF page pruning must reduce decompressed pages [pruned="
-                            + ipv4Ev.getDecompressedPages() + ", full=" + fullEv.getDecompressedPages() + ']',
-                    ipv4Ev.getDecompressedPages() * 3 < fullEv.getDecompressedPages());
+                            + ipv4Pages + ", full=" + fullPages + ']',
+                    ipv4Pages * 3 < fullPages);
             readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "ip < '10.0.1.0'::IPV4");
 
             // CHAR, BYTE, SHORT, DATE, TIMESTAMP_NS, UUID, GEOHASH, SYMBOL, STRING, BOOLEAN
@@ -1041,21 +1067,23 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             // Test both BETWEEN (exactness) and >= / <= (direct TIMESTAMP_NS pushdown pruning).
             readEvidence(compiler, context,
                     "SELECT count(), max(pad) FROM all_types_pi " + w + "ts_ns BETWEEN '2024-09-01T02:00:00.000000000Z'::TIMESTAMP_NS AND '2024-09-01T02:02:00.000000000Z'::TIMESTAMP_NS");
-            final ExchangeEvidence tsNsEv = readEvidence(compiler, context,
+            final PlanAnalysis tsNsEv = readEvidence(compiler, context,
                     "SELECT count(), max(pad) FROM all_types_pi " + w + "ts_ns >= '2024-09-01T02:00:00.000000000Z'::TIMESTAMP_NS AND ts_ns <= '2024-09-01T02:02:00.000000000Z'::TIMESTAMP_NS");
+            final long tsNsPages = tsNsEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("TIMESTAMP_NS pruning must drop decompressed pages [pruned="
-                            + tsNsEv.getDecompressedPages() + ", full=" + fullEv.getDecompressedPages() + ']',
-                    tsNsEv.getDecompressedPages() * 3 < fullEv.getDecompressedPages());
+                            + tsNsPages + ", full=" + fullPages + ']',
+                    tsNsPages * 3 < fullPages);
             readEvidence(compiler, context,
                     "SELECT count(), max(pad) FROM all_types_pi " + w + "u = '00007500-0000-0000-0000-000000000000'::UUID");
             readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "g = #u09tv");
             readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "sym = 'sym_17'");
             readEvidence(compiler, context, "SELECT count(), max(pad) FROM all_types_pi " + w + "s >= 'str_08000' AND s <= 'str_08100'");
-            final ExchangeEvidence strEv = readEvidence(compiler, context,
+            final PlanAnalysis strEv = readEvidence(compiler, context,
                     "SELECT count(), max(pad) FROM all_types_pi " + w + "s = 'str_08050'");
+            final long strPages = strEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("STRING equality pruning must drop decompressed pages [pruned="
-                            + strEv.getDecompressedPages() + ", full=" + fullEv.getDecompressedPages() + ']',
-                    strEv.getDecompressedPages() * 3 < fullEv.getDecompressedPages());
+                            + strPages + ", full=" + fullPages + ']',
+                    strPages * 3 < fullPages);
             readEvidence(compiler, context, "SELECT count() FROM all_types_pi " + w + "flag = true");
 
             // FLOAT / DOUBLE special values: NaN, -0.0, +/-Infinity
@@ -1146,10 +1174,11 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 //    column must still resolve via getOriginalWriterIndex() and slice across workers!
                 engine.execute("ALTER TABLE evo_pi ALTER COLUMN wide_i TYPE LONG", context);
                 engine.execute("ALTER TABLE evo_pi ALTER COLUMN v TYPE STRING", context);
-                final ExchangeEvidence alteredSliceEv = readEvidence(compiler, context,
+                final PlanAnalysis alteredSliceEv = readEvidence(compiler, context,
                         "SELECT sum(wide_i), sum(length(v)) FROM evo_pi WHERE ts IN '2024-09-10'");
-                Assert.assertTrue("ALTER COLUMN TYPE column must still trigger intra-RG slicing, morsels=" + alteredSliceEv.getMorsels(),
-                        alteredSliceEv.getMorsels() > 1);
+                final long alteredMorsels = alteredSliceEv.getMetric(PlanAnalysis.Metric.MORSELS);
+                Assert.assertTrue("ALTER COLUMN TYPE column must still trigger intra-RG slicing, morsels=" + alteredMorsels,
+                        alteredMorsels > 1);
                 readEvidence(compiler, context,
                         "SELECT count(), sum(wide_i) FROM evo_pi WHERE ts IN '2024-09-10' AND wide_i BETWEEN 4_000 AND 8_000");
 
@@ -1225,10 +1254,11 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             try {
                 // Interval cuts BOTH ends strictly inside the single row group (rows ~3_000..16_800).
                 final String interval = "WHERE ts BETWEEN '2024-11-01T00:50:00.000000Z' AND '2024-11-01T04:40:00.000000Z'";
-                final ExchangeEvidence fwdEv = readEvidence(compiler, context,
+                final PlanAnalysis fwdEv = readEvidence(compiler, context,
                         "SELECT sum(k), count(), sum(length(wide)) FROM mid_cut_t " + interval);
-                Assert.assertTrue("mid-RG timestamp cut with slicing must emit > 1 morsel, got " + fwdEv.getMorsels(),
-                        fwdEv.getMorsels() > 1);
+                final long fwdMorsels = fwdEv.getMetric(PlanAnalysis.Metric.MORSELS);
+                Assert.assertTrue("mid-RG timestamp cut with slicing must emit > 1 morsel, got " + fwdMorsels,
+                        fwdMorsels > 1);
                 readEvidence(compiler, context, "SELECT ts, k, sym, left(wide, 20) FROM mid_cut_t " + interval);
                 readEvidence(compiler, context, "SELECT ts, k, sym, left(wide, 20) FROM mid_cut_t " + interval + " ORDER BY ts DESC");
                 readEvidence(compiler, context, "SELECT sym, count(), sum(k) FROM mid_cut_t " + interval + " GROUP BY sym ORDER BY sym");
@@ -1272,27 +1302,32 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 // directly exercising ParquetPartitionDecoder.isSamePageFrameBinding()!
                 try (SqlExecutionContextImpl singleWorkerCtx = new SqlExecutionContextImpl(engine, 1)
                         .with(context.getSecurityContext(), null, null, -1, null)) {
-                    final ExchangeEvidence fullRg1Ev = readEvidence(compiler, singleWorkerCtx,
+                    final PlanAnalysis fullRg1Ev = readEvidence(compiler, singleWorkerCtx,
                             "SELECT k, payload FROM two_rg_pi WHERE ts IN '2024-12-01' AND k > 10_000");
-                    Assert.assertTrue("expected multi-page RG 1, got " + fullRg1Ev.getDecompressedPages(),
-                            fullRg1Ev.getDecompressedPages() >= 20);
+                    final long fullRg1Pages = fullRg1Ev.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                    final long fullRg1Read = fullRg1Ev.getMetric(PlanAnalysis.Metric.READ_BYTES);
+                    Assert.assertTrue("expected multi-page RG 1, got " + fullRg1Pages,
+                            fullRg1Pages >= 20);
 
                     // Touch RG 0 (k = 500) AND narrow slice of RG 1 (k BETWEEN 15_000 AND 15_050) in one query!
-                    final ExchangeEvidence twoRgEv = readEvidence(compiler, singleWorkerCtx,
+                    final PlanAnalysis twoRgEv = readEvidence(compiler, singleWorkerCtx,
                             "SELECT k, payload FROM two_rg_pi WHERE ts IN '2024-12-01' AND k >= 1 AND k <= 20_000 AND (k = 500 OR (k >= 15_000 AND k <= 15_050))");
                     // Even with RG 0 touched, RG 1 must be pruned/sought cleanly once pageIndexPtr attaches.
-                    final ExchangeEvidence rg1PrunedEv = readEvidence(compiler, singleWorkerCtx,
+                    final PlanAnalysis rg1PrunedEv = readEvidence(compiler, singleWorkerCtx,
                             "SELECT k, payload FROM two_rg_pi WHERE ts IN '2024-12-01' AND k BETWEEN 15_000 AND 15_050");
+                    final long rg1PrunedPages = rg1PrunedEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                    final long rg1PrunedRead = rg1PrunedEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
+                    final long twoRgRead = twoRgEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
                     Assert.assertTrue("RG 1 must activate Page Index pruning [pruned="
-                                    + rg1PrunedEv.getDecompressedPages() + ", full=" + fullRg1Ev.getDecompressedPages() + ']',
-                            rg1PrunedEv.getDecompressedPages() * 4 < fullRg1Ev.getDecompressedPages());
+                                    + rg1PrunedPages + ", full=" + fullRg1Pages + ']',
+                            rg1PrunedPages * 4 < fullRg1Pages);
                     if ("io".equals(readMode)) {
                         Assert.assertTrue("RG 1 explicit IO must drop readBytes sharply [pruned="
-                                        + rg1PrunedEv.getReadBytes() + ", full=" + fullRg1Ev.getReadBytes() + ']',
-                                rg1PrunedEv.getReadBytes() * 4 < fullRg1Ev.getReadBytes());
+                                        + rg1PrunedRead + ", full=" + fullRg1Read + ']',
+                                rg1PrunedRead * 4 < fullRg1Read);
                         Assert.assertTrue("RG 0 + narrow RG 1 must read far less than full RG 1 [twoRg="
-                                        + twoRgEv.getReadBytes() + ", fullRg1=" + fullRg1Ev.getReadBytes() + ']',
-                                twoRgEv.getReadBytes() < fullRg1Ev.getReadBytes());
+                                        + twoRgRead + ", fullRg1=" + fullRg1Read + ']',
+                                twoRgRead < fullRg1Read);
                     }
                 }
             });
@@ -1523,18 +1558,18 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     tailBytes > (450L << 10) && tailBytes <= (1L << 20));
             final long tightLimit = tailBytes - (32L << 10);
 
-            final ExchangeEvidence oomEv = new ExchangeEvidence();
+            final PlanAnalysis oomEv = PlanAnalysis.forMetrics();
             try (UnretainedTestTracker tightTracker = new UnretainedTestTracker(tightLimit)) {
                 try (SqlExecutionContextImpl oomCtx = new SqlExecutionContextImpl(engine, 1)
                         .with(context.getSecurityContext(), null, null, -1, null)) {
                     oomCtx.setQueryEngine(QueryEngine.BATCH);
                     oomCtx.setMemoryTracker(tightTracker);
                     try (
+                            BatchMetrics ignored = BatchMetrics.open(oomEv);
                             RecordCursorFactory factory = compiler.compile(oomSql, oomCtx).getRecordCursorFactory();
                             RecordCursor cursor = factory.getCursor(oomCtx)
                     ) {
                         TestUtils.assertCursor(expectedOom, cursor, factory.getMetadata(), true, new StringSink());
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(oomEv);
                     }
                     Assert.assertEquals("tight tracker must have 0 bytes retained after OOM fallback",
                             0, tightTracker.getUsed());
@@ -1542,10 +1577,12 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             }
             // Subsequent unconstrained query MUST still be able to load Page Index (OOM must not poison ParquetFile!)
             // and prune pages sharply compared to the OOM fallback run.
-            final ExchangeEvidence prunedAfterOomEv = readEvidence(compiler, context, oomSql);
+            final PlanAnalysis prunedAfterOomEv = readEvidence(compiler, context, oomSql);
+            final long prunedAfterOomPages = prunedAfterOomEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+            final long oomFallbackPages = oomEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("unconstrained query after PageIndexTask OOM must still prune pages [pruned="
-                            + prunedAfterOomEv.getDecompressedPages() + ", oomFallback=" + oomEv.getDecompressedPages() + ']',
-                    prunedAfterOomEv.getDecompressedPages() * 3 < oomEv.getDecompressedPages());
+                            + prunedAfterOomPages + ", oomFallback=" + oomFallbackPages + ']',
+                    prunedAfterOomPages * 3 < oomFallbackPages);
 
             // Part B: Explicit-IO late materialization read-byte assertion on a SLICED + PAGE-PRUNED RG (Finding #9).
             engine.execute("""
@@ -1567,23 +1604,28 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             engine.execute("INSERT INTO sliced_late_pi VALUES ('2024-12-26T00:00:00.000000Z', 0, 0, 't', 't')", context);
             engine.execute("ALTER TABLE sliced_late_pi CONVERT PARTITION TO PARQUET LIST '2024-12-25'", context);
 
-            final ExchangeEvidence fullLateEv = readEvidence(compiler, context,
+            final PlanAnalysis fullLateEv = readEvidence(compiler, context,
                     "SELECT k, tag, p1, p2 FROM sliced_late_pi WHERE ts IN '2024-12-25'");
 
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 2_000);
             try {
                 // k BETWEEN 2_000 AND 18_000 prunes outer pages and slices surviving span into multiple sub-RG morsels;
                 // sparse tag = 777 triggers late materialization on each sub-RG slice (isWholeFrame() == true!).
-                final ExchangeEvidence slicedSparseEv = readEvidence(compiler, context,
+                final PlanAnalysis slicedSparseEv = readEvidence(compiler, context,
                         "SELECT k, tag, p1, p2 FROM sliced_late_pi WHERE ts IN '2024-12-25' AND k BETWEEN 2_000 AND 18_000 AND tag = 777");
-                Assert.assertTrue("expected sliced sub-RG morsels > 1, got " + slicedSparseEv.getMorsels(),
-                        slicedSparseEv.getMorsels() > 1);
+                final long slicedSparseMorsels = slicedSparseEv.getMetric(PlanAnalysis.Metric.MORSELS);
+                final long slicedSparseRead = slicedSparseEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
+                final long fullLateRead = fullLateEv.getMetric(PlanAnalysis.Metric.READ_BYTES);
+                final long slicedSparsePages = slicedSparseEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                final long fullLatePages = fullLateEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
+                Assert.assertTrue("expected sliced sub-RG morsels > 1, got " + slicedSparseMorsels,
+                        slicedSparseMorsels > 1);
                 Assert.assertTrue("sliced explicit-IO late materialization must cut readBytes sharply [sparse="
-                                + slicedSparseEv.getReadBytes() + ", full=" + fullLateEv.getReadBytes() + ']',
-                        slicedSparseEv.getReadBytes() * 2 < fullLateEv.getReadBytes());
+                                + slicedSparseRead + ", full=" + fullLateRead + ']',
+                        slicedSparseRead * 2 < fullLateRead);
                 Assert.assertTrue("sliced explicit-IO late materialization must cut decompressedPages sharply [sparse="
-                                + slicedSparseEv.getDecompressedPages() + ", full=" + fullLateEv.getDecompressedPages() + ']',
-                        slicedSparseEv.getDecompressedPages() * 2 < fullLateEv.getDecompressedPages());
+                                + slicedSparsePages + ", full=" + fullLatePages + ']',
+                        slicedSparsePages * 2 < fullLatePages);
             } finally {
                 setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS);
             }
@@ -1960,7 +2002,7 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
         Assert.assertTrue(value + " is not in [" + lo + ", " + hi + ']', value >= lo && value <= hi);
     }
 
-    private static ExchangeEvidence readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
+    private static PlanAnalysis readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
         return readEvidence(compiler, context, sql, 0);
     }
 
@@ -1968,7 +2010,7 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
      * Checks the rows of {@code sql} against those of the legacy engine, and returns what the batch engine counted under a
      * query memory limit of {@code limit} bytes, or none when 0.
      */
-    private static ExchangeEvidence readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql, long limit) throws Exception {
+    private static PlanAnalysis readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql, long limit) throws Exception {
         final StringSink expected = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.LEGACY);
@@ -1978,13 +2020,12 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
         }
         context.setQueryEngine(QueryEngine.BATCH);
         try (
+                BatchMetrics metrics = BatchMetrics.open();
                 RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(context)
         ) {
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-            final ExchangeEvidence evidence = new ExchangeEvidence();
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            return evidence;
+            return metrics.metrics();
         } catch (AssertionError e) {
             throw new AssertionError(sql, e);
         } finally {

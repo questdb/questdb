@@ -301,11 +301,7 @@ final class JoinOrdering implements OptimiserPass {
      * one it forwarded.
      */
     private void orderInputJoins(LogicalPlan plan, int inputIndex, LogicalPlan input, boolean isTimestampRequired) throws SqlException {
-        final boolean isForwarded = LogicalPlans.isTimestampForwarded(plan, inputIndex, input.getOutput().getTimestampColumnId());
         orderJoins(input, isInputTimestampRequired(plan, inputIndex, isTimestampRequired));
-        if (isForwarded && input.getOutput().getTimestampIndex() < 0) {
-            plan.getOutput().setTimestampIndex(-1);
-        }
     }
 
     /**

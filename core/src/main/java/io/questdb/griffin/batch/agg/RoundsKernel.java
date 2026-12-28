@@ -26,7 +26,6 @@ package io.questdb.griffin.batch.agg;
 
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.DriverSegment;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.PipelineSink;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
@@ -90,9 +89,6 @@ interface RoundsKernel extends QuietCloseable {
      * single-driver pipeline), which is open.
      */
     void open(SymbolTableSource symbols, long inputSize, @Nullable DriverSegment rows, SqlExecutionContext executionContext) throws SqlException;
-
-    default void readEvidence(ExchangeEvidence sink) {
-    }
 
     /**
      * Whether a driver takes long batches, see {@link PipelineSink#readsLongBatches}.

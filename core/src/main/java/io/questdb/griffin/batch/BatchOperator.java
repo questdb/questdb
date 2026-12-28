@@ -351,12 +351,6 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     public @Nullable Throwable release(@Nullable Throwable failure);
 
     /**
-     * Adds what the operator keeps in the open execution to {@code sink}, see {@link ExchangeEvidence}.
-     */
-    default void readEvidence(ExchangeEvidence sink) {
-    }
-
-    /**
      * The rows the operator emits when it tells them from the {@code inputSize} rows of its input, -1 when unknown,
      * without reading the input, as legacy's cursor reports a size; -1 otherwise. Called after {@link #beginOpen}.
      */

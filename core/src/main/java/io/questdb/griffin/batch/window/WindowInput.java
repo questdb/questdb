@@ -28,7 +28,6 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.DriverSource;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.PipelineSink;
 import io.questdb.griffin.batch.ResultInput;
 import io.questdb.cairo.sql.SymbolTable;
@@ -73,12 +72,6 @@ final class WindowInput extends ResultInput {
     @Override
     public long preDynamicFilterReportedSize() {
         return segment.preDynamicFilterReportedSize();
-    }
-
-    // the execution adds that of the segment, as of each one that opened
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        window.readEvidence(sink);
     }
 
     @Override

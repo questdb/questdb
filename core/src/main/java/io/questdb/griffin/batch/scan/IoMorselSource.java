@@ -28,7 +28,7 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.read.ColumnWindow;
@@ -119,12 +119,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private boolean isFollowingLate;
     // whether the window the source serves tells the payload fraction: the source knew the widths of its payload
     private boolean isSamplingPayload;
-    // the windows the source served whose batches held the columns of the late filter alone
-    private long lateWindows;
-    // the bytes of the files the windows the source let go of needed, and those their reads asked for
-    private long neededReadBytes;
-    // the bytes of the filter values the batches of sparse windows copied, see emitFilterRows
-    private long packedCopiedBytes;
+    private @Nullable PlanAnalysis metrics;
     private @Nullable IoPartition partition;
     // the window of the other columns of the rows the late filter kept of the window the source serves, or null
     private @Nullable WindowStorage payload;
@@ -134,15 +129,12 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     // the rows the payload window holds, as indexes into the list of the rows the late filter kept
     private int payloadHi;
     private int payloadLo;
-    // the payload windows the source read
-    private long payloadWindows;
     // a test hook, see BatchTestHooks#setReadAheadObserver
     private @Nullable Runnable readAheadObserver;
     private long readBytes;
     // the rows of the claimed morsel not read into a window yet
     private long readHi;
     private long readLo;
-    private long readWindows;
     private int served;
     private @Nullable MemoryTracker tracker;
     // the bytes of the rows the admission of the driver granted the next window, 0 for none
@@ -173,35 +165,6 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
 
     long getReadBytes() {
         return readBytes;
-    }
-
-    @Override
-    public void addDecodeEvidence(ExchangeEvidence sink) {
-        long totalReadBytes = readBytes;
-        long totalNeededBytes = neededReadBytes;
-        final WindowStorage cur = current;
-        if (cur != null) {
-            totalReadBytes += cur.window.getReadBytes();
-            totalNeededBytes += cur.window.getNeededBytes();
-        }
-        final WindowStorage next = ahead;
-        if (next != null) {
-            totalReadBytes += next.window.getReadBytes();
-            totalNeededBytes += next.window.getNeededBytes();
-        }
-        final WindowStorage next2 = ahead2;
-        if (next2 != null) {
-            totalReadBytes += next2.window.getReadBytes();
-            totalNeededBytes += next2.window.getNeededBytes();
-        }
-        final WindowStorage pay = payload;
-        if (pay != null) {
-            totalReadBytes += pay.window.getReadBytes();
-            totalNeededBytes += pay.window.getNeededBytes();
-        }
-        sink.addDecode(readWindows, 0, 0, packedCopiedBytes, storages.getFreshStorages(), storages.getBuiltStorages());
-        sink.addReads(totalReadBytes, totalNeededBytes, lateWindows, payloadWindows);
-        sink.addRelease(0, storages.getReleasedStorages());
     }
 
     /**
@@ -245,8 +208,11 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         // without payload columns, every column of a batch is the filter's or one a consumer reads back
         final ColumnWindow window = payloadColumns.size() > 0 ? advancePayload(rows, first) : null;
         final int count = Math.min(batchRows, isBackward ? first - payloadLo + 1 : payloadHi - first);
-        packedCopiedBytes += lateFilter.mapFilterColumns(output, batch, metadata, first, isBackward ? -1 : 1, count,
+        final long copied = lateFilter.mapFilterColumns(output, batch, metadata, first, isBackward ? -1 : 1, count,
                 LateFilterRows.isSparseWindow(size, current.window.getRowCount()));
+        if (copied > 0 && metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES, copied);
+        }
         for (int i = 0, n = metadata.getColumnCount(), mappings = 1; i < n; i++) {
             final ColumnView view = output.getColumn(i);
             if (payloadColumns.contains(i)) {
@@ -284,11 +250,6 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
 
     @Override
     public void forgetPages() {
-    }
-
-    @Override
-    public SymbolTableSource getScanSymbols() {
-        return scan;
     }
 
     @Override
@@ -389,13 +350,9 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     public void beginOpen(BatchOpen batchOpen) {
         final SqlExecutionContext executionContext = batchOpen.getExecutionContext();
         context = executionContext;
-        readWindows = 0;
+        metrics = PlanAnalysis.metricsOf(executionContext);
         readBytes = 0;
-        neededReadBytes = 0;
-        lateWindows = 0;
-        packedCopiedBytes = 0;
         payloadFraction = -1;
-        payloadWindows = 0;
         windowRowBytes = 0;
         windowRowLimit = 0;
         windowByteGrant = 0;
@@ -407,7 +364,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         openReader(scan.getIoReader().getTableReader().getSharedPartitions());
         readAheadObserver = executionContext.getCairoEngine().getBatchTestHooks().getReadAheadObserver();
         tracker = executionContext.getMemoryTracker();
-        storages.open(tracker);
+        storages.open(tracker, metrics);
     }
 
     /**
@@ -488,6 +445,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         failure = releaseReader(failure);
         readLo = readHi = claimedLo = claimedHi = 0;
         context = null;
+        metrics = null;
         readAheadObserver = null;
         tracker = null;
         return failure;
@@ -881,9 +839,11 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      */
     private void measure(WindowStorage storage) {
         final ColumnWindow window = storage.window;
-        readWindows++;
-        if (storage.isLate) {
-            lateWindows++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.DECODE_WINDOWS, 1);
+            if (storage.isLate) {
+                metrics.addMetric(PlanAnalysis.Metric.LATE_WINDOWS, 1);
+            }
         }
         final long rows = window.getRowCount();
         long bytes = 0;
@@ -1077,8 +1037,12 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         final ColumnWindow window = storage.window;
         // the reads taken back read no bytes
         window.dropQueuedReads();
-        readBytes += window.getReadBytes();
-        neededReadBytes += window.getNeededBytes();
+        final long read = window.getReadBytes();
+        readBytes += read;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.READ_BYTES, read);
+            metrics.addMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES, window.getNeededBytes());
+        }
         return storage.letGo(failure);
     }
 
@@ -1113,7 +1077,9 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         payloadHi = Math.max(first, last) + 1;
         final WindowStorage storage = takeStorage(byteLimit);
         payload = storage;
-        payloadWindows++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS, 1);
+        }
         final DirectIntList selected = storage.rows;
         selected.clear();
         if (selected.getCapacity() < payloadHi - payloadLo) {

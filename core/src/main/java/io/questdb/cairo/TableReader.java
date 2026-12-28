@@ -69,10 +69,6 @@ import java.io.Closeable;
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 
 public class TableReader implements Closeable, SymbolTableSource {
-    public static final int SCAN_PROFILE_CACHED = 2;
-    public static final int SCAN_PROFILE_EVICT = 3;
-    public static final int SCAN_PROFILE_NONE = 0;
-    public static final int SCAN_PROFILE_VETO = 1;
     private static final Log LOG = LogFactory.getLog(TableReader.class);
     private static final int PARTITIONS_SLOT_OFFSET_SIZE = 1;
     private static final int PARTITIONS_SLOT_OFFSET_NAME_TXN = PARTITIONS_SLOT_OFFSET_SIZE + 1;
@@ -118,8 +114,6 @@ public class TableReader implements Closeable, SymbolTableSource {
     private ObjList<MemoryCMR> columns;
     // Guards lazy Delta partition-frame state opens/reads/destroys shared between the driver and FileReadPool workers.
     private final Object deltaStateLock = new Object();
-    // Direct scan profile set explicitly via setScanProfile().
-    private ReaderScanProfile directScanProfile = ReaderScanProfile.DEFAULT;
     private boolean hasActiveColumns;
     private boolean hasParquetPartitions;
     private ObjList<IndexReader> indexes;
@@ -150,10 +144,6 @@ public class TableReader implements Closeable, SymbolTableSource {
     // post-checkout partition retention. Reset to DEFAULT by goPassive() on
     // every pool return so cross-checkout leaks are impossible.
     private volatile ReaderScanProfile scanProfile = ReaderScanProfile.DEFAULT;
-    // Active refcounted batch scan holders/vetoes sharing this reader checkout.
-    private int scanProfileVetoes;
-    private int sequentialCachedHolders;
-    private int sequentialEvictHolders;
     TableReaderSnapshot.PrivateReader privateSnapshot;
     TableReaderSnapshot sharedPartitions;
     private TableToken tableToken;
@@ -1600,53 +1590,7 @@ public class TableReader implements Closeable, SymbolTableSource {
      */
     public void setScanProfile(ReaderScanProfile profile) {
         synchronized (scanProfileLock) {
-            this.directScanProfile = profile;
-            this.scanProfile = computeActiveProfileLocked();
-        }
-    }
-
-    /**
-     * Transitions a batch scan's profile participation on this reader checkout from
-     * {@code oldState} to {@code newState}. Coordinates sibling scans sharing a
-     * {@link TableReaderSnapshot}: any active {@link #SCAN_PROFILE_VETO} forces
-     * {@link ReaderScanProfile#DEFAULT}, while compatible sequential holders keep the
-     * strongest active profile ({@code SEQUENTIAL_EVICT > SEQUENTIAL_CACHED}) until all
-     * holders release.
-     */
-    public void updateScanProfileHolder(int oldState, int newState) {
-        if (oldState == newState) {
-            return;
-        }
-        synchronized (scanProfileLock) {
-            if (!isOpen()) {
-                return;
-            }
-            switch (oldState) {
-                case SCAN_PROFILE_VETO -> {
-                    assert scanProfileVetoes > 0;
-                    scanProfileVetoes--;
-                }
-                case SCAN_PROFILE_CACHED -> {
-                    assert sequentialCachedHolders > 0;
-                    sequentialCachedHolders--;
-                }
-                case SCAN_PROFILE_EVICT -> {
-                    assert sequentialEvictHolders > 0;
-                    sequentialEvictHolders--;
-                }
-                default -> {
-                    assert oldState == SCAN_PROFILE_NONE;
-                }
-            }
-            switch (newState) {
-                case SCAN_PROFILE_VETO -> scanProfileVetoes++;
-                case SCAN_PROFILE_CACHED -> sequentialCachedHolders++;
-                case SCAN_PROFILE_EVICT -> sequentialEvictHolders++;
-                default -> {
-                    assert newState == SCAN_PROFILE_NONE;
-                }
-            }
-            this.scanProfile = computeActiveProfileLocked();
+            this.scanProfile = profile;
         }
     }
 
@@ -2635,22 +2579,6 @@ public class TableReader implements Closeable, SymbolTableSource {
         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 1);
     }
 
-    private ReaderScanProfile computeActiveProfileLocked() {
-        if (directScanProfile != ReaderScanProfile.DEFAULT) {
-            return directScanProfile;
-        }
-        if (scanProfileVetoes > 0) {
-            return ReaderScanProfile.DEFAULT;
-        }
-        if (sequentialEvictHolders > 0) {
-            return ReaderScanProfile.SEQUENTIAL_EVICT;
-        }
-        if (sequentialCachedHolders > 0) {
-            return ReaderScanProfile.SEQUENTIAL_CACHED;
-        }
-        return ReaderScanProfile.DEFAULT;
-    }
-
     private ReaderScanProfile effectiveCloseProfile() {
         synchronized (scanProfileLock) {
             final ReaderScanProfile active = this.scanProfile;
@@ -2673,10 +2601,6 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     private void resetScanProfileState() {
         synchronized (scanProfileLock) {
-            directScanProfile = ReaderScanProfile.DEFAULT;
-            scanProfileVetoes = 0;
-            sequentialCachedHolders = 0;
-            sequentialEvictHolders = 0;
             scanProfile = ReaderScanProfile.DEFAULT;
             pendingCloseProfile = ReaderScanProfile.DEFAULT;
         }

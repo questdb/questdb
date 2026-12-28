@@ -95,7 +95,6 @@ public class BatchM2ScanAndParquetTest extends AbstractCairoTest {
     @After
     public void tearDown() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
         super.tearDown();
     }
@@ -124,7 +123,7 @@ public class BatchM2ScanAndParquetTest extends AbstractCairoTest {
                 };
 
                 // Buffered io mode (warm non-blocking read-first): warm OS cache first so comparison is deterministic
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
                 for (String q : queries) {
                     assertBatchMatchesLegacy(compiler, ctx, q);
                 }
@@ -135,7 +134,7 @@ public class BatchM2ScanAndParquetTest extends AbstractCairoTest {
                 final long bufferedLocks = e.getFileReadPool().getSubmitLockCount() - locksBeforeBuffered;
 
                 // direct_io mode (async pool + 2-deep prefetch): exact parity
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "true");
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "direct_io");
                 final long locksBeforeDirect = e.getFileReadPool().getSubmitLockCount();
                 for (String q : queries) {
                     assertBatchMatchesLegacy(compiler, ctx, q);
@@ -168,7 +167,6 @@ public class BatchM2ScanAndParquetTest extends AbstractCairoTest {
         };
         assertMemoryLeak(faultFf, () -> {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
             execute("""
                     CREATE TABLE io_fault AS (

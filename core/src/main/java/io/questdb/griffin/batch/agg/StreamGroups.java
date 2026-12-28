@@ -27,9 +27,9 @@ package io.questdb.griffin.batch.agg;
 
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.LateRows;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -134,7 +134,7 @@ final class StreamGroups implements ExecutionMemory.Kept, LateRows, QuietCloseab
         tracker = context.getMemoryTracker();
         isAlone = isLastClaimed = false;
         if (first != null) {
-            first.resetForOpen();
+            first.resetForOpen(PlanAnalysis.metricsOf(context));
         }
         if (nativeSpec == 0) {
             nativeSpec = spec.createNative(calls, 0, context);
@@ -144,13 +144,6 @@ final class StreamGroups implements ExecutionMemory.Kept, LateRows, QuietCloseab
             if (memory != null) {
                 memory.add(this);
             }
-        }
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        if (first != null) {
-            first.readEvidence(sink);
         }
     }
 

@@ -32,7 +32,6 @@ import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.ColumnBuffer;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.NativeOutputs;
 import io.questdb.griffin.batch.StageChain;
@@ -207,12 +206,6 @@ public final class TableRows implements QuietCloseable {
                     }
                 }
             }
-        }
-
-        @Override
-        public void readEvidence(ExchangeEvidence sink) {
-            table.readEvidence(sink);
-            sink.addSearch(table.getDecodeCount(), 0);
         }
 
         @Override

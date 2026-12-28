@@ -26,9 +26,9 @@ package io.questdb.griffin.batch.scan;
 
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptLists;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
 import io.questdb.cairo.CairoConfiguration;
@@ -130,6 +130,7 @@ final class ScanRows implements RetainedRows {
     // the consumer decodes told key columns from its sort entries rather than locating them
     private boolean isToldUsed;
     private long maxCachedBytes;
+    private @Nullable PlanAnalysis metrics;
     // keeps the native pages that publishes map readable for the batches that outlive the execution
     private @Nullable SnapshotPages nativePages;
     private @Nullable MemoryTracker tracker;
@@ -218,25 +219,11 @@ final class ScanRows implements RetainedRows {
         nativePages = snapshot != null ? new SnapshotPages(snapshot) : null;
         configuration = executionContext.getCairoEngine().getConfiguration();
         tracker = executionContext.getMemoryTracker();
+        metrics = PlanAnalysis.metricsOf(executionContext);
         isRevisiting = false;
-        for (int i = 0, n = decodedFrames.size(); i < n; i++) {
-            decodedFrames.getQuick(i).decodeCount = 0;
-        }
         for (int i = 0, n = fetches.size(); i < n; i++) {
             fetches.getQuick(i).open(cursor);
         }
-    }
-
-    /**
-     * Adds the decodes of Parquet frames the publishes of the open execution made to {@code sink}.
-     */
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        long decodes = 0;
-        for (int i = 0, n = decodedFrames.size(); i < n; i++) {
-            decodes += decodedFrames.getQuick(i).getDecodeCount();
-        }
-        sink.addFetchDecodes(decodes);
     }
 
     /**
@@ -248,7 +235,9 @@ final class ScanRows implements RetainedRows {
         for (int i = 0, n = fetches.size(); i < n; i++) {
             failure = fetches.getQuick(i).release(failure);
         }
-        return releaseShared(failure);
+        failure = releaseShared(failure);
+        metrics = null;
+        return failure;
     }
 
     private @Nullable Throwable releaseShared(@Nullable Throwable failure) {
@@ -453,14 +442,8 @@ final class ScanRows implements RetainedRows {
      * The frames that the fetches decode: those of one fetch of a consumer that publishes in scan order, or of all fetches.
      */
     private final class DecodedFrames {
-        // the decodes of the execution, once it let go of the frames
-        private long decodeCount;
         private boolean isOpen;
         private @Nullable PageFrameMemoryPool pool;
-
-        private long getDecodeCount() {
-            return decodeCount + (isOpen ? pool.getDecodeCount() : 0);
-        }
 
         private PageFrameMemoryPool open() {
             if (!isOpen) {
@@ -492,7 +475,9 @@ final class ScanRows implements RetainedRows {
 
         private @Nullable Throwable release(@Nullable Throwable failure) {
             if (isOpen) {
-                decodeCount += pool.getDecodeCount();
+                if (metrics != null) {
+                    metrics.addMetric(PlanAnalysis.Metric.FETCH_DECODES, pool.getDecodeCount());
+                }
                 isOpen = false;
             }
             return Misc.freeBestEffort(failure, pool);

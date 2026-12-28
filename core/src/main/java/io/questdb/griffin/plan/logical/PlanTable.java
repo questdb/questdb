@@ -63,9 +63,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     private boolean hasParquetPartitions;
     private boolean isExplicitCatalogReadSupported;
     private boolean isReadByPlan;
-    private long maxTimestamp;
     private long metadataVersion;
-    private long minTimestamp;
     private int partitionBy;
     private long partitionTableVersion;
     private int peakColumnCount;
@@ -122,23 +120,8 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         return columns.getQuick(columnIndex).indexType;
     }
 
-    /**
-     * The highest designated timestamp of the table at the transaction of the access facts; below
-     * {@link #getMinTimestamp()} for an empty table.
-     */
-    public long getMaxTimestamp() {
-        return maxTimestamp;
-    }
-
     public long getMetadataVersion() {
         return metadataVersion;
-    }
-
-    /**
-     * The lowest designated timestamp of the table at the transaction of the access facts, see {@link #getMaxTimestamp()}.
-     */
-    public long getMinTimestamp() {
-        return minTimestamp;
     }
 
     /**
@@ -282,9 +265,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         hasParquetPartitions = false;
         isExplicitCatalogReadSupported = false;
         isReadByPlan = false;
-        maxTimestamp = 0;
         metadataVersion = 0;
-        minTimestamp = 0;
         partitionBy = 0;
         partitionTableVersion = 0;
         position = 0;
@@ -366,8 +347,6 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         partitionTableVersion = reader.getTxFile().getPartitionTableVersion();
         rowCount = reader.size();
         hasDelta = reader.hasAnyDelta();
-        minTimestamp = reader.getMinTimestamp();
-        maxTimestamp = reader.getMaxTimestamp();
         hasCatalogPartitions = reader.hasCatalogPartitions();
         isExplicitCatalogReadSupported = hasCatalogPartitions && reader.supportsExplicitCatalogRead();
         hasParquetPartitions = reader.hasParquetPartitions();

@@ -34,9 +34,9 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
@@ -82,8 +82,7 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
 
     @Test
     public void testDirectIoConfigReportsDirectIoInExplain() throws Exception {
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "direct_io");
         assertReadPaths(true);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE d AS (SELECT x, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
@@ -179,14 +178,16 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
         try {
             final StringSink plan = new StringSink();
             TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
-            final String expectedReadDetail = engine.getConfiguration().isBatchReadDirectIoEnabled() ? "read: direct_io" : "read: io";
+            final String expectedReadDetail = engine.getConfiguration().getBatchReadMode().isDirectIo() ? "read: direct_io" : "read: io";
             Assert.assertEquals(sql + '\n' + plan, explicitCount, count(plan, expectedReadDetail));
             built.clear();
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 Assert.assertEquals(sql + ": first execution", expectedBuilds, sorted(built));
                 built.clear();
+                final PlanAnalysis evidence;
                 try (
                         RecordCursor first = factory.getCursor(context);
+                        BatchMetrics metrics = BatchMetrics.open();
                         RecordCursor concurrent = factory.getCursor(context)
                 ) {
                     Assert.assertEquals(sql + ": concurrent execution", expectedBuilds, sorted(built));
@@ -195,14 +196,12 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
                         Assert.assertFalse(sql, first.isUsingIndex());
                     }
                     TestUtils.assertCursor(rows, concurrent, factory.getMetadata(), true, new StringSink());
-                    // the evidence of the latest execution, the concurrent cursor's
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                    if (explicitCount > 0) {
-                        Assert.assertTrue(sql + " reads the column files", evidence.getDecodeWindows() > 0);
-                    } else {
-                        Assert.assertEquals(sql + " reads no column file", 0, evidence.getReadBytes());
-                    }
+                    evidence = metrics.metrics();
+                }
+                if (explicitCount > 0) {
+                    Assert.assertTrue(sql + " reads the column files", evidence.getMetric(Metric.DECODE_WINDOWS) > 0);
+                } else {
+                    Assert.assertEquals(sql + " reads no column file", 0, evidence.getMetric(Metric.READ_BYTES));
                 }
             }
         } finally {

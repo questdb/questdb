@@ -56,7 +56,7 @@ import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.functions.regex.AbstractLikeSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
@@ -163,8 +163,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         super.setUp();
         // Differential batch-vs-legacy suite: inline baselines assume LEGACY while batch paths switch explicitly.
         sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         // the drivers of a few rows show what those of many do
         engine.getBatchTestHooks().setSmallDataShared(true);
@@ -228,39 +227,39 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE skew_pq CONVERT PARTITION TO PARQUET LIST '2024-01-02'", context);
 
             // Baseline full scan of day 1 (8 row groups, all columns read whole).
-            final ExchangeEvidence fullDay1 = readEvidence(compiler, context,
+            final PlanAnalysis fullDay1 = readEvidence(compiler, context,
                     "SELECT k, a, f, b FROM skew_pq WHERE ts IN '2024-01-01'");
-            Assert.assertTrue(fullDay1.getReadBytes() > 0);
-            Assert.assertTrue(fullDay1.getNeededReadBytes() > 0);
+            Assert.assertTrue(fullDay1.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0);
+            Assert.assertTrue(fullDay1.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES) > 0);
 
             // 1. Brief LIMIT 5 skips next-RG speculative prefetch and still accounts active needed bytes.
-            final ExchangeEvidence limitEv = readEvidence(compiler, context,
+            final PlanAnalysis limitEv = readEvidence(compiler, context,
                     "SELECT k, a, b, c FROM skew_pq LIMIT 5");
-            Assert.assertTrue("brief LIMIT 5 read too many bytes [limit=" + limitEv.getReadBytes() + ", full=" + fullDay1.getReadBytes() + ']',
-                    limitEv.getReadBytes() < fullDay1.getReadBytes() / 4);
-            Assert.assertTrue("brief LIMIT 5 must report neededReadBytes > 0", limitEv.getNeededReadBytes() > 0);
+            Assert.assertTrue("brief LIMIT 5 read too many bytes [limit=" + limitEv.getMetric(PlanAnalysis.Metric.READ_BYTES) + ", full=" + fullDay1.getMetric(PlanAnalysis.Metric.READ_BYTES) + ']',
+                    limitEv.getMetric(PlanAnalysis.Metric.READ_BYTES) < fullDay1.getMetric(PlanAnalysis.Metric.READ_BYTES) / 4);
+            Assert.assertTrue("brief LIMIT 5 must report neededReadBytes > 0", limitEv.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES) > 0);
 
             // 2. Cross-partition query spanning pre-ADD COLUMN and post-ADD COLUMN Parquet partitions.
             assertMatchesLegacy(compiler, context, "SELECT k, a, b, c FROM skew_pq");
 
             // 3. Skewed dictionary selectivity on day 1: RG 0 matches 100%, RGs 1..7 dictionary-rejected (0%).
             //    Prefetch backs off after RG 1, and neededReadBytes is not inflated by unread data pages in RGs 1..7.
-            final ExchangeEvidence skewEv = readEvidence(compiler, context,
+            final PlanAnalysis skewEv = readEvidence(compiler, context,
                     "SELECT k, b FROM skew_pq WHERE ts IN '2024-01-01' AND a = 'hit'");
-            Assert.assertTrue("expected dictionary dropped rows > 0", skewEv.getDictionaryDroppedRows() > 0);
-            Assert.assertTrue("expected dictionary decided morsels > 0", skewEv.getDictionaryDecidedMorsels() > 0);
-            Assert.assertTrue("dictionary-rejected RGs kept prefetching [skewRead=" + skewEv.getReadBytes() + ", fullRead=" + fullDay1.getReadBytes() + ']',
-                    skewEv.getReadBytes() < fullDay1.getReadBytes() / 2);
-            Assert.assertTrue("neededReadBytes inflated by unread prefetched columns [skewNeeded=" + skewEv.getNeededReadBytes() + ", fullNeeded=" + fullDay1.getNeededReadBytes() + ']',
-                    skewEv.getNeededReadBytes() < fullDay1.getNeededReadBytes() / 2);
+            Assert.assertTrue("expected dictionary dropped rows > 0", skewEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) > 0);
+            Assert.assertTrue("expected dictionary decided morsels > 0", skewEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS) > 0);
+            Assert.assertTrue("dictionary-rejected RGs kept prefetching [skewRead=" + skewEv.getMetric(PlanAnalysis.Metric.READ_BYTES) + ", fullRead=" + fullDay1.getMetric(PlanAnalysis.Metric.READ_BYTES) + ']',
+                    skewEv.getMetric(PlanAnalysis.Metric.READ_BYTES) < fullDay1.getMetric(PlanAnalysis.Metric.READ_BYTES) / 2);
+            Assert.assertTrue("neededReadBytes inflated by unread prefetched columns [skewNeeded=" + skewEv.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES) + ", fullNeeded=" + fullDay1.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES) + ']',
+                    skewEv.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES) < fullDay1.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES) / 2);
 
             // 4. Non-dictionary partial-window filter: `f` is read whole on RG 0 [0, 5000), while wide `b` is only
             //    decoded for the 50 matching rows in the first window. Per-column range tracking must not mark `b`
             //    as fully read, so RGs 1..7 never speculatively prefetch `b`'s wide data chunks.
-            final ExchangeEvidence partialEv = readEvidence(compiler, context,
+            final PlanAnalysis partialEv = readEvidence(compiler, context,
                     "SELECT k, b FROM skew_pq WHERE ts IN '2024-01-01' AND f = 1");
-            Assert.assertTrue("partial-window payload column `b` was falsely prefetched [partialRead=" + partialEv.getReadBytes() + ", fullRead=" + fullDay1.getReadBytes() + ']',
-                    partialEv.getReadBytes() < fullDay1.getReadBytes() / 3);
+            Assert.assertTrue("partial-window payload column `b` was falsely prefetched [partialRead=" + partialEv.getMetric(PlanAnalysis.Metric.READ_BYTES) + ", fullRead=" + fullDay1.getMetric(PlanAnalysis.Metric.READ_BYTES) + ']',
+                    partialEv.getMetric(PlanAnalysis.Metric.READ_BYTES) < fullDay1.getMetric(PlanAnalysis.Metric.READ_BYTES) / 3);
 
             // 5. Tight memory limit skips speculative prefetch cleanly without false OOM.
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
@@ -448,8 +447,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 10L << 20);
                 try {
                     for (int run = 0; run < 3; run++) {
-                        final ExchangeEvidence ev = readEvidence(compiler, context, "SELECT k, v FROM io_mix");
-                        Assert.assertTrue("expected non-empty read bytes", ev.getReadBytes() > 0);
+                        final PlanAnalysis ev = readEvidence(compiler, context, "SELECT k, v FROM io_mix");
+                        Assert.assertTrue("expected non-empty read bytes", ev.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0);
                     }
                     Assert.assertTrue("expected drivers to enter awaitRowGroupMemory under 10 MiB limit", memoryWaits.get() > 0);
                 } finally {
@@ -1600,8 +1599,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         "SELECT * FROM t WHERE ts IN '1970-01-01T05:33;9h'",
                         "SELECT i, v FROM t WHERE ts IN '1970-01-01T05:33;9h' ORDER BY ts DESC"
                 }) {
-                    final ExchangeEvidence evidence = readEvidence(compiler, context, sql);
-                    Assert.assertTrue(sql + ": drivers " + evidence.getDrivers(), evidence.getDrivers() > 1);
+                    final PlanAnalysis evidence = readEvidence(compiler, context, sql);
+                    Assert.assertTrue(sql + ": drivers " + evidence.getMetric(PlanAnalysis.Metric.DRIVERS), evidence.getMetric(PlanAnalysis.Metric.DRIVERS) > 1);
                 }
             } finally {
                 pool.halt();
@@ -1726,9 +1725,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // the read forgets the payload fraction the count learned and begins again as an execution does, its
                 // window late, where a read that kept the fraction would read it at once
                 final String sql = "SELECT k, l, u FROM t WHERE (k % 2)::DECIMAL(3, 0) = 0 LIMIT -1_500";
-                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, sql);
-                Assert.assertEquals(isDirect ? 2 : 3, evidence.getDecodeWindows());
-                Assert.assertEquals(isDirect ? 2 : 3, evidence.getLateWindows());
+                final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, sql);
+                Assert.assertEquals(isDirect ? 2 : 3, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+                Assert.assertEquals(isDirect ? 2 : 3, evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
                 // and the rows of a row group are read again after their count
                 execute("INSERT INTO t (ts, k) VALUES ('1970-01-02', 1)");
                 execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
@@ -2150,8 +2149,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final String sql = "SELECT x, v || 'w' w FROM t WHERE x % 7 = 4";
             assertExplainContains(sql, "read after filter: v");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, sql);
-                Assert.assertTrue("sized read " + evidence.getSizedReadRows(), evidence.getSizedReadRows() > 0);
+                final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, sql);
+                Assert.assertTrue("sized read " + evidence.getMetric(PlanAnalysis.Metric.SIZED_READ_ROWS), evidence.getMetric(PlanAnalysis.Metric.SIZED_READ_ROWS) > 0);
             }
         });
     }
@@ -2162,7 +2161,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             execute("CREATE TABLE t (ts TIMESTAMP, b BYTE, l LONG) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t SELECT (x * 1_000_000)::TIMESTAMP, x::BYTE, x FROM long_sequence(10_000)");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT ts, b, l FROM t");
+                final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, "SELECT ts, b, l FROM t");
                 assertFixedWidthWindows(evidence, 10_000, Long.BYTES, Byte.BYTES, Long.BYTES);
             }
         });
@@ -2177,7 +2176,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     FROM long_sequence(60_000)
                     """);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT * FROM t");
+                final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, "SELECT * FROM t");
                 // the 60_000 rows of 169 bytes take more than half the window budget, so no window holds them all
                 assertFixedWidthWindows(evidence, 60_000, Long.BYTES, Byte.BYTES, 32, 32, 32, 32, 32);
             }
@@ -2212,16 +2211,16 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             execute("CREATE TABLE t (ts TIMESTAMP, b BYTE, l LONG) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t SELECT (x * 1_000_000)::TIMESTAMP, x::BYTE, x FROM long_sequence(10_000)");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final ExchangeEvidence plain = readEvidence(compiler, sqlExecutionContext, "SELECT ts, b, l FROM t");
+                final PlanAnalysis plain = readEvidence(compiler, sqlExecutionContext, "SELECT ts, b, l FROM t");
                 final long plainReadBytes = firstReadBytes.getAndSet(-1);
                 Assert.assertTrue("first read " + plainReadBytes, plainReadBytes >= 2_048L * Long.BYTES);
                 // under a memory limit, the projection reads the batches of the scan in parts, as it cannot tell how wide a
                 // VARCHAR it writes: the scan reads its windows as it does without the projection
-                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT ts, b, l, l::VARCHAR s FROM t");
-                Assert.assertEquals(1, evidence.getDrivers());
-                Assert.assertTrue("sized read " + evidence.getSizedReadRows(), evidence.getSizedReadRows() > 0);
-                Assert.assertEquals(10_000L * (Long.BYTES + Byte.BYTES + Long.BYTES), evidence.getNeededReadBytes());
-                Assert.assertEquals(plain.getDecodeWindows(), evidence.getDecodeWindows());
+                final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, "SELECT ts, b, l, l::VARCHAR s FROM t");
+                Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.DRIVERS));
+                Assert.assertTrue("sized read " + evidence.getMetric(PlanAnalysis.Metric.SIZED_READ_ROWS), evidence.getMetric(PlanAnalysis.Metric.SIZED_READ_ROWS) > 0);
+                Assert.assertEquals(10_000L * (Long.BYTES + Byte.BYTES + Long.BYTES), evidence.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+                Assert.assertEquals(plain.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
                 Assert.assertEquals(plainReadBytes, firstReadBytes.get());
             }
         });
@@ -2611,6 +2610,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final TaskWait.Sink previous = TaskWait.enter(wait -> {
             });
             try (
+                    BatchMetrics metrics = BatchMetrics.open();
                     RecordCursorFactory factory = compiler.compile("SELECT x FROM t WHERE test_latched_counter()", context).getRecordCursorFactory();
                     RecordCursor cursor = factory.getCursor(context)
             ) {
@@ -2624,7 +2624,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 awaitDriversParked(pool);
                 for (int i = 0; i < 4; i++) {
                     Assert.assertEquals(ResultBatch.Status.PENDING, result.poll());
-                    Assert.assertEquals(1, headWaits(factory));
+                    Assert.assertEquals(1, metrics.get(PlanAnalysis.Metric.HEAD_WAITS));
                 }
                 ff.release();
                 long x = 0;
@@ -2637,7 +2637,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(16_000, x);
                 // the consumer waited for one head morsel while later output was ready, however often it polled
-                Assert.assertEquals(1, headWaits(factory));
+                Assert.assertEquals(1, metrics.get(PlanAnalysis.Metric.HEAD_WAITS));
             } finally {
                 ff.release();
                 TaskWait.enter(previous);
@@ -2759,7 +2759,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // one window, not the 19_999 rows that the interval has in the row group
                 final String tail = "SELECT a, ts FROM t WHERE ts < " + 19_999 * 4_000_000L + " LIMIT -9, -4";
                 assertMatchesLegacy(compiler, context, tail);
-                Assert.assertEquals(1, readEvidence(compiler, context, tail).getDecodeWindows());
+                Assert.assertEquals(1, readEvidence(compiler, context, tail).getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
                 engine.execute("DROP TABLE t", context);
             });
         }
@@ -2820,7 +2820,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             };
             // the texts of lr take 10 MB
             for (String sql : shapes) {
-                Assert.assertEquals(sql, 0, limitedEvidence(compiler, context, sql, 8L << 20, null, false).getRefetchedRows());
+                Assert.assertEquals(sql, 0, limitedEvidence(compiler, context, sql, 8L << 20, null, false).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
             }
         });
         // each of 20_000 keys has a latest row
@@ -2836,8 +2836,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             };
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (String sql : shapes) {
-                    Assert.assertEquals(sql, 0, limitedEvidence(compiler, sqlExecutionContext, sql, 8L << 20, null, false).getRefetchedRows());
-                    Assert.assertEquals(sql, 0, limitedEvidence(compiler, sqlExecutionContext, sql, 0, null, false).getRefetchedRows());
+                    Assert.assertEquals(sql, 0, limitedEvidence(compiler, sqlExecutionContext, sql, 8L << 20, null, false).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                    Assert.assertEquals(sql, 0, limitedEvidence(compiler, sqlExecutionContext, sql, 0, null, false).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 }
             }
         });
@@ -2889,7 +2889,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         sqlExecutionContext.setQueryEngine(previousEngine);
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
-                    Assert.assertEquals(sql, 0, limitedEvidence(compiler, sqlExecutionContext, sql, 4L << 20, null, false).getRefetchedRows());
+                    Assert.assertEquals(sql, 0, limitedEvidence(compiler, sqlExecutionContext, sql, 4L << 20, null, false).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 }
             }
         });
@@ -3005,10 +3005,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // batches each keep fewer than a quarter of their rows: their batches copy the 4 bytes of k of each row
                 // they keep, and leave b absent. Denser windows copy nothing
                 final long sparseBytes = 8_192 / 8 * Integer.BYTES;
-                Assert.assertEquals(sparseBytes, readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u FROM t WHERE k % 8 = 0 AND b IS NULL").getPackedCopiedBytes());
-                Assert.assertEquals(sparseBytes, readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u FROM t WHERE k % 8 = 0 AND b IS NULL ORDER BY ts DESC").getPackedCopiedBytes());
-                Assert.assertEquals(0, readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u FROM t WHERE k % 2 = 0 AND b IS NULL").getPackedCopiedBytes());
-                Assert.assertEquals(0, readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u FROM t WHERE k % 2 = 0 AND b IS NULL ORDER BY ts DESC").getPackedCopiedBytes());
+                Assert.assertEquals(sparseBytes, readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u FROM t WHERE k % 8 = 0 AND b IS NULL").getMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES));
+                Assert.assertEquals(sparseBytes, readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u FROM t WHERE k % 8 = 0 AND b IS NULL ORDER BY ts DESC").getMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES));
+                Assert.assertEquals(0, readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u FROM t WHERE k % 2 = 0 AND b IS NULL").getMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES));
+                Assert.assertEquals(0, readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u FROM t WHERE k % 2 = 0 AND b IS NULL ORDER BY ts DESC").getMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES));
             }
         });
     }
@@ -3176,7 +3176,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // from the first in the order of the scan
                 for (String sql : new String[]{"SELECT k, length(v) FROM t WHERE k <= 4", "SELECT k, length(v) FROM t WHERE k <= 4 ORDER BY ts DESC"}) {
                     assertLateMatchesLegacy(compiler, sqlExecutionContext, sql);
-                    Assert.assertEquals(4, readEvidence(compiler, sqlExecutionContext, sql).getPayloadWindows());
+                    Assert.assertEquals(4, readEvidence(compiler, sqlExecutionContext, sql).getMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS));
                 }
                 // the payload window of the fifth takes more than the limit, and fails the query, which leaves nothing
                 // behind
@@ -3210,10 +3210,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // as no window measured v as it began; the sixth and seventh need the whole of their payload, which
                 // takes the average to 0.3 and then to 0.51, past the limit of 0.5: the three windows after them read
                 // every column at once
-                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT k, v FROM t WHERE k > 0");
-                Assert.assertEquals(10, evidence.getDecodeWindows());
-                Assert.assertEquals(7, evidence.getLateWindows());
-                Assert.assertEquals(7, evidence.getPayloadWindows());
+                final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, "SELECT k, v FROM t WHERE k > 0");
+                Assert.assertEquals(10, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+                Assert.assertEquals(7, evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+                Assert.assertEquals(7, evidence.getMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS));
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
@@ -3237,27 +3237,27 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // second, which the scan sizes as it serves the first; the windows after it hold the rows whose b and
                 // the share of their payload the scan expects to read fit 128 KiB, that share no fewer bytes than b's.
                 // No row: 2 bytes a row
-                ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT b, u FROM t WHERE b = 2");
+                PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, "SELECT b, u FROM t WHERE b = 2");
                 long windows = countWindows(131_072, 2_048, 2_048, (128 << 10) / 2 / 2_048 * 2_048);
                 Assert.assertEquals(4, windows);
-                Assert.assertEquals(windows, evidence.getDecodeWindows());
-                Assert.assertEquals(windows, evidence.getLateWindows());
-                Assert.assertEquals(0, evidence.getPayloadWindows());
-                Assert.assertEquals(0, evidence.getPackedCopiedBytes());
-                Assert.assertEquals(131_072, evidence.getNeededReadBytes());
-                Assert.assertEquals(131_072, evidence.getReadBytes());
+                Assert.assertEquals(windows, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+                Assert.assertEquals(windows, evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+                Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS));
+                Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES));
+                Assert.assertEquals(131_072, evidence.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+                Assert.assertEquals(131_072, evidence.getMetric(PlanAnalysis.Metric.READ_BYTES));
                 // a quarter of the rows, in runs of 16 KiB of u: 1 + 32 / 4 bytes a row, and windows of 14_336 rows,
                 // whose payload of 112 KiB fits the 128 KiB of the window less their 14_336 bytes of b
                 evidence = readEvidence(compiler, sqlExecutionContext, "SELECT b, u FROM t WHERE b = 1");
                 windows = countWindows(131_072, 2_048, 2_048, (128 << 10) / 9 / 2_048 * 2_048);
                 Assert.assertEquals(11, windows);
-                Assert.assertEquals(windows, evidence.getDecodeWindows());
-                Assert.assertEquals(windows, evidence.getLateWindows());
-                Assert.assertEquals(windows, evidence.getPayloadWindows());
+                Assert.assertEquals(windows, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+                Assert.assertEquals(windows, evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+                Assert.assertEquals(windows, evidence.getMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS));
                 // each window keeps a quarter of its rows, sparse at the bound: its batches copy their byte of b
-                Assert.assertEquals(32_768, evidence.getPackedCopiedBytes());
-                Assert.assertEquals(131_072 + 32_768 * 32, evidence.getNeededReadBytes());
-                Assert.assertEquals(131_072 + 32_768 * 32, evidence.getReadBytes());
+                Assert.assertEquals(32_768, evidence.getMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES));
+                Assert.assertEquals(131_072 + 32_768 * 32, evidence.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+                Assert.assertEquals(131_072 + 32_768 * 32, evidence.getMetric(PlanAnalysis.Metric.READ_BYTES));
             }
         });
     }
@@ -3298,12 +3298,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             }
                             Assert.assertEquals(winners[i], rows);
                         }
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final PlanAnalysis evidence;
+                        try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             Assert.assertEquals(winners[i], countRows(cursor));
-                            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                            evidence = metrics.metrics();
                         }
-                        Assert.assertEquals(winners[i], evidence.getRefetchedRows());
+                        Assert.assertEquals(winners[i], evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                     }
                 }
                 // 12 batches more, of 2_048 rows each, so an allocation per batch or row would take kilobytes
@@ -3380,15 +3380,15 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     emittingCancelAt.set(0);
                     final StringSink actual = new StringSink();
                     CursorPrinter.println(factory.getMetadata(), actual);
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final PlanAnalysis evidence;
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         while (cursor.hasNext()) {
                             CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), actual);
                         }
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                        evidence = metrics.metrics();
                     }
                     TestUtils.assertEquals(expected, actual);
-                    Assert.assertEquals(rowCount, evidence.getRefetchedRows());
+                    Assert.assertEquals(rowCount, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 } finally {
                     sqlExecutionContext.setQueryEngine(previousEngine);
                 }
@@ -3502,14 +3502,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }) {
                     copied.set(0);
                     hooks.setRetainedCopyObserver(copied::addAndGet);
-                    final ExchangeEvidence evidence;
+                    final PlanAnalysis evidence;
                     try {
                         evidence = readEvidence(compiler, sqlExecutionContext, sql);
                     } finally {
                         hooks.setRetainedCopyObserver(null);
                     }
                     Assert.assertEquals(sql, 0, copied.get());
-                    Assert.assertEquals(sql, 10_000, evidence.getRefetchedRows());
+                    Assert.assertEquals(sql, 10_000, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 }
             }
         });
@@ -3575,7 +3575,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 for (String sql : shapes) {
                     assertMatchesLegacy(compiler, context, sql);
                     // LATEST ON reads each winner it emits back once
-                    Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getRefetchedRows());
+                    Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 }
             });
             // the index read lists keys without a row in the interval, or in the table, too
@@ -3585,7 +3585,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     "SELECT a, i, v, ts FROM t WHERE i IN ('i3', 'i9', 'i99') AND ts < '2024-01-01T01' LATEST ON ts PARTITION BY i"
             }) {
                 assertMatchesLegacy(compiler, context, sql, ScanRead.MAPPED);
-                Assert.assertEquals(sql, 0, readEvidence(compiler, context, sql).getRefetchedRows());
+                Assert.assertEquals(sql, 0, readEvidence(compiler, context, sql).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
             }
             // rows of columns of fixed size alone, or of values too narrow to read back, and the rows of a SAMPLE BY, which
             // no scan delivers, are copied
@@ -3595,7 +3595,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     "SELECT a, vn, ts FROM t LATEST ON ts PARTITION BY vn"
             }) {
                 assertMatchesLegacy(compiler, context, sql);
-                Assert.assertEquals(sql, 0, readEvidence(compiler, context, sql).getRefetchedRows());
+                Assert.assertEquals(sql, 0, readEvidence(compiler, context, sql).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
             }
             assertMatchesLegacy(compiler, context, "SELECT * FROM (SELECT ts, k, count() c FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION)"
                     + " LATEST ON ts PARTITION BY k");
@@ -3671,10 +3671,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         printSql(sql, expected);
                         final AtomicLong injected = new AtomicLong();
                         final StringSink actual = new StringSink();
-                        final ExchangeEvidence evidence = injectedRows(sql, injected, actual);
+                        final PlanAnalysis evidence = injectedRows(sql, injected, actual);
                         TestUtils.assertEquals(sql, expected, actual);
                         Assert.assertTrue(sql, injected.get() > 0);
-                        Assert.assertEquals(sql, legacyRowCount(compiler, sqlExecutionContext, sql), evidence.getRefetchedRows());
+                        Assert.assertEquals(sql, legacyRowCount(compiler, sqlExecutionContext, sql), evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                     }
                 }
             }
@@ -3702,7 +3702,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final StringSink actual = new StringSink();
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            try (
+                    BatchMetrics metrics = BatchMetrics.open();
+                    RecordCursorFactory factory = select(sql);
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
                 final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor, wait -> {
                 }));
                 CursorPrinter.println(factory.getMetadata(), actual);
@@ -3721,9 +3725,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     }
                 }
                 Assert.assertTrue(isReleased);
-                final ExchangeEvidence evidence = new ExchangeEvidence();
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                Assert.assertEquals(5_000, evidence.getRefetchedRows());
+                Assert.assertEquals(5_000, metrics.get(PlanAnalysis.Metric.REFETCHED_ROWS));
             } finally {
                 ff.reset();
                 sqlExecutionContext.setQueryEngine(previousEngine);
@@ -3761,29 +3763,29 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     final StringSink expected = new StringSink();
                     printSql(sql, expected);
                     ff.reset();
-                    final ExchangeEvidence evidence = batchEvidence(compiler, sql, expected);
-                    Assert.assertEquals(sql, 100, evidence.getRefetchedRows());
+                    final PlanAnalysis evidence = batchEvidence(compiler, sql, expected);
+                    Assert.assertEquals(sql, 100, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                     final int scanOpens = ff.opens("ts.d");
                     Assert.assertTrue(sql, scanOpens > 0);
                     Assert.assertEquals(sql, scanOpens, ff.opens("a.d"));
                     Assert.assertEquals(sql, sql.contains("WHERE") ? scanOpens : 0, ff.opens("f.d"));
-                    Assert.assertEquals(sql, scanOpens + evidence.getRefetchPartitionOpens(), ff.opens("k.d"));
-                    Assert.assertEquals(sql, scanOpens + evidence.getRefetchPartitionOpens(), ff.opens("k.i"));
-                    Assert.assertEquals(sql, evidence.getRefetchPartitionOpens(), ff.opens("v.d"));
-                    Assert.assertEquals(sql, evidence.getRefetchPartitionOpens(), ff.opens("v.i"));
+                    Assert.assertEquals(sql, scanOpens + evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS), ff.opens("k.d"));
+                    Assert.assertEquals(sql, scanOpens + evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS), ff.opens("k.i"));
+                    Assert.assertEquals(sql, evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS), ff.opens("v.d"));
+                    Assert.assertEquals(sql, evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS), ff.opens("v.i"));
                     Assert.assertEquals(sql, 0, ff.readBytes("v.d", false) + ff.readBytes("v.i", false));
                     Assert.assertTrue(sql, ff.readBytes("k.d", false) > 0);
                     Assert.assertTrue(sql, ff.readBytes("k.d", true) > 0);
                     // the scan reads what its windows ask for, and the read-back what its fetches ask for, of k and v
-                    Assert.assertEquals(sql, ff.readBytes(false), evidence.getReadBytes());
-                    Assert.assertEquals(sql, ff.readBytes(true), evidence.getRefetchBytes());
+                    Assert.assertEquals(sql, ff.readBytes(false), evidence.getMetric(PlanAnalysis.Metric.READ_BYTES));
+                    Assert.assertEquals(sql, ff.readBytes(true), evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES));
                     Assert.assertEquals(sql, ff.readBytes("k.d", true) + ff.readBytes("k.i", true) + ff.readBytes("v.d", true)
-                            + ff.readBytes("v.i", true), evidence.getRefetchBytes());
+                            + ff.readBytes("v.i", true), evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES));
                     if (!isDirect && !sql.contains("WHERE")) {
                         // through the page cache every window reads the bytes of its rows of a, k and ts, as the files
                         // hold them
                         Assert.assertEquals(sql, columnFileBytes(engine, "lk", "a") + columnFileBytes(engine, "lk", "k")
-                                + columnFileBytes(engine, "lk", "ts"), evidence.getReadBytes());
+                                + columnFileBytes(engine, "lk", "ts"), evidence.getMetric(PlanAnalysis.Metric.READ_BYTES));
                     }
                 }
                 // over SYMBOL keys the table reads newest first, and the first row of a key wins whatever its timestamp: the
@@ -3793,13 +3795,13 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 final StringSink expected = new StringSink();
                 printSql(sql, expected);
                 ff.reset();
-                final ExchangeEvidence evidence = batchEvidence(compiler, sql, expected);
-                Assert.assertEquals(10, evidence.getRefetchedRows());
+                final PlanAnalysis evidence = batchEvidence(compiler, sql, expected);
+                Assert.assertEquals(10, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 Assert.assertTrue(ff.opens("s.d") > 0);
                 Assert.assertEquals(ff.opens("s.d"), ff.opens("a.d"));
-                Assert.assertEquals(evidence.getRefetchPartitionOpens(), ff.opens("v.d"));
+                Assert.assertEquals(evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS), ff.opens("v.d"));
                 Assert.assertEquals(0, ff.readBytes("v.d", false) + ff.readBytes("v.i", false));
-                Assert.assertEquals(ff.readBytes(true), evidence.getRefetchBytes());
+                Assert.assertEquals(ff.readBytes(true), evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES));
             }
         });
     }
@@ -3823,15 +3825,15 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         "SELECT * FROM lt WHERE x % 3 <> 1 LATEST ON ts PARTITION BY k"
                 }) {
                     final IntList batches = new IntList();
-                    final ExchangeEvidence evidence = limitedEvidence(compiler, sqlExecutionContext, sql, limit, batches, false);
-                    Assert.assertEquals(sql, 4_000, evidence.getRefetchedRows());
+                    final PlanAnalysis evidence = limitedEvidence(compiler, sqlExecutionContext, sql, limit, batches, false);
+                    Assert.assertEquals(sql, 4_000, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                     // a winner's values take the 3_000 bytes of v and its 16-byte aux entry at the least
                     for (int i = 0, n = batches.size(); i < n; i++) {
                         Assert.assertTrue(sql + ": " + batches, batches.getQuick(i) <= share / (3_000 + 16));
                     }
                     // a batch rounds to whole rows of the bytes the batch before it measured
-                    Assert.assertTrue(sql + ": batch " + evidence.getEmittedBatchBytes() + ", share " + share,
-                            evidence.getEmittedBatchBytes() > 0 && evidence.getEmittedBatchBytes() <= share + share / 8);
+                    Assert.assertTrue(sql + ": batch " + evidence.getMetric(PlanAnalysis.Metric.EMITTED_BATCH_BYTES) + ", share " + share,
+                            evidence.getMetric(PlanAnalysis.Metric.EMITTED_BATCH_BYTES) > 0 && evidence.getMetric(PlanAnalysis.Metric.EMITTED_BATCH_BYTES) <= share + share / 8);
                 }
             }
         });
@@ -4540,11 +4542,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             };
             for (String sql : queries) {
                 ff.reset();
-                final ExchangeEvidence evidence = readEvidence(compiler, context, sql);
+                final PlanAnalysis evidence = readEvidence(compiler, context, sql);
                 final long read = ff.assertReadOnce(sql, isDirect, false);
                 Assert.assertTrue(sql + " should read bytes", read > 0);
                 Assert.assertTrue(sql + " evidence should include all parquet bytes read",
-                        evidence.getReadBytes() + evidence.getRefetchBytes() >= read);
+                        evidence.getMetric(PlanAnalysis.Metric.READ_BYTES) + evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES) >= read);
                 assertMatchesLegacy(compiler, context, sql);
             }
             engine.execute("DROP TABLE p", context);
@@ -4610,7 +4612,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         chunkBytes - metadataBytes <= everyColumn && everyColumn <= chunkBytes + columns.length * slack);
                 for (Shape shape : isCompressed ? shapes : uncompressedShapes) {
                     ff.reset();
-                    final ExchangeEvidence evidence = readEvidence(compiler, context, shape.sql());
+                    final PlanAnalysis evidence = readEvidence(compiler, context, shape.sql());
                     final long read = ff.assertReadOnce(shape.sql(), isDirect, shape.isReadBack());
                     long whole = 0;
                     long partial = 0;
@@ -4621,7 +4623,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     final String message = shape.sql() + ": " + read + " bytes read, whole " + whole + ", partial " + partial;
                     Assert.assertTrue(message, read >= whole - columns.length * slack && read <= whole + partial * shape.share() + metadataBytes + columns.length * slack);
                     // the evidence counts the reads of the native partition too
-                    Assert.assertTrue(message, evidence.getReadBytes() + evidence.getRefetchBytes() >= read);
+                    Assert.assertTrue(message, evidence.getMetric(PlanAnalysis.Metric.READ_BYTES) + evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES) >= read);
                 }
                 engine.execute("DROP TABLE p", context);
             }, configuration, LOG));
@@ -4665,7 +4667,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             }
             for (Shape shape : shapes) {
                 ff.reset();
-                final ExchangeEvidence evidence = readEvidence(compiler, context, shape.sql());
+                final PlanAnalysis evidence = readEvidence(compiler, context, shape.sql());
                 final long read = ff.assertReadOnce(shape.sql(), isDirect, false);
                 double max = bytes.get(shape.partial()) * shape.maxShare();
                 for (String column : shape.whole().split(" ")) {
@@ -4674,8 +4676,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 final String message = shape + ": " + read + " bytes read, of " + bytes;
                 Assert.assertTrue(message, read >= bytes.get(shape.partial()) * shape.minShare() && read <= max);
                 // it decodes the rows that the dictionaries leave alone
-                Assert.assertTrue(message, evidence.getDictionaryListedMorsels() > 0);
-                Assert.assertTrue(message, evidence.getDictionaryDroppedRows() > 0);
+                Assert.assertTrue(message, evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS) > 0);
+                Assert.assertTrue(message, evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) > 0);
             }
         }, configuration, LOG));
     }
@@ -4771,13 +4773,13 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             engine.execute("INSERT INTO t (x, ts) VALUES (0, '1970-01-02')", context);
             engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'", context);
             final String sql = "SELECT x, d, v, s FROM t";
-            final long pages = limitedEvidence(compiler, context, sql, 0, null, false).getDecompressedPages();
+            final long pages = limitedEvidence(compiler, context, sql, 0, null, false).getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES);
             Assert.assertTrue("pages " + pages, pages >= 8 * 4);
-            final ExchangeEvidence evidence = limitedEvidence(compiler, context, sql, 4L << 20, null, false);
-            Assert.assertEquals(pages, evidence.getDecompressedPages());
-            final long windows = evidence.getDecodeWindows();
+            final PlanAnalysis evidence = limitedEvidence(compiler, context, sql, 4L << 20, null, false);
+            Assert.assertEquals(pages, evidence.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+            final long windows = evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS);
             Assert.assertTrue("windows " + windows, windows >= 8 * frameRows / BatchRuntime.BATCH_ROW_COUNT);
-            Assert.assertTrue("windows " + windows + ", fresh " + evidence.getFreshStorages(), evidence.getFreshStorages() * 2 < windows);
+            Assert.assertTrue("windows " + windows + ", fresh " + evidence.getMetric(PlanAnalysis.Metric.FRESH_STORAGES), evidence.getMetric(PlanAnalysis.Metric.FRESH_STORAGES) * 2 < windows);
         });
     }
 
@@ -4791,9 +4793,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     + " timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(12_000)) TIMESTAMP(ts) PARTITION BY HOUR");
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final ExchangeEvidence evidence = limitedEvidence(compiler, sqlExecutionContext, "SELECT id, s || 'q' p FROM t ORDER BY r, id LIMIT 20", 7L << 20, null, false);
-                Assert.assertEquals(20, evidence.getRefetchedRows());
-                Assert.assertTrue("decodes " + evidence.getFetchDecodes(), evidence.getFetchDecodes() >= 3);
+                final PlanAnalysis evidence = limitedEvidence(compiler, sqlExecutionContext, "SELECT id, s || 'q' p FROM t ORDER BY r, id LIMIT 20", 7L << 20, null, false);
+                Assert.assertEquals(20, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                Assert.assertTrue("decodes " + evidence.getMetric(PlanAnalysis.Metric.FETCH_DECODES), evidence.getMetric(PlanAnalysis.Metric.FETCH_DECODES) >= 3);
             }
         });
     }
@@ -4815,8 +4817,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-10'");
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     final String sql = "SELECT x, v FROM t ORDER BY h, x";
-                    Assert.assertEquals(2 * rowGroups, limitedEvidence(compiler, sqlExecutionContext, sql, 0, null, false).getFetchDecodes());
-                    final long decodes = limitedEvidence(compiler, sqlExecutionContext, sql, 20L << 20, null, false).getFetchDecodes();
+                    Assert.assertEquals(2 * rowGroups, limitedEvidence(compiler, sqlExecutionContext, sql, 0, null, false).getMetric(PlanAnalysis.Metric.FETCH_DECODES));
+                    final long decodes = limitedEvidence(compiler, sqlExecutionContext, sql, 20L << 20, null, false).getMetric(PlanAnalysis.Metric.FETCH_DECODES);
                     Assert.assertTrue("decodes " + decodes, decodes > 4 * rowGroups);
                 }
                 execute("DROP TABLE t");
@@ -5065,15 +5067,15 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             sqlExecutionContext.changePageFrameSizes(2_048, 2_048);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 // the byte of b against the 8 bytes of k
-                ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT k, b FROM t WHERE k % 100 = 0");
-                Assert.assertEquals(10, evidence.getDecodeWindows());
-                Assert.assertEquals(0, evidence.getLateWindows());
-                Assert.assertEquals(0, evidence.getPayloadWindows());
+                PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, "SELECT k, b FROM t WHERE k % 100 = 0");
+                Assert.assertEquals(10, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+                Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+                Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS));
                 // the 16 bytes of v against the 40 of k and h, once the payload of the first window measured them
                 evidence = readEvidence(compiler, sqlExecutionContext, "SELECT k, h, v FROM t WHERE k % 100 = 0 AND h IS NOT NULL");
-                Assert.assertEquals(10, evidence.getDecodeWindows());
-                Assert.assertEquals(1, evidence.getLateWindows());
-                Assert.assertEquals(1, evidence.getPayloadWindows());
+                Assert.assertEquals(10, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+                Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+                Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS));
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
@@ -5128,11 +5130,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select("SELECT x FROM t")) {
                 // the storages an execution that holds no batch takes without the memory of a window before
                 final long fresh;
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertRowsOfX(cursor, 1, 10_000);
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                    fresh = evidence.getFreshStorages();
+                    fresh = metrics.get(PlanAnalysis.Metric.FRESH_STORAGES);
                 }
                 // a pin on the first batch of an execution, released after the execution ended and before the next opens,
                 // or once the next has opened, as the test thread orders them
@@ -5159,7 +5159,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         pin = null;
                         Assert.assertEquals(0, first.getUsed());
                     }
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         if (!isReleasedBeforeOpen) {
                             // the pin keeps the tracker of the first execution from the second
                             Assert.assertNotSame(first, sqlExecutionContext.getMemoryTracker());
@@ -5171,10 +5171,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         // the window of the first execution kept no memory for the windows of this one, which take as
                         // many storages without memory as those of an execution that followed none, all of them storages
                         // of the executions before
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                        Assert.assertEquals(fresh, evidence.getFreshStorages());
-                        Assert.assertEquals(0, evidence.getBuiltStorages());
+                        Assert.assertEquals(fresh, metrics.get(PlanAnalysis.Metric.FRESH_STORAGES));
+                        Assert.assertEquals(0, metrics.get(PlanAnalysis.Metric.BUILT_STORAGES));
                         if (!isReleasedBeforeOpen) {
                             // no window of this execution charges the tracker of the first
                             Assert.assertEquals(0, first.getUsed());
@@ -5202,7 +5200,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     FROM long_sequence(3_001)
                     """);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT * FROM t");
+                final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, "SELECT * FROM t");
                 // one window reads the partition: the rest after a first batch does not fill another
                 final long[] bounds = {0, 3_001};
                 new FileRanges()
@@ -5270,9 +5268,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         }
                     }
                     for (String sql : new String[]{"SELECT * FROM t", "SELECT * FROM t ORDER BY ts DESC"}) {
-                        final ExchangeEvidence evidence = readEvidence(compiler, context, sql);
-                        Assert.assertTrue(sql + ": drivers " + evidence.getDrivers(), evidence.getDrivers() > 1);
-                        Assert.assertTrue(sql + ": windows " + evidence.getDecodeWindows(), evidence.getDecodeWindows() > leastWindows);
+                        final PlanAnalysis evidence = readEvidence(compiler, context, sql);
+                        Assert.assertTrue(sql + ": drivers " + evidence.getMetric(PlanAnalysis.Metric.DRIVERS), evidence.getMetric(PlanAnalysis.Metric.DRIVERS) > 1);
+                        Assert.assertTrue(sql + ": windows " + evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) > leastWindows);
                         ranges.assertReads(evidence);
                     }
                 } finally {
@@ -5694,7 +5692,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     // a join by time puts out the rows in the order of the time, and keeps none of them but the latest
                     final boolean isByTime = sql.contains("wr");
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, isByTime ? 8L << 20 : 64L << 20);
-                    final ExchangeEvidence evidence;
+                    final PlanAnalysis evidence;
                     try {
                         evidence = injectedRows(sql, injected, actual);
                     } finally {
@@ -5706,7 +5704,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         TestUtils.assertEquals(sql, sortedLines(expected), sortedLines(actual));
                     }
                     Assert.assertTrue(sql, injected.get() > 0);
-                    Assert.assertEquals(sql, 0, evidence.getRefetchedRows());
+                    Assert.assertEquals(sql, 0, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 }
             }
         });
@@ -5808,14 +5806,18 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 final BatchRecordCursorFactory batch = (BatchRecordCursorFactory) factory.getBaseFactory();
                 Assert.assertFalse(batch.hasFrameRows());
                 for (int i = 0; i < 2; i++) {
+                    final PlanAnalysis firstMetrics = PlanAnalysis.forMetrics();
+                    final PlanAnalysis secondMetrics = PlanAnalysis.forMetrics();
                     try (
-                            RecordCursor first = batch.getCursor(sqlExecutionContext);
-                            RecordCursor concurrent = batch.getCursor(sqlExecutionContext)
+                            RecordCursor first = openWithMetrics(batch, sqlExecutionContext, firstMetrics);
+                            RecordCursor concurrent = openWithMetrics(batch, sqlExecutionContext, secondMetrics)
                     ) {
                         // rows 60 to 600, the minutes from the first hour on, whose columns a and ts the scan reads
-                        assertReadRows(first, 541, 178_530, 541 * 2 * Long.BYTES);
-                        assertReadRows(concurrent, 541, 178_530, 541 * 2 * Long.BYTES);
+                        assertReadRows(first, 541, 178_530);
+                        assertReadRows(concurrent, 541, 178_530);
                     }
+                    Assert.assertEquals(541 * 2 * Long.BYTES, firstMetrics.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+                    Assert.assertEquals(541 * 2 * Long.BYTES, secondMetrics.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
@@ -5971,15 +5973,15 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     for (int execution = 0; execution < 2; execution++) {
                         opens.clear();
                         widthOpens.clear();
-                        final ExchangeEvidence evidence = batchEvidence(compiler, sql, expected);
-                        Assert.assertTrue(sql, evidence.getRefetchPartitionOpens() > 0);
+                        final PlanAnalysis evidence = batchEvidence(compiler, sql, expected);
+                        Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS) > 0);
                         int files = 0;
                         for (String file : query[1].split(" ")) {
                             Assert.assertEquals(sql + ": " + file, partitions, opens.getOrDefault(file, new AtomicInteger()).get());
                             files++;
                         }
                         for (String file : query[2].split(" ")) {
-                            Assert.assertEquals(sql + ": " + file, evidence.getRefetchPartitionOpens(), opens.getOrDefault(file, new AtomicInteger()).get());
+                            Assert.assertEquals(sql + ": " + file, evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS), opens.getOrDefault(file, new AtomicInteger()).get());
                             files++;
                         }
                         // the scan and the read-back open no other file of the table
@@ -6233,12 +6235,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         Assert.assertEquals(limits[i], rows);
                     }
                 }
-                final ExchangeEvidence evidence = new ExchangeEvidence();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final PlanAnalysis evidence;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertEquals(limits[1], countRows(cursor));
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                    evidence = metrics.metrics();
                 }
-                Assert.assertEquals(limits[1], evidence.getRefetchedRows());
+                Assert.assertEquals(limits[1], evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 // 12 batches more, of 2_048 rows each, so an allocation per batch or row would take kilobytes
                 Assert.assertTrue(allocated[0] + " then " + allocated[1], allocated[1] <= allocated[0] + 1_024);
             } finally {
@@ -6365,13 +6367,13 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 printSql(sql, expected);
                 isAuxFailing.set(true);
                 try {
-                    Assert.assertEquals(0, batchEvidence(compiler, sql, expected).getRefetchedRows());
+                    Assert.assertEquals(0, batchEvidence(compiler, sql, expected).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                     openingPartition.set("2024-01-05");
-                    Assert.assertEquals(3_000, batchEvidence(compiler, sql, expected).getRefetchedRows());
+                    Assert.assertEquals(3_000, batchEvidence(compiler, sql, expected).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 } finally {
                     isAuxFailing.set(false);
                 }
-                Assert.assertEquals(3_000, batchEvidence(compiler, sql, expected).getRefetchedRows());
+                Assert.assertEquals(3_000, batchEvidence(compiler, sql, expected).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
             }
         });
     }
@@ -6399,12 +6401,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 final StringSink expected = new StringSink();
                 printSql(sql, expected);
                 ff.reset();
-                final ExchangeEvidence evidence = batchEvidence(compiler, sql, expected);
-                Assert.assertEquals(3_000, evidence.getRefetchedRows());
+                final PlanAnalysis evidence = batchEvidence(compiler, sql, expected);
+                Assert.assertEquals(3_000, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 // the scan opens every file of the copied columns of a partition once, and the read-back alone those of the
                 // located columns
                 for (String file : new String[]{"v64.d", "v64.i", "s30.d", "s30.i"}) {
-                    Assert.assertEquals(file, evidence.getRefetchPartitionOpens(), ff.opens(file));
+                    Assert.assertEquals(file, evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS), ff.opens(file));
                     Assert.assertEquals(file, 0, ff.readBytes(file, false));
                     Assert.assertTrue(file, ff.readBytes(file, true) > 0);
                 }
@@ -6466,7 +6468,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 for (String sql : shapes) {
                     assertMatchesLegacy(compiler, context, sql);
                     // the sort reads each row it emits back once
-                    Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getRefetchedRows());
+                    Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 }
             });
         });
@@ -6496,23 +6498,23 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         final StringSink expected = new StringSink();
                         printSql(sql, expected);
                         ff.reset();
-                        final ExchangeEvidence evidence = batchEvidence(compiler, sql, expected);
-                        Assert.assertEquals(sql, 12_000, evidence.getRefetchedRows());
+                        final PlanAnalysis evidence = batchEvidence(compiler, sql, expected);
+                        Assert.assertEquals(sql, 12_000, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                         // a row needs its 16-byte aux entry and its value from each of the two files of v
-                        Assert.assertTrue(sql, evidence.getRefetchNeededBytes() >= 12_000L * (16 + 1_000));
-                        Assert.assertTrue(sql + ": read " + evidence.getRefetchBytes() + ", needed " + evidence.getRefetchNeededBytes(),
-                                evidence.getRefetchBytes() <= 3 * evidence.getRefetchNeededBytes() + 2 * alignment() * 2 * 12_000);
+                        Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES) >= 12_000L * (16 + 1_000));
+                        Assert.assertTrue(sql + ": read " + evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES) + ", needed " + evidence.getMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES),
+                                evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES) <= 3 * evidence.getMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES) + 2 * alignment() * 2 * 12_000);
                         // the scan opens each file of a partition it reads once, and none of v, and the read-back those of v
                         // alone, once a partition in scan order, and of a partition it returns to after the most recent it
                         // keeps open
                         Assert.assertEquals(sql, partitions, ff.opens("a.d"));
                         Assert.assertEquals(sql, order.equals("r") ? partitions : 0, ff.opens("r.d"));
-                        Assert.assertEquals(sql, evidence.getRefetchPartitionOpens(), ff.opens("v.d"));
-                        Assert.assertEquals(sql, evidence.getRefetchPartitionOpens(), ff.opens("v.i"));
+                        Assert.assertEquals(sql, evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS), ff.opens("v.d"));
+                        Assert.assertEquals(sql, evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS), ff.opens("v.i"));
                         if (order.equals("a") || openPartitions == 16) {
-                            Assert.assertEquals(sql, partitions, evidence.getRefetchPartitionOpens());
+                            Assert.assertEquals(sql, partitions, evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS));
                         } else {
-                            Assert.assertTrue(sql, evidence.getRefetchPartitionOpens() > partitions);
+                            Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS) > partitions);
                         }
                     }
                 }
@@ -6661,10 +6663,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         printSql(sql, expected);
                         final AtomicLong injected = new AtomicLong();
                         final StringSink actual = new StringSink();
-                        final ExchangeEvidence evidence = injectedRows(sql, injected, actual);
+                        final PlanAnalysis evidence = injectedRows(sql, injected, actual);
                         TestUtils.assertEquals(sql, expected, actual);
                         Assert.assertTrue(sql, injected.get() > 0);
-                        Assert.assertEquals(sql, legacyRowCount(compiler, sqlExecutionContext, sql), evidence.getRefetchedRows());
+                        Assert.assertEquals(sql, legacyRowCount(compiler, sqlExecutionContext, sql), evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                     }
                 }
             }
@@ -6691,16 +6693,16 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     final StringSink expected = new StringSink();
                     printSql(sql, expected);
                     ff.reset();
-                    final ExchangeEvidence evidence = batchEvidence(compiler, sql, expected);
+                    final PlanAnalysis evidence = batchEvidence(compiler, sql, expected);
                     Assert.assertEquals(sql, 0, ff.readBytes("s.d", false));
                     Assert.assertEquals(sql, 0, ff.readBytes("s.i", false));
                     // the scan reads what its windows ask for, and the read-back what its fetches ask for
-                    Assert.assertEquals(sql, ff.readBytes(false), evidence.getReadBytes());
-                    Assert.assertEquals(sql, ff.readBytes(true), evidence.getRefetchBytes());
-                    Assert.assertEquals(sql, ff.readBytes("s.d", true) + ff.readBytes("s.i", true), evidence.getRefetchBytes());
+                    Assert.assertEquals(sql, ff.readBytes(false), evidence.getMetric(PlanAnalysis.Metric.READ_BYTES));
+                    Assert.assertEquals(sql, ff.readBytes(true), evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES));
+                    Assert.assertEquals(sql, ff.readBytes("s.d", true) + ff.readBytes("s.i", true), evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES));
                     if (!isDirect && !sql.contains("WHERE")) {
                         // through the page cache every window reads the bytes of its rows of id and r, as the files hold them
-                        Assert.assertEquals(sql, columnFileBytes(engine, "t", "id") + columnFileBytes(engine, "t", "r"), evidence.getReadBytes());
+                        Assert.assertEquals(sql, columnFileBytes(engine, "t", "id") + columnFileBytes(engine, "t", "r"), evidence.getMetric(PlanAnalysis.Metric.READ_BYTES));
                     }
                 }
             }
@@ -6723,10 +6725,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         "SELECT g, s FROM t WHERE g <> '000003' ORDER BY g DESC"
                 }) {
                     assertMatchesLegacy(compiler, sqlExecutionContext, sql);
-                    final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, sql);
-                    Assert.assertEquals(sql, 0, evidence.getLateWindows());
-                    Assert.assertEquals(sql, 0, evidence.getPayloadWindows());
-                    Assert.assertEquals(sql, legacyRowCount(compiler, sqlExecutionContext, sql), evidence.getRefetchedRows());
+                    final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, sql);
+                    Assert.assertEquals(sql, 0, evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+                    Assert.assertEquals(sql, 0, evidence.getMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS));
+                    Assert.assertEquals(sql, legacyRowCount(compiler, sqlExecutionContext, sql), evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 }
             }
         });
@@ -6746,14 +6748,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     SqlCompiler compiler = engine.getSqlCompiler();
                     SqlExecutionContextImpl serial = new SqlExecutionContextImpl(engine, 0).with(sqlExecutionContext.getSecurityContext())
             ) {
-                final ExchangeEvidence located = readEvidence(compiler, serial, "SELECT id, s FROM t ORDER BY r");
-                final ExchangeEvidence read = readEvidence(compiler, serial, "SELECT id, r FROM t ORDER BY r");
-                Assert.assertEquals(120_000, located.getRefetchedRows());
-                Assert.assertEquals(0, read.getRefetchedRows());
-                Assert.assertEquals(read.getMorsels(), located.getMorsels());
-                Assert.assertEquals("morsels " + located.getMorsels() + ", drivers " + located.getDrivers(),
-                        read.getDecodeWindows(), located.getDecodeWindows());
-                Assert.assertEquals(read.getReadBytes(), located.getReadBytes());
+                final PlanAnalysis located = readEvidence(compiler, serial, "SELECT id, s FROM t ORDER BY r");
+                final PlanAnalysis read = readEvidence(compiler, serial, "SELECT id, r FROM t ORDER BY r");
+                Assert.assertEquals(120_000, located.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                Assert.assertEquals(0, read.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                Assert.assertEquals(read.getMetric(PlanAnalysis.Metric.MORSELS), located.getMetric(PlanAnalysis.Metric.MORSELS));
+                Assert.assertEquals("morsels " + located.getMetric(PlanAnalysis.Metric.MORSELS) + ", drivers " + located.getMetric(PlanAnalysis.Metric.DRIVERS),
+                        read.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), located.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+                Assert.assertEquals(read.getMetric(PlanAnalysis.Metric.READ_BYTES), located.getMetric(PlanAnalysis.Metric.READ_BYTES));
             }
         });
     }
@@ -6780,16 +6782,19 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
                 final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                try (
+                        BatchMetrics metrics = BatchMetrics.open();
+                        RecordCursorFactory factory = select(sql);
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
                     final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
                     final long batchByteLimit = tracker.getBudget().getBatchByteLimit() > 0 ? tracker.getBudget().getBatchByteLimit() : tracker.getLimit() / 8;
                     TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                    Assert.assertEquals(sql, 4_000, evidence.getRefetchedRows());
+                    Assert.assertEquals(sql, 4_000, metrics.get(PlanAnalysis.Metric.REFETCHED_ROWS));
+                    final long emittedBytes = metrics.get(PlanAnalysis.Metric.EMITTED_BATCH_BYTES);
                     // a batch rounds to whole rows of the bytes the batch before it measured
-                    Assert.assertTrue(sql + ": batch " + evidence.getEmittedBatchBytes() + ", limit " + batchByteLimit,
-                            evidence.getEmittedBatchBytes() > 0 && evidence.getEmittedBatchBytes() <= batchByteLimit + batchByteLimit / 8);
+                    Assert.assertTrue(sql + ": batch " + emittedBytes + ", limit " + batchByteLimit,
+                            emittedBytes > 0 && emittedBytes <= batchByteLimit + batchByteLimit / 8);
                 } finally {
                     sqlExecutionContext.setQueryEngine(previousEngine);
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -6812,12 +6817,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // the sort keeps every row the filter keeps, a tenth: their values of v, which the batches copied, rather
                 // than the window, whose storage the next window takes, and their payload, which it copies; each window
                 // and its payload window then take the storages of the window before, past the first two
-                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT v, p, u FROM t WHERE v LIKE '%7' ORDER BY p DESC");
-                Assert.assertEquals(10, evidence.getDecodeWindows());
-                Assert.assertEquals(10, evidence.getLateWindows());
-                Assert.assertEquals(10, evidence.getPayloadWindows());
-                Assert.assertEquals(2, evidence.getFreshStorages());
-                Assert.assertEquals(2_048 * 16, evidence.getPackedCopiedBytes());
+                final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, "SELECT v, p, u FROM t WHERE v LIKE '%7' ORDER BY p DESC");
+                Assert.assertEquals(10, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+                Assert.assertEquals(10, evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+                Assert.assertEquals(10, evidence.getMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS));
+                Assert.assertEquals(2, evidence.getMetric(PlanAnalysis.Metric.FRESH_STORAGES));
+                Assert.assertEquals(2_048 * 16, evidence.getMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES));
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
@@ -7103,10 +7108,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     final Object[][] tails = {{"LIMIT -11, -3", 6, 384}, {"LIMIT -2", 1, 64}};
                     for (Object[] tail : tails) {
                         final String sql = "SELECT x FROM tail WHERE x % 37 = 0 " + tail[0];
-                        final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, sql);
-                        Assert.assertEquals(sql, 1, evidence.getDrivers());
-                        Assert.assertEquals(sql, (int) tail[1], evidence.getDecodeWindows());
-                        Assert.assertEquals(sql, (int) tail[2] * Long.BYTES, evidence.getNeededReadBytes());
+                        final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, sql);
+                        Assert.assertEquals(sql, 1, evidence.getMetric(PlanAnalysis.Metric.DRIVERS));
+                        Assert.assertEquals(sql, (int) tail[1], evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+                        Assert.assertEquals(sql, (int) tail[2] * Long.BYTES, evidence.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
                     }
                 } finally {
                     sqlExecutionContext.restoreToDefaultPageFrameSizes();
@@ -7138,14 +7143,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }) {
                     copied.set(0);
                     hooks.setRetainedCopyObserver(copied::addAndGet);
-                    final ExchangeEvidence evidence;
+                    final PlanAnalysis evidence;
                     try {
                         evidence = readEvidence(compiler, sqlExecutionContext, sql);
                     } finally {
                         hooks.setRetainedCopyObserver(null);
                     }
                     Assert.assertEquals(sql, 0, copied.get());
-                    Assert.assertEquals(sql, 1_000, evidence.getRefetchedRows());
+                    Assert.assertEquals(sql, 1_000, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 }
             }
         });
@@ -7480,12 +7485,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         Assert.assertEquals(rowCounts[i], rows);
                     }
                 }
-                final ExchangeEvidence evidence = new ExchangeEvidence();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final PlanAnalysis evidence;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertEquals(rowCounts[1], countRows(cursor));
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                    evidence = metrics.metrics();
                 }
-                Assert.assertEquals(rowCounts[1], evidence.getRefetchedRows());
+                Assert.assertEquals(rowCounts[1], evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 // 12 batches more, of 2_048 rows each, so an allocation per batch or row would take kilobytes
                 Assert.assertTrue(allocated[0] + " then " + allocated[1], allocated[1] <= allocated[0] + 1_024);
             } finally {
@@ -7691,7 +7696,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 for (String sql : shapes) {
                     assertMatchesLegacy(compiler, context, sql);
                     // the window reads each row it emits back once
-                    Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getRefetchedRows());
+                    Assert.assertEquals(sql, legacyRowCount(compiler, context, sql), readEvidence(compiler, context, sql).getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                 }
             });
         });
@@ -7755,11 +7760,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             final long payloadBytes = columnFileBytes(engine, "lw", "k") + columnFileBytes(engine, "lw", "r");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 assertMatchesLegacy(compiler, sqlExecutionContext, sql);
-                final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, sql);
-                Assert.assertEquals(20, evidence.getRefetchedRows());
-                Assert.assertTrue("late windows " + evidence.getLateWindows(), evidence.getLateWindows() > 0);
-                Assert.assertTrue("read " + evidence.getReadBytes() + ", filter " + filterBytes + ", payload " + payloadBytes,
-                        evidence.getReadBytes() < filterBytes + payloadBytes / 2);
+                final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, sql);
+                Assert.assertEquals(20, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                Assert.assertTrue("late windows " + evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS), evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
+                Assert.assertTrue("read " + evidence.getMetric(PlanAnalysis.Metric.READ_BYTES) + ", filter " + filterBytes + ", payload " + payloadBytes,
+                        evidence.getMetric(PlanAnalysis.Metric.READ_BYTES) < filterBytes + payloadBytes / 2);
             }
         });
     }
@@ -7792,11 +7797,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     final StringSink expected = new StringSink();
                     printSql(sql, expected);
                     ff.reset();
-                    final ExchangeEvidence evidence = batchEvidence(compiler, sql, expected);
-                    Assert.assertEquals(sql, rows, evidence.getRefetchedRows());
-                    Assert.assertEquals(sql, passedBytes, evidence.getRefetchNeededBytes());
-                    Assert.assertTrue(sql + ": read " + evidence.getRefetchBytes() + ", needed " + passedBytes,
-                            evidence.getRefetchBytes() <= passedBytes + 2 * alignment() * ranges);
+                    final PlanAnalysis evidence = batchEvidence(compiler, sql, expected);
+                    Assert.assertEquals(sql, rows, evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
+                    Assert.assertEquals(sql, passedBytes, evidence.getMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES));
+                    Assert.assertTrue(sql + ": read " + evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES) + ", needed " + passedBytes,
+                            evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES) <= passedBytes + 2 * alignment() * ranges);
                     // the scan opens each file it reads once a partition, and none of a and v, which the read-back alone
                     // opens, once a partition
                     Assert.assertEquals(sql, partitions, ff.opens("k.d"));
@@ -7804,7 +7809,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     Assert.assertEquals(sql, partitions, ff.opens("a.d"));
                     Assert.assertEquals(sql, partitions, ff.opens("v.d"));
                     Assert.assertEquals(sql, partitions, ff.opens("v.i"));
-                    Assert.assertEquals(sql, partitions, evidence.getRefetchPartitionOpens());
+                    Assert.assertEquals(sql, partitions, evidence.getMetric(PlanAnalysis.Metric.REFETCH_PARTITION_OPENS));
                 }
             }
         });
@@ -7835,10 +7840,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         printSql(sql, expected);
                         final AtomicLong injected = new AtomicLong();
                         final StringSink actual = new StringSink();
-                        final ExchangeEvidence evidence = injectedRows(sql, injected, actual);
+                        final PlanAnalysis evidence = injectedRows(sql, injected, actual);
                         TestUtils.assertEquals(sql, expected, actual);
                         Assert.assertTrue(sql, injected.get() > 0);
-                        Assert.assertEquals(sql, legacyRowCount(compiler, sqlExecutionContext, sql), evidence.getRefetchedRows());
+                        Assert.assertEquals(sql, legacyRowCount(compiler, sqlExecutionContext, sql), evidence.getMetric(PlanAnalysis.Metric.REFETCHED_ROWS));
                     }
                 }
             }
@@ -7870,7 +7875,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     final boolean isTracked = run < 2;
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, isLimited ? limit : 0);
                     final IntList batches = new IntList();
-                    try (RecordCursor cursor = isTracked ? factory.getCursor(sqlExecutionContext) : factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    try (
+                            BatchMetrics metrics = isLimited ? BatchMetrics.open() : null;
+                            RecordCursor cursor = isTracked ? factory.getCursor(sqlExecutionContext) : factory.getBaseFactory().getCursor(sqlExecutionContext)
+                    ) {
                         final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
                         Assert.assertEquals(isTracked, tracker != null);
                         final long share = isLimited ? tracker.getBudget().getBatchByteLimit() > 0 ? tracker.getBudget().getBatchByteLimit() : tracker.getLimit() / 8 : 0;
@@ -7884,10 +7892,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             // a batch with the windows that read it back takes its share, but for the capacity a window
                             // keeps: a buffer of a window shrinks only past twice what it reads, so the window of a batch
                             // that ends at a partition can keep the bytes of the batch before it, the windows' bytes again
-                            final ExchangeEvidence evidence = new ExchangeEvidence();
-                            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                            Assert.assertTrue("batch " + evidence.getEmittedBatchBytes() + ", share " + share,
-                                    evidence.getEmittedBatchBytes() > 0 && evidence.getEmittedBatchBytes() <= share + share / 2);
+                            final long emittedBytes = metrics.get(PlanAnalysis.Metric.EMITTED_BATCH_BYTES);
+                            Assert.assertTrue("batch " + emittedBytes + ", share " + share,
+                                    emittedBytes > 0 && emittedBytes <= share + share / 2);
                         }
                     } finally {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -8231,7 +8238,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 // rows [5, 2_053) and [2_053, 4_103), rows [2, 2_050) and [2_050, 4_100) of the file of the new column:
                 // past the page cache, every file shares a block at the boundary; through it, the INT and VARCHAR data
-                ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT ts, i, v, l FROM t WHERE ts >= '1970-01-01T00:00:06'");
+                PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, "SELECT ts, i, v, l FROM t WHERE ts >= '1970-01-01T00:00:06'");
                 varcharRanges(new FileRanges(), 5, 2_053, 4_103)
                         .add(Long.BYTES, 0, 2, 2_050, 4_100)
                         .assertReads(evidence, 2, isDirect ? 5 : 2);
@@ -8571,18 +8578,18 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         nextRead.set(new CountDownLatch(1));
                         isGuardFired.set(false);
                         isHolding.set(isOverlapExpected);
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                         isTracking.set(true);
                         try {
                             withQueryEngine(QueryEngine.BATCH, context, () -> {
                                 try (
+                                        BatchMetrics ignored = BatchMetrics.open(evidence);
                                         RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                                         RecordCursor cursor = factory.getCursor(context)
                                 ) {
                                     final StringSink actual = new StringSink();
                                     CursorPrinter.println(cursor, factory.getMetadata(), actual);
                                     TestUtils.assertEquals(sql, sortedLines(expected), sortedLines(actual));
-                                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
                                 }
                             });
                         } finally {
@@ -8592,7 +8599,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         // evidence counts the build that started before the one ahead of it completed
                         Assert.assertFalse(isHolding.get());
                         Assert.assertFalse(isGuardFired.get());
-                        Assert.assertEquals(sql, isOverlapExpected ? 1 : 0, evidence.getOverlappedPreparations());
+                        Assert.assertEquals(sql, isOverlapExpected ? 1 : 0, evidence.getMetric(PlanAnalysis.Metric.OVERLAPPED_PREPARATIONS));
                     }
                 }
             } finally {
@@ -8616,8 +8623,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             context.setQueryEngine(previousEngine);
         }
         Assert.assertTrue(plan.toString(), Chars.contains(plan, "read after filter: "));
-        final ExchangeEvidence evidence = readEvidence(compiler, context, sql);
-        Assert.assertEquals(sql, evidence.getDecodeWindows(), evidence.getLateWindows());
+        final PlanAnalysis evidence = readEvidence(compiler, context, sql);
+        Assert.assertEquals(sql, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
     }
 
     /**
@@ -8644,19 +8651,19 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         try {
             final StringSink plan = new StringSink();
             TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
-            final String expectedRead = context.getCairoEngine().getConfiguration().isBatchReadDirectIoEnabled() ? "read: direct_io" : "read: io";
+            final String expectedRead = context.getCairoEngine().getConfiguration().getBatchReadMode().isDirectIo() ? "read: direct_io" : "read: io";
             Assert.assertEquals(plan.toString(), isExplicitRead, Chars.contains(plan, expectedRead));
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 for (int i = 0; i < 2; i++) {
-                    try (RecordCursor cursor = factory.getCursor(context)) {
+                    final PlanAnalysis evidence;
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                         TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                        if (read == ScanRead.MAPPED) {
-                            Assert.assertEquals("execution " + i + " reads no column file", 0, evidence.getReadBytes());
-                        } else if (read == ScanRead.EXPLICIT && hasRows) {
-                            Assert.assertTrue("execution " + i + " reads the column files", evidence.getDecodeWindows() > 0);
-                        }
+                        evidence = metrics.metrics();
+                    }
+                    if (read == ScanRead.MAPPED) {
+                        Assert.assertEquals("execution " + i + " reads no column file", 0, evidence.getMetric(PlanAnalysis.Metric.READ_BYTES));
+                    } else if (read == ScanRead.EXPLICIT && hasRows) {
+                        Assert.assertTrue("execution " + i + " reads the column files", evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) > 0);
                     }
                 }
             }
@@ -8704,7 +8711,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         TestLatchedCounterFunctionFactory.reset(TestLatchedCounterFunctionFactory.Callback.READ_AHEAD);
         final AtomicReference<TaskWait> registered = new AtomicReference<>();
         final StringSink actual = new StringSink();
-        final ExchangeEvidence evidence = new ExchangeEvidence();
+        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
         final IntList batches = new IntList();
         boolean isReadHeld = false;
         int waits = 0;
@@ -8713,7 +8720,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         if (ff != null) {
             ff.hold();
         }
-        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+        try (
+                BatchMetrics ignored = BatchMetrics.open(evidence);
+                RecordCursorFactory factory = select(sql);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
             final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor, registered::set));
             CursorPrinter.println(factory.getMetadata(), actual);
             try {
@@ -8752,7 +8763,6 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     ff.release();
                 }
             }
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
         }
@@ -8761,17 +8771,17 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         if (expectedBatches != null) {
             TestUtils.assertEquals(sql, expectedBatches, batches.toString());
         }
-        Assert.assertEquals(sql, 2, evidence.getDecodeWindows());
-        Assert.assertEquals(sql, 2, evidence.getLateWindows());
-        Assert.assertEquals(sql, 2, evidence.getPayloadWindows());
+        Assert.assertEquals(sql, 2, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+        Assert.assertEquals(sql, 2, evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+        Assert.assertEquals(sql, 2, evidence.getMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS));
         return TestLatchedCounterFunctionFactory.getCount();
     }
 
     /**
      * Asserts that the open cursor of an execution of a batch plan returns {@code rows} rows of one LONG column, whose
-     * values sum to {@code sum}, and that the execution read {@code neededBytes} of the column files explicitly.
+     * values sum to {@code sum}.
      */
-    private static void assertReadRows(RecordCursor cursor, long rows, long sum, long neededBytes) {
+    private static void assertReadRows(RecordCursor cursor, long rows, long sum) {
         long count = 0;
         long total = 0;
         final Record record = cursor.getRecord();
@@ -8781,9 +8791,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         }
         Assert.assertEquals(rows, count);
         Assert.assertEquals(sum, total);
-        final ExchangeEvidence evidence = new ExchangeEvidence();
-        BatchExecution.readExchangeEvidence(cursor, evidence);
-        Assert.assertEquals(neededBytes, evidence.getNeededReadBytes());
+    }
+
+    private static RecordCursor openWithMetrics(RecordCursorFactory factory, SqlExecutionContext context, PlanAnalysis metrics) throws SqlException {
+        try (BatchMetrics ignored = BatchMetrics.open(metrics)) {
+            return factory.getCursor(context);
+        }
     }
 
     /**
@@ -8791,7 +8804,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * {@link #pollWaits} lists them, shows, as its reads were held until a poll waited for one.
      */
     private static void assertReadWaited(String sql, IntList waits) throws Exception {
-        final String expectedRead = configuration.isBatchReadDirectIoEnabled() ? "read: direct_io" : "read: io";
+        final String expectedRead = configuration.getBatchReadMode().isDirectIo() ? "read: direct_io" : "read: io";
         if (explain(sql).contains(expectedRead)) {
             Assert.assertTrue(sql + " " + waits, countWaits(waits, READ_WAIT) > 0);
         }
@@ -8958,17 +8971,16 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * Asserts that the batch engine returns {@code expected}, the rows of {@code sql}, and returns the evidence of the
      * execution.
      */
-    private static ExchangeEvidence batchEvidence(SqlCompiler compiler, String sql, CharSequence expected) throws Exception {
+    private static PlanAnalysis batchEvidence(SqlCompiler compiler, String sql, CharSequence expected) throws Exception {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (
+                BatchMetrics metrics = BatchMetrics.open();
                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)
         ) {
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-            final ExchangeEvidence evidence = new ExchangeEvidence();
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            return evidence;
+            return metrics.metrics();
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
         }
@@ -9168,16 +9180,6 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         Assert.assertEquals(sql, 0, entered.getCount());
     }
 
-    /**
-     * The waits for the head morsel that the ordered gather of the open execution of {@code factory} counted, which the
-     * gather counts under its lock while its drivers run.
-     */
-    private static long headWaits(RecordCursorFactory factory) {
-        final ExchangeEvidence evidence = new ExchangeEvidence();
-        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-        return evidence.getHeadWaits();
-    }
-
     private static int indexOf(long[] values, long value) {
         for (int i = 0; i < values.length; i++) {
             if (values[i] == value) {
@@ -9192,7 +9194,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * wait injected before every other visit of each step of each pipeline, its open's steps included, which counts the
      * waits into {@code injected}; returns the evidence of the execution.
      */
-    private static ExchangeEvidence injectedRows(String sql, AtomicLong injected, StringSink rows) throws Exception {
+    private static PlanAnalysis injectedRows(String sql, AtomicLong injected, StringSink rows) throws Exception {
         final IdentityHashMap<Object, IntHashSet> paused = new IdentityHashMap<>();
         final ConcurrentLinkedQueue<Runnable> wakes = new ConcurrentLinkedQueue<>();
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
@@ -9208,7 +9210,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             injected.incrementAndGet();
             throw deferredWait(sink, wakes);
         });
-        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+        try (
+                BatchMetrics metrics = BatchMetrics.open();
+                RecordCursorFactory factory = select(sql);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
             final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor, wait -> {
             }));
             CursorPrinter.println(factory.getMetadata(), rows);
@@ -9223,9 +9229,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     CursorPrinter.println(result.nextRow(), factory.getMetadata(), rows);
                 }
             }
-            final ExchangeEvidence evidence = new ExchangeEvidence();
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            return evidence;
+            return metrics.metrics();
         } finally {
             engine.getBatchTestHooks().setPendingInjection(null);
             sqlExecutionContext.setQueryEngine(previousEngine);
@@ -9270,18 +9274,22 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      */
     private static long leastAllocatedBytes(com.sun.management.ThreadMXBean bean, RecordCursorFactory factory, int windows) throws Exception {
         long least = Long.MAX_VALUE;
+        final BatchMetrics metrics = BatchMetrics.create();
         for (int i = 0; i < 4; i++) {
-            final ExchangeEvidence evidence = new ExchangeEvidence();
-            final long before = bean.getCurrentThreadAllocatedBytes();
-            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                Assert.assertTrue(cursor.hasNext());
-                least = Math.min(least, bean.getCurrentThreadAllocatedBytes() - before);
-                Assert.assertEquals(windows, cursor.getRecord().getLong(0));
-                Assert.assertEquals(windows * WIDE_VALUE_CHARS, cursor.getRecord().getLong(1));
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+            metrics.attach();
+            try {
+                final long before = bean.getCurrentThreadAllocatedBytes();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    least = Math.min(least, bean.getCurrentThreadAllocatedBytes() - before);
+                    Assert.assertEquals(windows, cursor.getRecord().getLong(0));
+                    Assert.assertEquals(windows * WIDE_VALUE_CHARS, cursor.getRecord().getLong(1));
+                }
+            } finally {
+                metrics.detach();
             }
-            Assert.assertEquals(windows, evidence.getDecodeWindows());
-            Assert.assertEquals(windows, evidence.getFreshStorages());
+            Assert.assertEquals(windows, metrics.get(PlanAnalysis.Metric.DECODE_WINDOWS));
+            Assert.assertEquals(windows, metrics.get(PlanAnalysis.Metric.FRESH_STORAGES));
         }
         return least;
     }
@@ -9292,8 +9300,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * legacy's order, or in any with {@code isUnordered}, and returns the evidence of the execution; adds the rows of
      * each batch it delivered to {@code batches} when given.
      */
-    private static ExchangeEvidence limitedEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql, long limit,
-                                                    @Nullable IntList batches, boolean isUnordered) throws Exception {
+    private static PlanAnalysis limitedEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql, long limit,
+                                                @Nullable IntList batches, boolean isUnordered) throws Exception {
         final StringSink expected = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.LEGACY);
@@ -9301,6 +9309,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
         context.setQueryEngine(QueryEngine.BATCH);
         try (
+                BatchMetrics metrics = BatchMetrics.open();
                 RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(context)
         ) {
@@ -9326,9 +9335,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             } else {
                 TestUtils.assertEquals(sql, expected, actual);
             }
-            final ExchangeEvidence evidence = new ExchangeEvidence();
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            return evidence;
+            return metrics.metrics();
         } finally {
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             context.setQueryEngine(previousEngine);
@@ -9568,20 +9575,19 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * Runs {@code sql} on the batch engine, asserts that it returns what legacy returns, and returns the evidence of its
      * execution.
      */
-    private static ExchangeEvidence readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
+    private static PlanAnalysis readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
         final StringSink expected = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.LEGACY);
         TestUtils.printSql(compiler, context, sql, expected);
         context.setQueryEngine(QueryEngine.BATCH);
         try (
+                BatchMetrics metrics = BatchMetrics.open();
                 RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(context)
         ) {
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-            final ExchangeEvidence evidence = new ExchangeEvidence();
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            return evidence;
+            return metrics.metrics();
         } catch (AssertionError e) {
             throw new AssertionError(sql, e);
         } finally {
@@ -9665,7 +9671,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * consecutive {@code bounds}, which carry {@code carriedBlocks} blocks.
      */
     private void assertCarriedReads(SqlCompiler compiler, String sql, int carriedBlocks, long... bounds) throws Exception {
-        final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, sql);
+        final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, sql);
         new FileRanges()
                 .add(Long.BYTES, 0, bounds)
                 .add(Integer.BYTES, 0, bounds)
@@ -9772,20 +9778,20 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      * from the aligned offset below them to the aligned offset above them, less the blocks it copied from the window
      * before it.
      */
-    private void assertFixedWidthWindows(ExchangeEvidence evidence, long rows, int... widths) {
+    private void assertFixedWidthWindows(PlanAnalysis evidence, long rows, int... widths) {
         long rowBytes = 0;
         for (int width : widths) {
             rowBytes += width;
         }
         final long neededBytes = rows * rowBytes;
-        Assert.assertEquals(1, evidence.getDrivers());
-        Assert.assertEquals(neededBytes, evidence.getNeededReadBytes());
-        final long windows = evidence.getDecodeWindows();
+        Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.DRIVERS));
+        Assert.assertEquals(neededBytes, evidence.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+        final long windows = evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS);
         Assert.assertTrue("windows " + windows, windows >= (neededBytes + (8L << 20) - 1) / (8L << 20));
         Assert.assertTrue("windows " + windows, windows <= (rows + 2_047) / 2_048);
         final long edgeBytes = windows * widths.length * alignment();
-        Assert.assertTrue("read " + evidence.getReadBytes(), evidence.getReadBytes() >= neededBytes - edgeBytes);
-        Assert.assertTrue("read " + evidence.getReadBytes(), evidence.getReadBytes() <= neededBytes + 2 * edgeBytes);
+        Assert.assertTrue("read " + evidence.getMetric(PlanAnalysis.Metric.READ_BYTES), evidence.getMetric(PlanAnalysis.Metric.READ_BYTES) >= neededBytes - edgeBytes);
+        Assert.assertTrue("read " + evidence.getMetric(PlanAnalysis.Metric.READ_BYTES), evidence.getMetric(PlanAnalysis.Metric.READ_BYTES) <= neededBytes + 2 * edgeBytes);
     }
 
     /**
@@ -9826,14 +9832,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
      */
     private void assertReadCounters(SqlCompiler compiler, String predicate, long windows, long lateWindows, long payloadWindows, long copiedBytes,
                                     long payloadBytes, long payloadReadBytes) throws Exception {
-        final ExchangeEvidence evidence = readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u, left(v, 8) FROM t WHERE " + predicate);
-        Assert.assertEquals(predicate, 1, evidence.getDrivers());
-        Assert.assertEquals(predicate, windows, evidence.getDecodeWindows());
-        Assert.assertEquals(predicate, lateWindows, evidence.getLateWindows());
-        Assert.assertEquals(predicate, payloadWindows, evidence.getPayloadWindows());
-        Assert.assertEquals(predicate, copiedBytes, evidence.getPackedCopiedBytes());
-        Assert.assertEquals(predicate, 102_400L * Integer.BYTES + payloadBytes, evidence.getNeededReadBytes());
-        Assert.assertEquals(predicate, 102_400L * Integer.BYTES + payloadReadBytes, evidence.getReadBytes());
+        final PlanAnalysis evidence = readEvidence(compiler, sqlExecutionContext, "SELECT k, l, u, left(v, 8) FROM t WHERE " + predicate);
+        Assert.assertEquals(predicate, 1, evidence.getMetric(PlanAnalysis.Metric.DRIVERS));
+        Assert.assertEquals(predicate, windows, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+        Assert.assertEquals(predicate, lateWindows, evidence.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+        Assert.assertEquals(predicate, payloadWindows, evidence.getMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS));
+        Assert.assertEquals(predicate, copiedBytes, evidence.getMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES));
+        Assert.assertEquals(predicate, 102_400L * Integer.BYTES + payloadBytes, evidence.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+        Assert.assertEquals(predicate, 102_400L * Integer.BYTES + payloadReadBytes, evidence.getMetric(PlanAnalysis.Metric.READ_BYTES));
     }
 
     /**
@@ -10065,20 +10071,20 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
          * Asserts that the scan needed the bytes of the files, and read them but for the blocks that windows copied from
          * the windows before them.
          */
-        void assertReads(ExchangeEvidence evidence) {
-            Assert.assertEquals(neededBytes, evidence.getNeededReadBytes());
-            Assert.assertEquals(alignedBytes, evidence.getReadBytes());
+        void assertReads(PlanAnalysis evidence) {
+            Assert.assertEquals(neededBytes, evidence.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+            Assert.assertEquals(alignedBytes, evidence.getMetric(PlanAnalysis.Metric.READ_BYTES));
         }
 
         /**
          * Asserts that one driver read {@code windows} windows that needed the bytes of the files, and read them but
          * for {@code carriedBlocks} blocks, which windows copied from the windows before them.
          */
-        void assertReads(ExchangeEvidence evidence, long windows, long carriedBlocks) {
-            Assert.assertEquals(1, evidence.getDrivers());
-            Assert.assertEquals(windows, evidence.getDecodeWindows());
-            Assert.assertEquals(neededBytes, evidence.getNeededReadBytes());
-            Assert.assertEquals(alignedBytes - carriedBlocks * alignment(), evidence.getReadBytes());
+        void assertReads(PlanAnalysis evidence, long windows, long carriedBlocks) {
+            Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.DRIVERS));
+            Assert.assertEquals(windows, evidence.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
+            Assert.assertEquals(neededBytes, evidence.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+            Assert.assertEquals(alignedBytes - carriedBlocks * alignment(), evidence.getMetric(PlanAnalysis.Metric.READ_BYTES));
         }
     }
 

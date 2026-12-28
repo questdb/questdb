@@ -24,17 +24,16 @@
 
 package io.questdb.griffin.batch.join;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchPipeline;
 import io.questdb.griffin.batch.BatchSource;
-import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExchangeEvidence;
-import io.questdb.cairo.CairoException;
-import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.griffin.SqlException;
+import io.questdb.griffin.batch.EitherSource;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
@@ -44,10 +43,10 @@ import org.jetbrains.annotations.Nullable;
  * build and probe inputs as {@link BatchSource}s to {@link JoinBuild} and {@link JoinProbe}.
  */
 final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
-    private final BatchSource built = new Side(true);
+    private final BatchSource built;
     private final boolean isPlannedMasterBuilt;
     private final BatchPipeline master;
-    private final BatchSource probed = new Side(false);
+    private final BatchSource probed;
     private final BatchPipeline slave;
     private boolean isChosen;
     private boolean isMasterBuilt;
@@ -58,6 +57,8 @@ final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietClosea
         this.master = master;
         this.slave = slave;
         this.isPlannedMasterBuilt = isPlannedMasterBuilt;
+        this.built = new Side(true);
+        this.probed = new Side(false);
     }
 
     BatchSource built() {
@@ -88,12 +89,13 @@ final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietClosea
         slave.beginOpen(open);
     }
 
-    private final class Side implements BatchSource {
+    private final class Side extends EitherSource {
         private final BatchOpen.Step chooseStep = SerialJoinSides.this::choose;
         private final boolean isBuilt;
         private final BatchOpen.Step openSlaveStep = SerialJoinSides.this::openSlave;
 
         private Side(boolean isBuilt) {
+            super(master, slave);
             this.isBuilt = isBuilt;
         }
 
@@ -109,19 +111,16 @@ final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietClosea
         }
 
         @Override
-        public long calculateSize() {
-            return chosen().calculateSize();
-        }
-
-        @Override
-        public long calculateSizeForCount() {
-            return chosen().calculateSizeForCount();
-        }
-
-        @Override
         public void close() {
             if (!isBuilt) {
                 SerialJoinSides.this.close();
+            }
+        }
+
+        @Override
+        public void collectUnbuiltProducedFilters(ObjList<RuntimeFilter> out) {
+            if (isChosen) {
+                chosen().collectUnbuiltProducedFilters(out);
             }
         }
 
@@ -150,40 +149,8 @@ final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietClosea
         }
 
         @Override
-        public SymbolTable getSymbolTable(int columnIndex) {
-            return chosen().getSymbolTable(columnIndex);
-        }
-
-        @Override
-        public boolean hasDeferredProjection() {
-            return master.hasDeferredProjection() || slave.hasDeferredProjection();
-        }
-
-        @Override
-        public SymbolTable newSymbolTable(int columnIndex) {
-            return chosen().newSymbolTable(columnIndex);
-        }
-
-        @Override
-        public @Nullable BatchView next() {
-            return chosen().next();
-        }
-
-        @Override
-        public @Nullable BatchView nextBuffered() {
-            return chosen().nextBuffered();
-        }
-
-        @Override
-        public void readEvidence(ExchangeEvidence sink) {
-            if (!isBuilt) {
-                if (isMasterOpen) {
-                    master.readEvidence(sink);
-                }
-                if (isSlaveOpen) {
-                    slave.readEvidence(sink);
-                }
-            }
+        public boolean hasUnreadyRuntimeFilter(ObjList<RuntimeFilter> candidates) {
+            return isChosen && chosen().hasUnreadyRuntimeFilter(candidates);
         }
 
         @Override
@@ -204,50 +171,16 @@ final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietClosea
         }
 
         @Override
-        public void collectUnbuiltProducedFilters(io.questdb.std.ObjList<RuntimeFilter> out) {
-            if (isChosen) {
-                chosen().collectUnbuiltProducedFilters(out);
-            }
-        }
-
-        @Override
-        public boolean hasUnreadyRuntimeFilter(io.questdb.std.ObjList<RuntimeFilter> candidates) {
-            return isChosen && chosen().hasUnreadyRuntimeFilter(candidates);
-        }
-
-        @Override
-        public long preDynamicFilterReportedSize() {
-            return chosen().preDynamicFilterReportedSize();
-        }
-
-        @Override
-        public long reportedSize() {
-            return chosen().reportedSize();
-        }
-
-        @Override
-        public boolean retainsNativePages() {
-            return isChosen ? chosen().retainsNativePages() : master.retainsNativePages() && slave.retainsNativePages();
-        }
-
-        @Override
-        public long rowBound() {
-            return chosen().rowBound();
-        }
-
-        @Override
         public void serveLongBatches() {
             if (!isBuilt) {
-                master.serveLongBatches();
-                slave.serveLongBatches();
+                super.serveLongBatches();
             }
         }
 
         @Override
         public void setOutputRetained(boolean retained) {
             if (!isBuilt) {
-                master.setOutputRetained(retained);
-                slave.setOutputRetained(retained);
+                super.setOutputRetained(retained);
             }
         }
 
@@ -267,8 +200,14 @@ final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietClosea
             }
         }
 
-        private BatchPipeline chosen() {
+        @Override
+        protected BatchSource chosen() {
             return isMasterBuilt == isBuilt ? master : slave;
+        }
+
+        @Override
+        protected boolean isChosen() {
+            return isChosen;
         }
     }
 }

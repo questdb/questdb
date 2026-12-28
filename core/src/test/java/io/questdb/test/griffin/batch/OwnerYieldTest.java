@@ -34,8 +34,8 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.mp.WorkerPoolMode;
@@ -168,12 +168,12 @@ public class OwnerYieldTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = engine.select(sql, context)) {
                     runOnFiber(engine, network, () -> {
                         final long mounts = network.getFiberRuntime().getMountCount();
-                        try (RecordCursor cursor = factory.getCursor(context)) {
+                        final PlanAnalysis evidence;
+                        try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                             Assert.assertTrue(cursor.hasNext());
-                            final ExchangeEvidence evidence = new ExchangeEvidence();
-                            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                            decodes[index] = evidence.getFrameDecodes();
+                            evidence = metrics.metrics();
                         }
+                        decodes[index] = evidence.getMetric(Metric.FRAME_DECODES);
                         yields[index] = network.getFiberRuntime().getMountCount() - mounts;
                     });
                 }
@@ -558,9 +558,9 @@ public class OwnerYieldTest extends AbstractCairoTest {
     @Test
     public void testShortExecutionsShareOneSlice() throws Exception {
         // the owner reads the branches of a UNION ALL in turn, each in less than a slice;
-        // step SLICE_NANOS / 800 ensures 1 branch stays under a slice with -ea lock timing and 16 branches exceed one under -da
+        // step SLICE_NANOS / 200 ensures 1 branch stays under a slice and 16 branches exceed one under both -ea and -da
         final AtomicLong ticks = new AtomicLong();
-        runOnHeldWorkers(ticks, SLICE_NANOS / 800, (engine, network, context, held) -> {
+        runOnHeldWorkers(ticks, SLICE_NANOS / 200, (engine, network, context, held) -> {
             final String branch = "SELECT v FROM t WHERE v + rnd_long(0, 1, 0) < 0";
             assertWorkers(engine, context, branch, "Table Scan", QUERY_WORKERS);
             for (int branches = 1; branches <= 16; branches *= 16) {

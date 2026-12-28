@@ -28,11 +28,11 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptDriver;
 import io.questdb.griffin.batch.NativeBatch;
 import io.questdb.griffin.batch.NativeOutputs;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
@@ -224,6 +224,8 @@ abstract class BatchAsofJoin implements BatchOperator {
         private final FrameReader table;
         // whether the driver has a batch that it did not finish
         private boolean isBegun;
+        private @Nullable PlanAnalysis metrics;
+        private long reportedRowsRead;
 
         private OverTable(FrameReader table, AsofSide asof, @Nullable PairValues filter, IntList masterColumns, JoinedColumns slaveColumns,
                           @Nullable ExecutionMemory memory) {
@@ -252,6 +254,8 @@ abstract class BatchAsofJoin implements BatchOperator {
         @Override
         public void beginOpen(SymbolTableSource input, long inputSize, BatchOpen open) throws SqlException {
             isBegun = false;
+            metrics = PlanAnalysis.metricsOf(open.getExecutionContext());
+            reportedRowsRead = 0;
             super.beginOpen(input, inputSize, open);
             if (filter != null) {
                 filter.open(input, table.getSymbols(), table.getRecords(), open);
@@ -270,13 +274,10 @@ abstract class BatchAsofJoin implements BatchOperator {
         }
 
         @Override
-        public void readEvidence(ExchangeEvidence sink) {
-            table.readEvidence(sink);
-            sink.addSearch(table.getDecodeCount(), driver != 0 ? NativeTimeJoins.asofRowsRead(driver) : 0);
-        }
-
-        @Override
         public @Nullable Throwable release(@Nullable Throwable failure) {
+            reportRowsRead();
+            metrics = null;
+            reportedRowsRead = 0;
             if (filter != null) {
                 failure = filter.release(failure);
             }
@@ -305,12 +306,23 @@ abstract class BatchAsofJoin implements BatchOperator {
                                         ? filter.evaluate(output, batch) : table.evaluate(output));
                         default -> {
                             isBegun = false;
+                            reportRowsRead();
                             return;
                         }
                     }
                 }
             } finally {
                 table.exitStep();
+            }
+        }
+
+        private void reportRowsRead() {
+            if (metrics != null && driver != 0) {
+                final long read = NativeTimeJoins.asofRowsRead(driver);
+                if (read > reportedRowsRead) {
+                    metrics.addMetric(PlanAnalysis.Metric.SEARCHED_ROWS, read - reportedRowsRead);
+                    reportedRowsRead = read;
+                }
             }
         }
     }

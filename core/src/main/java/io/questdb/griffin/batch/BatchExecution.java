@@ -125,15 +125,6 @@ public final class BatchExecution implements QuietCloseable {
         }
     }
 
-    /**
-     * Adds the evidence of the ordered gathers, the scans and the driver segments of the execution whose open cursor
-     * {@code cursor} is, a cursor of a batch plan's factory, to {@code sink}.
-     */
-    @TestOnly
-    public static void readExchangeEvidence(RecordCursor cursor, ExchangeEvidence sink) {
-        ((RowView) cursor).execution().readExchangeEvidence(sink);
-    }
-
     @Override
     public void close() {
         Throwable failure = Misc.freeBestEffort(null, output);
@@ -291,25 +282,6 @@ public final class BatchExecution implements QuietCloseable {
     }
 
     /**
-     * Adds the evidence of the ordered gathers, the scans and the driver segments of the open execution, and of the
-     * operators of its result pipeline, to {@code sink}.
-     */
-    @TestOnly
-    void readExchangeEvidence(ExchangeEvidence sink) {
-        if (segments.size() > 0) {
-            for (int i = 0, n = segments.size(); i < n; i++) {
-                final DriverSegment segment = segments.getQuick(i);
-                sink.addSegment(segment.getDriverCount(), segment.getOpenDriverCount());
-                segment.readSegmentEvidence(sink);
-            }
-        } else if (pipeline.source instanceof DriverSegment segment) {
-            sink.addSegment(segment.getDriverCount(), segment.getOpenDriverCount());
-            segment.readSegmentEvidence(sink);
-        }
-        pipeline.readEvidence(sink);
-    }
-
-    /**
      * Releases the snapshots of the tables the execution reads; returns {@code failure} with the cleanup failures
      * folded in.
      */
@@ -383,6 +355,19 @@ public final class BatchExecution implements QuietCloseable {
      */
     private void finishOpen(BatchOpen open) throws SqlException {
         output.open(open.getExecutionContext());
+        final PlanAnalysis metrics = PlanAnalysis.metricsOf(open.getExecutionContext());
+        if (metrics != null) {
+            if (segments.size() > 0) {
+                metrics.addMetric(PlanAnalysis.Metric.SEGMENTS, segments.size());
+                for (int i = 0, n = segments.size(); i < n; i++) {
+                    final DriverSegment segment = segments.getQuick(i);
+                    metrics.maxMetric(PlanAnalysis.Metric.DRIVERS, segment.getDriverCount());
+                }
+            } else if (pipeline.source instanceof DriverSegment segment) {
+                metrics.addMetric(PlanAnalysis.Metric.SEGMENTS, 1);
+                metrics.maxMetric(PlanAnalysis.Metric.DRIVERS, segment.getDriverCount());
+            }
+        }
     }
 
     /**
@@ -740,6 +725,10 @@ public final class BatchExecution implements QuietCloseable {
             checkOpen();
             try {
                 CairoException.rethrowCleanupFailure(release(false));
+                final PlanAnalysis metrics = context.getMetrics();
+                if (metrics != null && !metrics.isFullAnalysis()) {
+                    metrics.resetMetrics();
+                }
                 context.rewindRandom();
                 context.setRewinding(true);
                 open(executionContext, this);

@@ -1179,6 +1179,215 @@ public class BatchM2OptimiserAndExecutionTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testNestedWindowTopNRefreshesTimestampsWithinPass() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE nested_topn AS (
+                        SELECT ('k' || (x % 4))::SYMBOL k,
+                               ((x * 37) % 101)::LONG v,
+                               ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP ts
+                        FROM long_sequence(80)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""");
+            execute("""
+                    CREATE TABLE nested_topn_unsorted AS (
+                        SELECT ('k' || (x % 4))::SYMBOL k,
+                               ((x * 37) % 101)::LONG v,
+                               ('2024-01-01'::TIMESTAMP + ((81 - x) * 1_000_000L))::TIMESTAMP ts
+                        FROM long_sequence(80)
+                    )""");
+
+            final String[] queries = {
+                    // Inner unpartitioned Top-N sorts by v DESC (clearing designated ts); outer Top-N sorts by v ASC.
+                    """
+                            SELECT ts, v, rn2 FROM (
+                                SELECT ts, v, row_number() OVER (ORDER BY v ASC, ts ASC) rn2 FROM (
+                                    SELECT ts, v, row_number() OVER (ORDER BY v DESC, ts DESC) rn1 FROM nested_topn
+                                ) WHERE rn1 <= 20
+                            ) WHERE rn2 <= 5 ORDER BY rn2""",
+                    // Inner unpartitioned Top-N clears designated ts; outer Top-N re-orders by ts ASC.
+                    """
+                            SELECT ts, v, rn2 FROM (
+                                SELECT ts, v, row_number() OVER (ORDER BY ts ASC) rn2 FROM (
+                                    SELECT ts, v, row_number() OVER (ORDER BY v DESC, ts DESC) rn1 FROM nested_topn
+                                ) WHERE rn1 <= 20
+                            ) WHERE rn2 <= 5 ORDER BY rn2""",
+                    // Unsorted table: inner Top-N orders by ts ASC (designating ts); outer Top-N orders by v DESC.
+                    """
+                            SELECT ts, v, rn2 FROM (
+                                SELECT ts, v, row_number() OVER (ORDER BY v DESC, ts ASC) rn2 FROM (
+                                    SELECT ts, v, row_number() OVER (ORDER BY ts ASC) rn1 FROM nested_topn_unsorted
+                                ) WHERE rn1 <= 20
+                            ) WHERE rn2 <= 5 ORDER BY rn2""",
+                    // Inner partitioned LATEST BY (rn1 = 1) wrapped in outer unpartitioned Top-N.
+                    """
+                            SELECT k, ts, v, rn2 FROM (
+                                SELECT k, ts, v, row_number() OVER (ORDER BY v DESC, ts ASC) rn2 FROM (
+                                    SELECT k, ts, v, row_number() OVER (PARTITION BY k ORDER BY ts DESC) rn1 FROM nested_topn
+                                ) WHERE rn1 = 1
+                            ) WHERE rn2 <= 2 ORDER BY rn2""",
+                    // Outer consumer requires designated timestamp (time-decay EMA): inner non-ts Top-N must not break ts order.
+                    """
+                            SELECT ts, v, round(e, 6) e FROM (
+                                SELECT ts, v, avg(v::DOUBLE, 'second', 10) OVER (ORDER BY ts) e FROM (
+                                    SELECT ts, v, row_number() OVER (ORDER BY ts ASC) rn2 FROM (
+                                        SELECT ts, v, row_number() OVER (ORDER BY v DESC, ts DESC) rn1 FROM nested_topn
+                                    ) WHERE rn1 <= 20
+                                ) WHERE rn2 <= 5
+                            ) ORDER BY ts"""
+            };
+
+            for (String sql : queries) {
+                assertBatchMatchesLegacy(sql);
+            }
+
+            // Without outer ORDER BY: inner Top-N clears ts, outer Top-N sorts by ts ASC and re-establishes ts at index 0.
+            final String reorderedTsSql = """
+                    SELECT ts, v, rn2 FROM (
+                        SELECT ts, v, row_number() OVER (ORDER BY ts ASC) rn2 FROM (
+                            SELECT ts, v, row_number() OVER (ORDER BY v DESC, ts DESC) rn1 FROM nested_topn
+                        ) WHERE rn1 <= 20
+                    ) WHERE rn2 <= 5""";
+            assertBatchMatchesLegacy(reorderedTsSql);
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory f = select(reorderedTsSql)) {
+                    Assert.assertEquals(0, f.getMetadata().getTimestampIndex());
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testOrderPlanningDerivesTimestampsBottomUpOnSortRemoval() throws Exception {
+        assertMemoryLeak(() -> {
+            // Unsorted table (no designated timestamp) with out-of-order timestamps.
+            execute("""
+                    CREATE TABLE unsorted_ema AS (
+                        SELECT (x % 3)::INT k,
+                               ((x * 13) % 29)::DOUBLE v,
+                               ('2024-01-01'::TIMESTAMP + ((41 - x) * 1_000_000L))::TIMESTAMP ts
+                        FROM long_sequence(40)
+                    )""");
+
+            // Scenario A: inner ORDER BY ts is dropped under outer ORDER BY ts, so the intermediate FilterPlan's
+            // designated timestamp must clear to -1 before OrderPlanning inspects the middle SortPlan; otherwise
+            // the middle SortPlan would also be dropped and time-decay EMA would read unsorted rows.
+            final String emaSql = """
+                    SELECT ts, k, round(e, 6) e FROM (
+                        SELECT ts, k, avg(v, 'second', 10) OVER (PARTITION BY k ORDER BY k) e FROM (
+                            SELECT ts, k, v FROM (
+                                SELECT ts, k, v FROM unsorted_ema ORDER BY ts
+                            ) WHERE v >= 0 ORDER BY ts
+                        )
+                    ) ORDER BY k, ts""";
+            assertBatchMatchesLegacy(emaSql);
+            final String emaPlan = explain(QueryEngine.BATCH, emaSql);
+            TestUtils.assertContains(emaPlan, "Sort");
+
+            // Scenario B: single-row input (keyless AggregatePlan) with nested ORDER BY ts over FilterPlan.
+            // Dropping the inner sort clears FilterPlan's designated timestamp, so the outer single-row sort
+            // must stay to preserve the designated timestamp on the output.
+            final String singleRowSql = """
+                    SELECT ts, c FROM (
+                        SELECT ts, c FROM (
+                            SELECT max(ts) ts, count() c FROM unsorted_ema ORDER BY ts
+                        ) WHERE c > 0
+                    ) ORDER BY ts""";
+            assertBatchMatchesLegacy(singleRowSql);
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                final int legacyTsIdx;
+                try (RecordCursorFactory f = select(singleRowSql)) {
+                    legacyTsIdx = f.getMetadata().getTimestampIndex();
+                }
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final int batchTsIdx;
+                try (RecordCursorFactory f = select(singleRowSql)) {
+                    batchTsIdx = f.getMetadata().getTimestampIndex();
+                }
+                Assert.assertEquals(0, legacyTsIdx);
+                Assert.assertEquals(legacyTsIdx, batchTsIdx);
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testSuppressedTimestampPreservedAcrossOrderPlanningAndProjectionMerge() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE supp_ts AS (
+                        SELECT x v,
+                               ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP ts
+                        FROM long_sequence(20)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""");
+
+            final String[] suppressedQueries = {
+                    // ProjectionMerge.absorbColumnProject(ProjectPlan) across LIMIT (OrderBinder hidden sort-key suppression)
+                    "SELECT t2, v1 + 1 w FROM (SELECT v AS v1, v AS v2, ts AS t2 FROM supp_ts ORDER BY ts LIMIT 10)",
+                    // ProjectionMerge.mergeComputingProject (translating copy suppression on s.ts AS t2)
+                    "SELECT t2, x + 1 w FROM (SELECT ts + 1 AS x, s.ts AS t2 FROM supp_ts s)",
+                    // ProjectionMerge.mergeNestedProjections (OrderBinder hidden sort-key suppression)
+                    "SELECT t2, v1 FROM (SELECT v AS v1, v AS v2, ts AS t2 FROM supp_ts ORDER BY ts)",
+                    // OrderPlanning hidden sort-key prefix collapse when single-row sort is dropped
+                    "SELECT v AS v1, v AS v2, ts AS t2 FROM (SELECT ts, v FROM supp_ts LIMIT 1) ORDER BY ts"
+            };
+
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                for (String sql : suppressedQueries) {
+                    assertBatchMatchesLegacy(sql);
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    final int legacyTsIdx;
+                    try (RecordCursorFactory f = select(sql)) {
+                        legacyTsIdx = f.getMetadata().getTimestampIndex();
+                    }
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    final int batchTsIdx;
+                    try (RecordCursorFactory f = select(sql)) {
+                        batchTsIdx = f.getMetadata().getTimestampIndex();
+                    }
+                    Assert.assertEquals("suppressed timestamp must remain -1 in LEGACY for: " + sql, -1, legacyTsIdx);
+                    Assert.assertEquals("suppressed timestamp must remain -1 in BATCH for: " + sql, -1, batchTsIdx);
+                }
+
+                // An intervening ORDER BY t2 newly designates t2 on the outer projection; mergeNestedProjections
+                // must not wipe out that designated timestamp when absorbing the suppressed inner projection.
+                final String reorderedBySuppressedSql =
+                        "SELECT t2, v1 FROM (SELECT v AS v1, v AS v2, ts AS t2 FROM supp_ts ORDER BY ts) ORDER BY t2";
+                assertBatchMatchesLegacy(reorderedBySuppressedSql);
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try (RecordCursorFactory f = select(reorderedBySuppressedSql)) {
+                    Assert.assertEquals(0, f.getMetadata().getTimestampIndex());
+                }
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory f = select(reorderedBySuppressedSql)) {
+                    Assert.assertEquals(0, f.getMetadata().getTimestampIndex());
+                }
+
+                final String sampleByReorderedSql =
+                        "SELECT t2, count() FROM (" + reorderedBySuppressedSql + ") SAMPLE BY 1s";
+                assertBatchMatchesLegacy(sampleByReorderedSql);
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try (RecordCursorFactory f = select(sampleByReorderedSql)) {
+                    Assert.assertEquals(0, f.getMetadata().getTimestampIndex());
+                }
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory f = select(sampleByReorderedSql)) {
+                    Assert.assertEquals(0, f.getMetadata().getTimestampIndex());
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
     private void assertSqlException(String sql, int expectedPosition, String expectedMessage) {
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);

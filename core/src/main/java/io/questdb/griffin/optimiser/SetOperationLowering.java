@@ -114,7 +114,10 @@ final class SetOperationLowering implements OptimiserPass {
             project.getOutput().addColumnAs(output, i, output.getColumnId(i), output.getColumnName(i), output.isVisible(i),
                     output.getColumnQualifier(i));
         }
-        project.getOutput().setTimestampIndex(output.getTimestampIndex());
+        if (output.getTimestampIndex() < 0) {
+            project.markTimestampSuppressed();
+        }
+        LogicalPlans.deriveTimestamps(project);
         return project;
     }
 
@@ -128,6 +131,7 @@ final class SetOperationLowering implements OptimiserPass {
             return branch;
         }
         final ProjectPlan project = planNodes.projects.next().of(branch, position);
+        project.markTimestampSuppressed();
         final OutputSchema output = project.getOutput();
         for (int i = 0, n = types.size(); i < n; i++) {
             final int type = types.getQuick(i);
@@ -247,7 +251,6 @@ final class SetOperationLowering implements OptimiserPass {
         }
         join.addInput(step);
         join.addMissingInputColumns();
-        join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, 2));
         return branchColumns(join, leftOutput, operation.getOutput());
     }
 

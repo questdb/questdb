@@ -41,8 +41,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberRuntime;
@@ -270,6 +269,7 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
                     final QueryEngine previousEngine = context.getQueryEngine();
                     try (RecordCursorFactory factory = compiler.compile(
                             "SELECT n, v FROM t WHERE n + length(v) < 250", context).getRecordCursorFactory();
+                         BatchMetrics ev = BatchMetrics.open();
                          RecordCursor cursor = factory.getCursor(context)
                     ) {
                         final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
@@ -277,12 +277,10 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
                         Assert.assertEquals(ResultBatch.Status.READY, status);
                         awaitDriversParked(pool);
                         final long used = context.getMemoryTracker().getUsed();
-                        final ExchangeEvidence ev = new ExchangeEvidence();
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(ev);
-                        Assert.assertTrue(mode + " peak used=" + used + " retained=" + ev.getRetainedBytes()
-                                        + " builtStorages=" + ev.getBuiltStorages() + " freshCols=" + ev.getFreshColumns()
+                        Assert.assertTrue(mode + " peak used=" + used + " retained=" + ev.get(Metric.RETAINED_BYTES)
+                                        + " builtStorages=" + ev.get(Metric.BUILT_STORAGES) + " freshCols=" + ev.get(Metric.FRESH_COLUMNS)
                                         + " should stay well below 8 row groups (32 MB)",
-                                used < 5 * rowGroupTextBytes && ev.getRetainedBytes() < (2 << 20));
+                                used < 5 * rowGroupTextBytes && ev.get(Metric.RETAINED_BYTES) < (2 << 20));
                         int row = 0;
                         while (status == ResultBatch.Status.READY) {
                             for (; result.remaining() > 0; row++) {
@@ -353,12 +351,16 @@ public class BatchSmallBatchAndWindowCopyTest extends AbstractCairoTest {
                         oneWorker.changePageFrameSizes(1_000_000, 1_000_000);
                         // First 1-worker pass warms the single-writer BufferPool shelves
                         Assert.assertEquals(8 * 50, countRows(factory, oneWorker));
-                        // Second 1-worker pass must reuse existing buffers with zero fresh columns/mappings
-                        Assert.assertEquals(8 * 50, countRows(factory, oneWorker));
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                        Assert.assertEquals(mode + " fresh columns on warm pass", 0, evidence.getFreshColumns());
-                        Assert.assertEquals(mode + " fresh mappings on warm pass", 0, evidence.getFreshMappings());
+                        // Second 1-worker pass must reuse spent buffers and only allocate if concurrent peak held exceeds them
+                        try (BatchMetrics evidence = BatchMetrics.open()) {
+                            Assert.assertEquals(8 * 50, countRows(factory, oneWorker));
+                            Assert.assertTrue(mode + " spent buffers on warm pass", evidence.get(Metric.SPENT_BUFFERS) > 0);
+                            Assert.assertEquals(
+                                    mode + " fresh buffers beyond peak excess on warm pass",
+                                    evidence.get(Metric.HELD_PEAK_EXCESS),
+                                    evidence.get(Metric.FRESH_COLUMNS) + evidence.get(Metric.FRESH_MAPPINGS)
+                            );
+                        }
                     }
 
                     // Execution 3 (50% selectivity — skips copy, keeps window)

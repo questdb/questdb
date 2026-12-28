@@ -38,7 +38,6 @@ import io.questdb.cairo.sql.PartitionFrameDecoder;
 import io.questdb.cairo.sql.PartitionFrameSource;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
 import io.questdb.griffin.QueryEngine;
-import io.questdb.griffin.batch.scan.ScanTestHooks;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
@@ -145,7 +144,7 @@ public class DeltaBaseReaderPoolingTest extends AbstractCairoTest {
                          TableReader reader = deltaEng.getReader(token)) {
                         ctx.setMemoryTracker(tracker);
                         try {
-                            ScanTestHooks.verifyDeltaMorselSourceDeferredCrossThreadRelease(
+                            BatchOperatorWhiteBoxVerifiers.verifyDeltaMorselSourceDeferredCrossThreadRelease(
                                     ctx,
                                     reader,
                                     TestUtils.tableDescriptor(reader.getMetadata()),
@@ -318,7 +317,7 @@ public class DeltaBaseReaderPoolingTest extends AbstractCairoTest {
                     try (MemoryTracker tightTracker = deltaEng.getMemoryTrackerProvider().acquire(ctx.getSecurityContext(), 0, MemoryTrackerWorkload.QUERY);
                          TableReader reader = deltaEng.getReader(token)) {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
-                        ScanTestHooks.verifyDeltaBaseReaderRecycledNativeWindowOwnerOomCleanup(
+                        BatchOperatorWhiteBoxVerifiers.verifyDeltaBaseReaderRecycledNativeWindowOwnerOomCleanup(
                                 ctx,
                                 reader,
                                 TestUtils.tableDescriptor(reader.getMetadata()),

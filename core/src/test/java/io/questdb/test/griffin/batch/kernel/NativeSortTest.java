@@ -31,7 +31,7 @@ import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.batch.kernel.NativeOrderBy;
 import io.questdb.griffin.batch.kernel.NativeSort;
 import io.questdb.griffin.batch.kernel.NativeTablePages;
-import io.questdb.griffin.batch.sort.SortTestHooks;
+import io.questdb.test.griffin.batch.BatchOperatorWhiteBoxVerifiers;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
@@ -58,12 +58,12 @@ public class NativeSortTest extends AbstractCairoTest {
 
     @Test
     public void testBatchMergeZeroCopy() throws Exception {
-        assertMemoryLeak(() -> SortTestHooks.verifyBatchMergeZeroCopy(sqlExecutionContext));
+        assertMemoryLeak(() -> BatchOperatorWhiteBoxVerifiers.verifyBatchMergeZeroCopy(sqlExecutionContext));
     }
 
     @Test
     public void testBatchLimitEmptyBatchAndPassedTail() throws Exception {
-        assertMemoryLeak(() -> SortTestHooks.verifyBatchLimitEmptyBatchAndPassedTail(sqlExecutionContext));
+        assertMemoryLeak(() -> BatchOperatorWhiteBoxVerifiers.verifyBatchLimitEmptyBatchAndPassedTail(sqlExecutionContext));
     }
 
     @Test

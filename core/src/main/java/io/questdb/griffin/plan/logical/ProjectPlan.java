@@ -42,6 +42,7 @@ public final class ProjectPlan extends UnaryPlan {
     private boolean isCse;
     private boolean isImplied;
     private boolean isInputTimestampKept;
+    private boolean isTimestampSuppressed;
     private int requestedOrderColumnId = -1;
 
     @Override
@@ -57,6 +58,7 @@ public final class ProjectPlan extends UnaryPlan {
         isCse = false;
         isImplied = false;
         isInputTimestampKept = false;
+        isTimestampSuppressed = false;
         requestedOrderColumnId = -1;
     }
 
@@ -173,12 +175,24 @@ public final class ProjectPlan extends UnaryPlan {
         return isInputTimestampKept;
     }
 
+    /**
+     * Whether binding suppressed timestamp designation on this projection even when its input designates a
+     * timestamp, so bottom-up timestamp derivation does not re-designate a column that binding rejected.
+     */
+    public boolean isTimestampSuppressed() {
+        return isTimestampSuppressed;
+    }
+
     public void markImplied() {
         isImplied = true;
     }
 
     public void markTimestampDeclaration() {
         hasTimestampDeclaration = true;
+    }
+
+    public void markTimestampSuppressed() {
+        isTimestampSuppressed = true;
     }
 
     public ProjectPlan of(LogicalPlan input, int position) {
@@ -218,6 +232,7 @@ public final class ProjectPlan extends UnaryPlan {
         visitor.fact("isCse", isCse);
         visitor.fact("isImplied", isImplied);
         visitor.fact("isInputTimestampKept", isInputTimestampKept);
+        visitor.fact("isTimestampSuppressed", isTimestampSuppressed);
         visitor.columnId("requestedOrderColumnId", requestedOrderColumnId);
         visitor.facts("valueFacts", valueFacts);
     }

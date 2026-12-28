@@ -34,7 +34,7 @@ import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
-import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.text.DefaultTextConfiguration;
 import io.questdb.cutlass.text.TextConfiguration;
@@ -151,18 +151,13 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
-    public ColumnReadMode getBatchReadMode() {
-        return ColumnReadMode.MMAP;
+    public ScanReadMode getBatchReadMode() {
+        return ScanReadMode.MMAP;
     }
 
     @Override
     public int getBatchReadWorkerCount() {
         return 4;
-    }
-
-    @Override
-    public int getBatchScanProfileEvictPartitionMultiplier() {
-        return 2;
     }
 
     @Override
@@ -1958,17 +1953,7 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
-    public boolean isBatchReadDirectIoEnabled() {
-        return false;
-    }
-
-    @Override
     public boolean isBatchReadLateMaterializationEnabled() {
-        return true;
-    }
-
-    @Override
-    public boolean isBatchScanProfileEnabled() {
         return true;
     }
 

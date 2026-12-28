@@ -222,7 +222,6 @@ final class WindowRewrite implements OptimiserPass {
         for (int i = 0, n = input.getColumnCount(); i < n; i++) {
             passColumn(project, input, i, isJoined ? context.joinedName(input, input.getColumnId(i)) : input.getColumnName(i));
         }
-        project.getOutput().setTimestampColumnId(input.getTimestampColumnId());
     }
 
     /**
@@ -604,7 +603,6 @@ final class WindowRewrite implements OptimiserPass {
             final int index = input.getColumnIndexById(values.getOutput().getColumnId(i));
             passColumn(project, input, index, input.getColumnName(index));
         }
-        project.getOutput().setTimestampColumnId(input.getTimestampColumnId());
         return project;
     }
 

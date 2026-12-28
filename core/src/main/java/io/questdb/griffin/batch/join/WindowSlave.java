@@ -27,7 +27,6 @@ package io.questdb.griffin.batch.join;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchRuntime;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.KeptRecords;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
@@ -76,12 +75,6 @@ sealed interface WindowSlave extends QuietCloseable permits TimeBuild.Reader, Wi
     boolean isSmall();
 
     void open(BatchOpen open) throws SqlException;
-
-    /**
-     * Adds what the side read in this execution to {@code sink}, see {@link BatchOperator#readEvidence}.
-     */
-    default void readEvidence(ExchangeEvidence sink) {
-    }
 
     @Nullable Throwable release(@Nullable Throwable failure);
 }

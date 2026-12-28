@@ -80,8 +80,6 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
     private int consumed;
     private SegmentDelivery delivery;
     private int errorOrdinal;
-    // the claims of the execution that a driver held outside the lock
-    private int heldClaimCount;
     // 128-byte padded atomic count of morsels currently in flight (isolated from claim-hot and read-mostly cache lines)
     private final AtomicInFlight inFlight = new AtomicInFlight();
     // volatile mirrors of waiter-queue emptiness for lock-free fast paths
@@ -92,6 +90,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
     // whether the current phase waits until the morsels in flight, those of the phases before it, completed
     private boolean isPhaseBarred;
     private boolean isPhaseSolo;
+    private @Nullable PlanAnalysis metrics;
     private int next;
     // the phases before it are open: the consumer prepared those that need it
     private int openPhases;
@@ -289,11 +288,6 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
     }
 
     @Override
-    public synchronized int getHeldClaimCount() {
-        return heldClaimCount;
-    }
-
-    @Override
     public synchronized int getPhase() {
         return phase;
     }
@@ -379,12 +373,13 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
      * morsels as {@link SegmentRows#nextMorselRows} cuts them. No phase is open yet, see {@link #openPhases}.
      */
     @Override
-    public void reset(SegmentDelivery delivery, SegmentRows rows) {
+    public void reset(SegmentDelivery delivery, SegmentRows rows, @Nullable PlanAnalysis metrics) {
         this.delivery = delivery;
         this.window = delivery.claimWindow();
         this.rows = rows;
+        this.metrics = metrics;
         activeAtomicFrame = null;
-        claimedRows = heldClaimCount = 0;
+        claimedRows = 0;
         phase = openPhases = 0;
         hasInputEnded = isPhaseBarred = isPhaseSolo = false;
         isClaiming = false;
@@ -453,9 +448,9 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
         this.delivery = lone.delivery;
         this.window = lone.delivery.claimWindow();
         this.rows = lone.rows;
+        this.metrics = lone.metrics;
         this.activeAtomicFrame = null;
         this.claimedRows = lone.claimedRows;
-        this.heldClaimCount = 0;
         this.phase = lone.phase;
         this.openPhases = lone.openPhases;
         this.hasInputEnded = lone.hasInputEnded;
@@ -491,6 +486,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
                 && phaseWaitersHead == phaseWaiters.size() && windowWaitersHead == windowWaiters.size();
         lone.delivery = this.delivery;
         lone.rows = this.rows;
+        lone.metrics = this.metrics;
         lone.claimedRows = this.claimedRows;
         lone.phase = this.phase;
         lone.openPhases = this.openPhases;
@@ -584,8 +580,8 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
                 } else if (!isClaiming || pendingClaim == driver) {
                     enterPhase(driver);
                     if (isClaiming || !driver.getPipeline().canClaimAtOnce(phase)) {
-                        if (!isClaiming) {
-                            heldClaimCount++;
+                        if (!isClaiming && metrics != null) {
+                            metrics.addMetric(PlanAnalysis.Metric.HELD_CLAIMS, 1);
                         }
                         isClaiming = true;
                         pendingClaim = null;

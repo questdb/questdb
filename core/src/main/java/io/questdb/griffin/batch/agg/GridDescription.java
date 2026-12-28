@@ -92,10 +92,6 @@ final class GridDescription implements QuietCloseable {
         return address + NativeSampleBy.GRID_FIRST_OFFSET;
     }
 
-    void open() {
-        open(null);
-    }
-
     void open(@Nullable MemoryTracker tracker) {
         if (address == 0) {
             address = block.get(NativeSampleBy.GRID_SIZE, tracker);

@@ -30,13 +30,13 @@ import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.EmittedBatches;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.KeptDriver;
 import io.questdb.griffin.batch.KeptRecords;
 import io.questdb.griffin.batch.NativeOutputs;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.scan.KeySubquery;
 import io.questdb.griffin.batch.scan.RowFetch;
@@ -304,6 +304,7 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
         directSlots = 0;
         final long indexKeyCount = rows != null ? rows.latestKeyCount() : -1;
         rowBound = indexKeyCount >= 0 ? indexKeyCount : rows != null ? rows.rowBound() : inputSize;
+        final PlanAnalysis metrics = PlanAnalysis.metricsOf(executionContext);
         if (tableKeys != null) {
             // first: an open that waits opens again, see #waitsAtOpen
             tableKeys.open(symbols, executionContext);
@@ -312,6 +313,9 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
                 rowBound = keyCount;
             }
             if (keyCount == 0) {
+                if (metrics != null) {
+                    metrics.addMetric(PlanAnalysis.Metric.COPIED_LATEST_ROWS, 1);
+                }
                 return;
             }
         }
@@ -327,6 +331,14 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
             }
         }
         isLocating = copiedColumns.size() < input.getColumnCount();
+        if (metrics != null) {
+            metrics.addMetric(
+                    isLocating && copiedColumns.size() == 0
+                            ? PlanAnalysis.Metric.FRAME_LATEST_ROWS
+                            : PlanAnalysis.Metric.COPIED_LATEST_ROWS,
+                    1
+            );
+        }
         if (isLocating) {
             scanRows.open(executionContext);
         }
@@ -591,17 +603,6 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
         }
         assert out == directCount;
         isDirectCompacted = true;
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        sink.addLatestRows(isLocating && copiedColumns.size() == 0);
-        if (isLocating) {
-            scanRows.readEvidence(sink);
-        }
-        for (int i = 0, n = readers.size(); i < n; i++) {
-            sink.addEmittedBatch(readers.getQuick(i).batches.getPeakBytes());
-        }
     }
 
     @Override
@@ -978,7 +979,7 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
             }
             if (reader == 0) {
                 reader = state.open(context);
-                batches.open(tracker, isReadingBack() ? -1 : rowBytes, null);
+                batches.open(tracker, isReadingBack() ? -1 : rowBytes, null, PlanAnalysis.metricsOf(context));
             }
             state.setBusy(true);
             NativeLatestOn.beginPart(reader, address, part);

@@ -36,8 +36,8 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -178,9 +178,9 @@ public class NativeRunTest extends AbstractCairoTest {
             assertRows("SELECT id FROM (big LIMIT 3_000, 72_000) WHERE m = 7", compiler, context);
             assertRows("SELECT DISTINCT m, s FROM big", compiler, context);
             // 159 of the 159,000 rows pass: the filter hands them on in a batch for each morsel, of 16,384 rows, at most
-            final ExchangeEvidence evidence = readEvidence("SELECT /*+ parallel(1) */ id FROM big WHERE m = 7", compiler, context);
-            Assert.assertTrue(evidence.getNativeRunBatches() + " batches", evidence.getNativeRunBatches() <= 12);
-            Assert.assertTrue(evidence.getNativeRunOutputs() + " outputs", evidence.getNativeRunOutputs() <= evidence.getNativeRunBatches());
+            final PlanAnalysis evidence = readEvidence("SELECT /*+ parallel(1) */ id FROM big WHERE m = 7", compiler, context);
+            Assert.assertTrue(evidence.getMetric(Metric.NATIVE_RUN_BATCHES) + " batches", evidence.getMetric(Metric.NATIVE_RUN_BATCHES) <= 12);
+            Assert.assertTrue(evidence.getMetric(Metric.NATIVE_RUN_OUTPUTS) + " outputs", evidence.getMetric(Metric.NATIVE_RUN_OUTPUTS) <= evidence.getMetric(Metric.NATIVE_RUN_BATCHES));
             for (String mode : new String[]{"io", "mmap"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
                 if ("mmap".equals(mode)) {
@@ -226,9 +226,10 @@ public class NativeRunTest extends AbstractCairoTest {
                     "SELECT /*+ leading(p big) */ p.id, big.t FROM p JOIN big ON p.id = big.id"
             }) {
                 assertRows(sql, compiler, context);
-                final ExchangeEvidence evidence = readEvidence(sql, compiler, context);
-                Assert.assertTrue(sql, evidence.getSinkBatches() > 0);
-                Assert.assertTrue(sql + ", " + evidence.getSinkBatches() + " batches, " + evidence.getMorsels() + " morsels", evidence.getSinkBatches() <= evidence.getMorsels());
+                final PlanAnalysis evidence = readEvidence(sql, compiler, context);
+                Assert.assertTrue(sql, evidence.getMetric(Metric.SINK_BATCHES) > 0);
+                Assert.assertTrue(sql + ", " + evidence.getMetric(Metric.SINK_BATCHES) + " batches, " + evidence.getMetric(Metric.MORSELS) + " morsels",
+                        evidence.getMetric(Metric.SINK_BATCHES) <= evidence.getMetric(Metric.MORSELS));
             }
             engine.execute("DROP TABLE big", context);
         });
@@ -273,7 +274,7 @@ public class NativeRunTest extends AbstractCairoTest {
                 for (String limit : new String[]{"", " LIMIT 100_000"}) {
                     TestUtils.assertEquals(expected, rows(sql + limit, QueryEngine.BATCH, compiler, context));
                     // 2,000 pairs pass, some 20 of each batch of them
-                    final long batches = readEvidence(sql + limit, compiler, context).getNativeRunBatches();
+                    final long batches = readEvidence(sql + limit, compiler, context).getMetric(Metric.NATIVE_RUN_BATCHES);
                     Assert.assertTrue(probe + limit + ": " + batches, batches > 0 && batches <= 4);
                 }
             }
@@ -299,14 +300,14 @@ public class NativeRunTest extends AbstractCairoTest {
                         + "JOIN mid_c c ON a.id = c.id LEFT JOIN build_b b ON a.k = b.k AND (a.id + b.v) % 50 = 1 LIMIT 1";
                 TestUtils.assertEquals(rows(sql, QueryEngine.LEGACY, compiler, context), rows(sql, QueryEngine.BATCH, compiler, context));
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128L << 20);
-                final ExchangeEvidence evidence;
+                final PlanAnalysis evidence;
                 try {
                     evidence = readEvidence(sql, compiler, context);
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 }
-                Assert.assertTrue("expected native run batches, got " + evidence.getNativeRunBatches(), evidence.getNativeRunBatches() > 0);
-                final long written = evidence.getSizedBatchBytes();
+                Assert.assertTrue("expected native run batches, got " + evidence.getMetric(Metric.NATIVE_RUN_BATCHES), evidence.getMetric(Metric.NATIVE_RUN_BATCHES) > 0);
+                final long written = evidence.getMetric(Metric.SIZED_BATCH_BYTES);
                 Assert.assertTrue("NativeRun wrote too many bytes under LIMIT 1: " + written, written > 0 && written <= 24 * 1024);
             } finally {
                 engine.execute("DROP TABLE probe_a", context);
@@ -495,7 +496,7 @@ public class NativeRunTest extends AbstractCairoTest {
                         + (long) table[0] * table[1] + ")) TIMESTAMP(ts) PARTITION BY DAY", context);
                 final String sql = "SELECT /*+ parallel(1) */ id * 3 x, ts FROM days WHERE id % 5 <> 2";
                 assertRows(sql, compiler, context);
-                Assert.assertEquals(table[0] + " rows, " + table[1] + " days", table[2], readEvidence(sql, compiler, context).getNativeRunBatches());
+                Assert.assertEquals(table[0] + " rows, " + table[1] + " days", table[2], readEvidence(sql, compiler, context).getMetric(Metric.NATIVE_RUN_BATCHES));
                 engine.execute("DROP TABLE days", context);
             }
         });
@@ -507,23 +508,23 @@ public class NativeRunTest extends AbstractCairoTest {
     private static void assertRuns(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         assertRows(sql, compiler, context);
         final String serial = serial(sql);
-        Assert.assertTrue(sql, readEvidence(sql, compiler, context).getNativeRunBatches() > 0);
-        Assert.assertTrue(serial, readEvidence(serial, compiler, context).getNativeRunBatches() > 0);
+        Assert.assertTrue(sql, readEvidence(sql, compiler, context).getMetric(Metric.NATIVE_RUN_BATCHES) > 0);
+        Assert.assertTrue(serial, readEvidence(serial, compiler, context).getMetric(Metric.NATIVE_RUN_BATCHES) > 0);
     }
 
-    private static ExchangeEvidence readEvidence(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+    private static PlanAnalysis readEvidence(String sql, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
-        final ExchangeEvidence evidence = new ExchangeEvidence();
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory(); RecordCursor cursor = factory.getCursor(context)) {
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+             BatchMetrics metrics = BatchMetrics.open();
+             RecordCursor cursor = factory.getCursor(context)) {
             while (cursor.hasNext()) {
                 Assert.assertNotNull(cursor.getRecord());
             }
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+            return metrics.metrics();
         } finally {
             context.setQueryEngine(previousEngine);
         }
-        return evidence;
     }
 
     /**

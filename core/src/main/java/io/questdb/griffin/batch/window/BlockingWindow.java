@@ -27,7 +27,6 @@ package io.questdb.griffin.batch.window;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerWrapper;
@@ -135,11 +134,6 @@ final class BlockingWindow implements BatchOperator {
     @Override
     public boolean readsLongBatches() {
         return true;
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        window.readEvidence(sink);
     }
 
     @Override

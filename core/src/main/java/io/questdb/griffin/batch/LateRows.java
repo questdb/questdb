@@ -64,12 +64,6 @@ public interface LateRows {
     void open(SqlExecutionContext context) throws SqlException;
 
     /**
-     * Adds what the late rows measured in the open execution to {@code sink}, see {@link ExchangeEvidence}.
-     */
-    default void readEvidence(ExchangeEvidence sink) {
-    }
-
-    /**
      * Ends the execution, once the drivers released their stages and readers.
      */
     default @Nullable Throwable release(@Nullable Throwable failure) {

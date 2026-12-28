@@ -45,12 +45,12 @@ import org.jetbrains.annotations.TestOnly;
 public final class FunctionExpression extends BoundExpression {
     public static final ObjectFactory<FunctionExpression> FACTORY = FunctionExpression::new;
     private final IntList ownArgumentPositions = new IntList();
-    private final ObjList<BoundExpression> ownArguments;
+    private final ObjList<BoundExpression> ownArguments = new ObjList<>();
     private RequirementFact administrativeFact;
     private int argumentCount;
     // the first argumentCount elements are the arguments, the others those of a conjunction that extends this one
     private IntList argumentPositions = ownArgumentPositions;
-    private ObjList<BoundExpression> arguments;
+    private ObjList<BoundExpression> arguments = ownArguments;
     private boolean isConversion;
     private boolean isOrderIdentity;
     private boolean isPolicyPredicate;
@@ -62,13 +62,6 @@ public final class FunctionExpression extends BoundExpression {
     private @Nullable String unsupportedInterpolationFunction;
 
     public FunctionExpression() {
-        this(new ObjList<>());
-    }
-
-    @TestOnly
-    public FunctionExpression(ObjList<BoundExpression> arguments) {
-        this.ownArguments = arguments;
-        this.arguments = arguments;
     }
 
     public BoundExpression argumentAt(int index) {

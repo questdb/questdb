@@ -27,7 +27,6 @@ package io.questdb.griffin.batch.scan;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.read.FileTask;
@@ -87,18 +86,6 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
         this.chunkReads = new ChunkReads(scan, readWait);
         this.rowGroupSource = new MorselSource(configuration, scan, batchRowCount, chunkReads, isFirst);
         this.source = columnSource;
-    }
-
-    @Override
-    public void addDecodeEvidence(ExchangeEvidence sink) {
-        columnSource.addDecodeEvidence(sink);
-        if (isParquetRead) {
-            rowGroupSource.addDecodeEvidence(sink);
-            chunkReads.addReadEvidence(sink);
-        }
-        if (isDeltaRead && deltaSource != null) {
-            deltaSource.addDecodeEvidence(sink);
-        }
     }
 
     @Override
@@ -205,11 +192,6 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
         return columnSource.getReadBytes()
                 + (isParquetRead ? chunkReads.getReadBytes() : 0)
                 + (isDeltaRead && deltaSource != null ? deltaSource.getReadBytes() : 0);
-    }
-
-    @Override
-    public SymbolTableSource getScanSymbols() {
-        return scan;
     }
 
     @Override

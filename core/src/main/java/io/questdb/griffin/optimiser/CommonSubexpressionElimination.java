@@ -404,18 +404,13 @@ final class CommonSubexpressionElimination implements OptimiserPass {
         // Pass through every input column still needed by the parent, preserving original column IDs
         // and the designated timestamp so downstream TimeOrder / SampleBy stay valid.
         final int tsIndex = input.getTimestampIndex();
-        int newTsIndex = -1;
         for (int i = 0, n = input.getColumnCount(); i < n; i++) {
             final int id = input.getColumnId(i);
             if (neededIds.contains(id) || i == tsIndex || id == extraRequiredColumnId) {
-                if (i == tsIndex) {
-                    newTsIndex = cseOutput.getColumnCount();
-                }
                 cseExprs.add(context.columnAt(input, i, position));
                 cseOutput.addColumnFrom(input, i);
             }
         }
-        cseOutput.setTimestampIndex(newTsIndex);
 
         takenNames.of(cseOutput);
         try {

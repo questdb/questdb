@@ -47,6 +47,7 @@ final class LoneMorselScheduler implements MorselCoordinator {
     boolean isErrorForgettable;
     boolean isPhaseBarred;
     boolean isPhaseSolo;
+    @Nullable PlanAnalysis metrics;
     int next;
     int openPhases;
     @Nullable BatchDriver pendingClaim;
@@ -169,11 +170,6 @@ final class LoneMorselScheduler implements MorselCoordinator {
     }
 
     @Override
-    public int getHeldClaimCount() {
-        return 0;
-    }
-
-    @Override
     public int getPhase() {
         return phase;
     }
@@ -229,9 +225,10 @@ final class LoneMorselScheduler implements MorselCoordinator {
     }
 
     @Override
-    public void reset(SegmentDelivery delivery, SegmentRows rows) {
+    public void reset(SegmentDelivery delivery, SegmentRows rows, @Nullable PlanAnalysis metrics) {
         this.delivery = delivery;
         this.rows = rows;
+        this.metrics = metrics;
         claimedRows = 0;
         phase = openPhases = 0;
         hasInputEnded = isPhaseBarred = isPhaseSolo = false;

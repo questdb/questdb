@@ -338,10 +338,6 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
      * Decodes the whole of {@code frame} for rows {@code sortedRows}, which ascend and are fewer than half the frame's
      * rows: their values among NULLs for the other rows.
      */
-    PageFrameMemory decodeRows(MorselFrame frame, DirectLongList sortedRows) {
-        return decodeRows(frame, sortedRows, false);
-    }
-
     PageFrameMemory decodeRows(MorselFrame frame, DirectLongList sortedRows, boolean allowBorrowedData) {
         final int rowGroupLo = frame.getParquetRowGroupLo();
         final int rowGroupHi = frame.getParquetRowGroupHi();

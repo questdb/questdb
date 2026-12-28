@@ -33,7 +33,6 @@ import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.PartitionFrameDecoder;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
@@ -172,7 +171,7 @@ public interface CairoConfiguration {
         return 16;
     }
 
-    ColumnReadMode getBatchReadMode();
+    ScanReadMode getBatchReadMode();
 
     /**
      * The bytes the window budget of a scan that reads the column files explicitly takes at most, whatever its share of
@@ -184,13 +183,6 @@ public interface CairoConfiguration {
     }
 
     int getBatchReadWorkerCount();
-
-    /**
-     * Multiplier applied to {@link #getInactiveReaderMaxOpenPartitions()} above which a large
-     * forward sequential batch scan switches from {@link ReaderScanProfile#SEQUENTIAL_CACHED} to
-     * {@link ReaderScanProfile#SEQUENTIAL_EVICT}.
-     */
-    int getBatchScanProfileEvictPartitionMultiplier();
 
     int getBinaryEncodingMaxLength();
 
@@ -1646,20 +1638,12 @@ public interface CairoConfiguration {
      */
     boolean isAllPartitionOperationsAllowed();
 
-    boolean isBatchReadDirectIoEnabled();
-
     /**
      * Whether a scan that reads the column files explicitly may read the columns of the filter of its first predicate
      * first, and the other columns of the rows the filter keeps alone, in the windows whose payload the filter is
      * expected to thin out. Disabling it reads every column of every window at once.
      */
     boolean isBatchReadLateMaterializationEnabled();
-
-    /**
-     * Whether large forward sequential batch table scans may automatically engage
-     * {@link ReaderScanProfile} sequential hints on platforms supporting {@code MADV_SEQUENTIAL}.
-     */
-    boolean isBatchScanProfileEnabled();
 
     /**
      * Whether an ADAPTIVE WAL commit drains writeback across its whole segment before taking barriers: starts
@@ -2026,10 +2010,10 @@ public interface CairoConfiguration {
 
     /**
      * Resolves the default {@link ScanReadMode} for a batch plan generation.
-     * Production configurations delegate directly to {@link ScanReadMode#fromConfiguration(CairoConfiguration)}.
+     * Production configurations delegate directly to {@link #getBatchReadMode()}.
      */
     default ScanReadMode resolveBatchReadMode() {
-        return ScanReadMode.fromConfiguration(this);
+        return getBatchReadMode();
     }
 
     /**

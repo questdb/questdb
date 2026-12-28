@@ -26,7 +26,6 @@ package io.questdb.griffin.batch.agg;
 
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
@@ -162,10 +161,6 @@ final class RetainedGroups implements RetainedRows {
         for (int i = 0, n = fetches.size(); i < n; i++) {
             fetches.getQuick(i).open(tracker);
         }
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
     }
 
     @Override

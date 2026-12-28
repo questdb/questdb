@@ -25,7 +25,7 @@
 package io.questdb.griffin.batch.scan;
 
 import io.questdb.griffin.batch.BufferOwner;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.ColumnMapping;
@@ -82,16 +82,10 @@ final class DecodeWindows {
     private boolean isProgressDescending;
     // whether the filter window is sparse, see LateFilterRows#isSparseWindow
     private boolean isSparsePayload;
-    // the windows that decoded the columns of a filter first
-    private volatile long lateWindows;
     private int lo;
     // the windows decoded when the source last measured the bytes of a row of a window
     private long measuredWindows;
-    // the pages the progress decompressed for no window: before the execution opened, and for its tests on dictionaries
-    private long otherDecompressedPages;
-    // the bytes packed rows copied: the filter values of the batches of sparse windows, the VARCHAR values of sparse
-    // packed rows and the values of the candidate columns of the winners of a latest read
-    private volatile long packedCopiedBytes;
+    private @Nullable PlanAnalysis metrics;
     // the payload of a part of the rows a filter window keeps, packed, and its storage, which the batches of the part
     // read: the rows [payloadLo, payloadHi) of the window in the order it emits them
     private int payloadHi;
@@ -106,6 +100,8 @@ final class DecodeWindows {
     private long progressFileSize;
     private long progressMetaAddr;
     private int progressRowGroup = -1;
+    // the decompressed page count last reported to metrics (excluding dictionary tests and prior executions)
+    private long reportedDecompressedPages;
     // the decoded bytes a row of a window takes, which the last decoded window measured
     private long rowBytes;
     // the rows of the next window, which admission may lower
@@ -118,11 +114,9 @@ final class DecodeWindows {
     }
 
     void addCopiedBytes(long bytes) {
-        packedCopiedBytes += bytes;
-    }
-
-    void addDecodeEvidence(ExchangeEvidence sink, long freshStorages, long builtStorages) {
-        sink.addDecode(decodedWindows, lateWindows, decompressedPageCount() - otherDecompressedPages, packedCopiedBytes, freshStorages, builtStorages);
+        if (bytes != 0 && metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES, bytes);
+        }
     }
 
     /**
@@ -197,7 +191,9 @@ final class DecodeWindows {
      * Counts the next window as one that decodes the columns of a filter first.
      */
     void countLate() {
-        lateWindows++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.LATE_WINDOWS, 1);
+        }
     }
 
     /**
@@ -221,6 +217,7 @@ final class DecodeWindows {
         if (decoder.getGeneration() != genBefore) {
             retainPages(storage);
         }
+        reportDecompressedPages();
         decoded(lo, hi);
         return memory;
     }
@@ -238,6 +235,7 @@ final class DecodeWindows {
         if (decoder.getGeneration() != genBefore) {
             retainPages(storage);
         }
+        reportDecompressedPages();
         return memory;
     }
 
@@ -278,6 +276,7 @@ final class DecodeWindows {
             if (decoder.getGeneration() != genBefore) {
                 retainPages(storage);
             }
+            reportDecompressedPages();
             return memory;
         }
         return source.wholeFrameMemory();
@@ -327,8 +326,9 @@ final class DecodeWindows {
             throw th;
         }
         payloadStorage = packed;
+        reportDecompressedPages();
         if (isSparsePayload) {
-            packedCopiedBytes += copiedBytes(payloadMemory);
+            addCopiedBytes(copiedBytes(payloadMemory));
         }
         payloadLo = offset;
         payloadHi = offset + partRows;
@@ -425,16 +425,15 @@ final class DecodeWindows {
         return lo;
     }
 
-    void open(MemoryTracker tracker) {
+    void open(MemoryTracker tracker, @Nullable PlanAnalysis metrics) {
+        this.metrics = metrics;
         rowBytes = 0;
         payloadRowBytes = 0;
         decodedWindows = 0;
-        lateWindows = 0;
         measuredWindows = 0;
-        packedCopiedBytes = 0;
         progressRowGroup = -1;
         isProgressBegun = false;
-        otherDecompressedPages = decompressedPageCount();
+        reportedDecompressedPages = decompressedPageCount();
         packedRows.setMemoryTracker(tracker);
     }
 
@@ -565,11 +564,10 @@ final class DecodeWindows {
      * the progress of the morsel, whose windows find the pages the test read.
      */
     boolean testDictionaries(DictionaryConjuncts conjuncts, int lo, int hi) {
-        final long decompressedPages = decompressedPageCount();
         try {
             return conjuncts.test(getColumnResolver(), source.morselFrame, lo, hi, progress, source.chunks);
         } finally {
-            otherDecompressedPages += decompressedPageCount() - decompressedPages;
+            reportedDecompressedPages = decompressedPageCount();
         }
     }
 
@@ -645,8 +643,9 @@ final class DecodeWindows {
             memory = storage.decoder().decodePacked(source.morselFrame, columns, isInclude, packedRows.getAddress(), count, isSparse, progress, allowBorrowed);
         }
         retainPages(storage);
+        reportDecompressedPages();
         if (isSparse) {
-            packedCopiedBytes += copiedBytes(memory);
+            addCopiedBytes(copiedBytes(memory));
         }
         decoded(lo, hi);
         return memory;
@@ -660,8 +659,22 @@ final class DecodeWindows {
         this.lo = lo;
         this.hi = hi;
         decodedWindows++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.DECODE_WINDOWS, 1);
+        }
         // a limit its admission set applies to this window alone
         rows = nextRows();
+    }
+
+    private void reportDecompressedPages() {
+        if (metrics != null && progress != null) {
+            final long count = progress.getDecompressedPageCount();
+            final long delta = count - reportedDecompressedPages;
+            if (delta > 0) {
+                reportedDecompressedPages = count;
+                metrics.addMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES, delta);
+            }
+        }
     }
 
     /**

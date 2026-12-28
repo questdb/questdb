@@ -41,7 +41,6 @@ public final class FileReadQueue implements QuietCloseable {
     static final int LIST_YIELDING = 2;
     // Remaining batches to send directly to the async pool after a slow (cold-cache) inline probe.
     private final AtomicInteger coldReadBackoff = new AtomicInteger();
-    private final boolean isInline;
     private final FileReadPool pool;
     // the reads and tasks that a worker runs, which the pool counts while it holds them, see FileReadPool
     int inFlight;
@@ -60,19 +59,14 @@ public final class FileReadQueue implements QuietCloseable {
     private FileTask taskTail;
 
     FileReadQueue(FileReadPool pool) {
-        this(pool, false);
-    }
-
-    FileReadQueue(FileReadPool pool, boolean isInline) {
         this.pool = pool;
-        this.isInline = isInline;
     }
 
     /**
      * Takes {@code read} back when no worker has started it, see {@link FileReadPool#cancel(FileRead)}.
      */
     public boolean cancel(FileRead read) {
-        return !isInline && pool.cancel(this, read);
+        return pool.cancel(this, read);
     }
 
     /**
@@ -80,7 +74,7 @@ public final class FileReadQueue implements QuietCloseable {
      * False when the task waits in no queue: a thread runs or ran it.
      */
     public boolean cancel(FileTask task) {
-        return !isInline && pool.cancel(this, task);
+        return pool.cancel(this, task);
     }
 
     /**
@@ -90,13 +84,11 @@ public final class FileReadQueue implements QuietCloseable {
      */
     @Override
     public void close() {
-        if (!isInline) {
-            pool.releaseQueue(this);
-        }
+        pool.releaseQueue(this);
     }
 
     public boolean isAsync() {
-        return !isInline && pool.getWorkerCount() > 0;
+        return pool.getWorkerCount() > 0;
     }
 
     public boolean isTryNonBlocking() {
@@ -121,10 +113,6 @@ public final class FileReadQueue implements QuietCloseable {
      * queues, as {@link FileReadPool#submit(FileRead)} does.
      */
     public void submit(FileRead read) {
-        if (isInline) {
-            pool.executeReadInline(read);
-            return;
-        }
         pool.submit(this, read);
     }
 
@@ -133,18 +121,10 @@ public final class FileReadQueue implements QuietCloseable {
      * or once {@link FileReadPool#close()} has started, runs the task before returning. Allocates nothing either way.
      */
     public void submit(FileTask task) {
-        if (isInline) {
-            pool.executeTaskInline(task);
-            return;
-        }
         pool.submit(this, task);
     }
 
     void submitBatch(FileRead head, FileRead tail, int count) {
-        if (isInline) {
-            pool.executeReadBatchInline(head);
-            return;
-        }
         pool.submitBatch(this, head, tail, count);
     }
 

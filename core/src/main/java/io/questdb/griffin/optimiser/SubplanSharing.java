@@ -373,14 +373,6 @@ final class SubplanSharing implements OptimiserPass {
         return false;
     }
 
-    private static void deriveJoinTimestamps(JoinPlan join) {
-        final ObjList<JoinInput> steps = join.getOrderedInputs();
-        for (int i = 0, n = steps.size(); i < n; i++) {
-            steps.getQuick(i).getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, i + 1));
-        }
-        join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, steps.size()));
-    }
-
     private static boolean hasTemporalJoinStep(JoinPlan join) {
         final ObjList<JoinInput> steps = join.getOrderedInputs();
         for (int i = 1, n = steps.size(); i < n; i++) {
@@ -638,7 +630,6 @@ final class SubplanSharing implements OptimiserPass {
         final JoinPlan join = context.joinOf(remainder == null ? filter.getChild()
                 : planNodes.filters.next().of(filter.getChild(), remainder, filter.getPosition()), filter.getPosition());
         addScalars(join, 1, condition);
-        join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, join.getOrderedInputs().size()));
         return join;
     }
 
@@ -721,25 +712,14 @@ final class SubplanSharing implements OptimiserPass {
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
             final LogicalPlan input = plan.inputAt(i);
             final int inputColumnCount = input.getOutput().getColumnCount();
-            final int inputTimestampIndex = input.getOutput().getTimestampIndex();
             final LogicalPlan rewritten = rewrite(input, isInputSelected);
             if (rewritten != input) {
                 plan.replaceInput(i, rewritten);
             }
-            isInputChanged |= rewritten != input || rewritten.getOutput().getColumnCount() != inputColumnCount
-                    || rewritten.getOutput().getTimestampIndex() != inputTimestampIndex;
+            isInputChanged |= rewritten != input || rewritten.getOutput().getColumnCount() != inputColumnCount;
         }
-        if (isInputChanged) {
-            if (plan instanceof ForwardingPlan forwarding) {
-                forwarding.deriveOutput();
-            } else if (plan instanceof ProjectPlan project && !project.hasTimestampDeclaration()
-                    && project.getChild().getOutput().getTimestampIndex() < 0) {
-                project.getOutput().setTimestampIndex(-1);
-            } else if (plan instanceof WindowPlan window) {
-                window.getOutput().setTimestampColumnId(window.getChild().getOutput().getTimestampColumnId());
-            } else if (plan instanceof JoinPlan join) {
-                deriveJoinTimestamps(join);
-            }
+        if (isInputChanged && plan instanceof ForwardingPlan forwarding) {
+            forwarding.deriveOutput();
         }
         LogicalPlan rewritten = plan;
         if (plan instanceof FilterPlan filter && filter.getLimitCount() == null) {

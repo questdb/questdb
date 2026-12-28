@@ -27,7 +27,6 @@ package io.questdb.griffin.batch.scan;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.DriverSource;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.RowRetention;
 import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.griffin.batch.join.RuntimeFilter;
@@ -151,11 +150,6 @@ public final class ScanInput implements SegmentInput {
     }
 
     @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        scan.readEvidence(sink);
-    }
-
-    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         try {
             scan.release();
@@ -178,11 +172,6 @@ public final class ScanInput implements SegmentInput {
     @Override
     public long rowBound() {
         return scan.rowBound();
-    }
-
-    @Override
-    public void setDriverCount(int driverCount) {
-        scan.setDriverCount(Math.max(1, driverCount));
     }
 
     @Override

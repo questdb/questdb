@@ -149,21 +149,6 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
     BatchView next();
 
     /**
-     * Takes another already published batch of the current morsel, or returns null. A miss leaves the current
-     * view valid. This call neither waits nor starts another morsel or branch, and leaves pending source errors
-     * for the next ordinary read. A successful take ends the previous view's lifetime as {@link #next()} would.
-     */
-    default @Nullable BatchView nextBuffered() {
-        return null;
-    }
-
-    /**
-     * Adds what the source keeps in the open execution to {@code sink}, see {@link ExchangeEvidence}.
-     */
-    default void readEvidence(ExchangeEvidence sink) {
-    }
-
-    /**
      * Whether each column the source delivers that is a native page of a table stays mapped until the source is
      * released, so a consumer can keep a reference to it instead of a copy.
      */

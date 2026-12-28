@@ -80,6 +80,18 @@ public final class BatchRuntime {
     }
 
     /**
+     * Whether parallel execution can currently run multiple drivers for {@code context} capped at {@code maxDrivers}.
+     */
+    public static boolean hasActiveWorkers(SqlExecutionContext context, int maxDrivers) {
+        if (maxDrivers <= 1) {
+            return false;
+        }
+        final var dispatcher = context.getCairoEngine().getMessageBus().getQueryParallelFiberDispatcher();
+        return dispatcher != null && dispatcher.hasWorkers() && !dispatcher.isQuiescing()
+                && dispatcher.getDriverLimit() > 0 && executionDriverCount(context, maxDrivers) > 1;
+    }
+
+    /**
      * Whether {@code type} is an integer column type ({@code BYTE}, {@code SHORT}, {@code INT}, or {@code LONG}).
      */
     public static boolean isIntegral(int type) {

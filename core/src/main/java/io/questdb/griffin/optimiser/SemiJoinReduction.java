@@ -419,7 +419,6 @@ final class SemiJoinReduction implements OptimiserPass {
             inputJoin.setRuntimeFilterHint(join.getRuntimeFilterHint());
             grouping.replaceInput(0, inputJoin);
             restrict(inputJoin, 1, keyColumnId, source, sourceColumnId, step.getPosition());
-            inputJoin.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(inputJoin, 2));
         }
     }
 

@@ -30,13 +30,14 @@ import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.EmittedBatches;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -81,7 +82,8 @@ final class LateRead implements BatchOperator {
         }
         // a value takes its bytes in the output and in the storage that the scan reads it into
         final long rowBytes = columns.getRowBytes();
-        emission.open(open.getExecutionContext().getMemoryTracker(), rowBytes >= 0 ? 2 * rowBytes : -1, fetch);
+        final SqlExecutionContext executionContext = open.getExecutionContext();
+        emission.open(executionContext.getMemoryTracker(), rowBytes >= 0 ? 2 * rowBytes : -1, fetch, PlanAnalysis.metricsOf(executionContext));
     }
 
     @Override
@@ -145,11 +147,6 @@ final class LateRead implements BatchOperator {
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return input.newSymbolTable(columnIndex);
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        sink.addEmittedBatch(emission.getPeakBytes());
     }
 
     @Override

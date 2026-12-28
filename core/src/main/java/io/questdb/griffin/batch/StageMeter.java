@@ -74,10 +74,6 @@ final class StageMeter {
         }
     }
 
-    void addRows(int stage, long count) {
-        rows[stage + 1] += count;
-    }
-
     void addRowsTo(PlanAnalysis analysis) {
         for (int i = 0; i < rows.length; i++) {
             analysis.addRows(rowSteps[i], rows[i]);

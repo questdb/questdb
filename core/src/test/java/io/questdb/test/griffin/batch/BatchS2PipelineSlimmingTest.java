@@ -53,7 +53,8 @@ import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnBuffer;
 import io.questdb.griffin.batch.DriverSegment;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.scan.MorselSource;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberRuntime;
@@ -117,8 +118,8 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = select(sql)) {
                     final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
                     final StringSink actual = new StringSink();
-                    final ExchangeEvidence ev = new ExchangeEvidence();
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final PlanAnalysis ev;
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         int checkedSegments = 0;
                         DriverSegment seg;
                         while ((seg = batchFactory.getOpenedExecutionForTesting().getSegmentForTesting(checkedSegments)) != null) {
@@ -130,11 +131,11 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                         }
                         Assert.assertTrue(sql + " expected at least one DriverSegment", checkedSegments > 0);
                         CursorPrinter.println(cursor, factory.getMetadata(), actual);
-                        batchFactory.readExchangeEvidence(ev);
+                        ev = metrics.metrics();
                     }
                     TestUtils.assertEquals(sql, expected, actual);
-                    Assert.assertEquals(sql + " freshColumns", 0, ev.getFreshColumns());
-                    Assert.assertEquals(sql + " freshMappings", 0, ev.getFreshMappings());
+                    Assert.assertEquals(sql + " freshColumns", 0, ev.getMetric(Metric.FRESH_COLUMNS));
+                    Assert.assertEquals(sql + " freshMappings", 0, ev.getMetric(Metric.FRESH_MAPPINGS));
                 } finally {
                     sqlExecutionContext.setQueryEngine(previous);
                 }
@@ -390,9 +391,9 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(natSql)) {
                 final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
                 final StringSink actual = new StringSink();
-                final ExchangeEvidence ev = new ExchangeEvidence();
+                final PlanAnalysis ev;
                 final DriverSegment closedSeg;
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final DriverSegment seg = batchFactory.getOpenedExecutionForTesting().getSegmentForTesting(0);
                     closedSeg = seg;
                     final BatchDriver driver0 = seg.getDriverForTesting(0);
@@ -404,12 +405,12 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                     } finally {
                         Misc.freeIfCloseable(clonedSym);
                     }
-                    batchFactory.readExchangeEvidence(ev);
+                    ev = metrics.metrics();
                 }
                 Assert.assertNull("closed segment must return null SymbolTable", closedSeg.getSymbolTable(1));
                 TestUtils.assertEquals(natSql, expectedNat, actual);
-                Assert.assertEquals("builtStorages must be 0 on native mmap", 0, ev.getBuiltStorages());
-                Assert.assertEquals("freshStorages must be 0 on native mmap", 0, ev.getFreshStorages());
+                Assert.assertEquals("builtStorages must be 0 on native mmap", 0, ev.getMetric(Metric.BUILT_STORAGES));
+                Assert.assertEquals("freshStorages must be 0 on native mmap", 0, ev.getMetric(Metric.FRESH_STORAGES));
             } finally {
                 sqlExecutionContext.setQueryEngine(previous);
             }
@@ -436,7 +437,7 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(mixedSql)) {
                 final BatchRecordCursorFactory batchFactory = (BatchRecordCursorFactory) factory.getBaseFactory();
                 final StringSink actual = new StringSink();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                try (BatchMetrics midEv = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final DriverSegment seg = batchFactory.getOpenedExecutionForTesting().getSegmentForTesting(0);
                     final BatchDriver driver0 = seg.getDriverForTesting(0);
                     CursorPrinter.println(factory.getMetadata(), actual);
@@ -450,10 +451,8 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                             "native morsels before Parquet partition 2024-01-05 must keep FrameStorages closed",
                             BatchTestHooks.isStoragesOpen(driver0)
                     );
-                    final ExchangeEvidence midEv = new ExchangeEvidence();
-                    batchFactory.readExchangeEvidence(midEv);
-                    Assert.assertEquals("builtStorages must stay 0 before Parquet partition", 0, midEv.getBuiltStorages());
-                    Assert.assertEquals("freshStorages must stay 0 before Parquet partition", 0, midEv.getFreshStorages());
+                    Assert.assertEquals("builtStorages must stay 0 before Parquet partition", 0, midEv.get(Metric.BUILT_STORAGES));
+                    Assert.assertEquals("freshStorages must stay 0 before Parquet partition", 0, midEv.get(Metric.FRESH_STORAGES));
 
                     while (cursor.hasNext()) {
                         CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), actual);

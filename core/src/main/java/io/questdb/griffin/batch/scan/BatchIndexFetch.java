@@ -32,8 +32,8 @@ import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.EmittedBatches;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -86,7 +86,7 @@ final class BatchIndexFetch implements BatchOperator {
             rows.open(context);
             pendingIds.setMemoryTracker(context.getMemoryTracker());
             pendingIds.reopen();
-            emission.open(context.getMemoryTracker(), BatchCopier.forExecution(scan.getMetadata()).fixedRowBytes(), fetch);
+            emission.open(context.getMemoryTracker(), BatchCopier.forExecution(scan.getMetadata()).fixedRowBytes(), fetch, PlanAnalysis.metricsOf(context));
         }
     }
 
@@ -167,12 +167,6 @@ final class BatchIndexFetch implements BatchOperator {
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return symbols.newSymbolTable(columnIndex);
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        rows.readEvidence(sink);
-        sink.addEmittedBatch(emission.getPeakBytes());
     }
 
     @Override

@@ -35,10 +35,10 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.NativeBatch;
 import io.questdb.griffin.batch.NativeOutputs;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.expr.NativeExpressionState;
 import io.questdb.griffin.batch.expr.NativeSymbolTable;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
@@ -73,8 +73,10 @@ final class BatchFusedHorizonAggregate implements BatchOperator {
     private SymbolTableSource input;
     private boolean isBegun;
     private boolean isMorselBegun;
+    private @Nullable PlanAnalysis metrics;
     private int morselCount;
     private int morselOrdinal;
+    private long reportedRowsRead;
     private long scratchShare;
     private long sides;
     private long statePtrs;
@@ -109,6 +111,8 @@ final class BatchFusedHorizonAggregate implements BatchOperator {
         final MemoryTracker tracker = executionContext.getMemoryTracker();
         this.input = input;
         this.circuitBreaker = executionContext.getCircuitBreaker();
+        this.metrics = PlanAnalysis.metricsOf(executionContext);
+        this.reportedRowsRead = 0;
         this.scratchShare = tracker != null && tracker.hasLimit()
                 ? Math.max(tracker.getBudget().getBatchShare() / SCRATCH_PART, 1)
                 : 0;
@@ -171,6 +175,7 @@ final class BatchFusedHorizonAggregate implements BatchOperator {
             }
             return step(batch, output);
         } finally {
+            reportRowsRead();
             exitStep(entered);
         }
     }
@@ -223,20 +228,10 @@ final class BatchFusedHorizonAggregate implements BatchOperator {
     }
 
     @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        long decodes = 0;
-        for (int i = 0, n = readers.size(); i < n; i++) {
-            final FrameReader reader = readers.getQuick(i);
-            if (reader != null) {
-                decodes += reader.getDecodeCount();
-                reader.readEvidence(sink);
-            }
-        }
-        sink.addSearch(decodes, driver != 0 ? NativeTimeJoins.horizonAggRowsRead(driver) : 0);
-    }
-
-    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
+        reportRowsRead();
+        metrics = null;
+        reportedRowsRead = 0;
         driver = 0;
         isBegun = false;
         isMorselBegun = false;
@@ -266,6 +261,16 @@ final class BatchFusedHorizonAggregate implements BatchOperator {
             final FrameReader reader = readers.getQuick(i);
             if (reader != null) {
                 reader.exitStep();
+            }
+        }
+    }
+
+    private void reportRowsRead() {
+        if (metrics != null && driver != 0) {
+            final long read = NativeTimeJoins.horizonAggRowsRead(driver);
+            if (read > reportedRowsRead) {
+                metrics.addMetric(PlanAnalysis.Metric.SEARCHED_ROWS, read - reportedRowsRead);
+                reportedRowsRead = read;
             }
         }
     }

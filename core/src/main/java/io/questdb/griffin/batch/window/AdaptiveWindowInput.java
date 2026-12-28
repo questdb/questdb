@@ -24,31 +24,29 @@
 
 package io.questdb.griffin.batch.window;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
+import io.questdb.griffin.QueryPendingException;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.BufferPool;
-import io.questdb.griffin.batch.DriverPipeline;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.DriverSource;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.EitherInput;
+import io.questdb.griffin.batch.PipelineSource;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.griffin.batch.SegmentPreparation;
 import io.questdb.griffin.batch.SegmentRows;
-import io.questdb.griffin.batch.join.RuntimeFilter;
-import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.kernel.NativeWindow;
 import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.griffin.batch.scan.TableScan;
-import io.questdb.cairo.CairoException;
-import io.questdb.cairo.TableReader;
-import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.griffin.QueryPendingException;
-import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.kernel.NativeWindow;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -61,33 +59,29 @@ import org.jetbrains.annotations.Nullable;
  * <ul>
  *     <li>Streamed mode ({@link WindowStream}): zero materialization overhead for small tables, single-worker runs,
  *         unbounded sources, or tight {@link MemoryTracker} budgets;</li>
- *     <li>Parallel stored mode ({@link StoredWindow}): 3-stage all-core parallel window evaluation once input size
+ *     <li>Parallel stored mode ({@link WindowInput}): 3-stage all-core parallel window evaluation once input size
  *         exceeds the crossover threshold with safe memory headroom.</li>
  * </ul>
  */
-final class AdaptiveWindowInput implements SegmentInput {
+final class AdaptiveWindowInput extends EitherInput {
     /**
      * Crossover threshold for heavy unpartitioned window calls (sliding ROWS/RANGE, IGNORE NULLS,
      * stats/EMA/DECIMAL): 4 * PART_ROW_COUNT (262,144 rows).
      */
     static final long PARALLEL_THRESHOLD = 4L * NativeWindow.PART_ROW_COUNT;
 
+    private final BatchOpen.Step chooseAndOpenStep = this::chooseAndOpen;
     private final DriverSegment segment;
     private final WindowStep step;
-    private final StoredWindow stored;
+    private final WindowInput storedInput;
     private final StreamedWindow streamed;
-    private final ObjList<WindowStream> streams;
+    private final StreamedBranch streamedInput;
     private final SegmentRows upstreamRows;
-    private final BatchOpen.Step chooseAndOpenStep = this::chooseAndOpen;
-    private final BatchOpen.Step openStoredStep = this::openStored;
-    private final UpstreamHost upstreamHost = new UpstreamHost();
-    private @Nullable PlanAnalysis analysis;
     private int activeDrivers;
+    private @Nullable PlanAnalysis analysis;
     private boolean isSegmentOpen;
     private boolean isStored;
     private boolean isUpstreamOpen;
-    private int nextPart;
-    private int partCount;
 
     AdaptiveWindowInput(
             DriverSegment segment,
@@ -97,12 +91,24 @@ final class AdaptiveWindowInput implements SegmentInput {
             StreamedWindow streamed,
             ObjList<WindowStream> streams
     ) {
+        this(segment, upstreamRows, step, new WindowInput(segment, step, stored), new StreamedBranch(segment, upstreamRows, step, streamed, streams), streamed);
+    }
+
+    private AdaptiveWindowInput(
+            DriverSegment segment,
+            SegmentRows upstreamRows,
+            WindowStep step,
+            WindowInput storedInput,
+            StreamedBranch streamedInput,
+            StreamedWindow streamed
+    ) {
+        super(storedInput, streamedInput);
         this.segment = segment;
         this.upstreamRows = upstreamRows;
         this.step = step;
-        this.stored = stored;
+        this.storedInput = storedInput;
+        this.streamedInput = streamedInput;
         this.streamed = streamed;
-        this.streams = streams;
     }
 
     @Override
@@ -111,151 +117,26 @@ final class AdaptiveWindowInput implements SegmentInput {
         isSegmentOpen = false;
         isUpstreamOpen = true;
         activeDrivers = segment.getDriverCount();
-        nextPart = 0;
-        partCount = 0;
         analysis = PlanAnalysis.of(open.getExecutionContext());
         upstreamRows.beginOpen(open);
         open.then(chooseAndOpenStep);
     }
 
     @Override
-    public long calculateSize() {
-        return isStored ? segment.calculateSize() : upstreamRows.calculateSize(false);
-    }
-
-    @Override
-    public boolean canOverlap() {
-        return isStored || upstreamRows.getSpec().getScheduler().canOverlap();
-    }
-
-    @Override
-    public void collectUnbuiltProducedFilters(io.questdb.std.ObjList<RuntimeFilter> out) {
-        upstreamRows.collectUnbuiltProducedFilters(out);
-    }
-
-    @Override
-    public boolean hasUnreadyRuntimeFilter(io.questdb.std.ObjList<RuntimeFilter> candidates) {
-        return upstreamRows.hasUnreadyRuntimeFilter(candidates);
+    public SegmentInput chosen() {
+        return isStored ? storedInput : streamedInput;
     }
 
     @Override
     public void close() {
-        Throwable failure = Misc.freeObjListBestEffort(null, streams);
-        failure = Misc.freeBestEffort(failure, streamed);
-        failure = Misc.freeBestEffort(failure, segment);
-        failure = Misc.freeBestEffort(failure, stored);
-        CairoException.rethrowCleanupFailure(failure);
-    }
-
-    @Override
-    public void finishRead() {
-        if (isStored) {
-            stored.freeRows();
-        } else {
-            upstreamRows.finishRead();
-        }
-    }
-
-    @Override
-    public int getBusyDriverCount() {
-        return isStored ? segment.getBusyDriverCount() : upstreamRows.getBusyDriverCount();
-    }
-
-    @Override
-    public int getPhaseCount() {
-        return Math.max(1, upstreamRows.getPhaseCount());
-    }
-
-    @Override
-    public boolean hasSmallSecondInputs() {
-        return isStored || upstreamRows.hasSmallSecondInputs();
+        Throwable failure = release(null);
+        failure = Misc.freeBestEffort(failure, streamedInput);
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, storedInput));
     }
 
     @Override
     public boolean isScanned() {
         return upstreamRows.getInput().isScanned();
-    }
-
-    @Override
-    public boolean isSelfContained() {
-        return segment.isSelfContained();
-    }
-
-    @Override
-    public boolean isSolo(int phase) {
-        return !isStored && phase < upstreamRows.getPhaseCount() && upstreamRows.isSolo(phase);
-    }
-
-    @Override
-    public boolean needsPreparation(int phase) {
-        return phase == 0 || (!isStored && phase < upstreamRows.getPhaseCount() && upstreamRows.needsPreparation(phase));
-    }
-
-    @Override
-    public DriverSource newDriverSource(int driver) {
-        return new Reader(driver);
-    }
-
-    @Override
-    public int morselCount(int morselRowLimit) {
-        return isStored ? SegmentInput.super.morselCount(morselRowLimit) : upstreamRows.morselCount();
-    }
-
-    @Override
-    public int morselRowLimit(int phase) {
-        return isStored || phase >= upstreamRows.getPhaseCount() ? Integer.MAX_VALUE : upstreamRows.morselRowLimit(phase);
-    }
-
-    @Override
-    public int nextPhase(int phase) {
-        if (isStored) {
-            return getPhaseCount();
-        }
-        return phase < upstreamRows.getPhaseCount() ? upstreamRows.nextPhase(phase) : getPhaseCount();
-    }
-
-    @Override
-    public long ownedRowBytes() {
-        return upstreamRows.ownedRowBytes();
-    }
-
-    @Override
-    public int prepare(int phase, SegmentPreparation.Host host) {
-        if (isStored) {
-            if (phase > 0) {
-                return getPhaseCount();
-            }
-            final BatchView batch = segment.next();
-            assert batch == null : "a window kept its rows and put some out";
-            partCount = Math.toIntExact(stored.getPartCount());
-            if (partCount <= 1) {
-                host.useOwner();
-            }
-            return phase;
-        }
-        if (phase >= upstreamRows.getPhaseCount()) {
-            return getPhaseCount();
-        }
-        if (!upstreamRows.needsPreparation(phase)) {
-            return phase;
-        }
-        final int next = upstreamHost.prepare(phase, host);
-        return next < upstreamRows.getPhaseCount() ? next : getPhaseCount();
-    }
-
-    @Override
-    public long preDynamicFilterReportedSize() {
-        return isStored ? segment.preDynamicFilterReportedSize() : upstreamRows.preDynamicFilterReportedSize();
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        if (isStored) {
-            stored.readEvidence(sink);
-            // segment opened with the execution, which reads its evidence directly
-        } else {
-            upstreamRows.readEvidence(sink);
-        }
     }
 
     @Override
@@ -271,30 +152,13 @@ final class AdaptiveWindowInput implements SegmentInput {
         if (isSegmentOpen) {
             isSegmentOpen = false;
             isUpstreamOpen = false;
-            return stored.release(segment.release(failure));
+            return storedInput.release(failure);
         }
         if (isUpstreamOpen) {
             isUpstreamOpen = false;
-            return upstreamRows.release(upstreamRows.releasePreparations(failure));
+            return streamedInput.release(failure);
         }
         return failure;
-    }
-
-    @Override
-    public long reportedSize() {
-        return isStored ? segment.reportedSize() : upstreamRows.reportedSize();
-    }
-
-    @Override
-    public long rowBound() {
-        return isStored ? segment.rowBound() : upstreamRows.rowBound();
-    }
-
-    @Override
-    public void seedFirstObservations() {
-        if (!isStored) {
-            upstreamRows.seedFirstObservations();
-        }
     }
 
     @Override
@@ -306,43 +170,12 @@ final class AdaptiveWindowInput implements SegmentInput {
         }
     }
 
-    @Override
-    public int sizeMorsels(int morselRows, int driverCount) {
-        return isStored ? NativeWindow.PART_ROW_COUNT : upstreamRows.sizeMorsels(morselRows, driverCount);
-    }
-
-    @Override
-    public void stop() {
-        if (isStored) {
-            segment.stop();
-        } else {
-            upstreamRows.stop();
-        }
-    }
-
-    @Override
-    public boolean waitsForEarlierPhases(int phase) {
-        return !isStored && phase < upstreamRows.getPhaseCount() && upstreamRows.waitsForEarlierPhases(phase);
-    }
-
-    @Override
-    public long workBound() {
-        return isStored ? segment.rowBound() : upstreamRows.workBound();
-    }
-
     private void chooseAndOpen(BatchOpen open) throws SqlException {
-        final SqlExecutionContext ctx = open.getExecutionContext();
-        isStored = shouldUseStored(ctx);
+        isStored = shouldUseStored(open.getExecutionContext());
         if (isStored) {
             isSegmentOpen = true;
-            segment.beginOpenWithOpenRows(open);
-            open.then(openStoredStep);
+            storedInput.beginOpenWithOpenRows(open);
         }
-    }
-
-    private void openStored(BatchOpen opened) throws SqlException {
-        stored.open(opened.getExecutionContext(), segment.rowBound());
-        segment.deliverLocally(stored);
     }
 
     private boolean shouldUseStored(SqlExecutionContext ctx) {
@@ -389,8 +222,248 @@ final class AdaptiveWindowInput implements SegmentInput {
         return true;
     }
 
-    private final class UpstreamHost implements SegmentPreparation.Host {
+    private static final class StreamedBranch extends EitherInput.Rows {
+        private final DriverSegment segment;
+        private final WindowStep step;
+        private final StreamedWindow streamed;
+        private final ObjList<WindowStream> streams;
+        private final UpstreamHost upstreamHost;
+
+        private StreamedBranch(
+                DriverSegment segment,
+                SegmentRows upstreamRows,
+                WindowStep step,
+                StreamedWindow streamed,
+                ObjList<WindowStream> streams
+        ) {
+            super(upstreamRows);
+            this.segment = segment;
+            this.step = step;
+            this.streamed = streamed;
+            this.streams = streams;
+            this.upstreamHost = new UpstreamHost(upstreamRows);
+        }
+
+        @Override
+        public boolean applyRuntimeFilters() {
+            return true;
+        }
+
+        @Override
+        public boolean canOpenDriversLate() {
+            return true;
+        }
+
+        @Override
+        public void close() {
+            Throwable failure = Misc.freeObjListBestEffort(null, streams);
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, streamed));
+        }
+
+        @Override
+        public boolean hasRuntimeFilters() {
+            return false;
+        }
+
+        @Override
+        public DriverSource newDriverSource(int driver) {
+            return new StreamedReader(driver);
+        }
+
+        @Override
+        public int prepare(int phase, SegmentPreparation.Host host) {
+            return upstreamHost.prepare(phase, host);
+        }
+
+        private final class StreamedReader extends PipelineSource {
+            private final AsyncQueryErrorState deferredError = new AsyncQueryErrorState();
+            private final BatchOpen.Step openStreamStep = this::openStream;
+            private final BatchView output;
+            private final BufferPool pool = new BufferPool();
+            private final WindowStream stream;
+            private boolean hasDeferredError;
+            private boolean isEndingMorsel;
+            private boolean isMorselDone;
+            private @Nullable AsyncQueryErrorState pendingError;
+            private @Nullable BatchView pendingInput;
+
+            private StreamedReader(int driver) {
+                this.pipeline = segment.getDriver(driver).getPipeline();
+                this.stream = streams.getQuick(driver);
+                this.output = new BatchView(step.getMetadata().getColumnCount(), BatchRuntime.BATCH_ROW_COUNT, pool);
+            }
+
+            @Override
+            public void beginOpen(BatchOpen open) throws SqlException {
+                super.beginOpen(open);
+                final SqlExecutionContext ctx = open.getExecutionContext();
+                resetMorselState();
+                pool.open(ctx);
+                output.open(ctx.getMemoryTracker());
+                pipeline.serveNormalBatches();
+                pipeline.beginOpen(open);
+                open.then(openStreamStep);
+            }
+
+            @Override
+            public boolean canClaimAtOnce(int phase) {
+                return pipeline.canClaimAtOnce(phase);
+            }
+
+            @Override
+            public boolean claimNext(int phase, int maxRows) {
+                return pipeline.claim(phase, maxRows);
+            }
+
+            @Override
+            public void close() {
+                // `segment` owns `pipeline` and `StreamedBranch` owns `stream`.
+                CairoException.rethrowCleanupFailure(pool.release(Misc.freeBestEffort(null, output)));
+            }
+
+            @Override
+            public SymbolTable getSymbolTable(int columnIndex) {
+                return stream.getSymbolTable(columnIndex);
+            }
+
+            @Override
+            public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+                resetMorselState();
+                return pipeline.leaveMorsel(stream.leaveMorsel(failure));
+            }
+
+            @Override
+            public SymbolTable newSymbolTable(int columnIndex) {
+                return stream.newSymbolTable(columnIndex);
+            }
+
+            @Override
+            public @Nullable BatchView next() {
+                if (isMorselDone) {
+                    return null;
+                }
+                if (pendingInput == null && pendingError == null && !hasDeferredError && !isEndingMorsel) {
+                    BatchView in = null;
+                    try {
+                        in = pipeline.next(demand, enoughRows);
+                    } catch (QueryPendingException pending) {
+                        throw pending;
+                    } catch (RuntimeException e) {
+                        if (!BatchOperator.isRowError(e) || DriverSegment.isDefect(e)) {
+                            throw e;
+                        }
+                        deferredError.clear();
+                        deferredError.setError(e);
+                        hasDeferredError = true;
+                    }
+                    if (!hasDeferredError) {
+                        if (in == null) {
+                            isEndingMorsel = true;
+                        } else if (in.getRowError() != null) {
+                            pendingError = in.getRowError();
+                        } else if (in.getRowCount() == 0) {
+                            output.setRowCount(0);
+                            output.setRowError(null);
+                            return output;
+                        } else {
+                            pendingInput = in;
+                        }
+                    }
+                }
+                output.setRowCount(0);
+                output.setRowError(null);
+                if (pendingInput != null) {
+                    final BatchOperator.Progress progress = stream.execute(pendingInput, output);
+                    if (progress != BatchOperator.Progress.HAVE_MORE_OUTPUT) {
+                        pendingInput = null;
+                    }
+                    return output;
+                }
+                if (pendingError != null || hasDeferredError) {
+                    final BatchOperator.Progress progress = stream.drainBeforeError(output);
+                    if (progress == BatchOperator.Progress.HAVE_MORE_OUTPUT || output.getRowCount() > 0) {
+                        return output;
+                    }
+                    isMorselDone = true;
+                    if (pendingError != null) {
+                        output.setRowError(pendingError);
+                        pendingError = null;
+                        return output;
+                    }
+                    hasDeferredError = false;
+                    try {
+                        deferredError.throwError();
+                    } finally {
+                        deferredError.clear();
+                    }
+                }
+                final BatchOperator.Progress progress = stream.endMorsel(output);
+                if (progress != BatchOperator.Progress.HAVE_MORE_OUTPUT) {
+                    isMorselDone = true;
+                    if (output.getRowCount() == 0) {
+                        return null;
+                    }
+                }
+                return output;
+            }
+
+            @Override
+            public void openMorsel(int ordinal) {
+                pipeline.openMorsel(ordinal);
+                stream.openMorsel(ordinal);
+                resetMorselState();
+            }
+
+            @Override
+            public @Nullable Throwable release(@Nullable Throwable failure) {
+                resetMorselState();
+                failure = stream.release(failure);
+                failure = pipeline.release(failure);
+                return pool.release(output.release(failure));
+            }
+
+            @Override
+            public void rewindFilter() {
+                pipeline.getSource().rewindFilter();
+            }
+
+            @Override
+            public void serveLongBatches() {
+                // WindowStream bounds input batch sizes and never switches the upstream pipeline to long batches.
+            }
+
+            @Override
+            public void serveNormalBatches() {
+                // Upstream pipeline stays on normal batches for WindowStream, see beginOpen().
+            }
+
+            @Override
+            public void setBatchRows(int rows) {
+                pipeline.getSource().setBatchRows(rows);
+            }
+
+            private void openStream(BatchOpen open) throws SqlException {
+                stream.beginOpen(pipeline, rows.reportedSize(), open);
+            }
+
+            private void resetMorselState() {
+                pendingInput = null;
+                pendingError = null;
+                hasDeferredError = false;
+                deferredError.clear();
+                isEndingMorsel = false;
+                isMorselDone = false;
+            }
+        }
+    }
+
+    private static final class UpstreamHost implements SegmentPreparation.Host {
+        private final SegmentRows upstreamRows;
         private @Nullable SegmentPreparation.Host delegate;
+
+        private UpstreamHost(SegmentRows upstreamRows) {
+            this.upstreamRows = upstreamRows;
+        }
 
         @Override
         public boolean canPrepareAhead() {
@@ -414,15 +487,6 @@ final class AdaptiveWindowInput implements SegmentInput {
             return upstreamRows.getInput().getScan();
         }
 
-        int prepare(int phase, SegmentPreparation.Host host) {
-            delegate = host;
-            try {
-                return upstreamRows.prepare(phase, this);
-            } finally {
-                delegate = null;
-            }
-        }
-
         @Override
         public void useOneDriver() {
             assert delegate != null;
@@ -434,364 +498,14 @@ final class AdaptiveWindowInput implements SegmentInput {
             assert delegate != null;
             delegate.useOwner();
         }
-    }
 
-    /**
-     * Per-driver source switching cleanly between {@link StoredWindow.Reader} (when {@code isStored == true})
-     * and {@link DriverPipeline} + {@link WindowStream} (when {@code isStored == false}).
-     */
-    private final class Reader implements DriverSource {
-        private final BufferPool pool = new BufferPool();
-        private final BatchView output = new BatchView(step.getMetadata().getColumnCount(), BatchRuntime.BATCH_ROW_COUNT, pool);
-        private final WindowSymbols storedSymbols = new WindowSymbols(step);
-        private final StoredWindow.Reader storedRows = stored.newReader(storedSymbols);
-        private final WindowStream stream;
-        private final DriverPipeline upstreamPipeline;
-        private final AsyncQueryErrorState deferredError = new AsyncQueryErrorState();
-        private final BatchOpen.Step openStreamStep = this::openStream;
-        private long demand = Long.MAX_VALUE;
-        private long enoughRows = Long.MAX_VALUE;
-        private boolean hasDeferredError;
-        private boolean hasStoredRows;
-        private boolean isEndingMorsel;
-        private boolean isMorselDone;
-        private boolean isOpenedStored;
-        private boolean isOpenedStreamed;
-        private int part;
-        private @Nullable AsyncQueryErrorState pendingError;
-        private @Nullable BatchView pendingInput;
-
-        private Reader(int driver) {
-            this.upstreamPipeline = segment.getDriver(driver).getPipeline();
-            this.stream = streams.getQuick(driver);
-        }
-
-        @Override
-        public void addDecodeEvidence(ExchangeEvidence sink) {
-            if (!isStored) {
-                upstreamPipeline.getSource().addDecodeEvidence(sink);
+        private int prepare(int phase, SegmentPreparation.Host host) {
+            delegate = host;
+            try {
+                return upstreamRows.prepare(phase, this);
+            } finally {
+                delegate = null;
             }
-        }
-
-        @Override
-        public long aheadWindowBytes() {
-            return isStored ? 0 : upstreamPipeline.getSource().aheadWindowBytes();
-        }
-
-        @Override
-        public void beginOpen(BatchOpen open) throws SqlException {
-            final SqlExecutionContext ctx = open.getExecutionContext();
-            demand = Long.MAX_VALUE;
-            enoughRows = Long.MAX_VALUE;
-            hasDeferredError = false;
-            deferredError.clear();
-            hasStoredRows = false;
-            isEndingMorsel = false;
-            isMorselDone = false;
-            pendingError = null;
-            pendingInput = null;
-            pool.open(ctx);
-            output.open(ctx.getMemoryTracker());
-            if (isStored) {
-                isOpenedStored = true;
-                isOpenedStreamed = false;
-                storedSymbols.open(segment);
-            } else {
-                isOpenedStored = false;
-                isOpenedStreamed = true;
-                upstreamPipeline.serveNormalBatches();
-                upstreamPipeline.beginOpen(open);
-                open.then(openStreamStep);
-            }
-        }
-
-        private void openStream(BatchOpen open) throws SqlException {
-            stream.beginOpen(upstreamPipeline, upstreamRows.reportedSize(), open);
-        }
-
-        @Override
-        public boolean canClaimAtOnce(int phase) {
-            return !isStored && phase < upstreamRows.getPhaseCount() && upstreamPipeline.canClaimAtOnce(phase);
-        }
-
-        @Override
-        public int claimedRows() {
-            return isStored ? 0 : upstreamPipeline.claimedRows();
-        }
-
-        @Override
-        public boolean claimNext(int phase, int maxRows) {
-            if (isStored) {
-                if (phase > 0 || nextPart == partCount) {
-                    return false;
-                }
-                part = nextPart++;
-                return true;
-            }
-            return phase < upstreamRows.getPhaseCount() && upstreamPipeline.claim(phase, maxRows);
-        }
-
-        @Override
-        public void close() {
-            // `segment` owns `upstreamPipeline` and `AdaptiveWindowInput` owns `stream`.
-            CairoException.rethrowCleanupFailure(pool.release(Misc.freeBestEffort(null, output)));
-        }
-
-        @Override
-        public void demand(long rows, long enoughRows) {
-            this.demand = rows;
-            this.enoughRows = enoughRows;
-        }
-
-        @Override
-        public void finishFrame() {
-            if (!isStored) {
-                upstreamPipeline.getSource().finishFrame();
-            }
-        }
-
-        @Override
-        public void forgetPages() {
-            if (!isStored) {
-                upstreamPipeline.getSource().forgetPages();
-            }
-        }
-
-        @Override
-        public int getBatchRows() {
-            return isStored ? BatchRuntime.BATCH_ROW_COUNT : upstreamPipeline.getSource().getBatchRows();
-        }
-
-        @Override
-        public SymbolTable getSymbolTable(int columnIndex) {
-            return isStored ? storedSymbols.getSymbolTable(columnIndex) : stream.getSymbolTable(columnIndex);
-        }
-
-        @Override
-        public boolean isHeld() {
-            return !isStored && upstreamPipeline.getSource().isHeld();
-        }
-
-        @Override
-        public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
-            if (isStored) {
-                return failure;
-            }
-            pendingInput = null;
-            pendingError = null;
-            hasDeferredError = false;
-            deferredError.clear();
-            isEndingMorsel = false;
-            isMorselDone = false;
-            failure = stream.leaveMorsel(failure);
-            return upstreamPipeline.leaveMorsel(failure);
-        }
-
-        @Override
-        public void limitWindow(int rows) {
-            if (!isStored) {
-                upstreamPipeline.getSource().limitWindow(rows);
-            }
-        }
-
-        @Override
-        public boolean looksUpFrames() {
-            return !isStored && upstreamPipeline.looksUpFrames();
-        }
-
-        @Override
-        public SymbolTable newSymbolTable(int columnIndex) {
-            return isStored ? storedSymbols.newSymbolTable(columnIndex) : stream.newSymbolTable(columnIndex);
-        }
-
-        @Override
-        public @Nullable BatchView next() {
-            if (isStored) {
-                if (!hasStoredRows) {
-                    return null;
-                }
-                output.setRowCount(0);
-                output.setRowError(null);
-                hasStoredRows = storedRows.next(output);
-                return output;
-            }
-            if (isMorselDone) {
-                return null;
-            }
-            if (pendingInput == null && pendingError == null && !hasDeferredError && !isEndingMorsel) {
-                BatchView in = null;
-                try {
-                    in = upstreamPipeline.next(demand, enoughRows);
-                } catch (QueryPendingException pending) {
-                    throw pending;
-                } catch (RuntimeException e) {
-                    if (!BatchOperator.isRowError(e) || DriverSegment.isDefect(e)) {
-                        throw e;
-                    }
-                    deferredError.clear();
-                    deferredError.setError(e);
-                    hasDeferredError = true;
-                }
-                if (!hasDeferredError) {
-                    if (in == null) {
-                        isEndingMorsel = true;
-                    } else if (in.getRowError() != null) {
-                        pendingError = in.getRowError();
-                    } else if (in.getRowCount() == 0) {
-                        output.setRowCount(0);
-                        output.setRowError(null);
-                        return output;
-                    } else {
-                        pendingInput = in;
-                    }
-                }
-            }
-            output.setRowCount(0);
-            output.setRowError(null);
-            if (pendingInput != null) {
-                final BatchOperator.Progress progress = stream.execute(pendingInput, output);
-                if (progress != BatchOperator.Progress.HAVE_MORE_OUTPUT) {
-                    pendingInput = null;
-                }
-                return output;
-            }
-            if (pendingError != null || hasDeferredError) {
-                final BatchOperator.Progress progress = stream.drainBeforeError(output);
-                if (progress == BatchOperator.Progress.HAVE_MORE_OUTPUT || output.getRowCount() > 0) {
-                    return output;
-                }
-                isMorselDone = true;
-                if (pendingError != null) {
-                    output.setRowError(pendingError);
-                    pendingError = null;
-                    return output;
-                }
-                hasDeferredError = false;
-                try {
-                    deferredError.throwError();
-                } finally {
-                    deferredError.clear();
-                }
-            }
-            final BatchOperator.Progress progress = stream.endMorsel(output);
-            if (progress != BatchOperator.Progress.HAVE_MORE_OUTPUT) {
-                isMorselDone = true;
-                if (output.getRowCount() == 0) {
-                    return null;
-                }
-            }
-            return output;
-        }
-
-        @Override
-        public void openMorsel(int ordinal) {
-            if (isStored) {
-                storedRows.begin(part);
-                hasStoredRows = true;
-            } else {
-                upstreamPipeline.openMorsel(ordinal);
-                stream.openMorsel(ordinal);
-                pendingInput = null;
-                pendingError = null;
-                hasDeferredError = false;
-                deferredError.clear();
-                isEndingMorsel = false;
-                isMorselDone = false;
-            }
-        }
-
-        @Override
-        public long pendingPageBytes(int rows) {
-            return isStored ? 0 : upstreamPipeline.getSource().pendingPageBytes(rows);
-        }
-
-        @Override
-        public int pendingWindowRows() {
-            return isStored || upstreamPipeline.isReadingLateRows() ? 0 : upstreamPipeline.getSource().pendingWindowRows();
-        }
-
-        @Override
-        public void readEvidence(ExchangeEvidence sink) {
-            if (!isStored) {
-                upstreamPipeline.readEvidence(sink);
-            }
-        }
-
-        @Override
-        public long readWindowBytes(long windowBytes) {
-            return isStored ? 0 : upstreamPipeline.getSource().readWindowBytes(windowBytes);
-        }
-
-        @Override
-        public @Nullable Throwable release(@Nullable Throwable failure) {
-            hasStoredRows = false;
-            pendingInput = null;
-            pendingError = null;
-            hasDeferredError = false;
-            deferredError.clear();
-            isEndingMorsel = false;
-            isMorselDone = false;
-            if (isOpenedStored) {
-                isOpenedStored = false;
-                storedRows.release();
-                failure = storedSymbols.release(failure);
-            }
-            if (isOpenedStreamed) {
-                isOpenedStreamed = false;
-                failure = stream.release(failure);
-                failure = upstreamPipeline.release(failure);
-            }
-            return pool.release(output.release(failure));
-        }
-
-        @Override
-        public boolean hasSpareMemory() {
-            return !isStored && upstreamPipeline.getSource().hasSpareMemory();
-        }
-
-        @Override
-        public void releaseSpareMemory() {
-            if (!isStored) {
-                upstreamPipeline.getSource().releaseSpareMemory();
-            }
-        }
-
-        @Override
-        public void rewindFilter() {
-            if (!isStored) {
-                upstreamPipeline.getSource().rewindFilter();
-            }
-        }
-
-        @Override
-        public void setBatchByteLimit(long bytes) {
-            if (!isStored) {
-                upstreamPipeline.setBatchByteLimit(bytes);
-            }
-        }
-
-        @Override
-        public void setBatchRows(int rows) {
-            if (!isStored) {
-                upstreamPipeline.getSource().setBatchRows(rows);
-            }
-        }
-
-        @Override
-        public void setWindowByteLimit(long bytes) {
-            if (!isStored) {
-                upstreamPipeline.getSource().setWindowByteLimit(bytes);
-            }
-        }
-
-        @Override
-        public long windowByteLimit(BufferOwner owner) {
-            return isStored ? 0 : upstreamPipeline.getSource().windowByteLimit(owner);
-        }
-
-        @Override
-        public long windowRowBytes() {
-            return isStored ? 0 : upstreamPipeline.getSource().windowRowBytes();
         }
     }
 }

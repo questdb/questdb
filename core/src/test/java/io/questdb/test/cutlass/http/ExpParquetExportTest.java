@@ -30,7 +30,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.pool.PoolListener;
-import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -1509,7 +1509,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
         final AtomicInteger generations = new AtomicInteger();
         getExportTester()
                 .withQueryEngine(QueryEngine.BATCH)
-                .withBatchReadMode(ColumnReadMode.IO)
+                .withBatchReadMode(ScanReadMode.IO)
                 .withFilesFacade(ff)
                 .run((engine, sqlExecutionContext) -> {
                     engine.execute(
@@ -4247,7 +4247,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
     public void testParquetExportTempTableOnBatchEngineWithExplicitReads() throws Exception {
         // the export asks the plan for the page frames of its scan, which then maps the column files rather than read
         // them explicitly: a stored BINARY column passes on from the frames as it does where every scan maps them
-        assertBatchExportModes(getExportTester().withQueryEngine(QueryEngine.BATCH).withBatchReadMode(ColumnReadMode.IO), "stored_bin_io");
+        assertBatchExportModes(getExportTester().withQueryEngine(QueryEngine.BATCH).withBatchReadMode(ScanReadMode.IO), "stored_bin_io");
     }
 
     @Test

@@ -82,6 +82,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class CursorContext implements SqlExecutionContext {
     private final @Nullable PlanAnalysis analysis;
     private final int workerLimit;
+    private @Nullable PlanAnalysis metrics;
     // binds a breaker to the query of each cursor the execution opens for, and keeps it across the execution's opens
     private SqlExecutionCircuitBreakerWrapper breakerBinding;
     // the breaker of the query: the binding's own copy of the consumer's, or the consumer's when it is thread-safe
@@ -208,6 +209,13 @@ public final class CursorContext implements SqlExecutionContext {
      */
     public @Nullable PlanAnalysis getAnalysis() {
         return analysis;
+    }
+
+    /**
+     * Active execution metrics collector (EXPLAIN ANALYZE or lightweight metrics collection), or null.
+     */
+    public @Nullable PlanAnalysis getMetrics() {
+        return metrics;
     }
 
     @Override
@@ -1010,6 +1018,7 @@ public final class CursorContext implements SqlExecutionContext {
         inheritedQueryMemoryTracker = null;
         isRandomRead = false;
         isRewinding = false;
+        metrics = null;
         queryEngine = QueryEngine.BATCH;
         queryRegistryOwnerId = -1;
         tracker = null;
@@ -1037,6 +1046,9 @@ public final class CursorContext implements SqlExecutionContext {
      */
     void of(SqlExecutionContext consumer, @Nullable MemoryTracker trackerOverride) {
         this.consumer = consumer;
+        metrics = analysis != null ? analysis
+                : consumer instanceof CursorContext parent ? parent.metrics
+                : BatchTestHooks.activeMetrics();
         queryEngine = QueryEngine.BATCH;
         executionResources = consumer.getExecutionResources();
         queryRegistryOwnerId = consumer.getQueryRegistryOwnerId();

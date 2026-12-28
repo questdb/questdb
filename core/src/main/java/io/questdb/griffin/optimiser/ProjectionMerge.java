@@ -102,16 +102,6 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
-     * The projection that now reads a sort moved beneath it designates the column carrying the sort's designated
-     * timestamp, the sort's first key.
-     */
-    private static void designateSortTimestamp(ProjectPlan project, SortPlan sort) {
-        if (sort.getOutput().getTimestampIndex() >= 0) {
-            project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project, sort.getOutput().getTimestampColumnId()));
-        }
-    }
-
-    /**
      * The plan under the filters and sorts over it.
      */
     private static LogicalPlan filteredSource(LogicalPlan plan) {
@@ -275,7 +265,7 @@ final class ProjectionMerge implements OptimiserPass {
         }
         sort.replaceInput(0, project.getChild());
         project.replaceInput(0, sort);
-        designateSortTimestamp(project, sort);
+        LogicalPlans.deriveTimestamps(project);
         return project;
     }
 
@@ -327,6 +317,9 @@ final class ProjectionMerge implements OptimiserPass {
         }
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             project.getExpressions().setQuick(i, context.getRewriter().remapColumns(project.getExpressions().getQuick(i), inner));
+        }
+        if (inner.isTimestampSuppressed() && !project.hasTimestampDeclaration() && project.getOutput().getTimestampIndex() < 0) {
+            project.markTimestampSuppressed();
         }
         if (boundary == null) {
             project.replaceInput(0, inner.getChild());
@@ -478,6 +471,8 @@ final class ProjectionMerge implements OptimiserPass {
             }
             if (inner.hasTimestampDeclaration() && project.getOutput().getTimestampIndex() >= 0) {
                 project.markTimestampDeclaration();
+            } else if (inner.isTimestampSuppressed() && !project.hasTimestampDeclaration() && project.getOutput().getTimestampIndex() < 0) {
+                project.markTimestampSuppressed();
             }
             // Pruning already resolved duplicate timestamp aliases. Keep the outer
             // schema exactly. The rewrites a declaration boundary stops have run, so
@@ -592,8 +587,7 @@ final class ProjectionMerge implements OptimiserPass {
             sort.getColumnIds().setQuick(i, project.getOutput().getColumnId(LogicalPlans.projectedUncastColumnIndex(project, sort.getColumnIds().getQuick(i))));
         }
         project.replaceInput(0, sort.getChild());
-        // The projection designated the sort's first key; it now passes on the order of the sort's input.
-        project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project, project.getChild().getOutput().getTimestampColumnId()));
+        LogicalPlans.deriveTimestamps(project);
         sort.replaceInput(0, collapseColumnProject(project));
         return sort;
     }
@@ -648,7 +642,7 @@ final class ProjectionMerge implements OptimiserPass {
         limit.replaceInput(0, below);
         project.replaceInput(0, limit);
         if (sort != null) {
-            designateSortTimestamp(project, sort);
+            LogicalPlans.deriveTimestamps(project);
         }
         return project;
     }
@@ -675,6 +669,9 @@ final class ProjectionMerge implements OptimiserPass {
             expressions.setQuick(i, innerValue != null && !isPassedColumn
                     ? context.getRewriter().remapColumns(innerValue, aliasIds)
                     : context.getRewriter().remapColumns(expression, inner));
+        }
+        if (inner.isTimestampSuppressed() && !project.hasTimestampDeclaration() && project.getOutput().getTimestampIndex() < 0) {
+            project.markTimestampSuppressed();
         }
         project.replaceInput(0, inner.getChild());
     }
@@ -742,6 +739,9 @@ final class ProjectionMerge implements OptimiserPass {
             final ObjList<BoundExpression> expressions = project.getExpressions();
             for (int i = 0, n = expressions.size(); i < n; i++) {
                 expressions.setQuick(i, context.getRewriter().remapColumns(expressions.getQuick(i), inner));
+            }
+            if (inner.isTimestampSuppressed() && !project.hasTimestampDeclaration() && project.getOutput().getTimestampIndex() < 0) {
+                project.markTimestampSuppressed();
             }
             project.replaceInput(0, absorbColumnProject(project.getChild(), inner));
         }

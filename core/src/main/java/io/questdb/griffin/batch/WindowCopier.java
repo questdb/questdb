@@ -72,9 +72,9 @@ final class WindowCopier implements QuietCloseable {
     private final ObjList<BatchMapping> windowMappings = new ObjList<>();
     private final ObjList<PooledStorage> windows = new ObjList<>();
     private @Nullable SqlExecutionContext context;
-    private volatile long copiedBytes;
     private volatile long densifiedBytes;
     private @Nullable RecordMetadata metadata;
+    private @Nullable PlanAnalysis metrics;
     private @Nullable BufferPool pool;
     private @Nullable MemoryTracker tracker;
 
@@ -166,24 +166,21 @@ final class WindowCopier implements QuietCloseable {
         }
     }
 
-    long getCopiedBytes() {
-        return copiedBytes;
-    }
-
     long getDensifiedBytes() {
         return densifiedBytes;
     }
 
     void open(SqlExecutionContext context, RecordMetadata metadata, BufferPool pool) {
         this.context = context;
-        this.copiedBytes = 0L;
         this.densifiedBytes = 0L;
         this.tracker = context.getMemoryTracker();
         this.metadata = metadata;
+        this.metrics = PlanAnalysis.metricsOf(context);
         this.pool = pool;
     }
 
     void release() {
+        metrics = null;
         copier.release();
         descriptors.release();
         context = null;
@@ -457,7 +454,9 @@ final class WindowCopier implements QuietCloseable {
             return;
         }
         // Commit: replace window-owned columns and mappings with copied pooled outputs.
-        copiedBytes += totalWritten;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.WINDOW_COPIED_BYTES, totalWritten);
+        }
         if (rows != null) {
             borrowedOutputs.add(rows);
             final long batchAddr = rows.getAddress();

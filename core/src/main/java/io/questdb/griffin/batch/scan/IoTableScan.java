@@ -26,7 +26,6 @@ package io.questdb.griffin.batch.scan;
 
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchTestHooks;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
@@ -99,9 +98,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
     static final int PREFETCH_ALL = 2;
     static final int PREFETCH_NONE = 0;
     static final int PREFETCH_SUBSET = 1;
-    // Small single-driver synchronous native scans run inline on the calling thread up to these bounds.
-    private static final int INLINE_MAX_PARTITIONS = 4;
-    private static final long INLINE_MAX_ROWS = BatchRuntime.BATCH_ROW_COUNT;
     // max boundary partitions searched synchronously when estimating interval row count
     private static final int MAX_INTERVAL_SIZE_SEARCHES = 8;
     // max partitions pre-opened asynchronously ahead of the current partition on full scans
@@ -153,10 +149,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
     private long deltaPartitionState;
     private int deltaWindowCursor;
     private int deltaWindowCursorHi;
-    private @Nullable FileReadPool fileReadPool;
     private boolean hasAnalyzedDirectIo;
     private boolean isAwaitingDeltaOpen;
-    private boolean isInlineEligible;
     private boolean isIntervalRowsComputed;
     private boolean isNonBlockingReadAllowed;
     // the far end, in claim order, of the page frame the next morsel lies in
@@ -382,11 +376,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
     }
 
     @Override
-    public SymbolTableSource getScanSymbols() {
-        return this;
-    }
-
-    @Override
     public TableReaderSnapshot getSnapshot() {
         return reader.getSharedPartitions();
     }
@@ -414,11 +403,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
 
     @Override
     public boolean isIndexed() {
-        return false;
-    }
-
-    @Override
-    public boolean isUpdate() {
         return false;
     }
 
@@ -471,17 +455,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
             circuitBreaker = executionContext.getCircuitBreaker();
             runtimeFilters.resetForOpen(true);
             final FileReadPool pool = executionContext.getCairoEngine().getFileReadPool();
-            fileReadPool = pool;
-            isInlineEligible = isInlineCandidate(executionContext, pool);
             isNonBlockingReadAllowed = isNonBlockingReadCandidate(executionContext, pool);
-            if (isInlineEligible && (pool.getWorkerCount() == 0 || BatchRuntime.executionDriverCount(executionContext) == 1)) {
-                queue = pool.inlineQueue();
-            } else if (isInlineEligible) {
-                // DriverSegment resolves active driverCount via setDriverCount() before any driver opens or reads.
-                queue = null;
-            } else {
-                queue = acquireConfiguredQueue(pool);
-            }
+            queue = acquireConfiguredQueue(pool);
             final boolean isSearching = intervals != null || (runtimeFilters.hasPartitionFilter() && reader.getMetadata().getTimestampIndex() > -1);
             ioReader.of(reader, columnIndexes, isSearching, isDirectIo, queue);
             TablePageFrameCursor.buildColumnMapping(columnMapping, columnIndexes, reader.getMetadata());
@@ -491,7 +466,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
             openReaderCount = 0;
             rowGroupBytes = 0;
             resetHeldRowGroupState();
-            rowGroups.open(reader, conditions, tracker);
+            rowGroups.open(reader, conditions, tracker, PlanAnalysis.metricsOf(executionContext));
             chunkStorages.open(tracker);
             chunkStorages.setByteLimit(isMemoryLimited() ? 0 : 16L << 20);
             synchronized (prefetchColumns) {
@@ -565,11 +540,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
             return Numbers.LONG_NULL;
         }
         return peekFirstTimestampTier1(reader, intervals != null, intervals);
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        rowGroups.addReadEvidence(sink);
     }
 
     @Override
@@ -676,32 +646,11 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
         return partitions <= 4 && BatchRuntime.isSmall(bound) ? bound : -1;
     }
 
-    @Override
-    public void setDriverCount(int driverCount) {
-        if (reader == null || fileReadPool == null) {
-            return;
-        }
-        if (driverCount <= 1 && isInlineEligible
-                && TaskWait.current() == null && TaskWait.currentTaskSink() == null && !Fiber.isMounted()) {
-            if (queue == null) {
-                assignQueue(fileReadPool.inlineQueue());
-            } else if (queue != fileReadPool.inlineQueue()
-                    && claimedPartitions == 0 && partition == null && preopened.size() == 0 && search == null) {
-                final FileReadQueue previous = queue;
-                assignQueue(fileReadPool.inlineQueue());
-                previous.close();
-            }
-        } else if (queue == null) {
-            assignQueue(acquireConfiguredQueue(fileReadPool));
-        }
-    }
-
     /**
      * Takes a reference to partition {@code partitionIndex} of {@code reader}, a reader of the execution's snapshot,
      * binding it as a claim binds the partitions of the scan, see {@link IoTableReader#acquirePartition}.
      */
     IoPartition acquireRetained(IoTableReader reader, int partitionIndex) {
-        ensureQueue();
         synchronized (bindLock) {
             return reader.acquirePartition(partitionIndex);
         }
@@ -763,12 +712,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
         return retainer != null ? retainer.getReadRowBytes() : -1;
     }
 
-    @Nullable FileReadQueue getBoundQueue() {
-        return queue;
-    }
-
     FileReadQueue getQueue() {
-        return ensureQueue();
+        return queue;
     }
 
     /**
@@ -1010,7 +955,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
                               @Nullable IntHashSet columns, int extraFileColumn) {
         final ChunkStorage storage = takeChunkStorage();
         try {
-            storage.openRowGroup(reader, ensureQueue(), listener, partition, rowGroup, resolver, columns, extraFileColumn);
+            storage.openRowGroup(reader, queue, listener, partition, rowGroup, resolver, columns, extraFileColumn);
         } catch (Throwable th) {
             storage.letGo(th);
             throw th;
@@ -1082,33 +1027,10 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
         }
     }
 
-    private void assignQueue(FileReadQueue assigned) {
-        ioReader.setQueue(assigned);
-        if (retainer != null) {
-            retainer.setQueue(assigned);
-        }
-        queue = assigned;
-    }
-
     private FileReadQueue acquireConfiguredQueue(FileReadPool pool) {
         final FileReadQueue q = pool.acquireQueue();
         q.setTryNonBlocking(isNonBlockingReadAllowed);
         return q;
-    }
-
-    private FileReadQueue ensureQueue() {
-        FileReadQueue current = queue;
-        if (current == null) {
-            synchronized (bindLock) {
-                current = queue;
-                if (current == null) {
-                    assert fileReadPool != null : "queue requested on closed scan";
-                    current = acquireConfiguredQueue(fileReadPool);
-                    assignQueue(current);
-                }
-            }
-        }
-        return current;
     }
 
     private boolean isNonBlockingReadCandidate(SqlExecutionContext executionContext, FileReadPool pool) {
@@ -1120,38 +1042,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
                 && hooks.getPageWaitObserver() == null
                 && hooks.getPendingInjection() == null
                 && !pool.hasReleaseObservers();
-    }
-
-    private boolean isInlineCandidate(SqlExecutionContext executionContext, FileReadPool pool) {
-        if (pool.getWorkerCount() == 0) {
-            return true;
-        }
-        if (TaskWait.current() != null || TaskWait.currentTaskSink() != null || Fiber.isMounted()) {
-            return false;
-        }
-        if (reader.hasParquetPartitions() || reader.getTxFile().hasDeltaState()) {
-            return false;
-        }
-        final BatchTestHooks hooks = executionContext.getCairoEngine().getBatchTestHooks();
-        if (hooks.isSmallDataShared()
-                || hooks.getReadAheadObserver() != null
-                || hooks.getPageWaitObserver() != null
-                || hooks.getPendingInjection() != null
-                || pool.hasReleaseObservers()) {
-            return false;
-        }
-        final int partitionCount = reader.getPartitionCount();
-        if (partitionCount > INLINE_MAX_PARTITIONS) {
-            return false;
-        }
-        long totalRows = 0;
-        for (int i = 0; i < partitionCount; i++) {
-            totalRows += Math.max(0, reader.getPartitionRowCountFromMetadata(i));
-            if (totalRows > INLINE_MAX_ROWS) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private void addHeldRowGroupBytes(long bytes) {
@@ -1465,7 +1355,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
                     continue;
                 }
                 if (!isInsideInterval) {
-                    ensureQueue();
                     synchronized (bindLock) {
                         search = ioReader.searchInterval(rangePartitionIndex, rowCount, intervalLo, intervalHi);
                     }
@@ -1576,9 +1465,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
                 failure = Misc.foldCleanupFailure(failure, th);
             }
         }
-        isInlineEligible = false;
         isNonBlockingReadAllowed = false;
-        fileReadPool = null;
         final FileReadQueue released = queue;
         if (released != null) {
             queue = null;
@@ -1596,7 +1483,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
                 return candidate;
             }
         }
-        ensureQueue();
         synchronized (bindLock) {
             return ioReader.acquirePartition(partitionIndex);
         }

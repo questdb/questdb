@@ -29,8 +29,7 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -105,14 +104,12 @@ public class UnnestDemandTest extends AbstractCairoTest {
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select(sql)) {
                 final StringSink actual = new StringSink();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue(cursor.hasNext());
                     actual.put(Math.round(cursor.getRecord().getDouble(0))).put('\t').put(cursor.getRecord().getLong(1));
                     Assert.assertFalse(cursor.hasNext());
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                    Assert.assertTrue("bytes=" + evidence.getSizedBatchBytes(), evidence.getSizedBatchBytes() <= 16 << 20);
-                    Assert.assertTrue("rows=" + evidence.getSizedReadRows(), evidence.getSizedReadRows() > 1_000 && evidence.getSizedReadRows() < 1_049);
+                    Assert.assertTrue("bytes=" + metrics.get(Metric.SIZED_BATCH_BYTES), metrics.get(Metric.SIZED_BATCH_BYTES) <= 16 << 20);
+                    Assert.assertTrue("rows=" + metrics.get(Metric.SIZED_READ_ROWS), metrics.get(Metric.SIZED_READ_ROWS) > 1_000 && metrics.get(Metric.SIZED_READ_ROWS) < 1_049);
                 }
                 final String[] values = expected.toString().split("[\t\n]");
                 TestUtils.assertEquals(Math.round(Double.parseDouble(values[0])) + "\t" + values[1], actual);

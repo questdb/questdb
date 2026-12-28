@@ -265,10 +265,6 @@ public final class DriverPipeline extends StageChain {
         }
     }
 
-    public void release() {
-        CairoException.rethrowCleanupFailure(release(null));
-    }
-
     public @Nullable Throwable release(@Nullable Throwable failure) {
         final StageMeter activeMeter = meter;
         meter = null;

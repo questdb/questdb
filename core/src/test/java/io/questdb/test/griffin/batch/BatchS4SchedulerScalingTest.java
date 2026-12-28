@@ -57,8 +57,9 @@ import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ChainTraits;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.DriverSource;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.PipelineSink;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.ResultInput;
 import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.griffin.batch.SegmentRows;
@@ -175,7 +176,7 @@ public class BatchS4SchedulerScalingTest extends AbstractCairoTest {
     @Test(timeout = 120_000)
     public void testDriverSegmentModeTransitionsAndMorselSchedulerLayout() throws Exception {
         assertMemoryLeak(() -> {
-            BatchTestHooks.verifyMorselSchedulerBoundedWindowWakeupsAndFastPathFailure(engine, sqlExecutionContext);
+            BatchWhiteBoxVerifiers.verifyMorselSchedulerBoundedWindowWakeupsAndFastPathFailure(engine, sqlExecutionContext);
 
             execute("""
                     CREATE TABLE mode_tiny AS (
@@ -1499,8 +1500,8 @@ public class BatchS4SchedulerScalingTest extends AbstractCairoTest {
             final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
             final StringSink actual = new StringSink();
             long densifiedBytes = 0;
-            final ExchangeEvidence ev = new ExchangeEvidence();
-            try (RecordCursor cursor = factory.getCursor(ctx)) {
+            final PlanAnalysis ev;
+            try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(ctx)) {
                 CursorPrinter.println(cursor, factory.getMetadata(), actual);
                 final BatchExecution exec = bf.getOpenedExecutionForTesting();
                 final DriverSegment seg = exec.getSegmentForTesting(0);
@@ -1508,10 +1509,10 @@ public class BatchS4SchedulerScalingTest extends AbstractCairoTest {
                 for (int i = 0, n = seg.getActiveDriverCount(); i < n; i++) {
                     densifiedBytes += seg.getDriverForTesting(i).getWindowDensifiedBytesForTesting();
                 }
-                bf.readExchangeEvidence(ev);
+                ev = metrics.metrics();
             }
             TestUtils.assertEquals(sql, expected, actual);
-            Assert.assertEquals("native sparse densification must not pollute windowCopiedBytes: " + sql, 0L, ev.getWindowCopiedBytes());
+            Assert.assertEquals("native sparse densification must not pollute windowCopiedBytes: " + sql, 0L, ev.getMetric(Metric.WINDOW_COPIED_BYTES));
             if (isDensificationExpected) {
                 Assert.assertTrue("expected densifiedBytes > 0 for sparse query: " + sql, densifiedBytes > 0);
             } else {

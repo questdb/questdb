@@ -169,15 +169,6 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     }
 
     @Override
-    public @Nullable BatchView nextBuffered() {
-        // A pipeline with no stages passes the source's published view straight through.
-        if (operators.size() == 0 && sourceDemand == Long.MAX_VALUE && pendingInjection == null && meter == null) {
-            return source.nextBuffered();
-        }
-        return null;
-    }
-
-    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         return release(failure, false);
     }

@@ -89,8 +89,7 @@ final class AggregateInputOrder {
             }
             case ProjectPlan project when LogicalPlans.isOrderTransparent(project) -> {
                 if (replaceWithUnorderedInput(project)) {
-                    project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project,
-                            project.getChild().getOutput().getTimestampColumnId()));
+                    LogicalPlans.deriveTimestamps(project);
                 }
                 return plan;
             }

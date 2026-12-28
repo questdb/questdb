@@ -28,7 +28,6 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.DefaultCairoConfiguration;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
@@ -332,11 +331,7 @@ public class TestExecutionModeTest extends AbstractCairoTest {
 
             // 5. Observing configuration.getBatchReadMode() before any query pins resolveBatchReadMode() to match.
             try (var ignored = TestExecutionMode.withModeForTesting(EngineMode.BATCH, ReadMode.RANDOM, 42L, "PinTest#obsRead")) {
-                final ColumnReadMode observedColMode = configuration.getBatchReadMode();
-                final boolean isObservedDirect = configuration.isBatchReadDirectIoEnabled();
-                final ScanReadMode expectedScanMode = observedColMode == ColumnReadMode.MMAP
-                        ? ScanReadMode.MMAP
-                        : (isObservedDirect ? ScanReadMode.DIRECT_IO : ScanReadMode.IO);
+                final ScanReadMode expectedScanMode = configuration.getBatchReadMode();
                 for (int i = 0; i < 20; i++) {
                     Assert.assertEquals(expectedScanMode, configuration.resolveBatchReadMode());
                 }
@@ -346,11 +341,7 @@ public class TestExecutionModeTest extends AbstractCairoTest {
             for (long seed = 1L; seed <= 12L; seed++) {
                 try (var ignored = TestExecutionMode.withModeForTesting(EngineMode.BATCH, ReadMode.RANDOM, seed, "PinTest#postQueryObs")) {
                     final ScanReadMode firstDraw = configuration.resolveBatchReadMode();
-                    final ColumnReadMode observedColMode = configuration.getBatchReadMode();
-                    final boolean isObservedDirect = configuration.isBatchReadDirectIoEnabled();
-                    final ScanReadMode observedScanMode = observedColMode == ColumnReadMode.MMAP
-                            ? ScanReadMode.MMAP
-                            : (isObservedDirect ? ScanReadMode.DIRECT_IO : ScanReadMode.IO);
+                    final ScanReadMode observedScanMode = configuration.getBatchReadMode();
                     Assert.assertEquals("seed=" + seed, firstDraw, observedScanMode);
                     for (int i = 0; i < 16; i++) {
                         Assert.assertEquals("seed=" + seed, firstDraw, configuration.resolveBatchReadMode());
@@ -367,12 +358,7 @@ public class TestExecutionModeTest extends AbstractCairoTest {
                         final ScanReadMode frozen = configuration.resolveBatchReadMode();
                         acrossScopes.add(frozen);
                         // Observing inside freezeReadMode() returns the frozen mode without pinning after close.
-                        final ColumnReadMode colMode = configuration.getBatchReadMode();
-                        final boolean isDirect = configuration.isBatchReadDirectIoEnabled();
-                        final ScanReadMode obs = colMode == ColumnReadMode.MMAP
-                                ? ScanReadMode.MMAP
-                                : (isDirect ? ScanReadMode.DIRECT_IO : ScanReadMode.IO);
-                        Assert.assertEquals(frozen, obs);
+                        Assert.assertEquals(frozen, configuration.getBatchReadMode());
                         final QuietCloseable inner = TestExecutionMode.freezeReadMode();
                         for (int i = 0; i < 5; i++) {
                             Assert.assertEquals(frozen, configuration.resolveBatchReadMode());
@@ -572,19 +558,14 @@ public class TestExecutionModeTest extends AbstractCairoTest {
             final CairoConfiguration prodMmap = new DefaultCairoConfiguration(root);
             final CairoConfiguration prodIo = new DefaultCairoConfiguration(root) {
                 @Override
-                public ColumnReadMode getBatchReadMode() {
-                    return ColumnReadMode.IO;
+                public ScanReadMode getBatchReadMode() {
+                    return ScanReadMode.IO;
                 }
             };
             final CairoConfiguration prodDirect = new DefaultCairoConfiguration(root) {
                 @Override
-                public ColumnReadMode getBatchReadMode() {
-                    return ColumnReadMode.IO;
-                }
-
-                @Override
-                public boolean isBatchReadDirectIoEnabled() {
-                    return true;
+                public ScanReadMode getBatchReadMode() {
+                    return ScanReadMode.DIRECT_IO;
                 }
             };
             final CairoConfiguration wrappedDirect = new CairoConfigurationWrapper(prodDirect);

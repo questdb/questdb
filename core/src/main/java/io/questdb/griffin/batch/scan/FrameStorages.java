@@ -26,6 +26,7 @@ package io.questdb.griffin.batch.scan;
 
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.ColumnMapping;
@@ -55,14 +56,13 @@ final class FrameStorages {
     private final IntList columnTypes;
     private final CairoConfiguration configuration;
     private final MorselStoragePool<FrameStorage> pool = new MorselStoragePool<>(() -> new FrameStorage(this));
-    // the Parquet decoders the storages built in this execution, which only the thread that reads the source builds
-    private long builtDecoders;
     // the query columns that may decode directly into dictionary codes (LAYOUT_DICT), or null
     private @Nullable IntHashSet dictColumns;
     // whether a storage holds values apart from its decode: the covered values of an index read, or the copies of the
     // candidate columns of a latest read
     private boolean hasValues;
     private boolean isExternal;
+    private @Nullable PlanAnalysis metrics;
     private @Nullable FrameStorage storage;
     private MemoryTracker tracker;
 
@@ -71,14 +71,6 @@ final class FrameStorages {
         this.columnMapping = columnMapping;
         this.columnTypes = columnTypes;
         this.columnCount = columnTypes.size();
-    }
-
-    long builtDecoders() {
-        return builtDecoders;
-    }
-
-    long builtStorages() {
-        return pool.getBuiltStorages();
     }
 
     /**
@@ -111,14 +103,6 @@ final class FrameStorages {
         CairoException.rethrowCleanupFailure(isWindowed ? storage.park(null) : storage.clear(null));
     }
 
-    long freshStorages() {
-        return pool.getFreshStorages();
-    }
-
-    long releasedStorages() {
-        return pool.getReleasedStorages();
-    }
-
     /**
      * Keeps the memory of the storages back from their batches for the next decodes, until
      * {@link #releaseSpareMemory()}.
@@ -130,13 +114,13 @@ final class FrameStorages {
     /**
      * Opens the storages of an execution; {@code hasValues}: whether a storage holds values apart from its decode.
      */
-    void open(MemoryTracker tracker, boolean hasValues, boolean isExternal, @Nullable IntHashSet dictColumns) {
+    void open(MemoryTracker tracker, boolean hasValues, boolean isExternal, @Nullable IntHashSet dictColumns, @Nullable PlanAnalysis metrics) {
         this.tracker = tracker;
         this.hasValues = hasValues;
         this.isExternal = isExternal;
         this.dictColumns = dictColumns;
-        builtDecoders = 0;
-        pool.open(tracker);
+        this.metrics = metrics;
+        pool.open(tracker, metrics);
         openStorage();
     }
 
@@ -147,6 +131,7 @@ final class FrameStorages {
             failure = released.release(failure);
         }
         failure = pool.release(failure);
+        metrics = null;
         tracker = null;
         return failure;
     }
@@ -277,7 +262,9 @@ final class FrameStorages {
         ParquetMorselDecoder decoder() {
             if (decoder == null) {
                 decoder = new ParquetMorselDecoder(home.configuration, home.columnMapping, home.columnTypes, tracker, home.isExternal, home.dictColumns);
-                home.builtDecoders++;
+                if (home.metrics != null) {
+                    home.metrics.addMetric(PlanAnalysis.Metric.FRAME_DECODERS, 1);
+                }
             }
             return decoder;
         }

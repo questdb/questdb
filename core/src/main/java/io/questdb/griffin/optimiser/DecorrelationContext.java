@@ -423,7 +423,6 @@ final class DecorrelationContext implements Mutable {
                 remap.put(columnId, forwardedId);
             }
         }
-        output.setTimestampIndex(source.getTimestampIndex());
         return project;
     }
 

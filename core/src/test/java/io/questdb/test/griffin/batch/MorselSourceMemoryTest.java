@@ -33,8 +33,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -70,13 +69,13 @@ public class MorselSourceMemoryTest extends AbstractCairoTest {
             execute("CREATE TABLE t AS (SELECT x a, 2 * x b, x::VARCHAR v, timestamp_sequence(0, 1_000_000) ts "
                     + "FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final ExchangeEvidence evidence = evidence(compiler, sqlExecutionContext, "SELECT sum(a) sa, sum(b) sb, max(v) mv FROM t",
+                final PlanAnalysis evidence = evidence(compiler, sqlExecutionContext, "SELECT sum(a) sa, sum(b) sb, max(v) mv FROM t",
                         "sa\tsb\tmv\n" + sumOfSequence(10_000) + "\t" + 2 * sumOfSequence(10_000) + "\t9999\n");
                 // the source reads native frames without a pool, from the addresses of the frame it claimed last
-                Assert.assertEquals(0, evidence.getFramePools());
-                Assert.assertEquals(0, evidence.getFrameDecoders());
-                Assert.assertEquals(1, evidence.getStoredFrames());
-                Assert.assertEquals(3 * FRAME_COLUMN_BYTES, evidence.getStoredFrameBytes());
+                Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.FRAME_POOLS));
+                Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.FRAME_DECODERS));
+                Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.STORED_FRAMES));
+                Assert.assertEquals(3 * FRAME_COLUMN_BYTES, evidence.getMetric(PlanAnalysis.Metric.STORED_FRAME_BYTES));
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
@@ -96,15 +95,16 @@ public class MorselSourceMemoryTest extends AbstractCairoTest {
                     context.changePageFrameSizes(10, 20);
                     engine.execute("CREATE TABLE t AS (SELECT x a, x::VARCHAR v, timestamp_sequence(0, 1_000_000) ts "
                             + "FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
-                    final ExchangeEvidence evidence = evidence(compiler, context, "SELECT sum(a) sa, max(v) mv FROM t",
+                    final PlanAnalysis evidence = evidence(compiler, context, "SELECT sum(a) sa, max(v) mv FROM t",
                             "sa\tmv\n" + sumOfSequence(20_000) + "\t9999\n");
-                    Assert.assertEquals(drivers, evidence.getDrivers());
-                    Assert.assertEquals(0, evidence.getFramePools());
-                    Assert.assertEquals(0, evidence.getFrameDecoders());
+                    Assert.assertEquals(drivers, evidence.getMetric(PlanAnalysis.Metric.DRIVERS));
+                    Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.FRAME_POOLS));
+                    Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.FRAME_DECODERS));
                     // each driver holds the frame it claimed last, if it claimed any
-                    Assert.assertTrue("frames " + evidence.getStoredFrames(), evidence.getStoredFrames() >= 1 && evidence.getStoredFrames() <= drivers);
+                    final long storedFrames = evidence.getMetric(PlanAnalysis.Metric.STORED_FRAMES);
+                    Assert.assertTrue("frames " + storedFrames, storedFrames >= 1 && storedFrames <= drivers);
                     // each driver opens with the addresses of a frame of two columns
-                    Assert.assertEquals(drivers * 2 * FRAME_COLUMN_BYTES, evidence.getStoredFrameBytes());
+                    Assert.assertEquals(drivers * 2 * FRAME_COLUMN_BYTES, evidence.getMetric(PlanAnalysis.Metric.STORED_FRAME_BYTES));
                 },
                 configuration,
                 LOG
@@ -123,21 +123,21 @@ public class MorselSourceMemoryTest extends AbstractCairoTest {
             final String sql = "SELECT sum(a) sa, max(v) mv FROM p";
             final String expected = "sa\tmv\n" + sumOfSequence(10_000) + "\t9999\n";
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                ExchangeEvidence evidence = evidence(compiler, sqlExecutionContext, sql, expected);
+                PlanAnalysis evidence = evidence(compiler, sqlExecutionContext, sql, expected);
                 // the aggregate lets go of each batch before the next decode, so the storage the source opens with
                 // decodes every window, through the one decoder it builds
-                Assert.assertEquals(0, evidence.getFramePools());
-                Assert.assertEquals(1, evidence.getFrameDecoders());
-                Assert.assertEquals(1, evidence.getStoredFrames());
-                Assert.assertEquals(2 * FRAME_COLUMN_BYTES, evidence.getStoredFrameBytes());
+                Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.FRAME_POOLS));
+                Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.FRAME_DECODERS));
+                Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.STORED_FRAMES));
+                Assert.assertEquals(2 * FRAME_COLUMN_BYTES, evidence.getMetric(PlanAnalysis.Metric.STORED_FRAME_BYTES));
 
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
                 evidence = evidence(compiler, sqlExecutionContext, sql, expected);
                 // under a memory limit the windows measure their pages through a resolver of the source, not a pool
-                Assert.assertEquals(0, evidence.getFramePools());
-                Assert.assertEquals(1, evidence.getFrameDecoders());
-                Assert.assertEquals(1, evidence.getStoredFrames());
-                Assert.assertEquals(2 * FRAME_COLUMN_BYTES, evidence.getStoredFrameBytes());
+                Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.FRAME_POOLS));
+                Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.FRAME_DECODERS));
+                Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.STORED_FRAMES));
+                Assert.assertEquals(2 * FRAME_COLUMN_BYTES, evidence.getMetric(PlanAnalysis.Metric.STORED_FRAME_BYTES));
             }
         });
     }
@@ -160,12 +160,12 @@ public class MorselSourceMemoryTest extends AbstractCairoTest {
             execute("ALTER TABLE p ALTER COLUMN v TYPE INT");
             execute("ALTER TABLE p ALTER COLUMN i TYPE VARCHAR");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final ExchangeEvidence evidence = evidence(compiler, sqlExecutionContext,
+                final PlanAnalysis evidence = evidence(compiler, sqlExecutionContext,
                         "SELECT s, x, v, i FROM p WHERE s IN ('a', 'b') AND v >= 0 LATEST ON ts PARTITION BY s ORDER BY s",
                         "s\tx\tv\ti\na\t1000\t0\t1000\nb\t999\t99\t999\n");
                 // the candidate predicate converts v of the frame, and the latest rows the i the decode of the rows adds
                 // beside it: v keeps its conversion
-                Assert.assertEquals(2, evidence.getConvertedColumns());
+                Assert.assertEquals(2, evidence.getMetric(PlanAnalysis.Metric.CONVERTED_COLUMNS));
             }
         });
     }
@@ -196,12 +196,12 @@ public class MorselSourceMemoryTest extends AbstractCairoTest {
             expected.put('\n');
             execute(ddl);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final ExchangeEvidence evidence = evidence(compiler, sqlExecutionContext, sql.toString(), expected.toString());
-                Assert.assertEquals(0, evidence.getFramePools());
-                Assert.assertEquals(0, evidence.getFrameDecoders());
-                Assert.assertEquals(1, evidence.getStoredFrames());
+                final PlanAnalysis evidence = evidence(compiler, sqlExecutionContext, sql.toString(), expected.toString());
+                Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.FRAME_POOLS));
+                Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.FRAME_DECODERS));
+                Assert.assertEquals(1, evidence.getMetric(PlanAnalysis.Metric.STORED_FRAMES));
                 // the addresses of one frame of 100 columns, however many frames the driver claims
-                Assert.assertEquals(columns * FRAME_COLUMN_BYTES, evidence.getStoredFrameBytes());
+                Assert.assertEquals(columns * FRAME_COLUMN_BYTES, evidence.getMetric(PlanAnalysis.Metric.STORED_FRAME_BYTES));
             } finally {
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
@@ -213,32 +213,33 @@ public class MorselSourceMemoryTest extends AbstractCairoTest {
      * builds no pool or decoder, as the storages of its drivers keep those of the first, and holds the addresses and
      * converts the columns the first did.
      */
-    private static ExchangeEvidence evidence(SqlCompiler compiler, SqlExecutionContext context, String sql, String expected) throws SqlException {
+    private static PlanAnalysis evidence(SqlCompiler compiler, SqlExecutionContext context, String sql, String expected) throws SqlException {
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            ExchangeEvidence first = null;
-            ExchangeEvidence evidence = null;
+            PlanAnalysis first = null;
+            PlanAnalysis evidence = null;
             for (int execution = 0; execution < 2; execution++) {
-                try (RecordCursor cursor = factory.getCursor(context)) {
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                     final StringSink sink = new StringSink();
                     CursorPrinter.println(factory.getMetadata(), sink);
                     while (cursor.hasNext()) {
                         CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), sink);
                     }
                     TestUtils.assertEquals(sql, expected, sink);
-                    evidence = new ExchangeEvidence();
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                    evidence = metrics.metrics();
                 }
                 if (first == null) {
                     first = evidence;
                 }
             }
             // the frames parallel drivers hold depend on how the frames fall to them
-            Assert.assertEquals(0, evidence.getFramePools());
-            Assert.assertEquals(0, evidence.getFrameDecoders());
-            Assert.assertEquals(first.getStoredFrameBytes(), evidence.getStoredFrameBytes());
-            Assert.assertEquals(first.getConvertedColumns(), evidence.getConvertedColumns());
+            Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.FRAME_POOLS));
+            Assert.assertEquals(0, evidence.getMetric(PlanAnalysis.Metric.FRAME_DECODERS));
+            Assert.assertEquals(first.getMetric(PlanAnalysis.Metric.STORED_FRAME_BYTES),
+                    evidence.getMetric(PlanAnalysis.Metric.STORED_FRAME_BYTES));
+            Assert.assertEquals(first.getMetric(PlanAnalysis.Metric.CONVERTED_COLUMNS),
+                    evidence.getMetric(PlanAnalysis.Metric.CONVERTED_COLUMNS));
             return first;
         } finally {
             context.setQueryEngine(previousEngine);

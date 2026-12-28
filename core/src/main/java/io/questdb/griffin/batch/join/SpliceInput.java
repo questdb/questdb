@@ -35,7 +35,6 @@ import io.questdb.griffin.batch.DriverBatches;
 import io.questdb.griffin.batch.DriverPipeline;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.DriverSource;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.Handle;
 import io.questdb.griffin.batch.KeptBlock;
@@ -57,7 +56,6 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
-import io.questdb.cairo.sql.async.QueryParallelFiberDispatcher;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -201,40 +199,14 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         }
     }
 
-    /**
-     * Verifies that two {@link SingleDriverStream} instances sharing a {@link SpliceInput} budget owner do not see
-     * each other via {@link QueryBudget#hasOtherDecodeDrivers(Object)}, while an external segment handle does.
-     */
     @TestOnly
-    static void verifySingleDriverBudgetGroup(MemoryTracker tracker) {
-        final Object spliceOwner = new Object();
-        final QueryBudget budget = tracker.getBudget();
-        final SingleDriverStream left = new SingleDriverStream(null, null);
-        final SingleDriverStream right = new SingleDriverStream(null, null);
-        left.setBudgetOwner(spliceOwner);
-        right.setBudgetOwner(spliceOwner);
-        final QueryBudget.Handle external = new QueryBudget.Handle(QueryBudget.Kind.DECODE_DRIVER, new Object());
-        budget.register(left.pages);
-        budget.register(right.pages);
-        try {
-            if (left.budgetOwner != spliceOwner || right.budgetOwner != spliceOwner) {
-                throw new AssertionError("expected shared SpliceInput budget owner");
-            }
-            if (budget.hasOtherDecodeDrivers(left.budgetOwner) || budget.hasOtherDecodeDrivers(right.budgetOwner)) {
-                throw new AssertionError("left and right SingleDriverStreams of the same SpliceInput must not see each other as other decode drivers");
-            }
-            budget.register(external);
-            try {
-                if (!budget.hasOtherDecodeDrivers(left.budgetOwner) || !budget.hasOtherDecodeDrivers(right.budgetOwner)) {
-                    throw new AssertionError("expected external decode driver to be visible to SpliceInput streams");
-                }
-            } finally {
-                budget.unregister(external);
-            }
-        } finally {
-            budget.unregister(right.pages);
-            budget.unregister(left.pages);
+    static QueryBudget.Handle newSingleDriverPagesHandle(Object budgetOwner) {
+        final SingleDriverStream stream = new SingleDriverStream(null, null);
+        stream.setBudgetOwner(budgetOwner);
+        if (stream.budgetOwner != budgetOwner) {
+            throw new AssertionError("expected shared SpliceInput budget owner");
         }
+        return stream.pages;
     }
 
     /**
@@ -479,16 +451,6 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
     }
 
     @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        if (leftBuild != null) {
-            leftBuild.readEvidence(sink);
-        }
-        if (rightBuild != null) {
-            rightBuild.readEvidence(sink);
-        }
-    }
-
-    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         if (join != 0) {
             if (memory == null || failure != null || isJoinDirty) {
@@ -582,32 +544,24 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         final SqlExecutionContext ctx = open.getExecutionContext();
         final int execDrivers = BatchRuntime.executionDriverCount(ctx, readers.size());
         plannedDriverCount = execDrivers;
-        final QueryParallelFiberDispatcher dispatcher = ctx.getCairoEngine().getMessageBus().getQueryParallelFiberDispatcher();
-        final boolean isSmallDataShared = ctx.getCairoEngine().getBatchTestHooks().isSmallDataShared();
-        final long bound = rowBound();
-        final boolean isSmall = !isSmallDataShared && BatchRuntime.isSmall(bound);
-        final boolean hasActiveWorkers = dispatcher != null && dispatcher.hasWorkers() && !dispatcher.isQuiescing()
-                && execDrivers > 1 && dispatcher.getDriverLimit() > 0 && !isSmall;
+        final boolean isSmall = !ctx.getCairoEngine().getBatchTestHooks().isSmallDataShared() && BatchRuntime.isSmall(rowBound());
+        final boolean hasActiveWorkers = !isSmall && BatchRuntime.hasActiveWorkers(ctx, execDrivers);
         final boolean isOverBudget = exceedsStoreBudget(tracker);
         // Skip SpliceStore materialization completely on single-worker runtime or tight MemoryTracker limits.
         isStreamingFallback = (!isFixed && !hasActiveWorkers) || isOverBudget;
         if (analysis != null && isStreamingFallback && readers.size() > 1) {
             analysis.addFact(this, "execution", isOverBudget ? "streamed on one driver within the memory limit" : "streamed on one driver");
         }
-        if (isStreamingFallback) {
-            if (leftBuild != null) {
+        if (leftBuild != null) {
+            if (isStreamingFallback) {
                 leftBuild.openForStream(open);
-            }
-            if (openRightStreamStep != null) {
-                open.then(openRightStreamStep);
-            }
-        } else {
-            if (leftBuild != null) {
+            } else {
                 leftBuild.openForStored(open);
             }
-            if (openRightStoredStep != null) {
-                open.then(openRightStoredStep);
-            }
+        }
+        final BatchOpen.Step rightStep = isStreamingFallback ? openRightStreamStep : openRightStoredStep;
+        if (rightStep != null) {
+            open.then(rightStep);
         }
     }
 
@@ -1151,16 +1105,6 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
             if (segment != null) {
                 isStreamOpen = true;
                 streamPipeline.beginOpen(open);
-            }
-        }
-
-        void readEvidence(ExchangeEvidence sink) {
-            if (segment != null) {
-                if (isSegmentOpen) {
-                    segment.readSegmentEvidence(sink);
-                } else if (upstreamRows != null) {
-                    upstreamRows.readEvidence(sink);
-                }
             }
         }
 
@@ -1750,17 +1694,6 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
                 final long rightFrom = input.isStreamingFallback ? Long.MIN_VALUE : input.ranges.getFrom(true, range);
                 final long rightTo = input.isStreamingFallback ? Long.MAX_VALUE : input.ranges.getTo(true, range);
                 NativeSweepJoins.beginSpliceRows(driver.getAddress(), input.join, leftFrom, leftTo, rightFrom, rightTo, range == 0);
-            }
-        }
-
-        @Override
-        public void readEvidence(ExchangeEvidence sink) {
-            pool.readEvidence(sink);
-            if (left != null) {
-                left.getPipeline().readEvidence(sink);
-            }
-            if (right != null) {
-                right.getPipeline().readEvidence(sink);
             }
         }
 

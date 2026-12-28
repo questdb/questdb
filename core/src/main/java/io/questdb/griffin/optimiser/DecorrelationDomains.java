@@ -200,7 +200,6 @@ final class DecorrelationDomains implements Mutable {
             final JoinInput input = prefixInputs.getQuick(i);
             output.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
         }
-        output.setTimestampColumnId(LogicalPlans.joinTimestampColumnId(prefix, prefix.getOrderedInputs().size()));
         return prefix;
     }
 
@@ -405,7 +404,6 @@ final class DecorrelationDomains implements Mutable {
         join.addInput(planNodes.joinInputs.next().of(domain, JoinKind.CROSS, ctx.domainAlias(), position));
         join.getOutput().copyFrom(source.getOutput());
         join.getOutput().addMissingColumnsFrom(domain.getOutput());
-        join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, 2));
         join.setDomainCrossed(true);
         return join;
     }

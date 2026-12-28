@@ -106,14 +106,8 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     // the base window byte limit from delivery.decodeWindowBytes(), narrowed while large pages stay reserved
     private long baseWindowBytes;
     private SqlExecutionCircuitBreakerWrapper circuitBreaker;
-    // the leases collected at the end of the last execution
-    private long collectedLeases;
-    // the most bytes the decoded frames of a lookup of the pipeline took at once in this execution, see measureFrames
-    private long frameBytesPeak;
     // the decompressed pages of the frames the lookups of the driver's pipeline decode in its morsel, see admitFrames
     private long framePageBytes;
-    // the most frame pages the driver reserved in this execution
-    private long framePagePeak;
     // the frame pages a lookup asked for that the delivery did not admit, which the driver waits for, and whether the
     // execution had measured them
     private long framePageRequest;
@@ -134,21 +128,15 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     private int launchChild1 = -1;
     private int launchChild2 = -1;
     private MemoryTracker memoryTracker;
-    // the morsels the driver completed in this execution
-    private long morsels;
+    private @Nullable PlanAnalysis metrics;
     private int ordinal;
     // the test hook of the execution's engine that runs each time the driver parks for the pages of others, or null
     private @Nullable Runnable pageWaitObserver;
-    // the windows whose pages the driver waited for, and the most pages it reserved for a window, in this execution
-    private long pageWaits;
     private BatchLease pending;
     // per-driver protocol encoder when parallel driver-side encoding is enabled, null otherwise
     private @Nullable DriverProtocolEncoder protocolEncoder;
     // the decompressed pages the driver reserved in its tracker for the windows of its morsel, see admitPages
     private long reservedPageBytes;
-    private long reservedPagePeak;
-    // the batches that the local sinks took from the driver in this execution
-    private long sinkBatches;
     // the lease the driver produces into, or gets for its next output
     private BatchLease spare;
     // the outputs of the pipeline's stages, or null before the driver first publishes batches to the segment's delivery
@@ -369,14 +357,8 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             initCircuitBreaker(executionContext);
         }
         memoryTracker = executionContext.getMemoryTracker();
+        metrics = PlanAnalysis.metricsOf(executionContext);
         pageWaitObserver = engine.getBatchTestHooks().getPageWaitObserver();
-        frameBytesPeak = 0;
-        framePagePeak = 0;
-        collectedLeases = 0;
-        morsels = 0;
-        sinkBatches = 0;
-        pageWaits = 0;
-        reservedPagePeak = 0;
         if (memoryTracker != null && memoryTracker.hasLimit()) {
             memoryTracker.getBudget().register(pageAccount);
         }
@@ -485,7 +467,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         frameHolderCaps.add(cap);
         // frames no lookup measured yet the step keeps as it reads them, so it decodes none twice, and measures them
         lookup.capFrames(cap > 0 ? cap : Long.MAX_VALUE);
-        framePagePeak = Math.max(framePagePeak, framePageBytes);
+        if (metrics != null) {
+            metrics.maxMetric(PlanAnalysis.Metric.FRAME_PAGE_BYTES, framePageBytes);
+        }
         return true;
     }
 
@@ -581,13 +565,18 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             // a driver parks with no pages, so drivers that hold pages and wait for one another let one of them go on
             letGoOfPages();
         }
-        // Increment pageWaits and snapshot the observer and budget BEFORE parking so the driver touches none of its
+        // Record page wait and snapshot the observer and budget BEFORE parking so the driver touches none of its
         // own fields after admitPages() parks it and makes it visible to wakeups on another worker.
         final Runnable observer = pageWaitObserver;
         final QueryBudget budget = pageAccount.getBudget();
-        pageWaits++;
+        final PlanAnalysis activeMetrics = metrics;
+        if (activeMetrics != null) {
+            activeMetrics.addMetric(PlanAnalysis.Metric.PAGE_WAITS, 1);
+        }
         if (delivery.admitPages(ordinal, this, wanted, true, true)) {
-            pageWaits--;
+            if (activeMetrics != null) {
+                activeMetrics.addMetric(PlanAnalysis.Metric.PAGE_WAITS, -1);
+            }
             holdPages(wanted);
             return true;
         }
@@ -612,9 +601,14 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         letGoOfPages();
         final Runnable observer = pageWaitObserver;
         final QueryBudget budget = pageAccount.getBudget();
-        pageWaits++;
+        final PlanAnalysis activeMetrics = metrics;
+        if (activeMetrics != null) {
+            activeMetrics.addMetric(PlanAnalysis.Metric.PAGE_WAITS, 1);
+        }
         if (delivery.admitPages(ordinal, this, wanted, isFramePageRequestMeasured, true)) {
-            pageWaits--;
+            if (activeMetrics != null) {
+                activeMetrics.addMetric(PlanAnalysis.Metric.PAGE_WAITS, -1);
+            }
             framePageBytes = wanted;
             updateWindowByteLimit();
             return true;
@@ -710,7 +704,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             source.finishFrame();
         }
         final int completed = ordinal;
-        morsels++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.MORSELS, 1);
+        }
         CairoException.rethrowCleanupFailure(leaveMorsel(null));
         if (segment.isAlone() && !segment.isLeading()) {
             scheduler.complete();
@@ -960,14 +956,18 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         final int index = frameHolders.indexOf(lookup);
         assert index >= 0;
         final long frames = lookup.measureFrames();
-        frameBytesPeak = Math.max(frameBytesPeak, frames);
+        if (metrics != null) {
+            metrics.maxMetric(PlanAnalysis.Metric.FRAME_BYTES, frames);
+        }
         final long reserved = frameHolderCaps.getQuick(index);
         final long extra = frames - reserved;
         if (extra > 0) {
             final QueryBudget budget = memoryTracker.getBudget();
             budget.reserveDecodePages(pageAccount, reservedPageBytes + framePageBytes + extra, true, true, true, null);
             framePageBytes += extra;
-            framePagePeak = Math.max(framePagePeak, framePageBytes);
+            if (metrics != null) {
+                metrics.maxMetric(PlanAnalysis.Metric.FRAME_PAGE_BYTES, framePageBytes);
+            }
             updateWindowByteLimit();
             frameHolderCaps.setQuick(index, frames);
             lookup.capFrames(frames);
@@ -988,7 +988,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     private void holdPages(long bytes) {
         final long released = reservedPageBytes - bytes;
         reservedPageBytes = bytes;
-        reservedPagePeak = Math.max(reservedPagePeak, bytes);
+        if (metrics != null) {
+            metrics.maxMetric(PlanAnalysis.Metric.RESERVED_PAGE_BYTES, bytes);
+        }
         if (released > 0 && memoryTracker.getBudget().releaseDecodePages(pageAccount, released)) {
             memoryTracker.getBudget().wakeCapacityWaiters();
         }
@@ -1274,17 +1276,6 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    void readDecodeEvidence(ExchangeEvidence sink) {
-        source.addDecodeEvidence(sink);
-        sink.addPages(pageWaits, reservedPagePeak);
-        sink.addFrames(frameBytesPeak, framePagePeak);
-        sink.addMorsels(morsels, sinkBatches);
-        sink.addRelease(collectedLeases, 0);
-        if (isWindowCopierOpen) {
-            sink.addWindowCopiedBytes(windowCopier.getCopiedBytes());
-        }
-    }
-
     /**
      * See {@link DriverSource#readWindowBytes}.
      */
@@ -1325,7 +1316,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             for (int i = 0, n = leases.size(); i < n && freeLeases.size() < n; i++) {
                 final BatchLease lease = leases.getQuick(i);
                 if (!lease.isFree()) {
-                    collectedLeases++;
+                    if (metrics != null) {
+                        metrics.addMetric(PlanAnalysis.Metric.COLLECTED_LEASES, 1);
+                    }
                     failure = lease.releaseOwners(failure);
                     putFreeLease(lease);
                 }
@@ -1388,7 +1381,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     private void acceptLocal(BatchView batch) {
         assert local != null;
         local.accept(driverIndex, ordinal, batch);
-        sinkBatches++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.SINK_BATCHES, 1);
+        }
     }
 
     /**

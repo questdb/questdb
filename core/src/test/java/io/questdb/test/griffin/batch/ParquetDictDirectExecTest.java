@@ -39,10 +39,9 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchRecord;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
@@ -102,8 +101,7 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         super.setUp();
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : readMode);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         // Use modest row groups and small data pages so multi-window same-RG and multi-RG paths both run.
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 6_000);
@@ -162,6 +160,7 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
 
             context.setQueryEngine(QueryEngine.BATCH);
             try (
+                    BatchMetrics metrics = BatchMetrics.open();
                     RecordCursorFactory factory = compiler.compile(distinctSql, context).getRecordCursorFactory();
                     RecordCursor cursor = factory.getCursor(context)
             ) {
@@ -189,9 +188,8 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                     actual.put('\n');
                 }
                 TestUtils.assertEquals(expected, actual);
-                final ExchangeEvidence evidence = new ExchangeEvidence();
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                Assert.assertTrue("LAYOUT_DICT must activate on SELECT DISTINCT v", evidence.getDictEncodedColumns() > 0);
+                Assert.assertTrue("LAYOUT_DICT must activate on SELECT DISTINCT v",
+                        metrics.get(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0);
             } finally {
                 context.setQueryEngine(previousEngine);
             }
@@ -338,13 +336,14 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
 
             // Also verify non-dict-eligible plain SELECT (no GROUP BY / DISTINCT / COUNT(DISTINCT))
             // does NOT activate LAYOUT_DICT and still matches LEGACY.
-            final ExchangeEvidence plainEvidence = assertMatchesLegacyWithDict(
+            final PlanAnalysis plainMetrics = assertMatchesLegacyWithDict(
                     compiler,
                     context,
                     "SELECT v, v2, k FROM dict_exec WHERE k <= 200 ORDER BY k",
                     false
             );
-            Assert.assertEquals("Plain SELECT must not request LAYOUT_DICT", 0L, plainEvidence.getDictEncodedColumns());
+            Assert.assertEquals("Plain SELECT must not request LAYOUT_DICT", 0L,
+                    plainMetrics.getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS));
         });
     }
 
@@ -436,9 +435,10 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                             "SELECT count(DISTINCT v) FROM " + tbl, true);
 
                     // `v_plain`: PLAIN on all Parquet partitions -> seamless fallback (dictEncodedColumns == 0) + exact parity!
-                    final ExchangeEvidence plainEv = assertMatchesLegacyWithDict(compiler, sqlExecutionContext,
+                    final PlanAnalysis plainEv = assertMatchesLegacyWithDict(compiler, sqlExecutionContext,
                             "SELECT v_plain, count() FROM " + tbl + " GROUP BY v_plain ORDER BY v_plain", false);
-                    Assert.assertEquals("PLAIN-only VARCHAR column must fall back to VARCHAR_SLICE", 0L, plainEv.getDictEncodedColumns());
+                    Assert.assertEquals("PLAIN-only VARCHAR column must fall back to VARCHAR_SLICE", 0L,
+                            plainEv.getMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS));
 
                     // `v_added`: absent in Day 1, RLE_DICTIONARY in Day 2, native in Day 3 -> exact parity + dict activated on Day 2!
                     assertMatchesLegacyWithDict(compiler, sqlExecutionContext,
@@ -903,7 +903,7 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
         });
     }
 
-    private static ExchangeEvidence assertMatchesLegacyWithDict(
+    private static PlanAnalysis assertMatchesLegacyWithDict(
             SqlCompiler compiler,
             SqlExecutionContext context,
             String sql,
@@ -912,7 +912,7 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
         return assertMatchesLegacyWithDict(compiler, context, sql, sql, isDictExpected);
     }
 
-    private static ExchangeEvidence assertMatchesLegacyWithDict(
+    private static PlanAnalysis assertMatchesLegacyWithDict(
             SqlCompiler compiler,
             SqlExecutionContext context,
             String batchSql,
@@ -926,18 +926,17 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
 
         context.setQueryEngine(QueryEngine.BATCH);
         try (
+                BatchMetrics metrics = BatchMetrics.open();
                 RecordCursorFactory factory = compiler.compile(batchSql, context).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(context)
         ) {
             final StringSink pass1 = new StringSink();
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, pass1);
 
-            final ExchangeEvidence evidence = new ExchangeEvidence();
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
             if (isDictExpected) {
                 Assert.assertTrue(
                         "Expected LAYOUT_DICT activation for query: " + batchSql + " (got dictEncodedColumns=0)",
-                        evidence.getDictEncodedColumns() > 0
+                        metrics.get(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS) > 0
                 );
             }
 
@@ -945,7 +944,7 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
             cursor.toTop();
             final StringSink pass2 = new StringSink();
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, pass2);
-            return evidence;
+            return metrics.metrics();
         } catch (AssertionError e) {
             throw new AssertionError(batchSql, e);
         } finally {

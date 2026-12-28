@@ -319,16 +319,6 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
         }
     }
 
-    /**
-     * Adds the evidence of the ordered gathers and the scans of the execution of the latest cursor open to
-     * {@code sink}: a prepared plan's later opens take other executions, such as after its first execution failed, see
-     * {@link BatchExecutionPool}.
-     */
-    @TestOnly
-    public void readExchangeEvidence(ExchangeEvidence sink) {
-        openedExecution.readExchangeEvidence(sink);
-    }
-
     @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;

@@ -65,10 +65,6 @@ final class WindowPeerKeys {
         this.width = width;
     }
 
-    IntList getColumns() {
-        return columns;
-    }
-
     /**
      * The bytes {@link #store} writes, the keys' widths together.
      */

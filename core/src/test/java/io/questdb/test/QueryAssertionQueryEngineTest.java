@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
@@ -772,7 +771,7 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
             }
             try (var ignored = TestExecutionMode.withModeForTesting(EngineMode.BATCH, ReadMode.RANDOM, ioSeed, "NoStrip#observed")) {
                 ((TestSqlExecutionContext) sqlExecutionContext).setQueryEngineUnpinned(QueryEngine.BATCH);
-                Assert.assertEquals(ColumnReadMode.IO, configuration.getBatchReadMode());
+                Assert.assertEquals(ScanReadMode.IO, configuration.getBatchReadMode());
                 Assert.assertTrue(TestExecutionMode.isReadModeObserved());
                 Assert.assertThrows(
                         "observing read mode must disable silent stripping of read: io",

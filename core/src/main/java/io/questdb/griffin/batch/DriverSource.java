@@ -36,9 +36,6 @@ import org.jetbrains.annotations.Nullable;
  */
 public interface DriverSource extends BatchSource {
 
-    default void addDecodeEvidence(ExchangeEvidence sink) {
-    }
-
     /**
      * The byte limit of the window the source reads ahead of the one it serves, which no lease reads yet: the source
      * asks for the window after it before it published, and the admission keeps it reserved beside that one. 0 for

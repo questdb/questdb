@@ -45,8 +45,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
@@ -113,8 +112,7 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
     public void setUp() {
         super.setUp();
         node1.setProperty(PropertyKey.CAIRO_SQL_COPY_EXPORT_ROOT, exportRoot);
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : readMode);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 4_096);
@@ -440,58 +438,61 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
 
             // 1. Dense unfiltered PLAIN scan over the 100%-borrowed column (wCap == 0, wRowBytes == pCap):
             //    WindowCopier must copy 0 bytes across mmap, io, AND direct_io!
-            final ExchangeEvidence pureDenseEv = readEvidence(
+            final PlanAnalysis pureDenseEv = readEvidence(
                     compiler,
                     context,
                     "SELECT " + borrowedCol + " FROM zc_lease"
             );
-            Assert.assertEquals("uncompressed PLAIN scan must decompress 0 pages", 0L, pureDenseEv.getDecompressedPages());
+            Assert.assertEquals("uncompressed PLAIN scan must decompress 0 pages", 0L, pureDenseEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
             Assert.assertTrue("dense scan must run parallel BatchDrivers through OrderedGather/WindowCopier",
-                    pureDenseEv.getMorsels() > 0L && pureDenseEv.getActiveDrivers() > 0 && pureDenseEv.getDecodeWindows() > 0L);
+                    pureDenseEv.getMetric(PlanAnalysis.Metric.MORSELS) > 0L
+                            && pureDenseEv.getMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS) > 0
+                            && pureDenseEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) > 0L);
             Assert.assertEquals(
                     "dense zero-copy PLAIN scan (wCap==0) must copy 0 bytes in WindowCopier (" + readMode + ", direct=" + isDirect + ")",
                     0L,
-                    pureDenseEv.getWindowCopiedBytes()
+                    pureDenseEv.getMetric(PlanAnalysis.Metric.WINDOW_COPIED_BYTES)
             );
 
             // 2. Dense unfiltered PLAIN scan over all columns: WindowCopier must also copy 0 bytes.
-            final ExchangeEvidence denseEv = readEvidence(
+            final PlanAnalysis denseEv = readEvidence(
                     compiler,
                     context,
                     "SELECT i0, i1, l0, l1, l2, l3, d0, ts FROM zc_lease"
             );
-            Assert.assertEquals("uncompressed PLAIN scan must decompress 0 pages", 0L, denseEv.getDecompressedPages());
+            Assert.assertEquals("uncompressed PLAIN scan must decompress 0 pages", 0L, denseEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
             Assert.assertEquals(
                     "dense unfiltered PLAIN scan must copy 0 bytes in WindowCopier (" + readMode + ", direct=" + isDirect + ")",
                     0L,
-                    denseEv.getWindowCopiedBytes()
+                    denseEv.getMetric(PlanAnalysis.Metric.WINDOW_COPIED_BYTES)
             );
 
             // 3. Selective filter (~5% rows) over the 100%-borrowed column (wCap == 0):
             //    - In mmap mode, SnapshotPages is not a PooledStorage and wCap == 0 -> WindowCopier copies 0 bytes.
             //    - In io/direct_io mode, WindowCopier copies the sparse filtered rows to release the much larger ChunkStorage.
-            final ExchangeEvidence selectiveEv = readEvidence(
+            final PlanAnalysis selectiveEv = readEvidence(
                     compiler,
                     context,
                     "SELECT " + borrowedCol + " FROM zc_lease WHERE " + borrowedCol + " % 20 = 0"
             );
-            Assert.assertEquals("uncompressed PLAIN scan must decompress 0 pages", 0L, selectiveEv.getDecompressedPages());
+            Assert.assertEquals("uncompressed PLAIN scan must decompress 0 pages", 0L, selectiveEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
             if ("mmap".equals(readMode)) {
-                Assert.assertEquals("mmap zero-copy (wCap==0) must not trigger WindowCopier copies", 0L, selectiveEv.getWindowCopiedBytes());
+                Assert.assertEquals("mmap zero-copy (wCap==0) must not trigger WindowCopier copies",
+                        0L, selectiveEv.getMetric(PlanAnalysis.Metric.WINDOW_COPIED_BYTES));
             } else {
                 Assert.assertTrue(
                         "selective filter in " + readMode + " (direct=" + isDirect + ") must exercise WindowCopier",
-                        selectiveEv.getWindowCopiedBytes() > 0L
+                        selectiveEv.getMetric(PlanAnalysis.Metric.WINDOW_COPIED_BYTES) > 0L
                 );
             }
 
             // 4. Selective filter feeding ORDER BY + GROUP BY + JOIN + WINDOW so BatchLeases pin SnapshotPages/ChunkStorage.
-            final ExchangeEvidence sortEv = readEvidence(
+            final PlanAnalysis sortEv = readEvidence(
                     compiler,
                     context,
                     "SELECT i0, i1, l0, l1, d0, ts FROM zc_lease WHERE i0 % 100 = 0 ORDER BY l0 DESC"
             );
-            Assert.assertEquals("uncompressed PLAIN scan must decompress 0 pages", 0L, sortEv.getDecompressedPages());
+            Assert.assertEquals("uncompressed PLAIN scan must decompress 0 pages", 0L, sortEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
 
             readEvidence(compiler, context, "SELECT i0 % 13 AS grp, count(), sum(l0), avg(d0) FROM zc_lease GROUP BY grp ORDER BY grp");
             readEvidence(compiler, context, "SELECT i0, l0, sum(l0) OVER (ORDER BY ts) FROM zc_lease WHERE i0 % 50 = 0");
@@ -577,20 +578,20 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
             //    2024-06-01 (leaving 7999 rows unread in that partition), DROP 2024-06-01, then
             //    drain all remaining rows and verify exact pre-drop LEGACY parity.
             createDropPartitionTable(engine, context, "zc_drop");
-            final ExchangeEvidence winEv = assertStreamingDropPartitionParity(
+            final PlanAnalysis winEv = assertStreamingDropPartitionParity(
                     engine,
                     compiler,
                     context,
                     "zc_drop",
                     "SELECT k, x, d, ts FROM zc_drop"
             );
-            Assert.assertTrue("streaming scan must use DecodeWindows", winEv.getDecodeWindows() > 0L);
+            Assert.assertTrue("streaming scan must use DecodeWindows", winEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) > 0L);
 
             // 2. Streaming query over non-windowed RangeSelection / decodeNonWindowed path
             //    (drawsInTurns forces batchRowCount = Integer.MAX_VALUE so isWindowedMorsel() is
             //    false in mmap mode): read only row 0 of 2024-06-01, DROP 2024-06-01, drain all.
             createDropPartitionTable(engine, context, "zc_drop_nw");
-            final ExchangeEvidence nwEv = assertStreamingDropPartitionParity(
+            final PlanAnalysis nwEv = assertStreamingDropPartitionParity(
                     engine,
                     compiler,
                     context,
@@ -598,7 +599,8 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
                     "SELECT k, x, d, ts, (rnd_int(0, 1, 0) * 0) r FROM zc_drop_nw WHERE k >= 0 AND rnd_int(0, 1, 0) >= 0"
             );
             if ("mmap".equals(readMode)) {
-                Assert.assertEquals("non-windowed RangeSelection must decode 0 windows", 0L, nwEv.getDecodeWindows());
+                Assert.assertEquals("non-windowed RangeSelection must decode 0 windows",
+                        0L, nwEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
             }
 
             // 3. Tight MemoryTracker: verify clean eviction/OOM with 0 refcount leaks and full recovery afterwards.
@@ -673,33 +675,34 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
 
             // 1. End-to-end windowed DecodeWindows late-materialization (Phase 1 borrows filterCol,
             //    Phase 2 decodes payload columns) across mmap, io, and direct_io.
-            final ExchangeEvidence sparseEv = readEvidence(
+            final PlanAnalysis sparseEv = readEvidence(
                     compiler,
                     context,
                     "SELECT " + filterCol + ", x, d, l2, ts FROM zc_late WHERE " + filterCol + " % 200 = 0"
             );
-            Assert.assertEquals(0L, sparseEv.getDecompressedPages());
-            Assert.assertTrue(sparseEv.getDecodeWindows() > 0L);
+            Assert.assertEquals(0L, sparseEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+            Assert.assertTrue(sparseEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) > 0L);
 
-            final ExchangeEvidence backwardVarEv = readEvidence(
+            final PlanAnalysis backwardVarEv = readEvidence(
                     compiler,
                     context,
                     "SELECT " + filterCol + ", x, d, l2, v, ts FROM zc_late WHERE " + filterCol + " % 200 = 0 ORDER BY ts DESC"
             );
-            Assert.assertEquals(0L, backwardVarEv.getDecompressedPages());
-            Assert.assertTrue(backwardVarEv.getDecodeWindows() > 0L);
+            Assert.assertEquals(0L, backwardVarEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+            Assert.assertTrue(backwardVarEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) > 0L);
 
             assertMatchesLegacy(compiler, context, "SELECT " + filterCol + ", x, d, l2, ts FROM zc_late WHERE " + filterCol + " % 5 = 0");
             assertMatchesLegacy(compiler, context, "SELECT " + filterCol + ", x, d, l2, v, ts FROM zc_late WHERE " + filterCol + " % 200 = 0 ORDER BY d DESC");
 
             // 2. Non-windowed RangeSelection path over the same table.
-            final ExchangeEvidence nwEv = readEvidence(
+            final PlanAnalysis nwEv = readEvidence(
                     compiler,
                     context,
                     "SELECT " + filterCol + ", x, d, l2, ts, (rnd_int(0, 1, 0) * 0) r FROM zc_late WHERE " + filterCol + " % 200 = 0 AND rnd_int(0, 1, 0) >= 0"
             );
             if ("mmap".equals(readMode)) {
-                Assert.assertEquals("non-windowed RangeSelection must decode 0 windows", 0L, nwEv.getDecodeWindows());
+                Assert.assertEquals("non-windowed RangeSelection must decode 0 windows",
+                        0L, nwEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
             }
 
             // 3. Direct Phase 1 borrow + Phase 2 decodeRemainingColumns (underlying RangeSelection.readFilterPayload
@@ -838,7 +841,7 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
         readEvidence(compiler, context, sql);
     }
 
-    private static ExchangeEvidence assertStreamingDropPartitionParity(
+    private static PlanAnalysis assertStreamingDropPartitionParity(
             CairoEngine engine,
             SqlCompiler compiler,
             SqlExecutionContext context,
@@ -852,6 +855,7 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
 
         context.setQueryEngine(QueryEngine.BATCH);
         try (
+                BatchMetrics metrics = BatchMetrics.open();
                 RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(context)
         ) {
@@ -871,9 +875,7 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
                 CursorPrinter.println(cursor.getRecord(), metadata, actual);
             }
             TestUtils.assertEquals(expected, actual);
-            final ExchangeEvidence evidence = new ExchangeEvidence();
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            return evidence;
+            return metrics.metrics();
         } finally {
             context.setQueryEngine(previousEngine);
         }
@@ -981,20 +983,19 @@ public class ParquetPlainZeroCopyTest extends AbstractCairoTest {
         return new TestWorkerPool("plain-zc", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
     }
 
-    private static ExchangeEvidence readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
+    private static PlanAnalysis readEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
         final StringSink expected = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.LEGACY);
         TestUtils.printSql(compiler, context, sql, expected);
         context.setQueryEngine(QueryEngine.BATCH);
         try (
+                BatchMetrics metrics = BatchMetrics.open();
                 RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(context)
         ) {
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-            final ExchangeEvidence evidence = new ExchangeEvidence();
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            return evidence;
+            return metrics.metrics();
         } catch (AssertionError e) {
             throw new AssertionError(sql, e);
         } finally {

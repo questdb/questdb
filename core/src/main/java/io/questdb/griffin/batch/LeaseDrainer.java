@@ -26,29 +26,20 @@ package io.questdb.griffin.batch;
 
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.std.datetime.NanosecondClock;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * Stages leases removed under a gather monitor and returns them to their owning drivers outside the monitor.
  */
 final class LeaseDrainer {
-    private final @Nullable NanosecondClock clock;
     private final ObjList<BatchLease> draining = new ObjList<>();
-    private final @Nullable ExchangeEvidence evidence;
     private final Object monitor;
     private final ObjList<BatchLease> released = new ObjList<>();
     private boolean isDraining;
     private int waiters;
 
     LeaseDrainer(Object monitor) {
-        this(monitor, null, null);
-    }
-
-    LeaseDrainer(Object monitor, @Nullable NanosecondClock clock, @Nullable ExchangeEvidence evidence) {
         this.monitor = monitor;
-        this.clock = clock;
-        this.evidence = evidence;
     }
 
     void add(BatchLease lease) {
@@ -60,7 +51,6 @@ final class LeaseDrainer {
      * remain staged.
      */
     @Nullable Throwable drainOwned(@Nullable Throwable failure) {
-        final boolean isTimed = OrderedGather.IS_LOCK_TIMED && clock != null && evidence != null;
         while (true) {
             try {
                 for (int i = draining.size() - 1; i >= 0; i--) {
@@ -84,22 +74,15 @@ final class LeaseDrainer {
                 throw th;
             }
             synchronized (monitor) {
-                final long lockAcquired = isTimed ? clock.getTicks() : 0;
-                try {
-                    if (released.size() == 0) {
-                        isDraining = false;
-                        if (waiters > 0) {
-                            monitor.notifyAll();
-                        }
-                        return failure;
+                if (released.size() == 0) {
+                    isDraining = false;
+                    if (waiters > 0) {
+                        monitor.notifyAll();
                     }
-                    draining.addAll(released);
-                    released.clear();
-                } finally {
-                    if (isTimed) {
-                        evidence.addLockHold(clock.getTicks() - lockAcquired);
-                    }
+                    return failure;
                 }
+                draining.addAll(released);
+                released.clear();
             }
         }
     }
@@ -113,7 +96,6 @@ final class LeaseDrainer {
 
     @Nullable Throwable returnReleased(@Nullable Throwable failure, boolean isWaitingForDrain) {
         boolean isInterrupted = false;
-        final boolean isTimed = OrderedGather.IS_LOCK_TIMED && clock != null && evidence != null;
         final boolean isOwned;
         try {
             synchronized (monitor) {
@@ -129,14 +111,7 @@ final class LeaseDrainer {
                         }
                     }
                 }
-                final long lockAcquired = isTimed ? clock.getTicks() : 0;
-                try {
-                    isOwned = tryBeginDrain();
-                } finally {
-                    if (isTimed) {
-                        evidence.addLockHold(clock.getTicks() - lockAcquired);
-                    }
-                }
+                isOwned = tryBeginDrain();
             }
             return isOwned ? drainOwned(failure) : failure;
         } finally {

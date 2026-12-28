@@ -283,7 +283,6 @@ final class OptimiserContext implements Mutable {
             project.getExpressions().add(columnAt(input, i, plan.getPosition()));
             project.getOutput().addColumnFrom(input, i);
         }
-        project.getOutput().setTimestampIndex(input.getTimestampIndex());
         return project;
     }
 

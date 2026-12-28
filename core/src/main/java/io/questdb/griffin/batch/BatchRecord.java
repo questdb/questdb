@@ -421,13 +421,6 @@ public final class BatchRecord implements Record, QuietCloseable {
         return address == 0 ? TableUtils.NULL_LEN : Unsafe.getInt(address);
     }
 
-    /**
-     * The dictionary of the keys of SYMBOL column {@code col} in the current batch.
-     */
-    SymbolTable getSymbolTable(int col) {
-        return batch.getColumn(col).getSymbolTable();
-    }
-
     // a SYMBOL column lowered as text holds the text for its consumer, a table writer, which reads it with getSymA
     @Override
     public CharSequence getSymA(int col) {

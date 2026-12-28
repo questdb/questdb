@@ -187,14 +187,6 @@ final class DeltaExtentReads extends BufferOwner implements FileReadListener {
         return readBytes;
     }
 
-    boolean isIdle() {
-        return phase == PHASE_IDLE;
-    }
-
-    boolean isReady() {
-        return phase == PHASE_READY;
-    }
-
     /**
      * Releases the creator's reference. Cancels queued tasks/reads without blocking; if any
      * task or read is executing on a worker, hands cleanup over to its completion.

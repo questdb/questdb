@@ -30,7 +30,7 @@ import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -58,14 +58,12 @@ final class BatchSort implements BatchOperator {
     private final SortedRows.Reader reader;
     private final SortedRows rows;
     private SqlExecutionCircuitBreaker circuitBreaker;
-    // the sort stopped reading its input before it ended in this execution, as the rows after the last group rank after
-    // those the LIMIT keeps
-    private boolean hasStoppedEarly;
     private SymbolTableSource input;
     private long inputSize;
     private boolean isEmitting;
     // the payload computes the batch the sort emitted last
     private boolean isProjecting;
+    private @Nullable PlanAnalysis metrics;
     private long nextRow;
 
     /**
@@ -106,12 +104,12 @@ final class BatchSort implements BatchOperator {
         this.input = input;
         this.inputSize = inputSize;
         circuitBreaker = executionContext.getCircuitBreaker();
-        hasStoppedEarly = false;
+        metrics = PlanAnalysis.metricsOf(executionContext);
         isEmitting = false;
         isProjecting = false;
         nextRow = 0;
         rows.beginOpen(input, inputSize, this, open);
-        reader.open(executionContext.getMemoryTracker(), payload != null ? payload.traits().ownedRowBytes() : 0);
+        reader.open(executionContext.getMemoryTracker(), payload != null ? payload.traits().ownedRowBytes() : 0, metrics);
         if (payload != null) {
             emitted.open(executionContext.getMemoryTracker());
             if (payload.waitsAtOpen()) {
@@ -139,7 +137,9 @@ final class BatchSort implements BatchOperator {
             output.setRowCount(0);
             return Progress.NEED_INPUT;
         }
-        hasStoppedEarly = true;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.EARLY_STOPPED_SORTS, 1);
+        }
         order();
         return emit(output);
     }
@@ -173,16 +173,8 @@ final class BatchSort implements BatchOperator {
     }
 
     @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        sink.addEmittedBatch(reader.getPeakBytes());
-        if (hasStoppedEarly) {
-            sink.addEarlyStoppedSort();
-        }
-        rows.readEvidence(sink);
-    }
-
-    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
+        metrics = null;
         if (payload != null) {
             try {
                 failure = payload.release(failure);

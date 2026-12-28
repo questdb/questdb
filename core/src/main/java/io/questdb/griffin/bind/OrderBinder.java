@@ -620,6 +620,9 @@ final class OrderBinder implements Mutable {
             // Source ordering needed a hidden output absent from the visible projection;
             // projecting the same value through another alias does not retain its designation.
             project.getOutput().setTimestampIndex(-1);
+            if (sort.getOutput().getTimestampIndex() >= 0) {
+                project.markTimestampSuppressed();
+            }
         }
         return project;
     }
@@ -710,22 +713,30 @@ final class OrderBinder implements Mutable {
         final int preferredTimestampIndex = output.getColumnIndexById(ctx.scope().preferredTimestampColumnId);
         // A computed projection designates the last plain reference, as the virtual factory does.
         final boolean isLastReference = !LogicalPlans.isColumnReferenceProjection(project);
+        boolean hasTimestampCandidate = false;
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             if (project.getExpressions().getQuick(i) instanceof ColumnExpression column && column.getColumnId() == timestampId
-                    && output.getColumnType(i) == timestampType
-                    && (column.isDirectReference() || i == orderedProjectionIndex)
-                    && (preferredTimestampIndex < 0 || orderedProjectionIndex >= 0 || i == preferredTimestampIndex)
-                    && !ctx.scope().isTranslatingCopy(output.getColumnId(i))
-                    && !ctx.scope().isNonTimestampReference(output.getColumnId(i))) {
-                if (i == orderedProjectionIndex
-                        || output.getTimestampIndex() < 0
-                        || orderedProjectionIndex < 0 && (isLastReference
-                        || Chars.equalsIgnoreCase(output.getColumnName(i), timestampName))) {
-                    output.setTimestampIndex(i);
+                    && output.getColumnType(i) == timestampType) {
+                if (!column.isCast()) {
+                    hasTimestampCandidate = true;
+                }
+                if ((column.isDirectReference() || i == orderedProjectionIndex)
+                        && (preferredTimestampIndex < 0 || orderedProjectionIndex >= 0 || i == preferredTimestampIndex)
+                        && !ctx.scope().isTranslatingCopy(output.getColumnId(i))
+                        && !ctx.scope().isNonTimestampReference(output.getColumnId(i))) {
+                    if (i == orderedProjectionIndex
+                            || output.getTimestampIndex() < 0
+                            || orderedProjectionIndex < 0 && (isLastReference
+                            || Chars.equalsIgnoreCase(output.getColumnName(i), timestampName))) {
+                        output.setTimestampIndex(i);
+                    }
                 }
             }
         }
         designateTimestampOffset(project);
+        if (output.getTimestampIndex() < 0 && hasTimestampCandidate) {
+            project.markTimestampSuppressed();
+        }
     }
 
     /**

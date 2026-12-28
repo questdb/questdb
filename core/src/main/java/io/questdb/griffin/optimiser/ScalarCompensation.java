@@ -386,8 +386,6 @@ final class ScalarCompensation implements Mutable {
         join.addInput(domainInput);
         join.getOutput().copyFrom(source.getOutput());
         join.getOutput().addMissingColumnsFrom(domain.getOutput());
-        // the RIGHT step null-extends the source
-        join.getOutput().setTimestampIndex(-1);
         for (int k = base; k < domainBase; k++) {
             final int key = mapping.columnIdAt(k);
             final int domainKey = mapping.columnIdAt(domainBase + k - base);

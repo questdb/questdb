@@ -28,8 +28,8 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
@@ -59,7 +59,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 /**
  * One driver's reader of the morsels it claims. It copies the frame of a morsel as it claims it and keeps no other,
@@ -106,8 +105,6 @@ public final class MorselSource extends MorselReaderBase {
     private static final int COAL_COPIED_FRAMES = 2;
     private static final int COAL_DEFERRED_PARTITIONS = 1;
     private static final int COAL_NONE = 0;
-    // the pools the source built in this execution to view the frames of the address cache
-    private long builtPools;
     private boolean isCoalBackward;
     private @Nullable IntList coalColumnIndexes;
     private @Nullable IntList coalColumnSizeShifts;
@@ -132,14 +129,10 @@ public final class MorselSource extends MorselReaderBase {
     private long coalSubHi;
     private long coalSubLo;
     private int coalTotalRows;
-    // the columns of decoded frames the storages of the source converted to their current type in this execution, which
-    // only the thread that reads the source converts
-    private volatile long convertedColumnCount;
-    private volatile long dictEncodedColumnCount;
     private SqlExecutionContext executionContext;
     private long frameScanOffset = -1;
+    private boolean hasReportedStoredFrame;
     private boolean hasStorageValues;
-    private boolean hasUsedStorages;
     // whether the source reads a morsel it claimed, whose batches may outlive it, or frames an operator views by index
     private boolean isMorsel;
     // whether the source bound a single native mapped frame directly via tryBindSingleFrame()
@@ -151,6 +144,7 @@ public final class MorselSource extends MorselReaderBase {
     private boolean isViewPoolOpen;
     // the selections of the reads that choose their rows by key, or null before the first of them, see keySelections()
     private @Nullable KeySelections keySelections;
+    private @Nullable PlanAnalysis metrics;
     private long pendingWarmByteLimit = -1;
     // the pool through which the source views the frames of the address cache, built with the first view and kept for
     // the views of later executions
@@ -195,17 +189,6 @@ public final class MorselSource extends MorselReaderBase {
         this.range = new RangeSelection(this);
         this.keySelections = predicate != null ? new KeySelections(this, predicate) : null;
         this.selection = range;
-    }
-
-    @Override
-    @TestOnly
-    public void addDecodeEvidence(ExchangeEvidence sink) {
-        windows.addDecodeEvidence(sink, hasUsedStorages ? storages.freshStorages() : 0, hasUsedStorages ? storages.builtStorages() : 0);
-        // the source holds the addresses of the frame it claimed last
-        sink.addFrameStore(builtPools, hasUsedStorages ? storages.builtDecoders() : 0, morselFrame.isClaimed() ? 1 : 0, morselFrame.getAddressBytes());
-        sink.addConvertedColumns(convertedColumnCount);
-        sink.addDictEncodedColumns(dictEncodedColumnCount);
-        sink.addRelease(0, hasUsedStorages ? storages.releasedStorages() : 0);
     }
 
     long getPendingWarmByteLimit() {
@@ -302,14 +285,6 @@ public final class MorselSource extends MorselReaderBase {
         windows.forgetPages();
     }
 
-    /**
-     * The dictionaries of the scan, which the drivers of the scan share, see {@link ScanSymbols}.
-     */
-    @Override
-    public SymbolTableSource getScanSymbols() {
-        return scan.getScanSymbols();
-    }
-
     @Override
     public boolean isHeld() {
         return selection.isHeld();
@@ -381,9 +356,6 @@ public final class MorselSource extends MorselReaderBase {
         if (frame == null) {
             return false;
         }
-        builtPools = 0;
-        convertedColumnCount = 0;
-        dictEncodedColumnCount = 0;
         symbolTables.clear();
         final PageFrameCursor cursor = table.getPageFrameCursor();
         try {
@@ -414,21 +386,22 @@ public final class MorselSource extends MorselReaderBase {
         isMorsel = false;
         isDecoded = false;
         isStoragesOpen = false;
-        hasUsedStorages = false;
         return true;
     }
 
     @Override
     public void beginOpen(BatchOpen batchOpen) throws SqlException {
+        metrics = PlanAnalysis.metricsOf(batchOpen.getExecutionContext());
+        hasReportedStoredFrame = false;
+        if (metrics != null && addressCache == null && chunks == null) {
+            metrics.addMetric(PlanAnalysis.Metric.STORED_FRAME_BYTES, morselFrame.getAddressBytes());
+        }
         if (isSingleFrame) {
             return;
         }
         executionContext = batchOpen.getExecutionContext();
         tracker = executionContext.getMemoryTracker();
-        builtPools = 0;
-        convertedColumnCount = 0;
-        dictEncodedColumnCount = 0;
-        windows.open(tracker);
+        windows.open(tracker, addressCache == null ? metrics : null);
         columnMapping.copyFrom(scan.getColumnMapping());
         range.setMemoryTracker(tracker);
         if (keySelections != null) {
@@ -441,7 +414,6 @@ public final class MorselSource extends MorselReaderBase {
         }
         hasStorageValues = coveringMapping != null || candidateColumns() != null;
         isStoragesOpen = false;
-        hasUsedStorages = false;
         pendingWarmByteLimit = -1;
         resetFrames();
         if (keySelections != null) {
@@ -553,6 +525,8 @@ public final class MorselSource extends MorselReaderBase {
             isStoragesOpen = false;
             failure = storages.release(failure);
         }
+        reportStoredFrame();
+        metrics = null;
         executionContext = null;
         tracker = null;
         failure = Misc.freeBestEffort(failure, coalPath);
@@ -896,7 +870,10 @@ public final class MorselSource extends MorselReaderBase {
             final ConvertedColumns converted = source.convertedColumns;
             final long conversions = converted.getConversionCount();
             if (converted.publish(memory, decodedRowHi, columnIndex, type, view)) {
-                convertedColumnCount += converted.getConversionCount() - conversions;
+                final long delta = converted.getConversionCount() - conversions;
+                if (delta > 0 && metrics != null && addressCache == null) {
+                    metrics.addMetric(PlanAnalysis.Metric.CONVERTED_COLUMNS, delta);
+                }
                 view.setDataOwner(view.getLayout() == ColumnView.LAYOUT_ABSENT ? null : owner);
                 return;
             }
@@ -912,7 +889,9 @@ public final class MorselSource extends MorselReaderBase {
                     );
                     view.isNativePage = false;
                     view.setDataOwner(owner);
-                    dictEncodedColumnCount++;
+                    if (metrics != null && addressCache == null) {
+                        metrics.addMetric(PlanAnalysis.Metric.DICT_ENCODED_COLUMNS, 1);
+                    }
                     return;
                 }
             }
@@ -1307,6 +1286,7 @@ public final class MorselSource extends MorselReaderBase {
     }
 
     private void claimed(int serial, boolean isDecoded, int rowLo, int rowHi, long frameScanOffset) {
+        reportStoredFrame();
         if (isDecoded) {
             ensureStoragesOpen();
             storages.ensureWritable();
@@ -1327,10 +1307,19 @@ public final class MorselSource extends MorselReaderBase {
     private void ensureStoragesOpen() {
         if (!isStoragesOpen) {
             isStoragesOpen = true;
-            hasUsedStorages = true;
-            storages.open(tracker, hasStorageValues, scan.isExternal(), scan.dictColumns());
+            storages.open(tracker, hasStorageValues, scan.isExternal(), scan.dictColumns(), addressCache == null ? metrics : null);
             if (pendingWarmByteLimit >= 0) {
                 storages.setWarmByteLimit(pendingWarmByteLimit);
+            }
+        }
+    }
+
+    private void reportStoredFrame() {
+        if (!hasReportedStoredFrame && metrics != null && addressCache == null && morselFrame.isClaimed()) {
+            hasReportedStoredFrame = true;
+            metrics.addMetric(PlanAnalysis.Metric.STORED_FRAMES, 1);
+            if (chunks != null) {
+                metrics.addMetric(PlanAnalysis.Metric.STORED_FRAME_BYTES, morselFrame.getAddressBytes());
             }
         }
     }
@@ -1364,7 +1353,9 @@ public final class MorselSource extends MorselReaderBase {
         if (viewPool == null) {
             viewPool = new PageFrameMemoryPool(configuration);
             viewPool.releaseUnreadFrames();
-            builtPools++;
+            if (metrics != null && addressCache == null) {
+                metrics.addMetric(PlanAnalysis.Metric.FRAME_POOLS, 1);
+            }
         }
         if (!isViewPoolOpen) {
             viewPool.setMemoryTracker(tracker);

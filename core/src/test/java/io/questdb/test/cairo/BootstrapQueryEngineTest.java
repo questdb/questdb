@@ -26,7 +26,6 @@ package io.questdb.test.cairo;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.QueryEngine;
@@ -286,7 +285,7 @@ public class BootstrapQueryEngineTest extends AbstractBootstrapTest {
     public void testTestServerMainRandomizesAndHonorsPinnedReadMode() throws Exception {
         assertMemoryLeak(() -> {
             // 1. Unpinned random read mode wraps TestServerMain's CairoConfiguration so resolveBatchReadMode draws all 3 modes
-            //    and direct getBatchReadMode()/isBatchReadDirectIoEnabled() agree with resolveBatchReadMode() once observed.
+            //    and direct getBatchReadMode() agrees with resolveBatchReadMode() once observed.
             try (var ignored = TestExecutionMode.withModeForTesting(EngineMode.BATCH, ReadMode.RANDOM, 42L, "BootstrapRandServer#test")) {
                 createDummyConfiguration();
                 try (TestServerMain serverMain = new TestServerMain(getServerMainArgs())) {
@@ -298,12 +297,7 @@ public class BootstrapQueryEngineTest extends AbstractBootstrapTest {
                     Assert.assertEquals("expected MMAP, IO, and DIRECT_IO draws on TestServerMain", 3, seen.size());
 
                     final ScanReadMode lastDrawn = cfg.resolveBatchReadMode();
-                    final ColumnReadMode observedCol = cfg.getBatchReadMode();
-                    final boolean isObservedDirect = cfg.isBatchReadDirectIoEnabled();
-                    final ScanReadMode observedScan = observedCol == ColumnReadMode.MMAP
-                            ? ScanReadMode.MMAP
-                            : (isObservedDirect ? ScanReadMode.DIRECT_IO : ScanReadMode.IO);
-                    Assert.assertEquals(lastDrawn, observedScan);
+                    Assert.assertEquals(lastDrawn, cfg.getBatchReadMode());
                     for (int i = 0; i < 10; i++) {
                         Assert.assertEquals(lastDrawn, cfg.resolveBatchReadMode());
                     }

@@ -30,7 +30,6 @@ import io.questdb.griffin.batch.BatchPipeline;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.DriverSegment;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.NullIncludingSymbolTable;
@@ -178,11 +177,6 @@ final class BatchRounds implements BatchOperator {
     @Override
     public boolean prepareInput() {
         return kernel.needsInput();
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        kernel.readEvidence(sink);
     }
 
     @Override

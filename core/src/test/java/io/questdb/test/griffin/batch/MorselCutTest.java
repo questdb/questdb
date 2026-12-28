@@ -33,8 +33,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberRuntime;
@@ -93,12 +92,12 @@ public class MorselCutTest extends AbstractCairoTest {
             }
             TestUtils.await(held);
             try {
-                final ExchangeEvidence evidence = new ExchangeEvidence();
+                final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                 Assert.assertEquals(1_999_999, run("SELECT count(*) FROM t WHERE x > 1_000_001", evidence, compiler, context), 0);
-                Assert.assertEquals(countMorsels(framesOf(frames * FRAME_ROWS)), evidence.getMorsels());
+                Assert.assertEquals(countMorsels(framesOf(frames * FRAME_ROWS)), evidence.getMetric(PlanAnalysis.Metric.MORSELS));
                 // a driver holds the claim outside the lock to open a frame, to take the addresses of one that the other
                 // opened, and to find that none is left
-                final long heldClaims = evidence.getHeldClaims();
+                final long heldClaims = evidence.getMetric(PlanAnalysis.Metric.HELD_CLAIMS);
                 Assert.assertTrue("held claims " + heldClaims, heldClaims > frames && heldClaims <= 2 * frames + 1);
             } finally {
                 release.countDown();
@@ -122,10 +121,10 @@ public class MorselCutTest extends AbstractCairoTest {
                 final int morselSize = SegmentInput.morselRows(rows, MORSEL_ROWS, DRIVERS, false);
                 final long morsels = countMorselsOf(morselSize, framesOf(rows));
                 for (String sql : new String[]{"SELECT sum(x) FROM t WHERE x > 0", "SELECT sum(x) FROM t WHERE s ~ '^[0-9]'"}) {
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                     Assert.assertEquals(sql, rows * (rows + 1L) / 2, run(sql, evidence, compiler, context), 0);
-                    Assert.assertEquals(sql + ", rows " + rows, morsels, evidence.getMorsels());
-                    Assert.assertEquals(sql + ", rows " + rows, Math.min(DRIVERS, morsels), evidence.getActiveDrivers());
+                    Assert.assertEquals(sql + ", rows " + rows, morsels, evidence.getMetric(PlanAnalysis.Metric.MORSELS));
+                    Assert.assertEquals(sql + ", rows " + rows, Math.min(DRIVERS, morsels), evidence.getMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS));
                 }
                 context.getCairoEngine().execute("DROP TABLE t", context);
             }
@@ -157,11 +156,11 @@ public class MorselCutTest extends AbstractCairoTest {
 
                 // Verify the requested read mode actually ran (io performs explicit reads, mmap does not)
                 context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
-                final ExchangeEvidence fixedEvidence = new ExchangeEvidence();
+                final PlanAnalysis fixedEvidence = PlanAnalysis.forMetrics();
                 final double modeSum = run("SELECT sum(d) FROM t", fixedEvidence, compiler, context);
                 Assert.assertEquals(modeResult[0], Double.doubleToRawLongBits(modeSum));
-                Assert.assertEquals(fixedMorsels, fixedEvidence.getMorsels());
-                Assert.assertEquals(mode, mode.equals("io"), fixedEvidence.getNeededReadBytes() > 0);
+                Assert.assertEquals(fixedMorsels, fixedEvidence.getMetric(PlanAnalysis.Metric.MORSELS));
+                Assert.assertEquals(mode, mode.equals("io"), fixedEvidence.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES) > 0);
 
                 if (mode.equals("mmap")) {
                     final int parallelMorsel = SegmentInput.morselRows(rows, MORSEL_ROWS, DRIVERS, false);
@@ -211,10 +210,10 @@ public class MorselCutTest extends AbstractCairoTest {
             // so the outer parallel segment reads all 80_000 rows from SortedInput across drivers.
             final String sql = "SELECT sum(x), first(x) FROM (SELECT x, k FROM t WHERE x % " + step + " = 0 ORDER BY k)";
             final long expectedSum = (long) step * sortedRows * (sortedRows + 1L) / 2L;
-            final ExchangeEvidence evidence = new ExchangeEvidence();
+            final PlanAnalysis evidence = PlanAnalysis.forMetrics();
             Assert.assertEquals(expectedSum, run(sql, evidence, compiler, context), 0);
-            Assert.assertEquals(scanMorsels + sortedMorsels, evidence.getMorsels());
-            Assert.assertEquals(DRIVERS, evidence.getActiveDrivers());
+            Assert.assertEquals(scanMorsels + sortedMorsels, evidence.getMetric(PlanAnalysis.Metric.MORSELS));
+            Assert.assertEquals(DRIVERS, evidence.getMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS));
         });
     }
 
@@ -231,10 +230,10 @@ public class MorselCutTest extends AbstractCairoTest {
                     + " UNION ALL "
                     + "SELECT x FROM (SELECT x, count(*) OVER (ORDER BY x) c FROM long_sequence(10_000))"
                     + ")";
-            final ExchangeEvidence evidence = new ExchangeEvidence();
+            final PlanAnalysis evidence = PlanAnalysis.forMetrics();
             final long expected = 80_000L * 80_001L / 2 + 10_000L * 10_001L / 2;
             Assert.assertEquals(expected, run(sql, evidence, compiler, context), 0);
-            Assert.assertEquals(DRIVERS, evidence.getActiveDrivers());
+            Assert.assertEquals(DRIVERS, evidence.getMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS));
         });
     }
 
@@ -271,10 +270,11 @@ public class MorselCutTest extends AbstractCairoTest {
     public void testLimitEndsTheScan() throws Exception {
         assertOnWorkers((compiler, context) -> {
             context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x FROM long_sequence(" + 12 * FRAME_ROWS + "))", context);
-            final ExchangeEvidence evidence = new ExchangeEvidence();
+            final PlanAnalysis evidence = PlanAnalysis.forMetrics();
             Assert.assertEquals(1, run("SELECT x FROM t WHERE x > 0 LIMIT 10", evidence, compiler, context), 0);
             // the drivers read no further ahead of the consumer than their window, which holds 4 morsels for each
-            Assert.assertTrue("morsels " + evidence.getMorsels(), evidence.getMorsels() <= 4 * DRIVERS);
+            final long actualMorsels = evidence.getMetric(PlanAnalysis.Metric.MORSELS);
+            Assert.assertTrue("morsels " + actualMorsels, actualMorsels <= 4 * DRIVERS);
         });
     }
 
@@ -327,16 +327,17 @@ public class MorselCutTest extends AbstractCairoTest {
                         context.getCairoEngine().execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
                     }
                     for (int i = 0; i < queries.length; i++) {
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                         final long sum = Double.doubleToRawLongBits(run(queries[i], evidence, compiler, context));
                         if (!isParquet) {
-                            Assert.assertEquals(queries[i], mode.equals("io"), evidence.getNeededReadBytes() > 0);
+                            Assert.assertEquals(queries[i], mode.equals("io"), evidence.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES) > 0);
                         }
+                        final long m = evidence.getMetric(PlanAnalysis.Metric.MORSELS);
                         if (morsels[i] > 0) {
-                            Assert.assertEquals(queries[i] + " parquet=" + isParquet, morsels[i], evidence.getMorsels());
+                            Assert.assertEquals(queries[i] + " parquet=" + isParquet, morsels[i], m);
                             Assert.assertEquals(queries[i] + " parquet=" + isParquet, sums[i], sum);
                         }
-                        morsels[i] = evidence.getMorsels();
+                        morsels[i] = m;
                         sums[i] = sum;
                     }
                     if (!isParquet) {
@@ -392,15 +393,16 @@ public class MorselCutTest extends AbstractCairoTest {
                     long expectedMorsels = 0;
                     for (int drivers = 1; drivers <= DRIVERS; drivers++) {
                         context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(drivers);
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                         final double value = run(sql, evidence, compiler, context);
                         final long bits = Double.doubleToRawLongBits(value);
+                        final long m = evidence.getMetric(PlanAnalysis.Metric.MORSELS);
                         if (drivers == 1) {
                             expectedBits = bits;
-                            expectedMorsels = evidence.getMorsels();
+                            expectedMorsels = m;
                         } else {
                             Assert.assertEquals(mode + " " + sql + " drivers=" + drivers, expectedBits, bits);
-                            Assert.assertEquals(mode + " " + sql + " drivers=" + drivers, expectedMorsels, evidence.getMorsels());
+                            Assert.assertEquals(mode + " " + sql + " drivers=" + drivers, expectedMorsels, m);
                         }
                     }
                     if (modeMorsels[i] > 0) {
@@ -444,60 +446,60 @@ public class MorselCutTest extends AbstractCairoTest {
             final String sumSql = "SELECT sum(v) FROM t";
             final long expectedSum = 400_000L * 400_001L / 2;
             try (RecordCursorFactory factory = compiler.compile(sumSql, context).getRecordCursorFactory()) {
-                final ExchangeEvidence cold = new ExchangeEvidence();
-                try (RecordCursor c = factory.getCursor(context)) {
+                final long coldHeldClaims;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor c = factory.getCursor(context)) {
                     Assert.assertTrue(c.hasNext());
                     Assert.assertEquals(expectedSum, c.getRecord().getLong(0));
                     Assert.assertFalse(c.hasNext());
+                    coldHeldClaims = metrics.get(PlanAnalysis.Metric.HELD_CLAIMS);
                 }
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(cold);
-                Assert.assertTrue("cold held claims=" + cold.getHeldClaims(), cold.getHeldClaims() > 0);
+                Assert.assertTrue("cold held claims=" + coldHeldClaims, coldHeldClaims > 0);
 
                 // Warm run: TableReader from pool already has all 4 partitions & active columns open.
-                final ExchangeEvidence warm = new ExchangeEvidence();
-                try (RecordCursor c = factory.getCursor(context)) {
+                final long warmHeldClaims;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor c = factory.getCursor(context)) {
                     Assert.assertTrue(c.hasNext());
                     Assert.assertEquals(expectedSum, c.getRecord().getLong(0));
                     Assert.assertFalse(c.hasNext());
+                    warmHeldClaims = metrics.get(PlanAnalysis.Metric.HELD_CLAIMS);
                 }
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(warm);
-                Assert.assertEquals("warm held claims=" + warm.getHeldClaims(), 0, warm.getHeldClaims());
+                Assert.assertEquals("warm held claims=" + warmHeldClaims, 0, warmHeldClaims);
             }
 
             // 2. Previously unread column `k` is not yet mapped on existing partitions, so cold run holds claims
             //    to open it, while warm run finds it already open; newly added `ALTER TABLE ADD COLUMN` also returns false.
             final String kSql = "SELECT sum(k) FROM t";
             try (RecordCursorFactory factory = compiler.compile(kSql, context).getRecordCursorFactory()) {
-                final ExchangeEvidence coldK = new ExchangeEvidence();
-                try (RecordCursor c = factory.getCursor(context)) {
+                final long coldKClaims;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor c = factory.getCursor(context)) {
                     Assert.assertTrue(c.hasNext());
                     Assert.assertEquals(expectedSum, c.getRecord().getLong(0));
                     Assert.assertFalse(c.hasNext());
+                    coldKClaims = metrics.get(PlanAnalysis.Metric.HELD_CLAIMS);
                 }
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(coldK);
-                Assert.assertTrue("unopened column k held claims=" + coldK.getHeldClaims(), coldK.getHeldClaims() > 0);
+                Assert.assertTrue("unopened column k held claims=" + coldKClaims, coldKClaims > 0);
 
-                final ExchangeEvidence warmK = new ExchangeEvidence();
-                try (RecordCursor c = factory.getCursor(context)) {
+                final long warmKClaims;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor c = factory.getCursor(context)) {
                     Assert.assertTrue(c.hasNext());
                     Assert.assertEquals(expectedSum, c.getRecord().getLong(0));
                     Assert.assertFalse(c.hasNext());
+                    warmKClaims = metrics.get(PlanAnalysis.Metric.HELD_CLAIMS);
                 }
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(warmK);
-                Assert.assertEquals("warm column k held claims=" + warmK.getHeldClaims(), 0, warmK.getHeldClaims());
+                Assert.assertEquals("warm column k held claims=" + warmKClaims, 0, warmKClaims);
             }
 
             // Two scans sharing one TableReaderSnapshot stay race-free and lock-free when active columns are open.
             final String selfUnionSql = "SELECT sum(v) FROM (SELECT v FROM t UNION ALL SELECT k::LONG v FROM t)";
             try (RecordCursorFactory factory = compiler.compile(selfUnionSql, context).getRecordCursorFactory()) {
-                final ExchangeEvidence warmShared = new ExchangeEvidence();
-                try (RecordCursor c = factory.getCursor(context)) {
+                final long sharedClaims;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor c = factory.getCursor(context)) {
                     Assert.assertTrue(c.hasNext());
                     Assert.assertEquals(2 * expectedSum, c.getRecord().getLong(0));
                     Assert.assertFalse(c.hasNext());
+                    sharedClaims = metrics.get(PlanAnalysis.Metric.HELD_CLAIMS);
                 }
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(warmShared);
-                Assert.assertEquals("shared snapshot held claims=" + warmShared.getHeldClaims(), 0, warmShared.getHeldClaims());
+                Assert.assertEquals("shared snapshot held claims=" + sharedClaims, 0, sharedClaims);
             }
 
             context.getCairoEngine().execute("ALTER TABLE t ADD COLUMN extra LONG", context);
@@ -505,9 +507,10 @@ public class MorselCutTest extends AbstractCairoTest {
                 // Newly added column has no mapped file in existing partitions, so helper stays conservatively false.
                 Assert.assertFalse(reader.hasAllNativePartitionsAndActiveColumnsOpen());
             }
-            final ExchangeEvidence coldExtra = new ExchangeEvidence();
+            final PlanAnalysis coldExtra = PlanAnalysis.forMetrics();
             Assert.assertEquals(0, run("SELECT count(extra) FROM t", coldExtra, compiler, context), 0);
-            Assert.assertTrue("added column held claims=" + coldExtra.getHeldClaims(), coldExtra.getHeldClaims() > 0);
+            final long coldExtraClaims = coldExtra.getMetric(PlanAnalysis.Metric.HELD_CLAIMS);
+            Assert.assertTrue("added column held claims=" + coldExtraClaims, coldExtraClaims > 0);
 
             // 3. Reusing a cached join plan with dynamic runtime filter interval pruning across executions:
             //    dynamicIntervalCursor stays non-null after detach(), while origPartitionFrameCursor resets cleanly.
@@ -550,11 +553,11 @@ public class MorselCutTest extends AbstractCairoTest {
         double result = 0;
         for (int drivers = leastDrivers; drivers <= DRIVERS; drivers++) {
             context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(drivers);
-            final ExchangeEvidence evidence = new ExchangeEvidence();
+            final PlanAnalysis evidence = PlanAnalysis.forMetrics();
             final double own = run(sql, evidence, compiler, context);
             final String message = sql + ", drivers " + drivers;
-            Assert.assertEquals(message, morsels, evidence.getMorsels());
-            Assert.assertEquals(message, drivers, evidence.getActiveDrivers());
+            Assert.assertEquals(message, morsels, evidence.getMetric(PlanAnalysis.Metric.MORSELS));
+            Assert.assertEquals(message, drivers, evidence.getMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS));
             Assert.assertTrue(message, drivers == leastDrivers || Double.doubleToRawLongBits(own) == Double.doubleToRawLongBits(result));
             result = own;
         }
@@ -562,9 +565,9 @@ public class MorselCutTest extends AbstractCairoTest {
     }
 
     private static void assertMorsels(String sql, String expected, long least, long most, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
-        final ExchangeEvidence evidence = new ExchangeEvidence();
+        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
         Assert.assertEquals(sql, Double.parseDouble(expected), run(sql, evidence, compiler, context), 0);
-        assertBetween(sql, least, most, evidence.getMorsels());
+        assertBetween(sql, least, most, evidence.getMetric(PlanAnalysis.Metric.MORSELS));
     }
 
     private static void assertOnWorkers(CutTest test) throws Exception {
@@ -615,8 +618,9 @@ public class MorselCutTest extends AbstractCairoTest {
         return frames;
     }
 
-    private static double run(String sql, ExchangeEvidence evidence, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
+    private static double run(String sql, PlanAnalysis evidence, SqlCompiler compiler, SqlExecutionContext context) throws Exception {
         try (
+                BatchMetrics ignored = BatchMetrics.open(evidence);
                 RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(context)
         ) {
@@ -628,7 +632,6 @@ public class MorselCutTest extends AbstractCairoTest {
             while (cursor.hasNext()) {
                 // reads the rest
             }
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
             return value;
         }
     }

@@ -35,6 +35,7 @@ import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.str.StringSink;
+import java.util.concurrent.atomic.AtomicLongArray;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -59,6 +60,8 @@ public final class PlanAnalysis {
     // the thread works for no step of the execution
     private static final int NO_STEP = -1;
     private static final FiberLocal<Worker> WORKER = new FiberLocal<>(Worker::new);
+    private final boolean isFullAnalysis;
+    private final AtomicLongArray metrics = new AtomicLongArray(Metric.VALUES.length);
     private final ObjList<Clock> clocks = new ObjList<>();
     // the clocks no thread uses
     private final ObjList<Clock> idleClocks = new ObjList<>();
@@ -79,10 +82,25 @@ public final class PlanAnalysis {
     private long totalNanos;
 
     public PlanAnalysis(ExplainNode root) {
+        this.isFullAnalysis = true;
         addSteps(root);
         stepCount = steps.size();
         stepData = new ObjList<>(stepCount);
         stepData.setPos(stepCount);
+    }
+
+    private PlanAnalysis() {
+        this.isFullAnalysis = false;
+        this.stepCount = 0;
+        this.stepData = new ObjList<>(0);
+    }
+
+    /**
+     * Lightweight metrics-only analysis for recording execution counters without step timing or
+     * altering execution fast paths.
+     */
+    public static PlanAnalysis forMetrics() {
+        return new PlanAnalysis();
     }
 
     /**
@@ -106,10 +124,52 @@ public final class PlanAnalysis {
     }
 
     /**
-     * The analysis of the execution that runs under {@code context}, or null for one that measures nothing.
+     * The full EXPLAIN ANALYZE analysis of the execution that runs under {@code context}, or null.
      */
     public static @Nullable PlanAnalysis of(SqlExecutionContext context) {
         return context instanceof CursorContext cursor ? cursor.getAnalysis() : null;
+    }
+
+    /**
+     * The active analysis recording execution metrics under {@code context} (either full EXPLAIN ANALYZE
+     * or a lightweight metrics-only collector), or null when metric recording is inactive.
+     */
+    public static @Nullable PlanAnalysis metricsOf(SqlExecutionContext context) {
+        if (context instanceof CursorContext cursor) {
+            return cursor.getMetrics();
+        }
+        return BatchTestHooks.activeMetrics();
+    }
+
+    public void addMetric(Metric metric, long delta) {
+        if (delta != 0) {
+            metrics.addAndGet(metric.ordinal(), delta);
+        }
+    }
+
+    public long getMetric(Metric metric) {
+        return metrics.get(metric.ordinal());
+    }
+
+    public boolean isFullAnalysis() {
+        return isFullAnalysis;
+    }
+
+    public void maxMetric(Metric metric, long value) {
+        final int idx = metric.ordinal();
+        long current = metrics.get(idx);
+        while (value > current) {
+            if (metrics.compareAndSet(idx, current, value)) {
+                return;
+            }
+            current = metrics.get(idx);
+        }
+    }
+
+    public void resetMetrics() {
+        for (int i = 0, n = Metric.VALUES.length; i < n; i++) {
+            metrics.set(i, 0L);
+        }
     }
 
     /**
@@ -352,6 +412,11 @@ public final class PlanAnalysis {
         root.setCpuNanos(cpuNanos);
         root.setTotalNanos(totalNanos);
         root.setPeakMemoryBytes(peakMem);
+        final long[] snapshot = new long[Metric.VALUES.length];
+        for (int i = 0; i < snapshot.length; i++) {
+            snapshot[i] = metrics.get(i);
+        }
+        root.setExecutionMetrics(snapshot);
     }
 
     synchronized void addMeter(StageMeter meter) {
@@ -676,6 +741,87 @@ public final class PlanAnalysis {
                     node.appendNote(noteSink.toString());
                 }
             }
+        }
+    }
+
+    /**
+     * Execution counters recorded when {@link PlanAnalysis#metricsOf} is active (EXPLAIN ANALYZE or metrics collection).
+     * Counters with a non-null {@link #getJsonKey()} are emitted in {@code EXPLAIN (ANALYZE, FORMAT JSON)} when non-zero.
+     */
+    public enum Metric {
+        ACTIVE_DRIVERS("activeDrivers"),
+        MORSELS("morsels"),
+        DECODE_WINDOWS("decodeWindows"),
+        DECOMPRESSED_PAGES("decompressedPages"),
+        LATE_WINDOWS("lateWindows"),
+        PAYLOAD_WINDOWS("payloadWindows"),
+        DICT_ENCODED_COLUMNS("dictEncodedColumns"),
+        DICTIONARY_DECIDED_MORSELS("dictionaryDecidedMorsels"),
+        DICTIONARY_LISTED_MORSELS("dictionaryListedMorsels"),
+        DICTIONARY_PAGES("dictionaryPages"),
+        REFETCHED_ROWS("refetchedRows"),
+        REFETCH_BYTES("refetchBytes"),
+        FETCH_DECODES("fetchDecodes"),
+        EARLY_STOPPED_SORTS("earlyStoppedSorts"),
+        NATIVE_RUN_BATCHES("nativeRunBatches"),
+        WINDOW_COPIED_BYTES("windowCopiedBytes"),
+        FIRST_OBSERVATION_OPENS("firstObservationOpens"),
+        FIRST_OBSERVATION_PEEKS("firstObservationPeeks"),
+        FIRST_OBSERVATION_WAITS("firstObservationWaits"),
+        DRIVERS(null),
+        SEGMENTS(null),
+        SINK_BATCHES(null),
+        OVERLAPPED_PREPARATIONS(null),
+        READ_BYTES(null),
+        NEEDED_READ_BYTES(null),
+        DICTIONARY_DROPPED_ROWS(null),
+        REFETCH_NEEDED_BYTES(null),
+        REFETCH_PARTITION_OPENS(null),
+        PACKED_COPIED_BYTES(null),
+        CONVERTED_COLUMNS(null),
+        NATIVE_RUN_OUTPUTS(null),
+        FRAME_DECODES(null),
+        SEARCHED_ROWS(null),
+        INDEX_MATCH_COUNTS(null),
+        FRAME_LATEST_ROWS(null),
+        COPIED_LATEST_ROWS(null),
+        SIZED_BATCH_BYTES(null),
+        SIZED_READ_ROWS(null),
+        EMITTED_BATCH_BYTES(null),
+        BUILT_STORAGES(null),
+        FRESH_STORAGES(null),
+        RELEASED_STORAGES(null),
+        COLLECTED_LEASES(null),
+        FRESH_COLUMNS(null),
+        FRESH_MAPPINGS(null),
+        HELD_BUFFERS(null),
+        SPENT_BUFFERS(null),
+        HELD_PEAK_EXCESS(null),
+        POOLED_BUFFER_BYTES(null),
+        RETAINED_BYTES(null),
+        PEAK_RETAINED_BYTES(null),
+        HEAD_WAITS(null),
+        PAGE_WAITS(null),
+        RESERVED_PAGE_BYTES(null),
+        FRAME_BYTES(null),
+        FRAME_PAGE_BYTES(null),
+        FUTILE_WAKES(null),
+        AHEAD_WAKES(null),
+        HELD_CLAIMS(null),
+        FRAME_POOLS(null),
+        FRAME_DECODERS(null),
+        STORED_FRAMES(null),
+        STORED_FRAME_BYTES(null);
+
+        public static final Metric[] VALUES = values();
+        private final @Nullable String jsonKey;
+
+        Metric(@Nullable String jsonKey) {
+            this.jsonKey = jsonKey;
+        }
+
+        public @Nullable String getJsonKey() {
+            return jsonKey;
         }
     }
 

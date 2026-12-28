@@ -28,7 +28,7 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
@@ -165,23 +165,19 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     private boolean isPoolMemoryLimited = true;
     private boolean isPoolOpen;
     private int lastObservedSelectivityPermille = -1;
-    private long lateWindows;
     private long logicalRows;
-    private long neededReadBytes;
-    private long packedCopiedBytes;
+    private @Nullable PlanAnalysis metrics;
     private @Nullable IoPartition partition;
     private long phase1Plan;
     private int phase = PHASE_IDLE;
     private @Nullable DeltaBaseReader phase2Base;
     private @Nullable DeltaExtentReads phase2ExtentReads;
     private long phase2Plan;
-    private long payloadWindows;
     private @Nullable MemoryTracker poolTracker;
     private @Nullable DeltaBaseReader precedingBase;
     private int precedingWindow = -1;
     private int primaryColumnCount;
     private long readBytes;
-    private long readWindows;
     private int servedInSlice;
     private int sliceHi;
     private int sliceLo;
@@ -222,12 +218,6 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     }
 
     @Override
-    public void addDecodeEvidence(ExchangeEvidence sink) {
-        sink.addDecode(readWindows, 0, 0, packedCopiedBytes, 0, 0);
-        sink.addReads(readBytes, neededReadBytes, lateWindows, payloadWindows);
-    }
-
-    @Override
     public long aheadWindowBytes() {
         return 0;
     }
@@ -235,6 +225,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     @Override
     public void beginOpen(BatchOpen batchOpen) {
         context = batchOpen.getExecutionContext();
+        metrics = PlanAnalysis.metricsOf(context);
         tracker = context.getMemoryTracker();
         synchronized (poolLock) {
             isPoolOpen = true;
@@ -248,12 +239,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         } else {
             subframeLeases.setByteLimit(budget.effective() > 0 ? budget.effective() : 16L << 20);
         }
-        readWindows = 0;
         readBytes = 0;
-        neededReadBytes = 0;
-        lateWindows = 0;
-        payloadWindows = 0;
-        packedCopiedBytes = 0;
         lastObservedSelectivityPermille = -1;
         openReader(scan.getTableReader().getSharedPartitions());
     }
@@ -301,7 +287,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         final int count = Math.min(batchRows, size - offset);
         final int first = isBackward ? size - 1 - offset : offset;
         final int step = isBackward ? -1 : 1;
-        packedCopiedBytes += lateFilter.mapFilterColumns(
+        final long copied = lateFilter.mapFilterColumns(
                 output,
                 batch,
                 metadata,
@@ -310,6 +296,9 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                 count,
                 LateFilterRows.isSparseWindow(size, sliceHi - sliceLo)
         );
+        if (copied > 0 && metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES, copied);
+        }
         if (payloadColumns.size() > 0) {
             final int startSlot = isBackward ? size - 1 - offset : offset;
             if (isBaseOnlyWindow) {
@@ -391,9 +380,12 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         return readBytes;
     }
 
-    @Override
-    public SymbolTableSource getScanSymbols() {
-        return scan;
+    private void addReadBytes(long read, long needed) {
+        readBytes += read;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.READ_BYTES, read);
+            metrics.addMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES, needed);
+        }
     }
 
     @Override
@@ -537,7 +529,9 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
             isPhase2Ready = true;
             return;
         }
-        payloadWindows++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS, 1);
+        }
         isPhase2Started = true;
         isPhase2Ready = false;
 
@@ -832,8 +826,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                     if (!base.advance()) {
                         return false;
                     }
-                    readBytes += base.getReadBytes();
-                    neededReadBytes += base.getNeededBytes();
+                    addReadBytes(base.getReadBytes(), base.getNeededBytes());
                     if (isBaseOnlyWindow) {
                         final int sliceLen = Math.toIntExact(baseSliceHi - baseSliceLo);
                         isBaseOnlyDictApplied = false;
@@ -941,8 +934,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                         if (!currentWindowPin.phase1Extents.advance()) {
                             return false;
                         }
-                        readBytes += currentWindowPin.phase1Extents.getReadBytes();
-                        neededReadBytes += currentWindowPin.phase1Extents.getNeededBytes();
+                        addReadBytes(currentWindowPin.phase1Extents.getReadBytes(), currentWindowPin.phase1Extents.getNeededBytes());
                         currentWindowPin.refreshCapacity();
                         decoder.installExtents(phase1Plan, currentWindowPin.phase1Extents.getExternalBuffers());
                         decoder.releaseExtentPlan(phase1Plan);
@@ -982,8 +974,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
             baseOnlyPhase2Selected = null;
             baseOnlyPayloadLayout = PartitionFrameDecoder.REMAINING_BASE_LAYOUT_WINDOW_INDEXED;
             if (phase2Base != null) {
-                readBytes += phase2Base.getReadBytes();
-                neededReadBytes += phase2Base.getNeededBytes();
+                addReadBytes(phase2Base.getReadBytes(), phase2Base.getNeededBytes());
                 if (phase2Base.isNativeSelectedMode()) {
                     baseOnlyPhase2Selected = phase2Base;
                 } else {
@@ -998,8 +989,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         }
 
         if (phase2ExtentReads != null) {
-            readBytes += phase2ExtentReads.getReadBytes();
-            neededReadBytes += phase2ExtentReads.getNeededBytes();
+            addReadBytes(phase2ExtentReads.getReadBytes(), phase2ExtentReads.getNeededBytes());
             decoder.installExtents(phase2Plan, phase2ExtentReads.getExternalBuffers());
             currentWindowPin.adoptPhase2Extents(phase2ExtentReads);
             phase2ExtentReads = null;
@@ -1009,8 +999,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         tmpBaseViews.clear();
         int layout = PartitionFrameDecoder.REMAINING_BASE_LAYOUT_WINDOW_INDEXED;
         if (phase2Base != null) {
-            readBytes += phase2Base.getReadBytes();
-            neededReadBytes += phase2Base.getNeededBytes();
+            addReadBytes(phase2Base.getReadBytes(), phase2Base.getNeededBytes());
             layout = phase2Base.buildPhase2Views(windowIndex, Math.toIntExact(baseRows),
                     phase2BaseSurvivorLongs, tmpBaseViews, null, tracker);
             currentWindowPin.adoptPhase2Base(phase2Base);
@@ -1035,8 +1024,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
             final int tsColId = scan.getTableReader().getMetadata().getOriginalWriterIndex(
                     scan.getTableReader().getMetadata().getTimestampIndex()
             );
-            readBytes += precedingBase.getReadBytes();
-            neededReadBytes += precedingBase.getNeededBytes();
+            addReadBytes(precedingBase.getReadBytes(), precedingBase.getNeededBytes());
             final int prevBaseRows = Math.toIntExact(PartitionFrameState.getBaseRowCount(state, precedingWindow));
             precedingBase.decodeOrBuildViews(precedingWindow, prevBaseRows, tsColId, precedingViews, null);
             return true;
@@ -1482,11 +1470,13 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         sliceLo = sLo;
         sliceHi = sHi;
         servedInSlice = 0;
-        readWindows++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.DECODE_WINDOWS, 1);
+        }
         if (lateFilter != null) {
             final boolean isCollectingLate = !isCoalescedPhase1 && payloadColumns.size() > 0;
-            if (isCollectingLate) {
-                lateWindows++;
+            if (isCollectingLate && metrics != null) {
+                metrics.addMetric(PlanAnalysis.Metric.LATE_WINDOWS, 1);
             }
             lateFilter.beginWindow(isCollectingLate, sHi - sLo);
         }

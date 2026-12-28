@@ -72,15 +72,6 @@ public interface RetainedRows extends QuietCloseable {
     }
 
     /**
-     * The bytes a consumer's copy of a row of the open execution takes: the values of the columns it copies, the bytes
-     * the values of a column of variable size take a row on average, and the entry of a column of variable size it
-     * locates; -1 where the rows do not tell.
-     */
-    default long getCopyRowBytes() {
-        return -1;
-    }
-
-    /**
      * The columns of the scan that the scan reads first, as a consumer that keeps rows by locator reads no other column
      * of them until it publishes them, or null for every column.
      */
@@ -132,11 +123,6 @@ public interface RetainedRows extends QuietCloseable {
      * Binds the consumer's execution once the scan is open.
      */
     void open(SqlExecutionContext executionContext);
-
-    /**
-     * Adds what the publishes of the open execution read to {@code sink}.
-     */
-    void readEvidence(ExchangeEvidence sink);
 
     /**
      * Releases the consumer's execution: what the fetches hold, the memory they read into included, and returns the

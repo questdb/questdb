@@ -30,7 +30,6 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
@@ -40,9 +39,8 @@ import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberRuntime;
@@ -103,10 +101,10 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                     TestUtils.assertContains(plan, "merges time ranges in parallel");
                     assertMergeWorkers(plan, 4);
 
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                     assertMatchesLegacy(sql, compiler, context, evidence);
-                    Assert.assertTrue("expected multiple parallel range morsels for " + sql + ", got " + evidence.getMorsels(),
-                            evidence.getMorsels() > 1);
+                    Assert.assertTrue("expected multiple parallel range morsels for " + sql + ", got " + evidence.getMetric(PlanAnalysis.Metric.MORSELS),
+                            evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                 }
             }
         });
@@ -168,9 +166,9 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                     + " UNION ALL SELECT ts, branch, row_num FROM ties3";
             for (String dir : new String[]{"ASC", "DESC"}) {
                 final String sql = multiTies + " ORDER BY ts " + dir;
-                final ExchangeEvidence evidence = new ExchangeEvidence();
+                final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                 assertMatchesLegacy(sql, compiler, context, evidence);
-                Assert.assertTrue("expected parallel ranges for heavy ties", evidence.getMorsels() > 1);
+                Assert.assertTrue("expected parallel ranges for heavy ties", evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
             }
         });
     }
@@ -238,9 +236,9 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String plan = explain(compiler, context, sql);
                 TestUtils.assertContains(plan, "Merge Union All");
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                final ExchangeEvidence evidence = new ExchangeEvidence();
+                final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                 assertMatchesLegacy(sql, compiler, context, evidence);
-                Assert.assertTrue("expected parallel ranges for mixed TIMESTAMP_NS/TIMESTAMP", evidence.getMorsels() > 1);
+                Assert.assertTrue("expected parallel ranges for mixed TIMESTAMP_NS/TIMESTAMP", evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
             }
 
             // Also reverse branch order (t_us first, t_ns cast second) so ties test branch 0 < branch 1 both ways
@@ -630,12 +628,12 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     final long launches = runtime.getLaunchCount(LaunchResult.LAUNCHED);
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                     final String actual = rowsWithEvidence(factory, context, evidence);
                     TestUtils.assertEquals(sql, expected, actual);
                     Assert.assertEquals("small ordered merge should run on owner with 0 launches for " + sql,
                             launches, runtime.getLaunchCount(LaunchResult.LAUNCHED));
-                    Assert.assertEquals("small ordered merge should collapse to 1 range", 1, evidence.getMorsels());
+                    Assert.assertEquals("small ordered merge should collapse to 1 range", 1, evidence.getMetric(PlanAnalysis.Metric.MORSELS));
                 }
             }
         });
@@ -646,7 +644,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
         // 1) Exhaustive MergeRanges boundary math verification across negative pre-1970, zero, and positive
         //    mixed TIMESTAMP / TIMESTAMP_NS values (-2_000ns, -1_500ns, -1_000ns, -999ns, -1ns, 0ns, +500ns, +1_000ns
         //    interleaved with -2us..+2us and Long.MIN_VALUE+1 / Long.MAX_VALUE) in both ASC & DESC!
-        final String mathErr = BatchTestHooks.verifyMergeRangesNegativeMixedPrecision();
+        final String mathErr = BatchOperatorWhiteBoxVerifiers.verifyMergeRangesNegativeMixedPrecision();
         Assert.assertNull(mathErr, mathErr);
 
         assertOnWorkers(4, (engine, compiler, context, runtime) -> {
@@ -701,10 +699,10 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                     final String plan = explain(compiler, context, sql);
                     TestUtils.assertContains(plan, "Merge Union All");
                     TestUtils.assertContains(plan, "merges time ranges in parallel");
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                     assertMatchesLegacy(sql, compiler, context, evidence);
                     Assert.assertTrue("expected multi-range split across epoch-0 mixed boundaries for " + sql,
-                            evidence.getMorsels() > 1);
+                            evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                 }
             }
         });
@@ -714,11 +712,9 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
     public void testExplicitIoDirectIoAndMergeRangesQueryPendingResume() throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 8_192);
         final String prevMode = configuration.getBatchReadMode().getName();
-        final boolean prevDirect = configuration.isBatchReadDirectIoEnabled();
         try {
             for (boolean directIo : new boolean[]{false, true}) {
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(directIo));
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, directIo ? "direct_io" : "io");
                 assertOnWorkers(4, (engine, compiler, context, runtime) -> {
                     engine.execute("CREATE TABLE io0 (ts TIMESTAMP, src INT, v LONG, txt VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
                     engine.execute("CREATE TABLE io1 (ts TIMESTAMP, src INT, v LONG, txt VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
@@ -734,9 +730,9 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                         final String sql = base + " ORDER BY ts " + dir;
                         final String plan = explain(compiler, context, sql);
                         TestUtils.assertContains(plan, "merges time ranges in parallel");
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                         assertMatchesLegacy(sql, compiler, context, evidence);
-                        Assert.assertTrue("expected multi-range split under io/direct_io=" + directIo, evidence.getMorsels() > 1);
+                        Assert.assertTrue("expected multi-range split under io/direct_io=" + directIo, evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                     }
 
                     // Explicit QueryPendingException suspension & resume mid-sampling inside MergeRanges.prepare()
@@ -807,7 +803,6 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             }
         } finally {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(prevDirect));
         }
     }
 
@@ -833,9 +828,9 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String q = staticSql + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, q);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                final ExchangeEvidence evidence = new ExchangeEvidence();
+                final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                 assertMatchesLegacy(q, compiler, context, evidence);
-                Assert.assertTrue("expected parallel ranges for static interval " + dir, evidence.getMorsels() > 1);
+                Assert.assertTrue("expected parallel ranges for static interval " + dir, evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
             }
 
             // 2) Runtime bind-variable timestamp intervals across multiple partitions in DESC (repeated with different bounds)
@@ -891,9 +886,9 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 final String q = base + " ORDER BY ts " + dir;
                 final String plan = explain(compiler, context, q);
                 TestUtils.assertContains(plan, "merges time ranges in parallel");
-                final ExchangeEvidence evidence = new ExchangeEvidence();
+                final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                 assertMatchesLegacy(q, compiler, context, evidence);
-                Assert.assertTrue("expected parallel ranges over column tops " + dir, evidence.getMorsels() > 1);
+                Assert.assertTrue("expected parallel ranges over column tops " + dir, evidence.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
             }
 
             // ALTER TABLE DROP PARTITION: drop day 1 of alt0 AND drop all partitions of alt1 (empty branch)
@@ -1138,7 +1133,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertMatchesLegacy(String sql, SqlCompiler compiler, SqlExecutionContext context, ExchangeEvidence evidence) throws SqlException {
+    private static void assertMatchesLegacy(String sql, SqlCompiler compiler, SqlExecutionContext context, PlanAnalysis evidence) throws SqlException {
         final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
         context.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
@@ -1171,7 +1166,7 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
             final TestWorkerPool pool = new TestWorkerPool("batch-parallel-merge", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             final DefaultTestCairoConfiguration isolatedConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
                 @Override
-                public ColumnReadMode getBatchReadMode() {
+                public ScanReadMode getBatchReadMode() {
                     return configuration.getBatchReadMode();
                 }
 
@@ -1183,11 +1178,6 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
                 @Override
                 public long getQueryMemoryLimitBytes() {
                     return configuration.getQueryMemoryLimitBytes();
-                }
-
-                @Override
-                public boolean isBatchReadDirectIoEnabled() {
-                    return configuration.isBatchReadDirectIoEnabled();
                 }
 
                 @Override
@@ -1213,13 +1203,13 @@ public class BatchParallelMergeTest extends AbstractCairoTest {
         }
     }
 
-    private static String rowsWithEvidence(RecordCursorFactory factory, SqlExecutionContext context, ExchangeEvidence evidence) throws SqlException {
+    private static String rowsWithEvidence(RecordCursorFactory factory, SqlExecutionContext context, PlanAnalysis evidence) throws SqlException {
         final StringSink sink = new StringSink();
-        try (RecordCursor cursor = factory.getCursor(context)) {
+        try (
+                BatchMetrics ignored = evidence != null ? BatchMetrics.open(evidence) : null;
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
             CursorPrinter.println(cursor, factory.getMetadata(), sink);
-            if (evidence != null) {
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            }
         }
         return sink.toString();
     }

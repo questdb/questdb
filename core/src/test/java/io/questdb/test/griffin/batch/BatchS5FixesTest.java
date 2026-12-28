@@ -78,7 +78,7 @@ public class BatchS5FixesTest extends AbstractCairoTest {
 
     @Test
     public void testBatchMergeReleaseCleanupFailure() throws Exception {
-        assertMemoryLeak(() -> BatchTestHooks.verifyBatchMergeReleaseCleanupFailure(sqlExecutionContext));
+        assertMemoryLeak(() -> BatchOperatorWhiteBoxVerifiers.verifyBatchMergeReleaseCleanupFailure(sqlExecutionContext));
     }
 
     @Test
@@ -771,7 +771,7 @@ public class BatchS5FixesTest extends AbstractCairoTest {
     @Test
     public void testUnnestLateOpenAndMemoryTurnsOomNoDeadlock() throws Exception {
         // 1. White-box latch-synchronized verification that late MemoryTurns.open() never resets active OOM state.
-        BatchTestHooks.verifyMemoryTurnsConcurrentOpenNoReset(sqlExecutionContext);
+        BatchWhiteBoxVerifiers.verifyMemoryTurnsConcurrentOpenNoReset(sqlExecutionContext);
 
         // 2. End-to-end 4-worker parallel BatchUnnest with LIMIT, ORDER BY, GROUP BY under tight memory limit.
         assertMemoryLeak(() -> TestUtils.execute(

@@ -1088,7 +1088,7 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
      */
     @Test(timeout = 30_000)
     public void testSharedRowsStopsProducerOutsideMonitor() {
-        BatchTestHooks.verifySharedRowsStopsProducerOutsideMonitor(sqlExecutionContext);
+        BatchWhiteBoxVerifiers.verifySharedRowsStopsProducerOutsideMonitor(sqlExecutionContext);
     }
 
     /**
@@ -1731,7 +1731,7 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
     @Test(timeout = 30_000)
     public void testMorselSchedulerBoundedWindowWakeupsAndFastPathFailure() throws Exception {
         assertOnWorkers(4, (engine, compiler, context) ->
-                BatchTestHooks.verifyMorselSchedulerBoundedWindowWakeupsAndFastPathFailure(engine, context));
+                BatchWhiteBoxVerifiers.verifyMorselSchedulerBoundedWindowWakeupsAndFastPathFailure(engine, context));
     }
 
     @Test(timeout = 30_000)
@@ -1747,7 +1747,7 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
                 new TestWorkerPool("batch-yield-signal", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
                 (engine, compiler, context) -> {
                     context.setQueryEngine(QueryEngine.BATCH);
-                    BatchTestHooks.verifyWorkerDriverYieldSignalsOwner(engine, context, clockTicks);
+                    BatchWhiteBoxVerifiers.verifyWorkerDriverYieldSignalsOwner(engine, context, clockTicks);
                 },
                 cfg,
                 LOG

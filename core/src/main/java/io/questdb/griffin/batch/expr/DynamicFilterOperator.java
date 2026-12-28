@@ -31,7 +31,6 @@ import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.KeptDriver;
@@ -661,7 +660,7 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
         if (input instanceof MorselReader reader) {
             try {
                 if (configuredDictionaries != null && !isDictionaryFilterDeclined && hasActiveSingleKeyFilter()) {
-                    configuredDictionaries.open(tracker);
+                    configuredDictionaries.open(tracker, PlanAnalysis.metricsOf(executionContext));
                     dictionaries = configuredDictionaries;
                     reader.openDictionaries(dictionaries);
                 }
@@ -689,13 +688,6 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
             }
         }
         return true;
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        if (dictionaries != null) {
-            dictionaries.readEvidence(sink);
-        }
     }
 
     @Override

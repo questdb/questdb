@@ -52,8 +52,6 @@ public enum PropertyKey implements ConfigPropertyKey {
     CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED("cairo.sql.batch.read.late.materialization.enabled"),
     CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS("cairo.sql.batch.read.locator.open.partitions"),
     CAIRO_SQL_BATCH_READ_WORKER_COUNT("cairo.sql.batch.read.worker.count"),
-    CAIRO_BATCH_SCAN_PROFILE_ENABLED("cairo.batch.scan.profile.enabled"),
-    CAIRO_BATCH_SCAN_PROFILE_EVICT_PARTITION_MULTIPLIER("cairo.batch.scan.profile.evict.partition.multiplier"),
     CAIRO_COMMIT_MODE("cairo.commit.mode"),
     CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE("cairo.commit.mode.adaptive.downgrade"),
     CAIRO_ADAPTIVE_EPOCH_COLUMN_SYNC_BATCHED("cairo.adaptive.epoch.column.sync.batched"),

@@ -24,124 +24,122 @@
 
 package io.questdb.griffin.batch;
 
-import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.batch.join.RuntimeFilter;
+import io.questdb.griffin.batch.scan.AtomicFrameSlice;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * The input of a segment that reads one of two rows, whichever {@link #chosen} names once an execution opened: the
- * inputs of a join step, see {@code JoinSides}, or the reads that a guard chooses between, see {@link GuardedInput}. Each
- * driver has a pipeline over either and runs that over the chosen one.
+ * The input of a segment that reads one of two {@link SegmentInput} branches, whichever {@link #chosen} names once an
+ * execution opened: the inputs of a join step, see {@code JoinSides}, the reads that a guard chooses between, see
+ * {@link GuardedInput}, or an adaptive window choosing between stored and streamed execution. Each driver holds a
+ * source over both branches and forwards to the chosen one.
  */
 public abstract class EitherInput implements SegmentInput {
-    final Rows first;
-    final Rows second;
+    protected final SegmentInput first;
+    protected final SegmentInput second;
 
-    /**
-     * An input of {@code first} or {@code second}, which as many drivers put out and which the subclass owns.
-     */
-    public EitherInput(Rows first, Rows second) {
-        assert first.rows.getDriverCount() == second.rows.getDriverCount();
+    protected EitherInput(SegmentInput first, SegmentInput second) {
         this.first = first;
         this.second = second;
     }
 
     @Override
     public final boolean applyRuntimeFilters() {
-        return rows().applyRuntimeFilters();
+        return chosen().applyRuntimeFilters();
     }
 
     @Override
     public final long calculateSize() {
-        return rows().calculateSize(false);
-    }
-
-    @Override
-    public final boolean hasRuntimeFilters() {
-        return first.rows.hasRuntimeFilters() || second.rows.hasRuntimeFilters();
-    }
-
-    @Override
-    public final void collectUnbuiltProducedFilters(io.questdb.std.ObjList<RuntimeFilter> out) {
-        rows().collectUnbuiltProducedFilters(out);
-    }
-
-    @Override
-    public final boolean hasUnreadyRuntimeFilter(io.questdb.std.ObjList<RuntimeFilter> candidates) {
-        return rows().hasUnreadyRuntimeFilter(candidates);
-    }
-
-    @Override
-    public final long preDynamicFilterReportedSize() {
-        return rows().preDynamicFilterReportedSize();
+        return chosen().calculateSize();
     }
 
     @Override
     public final boolean canOpenDriversLate() {
-        return first.rows.canOpenLate() && second.rows.canOpenLate();
+        return first.canOpenDriversLate() && second.canOpenDriversLate();
     }
 
     @Override
     public final boolean canOverlap() {
-        return rows().getSpec().getScheduler().canOverlap();
+        return chosen().canOverlap();
+    }
+
+    @Override
+    public final void collectUnbuiltProducedFilters(ObjList<RuntimeFilter> out) {
+        chosen().collectUnbuiltProducedFilters(out);
+    }
+
+    @Override
+    public void finishRead() {
+        chosen().finishRead();
     }
 
     @Override
     public final int getBusyDriverCount() {
-        return rows().getBusyDriverCount();
+        return chosen().getBusyDriverCount();
     }
 
     @Override
     public final int getPhaseCount() {
-        return Math.max(first.rows.getPhaseCount(), second.rows.getPhaseCount());
+        return Math.max(first.getPhaseCount(), second.getPhaseCount());
     }
 
     @Override
     public final boolean hasCostlyRows() {
-        return rows().hasCostlyRows();
+        return chosen().hasCostlyRows();
+    }
+
+    @Override
+    public final boolean hasRuntimeFilters() {
+        return first.hasRuntimeFilters() || second.hasRuntimeFilters();
     }
 
     @Override
     public final boolean hasSmallSecondInputs() {
-        return rows().hasSmallSecondInputs();
+        return chosen().hasSmallSecondInputs();
     }
 
     @Override
-    public final boolean isScanned() {
-        return first.rows.getInput().isScanned() && second.rows.getInput().isScanned();
+    public final boolean hasUnreadyRuntimeFilter(ObjList<RuntimeFilter> candidates) {
+        return chosen().hasUnreadyRuntimeFilter(candidates);
+    }
+
+    @Override
+    public boolean isScanned() {
+        return first.isScanned() && second.isScanned();
     }
 
     @Override
     public final boolean isSelfContained() {
-        return first.rows.isSelfContained() && second.rows.isSelfContained();
+        return first.isSelfContained() && second.isSelfContained();
     }
 
     @Override
     public final boolean isSolo(int phase) {
-        return hasPhase(phase) && rows().isSolo(phase);
+        return hasPhase(phase) && chosen().isSolo(phase);
     }
 
     @Override
     public final int morselCount(int morselRowLimit) {
-        return rows().morselCount();
+        return chosen().morselCount(morselRowLimit);
     }
 
     @Override
     public final int morselRowLimit(int phase) {
-        return rows().morselRowLimit(phase);
+        return hasPhase(phase) ? chosen().morselRowLimit(phase) : Integer.MAX_VALUE;
     }
 
     /**
-     * Before an execution chose its rows, whether either needs to prepare its first phase, which {@link #prepare} then
-     * does where the chosen one needs it.
+     * Before an execution chose its branch, whether either needs to prepare its first phase, which {@link #prepare}
+     * then does where the chosen one needs it.
      */
     @Override
     public final boolean needsPreparation(int phase) {
-        return phase == 0 ? first.rows.needsPreparation(0) || second.rows.needsPreparation(0) : hasPhase(phase) && rows().needsPreparation(phase);
+        return phase == 0 ? first.needsPreparation(0) || second.needsPreparation(0) : hasPhase(phase) && chosen().needsPreparation(phase);
     }
 
     @Override
@@ -151,94 +149,94 @@ public abstract class EitherInput implements SegmentInput {
 
     @Override
     public final int nextPhase(int phase) {
-        return hasPhase(phase) ? rows().nextPhase(phase) : phase + 1;
+        return hasPhase(phase) ? chosen().nextPhase(phase) : getPhaseCount();
     }
 
     @Override
     public final long ownedRowBytes() {
-        final long firstBytes = first.rows.ownedRowBytes();
-        final long secondBytes = second.rows.ownedRowBytes();
+        final long firstBytes = first.ownedRowBytes();
+        final long secondBytes = second.ownedRowBytes();
         return firstBytes < 0 || secondBytes < 0 ? -1 : Math.max(firstBytes, secondBytes);
+    }
+
+    @Override
+    public final long preDynamicFilterReportedSize() {
+        return chosen().preDynamicFilterReportedSize();
     }
 
     @Override
     public final int prepare(int phase, SegmentPreparation.Host host) {
         if (!hasPhase(phase)) {
+            return getPhaseCount();
+        }
+        final SegmentInput input = chosen();
+        if (!input.needsPreparation(phase)) {
             return phase;
         }
-        final int next = rows().prepare(phase, host);
-        return next < rows().getPhaseCount() ? next : getPhaseCount();
-    }
-
-    @Override
-    public final void readEvidence(ExchangeEvidence sink) {
-        rows().readEvidence(sink);
-    }
-
-    @Override
-    public final int sizeMorsels(int morselRows, int driverCount) {
-        return rows().sizeMorsels(morselRows, driverCount);
+        final int next = input.prepare(phase, host);
+        return next < input.getPhaseCount() ? next : getPhaseCount();
     }
 
     @Override
     public final long reportedSize() {
-        return rows().reportedSize();
+        return chosen().reportedSize();
     }
 
     @Override
     public final long rowBound() {
-        return rows().rowBound();
+        return chosen().rowBound();
     }
 
     @Override
     public final void seedFirstObservations() {
-        rows().seedFirstObservations();
+        chosen().seedFirstObservations();
     }
 
     @Override
-    public final void setDriverCount(int driverCount) {
-        rows().setDriverCount(driverCount);
+    public void setDriverCount(int driverCount) {
+        chosen().setDriverCount(driverCount);
+    }
+
+    @Override
+    public final int sizeMorsels(int morselRows, int driverCount) {
+        return chosen().sizeMorsels(morselRows, driverCount);
     }
 
     @Override
     public final void stop() {
-        rows().stop();
+        chosen().stop();
     }
 
     @Override
     public final boolean waitsForEarlierPhases(int phase) {
-        return hasPhase(phase) && rows().waitsForEarlierPhases(phase);
+        return hasPhase(phase) && chosen().waitsForEarlierPhases(phase);
     }
 
     @Override
     public final long workBound() {
-        return rows().workBound();
+        return chosen().workBound();
     }
 
     /**
-     * The rows of the execution, one of the two, also before it chose them.
+     * The input of the execution, one of the two, also before it chose them.
      */
-    public abstract Rows chosen();
+    public abstract SegmentInput chosen();
 
     /**
-     * Whether the rows of the execution have {@code phase}, which only the others may have.
+     * Whether the chosen branch has {@code phase}, which only the other branch may have.
      */
     private boolean hasPhase(int phase) {
-        return phase < rows().getPhaseCount();
-    }
-
-    private SegmentRows rows() {
-        return chosen().rows;
+        return phase < chosen().getPhaseCount();
     }
 
     /**
-     * Rows that an execution may choose, with the pipeline of each driver over them, which the drivers of every segment
-     * that reads them share.
+     * {@link SegmentRows} adapted as a {@link SegmentInput} branch for {@link EitherInput}, with per-driver
+     * {@link DriverPipeline}s shared across every segment that reads it.
      */
-    public static final class Rows implements QuietCloseable {
+    public static class Rows implements SegmentInput {
         // by driver, once a segment took a source of the driver
         private final ObjList<DriverPipeline> pipelines = new ObjList<>();
-        private final SegmentRows rows;
+        protected final SegmentRows rows;
 
         /**
          * Takes {@code rows}.
@@ -248,20 +246,182 @@ public abstract class EitherInput implements SegmentInput {
         }
 
         @Override
+        public boolean applyRuntimeFilters() {
+            return rows.applyRuntimeFilters();
+        }
+
+        @Override
+        public void beginOpen(BatchOpen open) throws SqlException {
+            rows.beginOpen(open);
+        }
+
+        @Override
+        public long calculateSize() {
+            return rows.calculateSize(false);
+        }
+
+        @Override
+        public boolean canOpenDriversLate() {
+            return rows.canOpenLate();
+        }
+
+        @Override
+        public boolean canOverlap() {
+            return rows.getSpec().getScheduler().canOverlap();
+        }
+
+        @Override
         public void close() {
             CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeObjListBestEffort(null, pipelines), rows));
+        }
+
+        @Override
+        public void collectUnbuiltProducedFilters(ObjList<RuntimeFilter> out) {
+            rows.collectUnbuiltProducedFilters(out);
+        }
+
+        @Override
+        public void finishRead() {
+            rows.finishRead();
         }
 
         public SegmentRows get() {
             return rows;
         }
 
+        @Override
+        public int getBusyDriverCount() {
+            return rows.getBusyDriverCount();
+        }
+
+        @Override
+        public int getPhaseCount() {
+            return rows.getPhaseCount();
+        }
+
+        @Override
+        public boolean hasCostlyRows() {
+            return rows.hasCostlyRows();
+        }
+
+        @Override
+        public boolean hasRuntimeFilters() {
+            return rows.hasRuntimeFilters();
+        }
+
+        @Override
+        public boolean hasSmallSecondInputs() {
+            return rows.hasSmallSecondInputs();
+        }
+
+        @Override
+        public boolean hasUnreadyRuntimeFilter(ObjList<RuntimeFilter> candidates) {
+            return rows.hasUnreadyRuntimeFilter(candidates);
+        }
+
+        @Override
+        public boolean isScanned() {
+            return rows.getInput().isScanned();
+        }
+
+        @Override
+        public boolean isSelfContained() {
+            return rows.isSelfContained();
+        }
+
+        @Override
+        public boolean isSolo(int phase) {
+            return rows.isSolo(phase);
+        }
+
+        @Override
+        public int morselCount(int morselRowLimit) {
+            return rows.morselCount();
+        }
+
+        @Override
+        public int morselRowLimit(int phase) {
+            return rows.morselRowLimit(phase);
+        }
+
+        @Override
+        public boolean needsPreparation(int phase) {
+            return rows.needsPreparation(phase);
+        }
+
+        @Override
+        public DriverSource newDriverSource(int driver) {
+            return new RowsSource(pipeline(driver));
+        }
+
+        @Override
+        public int nextPhase(int phase) {
+            return rows.nextPhase(phase);
+        }
+
+        @Override
+        public long ownedRowBytes() {
+            return rows.ownedRowBytes();
+        }
+
+        @Override
+        public long preDynamicFilterReportedSize() {
+            return rows.preDynamicFilterReportedSize();
+        }
+
+        @Override
+        public int prepare(int phase, SegmentPreparation.Host host) {
+            return rows.prepare(phase, host);
+        }
+
+        @Override
         public @Nullable Throwable release(@Nullable Throwable failure) {
             return rows.release(rows.releasePreparations(failure));
         }
 
+        @Override
         public @Nullable Throwable releasePreparations(@Nullable Throwable failure) {
             return rows.releasePreparations(failure);
+        }
+
+        @Override
+        public long reportedSize() {
+            return rows.reportedSize();
+        }
+
+        @Override
+        public long rowBound() {
+            return rows.rowBound();
+        }
+
+        @Override
+        public void seedFirstObservations() {
+            rows.seedFirstObservations();
+        }
+
+        @Override
+        public void setDriverCount(int driverCount) {
+            rows.setDriverCount(driverCount);
+        }
+
+        @Override
+        public int sizeMorsels(int morselRows, int driverCount) {
+            return rows.sizeMorsels(morselRows, driverCount);
+        }
+
+        @Override
+        public void stop() {
+            rows.stop();
+        }
+
+        @Override
+        public boolean waitsForEarlierPhases(int phase) {
+            return rows.waitsForEarlierPhases(phase);
+        }
+
+        @Override
+        public long workBound() {
+            return rows.workBound();
         }
 
         private DriverPipeline pipeline(int driver) {
@@ -274,63 +434,190 @@ public abstract class EitherInput implements SegmentInput {
         }
     }
 
-    /**
-     * The source of one driver, over its pipeline of the rows that the execution chose.
-     */
-    private final class Reader extends PipelineSource {
-        private final DriverPipeline firstPipeline;
-        private final DriverPipeline secondPipeline;
-        private boolean isOpen;
-
-        private Reader(int driver) {
-            firstPipeline = first.pipeline(driver);
-            secondPipeline = second.pipeline(driver);
-            pipeline = secondPipeline;
-        }
-
-        @Override
-        public void addDecodeEvidence(ExchangeEvidence sink) {
-            pipeline.getSource().addDecodeEvidence(sink);
+    private static final class RowsSource extends PipelineSource {
+        private RowsSource(DriverPipeline pipeline) {
+            this.pipeline = pipeline;
         }
 
         @Override
         public void beginOpen(BatchOpen open) throws SqlException {
             super.beginOpen(open);
-            pipeline = chosen() == first ? firstPipeline : secondPipeline;
-            isOpen = true;
             pipeline.beginOpen(open);
         }
 
         @Override
-        public boolean claimNext(int phase, int maxRows) {
-            return hasPhase(phase) && pipeline.claim(phase, maxRows);
+        public boolean canClaimAtOnce(int phase) {
+            return pipeline.canClaimAtOnce(phase);
         }
 
         @Override
-        public boolean canClaimAtOnce(int phase) {
-            return hasPhase(phase) && pipeline.canClaimAtOnce(phase);
+        public boolean claimNext(int phase, int maxRows) {
+            return pipeline.claim(phase, maxRows);
         }
 
         /**
-         * The rows own the pipelines, which the drivers of several segments may read.
+         * {@link Rows} owns the shared pipelines across every segment that reads them.
          */
         @Override
         public void close() {
         }
 
         @Override
-        public boolean looksUpFrames() {
-            return firstPipeline.looksUpFrames() || secondPipeline.looksUpFrames();
+        public @Nullable Throwable release(@Nullable Throwable failure) {
+            return pipeline.release(failure);
+        }
+    }
+
+    /**
+     * The source of one driver, forwarding to the chosen branch's {@link DriverSource}.
+     */
+    private final class Reader implements DriverSource {
+        private final DriverSource firstSource;
+        private final DriverSource secondSource;
+        private boolean isOpen;
+        private DriverSource source;
+
+        private Reader(int driver) {
+            firstSource = first.newDriverSource(driver);
+            secondSource = second.newDriverSource(driver);
+            source = secondSource;
         }
 
         @Override
-        public void readEvidence(ExchangeEvidence sink) {
-            pipeline.readEvidence(sink);
+        public long aheadWindowBytes() {
+            return source.aheadWindowBytes();
+        }
+
+        @Override
+        public void beginOpen(BatchOpen open) throws SqlException {
+            source = chosen() == first ? firstSource : secondSource;
+            isOpen = true;
+            source.beginOpen(open);
+        }
+
+        @Override
+        public boolean canClaimAtOnce(int phase) {
+            return hasPhase(phase) && source.canClaimAtOnce(phase);
+        }
+
+        @Override
+        public void claimAtomicSlice(AtomicFrameSlice atomic, int slice) {
+            source.claimAtomicSlice(atomic, slice);
+        }
+
+        @Override
+        public boolean claimNext(int phase, int maxRows) {
+            return hasPhase(phase) && source.claimNext(phase, maxRows);
+        }
+
+        @Override
+        public int claimedRows() {
+            return source.claimedRows();
+        }
+
+        @Override
+        public void close() {
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, firstSource), secondSource));
+        }
+
+        @Override
+        public void demand(long rows, long enoughRows) {
+            source.demand(rows, enoughRows);
+        }
+
+        @Override
+        public void finishFrame() {
+            source.finishFrame();
+        }
+
+        @Override
+        public void forgetPages() {
+            source.forgetPages();
+        }
+
+        @Override
+        public void freeWarmStorages() {
+            source.freeWarmStorages();
+        }
+
+        @Override
+        public int getBatchRows() {
+            return source.getBatchRows();
+        }
+
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return source.getSymbolTable(columnIndex);
+        }
+
+        @Override
+        public boolean hasSpareMemory() {
+            return source.hasSpareMemory();
+        }
+
+        @Override
+        public boolean isDirectMorselSource() {
+            return source.isDirectMorselSource();
+        }
+
+        @Override
+        public boolean isHeld() {
+            return source.isHeld();
+        }
+
+        @Override
+        public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+            return isOpen ? source.leaveMorsel(failure) : failure;
+        }
+
+        @Override
+        public void limitWindow(int rows) {
+            source.limitWindow(rows);
+        }
+
+        @Override
+        public void limitWindowBytes(long bytes) {
+            source.limitWindowBytes(bytes);
+        }
+
+        @Override
+        public boolean looksUpFrames() {
+            return firstSource.looksUpFrames() || secondSource.looksUpFrames();
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return source.newSymbolTable(columnIndex);
+        }
+
+        @Override
+        public @Nullable BatchView next() {
+            return source.next();
+        }
+
+        @Override
+        public void openMorsel(int ordinal) {
+            source.openMorsel(ordinal);
+        }
+
+        @Override
+        public long pendingDictionaryPageBytes() {
+            return source.pendingDictionaryPageBytes();
+        }
+
+        @Override
+        public long pendingPageBytes(int rows) {
+            return source.pendingPageBytes(rows);
+        }
+
+        @Override
+        public int pendingWindowRows() {
+            return source.pendingWindowRows();
         }
 
         @Override
         public long readWindowBytes(long windowBytes) {
-            return pipeline.getSource().readWindowBytes(windowBytes);
+            return source.readWindowBytes(windowBytes);
         }
 
         @Override
@@ -339,29 +626,65 @@ public abstract class EitherInput implements SegmentInput {
                 return failure;
             }
             isOpen = false;
-            return pipeline.release(failure);
+            return source.release(failure);
+        }
+
+        @Override
+        public void releaseSpareMemory() {
+            source.releaseSpareMemory();
+        }
+
+        @Override
+        public void rewindFilter() {
+            source.rewindFilter();
         }
 
         @Override
         public void serveLongBatches() {
-            firstPipeline.serveLongBatches();
-            secondPipeline.serveLongBatches();
+            firstSource.serveLongBatches();
+            secondSource.serveLongBatches();
         }
 
         @Override
         public void serveNormalBatches() {
-            firstPipeline.serveNormalBatches();
-            secondPipeline.serveNormalBatches();
+            firstSource.serveNormalBatches();
+            secondSource.serveNormalBatches();
         }
 
         @Override
         public void setBatchByteLimit(long bytes) {
-            pipeline.setBatchByteLimit(bytes);
+            source.setBatchByteLimit(bytes);
+        }
+
+        @Override
+        public void setBatchRows(int rows) {
+            source.setBatchRows(rows);
+        }
+
+        @Override
+        public void setDirectLocal() {
+            firstSource.setDirectLocal();
+            secondSource.setDirectLocal();
         }
 
         @Override
         public void setWindowByteLimit(long bytes) {
-            pipeline.getSource().setWindowByteLimit(bytes);
+            source.setWindowByteLimit(bytes);
+        }
+
+        @Override
+        public @Nullable AtomicFrameSlice tryPublishAtomicFrame(int phase, int maxRows, int baseOrdinal) {
+            return hasPhase(phase) ? source.tryPublishAtomicFrame(phase, maxRows, baseOrdinal) : null;
+        }
+
+        @Override
+        public long windowByteLimit(BufferOwner owner) {
+            return source.windowByteLimit(owner);
+        }
+
+        @Override
+        public long windowRowBytes() {
+            return source.windowRowBytes();
         }
     }
 }

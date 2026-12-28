@@ -35,7 +35,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
@@ -600,9 +599,9 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
         }
 
         @Override
-        public ColumnReadMode getBatchReadMode() {
+        public ScanReadMode getBatchReadMode() {
             if (isRandomizeReadMode) {
-                return TestExecutionMode.observeTestReadMode().isExplicit() ? ColumnReadMode.IO : ColumnReadMode.MMAP;
+                return TestExecutionMode.observeTestReadMode();
             }
             return super.getBatchReadMode();
         }
@@ -613,14 +612,6 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
                 return TestExecutionMode.getTestQueryEngine();
             }
             return super.getSqlQueryEngine();
-        }
-
-        @Override
-        public boolean isBatchReadDirectIoEnabled() {
-            if (isRandomizeReadMode) {
-                return TestExecutionMode.observeTestReadMode().isDirectIo();
-            }
-            return super.isBatchReadDirectIoEnabled();
         }
 
         @Override

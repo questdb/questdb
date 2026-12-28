@@ -31,7 +31,6 @@ import io.questdb.FactoryProvider;
 import io.questdb.Metrics;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.PartitionFrameDecoder;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
@@ -162,7 +161,7 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
-    public ColumnReadMode getBatchReadMode() {
+    public ScanReadMode getBatchReadMode() {
         return getDelegate().getBatchReadMode();
     }
 
@@ -174,11 +173,6 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public int getBatchReadWorkerCount() {
         return getDelegate().getBatchReadWorkerCount();
-    }
-
-    @Override
-    public int getBatchScanProfileEvictPartitionMultiplier() {
-        return getDelegate().getBatchScanProfileEvictPartitionMultiplier();
     }
 
     @Override
@@ -2043,18 +2037,8 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
-    public boolean isBatchReadDirectIoEnabled() {
-        return getDelegate().isBatchReadDirectIoEnabled();
-    }
-
-    @Override
     public boolean isBatchReadLateMaterializationEnabled() {
         return getDelegate().isBatchReadLateMaterializationEnabled();
-    }
-
-    @Override
-    public boolean isBatchScanProfileEnabled() {
-        return getDelegate().isBatchScanProfileEnabled();
     }
 
     @Override

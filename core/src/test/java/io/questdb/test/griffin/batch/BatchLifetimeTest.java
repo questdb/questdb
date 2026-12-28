@@ -28,7 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
-import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Record;
@@ -39,8 +39,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
@@ -90,6 +89,7 @@ public class BatchLifetimeTest extends AbstractCairoTest {
             createParquetTable(engine, context, 8, rowsPerDay);
             final QueryEngine previousEngine = context.getQueryEngine();
             try (
+                    BatchMetrics metrics = BatchMetrics.open();
                     RecordCursorFactory factory = compiler.compile("SELECT n, v FROM t WHERE n < 100", context).getRecordCursorFactory();
                     RecordCursor cursor = factory.getCursor(context)
             ) {
@@ -98,13 +98,13 @@ public class BatchLifetimeTest extends AbstractCairoTest {
                 Assert.assertEquals(ResultBatch.Status.READY, status);
                 // a driver holds the pages of its row group until it has read it, so each reads its own to the end
                 TestUtils.assertEventually(() -> {
-                    final ExchangeEvidence evidence = readEvidence(factory);
-                    Assert.assertEquals(3, evidence.getActiveDrivers());
-                    Assert.assertTrue("morsels " + evidence.getMorsels(), evidence.getMorsels() >= 3);
+                    Assert.assertEquals(3, metrics.get(PlanAnalysis.Metric.ACTIVE_DRIVERS));
+                    final long morsels = metrics.get(PlanAnalysis.Metric.MORSELS);
+                    Assert.assertTrue("morsels " + morsels, morsels >= 3);
                 });
                 // then only the pages that the queue keeps have them wait before they claim another one
                 awaitDriversParked(pool);
-                final long kept = readEvidence(factory).getRetainedBytes();
+                final long kept = metrics.get(PlanAnalysis.Metric.RETAINED_BYTES);
                 Assert.assertTrue("kept " + kept, kept <= (48 << 20) + 4L * rowsPerDay * 230);
                 int row = 0;
                 while (status == ResultBatch.Status.READY) {
@@ -151,6 +151,7 @@ public class BatchLifetimeTest extends AbstractCairoTest {
             final TaskWait.Sink previous = TaskWait.enter(wait -> {
             });
             try (
+                    BatchMetrics metrics = BatchMetrics.open();
                     RecordCursorFactory factory = compiler.compile("SELECT *, sum(x) OVER (ORDER BY ts ROWS UNBOUNDED PRECEDING) s FROM t", context)
                             .getRecordCursorFactory();
                     RecordCursor cursor = factory.getCursor(context)
@@ -159,7 +160,7 @@ public class BatchLifetimeTest extends AbstractCairoTest {
                 TestUtils.assertEventually(() -> {
                     // the first driver may lead for a few polls before the others join it
                     Assert.assertEquals(ResultBatch.Status.PENDING, result.poll());
-                    final long windows = readEvidence(factory).getDecodeWindows();
+                    final long windows = metrics.get(PlanAnalysis.Metric.DECODE_WINDOWS);
                     Assert.assertTrue("windows " + windows, windows >= 6);
                 });
                 ff.release();
@@ -193,10 +194,10 @@ public class BatchLifetimeTest extends AbstractCairoTest {
         final long limit = 64 << 20;
         // the consumer asks for more than a queue that filled the memory would leave it; 30% selectivity exceeds the
         // quarter-window copy rule so queued batches retain their pages
-        testPagesOfQueuedBatches(limit, 24 << 20, 6_000, (used, evidence) -> {
+        testPagesOfQueuedBatches(limit, 24 << 20, 6_000, (used, metrics) -> {
             // the batches ahead of the consumer's may keep a quarter of the limit. Beside them the consumer's batch keeps a
             // row group, and each driver the one it reads
-            final long most = limit / 4 + (1 + evidence.getActiveDrivers()) * MOST_ROW_GROUP_BYTES;
+            final long most = limit / 4 + (1 + metrics.getMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS)) * MOST_ROW_GROUP_BYTES;
             Assert.assertTrue("used " + used + ", most " + most, used <= most);
         });
     }
@@ -205,7 +206,7 @@ public class BatchLifetimeTest extends AbstractCairoTest {
     public void testMorselsWithoutABoundReserveNoRowGroup() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "uncompressed");
-        final AtomicReference<RecordCursorFactory> running = new AtomicReference<>();
+        final AtomicReference<PlanAnalysis> running = new AtomicReference<>();
         // the morsels of u wait until that of t is complete, whose pages are more than the queue may keep
         TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
             @Override
@@ -215,8 +216,8 @@ public class BatchLifetimeTest extends AbstractCairoTest {
 
             @Override
             public boolean onGet(Record record, int count) {
-                final RecordCursorFactory factory = running.get();
-                while (factory != null && readEvidence(factory).getMorsels() == 0) {
+                final PlanAnalysis metrics = running.get();
+                while (metrics != null && metrics.getMetric(PlanAnalysis.Metric.MORSELS) == 0) {
                     Os.pause();
                 }
                 return true;
@@ -241,16 +242,17 @@ public class BatchLifetimeTest extends AbstractCairoTest {
                 TestUtils.assertContains(plan, "read: io");
                 TestUtils.assertContains(plan, "Index Scan");
                 try (
+                        BatchMetrics metrics = BatchMetrics.open();
                         RecordCursorFactory factory = compiler.compile(sql, threeDrivers).getRecordCursorFactory();
                         RecordCursor cursor = factory.getCursor(threeDrivers)
                 ) {
-                    running.set(factory);
+                    running.set(metrics.metrics());
                     final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
                     ResultBatch.Status status = poll(result);
                     Assert.assertEquals(ResultBatch.Status.READY, status);
                     // the consumer holds the first batch, and the drivers go on through the days of u
                     TestUtils.assertEventually(() -> {
-                        final long morsels = readEvidence(factory).getMorsels();
+                        final long morsels = metrics.get(PlanAnalysis.Metric.MORSELS);
                         Assert.assertTrue("morsels " + morsels, morsels >= 10);
                     });
                     int rows = 0;
@@ -367,8 +369,8 @@ public class BatchLifetimeTest extends AbstractCairoTest {
     @Test
     public void testQueueCountsThePagesThatItsBatchesKeep() throws Exception {
         // 30% selectivity exceeds the quarter-window copy rule so queued batches retain their row-group pages
-        testPagesOfQueuedBatches(1 << 30, 0, 6_000, (used, evidence) -> {
-            final long counted = evidence.getRetainedBytes();
+        testPagesOfQueuedBatches(1 << 30, 0, 6_000, (used, metrics) -> {
+            final long counted = metrics.getMetric(PlanAnalysis.Metric.RETAINED_BYTES);
             Assert.assertTrue("used " + used, used > 8 * ROW_GROUP_TEXT_BYTES);
             // the rest is what the drivers keep for their next windows
             assertCounted("queued", used, counted, 1);
@@ -398,28 +400,30 @@ public class BatchLifetimeTest extends AbstractCairoTest {
             final QueryEngine previousEngine = context.getQueryEngine();
             try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                 context.getBindVariableService().setLong(0, 120_000);
-                final ExchangeEvidence first;
+                final PlanAnalysis first;
                 final MemoryTracker firstTracker;
-                try (RecordCursor cursor = factory.getCursor(context)) {
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                     firstTracker = context.getMemoryTracker();
                     Assert.assertEquals(120_000, countRows(cursor));
-                    first = readEvidence(factory);
+                    first = metrics.metrics();
                 }
-                Assert.assertTrue("built " + first.getBuiltStorages(), first.getBuiltStorages() > 0);
+                final long firstBuilt = first.getMetric(PlanAnalysis.Metric.BUILT_STORAGES);
+                Assert.assertTrue("built " + firstBuilt, firstBuilt > 0);
                 Assert.assertEquals(0, firstTracker.getUsed());
 
                 // Second execution reads a single row: reuses spare storages without building any, and leaves 0 tracked bytes.
                 context.getBindVariableService().setLong(0, 1);
                 for (int i = 0; i < 3; i++) {
-                    final ExchangeEvidence later;
+                    final PlanAnalysis later;
                     final MemoryTracker laterTracker;
-                    try (RecordCursor cursor = factory.getCursor(context)) {
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                         laterTracker = context.getMemoryTracker();
                         Assert.assertEquals(1, countRows(cursor));
-                        later = readEvidence(factory);
+                        later = metrics.metrics();
                     }
-                    Assert.assertEquals(0, later.getBuiltStorages());
-                    Assert.assertTrue("fresh " + later.getFreshStorages(), later.getFreshStorages() <= first.getBuiltStorages());
+                    Assert.assertEquals(0, later.getMetric(PlanAnalysis.Metric.BUILT_STORAGES));
+                    final long laterFresh = later.getMetric(PlanAnalysis.Metric.FRESH_STORAGES);
+                    Assert.assertTrue("fresh " + laterFresh, laterFresh <= firstBuilt);
                     Assert.assertEquals(0, laterTracker.getUsed());
                 }
             } finally {
@@ -456,7 +460,8 @@ public class BatchLifetimeTest extends AbstractCairoTest {
                     // execution 1: read every day so drivers build multiple storages and leases; hold a slow consumer briefly
                     binds.clear();
                     binds.setLong(0, 80_000);
-                    try (RecordCursor cursor = factory.getCursor(context)) {
+                    final PlanAnalysis large;
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                         final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
                         ResultBatch.Status status = poll(result);
                         Assert.assertEquals(ResultBatch.Status.READY, status);
@@ -473,31 +478,37 @@ public class BatchLifetimeTest extends AbstractCairoTest {
                             throw result.getFailure();
                         }
                         Assert.assertEquals(80_000, row);
+                        large = metrics.metrics();
                     }
-                    final ExchangeEvidence large = readEvidence(factory);
-                    Assert.assertTrue(mode + " builtStorages=" + large.getBuiltStorages(), large.getBuiltStorages() >= 4);
-                    Assert.assertTrue(mode + " releasedStorages=" + large.getReleasedStorages(), large.getReleasedStorages() >= 4);
+                    final long largeBuilt = large.getMetric(PlanAnalysis.Metric.BUILT_STORAGES);
+                    final long largeReleased = large.getMetric(PlanAnalysis.Metric.RELEASED_STORAGES);
+                    Assert.assertTrue(mode + " builtStorages=" + largeBuilt, largeBuilt >= 4);
+                    Assert.assertTrue(mode + " releasedStorages=" + largeReleased, largeReleased >= 4);
 
                     // execution 2: tiny LIMIT 5 uses at most a couple storages and builds 0 new ones; release only touches
                     // what this execution took, not all storages/leases built by execution 1
                     binds.clear();
                     binds.setLong(0, 5);
-                    try (RecordCursor cursor = factory.getCursor(context)) {
+                    final PlanAnalysis small;
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                         int row = 0;
                         while (cursor.hasNext()) {
                             assertRow(row, row, cursor.getRecord());
                             row++;
                         }
                         Assert.assertEquals(5, row);
+                        small = metrics.metrics();
                     }
-                    final ExchangeEvidence small = readEvidence(factory);
-                    Assert.assertEquals(mode + " builtStorages", 0, small.getBuiltStorages());
-                    Assert.assertTrue(mode + " releasedStorages=" + small.getReleasedStorages() + ", fresh=" + small.getFreshStorages(),
-                            small.getReleasedStorages() <= small.getFreshStorages());
-                    Assert.assertTrue(mode + " releasedStorages=" + small.getReleasedStorages() + ", largeBuilt=" + large.getBuiltStorages(),
-                            small.getReleasedStorages() < large.getBuiltStorages());
-                    Assert.assertTrue(mode + " collectedLeases=" + small.getCollectedLeases(),
-                            small.getCollectedLeases() <= Math.max(1, small.getActiveDrivers()) * 2L);
+                    Assert.assertEquals(mode + " builtStorages", 0, small.getMetric(PlanAnalysis.Metric.BUILT_STORAGES));
+                    final long smallReleased = small.getMetric(PlanAnalysis.Metric.RELEASED_STORAGES);
+                    final long smallFresh = small.getMetric(PlanAnalysis.Metric.FRESH_STORAGES);
+                    final long smallCollected = small.getMetric(PlanAnalysis.Metric.COLLECTED_LEASES);
+                    Assert.assertTrue(mode + " releasedStorages=" + smallReleased + ", fresh=" + smallFresh,
+                            smallReleased <= smallFresh);
+                    Assert.assertTrue(mode + " releasedStorages=" + smallReleased + ", largeBuilt=" + largeBuilt,
+                            smallReleased < largeBuilt);
+                    Assert.assertTrue(mode + " collectedLeases=" + smallCollected,
+                            smallCollected <= Math.max(1, small.getMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS)) * 2L);
 
                     // execution 3: hold a pinned batch open on cursor A while cursor B runs LIMIT 5 on the same factory
                     // to completion; cursor A's pinned batch and remaining rows survive untouched
@@ -550,7 +561,7 @@ public class BatchLifetimeTest extends AbstractCairoTest {
      * Each of {@code queueCount} queues counts what its batches keep in full, and nothing twice or after it is gone.
      */
     private static void assertCounted(String message, long used, long counted, int queueCount) {
-        final long margin = configuration.getBatchReadMode() == ColumnReadMode.MMAP ? (2 << 20) : (4 << 20);
+        final long margin = configuration.getBatchReadMode() == ScanReadMode.MMAP ? (2 << 20) : (4 << 20);
         Assert.assertTrue(message + ", used " + used + ", counted " + counted, counted <= queueCount * used && used <= counted + margin);
     }
 
@@ -605,12 +616,6 @@ public class BatchLifetimeTest extends AbstractCairoTest {
         return status;
     }
 
-    private static ExchangeEvidence readEvidence(RecordCursorFactory factory) {
-        final ExchangeEvidence evidence = new ExchangeEvidence();
-        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-        return evidence;
-    }
-
     /**
      * Reads the first rows of each row group of a table, whose texts stay where an explicit read left them, with a consumer
      * that takes the first batch and nothing more until every driver waits. {@code check} then looks at the memory of the
@@ -628,6 +633,7 @@ public class BatchLifetimeTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
             final QueryEngine previousEngine = context.getQueryEngine();
             try (
+                    BatchMetrics metrics = BatchMetrics.open();
                     RecordCursorFactory factory = compiler.compile("SELECT n, v FROM t WHERE n < " + maxN, context).getRecordCursorFactory();
                     RecordCursor cursor = factory.getCursor(context)
             ) {
@@ -636,7 +642,7 @@ public class BatchLifetimeTest extends AbstractCairoTest {
                 Assert.assertEquals(ResultBatch.Status.READY, status);
                 awaitDriversParked(pool);
                 final MemoryTracker tracker = context.getMemoryTracker();
-                check.check(tracker.getUsed(), readEvidence(factory));
+                check.check(tracker.getUsed(), metrics.metrics());
                 final long consumerAddress = Unsafe.malloc(consumerBytes, MemoryTag.NATIVE_DEFAULT, tracker);
                 try {
                     int row = 0;
@@ -677,6 +683,7 @@ public class BatchLifetimeTest extends AbstractCairoTest {
             createParquetTable(engine, context, 2, 40_000);
             final QueryEngine previousEngine = context.getQueryEngine();
             try (
+                    BatchMetrics metrics = BatchMetrics.open();
                     RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory();
                     RecordCursor cursor = factory.getCursor(context)
             ) {
@@ -690,7 +697,7 @@ public class BatchLifetimeTest extends AbstractCairoTest {
                     awaitDriversParked(pool);
                     // whatever windows the consumer has returned
                     final long used = context.getMemoryTracker().getUsed();
-                    final long counted = readEvidence(factory).getRetainedBytes();
+                    final long counted = metrics.get(PlanAnalysis.Metric.RETAINED_BYTES);
                     assertCounted("row " + row, used, counted, queueCount);
                 }
                 if (status == ResultBatch.Status.FAILED) {
@@ -698,13 +705,13 @@ public class BatchLifetimeTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(rowCount, row);
                 // two Parquet windows, and a page of each column; explicit reads add windows for the native day
-                final ExchangeEvidence evidence = readEvidence(factory);
-                if (configuration.getBatchReadMode() == ColumnReadMode.MMAP) {
-                    Assert.assertEquals(2, evidence.getDecodeWindows());
+                final long decodeWindows = metrics.get(PlanAnalysis.Metric.DECODE_WINDOWS);
+                if (configuration.getBatchReadMode() == ScanReadMode.MMAP) {
+                    Assert.assertEquals(2, decodeWindows);
                 } else {
-                    Assert.assertTrue("decodeWindows=" + evidence.getDecodeWindows(), evidence.getDecodeWindows() >= 2);
+                    Assert.assertTrue("decodeWindows=" + decodeWindows, decodeWindows >= 2);
                 }
-                Assert.assertEquals(2, evidence.getDecompressedPages());
+                Assert.assertEquals(2, metrics.get(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
             } finally {
                 context.setQueryEngine(previousEngine);
                 context.restoreToDefaultPageFrameSizes();
@@ -762,6 +769,6 @@ public class BatchLifetimeTest extends AbstractCairoTest {
 
     @FunctionalInterface
     private interface MemoryCheck {
-        void check(long used, ExchangeEvidence evidence);
+        void check(long used, PlanAnalysis metrics);
     }
 }

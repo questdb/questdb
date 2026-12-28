@@ -464,30 +464,6 @@ final class BatchLazyProjection implements BatchView.DeferredProjection {
         }
     }
 
-    /**
-     * Moves to the row of the input, dropping the values computed for the row before, and tests the filters: true
-     * when they keep the row. After a wait in a filter, the next call, for the same row, resumes at that filter with
-     * the values the row computed.
-     */
-    boolean toRow(int row) {
-        if (!resuming) {
-            position(row);
-            nextPredicate = 0;
-        }
-        resuming = false;
-        try {
-            for (int n = predicates.size(); nextPredicate < n; nextPredicate++) {
-                if (!matches(nextPredicate)) {
-                    return false;
-                }
-            }
-        } catch (QueryPendingException pending) {
-            resuming = true;
-            throw pending;
-        }
-        return true;
-    }
-
     private boolean matches(int index) {
         final int level = predicateLevels.getQuick(index);
         return predicates.getQuick(index).getBool(level < 0 ? predicateInput : levels.getQuick(level).record);

@@ -162,7 +162,6 @@ final class SemiJoinPlacement implements OptimiserPass {
             final JoinPlan filtered = context.joinOf(source.getInput(), step.getPosition());
             filtered.setRuntimeFilterHint(join.getRuntimeFilterHint());
             join.moveStep(position, filtered);
-            filtered.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(filtered, 2));
             source.setInput(filtered);
             return true;
         }

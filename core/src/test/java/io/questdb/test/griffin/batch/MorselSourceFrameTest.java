@@ -45,8 +45,8 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
@@ -677,18 +677,18 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select("SELECT x, v FROM t")) {
                 // each execution holds every batch it reads until it ends, so that each window decodes into a storage
                 // it takes anew, whose decoder the first execution builds: the first builds every storage it takes
-                final ExchangeEvidence first = readHoldingBatches(factory, true);
-                Assert.assertTrue("windows " + first.getDecodeWindows(), first.getDecodeWindows() > 1);
-                Assert.assertEquals(first.getDecodeWindows(), first.getFrameDecoders());
-                Assert.assertEquals(first.getFreshStorages(), first.getBuiltStorages());
+                final PlanAnalysis first = readHoldingBatches(factory, true);
+                Assert.assertTrue("windows " + first.getMetric(Metric.DECODE_WINDOWS), first.getMetric(Metric.DECODE_WINDOWS) > 1);
+                Assert.assertEquals(first.getMetric(Metric.DECODE_WINDOWS), first.getMetric(Metric.FRAME_DECODERS));
+                Assert.assertEquals(first.getMetric(Metric.FRESH_STORAGES), first.getMetric(Metric.BUILT_STORAGES));
                 for (int execution = 2; execution <= 3; execution++) {
                     // the storages of the executions before, back without their memory, serve the windows with the
                     // decoders they kept: the execution builds neither
-                    final ExchangeEvidence later = readHoldingBatches(factory, true);
-                    Assert.assertEquals(first.getDecodeWindows(), later.getDecodeWindows());
-                    Assert.assertEquals(first.getFreshStorages(), later.getFreshStorages());
-                    Assert.assertEquals(0, later.getFrameDecoders());
-                    Assert.assertEquals(0, later.getBuiltStorages());
+                    final PlanAnalysis later = readHoldingBatches(factory, true);
+                    Assert.assertEquals(first.getMetric(Metric.DECODE_WINDOWS), later.getMetric(Metric.DECODE_WINDOWS));
+                    Assert.assertEquals(first.getMetric(Metric.FRESH_STORAGES), later.getMetric(Metric.FRESH_STORAGES));
+                    Assert.assertEquals(0, later.getMetric(Metric.FRAME_DECODERS));
+                    Assert.assertEquals(0, later.getMetric(Metric.BUILT_STORAGES));
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
@@ -817,7 +817,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
             QuietCloseable pin = null;
             try (RecordCursorFactory factory = select("SELECT x, v FROM t")) {
                 sqlExecutionContext.setMemoryTracker(shared);
-                final long fresh = readHoldingBatches(factory, true).getFreshStorages();
+                final long fresh = readHoldingBatches(factory, true).getMetric(Metric.FRESH_STORAGES);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
                     Assert.assertTrue(result.ensureRows());
@@ -825,7 +825,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                     assertRowsFrom(result, 1);
                     Assert.assertSame(shared, sqlExecutionContext.getMemoryTracker());
                 }
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                try (BatchMetrics evidence = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertSame(shared, sqlExecutionContext.getMemoryTracker());
                     final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
                     long expected = 0;
@@ -841,10 +841,8 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                         }
                     }
                     Assert.assertEquals(4_096, expected);
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                    Assert.assertEquals(fresh, evidence.getFreshStorages());
-                    Assert.assertEquals(0, evidence.getBuiltStorages());
+                    Assert.assertEquals(fresh, evidence.get(Metric.FRESH_STORAGES));
+                    Assert.assertEquals(0, evidence.get(Metric.BUILT_STORAGES));
                 }
             } finally {
                 Misc.freeObjList(held);
@@ -871,7 +869,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
             QuietCloseable pin = null;
             try (RecordCursorFactory factory = select("SELECT x, v FROM t")) {
                 // the storages an execution that holds no batch takes without the memory of a window before
-                final long fresh = readHoldingBatches(factory, false).getFreshStorages();
+                final long fresh = readHoldingBatches(factory, false).getMetric(Metric.FRESH_STORAGES);
                 // a pin on the first batch of an execution, released after the execution ended and before the next opens,
                 // or once the next has opened, as the test thread orders them
                 for (boolean isReleasedBeforeOpen : new boolean[]{true, false}) {
@@ -890,7 +888,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                         pin = null;
                         Assert.assertEquals(0, first.getUsed());
                     }
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    try (BatchMetrics evidence = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         if (!isReleasedBeforeOpen) {
                             // the pin keeps the tracker of the first execution from the second
                             Assert.assertNotSame(first, sqlExecutionContext.getMemoryTracker());
@@ -904,10 +902,8 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                         // the window of the first execution kept no memory for the windows of this one, which take as
                         // many storages without memory as those of an execution that followed none, all of them storages
                         // of the executions before
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                        Assert.assertEquals(fresh, evidence.getFreshStorages());
-                        Assert.assertEquals(0, evidence.getBuiltStorages());
+                        Assert.assertEquals(fresh, evidence.get(Metric.FRESH_STORAGES));
+                        Assert.assertEquals(0, evidence.get(Metric.BUILT_STORAGES));
                         if (!isReleasedBeforeOpen) {
                             // no window of this execution charges the tracker of the first
                             Assert.assertEquals(0, first.getUsed());
@@ -1152,9 +1148,9 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
      * Runs an execution of {@code factory}, which reads x from 1 to 4_096, holding every batch it reads until it ends
      * when {@code isHolding}, and returns its evidence.
      */
-    private static ExchangeEvidence readHoldingBatches(RecordCursorFactory factory, boolean isHolding) throws SqlException {
+    private static PlanAnalysis readHoldingBatches(RecordCursorFactory factory, boolean isHolding) throws SqlException {
         final ObjList<QuietCloseable> held = new ObjList<>();
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+        try (BatchMetrics evidence = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
             long expected = 0;
             while (result.ensureRows()) {
@@ -1166,9 +1162,7 @@ public class MorselSourceFrameTest extends AbstractCairoTest {
                 }
             }
             Assert.assertEquals(4_096, expected);
-            final ExchangeEvidence evidence = new ExchangeEvidence();
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            return evidence;
+            return evidence.metrics();
         } finally {
             Misc.freeObjList(held);
         }

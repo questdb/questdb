@@ -153,16 +153,6 @@ public final class NativeExpression implements QuietCloseable {
      * rows of a batch together, and cannot stop at a row to wait, see {@link RowPredicate} and
      * {@link BatchLazyProjection}.
      */
-    static NativeExpression of(ObjList<BoundExpression> expressions, @Nullable IntList types, OutputSchema input,
-                               FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
-        return of(expressions, types, null, input, instantiator, context);
-    }
-
-    static NativeExpression of(ObjList<BoundExpression> expressions, @Nullable IntList types, @Nullable BitSet compactRoots, OutputSchema input,
-                               FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
-        return of(expressions, types, compactRoots, input, instantiator, context, true);
-    }
-
     static NativeExpression of(ObjList<BoundExpression> expressions, @Nullable IntList types, @Nullable BitSet compactRoots, OutputSchema input,
                                FunctionInstantiator instantiator, SqlExecutionContext context, boolean isCustomClockPerRow) throws SqlException {
         assert !BatchOpen.canSuspend(expressions);

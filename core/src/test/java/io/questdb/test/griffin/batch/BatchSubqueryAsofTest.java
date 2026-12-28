@@ -39,9 +39,8 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
@@ -699,7 +698,7 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
 
             // 1c) Unknown rowBound() right (SAMPLE BY -> rightRows < 0): <= 4 MiB falls back to Sweep, > 4 MiB runs primary,
             //     plus early stop via LIMIT 3_000, EXPLAIN ANALYZE (exact rows + fallback note), toTop() re-read under tight
-            //     limit, async OPEN_STEP suspend/resume, ExchangeEvidence segment cleanup, and subquery guards (LIMIT & WHERE).
+            //     limit, async OPEN_STEP suspend/resume, PlanAnalysis segment cleanup, and subquery guards (LIMIT & WHERE).
             final String unknownBoundSql = "SELECT l.id, r.rid FROM (SELECT * FROM ml LIMIT 5_000) l "
                     + "ASOF JOIN (SELECT ts, k, max(id) rid FROM mr_med SAMPLE BY 1s) r ON (k) LIMIT 3_000";
             final String expectedUnknownBound = rows(compiler, context, QueryEngine.LEGACY, unknownBoundSql);
@@ -744,20 +743,20 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
             }
 
             // toTop() re-read under tight 512 KiB memory limit + async OPEN_STEP suspend/resume across both
-            // fallback-kept (512 KiB) and fallback->primary (64 MiB) + ExchangeEvidence segment truncation check
+            // fallback-kept (512 KiB) and fallback->primary (64 MiB) + PlanAnalysis segment truncation check
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile(aggFallbackSql, context).getRecordCursorFactory()) {
                 // Baseline unlimited segment count on primary
-                final ExchangeEvidence unlimitedEvidence = new ExchangeEvidence();
-                try (RecordCursor cursor = factory.getCursor(context)) {
+                final PlanAnalysis unlimitedMetrics;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                     final StringSink sink = new StringSink();
                     CursorPrinter.println(cursor, factory.getMetadata(), sink);
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(unlimitedEvidence);
+                    unlimitedMetrics = metrics.metrics();
                     TestUtils.assertEquals(expectedAggFallback, sink);
                 }
-                Assert.assertTrue("primary must register driver segments", unlimitedEvidence.getSegmentCount() > 0);
-                Assert.assertTrue(unlimitedEvidence.getDrivers() >= 4);
-                Assert.assertTrue(unlimitedEvidence.getActiveDrivers() >= 4);
+                Assert.assertTrue("primary must register driver segments", unlimitedMetrics.getMetric(PlanAnalysis.Metric.SEGMENTS) > 0);
+                Assert.assertTrue(unlimitedMetrics.getMetric(PlanAnalysis.Metric.DRIVERS) >= 4);
+                Assert.assertTrue(unlimitedMetrics.getMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS) >= 4);
 
                 // Tight 512 KiB: toTop() re-read + OPEN_STEP suspension
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512L << 10);
@@ -771,24 +770,26 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
                         CursorPrinter.println(cursor, factory.getMetadata(), pass2);
                         TestUtils.assertEquals("toTop pass 2", expectedAggFallback, pass2);
                     }
-                    assertOpenStepSuspendedMatches(engine, factory, context, expectedAggFallback, null);
+                    assertOpenStepSuspendedMatches(engine, factory, context, expectedAggFallback);
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 }
 
                 // Generous 64 MiB (opens fallback, releases it, truncates segments, opens primary):
-                // OPEN_STEP suspension + exact ExchangeEvidence segment-count parity with unlimited primary!
-                final ExchangeEvidence primaryUnderLimitEvidence = new ExchangeEvidence();
+                // OPEN_STEP suspension + exact PlanAnalysis segment-count parity with unlimited primary!
+                final PlanAnalysis primaryUnderLimitMetrics;
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
                 try {
-                    assertOpenStepSuspendedMatches(engine, factory, context, expectedAggFallback, primaryUnderLimitEvidence);
+                    primaryUnderLimitMetrics = assertOpenStepSuspendedMatches(engine, factory, context, expectedAggFallback);
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 }
                 Assert.assertEquals("fallback->primary must truncate stale fallback segments",
-                        unlimitedEvidence.getSegmentCount(), primaryUnderLimitEvidence.getSegmentCount());
-                Assert.assertEquals(unlimitedEvidence.getDrivers(), primaryUnderLimitEvidence.getDrivers());
-                Assert.assertTrue(primaryUnderLimitEvidence.getActiveDrivers() >= 4);
+                        unlimitedMetrics.getMetric(PlanAnalysis.Metric.SEGMENTS),
+                        primaryUnderLimitMetrics.getMetric(PlanAnalysis.Metric.SEGMENTS));
+                Assert.assertEquals(unlimitedMetrics.getMetric(PlanAnalysis.Metric.DRIVERS),
+                        primaryUnderLimitMetrics.getMetric(PlanAnalysis.Metric.DRIVERS));
+                Assert.assertTrue(primaryUnderLimitMetrics.getMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS) >= 4);
             }
 
             final String nestedAdaptiveSql = "SELECT * FROM (SELECT l.id, r.med FROM (SELECT * FROM ml LIMIT 5_000) l "
@@ -1533,12 +1534,11 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertOpenStepSuspendedMatches(
+    private static PlanAnalysis assertOpenStepSuspendedMatches(
             CairoEngine engine,
             RecordCursorFactory factory,
             SqlExecutionContext context,
-            String expected,
-            ExchangeEvidence evidence
+            String expected
     ) throws Exception {
         final ConcurrentLinkedQueue<Runnable> wakes = new ConcurrentLinkedQueue<>();
         final IdentityHashMap<Object, IntHashSet> paused = new IdentityHashMap<>();
@@ -1556,7 +1556,7 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
             sink.accept(new InjectedWait(wakes));
             throw QueryPendingException.INSTANCE;
         });
-        try (RecordCursor cursor = factory.getCursor(context)) {
+        try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
             final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor, w -> {
             }));
             final StringSink actual = new StringSink();
@@ -1572,11 +1572,9 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
                     CursorPrinter.println(result.nextRow(), factory.getMetadata(), actual);
                 }
             }
-            if (evidence != null) {
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            }
             TestUtils.assertEquals(expected, actual);
             Assert.assertTrue("expected OPEN_STEP suspension", openWaits.get() > 0);
+            return metrics.metrics();
         } finally {
             engine.getBatchTestHooks().setPendingInjection(null);
         }

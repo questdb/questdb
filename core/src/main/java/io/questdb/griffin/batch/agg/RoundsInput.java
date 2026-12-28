@@ -29,7 +29,6 @@ import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.DriverSource;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.PipelineSink;
 import io.questdb.griffin.batch.ResultInput;
 import io.questdb.griffin.batch.SegmentPreparation;
@@ -117,12 +116,6 @@ final class RoundsInput extends ResultInput implements PipelineSink {
     @Override
     public void push(int driver, int ordinal, BatchView batch) {
         drivers.getQuick(driver).push(ordinal, batch);
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        // the execution reads that of the segment, which opened with it
-        kernel.readEvidence(sink);
     }
 
     @Override

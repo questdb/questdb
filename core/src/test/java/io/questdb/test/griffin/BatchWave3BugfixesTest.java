@@ -32,13 +32,14 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.MicrosecondClockImpl;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.batch.BatchMetrics;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -381,20 +382,20 @@ public class BatchWave3BugfixesTest extends AbstractCairoTest {
                 bindVariableService.setStr(1, "{\"a\":\"abc\"}");
                 long rowCount = 0;
                 long matchedBuild = 0;
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final PlanAnalysis evidence;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     while (cursor.hasNext()) {
                         rowCount++;
                         if (cursor.getRecord().getInt(1) == 10) {
                             matchedBuild++;
                         }
                     }
+                    evidence = metrics.metrics();
                 }
                 Assert.assertEquals(5_000L, rowCount);
                 Assert.assertEquals(2_500L, matchedBuild);
                 if (isBatchEngine()) {
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                    Assert.assertTrue("expected fused NativeRun batches after deferred stages open", evidence.getNativeRunBatches() > 0);
+                    Assert.assertTrue("expected fused NativeRun batches after deferred stages open", evidence.getMetric(Metric.NATIVE_RUN_BATCHES) > 0);
                 }
             }
 
@@ -427,20 +428,20 @@ public class BatchWave3BugfixesTest extends AbstractCairoTest {
                 bindVariableService.setStr(1, "{\"a\":\"abc\"}");
                 long rowCount = 0;
                 long matchedBuild = 0;
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final PlanAnalysis evidence;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     while (cursor.hasNext()) {
                         rowCount++;
                         if (cursor.getRecord().getInt(1) > 0) {
                             matchedBuild++;
                         }
                     }
+                    evidence = metrics.metrics();
                 }
                 Assert.assertEquals(25_000L, rowCount);
                 Assert.assertEquals(5_000L, matchedBuild);
                 if (isBatchEngine()) {
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                    Assert.assertTrue("expected deferred pendingRun (lo > 0) to fuse once rows arrive", evidence.getNativeRunBatches() > 0);
+                    Assert.assertTrue("expected deferred pendingRun (lo > 0) to fuse once rows arrive", evidence.getMetric(Metric.NATIVE_RUN_BATCHES) > 0);
                 }
             }
         });
@@ -519,19 +520,19 @@ public class BatchWave3BugfixesTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(sql)) {
                 long rows = 0;
                 long sumX = 0;
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final PlanAnalysis evidence;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     while (cursor.hasNext()) {
                         rows++;
                         sumX += cursor.getRecord().getLong(1);
                     }
+                    evidence = metrics.metrics();
                 }
                 Assert.assertEquals(2_000L, rows);
                 // x % 10 == 3 for x in 1..20_000: arithmetic progression 3, 13, ..., 19_993; sum(v + 1) = sum(4, 14, ..., 19_994)
                 Assert.assertEquals(2_000L * (4L + 19_994L) / 2L, sumX);
                 if (isBatchEngine()) {
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
-                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                    Assert.assertTrue("expected var-size bind filter + projection to run in NativeRun", evidence.getNativeRunBatches() > 0);
+                    Assert.assertTrue("expected var-size bind filter + projection to run in NativeRun", evidence.getMetric(Metric.NATIVE_RUN_BATCHES) > 0);
                 }
             }
         });

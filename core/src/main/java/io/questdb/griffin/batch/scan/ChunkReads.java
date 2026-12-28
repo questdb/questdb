@@ -24,7 +24,7 @@
 
 package io.questdb.griffin.batch.scan;
 
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.read.FileWindow;
 import io.questdb.cairo.read.IoPartition;
@@ -64,8 +64,7 @@ final class ChunkReads implements FileWindow.Listener {
     private boolean isFilterRead;
     // whether it holds what they need of every column
     private boolean isMorselRead;
-    // the bytes of the files that the row groups the driver let go of needed, and those their reads asked for
-    private long neededBytes;
+    private @Nullable PlanAnalysis metrics;
     // the partition of the claimed row group, null between claims
     private @Nullable IoPartition partition;
     private long readBytes;
@@ -80,17 +79,6 @@ final class ChunkReads implements FileWindow.Listener {
     @Override
     public void onReadsComplete(FileWindow window) {
         wait.wake();
-    }
-
-    void addReadEvidence(ExchangeEvidence sink) {
-        // When a consumer stops early (e.g. LIMIT returning FINISHED on its first batch), finish() has not run yet
-        // before evidence is collected; include the active row group's reads and requested prefetched bytes without
-        // mutating prefetchedColumns or double counting once finished.
-        final long activeRead = partition != null && storage != null ? storage.window.getReadBytes() : 0;
-        final long activeNeeded = partition != null && storage != null
-                ? storage.window.getNeededBytes() + storage.getUnaccountedRequestedPrefetchBytes()
-                : 0;
-        sink.addReads(readBytes + activeRead, neededBytes + activeNeeded, 0, 0);
     }
 
     long getReadBytes() {
@@ -148,8 +136,12 @@ final class ChunkReads implements FileWindow.Listener {
      * Counts what the reads of {@code storage}, which holds a row group for the last time, took.
      */
     void countReads(ChunkStorage storage) {
-        readBytes += storage.window.getReadBytes();
-        neededBytes += storage.window.getNeededBytes();
+        final long read = storage.window.getReadBytes();
+        readBytes += read;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.READ_BYTES, read);
+            metrics.addMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES, storage.window.getNeededBytes());
+        }
     }
 
     /**
@@ -215,9 +207,9 @@ final class ChunkReads implements FileWindow.Listener {
 
     void open(SqlExecutionContext executionContext) {
         context = executionContext;
+        metrics = PlanAnalysis.metricsOf(executionContext);
         hasDecoded = false;
         hasDecodedRowGroup = false;
-        neededBytes = 0;
         readBytes = 0;
     }
 
@@ -241,6 +233,7 @@ final class ChunkReads implements FileWindow.Listener {
 
     @Nullable Throwable release(@Nullable Throwable failure) {
         failure = releaseStorage(finish(failure));
+        metrics = null;
         context = null;
         return failure;
     }

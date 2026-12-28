@@ -30,7 +30,6 @@ import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferPool;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.DriverSource;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.griffin.batch.SegmentPreparation;
 import io.questdb.griffin.batch.SegmentSymbols;
@@ -182,12 +181,6 @@ final class SortedInput implements SegmentInput {
     }
 
     @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        // the execution reads that of the segment, which opened with it
-        rows.readEvidence(sink);
-    }
-
-    @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         // the drivers stop before their rows go
         return rows.release(segment.release(failure));
@@ -225,18 +218,13 @@ final class SortedInput implements SegmentInput {
         }
 
         @Override
-        public void addDecodeEvidence(ExchangeEvidence sink) {
-            sink.addEmittedBatch(reader.getPeakBytes());
-        }
-
-        @Override
         public void beginOpen(BatchOpen open) {
             final SqlExecutionContext executionContext = open.getExecutionContext();
             final MemoryTracker tracker = executionContext.getMemoryTracker();
             lo = hi = 0;
             pool.open(executionContext);
             output.open(tracker);
-            reader.open(tracker, 0);
+            reader.open(tracker, 0, PlanAnalysis.metricsOf(executionContext));
         }
 
         @Override

@@ -135,11 +135,6 @@ public class TestQueryEngineSwitchTest extends AbstractCairoTest {
                 configuration.getBatchReadMode(),
                 directConfig.getBatchReadMode()
         );
-        Assert.assertEquals(
-                "DefaultTestCairoConfiguration and running test configuration must agree on direct I/O flag",
-                configuration.isBatchReadDirectIoEnabled(),
-                directConfig.isBatchReadDirectIoEnabled()
-        );
 
         node1.setProperty(PropertyKey.CAIRO_SQL_COPY_MODEL_POOL_CAPACITY, 17);
         final CairoConfiguration viaProperties = engine.getConfiguration();
@@ -147,11 +142,6 @@ public class TestQueryEngineSwitchTest extends AbstractCairoTest {
                 "Overrides properties path must agree on batch read mode",
                 configuration.getBatchReadMode(),
                 viaProperties.getBatchReadMode()
-        );
-        Assert.assertEquals(
-                "Overrides properties path must agree on direct I/O flag",
-                configuration.isBatchReadDirectIoEnabled(),
-                viaProperties.isBatchReadDirectIoEnabled()
         );
     }
 

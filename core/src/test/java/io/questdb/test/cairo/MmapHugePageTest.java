@@ -32,9 +32,12 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.vm.MemoryCMRImpl;
@@ -724,8 +727,6 @@ public class MmapHugePageTest extends AbstractCairoTest {
         final HugePageTrackingFilesFacade trackingFf = new HugePageTrackingFilesFacade(true);
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         setProperty(PropertyKey.CAIRO_INACTIVE_READER_MAX_OPEN_PARTITIONS, 4);
-        setProperty(PropertyKey.CAIRO_BATCH_SCAN_PROFILE_ENABLED, "true");
-        setProperty(PropertyKey.CAIRO_BATCH_SCAN_PROFILE_EVICT_PARTITION_MULTIPLIER, 2);
         setProperty(PropertyKey.CAIRO_MMAP_HUGEPAGE_ENABLED, "true");
         setProperty(PropertyKey.CAIRO_MMAP_HUGEPAGE_MIN_BYTES, "16k"); // 16_384 bytes
 
@@ -751,15 +752,19 @@ public class MmapHugePageTest extends AbstractCairoTest {
                 engine.releaseAllReaders();
                 trackingFf.reset();
 
-                // sum(1..30000) = 30000 * 30001 / 2 = 450015000
-                sink.clear();
+                // Drive explicit SEQUENTIAL_EVICT through PageFrameCursor (used by export/QWP) to exercise
+                // M1 mapRONoCache alongside M2 hugepage hints on both Parquet and Native partitions.
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 try (
-                        RecordCursorFactory factory = select("SELECT sum(a), count(v) FROM combo_t");
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                        RecordCursorFactory factory = select("SELECT a, v FROM combo_t");
+                        PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)
                 ) {
-                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                    cursor.setScanProfile(ReaderScanProfile.SEQUENTIAL_EVICT);
+                    while (cursor.next() != null) {
+                        // iterate all partitions
+                    }
                 }
-                TestUtils.assertEquals("sum\tcount\n450015000\t30000\n", sink);
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
 
                 // M1 mapRONoCache engaged for 5 Parquet (data.parquet) + 5 Native (a.d, v.i, v.d) = 20 files
                 Assert.assertEquals(20, trackingFf.mmapNoCacheCount.get());

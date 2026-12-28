@@ -385,6 +385,9 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         if (project.hasTimestampDeclaration()) {
             clone.markTimestampDeclaration();
         }
+        if (project.isTimestampSuppressed()) {
+            clone.markTimestampSuppressed();
+        }
         if (project.isImplied()) {
             clone.markImplied();
         }
@@ -597,9 +600,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
      * designates the timestamp its steps deliver, as a source read designates none.
      */
     JoinPlan copyReadingInputs(JoinPlan join, ObjList<JoinInput> readInputs, int position) throws SqlException {
-        final JoinPlan copy = (JoinPlan) copy(join, readInputs, position);
-        copy.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(copy, copy.getOrderedInputs().size()));
-        return copy;
+        return (JoinPlan) copy(join, readInputs, position);
     }
 
     /**

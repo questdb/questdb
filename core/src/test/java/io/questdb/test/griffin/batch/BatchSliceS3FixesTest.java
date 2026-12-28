@@ -39,7 +39,6 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.plan.BatchPlannerTestHooks;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
@@ -70,7 +69,7 @@ public class BatchSliceS3FixesTest extends AbstractCairoTest {
     @Test(timeout = 60_000)
     public void testMultiStageAliasReferencingProjections() throws Exception {
         assertOnWorkers(4, (engine, compiler, context) -> {
-            BatchPlannerTestHooks.verifyMultiStageAliasProjection(engine, context);
+            BatchPlannerWhiteBoxVerifiers.verifyMultiStageAliasProjection(engine, context);
             engine.execute("""
                     CREATE TABLE t AS (
                         SELECT
@@ -137,7 +136,7 @@ public class BatchSliceS3FixesTest extends AbstractCairoTest {
     @Test(timeout = 60_000)
     public void testSerialHashGroupByStreamOrderRestoration() throws Exception {
         assertMemoryLeak(() -> {
-            BatchPlannerTestHooks.verifySerialHashGroupByStreamSortFallback(engine, sqlExecutionContext);
+            BatchPlannerWhiteBoxVerifiers.verifySerialHashGroupByStreamSortFallback(engine, sqlExecutionContext);
 
             execute("""
                     CREATE TABLE t AS (
@@ -244,10 +243,10 @@ public class BatchSliceS3FixesTest extends AbstractCairoTest {
                     // 1) White-box Java vs Rust fallibility parity on both projection and filter descriptors
                     context.setQueryEngine(QueryEngine.BATCH);
                     try (RecordCursorFactory projFactory = compiler.compile("SELECT " + expr + " v FROM fallible", context).getRecordCursorFactory()) {
-                        BatchPlannerTestHooks.verifyBatchFallibilityParity(projFactory, true);
+                        BatchPlannerWhiteBoxVerifiers.verifyBatchFallibilityParity(projFactory, true);
                     }
                     try (RecordCursorFactory filterFactory = compiler.compile("SELECT x FROM fallible WHERE " + pred + " LIMIT 1", context).getRecordCursorFactory()) {
-                        BatchPlannerTestHooks.verifyBatchFallibilityParity(filterFactory, true);
+                        BatchPlannerWhiteBoxVerifiers.verifyBatchFallibilityParity(filterFactory, true);
                     }
 
                     // 2) Projection under LIMIT 1 succeeds (both 4T and 1T) and matches LEGACY
@@ -274,7 +273,7 @@ public class BatchSliceS3FixesTest extends AbstractCairoTest {
                 engine.execute("CREATE TABLE bar_t AS (SELECT x, CASE WHEN x = 1 THEN 5 ELSE 2_000_000 END w FROM long_sequence(8_192))", context);
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory barFactory = compiler.compile("SELECT x FROM bar_t WHERE bar(x::DOUBLE, 0.0, 10.0, w) IS NOT NULL LIMIT 1", context).getRecordCursorFactory()) {
-                    BatchPlannerTestHooks.verifyBatchFallibilityParity(barFactory, true);
+                    BatchPlannerWhiteBoxVerifiers.verifyBatchFallibilityParity(barFactory, true);
                 }
                 final String barLimit1 = "SELECT x FROM bar_t WHERE bar(x::DOUBLE, 0.0, 10.0, w) IS NOT NULL LIMIT 1";
                 TestUtils.assertEquals(barLimit1, "x\n1\n", rows(compiler, context, QueryEngine.BATCH, barLimit1));
@@ -553,7 +552,7 @@ public class BatchSliceS3FixesTest extends AbstractCairoTest {
     @Test(timeout = 60_000)
     public void testLatestOnSpecPlanCacheDoesNotRetainGenerator() throws Exception {
         assertMemoryLeak(() -> {
-            BatchPlannerTestHooks.verifyLatestOnSpecDoesNotRetainGenerator(engine, sqlExecutionContext);
+            BatchPlannerWhiteBoxVerifiers.verifyLatestOnSpecDoesNotRetainGenerator(engine, sqlExecutionContext);
 
             execute("""
                     CREATE TABLE quotes AS (
@@ -594,10 +593,10 @@ public class BatchSliceS3FixesTest extends AbstractCairoTest {
     public void testDescriptorBuildFaultInjectionMemoryLimitsAndLowFixes() throws Exception {
         // 7A: Direct unit / white-box verifications ([S3-M10], [S3-M11], [S3-L13], [S3-L14])
         assertMemoryLeak(() -> {
-            BatchPlannerTestHooks.verifyNativeWindowFamilyCodes();
-            BatchPlannerTestHooks.verifyJoinStepRulesCanReportRows();
-            BatchPlannerTestHooks.verifyBatchExplainResetsLastFlagsAfterFailure();
-            BatchPlannerTestHooks.verifyGroupSpecCostlyColumnIndexWithHiddenSampleByBucket(engine, sqlExecutionContext);
+            BatchPlannerWhiteBoxVerifiers.verifyNativeWindowFamilyCodes();
+            BatchPlannerWhiteBoxVerifiers.verifyJoinStepRulesCanReportRows();
+            BatchPlannerWhiteBoxVerifiers.verifyBatchExplainResetsLastFlagsAfterFailure();
+            BatchPlannerWhiteBoxVerifiers.verifyGroupSpecCostlyColumnIndexWithHiddenSampleByBucket(engine, sqlExecutionContext);
         });
 
         // 7B: NativeSetLowering.choose() across all key types (including ARRAY, UUID, LONG256, GEOHASH, DECIMAL, cast/fallback & error paths)
@@ -677,7 +676,7 @@ public class BatchSliceS3FixesTest extends AbstractCairoTest {
             // [S3-L12] PhysicalSortedInput.explain() repeated idempotence on parallel ORDER BY
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory sortFactory = compiler.compile("SELECT k, v, txt FROM a ORDER BY v DESC, k", context).getRecordCursorFactory()) {
-                BatchPlannerTestHooks.verifySortedInputExplainIdempotent(sortFactory);
+                BatchPlannerWhiteBoxVerifiers.verifySortedInputExplainIdempotent(sortFactory);
             }
 
             // [S3-M10] JOIN over SPLICE subquery must NOT claim "builds the input that reports fewer rows"

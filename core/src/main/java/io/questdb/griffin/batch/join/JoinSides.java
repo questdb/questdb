@@ -129,10 +129,6 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
             }
         }
 
-        private void openSlave(BatchOpen open) throws SqlException {
-            slave.get().beginOpen(open);
-        }
-
         @Override
         public void close() {
             if (!isBuilt) {
@@ -161,6 +157,10 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
         @Override
         public Rows chosen() {
             return isMasterBuilt == isBuilt ? master : slave;
+        }
+
+        private void openSlave(BatchOpen open) throws SqlException {
+            slave.get().beginOpen(open);
         }
     }
 }

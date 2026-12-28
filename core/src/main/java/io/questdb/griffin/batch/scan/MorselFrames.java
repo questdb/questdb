@@ -31,7 +31,6 @@ import io.questdb.cairo.TableReaderSnapshot;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.std.IntHashSet;
 import org.jetbrains.annotations.Nullable;
 
@@ -80,11 +79,6 @@ interface MorselFrames {
     }
 
     RecordMetadata getMetadata();
-
-    /**
-     * The dictionaries of the scan, which the drivers of the scan share, see {@link ScanSymbols}.
-     */
-    SymbolTableSource getScanSymbols();
 
     /**
      * The snapshot of the table that the scan reads, or null when it reads no table.

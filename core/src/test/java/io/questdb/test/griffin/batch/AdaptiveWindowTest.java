@@ -1674,6 +1674,39 @@ public class AdaptiveWindowTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testStreamedAdaptiveWindowUnderBlockingConsumersAboveBatchLimit() throws Exception {
+        // Blocking consumers (GROUP BY / ORDER BY) call serveLongBatches(); AdaptiveWindowInput's streamed
+        // branch must keep its upstream pipeline on normal batches so WindowStream never receives > 4,096 rows.
+        assertMemoryLeak(() -> {
+            final TestWorkerPool pool = new TestWorkerPool("aw-blocking", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            TestUtils.execute(pool, (engine, compiler, context) -> {
+                createTable(engine, context, "aw_block", 35_000);
+                final String inner = "SELECT v, b, stddev_samp(d) OVER (ORDER BY ts) sd, "
+                        + "last_value(d) IGNORE NULLS OVER (ORDER BY ts) lv FROM aw_block";
+                final String[] queries = {
+                        "SELECT b, count(), round(sum(sd), 2), round(sum(lv), 2) FROM (" + inner + ") GROUP BY b ORDER BY b",
+                        "SELECT v, b, round(sd, 4), lv FROM (" + inner + ") ORDER BY sd DESC, v ASC LIMIT 50",
+                        "SELECT v, b, round(sd, 4), lv FROM (" + inner + ") ORDER BY b ASC, v DESC"
+                };
+                engine.getBatchTestHooks().setSmallDataShared(true);
+                try {
+                    for (String sql : queries) {
+                        final String plan = explain(compiler, context, "EXPLAIN " + sql);
+                        Assert.assertTrue(sql + "\n" + plan, plan.contains("Window"));
+                        Assert.assertFalse(sql + "\n" + plan, plan.contains("Cached Window"));
+                        assertMatchesLegacy(sql, compiler, context);
+                        final String analyze = explain(compiler, context, "EXPLAIN ANALYZE " + sql);
+                        Assert.assertTrue(sql + "\n" + analyze, analyze.contains(STREAMED_NOTE));
+                        Assert.assertFalse(sql + "\n" + analyze, analyze.contains(PARALLEL_NOTE));
+                    }
+                } finally {
+                    engine.getBatchTestHooks().setSmallDataShared(false);
+                }
+            }, configuration, LOG);
+        });
+    }
+
     private static void assertMatchesLegacy(
             String sql,
             SqlCompiler compiler,

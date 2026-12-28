@@ -405,10 +405,6 @@ final class WindowFrameKernels {
             }
         }
 
-        private long count(long state) {
-            return Unsafe.getLong(state + accumulatorSize - Long.BYTES);
-        }
-
         /**
          * The input of row {@code row}: its DOUBLE, or for count() 1.0 for a value that is not NULL and NaN for one
          * that is.

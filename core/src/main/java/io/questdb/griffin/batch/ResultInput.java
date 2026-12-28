@@ -52,13 +52,25 @@ public abstract class ResultInput implements SegmentInput {
 
     @Override
     public final void beginOpen(BatchOpen open) throws SqlException {
+        beginOpenSegment(open, false);
+    }
+
+    public final void beginOpenWithOpenRows(BatchOpen open) throws SqlException {
+        beginOpenSegment(open, true);
+    }
+
+    private void beginOpenSegment(BatchOpen open, boolean isRowsOpen) throws SqlException {
         synchronized (this) {
             isPrepared = false;
             partCount = 0;
         }
         nextPart = 0;
         onBeginOpen(open);
-        segment.beginOpen(open);
+        if (isRowsOpen) {
+            segment.beginOpenWithOpenRows(open);
+        } else {
+            segment.beginOpen(open);
+        }
         if (waitsAtOpen()) {
             open.await(openResultStep);
             open.then(deliverLocallyStep);

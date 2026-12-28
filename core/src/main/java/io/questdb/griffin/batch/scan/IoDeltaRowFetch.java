@@ -25,7 +25,7 @@
 package io.questdb.griffin.batch.scan;
 
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
@@ -65,7 +65,7 @@ final class IoDeltaRowFetch implements QuietCloseable {
     private final ObjList<RunGroup> spare = new ObjList<>();
     private final Runnable wakeListener;
     private long fallbackTrackerAddr;
-    private long neededBytes;
+    private @Nullable PlanAnalysis metrics;
     private long readBytes;
     private @Nullable MemoryTracker tracker;
 
@@ -75,10 +75,6 @@ final class IoDeltaRowFetch implements QuietCloseable {
         this.rows = rows;
         this.fetched = fetched;
         this.wakeListener = wakeListener;
-    }
-
-    void addReadEvidence(ExchangeEvidence sink) {
-        sink.addRefetch(readBytes, neededBytes, 0, 0);
     }
 
     boolean advance() {
@@ -105,7 +101,10 @@ final class IoDeltaRowFetch implements QuietCloseable {
         for (int i = pending.size() - 1; i >= 0; i--) {
             final RunGroup group = pending.getQuick(i);
             readBytes += group.readBytes;
-            neededBytes += group.neededBytes;
+            if (metrics != null) {
+                metrics.addMetric(PlanAnalysis.Metric.REFETCH_BYTES, group.readBytes);
+                metrics.addMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES, group.neededBytes);
+            }
             failure = group.reset(failure);
             spare.add(group);
         }
@@ -117,10 +116,10 @@ final class IoDeltaRowFetch implements QuietCloseable {
         return readBytes;
     }
 
-    void open(@Nullable MemoryTracker tracker) {
+    void open(@Nullable MemoryTracker tracker, @Nullable PlanAnalysis metrics) {
         this.tracker = tracker;
+        this.metrics = metrics;
         this.readBytes = 0;
-        this.neededBytes = 0;
         buildProjectionPairs();
     }
 
@@ -135,6 +134,7 @@ final class IoDeltaRowFetch implements QuietCloseable {
         }
         projectionPairs.close();
         projectionPairs.setMemoryTracker(null);
+        metrics = null;
         tracker = null;
         return failure;
     }

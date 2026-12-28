@@ -24,6 +24,8 @@
 
 package io.questdb.griffin.batch;
 
+import org.jetbrains.annotations.Nullable;
+
 /**
  * The input of a stage that reads a batch part by part: a stage that writes values for the rows it reads, in a query with
  * a memory limit, reads as many rows at once as it can write into its share of the limit, see {@link ReadSizes}, one whose
@@ -38,15 +40,13 @@ public final class SlicedInput {
     private boolean isSized;
     // the most rows it reads at once now
     private int maxRows;
+    private @Nullable PlanAnalysis metrics;
     // the first of the rows that the stage reads now
     private int row;
     // their number, 0 before the stage reads the rows from row on
     private int rowCount;
     // the rows that the stage read in the execution
     private long rowsRead;
-    // the most bytes that the stage wrote at once, and the most rows it read, in reads of a size it learned
-    private long sizedBytes;
-    private long sizedRows;
     // a part of a batch, made as the stage first reads one
     private BatchView slice;
 
@@ -55,9 +55,9 @@ public final class SlicedInput {
      */
     void add(long written) {
         sizes.add(written);
-        if (isSized) {
-            sizedBytes = Math.max(sizedBytes, written);
-            sizedRows = Math.max(sizedRows, rowCount);
+        if (isSized && metrics != null) {
+            metrics.maxMetric(PlanAnalysis.Metric.SIZED_BATCH_BYTES, written);
+            metrics.maxMetric(PlanAnalysis.Metric.SIZED_READ_ROWS, rowCount);
         }
     }
 
@@ -128,14 +128,9 @@ public final class SlicedInput {
     /**
      * Begins an execution.
      */
-    public void open() {
+    public void open(@Nullable PlanAnalysis metrics) {
         clear();
+        this.metrics = metrics;
         rowsRead = 0;
-        sizedBytes = 0;
-        sizedRows = 0;
-    }
-
-    public void readEvidence(ExchangeEvidence sink) {
-        sink.addSizedReads(sizedBytes, sizedRows);
     }
 }

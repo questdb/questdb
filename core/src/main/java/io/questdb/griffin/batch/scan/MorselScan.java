@@ -27,7 +27,6 @@ package io.questdb.griffin.batch.scan;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchSource;
 import io.questdb.griffin.batch.DriverSegment;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.RowRetention;
 import io.questdb.griffin.batch.join.RuntimeFilter;
@@ -91,12 +90,6 @@ public interface MorselScan extends QuietCloseable {
     }
 
     /**
-     * Tells the open scan how many drivers will claim its morsels in this execution, before drivers open or read.
-     */
-    default void setDriverCount(int driverCount) {
-    }
-
-    /**
      * About how many rows the open scan delivers, which sizes its morsels, or -1. A scan tells the same however it reads
      * them, see {@link PhysicalSegmentInput#fixMorsels}.
      */
@@ -133,8 +126,6 @@ public interface MorselScan extends QuietCloseable {
     boolean hasMappedPages();
 
     boolean isIndexed();
-
-    boolean isUpdate();
 
     /**
      * Whether the scan reads the rows of the table through its index in this execution.
@@ -173,9 +164,7 @@ public interface MorselScan extends QuietCloseable {
         final long maxTs = reader.getMaxTimestamp();
         int matched = 0;
         int lastMatched = -1;
-        long matchedMask = 0L;
         BitSet matchedBits = null;
-        boolean isSorted = true;
         for (int i = 0; i < intervalValues; i += 2) {
             final long lo = Math.max(intervals.getQuick(i), minTs);
             final long hi = Math.min(intervals.getQuick(i + 1), maxTs);
@@ -191,49 +180,33 @@ public interface MorselScan extends QuietCloseable {
             if (pLo > pHi) {
                 continue;
             }
-            if (isSorted && pLo < lastMatched) {
-                isSorted = false;
-                if (partitionCount > 64) {
-                    matchedBits = new BitSet(partitionCount);
-                    // Re-scan prior intervals into the BitSet to stay exact if intervals are ever unsorted.
-                    matched = 0;
-                    for (int k = 0; k < i; k += 2) {
-                        final long prevLo = Math.max(intervals.getQuick(k), minTs);
-                        final long prevHi = Math.min(intervals.getQuick(k + 1), maxTs);
-                        if (prevLo > prevHi) {
-                            continue;
-                        }
-                        int prevPLo = Math.max(0, reader.getPartitionIndexByTimestamp(prevLo));
-                        final int prevPHi = Math.min(partitionCount - 1, reader.getPartitionIndexByTimestamp(prevHi));
-                        if (prevPLo <= prevPHi && prevLo > Math.min(reader.getPartitionMaxTimestampFromMetadata(prevPLo), maxTs)) {
-                            prevPLo++;
-                        }
-                        for (int p = prevPLo; p <= prevPHi; p++) {
-                            if (!matchedBits.getAndSet(p)) {
-                                matched++;
-                            }
+            if (matchedBits == null && pLo < lastMatched) {
+                matchedBits = new BitSet(partitionCount);
+                // Re-scan prior intervals into the BitSet when intervals are unsorted.
+                matched = 0;
+                for (int k = 0; k < i; k += 2) {
+                    final long prevLo = Math.max(intervals.getQuick(k), minTs);
+                    final long prevHi = Math.min(intervals.getQuick(k + 1), maxTs);
+                    if (prevLo > prevHi) {
+                        continue;
+                    }
+                    int prevPLo = Math.max(0, reader.getPartitionIndexByTimestamp(prevLo));
+                    final int prevPHi = Math.min(partitionCount - 1, reader.getPartitionIndexByTimestamp(prevHi));
+                    if (prevPLo <= prevPHi && prevLo > Math.min(reader.getPartitionMaxTimestampFromMetadata(prevPLo), maxTs)) {
+                        prevPLo++;
+                    }
+                    for (int p = prevPLo; p <= prevPHi; p++) {
+                        if (!matchedBits.getAndSet(p)) {
+                            matched++;
                         }
                     }
                 }
             }
-            if (isSorted) {
+            if (matchedBits == null) {
                 final int start = Math.max(pLo, lastMatched + 1);
                 if (start <= pHi) {
                     matched += pHi - start + 1;
-                    if (partitionCount <= 64) {
-                        for (int p = start; p <= pHi; p++) {
-                            matchedMask |= 1L << p;
-                        }
-                    }
                     lastMatched = pHi;
-                }
-            } else if (partitionCount <= 64) {
-                for (int p = pLo; p <= pHi; p++) {
-                    final long bit = 1L << p;
-                    if ((matchedMask & bit) == 0) {
-                        matchedMask |= bit;
-                        matched++;
-                    }
                 }
             } else {
                 for (int p = pLo; p <= pHi; p++) {
@@ -308,12 +281,6 @@ public interface MorselScan extends QuietCloseable {
     }
 
     public void open(SqlExecutionContext executionContext) throws SqlException;
-
-    /**
-     * Adds what the open scan measured to {@code sink}, see {@link ExchangeEvidence}.
-     */
-    default void readEvidence(ExchangeEvidence sink) {
-    }
 
     /**
      * Whether a cursor over the snapshot from the other end now serves the claims, see {@link DriverSegment#openTail}.

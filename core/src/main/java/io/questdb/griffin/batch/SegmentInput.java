@@ -288,12 +288,6 @@ public interface SegmentInput extends QuietCloseable {
     }
 
     /**
-     * Adds the evidence of the drivers that produced the input to {@code sink}.
-     */
-    default void readEvidence(ExchangeEvidence sink) {
-    }
-
-    /**
      * Ends the execution's read of the input, after its drivers stopped, and returns {@code failure} with the failure
      * to release folded in.
      */

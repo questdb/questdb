@@ -136,12 +136,6 @@ public interface SegmentPreparation {
     }
 
     /**
-     * Adds the evidence of the preparation of the open execution to {@code sink}.
-     */
-    default void readEvidence(ExchangeEvidence sink) {
-    }
-
-    /**
      * Lets go of what the preparation of the execution holds, which it may have let go of already.
      */
     default @Nullable Throwable release(@Nullable Throwable failure) {

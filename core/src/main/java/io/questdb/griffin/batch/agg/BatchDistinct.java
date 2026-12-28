@@ -76,10 +76,6 @@ final class BatchDistinct implements BatchOperator {
      * {@code columns}: the columns of a tuple in rows of {@code metadata}. Takes {@code limit}, how many tuples the
      * consumer reads. {@code memory}: that of the descriptions of the rows, which stay for the next execution then, or null.
      */
-    BatchDistinct(RecordMetadata metadata, IntList columns, GroupLimit limit, BatchTraits traits, @Nullable ExecutionMemory memory) {
-        this(metadata, columns, limit, traits, null, memory);
-    }
-
     BatchDistinct(RecordMetadata metadata, IntList columns, GroupLimit limit, BatchTraits traits, @Nullable DriverSegment segment,
                   @Nullable ExecutionMemory memory) {
         this.metadata = metadata;

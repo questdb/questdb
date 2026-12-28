@@ -32,7 +32,6 @@ import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.DriverBatches;
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.EmittedBatches;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.KeptBlock;
@@ -120,6 +119,7 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
     private volatile boolean hasEndedInput;
     // the rounds completed the order of the open execution
     private boolean isComplete;
+    private @Nullable PlanAnalysis metrics;
     // the open execution reads its input, as its LIMIT keeps a row
     private int activeDrivers;
     private boolean needsInput;
@@ -336,7 +336,16 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
     public void push(int driver, int ordinal, BatchView batch) {
         if (!add(driver, ordinal, batch)) {
             assert segment != null;
-            hasEndedInput = true;
+            if (!hasEndedInput) {
+                synchronized (this) {
+                    if (!hasEndedInput) {
+                        hasEndedInput = true;
+                        if (metrics != null) {
+                            metrics.addMetric(PlanAnalysis.Metric.EARLY_STOPPED_SORTS, 1);
+                        }
+                    }
+                }
+            }
             segment.endInput(ordinal);
         }
     }
@@ -578,6 +587,7 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         copyObserver = executionContext.getCairoEngine().getBatchTestHooks().getRetainedCopyObserver();
         this.owner = owner;
         canEndInput = hasEndedInput = isComplete = needsInput = false;
+        metrics = PlanAnalysis.metricsOf(executionContext);
         rowCount = 0;
         decodedBytes = 0;
         activeDrivers = segment != null ? Math.min(batches.size(), Math.max(1, segment.getActiveDriverCount())) : 1;
@@ -640,16 +650,8 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         return new Reader(isKept);
     }
 
-    void readEvidence(ExchangeEvidence sink) {
-        if (hasEndedInput) {
-            sink.addEarlyStoppedSort();
-        }
-        if (scanRows != null) {
-            scanRows.readEvidence(sink);
-        }
-    }
-
     @Nullable Throwable release(@Nullable Throwable failure) {
+        metrics = null;
         if (memory == null || !isComplete || failure != null) {
             // the operator may have stopped half way
             destroy();
@@ -691,13 +693,6 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         }
 
         /**
-         * The most bytes a batch of the execution took.
-         */
-        long getPeakBytes() {
-            return emission.getPeakBytes();
-        }
-
-        /**
          * Sizes the batches after the last one by the bytes it took: {@code computedBytes} are those of the values that the
          * reader's consumer computed for its rows.
          */
@@ -709,8 +704,8 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
          * Opens the reader for an execution. {@code computedRowBytes}: the bytes the consumer computes for a row in a
          * batch, or -1 when they vary.
          */
-        void open(@Nullable MemoryTracker tracker, long computedRowBytes) {
-            emission.open(tracker, rowBytes >= 0 && computedRowBytes >= 0 ? rowBytes + computedRowBytes : -1, hasLocatedColumns() ? fetch : null);
+        void open(@Nullable MemoryTracker tracker, long computedRowBytes, @Nullable PlanAnalysis metrics) {
+            emission.open(tracker, rowBytes >= 0 && computedRowBytes >= 0 ? rowBytes + computedRowBytes : -1, hasLocatedColumns() ? fetch : null, metrics);
         }
 
         /**

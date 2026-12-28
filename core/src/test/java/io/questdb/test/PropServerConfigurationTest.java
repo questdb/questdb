@@ -43,7 +43,7 @@ import io.questdb.cairo.SampleBySortStrategy;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
-import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpServerConfiguration;
 import io.questdb.cutlass.pgwire.DefaultPGConfiguration;
@@ -3444,8 +3444,8 @@ public class PropServerConfigurationTest {
     public void testSqlBatchRead() throws Exception {
         final Properties properties = new Properties();
         CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
-        Assert.assertEquals(ColumnReadMode.MMAP, cairo.getBatchReadMode());
-        Assert.assertFalse(cairo.isBatchReadDirectIoEnabled());
+        Assert.assertEquals(ScanReadMode.MMAP, cairo.getBatchReadMode());
+        Assert.assertFalse(cairo.getBatchReadMode().isDirectIo());
         Assert.assertEquals(16_384, cairo.getBatchReadLateGapBytes());
         Assert.assertEquals(16_384, new DefaultCairoConfiguration(root).getBatchReadLateGapBytes());
         Assert.assertTrue(cairo.isBatchReadLateMaterializationEnabled());
@@ -3457,20 +3457,40 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(4, cairo.getBatchReadWorkerCount());
 
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "IO");
-        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath(), "true");
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), "64k");
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED.getPropertyPath(), "false");
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(), "1");
         properties.setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS.getPropertyPath(), "4096");
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(), "0");
         cairo = newPropServerConfiguration(properties).getCairoConfiguration();
-        Assert.assertEquals(ColumnReadMode.IO, cairo.getBatchReadMode());
-        Assert.assertTrue(cairo.isBatchReadDirectIoEnabled());
+        Assert.assertEquals(ScanReadMode.IO, cairo.getBatchReadMode());
+        Assert.assertFalse(cairo.getBatchReadMode().isDirectIo());
         Assert.assertEquals(65_536, cairo.getBatchReadLateGapBytes());
         Assert.assertFalse(cairo.isBatchReadLateMaterializationEnabled());
         Assert.assertEquals(1, cairo.getBatchReadLocatorOpenPartitions());
         Assert.assertEquals(4_096, cairo.getParquetPageIndexMinSliceRows());
         Assert.assertEquals(0, cairo.getBatchReadWorkerCount());
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "DIRECT_IO");
+        cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(ScanReadMode.DIRECT_IO, cairo.getBatchReadMode());
+        Assert.assertTrue(cairo.getBatchReadMode().isDirectIo());
+
+        // Legacy cairo.sql.batch.read.direct.io.enabled alias upgrades IO to DIRECT_IO (and passes strict validation)
+        properties.setProperty(PropertyKey.CONFIG_VALIDATION_STRICT.getPropertyPath(), "true");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "io");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath(), "true");
+        cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(ScanReadMode.DIRECT_IO, cairo.getBatchReadMode());
+        Assert.assertTrue(cairo.getBatchReadMode().isDirectIo());
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "mmap");
+        cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(ScanReadMode.MMAP, cairo.getBatchReadMode());
+        Assert.assertFalse(cairo.getBatchReadMode().isDirectIo());
+
+        properties.remove(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath());
+        properties.remove(PropertyKey.CONFIG_VALIDATION_STRICT.getPropertyPath());
 
         for (String value : new String[]{"0", "-1", "many"}) {
             properties.setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS.getPropertyPath(), value);
@@ -3507,7 +3527,7 @@ public class PropServerConfigurationTest {
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(), "16");
 
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "mmap");
-        Assert.assertEquals(ColumnReadMode.MMAP, newPropServerConfiguration(properties).getCairoConfiguration().getBatchReadMode());
+        Assert.assertEquals(ScanReadMode.MMAP, newPropServerConfiguration(properties).getCairoConfiguration().getBatchReadMode());
 
         for (String value : new String[]{"", "pread", "io2"}) {
             properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), value);

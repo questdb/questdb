@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableReader;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -239,9 +238,7 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
             TestUtils.assertContains(filter, "a\"b\\c");
             TestUtils.assertContains(filter, "line1\nline2\ttab");
 
-            final String expectedMode = configuration.getBatchReadMode() == ColumnReadMode.IO
-                    ? (configuration.isBatchReadDirectIoEnabled() ? "direct_io" : "io")
-                    : "mmap";
+            final String expectedMode = configuration.getBatchReadMode().getName();
             // 2. Multi-segment JOIN + GROUP BY under both EXPLAIN (ANALYZE, FORMAT JSON) and EXPLAIN (FORMAT JSON, ANALYZE)
             final String joinSql = "SELECT t.k, sum(t.v + d.n) total FROM t JOIN d ON t.k = d.k GROUP BY t.k";
             for (String prefix : new String[]{
@@ -400,8 +397,7 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
         for (String mode : new String[]{"mmap", "io", "direct_io"}) {
             final boolean isIo = !mode.equals("mmap");
             final boolean isDirect = mode.equals("direct_io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isIo ? "io" : "mmap");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
             try {
                 runOnWorkers(4, (compiler, context) -> {
                     context.getCairoEngine().execute("""
@@ -475,7 +471,6 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
                 });
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
             }
         }
     }
@@ -726,6 +721,58 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
         Assert.assertEquals("plan note 2", notes.get(1));
         Assert.assertEquals("statement note 1", notes.get(2));
         Assert.assertEquals("", notes.get(3));
+    }
+
+    @Test
+    public void testExplainAnalyzeExecutionMetricsInJson() throws Exception {
+        runOnWorkers(4, (compiler, context) -> {
+            final CairoEngine engine = context.getCairoEngine();
+            engine.execute("""
+                    CREATE TABLE pq_m (
+                        tag VARCHAR PARQUET(RLE_DICTIONARY),
+                        k LONG,
+                        v LONG,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY""", context);
+            engine.execute("""
+                    INSERT INTO pq_m
+                    SELECT
+                        CASE WHEN x % 250 = 0 THEN 'rare_hit' ELSE ('common_' || (x % 8)) END::VARCHAR,
+                        x,
+                        x * 3,
+                        timestamp_sequence('2024-01-01', 1_000_000L)
+                    FROM long_sequence(40_000)""", context);
+            engine.execute("INSERT INTO pq_m VALUES ('sentinel', 0, 0, '2024-01-05T00:00:00.000000Z')", context);
+            engine.execute("ALTER TABLE pq_m CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-05'", context);
+
+            // Plain EXPLAIN (FORMAT JSON) must omit execution metrics
+            final String plainJson = explainJson(compiler, context,
+                    "EXPLAIN (FORMAT JSON) SELECT sum(v) FROM pq_m WHERE ts IN '2024-01-01' AND tag = 'rare_hit'");
+            final Map<String, Object> plainTop = parseTopJsonObject(plainJson);
+            Assert.assertFalse(plainTop.containsKey("activeDrivers"));
+            Assert.assertFalse(plainTop.containsKey("morsels"));
+            Assert.assertFalse(plainTop.containsKey("dictionaryPages"));
+            Assert.assertFalse(plainTop.containsKey("decompressedPages"));
+
+            // EXPLAIN (ANALYZE, FORMAT JSON) emits folded execution counters for parallel Parquet dictionary scan
+            final String dictJson = explainJson(compiler, context,
+                    "EXPLAIN (ANALYZE, FORMAT JSON) SELECT sum(v) FROM pq_m WHERE ts IN '2024-01-01' AND tag = 'rare_hit'");
+            final Map<String, Object> dictTop = parseTopJsonObject(dictJson);
+            Assert.assertTrue("activeDrivers must be > 0", getLong(dictTop, "activeDrivers") > 0);
+            Assert.assertTrue("morsels must be > 0", getLong(dictTop, "morsels") > 0);
+            Assert.assertTrue("dictionaryPages must be > 0", getLong(dictTop, "dictionaryPages") > 0);
+            Assert.assertTrue("dictionaryDecidedMorsels must be > 0", getLong(dictTop, "dictionaryDecidedMorsels") > 0);
+            Assert.assertTrue("dictionaryListedMorsels must be > 0", getLong(dictTop, "dictionaryListedMorsels") > 0);
+            // Zero-valued metrics are omitted from JSON output
+            Assert.assertFalse(dictTop.containsKey("firstObservationOpens"));
+
+            // SAMPLE BY ALIGN TO FIRST OBSERVATION emits firstObservationOpens / firstObservationPeeks
+            final String sampleJson = explainJson(compiler, context,
+                    "EXPLAIN (ANALYZE, FORMAT JSON) SELECT ts, count() FROM pq_m SAMPLE BY 10m ALIGN TO FIRST OBSERVATION");
+            final Map<String, Object> sampleTop = parseTopJsonObject(sampleJson);
+            Assert.assertTrue("firstObservationOpens must be > 0", getLong(sampleTop, "firstObservationOpens") > 0);
+            Assert.assertTrue("firstObservationPeeks must be > 0", getLong(sampleTop, "firstObservationPeeks") > 0);
+        });
     }
 
     @Test

@@ -32,7 +32,6 @@ import io.questdb.VolumeDefinitions;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.TableUtils;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
@@ -89,11 +88,11 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper implements
     }
 
     @Override
-    public ColumnReadMode getBatchReadMode() {
+    public ScanReadMode getBatchReadMode() {
         if (overrides.isBatchReadModePinned()) {
             return super.getBatchReadMode();
         }
-        return TestExecutionMode.observeTestReadMode().isExplicit() ? ColumnReadMode.IO : ColumnReadMode.MMAP;
+        return TestExecutionMode.observeTestReadMode();
     }
 
     @Override
@@ -235,14 +234,6 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper implements
     }
 
     @Override
-    public boolean isBatchReadDirectIoEnabled() {
-        if (overrides.isBatchReadModePinned()) {
-            return super.isBatchReadDirectIoEnabled();
-        }
-        return TestExecutionMode.observeTestReadMode().isDirectIo();
-    }
-
-    @Override
     public boolean isBatchReadModePinned() {
         return overrides.isBatchReadModePinned();
     }
@@ -285,7 +276,7 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper implements
     @Override
     public ScanReadMode resolveBatchReadMode() {
         if (overrides.isBatchReadModePinned()) {
-            final ScanReadMode mode = ScanReadMode.fromConfiguration(this);
+            final ScanReadMode mode = getBatchReadMode();
             TestExecutionMode.recordActiveReadMode(mode);
             return mode;
         }

@@ -216,14 +216,6 @@ abstract class QueryTaskGroup {
         return dispatcher != null && dispatcher.isOwnerParkable();
     }
 
-    /**
-     * The drivers an execution of the group may run at once: one on each worker, and one on the owner's thread.
-     */
-    final int getDriverLimit() {
-        assert dispatcher != null;
-        return dispatcher.getDriverLimit() + 1;
-    }
-
     @TestOnly
     final long getProgressVersionForTesting() {
         return progressState.getVersion();

@@ -1323,29 +1323,48 @@ public final class LogicalPlans {
     }
 
     /**
-     * True when the plan designates, as its own, the designated timestamp {@code inputTimestampId} of its input at
-     * {@code inputIndex}, an index of a join's {@link #orderedSteps}: a filter, a LIMIT, a DISTINCT, a LATEST BY and a
-     * window keep their input's designation, a projection designates a column that reads it or shifts it by a
-     * timestamp offset, see {@link #timestampOffsetColumn}, EXCEPT and INTERSECT designate the one of their left input
-     * and a join the one of its first input. A pass that takes that designation from the input takes it from the plan.
+     * Derives the designated timestamp of {@code join} and each of its populated step outputs from its inputs.
      */
-    public static boolean isTimestampForwarded(LogicalPlan plan, int inputIndex, int inputTimestampId) {
-        final OutputSchema output = plan.getOutput();
-        if (output.getTimestampIndex() < 0 || inputTimestampId < 0) {
-            return false;
-        }
-        return switch (plan) {
-            case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, WindowPlan _ ->
-                    output.getTimestampColumnId() == inputTimestampId;
-            case ProjectPlan project -> {
-                final BoundExpression designated = project.getExpressions().getQuick(output.getTimestampIndex());
-                yield designated instanceof ColumnExpression column && column.getColumnId() == inputTimestampId
-                        || timestampOffsetColumn(designated, inputTimestampId) != null;
+    public static void deriveJoinTimestamps(JoinPlan join) {
+        final ObjList<JoinInput> steps = orderedSteps(join);
+        for (int i = 0, n = steps.size(); i < n; i++) {
+            final OutputSchema stepOutput = steps.getQuick(i).getOutput();
+            if (stepOutput.getColumnCount() > 0) {
+                stepOutput.setTimestampColumnId(joinTimestampColumnId(join, i + 1));
             }
-            case SetOperationPlan operation -> inputIndex == 0 && !operation.getOperation().isUnion();
-            case JoinPlan _ -> inputIndex == 0;
-            default -> false;
-        };
+        }
+        join.getOutput().setTimestampColumnId(joinTimestampColumnId(join, steps.size()));
+    }
+
+    /**
+     * Derives the designated timestamp of {@code plan} from the current designated timestamps of its immediate inputs.
+     */
+    public static void deriveNodeTimestamp(LogicalPlan plan) {
+        switch (plan) {
+            case ForwardingPlan forwarding -> forwarding.getOutput().setTimestampIndex(forwarding.derivedTimestampIndex());
+            case JoinPlan join -> deriveJoinTimestamps(join);
+            case WindowPlan window -> window.getOutput().setTimestampColumnId(window.getChild().getOutput().getTimestampColumnId());
+            case WindowJoinPlan windowJoin -> windowJoin.getOutput().setTimestampColumnId(windowJoin.getMaster().getOutput().getTimestampColumnId());
+            case HorizonJoinPlan horizon -> horizon.getOutput().setTimestampColumnId(horizon.getMaster().getOutput().getTimestampColumnId());
+            case GuardedReadPlan read -> read.getOutput().setTimestampIndex(read.getOpen().getOutput().getTimestampIndex());
+            case SetOperationPlan operation -> operation.getOutput().setTimestampIndex(operation.derivedTimestampIndex());
+            case ProjectPlan project -> project.getOutput().setTimestampIndex(deriveProjectTimestamp(project));
+            default -> {
+                // ScanPlan, FunctionSourcePlan, ReadPlan, and GroupingPlan own their designated timestamp.
+            }
+        }
+    }
+
+    /**
+     * Derives the designated timestamp of every node in {@code plan} bottom-up from its inputs, keeping bound leaf
+     * timestamps, explicit timestamp declarations, grouping bucket timestamps, and projections whose timestamp binding
+     * was suppressed at bind time.
+     */
+    public static void deriveTimestamps(LogicalPlan plan) {
+        for (int i = 0, n = plan.inputCount(); i < n; i++) {
+            deriveTimestamps(plan.inputAt(i));
+        }
+        deriveNodeTimestamp(plan);
     }
 
     /**
@@ -2178,6 +2197,52 @@ public final class LogicalPlans {
         final LogicalPlan input = plan.getChild();
         final int inputIndex = input.getOutput().getColumnIndexById(plan.getOutput().getColumnId(columnIndex));
         return inputIndex >= 0 && canPushSetTimestamp(input, inputIndex);
+    }
+
+    private static int deriveProjectTimestamp(ProjectPlan project) {
+        if (project.hasTimestampDeclaration()) {
+            return project.getOutput().getTimestampIndex();
+        }
+        if (project.isTimestampSuppressed()) {
+            return -1;
+        }
+        final OutputSchema output = project.getOutput();
+        final OutputSchema input = project.getChild().getOutput();
+        final int childTsIdx = input.getTimestampIndex();
+        final int childTsId = childTsIdx < 0 ? -1 : input.getColumnId(childTsIdx);
+        final int currentTsIdx = output.getTimestampIndex();
+        if (currentTsIdx >= 0 && currentTsIdx < project.getExpressions().size()) {
+            if (childTsId < 0) {
+                return -1;
+            }
+            final BoundExpression designated = project.getExpressions().getQuick(currentTsIdx);
+            if (designated instanceof ColumnExpression col && col.getColumnId() == childTsId
+                    && output.getColumnType(currentTsIdx) == input.getColumnType(childTsIdx)
+                    || ColumnType.isTimestamp(output.getColumnType(currentTsIdx))
+                    && (timestampOffsetColumn(designated, childTsId) != null
+                    || orderSourceColumnId(project, output.getColumnId(currentTsIdx)) == childTsId)) {
+                return currentTsIdx;
+            }
+        }
+        if (childTsId < 0) {
+            return -1;
+        }
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        final int timestampType = input.getColumnType(childTsIdx);
+        final CharSequence timestampName = input.getColumnName(childTsIdx);
+        int result = -1;
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (expressions.getQuick(i) instanceof ColumnExpression col
+                    && col.getColumnId() == childTsId
+                    && col.isDirectReference()
+                    && !col.isCast()
+                    && output.getColumnType(i) == timestampType) {
+                if (result < 0 || Chars.equalsIgnoreCase(output.getColumnName(i), timestampName)) {
+                    result = i;
+                }
+            }
+        }
+        return result;
     }
 
     /**

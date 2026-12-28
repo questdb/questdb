@@ -31,8 +31,8 @@ import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.LiveViewWalInput;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.scan.DictionaryConjuncts;
 import io.questdb.griffin.batch.scan.LateFilterRows;
 import io.questdb.griffin.batch.scan.MorselReader;
@@ -410,7 +410,7 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         if (configuredDictionaries != null && input instanceof MorselReader reader
                 && !executionContext.getCairoEngine().getBatchTestHooks().isDictionaryFilterDeclined()) {
             dictionaries = configuredDictionaries;
-            dictionaries.open(executionContext.getMemoryTracker());
+            dictionaries.open(executionContext.getMemoryTracker(), PlanAnalysis.metricsOf(executionContext));
             reader.openDictionaries(dictionaries);
         }
     }
@@ -611,13 +611,6 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     @Override
     public boolean readsLongBatches() {
         return isDirectBackwardSymbolEq && configuredDictionaries == null || predicate.readsLongBatches();
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        if (dictionaries != null) {
-            dictionaries.readEvidence(sink);
-        }
     }
 
     @Override

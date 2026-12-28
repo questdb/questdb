@@ -25,7 +25,6 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.std.ObjList;
-import io.questdb.std.datetime.NanosecondClock;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Arrays;
@@ -39,21 +38,13 @@ final class ParkedPageEvictor {
     private static final byte STATE_HEAD_PARKED = 8;
     private static final byte STATE_HOLDING_PAGES = 2;
     private static final byte STATE_PARKED = 1;
-    private final @Nullable NanosecondClock clock;
-    private final @Nullable ExchangeEvidence evidence;
     private final Object monitor;
     private final ObjList<BatchDriver> parkedDrivers;
     private final byte[] states;
     private int holdingCount;
 
     ParkedPageEvictor(Object monitor, int maxDriverCount) {
-        this(monitor, maxDriverCount, null, null);
-    }
-
-    ParkedPageEvictor(Object monitor, int maxDriverCount, @Nullable NanosecondClock clock, @Nullable ExchangeEvidence evidence) {
         this.monitor = monitor;
-        this.clock = clock;
-        this.evidence = evidence;
         this.states = new byte[maxDriverCount];
         this.parkedDrivers = new ObjList<>(maxDriverCount);
         this.parkedDrivers.setPos(maxDriverCount);
@@ -80,45 +71,37 @@ final class ParkedPageEvictor {
         QueryTaskGroup.Task singleTask = null;
         ObjList<BatchDriver> multiDrivers = null;
         ObjList<QueryTaskGroup.Task> multiTasks = null;
-        final boolean isTimed = OrderedGather.IS_LOCK_TIMED && clock != null && evidence != null;
         synchronized (monitor) {
-            final long lockAcquired = isTimed ? clock.getTicks() : 0;
-            try {
-                if (holdingCount > 0) {
-                    final QueryBudget budget = budgetHandle != null ? budgetHandle.getBudget() : null;
-                    for (int i = 0, n = states.length; i < n; i++) {
-                        final byte state = states[i];
-                        if ((state & (STATE_HOLDING_PAGES | STATE_EVICTING_PAGES)) != STATE_HOLDING_PAGES) {
-                            continue;
-                        }
-                        final BatchDriver driver = parkedDrivers.getQuick(i);
-                        if (driver == null || ((state & STATE_HEAD_PARKED) != 0
-                                && (budget == null || !budget.hasOtherDecodeDrivers(driver.getSegment())))) {
-                            continue;
-                        }
-                        final QueryTaskGroup.Task task = driver.captureTask();
-                        if (task == null) {
-                            continue;
-                        }
-                        states[i] = (byte) (state | STATE_EVICTING_PAGES);
-                        if (singleTask == null) {
-                            singleDriver = driver;
-                            singleTask = task;
-                        } else {
-                            if (multiTasks == null) {
-                                multiDrivers = new ObjList<>(n);
-                                multiTasks = new ObjList<>(n);
-                                multiDrivers.add(singleDriver);
-                                multiTasks.add(singleTask);
-                            }
-                            multiDrivers.add(driver);
-                            multiTasks.add(task);
-                        }
+            if (holdingCount > 0) {
+                final QueryBudget budget = budgetHandle != null ? budgetHandle.getBudget() : null;
+                for (int i = 0, n = states.length; i < n; i++) {
+                    final byte state = states[i];
+                    if ((state & (STATE_HOLDING_PAGES | STATE_EVICTING_PAGES)) != STATE_HOLDING_PAGES) {
+                        continue;
                     }
-                }
-            } finally {
-                if (isTimed) {
-                    evidence.addLockHold(clock.getTicks() - lockAcquired);
+                    final BatchDriver driver = parkedDrivers.getQuick(i);
+                    if (driver == null || ((state & STATE_HEAD_PARKED) != 0
+                            && (budget == null || !budget.hasOtherDecodeDrivers(driver.getSegment())))) {
+                        continue;
+                    }
+                    final QueryTaskGroup.Task task = driver.captureTask();
+                    if (task == null) {
+                        continue;
+                    }
+                    states[i] = (byte) (state | STATE_EVICTING_PAGES);
+                    if (singleTask == null) {
+                        singleDriver = driver;
+                        singleTask = task;
+                    } else {
+                        if (multiTasks == null) {
+                            multiDrivers = new ObjList<>(n);
+                            multiTasks = new ObjList<>(n);
+                            multiDrivers.add(singleDriver);
+                            multiTasks.add(singleTask);
+                        }
+                        multiDrivers.add(driver);
+                        multiTasks.add(task);
+                    }
                 }
             }
         }
@@ -149,21 +132,21 @@ final class ParkedPageEvictor {
             if ((states[index] & STATE_HOLDING_PAGES) == 0) {
                 holdingCount++;
             }
-            states[index] = (byte) (STATE_PARKED | STATE_HOLDING_PAGES | (isHead ? STATE_HEAD_PARKED : 0));
             parkedDrivers.setQuick(index, driver);
+            states[index] = (byte) (STATE_PARKED | STATE_HOLDING_PAGES | (isHead ? STATE_HEAD_PARKED : 0));
             if (isPublished) {
                 driver.parkPublishedKeepingPages();
             } else {
                 driver.parkKeepingPages();
             }
+            return;
+        }
+        clearHolding(index);
+        states[index] = STATE_PARKED;
+        if (isPublished) {
+            driver.parkPublished();
         } else {
-            clearHolding(index);
-            states[index] = STATE_PARKED;
-            if (isPublished) {
-                driver.parkPublished();
-            } else {
-                driver.park();
-            }
+            driver.park();
         }
     }
 

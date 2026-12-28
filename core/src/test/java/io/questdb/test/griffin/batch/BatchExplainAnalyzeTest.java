@@ -27,7 +27,6 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -457,9 +456,7 @@ public class BatchExplainAnalyzeTest extends AbstractCairoTest {
                       0 - keys: [k]
                           values: [sum(x) AS v]
                     """;
-            final String expectedMode = configuration.getBatchReadMode() == ColumnReadMode.IO
-                    ? (configuration.isBatchReadDirectIoEnabled() ? "direct_io" : "io")
-                    : "mmap";
+            final String expectedMode = configuration.getBatchReadMode().getName();
             final String plan = masked(explainAnalyze(compiler, context, sql));
             TestUtils.assertEquals(masked(table), plan.substring(0, plan.indexOf("\n\n") + 1));
             Assert.assertTrue(plan, plan.contains(masked(details)));

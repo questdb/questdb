@@ -31,7 +31,6 @@ import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.BufferPool;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.DriverBatches;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.NativeBatch;
@@ -54,6 +53,7 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
 
 /**
@@ -68,6 +68,7 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
     // per-driver native batches and reusable scratch buffer for symbol dictionary pointers
     private final DriverBatches batches;
     private final ObjList<Driver> drivers;
+    private final IntConsumer freeDriverRows = this::freeDriverRows;
     // null for a window that reads every column with its rows
     private final @Nullable LateReadRows late;
     private final NativeWindowSpec lowering;
@@ -192,9 +193,13 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
         return count;
     }
 
+    private void freeDriverRows(int driver) {
+        drivers.getQuick(driver).freeRows();
+    }
+
     private @Nullable Throwable freeRows(@Nullable Throwable failure) {
         if (countActiveDriverHandles() > 1) {
-            failure = ParallelFree.runBestEffort(executionContext, drivers.size(), i -> drivers.getQuick(i).freeRows(), failure);
+            failure = ParallelFree.runBestEffort(executionContext, drivers.size(), freeDriverRows, failure);
         } else {
             for (int i = 0, n = drivers.size(); i < n; i++) {
                 drivers.getQuick(i).freeRows();
@@ -311,12 +316,6 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
         shareableOutputs.clear();
         for (int i = 0; i < inputCount; i++) {
             shareableOutputs.add(lowering.isShareableOutput(i));
-        }
-    }
-
-    void readEvidence(ExchangeEvidence sink) {
-        if (late != null && step.isLocating()) {
-            late.readEvidence(sink);
         }
     }
 
@@ -605,9 +604,11 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
      * {@link ExecutionMemory} so that memory stays alive if a downstream reader outlives the execution.
      */
     private final class Rows extends BufferOwner {
+        private final IntConsumer freePart = this::freeExecutionPart;
         // those of the storage that rows lie in
         private final ObjList<BufferOwner> held = new ObjList<>();
         private long execution;
+        private volatile long freeExec;
         private @Nullable ExecutionPin pin;
         private @Nullable MemoryTracker tracker;
 
@@ -624,7 +625,8 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
                         try {
                             final int parts = Math.toIntExact(NativeWindow.freePartCount(exec));
                             if (parts > 1 && NativeWindow.partBytes(exec) >= ParallelFree.MIN_BYTES) {
-                                failure = ParallelFree.runBestEffort(context, parts, part -> NativeWindow.freePart(exec, part), failure);
+                                freeExec = exec;
+                                failure = ParallelFree.runBestEffort(context, parts, freePart, failure);
                             }
                         } catch (Throwable th) {
                             failure = Misc.foldCleanupFailure(failure, th);
@@ -651,6 +653,10 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
                 }
             }
             return failure;
+        }
+
+        private void freeExecutionPart(int part) {
+            NativeWindow.freePart(freeExec, part);
         }
 
         /**

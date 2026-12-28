@@ -68,7 +68,7 @@ public final class SegmentScheduler {
     private int firstOuter;
     private SegmentPreparation.Host host;
     private boolean isOpen;
-    private int overlappedCount;
+    private @Nullable PlanAnalysis metrics;
     // empty but for the traversal that runs, null before the first one
     private @Nullable ObjHashSet<Object> visited;
 
@@ -237,18 +237,11 @@ public final class SegmentScheduler {
         isOpen = true;
         context = open.getExecutionContext();
         analysis = PlanAnalysis.of(context);
+        metrics = PlanAnalysis.metricsOf(context);
         wait.of(context);
         firstOuter = -1;
-        overlappedCount = 0;
         for (int i = 0, n = runs.size(); i < n; i++) {
             open.then(runs.getQuick(i).openStep);
-        }
-    }
-
-    void readEvidence(ExchangeEvidence sink) {
-        sink.addOverlappedPreparations(overlappedCount);
-        for (int i = 0, n = runs.size(); i < n; i++) {
-            runs.getQuick(i).preparation.readEvidence(sink);
         }
     }
 
@@ -297,8 +290,8 @@ public final class SegmentScheduler {
             for (int i = 0, n = runs.size(); i < n; i++) {
                 final Run run = runs.getQuick(i);
                 if (run.state == Run.WAITING ? !run.isWaiting() : run.state == Run.IDLE && canStart(i)) {
-                    if (run.state == Run.IDLE && !isDone) {
-                        overlappedCount++;
+                    if (run.state == Run.IDLE && !isDone && metrics != null) {
+                        metrics.addMetric(PlanAnalysis.Metric.OVERLAPPED_PREPARATIONS, 1);
                     }
                     hasMadeProgress = true;
                     run.resume(hasOuterWork || isAnyLeftBut(i));

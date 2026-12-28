@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch.plan;
 
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanLines;
 import io.questdb.griffin.SqlExecutionContext;
@@ -117,6 +118,16 @@ public final class BatchJsonExplain implements PlanLines {
                 scratch.clear();
                 BatchExplain.formatBytes(peakMem, scratch);
                 writeStringField(2, "peakMemory", scratch, true);
+            }
+            final long[] execMetrics = root.getExecutionMetrics();
+            if (execMetrics != null) {
+                final PlanAnalysis.Metric[] all = PlanAnalysis.Metric.VALUES;
+                for (int i = 0; i < all.length; i++) {
+                    final String key = all[i].getJsonKey();
+                    if (key != null && execMetrics[i] > 0) {
+                        writeLongField(2, key, execMetrics[i], true);
+                    }
+                }
             }
         }
 

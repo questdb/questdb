@@ -476,19 +476,6 @@ public final class SegmentRows implements QuietCloseable {
     }
 
     /**
-     * Adds the evidence of the preparations of the open execution, and of the drivers that produced the input, to
-     * {@code sink}.
-     */
-    public void readEvidence(ExchangeEvidence sink) {
-        spec.getScheduler().readEvidence(sink);
-        final ObjList<LateRows> lateRows = spec.getLateRows();
-        for (int i = 0, n = lateRows.size(); i < n; i++) {
-            lateRows.getQuick(i).readEvidence(sink);
-        }
-        input.readEvidence(sink);
-    }
-
-    /**
      * Ends the execution's read of the input and of the late rows, once the pipelines over them released theirs.
      */
     public @Nullable Throwable release(@Nullable Throwable failure) {

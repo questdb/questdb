@@ -347,7 +347,7 @@ public final class TestExecutionMode {
     }
 
     /**
-     * Returns the read mode visible through {@code getBatchReadMode()} / {@code isBatchReadDirectIoEnabled()}.
+     * Returns the read mode visible through {@code getBatchReadMode()}.
      * Under {@code random} read mode, observing the configuration pins the active test's subsequent
      * {@link #drawQueryReadMode()} calls to a single consistent mode: the currently frozen mode if inside
      * {@link #freezeReadMode()}, the test's pinned mode if pinned, otherwise the mode already drawn for a prior

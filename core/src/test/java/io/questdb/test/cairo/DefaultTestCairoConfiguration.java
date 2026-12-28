@@ -27,7 +27,6 @@ package io.questdb.test.cairo;
 import io.questdb.Metrics;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DefaultCairoConfiguration;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.std.FilesFacade;
@@ -56,8 +55,8 @@ public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
     }
 
     @Override
-    public ColumnReadMode getBatchReadMode() {
-        return TestExecutionMode.observeTestReadMode().isExplicit() ? ColumnReadMode.IO : ColumnReadMode.MMAP;
+    public ScanReadMode getBatchReadMode() {
+        return TestExecutionMode.observeTestReadMode();
     }
 
     /**
@@ -120,11 +119,6 @@ public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
     public long getWalApplyTableTimeQuota() {
         // Unrestricted.
         return -1L;
-    }
-
-    @Override
-    public boolean isBatchReadDirectIoEnabled() {
-        return TestExecutionMode.observeTestReadMode().isDirectIo();
     }
 
     @Override

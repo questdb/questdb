@@ -31,15 +31,13 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.FlyweightMessageContainer;
@@ -134,9 +132,9 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                 assertFilter(converted[0], converted[1], 0);
                 final String sql = "SELECT count() n, sum(x) s FROM " + converted[0] + " WHERE " + converted[1];
                 assertDictionaryFilter(sql, "dictionary filter: " + converted[1]);
-                final ExchangeEvidence evidence = assertRows(sql);
-                Assert.assertTrue(sql, evidence.getDecompressedPages() > 0);
-                Assert.assertEquals(sql, 0, evidence.getDictionaryPages());
+                final PlanAnalysis evidence = assertRows(sql);
+                Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) > 0);
+                Assert.assertEquals(sql, 0, evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
             }
         });
     }
@@ -290,7 +288,7 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
             }
             // the legacy engine evaluates the filter for more rows than the LIMIT reads, and fails
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            final String limited = print("SELECT x, v FROM t WHERE " + cast + " LIMIT 50", (ExchangeEvidence) null);
+            final String limited = print("SELECT x, v FROM t WHERE " + cast + " LIMIT 50", (PlanAnalysis) null);
             sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             TestUtils.assertEquals(print("SELECT x, v FROM t WHERE v = '3' LIMIT 50", QueryEngine.LEGACY), limited);
             assertRows("SELECT x, CASE WHEN x % 1_000 <> 777 THEN v::DECIMAL(4, 2) END d FROM t WHERE v >= '3' LIMIT 5_000");
@@ -319,7 +317,7 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                     "SELECT h.offset, u.k, t.x FROM u HORIZON JOIN (t WHERE v = 3) t LIST (0s, 1m) AS h"
             }) {
                 TestUtils.assertContains(sql, plan(sql), "dictionary filter: ");
-                Assert.assertTrue(sql, assertRows(sql).getDictionaryPages() > 0);
+                Assert.assertTrue(sql, assertRows(sql).getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES) > 0);
             }
         });
     }
@@ -358,7 +356,7 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
             // explicit reads hold the chunks of the row group they decode, F bytes, a quarter of the file at most. A decode of
             // the rows that the tests keep lists them, for as many bytes as the window has rows, and the windows take a share
             // of the limit: where the chunks raise it, the lists grow too, with the windows by up to 3 / 8 of the raise
-            final long slack = configuration.getBatchReadMode() == ColumnReadMode.IO ? 8 * Files.size(Path.of(root, partitionFile("t"))) / 4 / 5 : 0;
+            final long slack = configuration.getBatchReadMode().isExplicit() ? 8 * Files.size(Path.of(root, partitionFile("t"))) / 4 / 5 : 0;
             for (String sql : new String[]{
                     "SELECT x, few FROM t WHERE few < 90",
                     "SELECT x, few FROM t WHERE few < 70",
@@ -419,7 +417,7 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                 execute("ALTER TABLE dt CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
 
                 // Explicit IO mode also holds compressed chunk bytes (~500 KB per row group) beside the dictionary.
-                final long bound = configuration.getBatchReadMode() == ColumnReadMode.IO ? 3_600_000L : 2_500_000L;
+                final long bound = configuration.getBatchReadMode().isExplicit() ? 3_600_000L : 2_500_000L;
                 final String[] queries = {
                         "SELECT count(), sum(w) FROM dt WHERE v <> 'none'",
                         "SELECT count(), sum(w) FROM dt WHERE s <> 'none'",
@@ -433,11 +431,12 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                             final String expected = print(engine, ctx, sql, QueryEngine.LEGACY, null);
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, bound);
                             try {
-                                final ExchangeEvidence evidence = new ExchangeEvidence();
+                                final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                                 final String actual = print(engine, ctx, sql, QueryEngine.BATCH, evidence);
                                 TestUtils.assertEquals("workers=" + workers + " " + sql, expected, actual);
-                                Assert.assertTrue("workers=" + workers + " " + sql + " decidedMorsels=" + evidence.getDictionaryDecidedMorsels(),
-                                        evidence.getDictionaryDecidedMorsels() > 0);
+                                final long decided = evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS);
+                                Assert.assertTrue("workers=" + workers + " " + sql + " decidedMorsels=" + decided,
+                                        decided > 0);
                             } finally {
                                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                             }
@@ -553,13 +552,13 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                                 "SELECT ts, first(x) f, last(z) l FROM t WHERE # SAMPLE BY 1h ALIGN TO FIRST OBSERVATION"
                         }) {
                             final String sql = select.replace("#", where);
-                            final ExchangeEvidence evidence = new ExchangeEvidence();
+                            final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                             TestUtils.assertEquals(sql, print(engine, context, sql, QueryEngine.LEGACY, null),
                                     print(engine, context, sql, QueryEngine.BATCH, evidence));
                             TestUtils.assertContains(sql, print(engine, context, "EXPLAIN " + sql, QueryEngine.BATCH, null), "dictionary filter: ");
                             // a Top K and a LIMIT may close their input, and with it the evidence, once they have their rows
                             if (sql.contains("first(")) {
-                                Assert.assertTrue(sql, evidence.getDictionaryListedMorsels() > 0);
+                                Assert.assertTrue(sql, evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS) > 0);
                             }
                         }
                     }
@@ -578,8 +577,8 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                 for (String where : new String[]{"v = 1", "v <> 1"}) {
                     final String from = " FROM t" + run + " WHERE " + where;
                     // one run of the kept rows takes as many rows of the table as two of the values
-                    final ExchangeEvidence evidence = assertRows("SELECT count() n, sum(x) s" + from);
-                    Assert.assertEquals(from, run > 8, evidence.getDictionaryListedMorsels() > 0);
+                    final PlanAnalysis evidence = assertRows("SELECT count() n, sum(x) s" + from);
+                    Assert.assertEquals(from, run > 8, evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS) > 0);
                     assertFilter("t" + run, where, ROWS / ROW_GROUP_ROWS);
                     // the other conjuncts evaluate for the rows of either read
                     assertRows("SELECT x, v, ts" + from + " AND x * 7 % 11 < 4 ORDER BY ts DESC");
@@ -588,9 +587,9 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
             }
             // nor does it when most rows stay, whatever their runs
             createParquet("most", "INT", "(x / 100 % 10)::INT");
-            Assert.assertTrue(assertRows("SELECT count() n, sum(x) s FROM most WHERE v < 7").getDictionaryListedMorsels() > 0);
-            Assert.assertEquals(0, assertRows("SELECT count() n, sum(x) s FROM most WHERE v < 8").getDictionaryListedMorsels());
-            Assert.assertEquals(0, assertRows("SELECT count() n, sum(x) s FROM most WHERE v < 10").getDictionaryListedMorsels());
+            Assert.assertTrue(assertRows("SELECT count() n, sum(x) s FROM most WHERE v < 7").getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS) > 0);
+            Assert.assertEquals(0, assertRows("SELECT count() n, sum(x) s FROM most WHERE v < 8").getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS));
+            Assert.assertEquals(0, assertRows("SELECT count() n, sum(x) s FROM most WHERE v < 10").getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS));
         });
     }
 
@@ -605,23 +604,23 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
                 // no entry passes: the test decompresses the dictionary of each row group, and nothing else does a page
-                final ExchangeEvidence none = new ExchangeEvidence();
+                final PlanAnalysis none = PlanAnalysis.forMetrics();
                 TestUtils.assertEquals("n\ts\n0\tnull\n", print("SELECT count() n, sum(x) s FROM t WHERE v = 7", none));
-                Assert.assertEquals(rowGroups, none.getDictionaryPages());
-                Assert.assertEquals(0, none.getDecompressedPages());
-                Assert.assertEquals(ROWS, none.getDictionaryDroppedRows());
+                Assert.assertEquals(rowGroups, none.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
+                Assert.assertEquals(0, none.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+                Assert.assertEquals(ROWS, none.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS));
                 // the rows of an entry lie together, so the scan reads one page of the other column in each row group, and
                 // none of the filter's, which no stage after it reads
-                final ExchangeEvidence few = new ExchangeEvidence();
+                final PlanAnalysis few = PlanAnalysis.forMetrics();
                 TestUtils.assertEquals("n\ts\n300\t3135150\n", print("SELECT count() n, sum(x) s FROM t WHERE v = 8", few));
-                Assert.assertEquals(2 * rowGroups, few.getDictionaryPages());
-                Assert.assertEquals(rowGroups, few.getDecompressedPages());
-                Assert.assertEquals(ROWS - 300, few.getDictionaryDroppedRows());
-                Assert.assertEquals(rowGroups, few.getDictionaryDecidedMorsels());
+                Assert.assertEquals(2 * rowGroups, few.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
+                Assert.assertEquals(rowGroups, few.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+                Assert.assertEquals(ROWS - 300, few.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS));
+                Assert.assertEquals(rowGroups, few.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS));
                 // nothing reads a column of the rows the dictionaries left
-                final ExchangeEvidence count = new ExchangeEvidence();
+                final PlanAnalysis count = PlanAnalysis.forMetrics();
                 TestUtils.assertEquals("n\n300\n", print("SELECT count() n FROM t WHERE v = 8", count));
-                Assert.assertEquals(0, count.getDecompressedPages());
+                Assert.assertEquals(0, count.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
@@ -672,7 +671,7 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
             for (long limit : new long[]{512L << 10, 1L << 20, 2L << 20}) {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
                 try {
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                     final String actual = print(engine, sqlExecutionContext, sql, QueryEngine.BATCH, evidence);
                     if (actual.contains(ERROR)) {
                         Assert.assertTrue("expected 2 MiB limit to succeed, got: " + actual, limit < (2L << 20));
@@ -680,7 +679,8 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                     } else {
                         TestUtils.assertEquals("limit=" + limit, expected, actual);
                         if (limit >= (2L << 20)) {
-                            Assert.assertTrue("expected dictionary pages to be read at limit=" + limit, evidence.getDictionaryPages() > 0);
+                            Assert.assertTrue("expected dictionary pages to be read at limit=" + limit,
+                                    evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES) > 0);
                         }
                     }
                 } finally {
@@ -747,11 +747,13 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                 for (long limit : new long[]{8L << 20, 2L << 20}) {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
                     try {
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                         final String actual = print(engine, sqlExecutionContext, sql, QueryEngine.BATCH, evidence);
                         TestUtils.assertEquals("mode=" + readMode + ", limit=" + limit, expected, actual);
-                        Assert.assertTrue("mode=" + readMode + " expected dictionary pages > 0", evidence.getDictionaryPages() > 0);
-                        Assert.assertTrue("mode=" + readMode + " expected dictionary dropped rows > 0", evidence.getDictionaryDroppedRows() > 0);
+                        Assert.assertTrue("mode=" + readMode + " expected dictionary pages > 0",
+                                evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES) > 0);
+                        Assert.assertTrue("mode=" + readMode + " expected dictionary dropped rows > 0",
+                                evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) > 0);
                     } finally {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     }
@@ -762,9 +764,9 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
 
     @Test
     public void testExchangeEvidenceAddAndClear() throws Exception {
-        // Multi-segment UNION ALL and parallel OrderedGather aggregate all 4 dictionary-filter counters through
-        // ExchangeEvidence.add(), and executing the same compiled factory a second time resets all 4 dictionary-filter
-        // counters + earlyStoppedSorts via ExchangeEvidence.clear() (so run 2 does not double run 1's counts).
+        // Multi-segment UNION ALL and parallel OrderedGather aggregate all 4 dictionary-filter counters into
+        // PlanAnalysis, and executing the same compiled factory a second time starts from fresh zero counters
+        // (so run 2 does not double run 1's counts).
         assertMemoryLeak(() -> {
             final TestWorkerPool pool = new TestWorkerPool("ev-add-clear", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             WorkerPoolUtils.setupQueryJobs(pool, engine, true);
@@ -773,43 +775,44 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
                 createParquet("t_ev", "INT", "((x - 1) / 100 % 10)::INT");
                 try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 2)) {
                     ctx.setQueryEngine(QueryEngine.BATCH);
-                    // 1. OrderedGather.readEvidence calls sink.add(evidence) and rewind calls evidence.clear().
+                    // 1. OrderedGather records metrics cleanly and a second execution does not double run 1's counts.
                     try (RecordCursorFactory factory = engine.select("SELECT x, v FROM t_ev WHERE v = 3", ctx)) {
-                        final ExchangeEvidence run1 = new ExchangeEvidence();
+                        final PlanAnalysis run1 = PlanAnalysis.forMetrics();
                         print(factory, ctx, run1);
-                        Assert.assertTrue(run1.getDictionaryPages() > 0);
-                        Assert.assertTrue(run1.getDictionaryDroppedRows() > 0);
-                        Assert.assertTrue(run1.getDictionaryDecidedMorsels() > 0);
-                        Assert.assertTrue(run1.getDictionaryListedMorsels() > 0);
+                        Assert.assertTrue(run1.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES) > 0);
+                        Assert.assertTrue(run1.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) > 0);
+                        Assert.assertTrue(run1.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS) > 0);
+                        Assert.assertTrue(run1.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS) > 0);
 
-                        final ExchangeEvidence run2 = new ExchangeEvidence();
+                        final PlanAnalysis run2 = PlanAnalysis.forMetrics();
                         print(factory, ctx, run2);
-                        Assert.assertEquals(run1.getDictionaryPages(), run2.getDictionaryPages());
-                        Assert.assertEquals(run1.getDictionaryDroppedRows(), run2.getDictionaryDroppedRows());
-                        Assert.assertEquals(run1.getDictionaryDecidedMorsels(), run2.getDictionaryDecidedMorsels());
-                        Assert.assertEquals(run1.getDictionaryListedMorsels(), run2.getDictionaryListedMorsels());
+                        Assert.assertEquals(run1.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES), run2.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
+                        Assert.assertEquals(run1.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS), run2.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS));
+                        Assert.assertEquals(run1.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS), run2.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS));
+                        Assert.assertEquals(run1.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS), run2.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS));
                     }
 
                     // 2. Multi-segment UNION ALL aggregates across both branches.
-                    final ExchangeEvidence single = new ExchangeEvidence();
+                    final PlanAnalysis single = PlanAnalysis.forMetrics();
                     print(engine, ctx, "SELECT count() FROM t_ev WHERE v = 3", QueryEngine.BATCH, single);
-                    final ExchangeEvidence union = new ExchangeEvidence();
+                    final PlanAnalysis union = PlanAnalysis.forMetrics();
                     print(engine, ctx,
                             "SELECT count() FROM t_ev WHERE v = 3 UNION ALL SELECT count() FROM t_ev WHERE v = 4",
                             QueryEngine.BATCH, union);
-                    Assert.assertTrue(union.getDictionaryPages() >= 2 * single.getDictionaryPages());
-                    Assert.assertTrue(union.getDictionaryDroppedRows() >= 2 * single.getDictionaryDroppedRows());
-                    Assert.assertTrue(union.getDictionaryDecidedMorsels() >= 2 * single.getDictionaryDecidedMorsels());
+                    Assert.assertTrue(union.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES) >= 2 * single.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
+                    Assert.assertTrue(union.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) >= 2 * single.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS));
+                    Assert.assertTrue(union.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS) >= 2 * single.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS));
 
                     // 3. Early-stopped Top-K sort in input timestamp order increments earlyStoppedSorts, and a second
-                    //    execution on the same factory resets it via ExchangeEvidence.clear() without doubling.
+                    //    execution on the same factory starts fresh without doubling.
                     try (RecordCursorFactory sortFactory = engine.select("SELECT ts, x, v FROM t_ev ORDER BY ts, x DESC LIMIT 5", ctx)) {
-                        final ExchangeEvidence sort1 = new ExchangeEvidence();
+                        final PlanAnalysis sort1 = PlanAnalysis.forMetrics();
                         print(sortFactory, ctx, sort1);
-                        Assert.assertTrue("expected earlyStoppedSorts > 0", sort1.getEarlyStoppedSorts() > 0);
-                        final ExchangeEvidence sort2 = new ExchangeEvidence();
+                        Assert.assertTrue("expected earlyStoppedSorts > 0", sort1.getMetric(PlanAnalysis.Metric.EARLY_STOPPED_SORTS) > 0);
+                        final PlanAnalysis sort2 = PlanAnalysis.forMetrics();
                         print(sortFactory, ctx, sort2);
-                        Assert.assertEquals(sort1.getEarlyStoppedSorts(), sort2.getEarlyStoppedSorts());
+                        Assert.assertEquals(sort1.getMetric(PlanAnalysis.Metric.EARLY_STOPPED_SORTS),
+                                sort2.getMetric(PlanAnalysis.Metric.EARLY_STOPPED_SORTS));
                     }
                 }
             } finally {
@@ -849,9 +852,10 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
      */
     private static String assertFilter(String from, String where, int decidedMorsels) throws Exception {
         final String all = "SELECT * FROM " + from + " WHERE " + where;
-        final ExchangeEvidence evidence = assertRows("SELECT count() n, sum(x) s FROM " + from + " WHERE " + where);
+        final PlanAnalysis evidence = assertRows("SELECT count() n, sum(x) s FROM " + from + " WHERE " + where);
         if (decidedMorsels > 0) {
-            Assert.assertTrue(all + ": " + evidence.getDictionaryDecidedMorsels(), evidence.getDictionaryDecidedMorsels() >= decidedMorsels);
+            final long decided = evidence.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS);
+            Assert.assertTrue(all + ": " + decided, decided >= decidedMorsels);
         }
         assertRows(all);
         assertRows(all + " ORDER BY ts DESC");
@@ -877,20 +881,20 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
      * Asserts that the batch engine returns the rows, or the error, of the legacy engine for {@code sql}, with and without
      * dictionaries and compiled filters. Returns what the execution with dictionaries did.
      */
-    private static ExchangeEvidence assertRows(String sql) throws Exception {
+    private static PlanAnalysis assertRows(String sql) throws Exception {
         final String expected = print(sql, QueryEngine.LEGACY);
-        final ExchangeEvidence evidence = new ExchangeEvidence();
+        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
         final int jitMode = sqlExecutionContext.getJitMode();
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try {
             assertOutcome(sql, expected, print(sql, evidence));
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-            assertOutcome(sql, expected, print(sql, new ExchangeEvidence()));
+            assertOutcome(sql, expected, print(sql, PlanAnalysis.forMetrics()));
             engine.getBatchTestHooks().setDictionaryFiltersDeclined(true);
-            final ExchangeEvidence declined = new ExchangeEvidence();
+            final PlanAnalysis declined = PlanAnalysis.forMetrics();
             assertOutcome(sql, expected, print(sql, declined));
-            Assert.assertEquals(0, declined.getDictionaryPages());
+            Assert.assertEquals(0, declined.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
         } finally {
             engine.getBatchTestHooks().setDictionaryFiltersDeclined(false);
             sqlExecutionContext.setJitMode(jitMode);
@@ -957,13 +961,13 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try {
-            return print("EXPLAIN " + sql, (ExchangeEvidence) null);
+            return print("EXPLAIN " + sql, (PlanAnalysis) null);
         } finally {
             sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
 
-    private static String print(String sql, @Nullable ExchangeEvidence evidence) throws Exception {
+    private static String print(String sql, @Nullable PlanAnalysis evidence) throws Exception {
         return print(engine, sqlExecutionContext, sql, sqlExecutionContext.getQueryEngine(), evidence);
     }
 
@@ -971,7 +975,7 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
         return print(engine, sqlExecutionContext, sql, queryEngine, null);
     }
 
-    private static String print(CairoEngine engine, SqlExecutionContext context, String sql, QueryEngine queryEngine, @Nullable ExchangeEvidence evidence)
+    private static String print(CairoEngine engine, SqlExecutionContext context, String sql, QueryEngine queryEngine, @Nullable PlanAnalysis evidence)
             throws Exception {
         final QueryEngine previous = context.getQueryEngine();
         context.setQueryEngine(queryEngine);
@@ -986,15 +990,15 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
      * The header and the rows of {@code factory}, and the error that ends them, if any; adds what a batch execution did to
      * {@code evidence}, unless null.
      */
-    private static String print(RecordCursorFactory factory, SqlExecutionContext context, @Nullable ExchangeEvidence evidence) throws Exception {
+    private static String print(RecordCursorFactory factory, SqlExecutionContext context, @Nullable PlanAnalysis evidence) throws Exception {
         final StringSink sink = new StringSink();
         CursorPrinter.println(factory.getMetadata(), sink);
-        try (RecordCursor cursor = factory.getCursor(context)) {
+        try (
+                BatchMetrics ignored = evidence != null ? BatchMetrics.open(evidence) : null;
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
             while (cursor.hasNext()) {
                 CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), sink);
-            }
-            if (evidence != null) {
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
             }
         } catch (CairoException | ImplicitCastException e) {
             sink.put(ERROR).put(((FlyweightMessageContainer) e).getFlyweightMessage()).put('\n');

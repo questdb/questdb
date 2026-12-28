@@ -31,7 +31,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.SecurityContextFactory;
@@ -89,7 +88,7 @@ import static io.questdb.test.tools.TestUtils.assertMemoryLeak;
 public class HttpQueryTestBuilder {
 
     private static final Log LOG = LogFactory.getLog(HttpQueryTestBuilder.class);
-    private ColumnReadMode batchReadMode;
+    private ScanReadMode batchReadMode;
     private MillisecondClock circuitBreakerClock;
     private String copyExportRoot;
     private String copyInputRoot;
@@ -329,7 +328,7 @@ public class HttpQueryTestBuilder {
      * The way the server's batch scans read the column files of native partitions, whatever the suite's
      * {@code -Dquestdb.test.batch.read.mode}.
      */
-    public HttpQueryTestBuilder withBatchReadMode(ColumnReadMode batchReadMode) {
+    public HttpQueryTestBuilder withBatchReadMode(ScanReadMode batchReadMode) {
         this.batchReadMode = batchReadMode;
         return this;
     }
@@ -465,7 +464,7 @@ public class HttpQueryTestBuilder {
         }
 
         @Override
-        public ColumnReadMode getBatchReadMode() {
+        public ScanReadMode getBatchReadMode() {
             return batchReadMode != null ? batchReadMode : super.getBatchReadMode();
         }
 
@@ -537,14 +536,6 @@ public class HttpQueryTestBuilder {
         }
 
         @Override
-        public boolean isBatchReadDirectIoEnabled() {
-            if (batchReadMode != null) {
-                return batchReadMode == ColumnReadMode.IO && TestExecutionMode.isFixedDirectIo();
-            }
-            return super.isBatchReadDirectIoEnabled();
-        }
-
-        @Override
         public boolean isBatchReadModePinned() {
             return batchReadMode != null;
         }
@@ -562,9 +553,8 @@ public class HttpQueryTestBuilder {
         @Override
         public ScanReadMode resolveBatchReadMode() {
             if (batchReadMode != null) {
-                final ScanReadMode mode = ScanReadMode.fromConfiguration(this);
-                TestExecutionMode.recordActiveReadMode(mode);
-                return mode;
+                TestExecutionMode.recordActiveReadMode(batchReadMode);
+                return batchReadMode;
             }
             return super.resolveBatchReadMode();
         }

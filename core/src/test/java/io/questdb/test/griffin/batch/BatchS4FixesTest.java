@@ -75,7 +75,7 @@ public class BatchS4FixesTest extends AbstractCairoTest {
 
     @Test
     public void testCursorBatchSourceFilterSuspend() throws Exception {
-        assertMemoryLeak(() -> BatchTestHooks.verifyCursorBatchSourceFilterSuspend(sqlExecutionContext));
+        assertMemoryLeak(() -> BatchWhiteBoxVerifiers.verifyCursorBatchSourceFilterSuspend(sqlExecutionContext));
     }
 
     @Test
@@ -89,7 +89,7 @@ public class BatchS4FixesTest extends AbstractCairoTest {
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                BatchTestHooks.verifyFrameTableRefCountAndFaults(configuration, compiler, "SELECT * FROM ft_r", sqlExecutionContext);
+                BatchOperatorWhiteBoxVerifiers.verifyFrameTableRefCountAndFaults(configuration, compiler, "SELECT * FROM ft_r", sqlExecutionContext);
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
@@ -168,7 +168,7 @@ public class BatchS4FixesTest extends AbstractCairoTest {
     public void testHandedOutInputStreamGroupByWithoutPreparations() throws Exception {
         // Direct white-box verification: HandedOutInput + LateRows(step=-1, StreamGroupBy.LastBucket) with zero preparations
         // MUST emit the final bucket (without S4-H2 fix, isPrepared stays false and endRows(-1) drops the final bucket!).
-        assertMemoryLeak(() -> BatchTestHooks.verifyHandedOutInputStreamGroupByWithoutPreparations(configuration, sqlExecutionContext));
+        assertMemoryLeak(() -> BatchWhiteBoxVerifiers.verifyHandedOutInputStreamGroupByWithoutPreparations(configuration, sqlExecutionContext));
 
         final TestWorkerPool pool = new TestWorkerPool("s4-h2", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
@@ -232,7 +232,7 @@ public class BatchS4FixesTest extends AbstractCairoTest {
     @Test
     public void testNativeSweepDoubleCloseAndSymbolOwnerHygiene() throws Exception {
         assertMemoryLeak(() -> {
-            BatchTestHooks.verifyNativeSweepDoubleCloseAndSymbolOwners(sqlExecutionContext);
+            BatchOperatorWhiteBoxVerifiers.verifyNativeSweepDoubleCloseAndSymbolOwners(sqlExecutionContext);
 
             // WINDOW JOIN returning SYMBOL columns (exercises TableRows symbolOwner propagation).
             execute("CREATE TABLE wj_l (ts TIMESTAMP, k SYMBOL, lv INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");

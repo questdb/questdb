@@ -74,7 +74,7 @@ import io.questdb.cairo.pool.WalWriterPool;
 import io.questdb.cairo.pool.WriterPool;
 import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.pool.ex.EntryLockedException;
-import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.read.FileReadPool;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AsyncWriterCommand;
@@ -2610,7 +2610,7 @@ public class CairoEngine implements Closeable, WriterSource {
 
     /**
      * The threads that execute the explicit reads of column files of the batch engine, which start with its first
-     * read, see {@link ColumnReadMode#IO}.
+     * read, see {@link ScanReadMode#IO}.
      */
     public FileReadPool getFileReadPool() {
         final FileReadPool pool = fileReadPool;

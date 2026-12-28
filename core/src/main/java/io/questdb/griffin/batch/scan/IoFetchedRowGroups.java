@@ -25,7 +25,7 @@
 package io.questdb.griffin.batch.scan;
 
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.read.FileWindow;
 import io.questdb.cairo.read.IoPartition;
@@ -64,13 +64,12 @@ final class IoFetchedRowGroups implements QuietCloseable {
     private final DirectIntList selectedOfWhole = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
     // the row groups let go of, which keep no memory
     private final ObjList<RowGroup> spare = new ObjList<>();
-    private long decodes;
     // the uses of row groups that the fetches before the pending one made
     private long endedUses;
     // the bytes that the held row groups take
     private long heldBytes;
     private long maxBytes;
-    private long neededBytes;
+    private @Nullable PlanAnalysis metrics;
     private long readBytes;
     private @Nullable MemoryTracker tracker;
     // counts the uses of row groups
@@ -88,20 +87,6 @@ final class IoFetchedRowGroups implements QuietCloseable {
         CairoException.rethrowCleanupFailure(release(null));
         Misc.freeObjList(spare);
         spare.clear();
-    }
-
-    void addReadEvidence(ExchangeEvidence sink) {
-        long read = readBytes;
-        long needed = neededBytes;
-        for (int i = 0, n = held.size(); i < n; i++) {
-            final ChunkStorage storage = held.getQuick(i).reader.getStorage();
-            if (storage != null) {
-                read += storage.window.getReadBytes();
-                needed += storage.window.getNeededBytes();
-            }
-        }
-        sink.addRefetch(read, needed, 0, 0);
-        sink.addFetchDecodes(decodes);
     }
 
     long getReadBytes() {
@@ -179,11 +164,10 @@ final class IoFetchedRowGroups implements QuietCloseable {
     /**
      * Binds the row groups to an execution, whose memory {@code tracker} charges.
      */
-    void open(@Nullable MemoryTracker tracker) {
+    void open(@Nullable MemoryTracker tracker, @Nullable PlanAnalysis metrics) {
         this.tracker = tracker;
+        this.metrics = metrics;
         selectedOfWhole.setMemoryTracker(tracker);
-        decodes = 0;
-        neededBytes = 0;
         readBytes = 0;
     }
 
@@ -197,6 +181,7 @@ final class IoFetchedRowGroups implements QuietCloseable {
             failure = spare.getQuick(i).reader.release(failure);
         }
         selectedOfWhole.close();
+        metrics = null;
         tracker = null;
         return failure;
     }
@@ -334,7 +319,9 @@ final class IoFetchedRowGroups implements QuietCloseable {
             isReady = reader.read(0, rowCount, isWhole ? null : selected);
             if (isReady) {
                 memory = isWhole ? reader.decodeWhole() : reader.decodeRows(selected);
-                decodes++;
+                if (metrics != null) {
+                    metrics.addMetric(PlanAnalysis.Metric.FETCH_DECODES, 1);
+                }
             }
             measure();
             // nothing reads the bytes of the file again, or the next fetch does, as there is no room for them
@@ -360,8 +347,12 @@ final class IoFetchedRowGroups implements QuietCloseable {
             }
             // the reads taken back read no bytes
             storage.window.dropQueuedReads();
-            readBytes += storage.window.getReadBytes();
-            neededBytes += storage.window.getNeededBytes();
+            final long read = storage.window.getReadBytes();
+            readBytes += read;
+            if (metrics != null) {
+                metrics.addMetric(PlanAnalysis.Metric.REFETCH_BYTES, read);
+                metrics.addMetric(PlanAnalysis.Metric.REFETCH_NEEDED_BYTES, storage.window.getNeededBytes());
+            }
             return storage.letGo(failure);
         }
 

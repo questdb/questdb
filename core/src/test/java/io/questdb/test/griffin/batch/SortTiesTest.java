@@ -31,8 +31,8 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -86,10 +86,10 @@ public class SortTiesTest extends AbstractCairoTest {
                     "SELECT id, k FROM t ORDER BY k, ts DESC",
                     "SELECT id, k FROM t ORDER BY ts DESC, k"
             }) {
-                final ExchangeEvidence evidence = assertRows(compiler, context, sql);
-                Assert.assertEquals(sql, 2, evidence.getDrivers());
+                final PlanAnalysis evidence = assertRows(compiler, context, sql);
+                Assert.assertEquals(sql, 2, evidence.getMetric(Metric.DRIVERS));
                 // the largest morsels are four
-                Assert.assertTrue(sql + ", morsels=" + evidence.getMorsels(), evidence.getMorsels() > 10);
+                Assert.assertTrue(sql + ", morsels=" + evidence.getMetric(Metric.MORSELS), evidence.getMetric(Metric.MORSELS) > 10);
             }
         }, configuration, LOG));
     }
@@ -300,19 +300,21 @@ public class SortTiesTest extends AbstractCairoTest {
     /**
      * Compares the rows of the engines, and returns what the batch engine did.
      */
-    private static ExchangeEvidence assertRows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
+    private static PlanAnalysis assertRows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
         final StringSink expected = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory(); RecordCursor cursor = factory.getCursor(context)) {
             print(factory, cursor, expected);
         }
-        final ExchangeEvidence evidence = new ExchangeEvidence();
+        final PlanAnalysis evidence;
         final StringSink actual = new StringSink();
         context.setQueryEngine(QueryEngine.BATCH);
-        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory(); RecordCursor cursor = factory.getCursor(context)) {
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+             BatchMetrics metrics = BatchMetrics.open();
+             RecordCursor cursor = factory.getCursor(context)) {
             print(factory, cursor, actual);
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+            evidence = metrics.metrics();
         } finally {
             context.setQueryEngine(previousEngine);
         }

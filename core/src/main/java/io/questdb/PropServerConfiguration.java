@@ -38,7 +38,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
-import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.auth.AuthUtils;
 import io.questdb.cutlass.http.BrowserAllowedOrigins;
@@ -647,14 +647,11 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlJitMaxInListSizeThreshold;
     private final int sqlJitMode;
     private final QueryEngine sqlQueryEngine;
-    private final ColumnReadMode batchReadMode;
-    private final boolean batchReadDirectIoEnabled;
+    private final ScanReadMode batchReadMode;
     private final long batchReadLateGapBytes;
     private final boolean batchReadLateMaterializationEnabled;
     private final int batchReadLocatorOpenPartitions;
     private final int batchReadWorkerCount;
-    private final boolean isBatchScanProfileEnabled;
-    private final int batchScanProfileEvictPartitionMultiplier;
     private final boolean isMmapHugePageEnabled;
     private final long mmapHugePageMinBytes;
     private final int sqlJoinContextPoolCapacity;
@@ -2137,7 +2134,6 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.sqlJitMode = getSqlJitMode(properties, env);
             this.sqlQueryEngine = getSqlQueryEngine(properties, env);
             this.batchReadMode = getBatchReadMode(properties, env);
-            this.batchReadDirectIoEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, false);
             this.batchReadLateGapBytes = getLongSize(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES, 16 * 1024, 0);
             this.batchReadLateMaterializationEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, true);
             this.batchReadLocatorOpenPartitions = getInt(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS, 16);
@@ -2149,12 +2145,6 @@ public class PropServerConfiguration implements ServerConfiguration {
             if (batchReadWorkerCount < 0 || batchReadWorkerCount > MAX_BATCH_READ_WORKER_COUNT) {
                 throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(),
                         String.valueOf(batchReadWorkerCount));
-            }
-            this.isBatchScanProfileEnabled = getBoolean(properties, env, PropertyKey.CAIRO_BATCH_SCAN_PROFILE_ENABLED, true);
-            this.batchScanProfileEvictPartitionMultiplier = getInt(properties, env, PropertyKey.CAIRO_BATCH_SCAN_PROFILE_EVICT_PARTITION_MULTIPLIER, 2);
-            if (batchScanProfileEvictPartitionMultiplier < 1) {
-                throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_BATCH_SCAN_PROFILE_EVICT_PARTITION_MULTIPLIER.getPropertyPath(),
-                        String.valueOf(batchScanProfileEvictPartitionMultiplier));
             }
             this.isMmapHugePageEnabled = getBoolean(properties, env, PropertyKey.CAIRO_MMAP_HUGEPAGE_ENABLED, true);
             this.mmapHugePageMinBytes = getLongSize(properties, env, PropertyKey.CAIRO_MMAP_HUGEPAGE_MIN_BYTES, 2L * Numbers.SIZE_1MB, 1);
@@ -3367,13 +3357,14 @@ public class PropServerConfiguration implements ServerConfiguration {
         throw ServerConfigurationException.forInvalidKey(key.getPropertyPath(), strategy);
     }
 
-    private ColumnReadMode getBatchReadMode(Properties properties, @Nullable Map<String, String> env) throws ServerConfigurationException {
-        final String value = getString(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ColumnReadMode.MMAP.getName());
-        final ColumnReadMode mode = ColumnReadMode.of(value);
+    private ScanReadMode getBatchReadMode(Properties properties, @Nullable Map<String, String> env) throws ServerConfigurationException {
+        final String value = getString(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
+        final ScanReadMode mode = ScanReadMode.of(value);
         if (mode == null) {
             throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), value);
         }
-        return mode;
+        final boolean isDirectIoEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, false);
+        return mode == ScanReadMode.IO && isDirectIoEnabled ? ScanReadMode.DIRECT_IO : mode;
     }
 
     private QueryEngine getSqlQueryEngine(Properties properties, @Nullable Map<String, String> env) throws ServerConfigurationException {
@@ -4885,18 +4876,13 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
-        public ColumnReadMode getBatchReadMode() {
+        public ScanReadMode getBatchReadMode() {
             return batchReadMode;
         }
 
         @Override
         public int getBatchReadWorkerCount() {
             return batchReadWorkerCount;
-        }
-
-        @Override
-        public int getBatchScanProfileEvictPartitionMultiplier() {
-            return batchScanProfileEvictPartitionMultiplier;
         }
 
         @Override
@@ -6764,18 +6750,8 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
-        public boolean isBatchReadDirectIoEnabled() {
-            return batchReadDirectIoEnabled;
-        }
-
-        @Override
         public boolean isBatchReadLateMaterializationEnabled() {
             return batchReadLateMaterializationEnabled;
-        }
-
-        @Override
-        public boolean isBatchScanProfileEnabled() {
-            return isBatchScanProfileEnabled;
         }
 
         @Override

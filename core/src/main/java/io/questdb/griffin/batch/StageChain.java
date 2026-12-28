@@ -255,44 +255,9 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         return output().getSymbolTable(columnIndex);
     }
 
-    SymbolTable getStageSymbolTable(int stageIndex, int columnIndex) {
-        return operators.getQuick(stageIndex).getSymbolTable(columnIndex);
-    }
-
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return output().newSymbolTable(columnIndex);
-    }
-
-    SymbolTable newStageSymbolTable(int stageIndex, int columnIndex) {
-        return operators.getQuick(stageIndex).newSymbolTable(columnIndex);
-    }
-
-    public void readEvidence(ExchangeEvidence sink) {
-        source.readEvidence(sink);
-        for (int i = 0, n = operators.size(); i < n; i++) {
-            operators.getQuick(i).readEvidence(sink);
-        }
-        for (int i = 0, n = runs.size(); i < n; i++) {
-            final NativeRun run = runs.getQuick(i);
-            if (run != null) {
-                run.readEvidence(sink);
-            }
-        }
-        for (int i = 0, n = slicedInputs.size(); i < n; i++) {
-            final SlicedInput slicedInput = slicedInputs.getQuick(i);
-            if (slicedInput != null) {
-                slicedInput.readEvidence(sink);
-            }
-        }
-        if (longInputs != null) {
-            for (int i = 0, n = longInputs.size(); i < n; i++) {
-                final SlicedInput longInput = longInputs.getQuick(i);
-                if (longInput != null) {
-                    longInput.readEvidence(sink);
-                }
-            }
-        }
     }
 
     /**
@@ -326,24 +291,19 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         openingAccess = null;
         propagatedInput = null;
         pendingInjection = executionContext.getCairoEngine().getBatchTestHooks().getPendingInjection();
+        final PlanAnalysis metrics = PlanAnalysis.metricsOf(executionContext);
         for (int i = 0, n = slicedInputs.size(); i < n; i++) {
             final SlicedInput slicedInput = slicedInputs.getQuick(i);
             if (slicedInput != null) {
-                slicedInput.open();
+                slicedInput.open(metrics);
             }
         }
         if (longInputs != null) {
             for (int i = 0, n = longInputs.size(); i < n; i++) {
                 final SlicedInput longInput = longInputs.getQuick(i);
                 if (longInput != null) {
-                    longInput.open();
+                    longInput.open(metrics);
                 }
-            }
-        }
-        for (int i = 0, n = runs.size(); i < n; i++) {
-            final NativeRun run = runs.getQuick(i);
-            if (run != null) {
-                run.clearEvidence();
             }
         }
         if (isOpeningOutputs) {
@@ -1399,7 +1359,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
         SlicedInput longInput = longInputs.getQuick(stage);
         if (longInput == null) {
             longInput = new SlicedInput();
-            longInput.open();
+            longInput.open(PlanAnalysis.metricsOf(executionContext));
             longInputs.setQuick(stage, longInput);
         }
         return longInput;

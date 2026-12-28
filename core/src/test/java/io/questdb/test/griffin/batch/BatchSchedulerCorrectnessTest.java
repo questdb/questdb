@@ -729,18 +729,18 @@ public class BatchSchedulerCorrectnessTest extends AbstractCairoTest {
             }
 
             // 3. HeldWork LIFO release, identity deduplication, and error folding unit invariant.
-            BatchTestHooks.verifyHeldWorkLifo();
+            BatchWhiteBoxVerifiers.verifyHeldWorkLifo();
 
             // 4. RuntimeFilter terminal state guards (markEmpty / markBypassedIfUnbuilt cannot overwrite CYCLE/EMPTY).
-            BatchTestHooks.verifyRuntimeFilterTerminalGuards();
+            BatchOperatorWhiteBoxVerifiers.verifyRuntimeFilterTerminalGuards();
 
             // 5. SharedRows waits while isLettingGo is releasing nested held work outside the monitor.
-            BatchTestHooks.verifySharedRowsLettingGoWaits(sqlExecutionContext);
+            BatchWhiteBoxVerifiers.verifySharedRowsLettingGoWaits(sqlExecutionContext);
 
             // 6. BatchDriver.stopAlone() atomic guard against concurrent nextAlone() and half-opened drivers.
             try (MemoryTracker limitedTracker = newLimitedTracker(4L << 20)) {
-                BatchTestHooks.verifyBatchDriverStopAloneRace(engine, sqlExecutionContext, limitedTracker);
-                BatchTestHooks.verifySpliceSingleDriverBudgetGroup(limitedTracker);
+                BatchWhiteBoxVerifiers.verifyBatchDriverStopAloneRace(engine, sqlExecutionContext, limitedTracker);
+                BatchOperatorWhiteBoxVerifiers.verifySpliceSingleDriverBudgetGroup(limitedTracker);
             }
         });
     }
@@ -1096,7 +1096,7 @@ public class BatchSchedulerCorrectnessTest extends AbstractCairoTest {
                 // Also verify WaitWalFunction held under a stopped outer segment's supplemental cancellation signal.
                 breaker.reset();
                 engine.execute("INSERT INTO foo_b VALUES (40)", context);
-                BatchTestHooks.verifySharedRowsYieldReleasesWaitWal(context, "foo_b", () -> TestUtils.drainWalQueue(engine));
+                BatchWhiteBoxVerifiers.verifySharedRowsYieldReleasesWaitWal(context, "foo_b", () -> TestUtils.drainWalQueue(engine));
 
                 // (d) Standalone Parquet SPLICE JOIN under memory limit (streaming fallback with shared SpliceInput budget owner).
                 createParquetTestTables(engine, context);

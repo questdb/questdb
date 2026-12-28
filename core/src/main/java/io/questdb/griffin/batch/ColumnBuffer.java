@@ -495,10 +495,6 @@ public final class ColumnBuffer implements QuietCloseable {
         aux.putLong(data.putBin(value));
     }
 
-    void appendBinary(long address, int length) {
-        aux.putLong(data.putBin(address, length));
-    }
-
     public void appendBool(boolean value) {
         assert tag == ColumnType.BOOLEAN;
         data.putBool(value);
@@ -528,11 +524,6 @@ public final class ColumnBuffer implements QuietCloseable {
      * Appends row {@code row}, whose value cannot be computed because of {@code message}, at {@code position}, as the
      * error of its cell. An operator that finds such rows itself needs no exception of each.
      */
-    void appendFailedValue(int row, int position, CharSequence message) {
-        getErrors().add(row, position, message);
-        appendNull();
-    }
-
     /**
      * Appends row {@code row} as a cell whose computation failed other than with an error of its value, see
      * {@link CellErrors#addServerFailure}.

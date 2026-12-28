@@ -143,13 +143,6 @@ final class SampleByLowering implements OptimiserPass {
         return switch (plan) {
             case SampleByPlan sample -> isCursor(sample) ? lowerToCursor(sample) : lowerToAggregate(sample);
             case SortPlan sort when sort.isSampleByBucketOrder() && isBucketOrder(sort) -> dropSort(sort);
-            case FilterPlan having when having.isHaving() && having.getChild() instanceof ProjectPlan groups
-                    && groups.getChild() instanceof SampleByPlan sample -> {
-                // The cursor designates its timestamp in place, which no input replacement tells the nodes above.
-                groups.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(groups, sample.getOutput().getTimestampColumnId()));
-                having.deriveOutput();
-                yield having;
-            }
             default -> plan;
         };
     }
@@ -246,9 +239,6 @@ final class SampleByLowering implements OptimiserPass {
                 targetProject.getExpressions().add(column);
                 output.addColumnAs(input, index, column.getColumnId(), takenNames.take(input.getColumnName(index), characterStore),
                         input.isVisible(index), input.getColumnQualifier(index));
-                if (index == input.getTimestampIndex()) {
-                    output.setTimestampIndex(output.getColumnCount() - 1);
-                }
             }
         }
         return TreeWalk.CONTINUE;

@@ -33,11 +33,11 @@ import org.jetbrains.annotations.Nullable;
  * holds the morsel, see {@link UnionInput}, or that of the rows which the execution chose of two, see {@link EitherInput}.
  * The windows the driver admits are those of the source of that pipeline.
  */
-abstract class PipelineSource implements DriverSource {
+public abstract class PipelineSource implements DriverSource {
     // the pipeline that puts out the claimed morsel
-    DriverPipeline pipeline;
-    private long demand;
-    private long enoughRows;
+    protected DriverPipeline pipeline;
+    protected long demand;
+    protected long enoughRows;
 
     @Override
     public long aheadWindowBytes() {
@@ -106,6 +106,11 @@ abstract class PipelineSource implements DriverSource {
     }
 
     @Override
+    public boolean looksUpFrames() {
+        return pipeline.looksUpFrames();
+    }
+
+    @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return pipeline.newSymbolTable(columnIndex);
     }
@@ -136,6 +141,11 @@ abstract class PipelineSource implements DriverSource {
     }
 
     @Override
+    public long readWindowBytes(long windowBytes) {
+        return pipeline.getSource().readWindowBytes(windowBytes);
+    }
+
+    @Override
     public boolean hasSpareMemory() {
         return pipeline.getSource().hasSpareMemory();
     }
@@ -143,6 +153,26 @@ abstract class PipelineSource implements DriverSource {
     @Override
     public void releaseSpareMemory() {
         pipeline.getSource().releaseSpareMemory();
+    }
+
+    @Override
+    public void serveLongBatches() {
+        pipeline.serveLongBatches();
+    }
+
+    @Override
+    public void serveNormalBatches() {
+        pipeline.serveNormalBatches();
+    }
+
+    @Override
+    public void setBatchByteLimit(long bytes) {
+        pipeline.setBatchByteLimit(bytes);
+    }
+
+    @Override
+    public void setWindowByteLimit(long bytes) {
+        pipeline.getSource().setWindowByteLimit(bytes);
     }
 
     @Override

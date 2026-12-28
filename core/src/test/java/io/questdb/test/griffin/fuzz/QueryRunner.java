@@ -48,8 +48,10 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchRuntime;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.test.griffin.batch.BatchMetrics;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.QueryProgress;
@@ -1637,10 +1639,8 @@ public class QueryRunner {
      * first key, it stops once a row past its LIMIT starts a new value of that key. The plan lists each operation on a
      * line of its own, its details on the lines that follow it, and its inputs indented below it.
      */
-    static boolean batchPlanStopsFaultAtLimit(TextPlanSink plan, BatchRecordCursorFactory factory) {
-        final ExchangeEvidence evidence = new ExchangeEvidence();
-        factory.readExchangeEvidence(evidence);
-        final boolean hasEarlyStoppedSort = evidence.getEarlyStoppedSorts() > 0;
+    static boolean batchPlanStopsFaultAtLimit(TextPlanSink plan, PlanAnalysis metrics) {
+        final boolean hasEarlyStoppedSort = metrics.getMetric(Metric.EARLY_STOPPED_SORTS) > 0;
         final IntList indents = new IntList();
         final IntList parents = new IntList();
         final ObjList<String> operations = new ObjList<>();
@@ -3424,10 +3424,10 @@ public class QueryRunner {
             boolean isBatchPlan = base instanceof BatchRecordCursorFactory;
             int rowsRead;
             boolean hasBatchLimitStop;
-            try (RecordCursor cursor = factory.getCursor(executionContext)) {
+            try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(executionContext)) {
                 RecordMetadata metadata = factory.getMetadata();
                 rowsRead = materialize(cursor, metadata, metadata.getColumnCount(), rows, null);
-                hasBatchLimitStop = isBatchPlan && batchPlanStopsFaultAtLimit(planSink, (BatchRecordCursorFactory) base);
+                hasBatchLimitStop = isBatchPlan && batchPlanStopsFaultAtLimit(planSink, metrics.metrics());
             }
             return Outcome.ok(rowsRead, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, isBatchPlan, hasBatchLimitStop);
         } catch (SqlException e) {
@@ -3471,10 +3471,10 @@ public class QueryRunner {
             Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + slack);
             int rowsRead;
             boolean hasBatchLimitStop;
-            try (RecordCursor cursor = factory.getCursor(executionContext)) {
+            try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(executionContext)) {
                 RecordMetadata metadata = factory.getMetadata();
                 rowsRead = materialize(cursor, metadata, metadata.getColumnCount(), rows, null);
-                hasBatchLimitStop = isBatchPlan && batchPlanStopsFaultAtLimit(planSink, (BatchRecordCursorFactory) base);
+                hasBatchLimitStop = isBatchPlan && batchPlanStopsFaultAtLimit(planSink, metrics.metrics());
             }
             return Outcome.ok(rowsRead, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, isBatchPlan, hasBatchLimitStop);
         } catch (SqlException e) {

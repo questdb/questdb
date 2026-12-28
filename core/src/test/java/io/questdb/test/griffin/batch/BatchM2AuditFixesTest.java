@@ -36,7 +36,6 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.plan.BatchPlannerTestHooks;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -102,7 +101,7 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
 
     @Test
     public void testCheckBatchRoutesOnUpdateFillAndScanIndex() throws Exception {
-        assertMemoryLeak(BatchPlannerTestHooks::verifyCheckBatchRoutesOnUpdateFillAndScanIndex);
+        assertMemoryLeak(BatchPlannerWhiteBoxVerifiers::verifyCheckBatchRoutesOnUpdateFillAndScanIndex);
     }
 
     @Test
@@ -183,7 +182,7 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
 
     @Test
     public void testDeliveryPlanningBoundedSortIsolationAcrossSharedTarget() throws Exception {
-        assertMemoryLeak(BatchPlannerTestHooks::verifyDeliveryPlanningBoundedSortIsolation);
+        assertMemoryLeak(BatchPlannerWhiteBoxVerifiers::verifyDeliveryPlanningBoundedSortIsolation);
 
         assertOnWorkers(4, (local, compiler, context) -> {
             local.execute("CREATE TABLE t AS (SELECT (x % 10)::INT k, x v, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY", context);
@@ -231,17 +230,17 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
 
     @Test
     public void testDriverRowsTakeRowsAndGatherExceptionSafety() throws Exception {
-        assertMemoryLeak(() -> BatchPlannerTestHooks.verifyDriverRowsTakeRowsAndGatherExceptionSafety(engine, sqlExecutionContext));
+        assertMemoryLeak(() -> BatchPlannerWhiteBoxVerifiers.verifyDriverRowsTakeRowsAndGatherExceptionSafety(engine, sqlExecutionContext));
     }
 
     @Test
     public void testExplainLatestByWithoutTimestampNoNpe() throws Exception {
-        assertMemoryLeak(() -> BatchPlannerTestHooks.verifyExplainLatestByWithoutTimestampNoNpe(engine));
+        assertMemoryLeak(() -> BatchPlannerWhiteBoxVerifiers.verifyExplainLatestByWithoutTimestampNoNpe(engine));
     }
 
     @Test
     public void testLiveViewStagesCompileAndCleanupParity() throws Exception {
-        assertMemoryLeak(() -> BatchPlannerTestHooks.verifyLiveViewStagesCompileAndCleanup(engine, sqlExecutionContext));
+        assertMemoryLeak(() -> BatchPlannerWhiteBoxVerifiers.verifyLiveViewStagesCompileAndCleanup(engine, sqlExecutionContext));
     }
 
     @Test
@@ -285,7 +284,7 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
 
     @Test
     public void testPhysicalNodeImmutabilityAndOnBuildCleanup() throws Exception {
-        assertMemoryLeak(() -> BatchPlannerTestHooks.verifyPhysicalNodeImmutabilityAndOnBuildCleanup(engine, sqlExecutionContext));
+        assertMemoryLeak(() -> BatchPlannerWhiteBoxVerifiers.verifyPhysicalNodeImmutabilityAndOnBuildCleanup(engine, sqlExecutionContext));
     }
 
     @Test
@@ -339,7 +338,7 @@ public class BatchM2AuditFixesTest extends AbstractCairoTest {
 
     @Test
     public void testUpdateOutputOpenQueryPendingAndFailure() throws Exception {
-        assertMemoryLeak(() -> BatchPlannerTestHooks.verifyUpdateOutputOpenSuspendAndFailure(sqlExecutionContext));
+        assertMemoryLeak(() -> BatchPlannerWhiteBoxVerifiers.verifyUpdateOutputOpenSuspendAndFailure(sqlExecutionContext));
     }
 
     private void assertThrowsCastError(String sql) {

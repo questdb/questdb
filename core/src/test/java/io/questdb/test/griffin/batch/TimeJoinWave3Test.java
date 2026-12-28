@@ -52,9 +52,10 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.join.JoinTestHooks;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
@@ -252,14 +253,14 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 try {
                     markPartitionHasDelta(engine, "l_dp");
                     markPartitionHasDelta(engine, "r_dp");
-                    final ExchangeEvidence aggEv = new ExchangeEvidence();
+                    final PlanAnalysis aggEv = PlanAnalysis.forMetrics();
                     TestUtils.assertEquals(expectedAgg, printSqlWithEvidence(engine, compiler, context, deltaSql, QueryEngine.BATCH, aggEv));
-                    Assert.assertTrue("expected multi-range parallel SPLICE on Delta Parquet, morsels=" + aggEv.getMorsels(),
-                            aggEv.getMorsels() > 1);
-                    final ExchangeEvidence ordEv = new ExchangeEvidence();
+                    Assert.assertTrue("expected multi-range parallel SPLICE on Delta Parquet, morsels=" + aggEv.getMetric(PlanAnalysis.Metric.MORSELS),
+                            aggEv.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
+                    final PlanAnalysis ordEv = PlanAnalysis.forMetrics();
                     TestUtils.assertEquals(expectedOrd, printSqlWithEvidence(engine, compiler, context, deltaOrderedSql, QueryEngine.BATCH, ordEv));
-                    Assert.assertTrue("expected multi-range ordered SPLICE on Delta Parquet, morsels=" + ordEv.getMorsels(),
-                            ordEv.getMorsels() > 1);
+                    Assert.assertTrue("expected multi-range ordered SPLICE on Delta Parquet, morsels=" + ordEv.getMetric(PlanAnalysis.Metric.MORSELS),
+                            ordEv.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                     TestUtils.assertEquals(expectedSmall, printSql(engine, compiler, context, deltaSmallLimitSql, QueryEngine.BATCH));
                 } finally {
                     isParquetDeltaActive = false;
@@ -490,9 +491,9 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 // Tight 32 MiB limit: limitedRows < maxParquetFrameRows (100_000) -> M1 falls back to single range (morsels == 1).
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32L << 20);
                 try {
-                    final ExchangeEvidence tightEv = new ExchangeEvidence();
+                    final PlanAnalysis tightEv = PlanAnalysis.forMetrics();
                     TestUtils.assertEquals(expected, printSqlWithEvidence(engine, compiler, context, sql, QueryEngine.BATCH, tightEv));
-                    Assert.assertEquals("expected M1 single-range fallback under 32 MiB limit", 1, tightEv.getMorsels());
+                    Assert.assertEquals("expected M1 single-range fallback under 32 MiB limit", 1, tightEv.getMetric(PlanAnalysis.Metric.MORSELS));
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 }
@@ -500,10 +501,10 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                 // Generous 1 GiB limit: limitedRows >= 100_000 -> parallel multi-range (morsels > 1).
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1L << 30);
                 try {
-                    final ExchangeEvidence wideEv = new ExchangeEvidence();
+                    final PlanAnalysis wideEv = PlanAnalysis.forMetrics();
                     TestUtils.assertEquals(expected, printSqlWithEvidence(engine, compiler, context, sql, QueryEngine.BATCH, wideEv));
-                    Assert.assertTrue("expected parallel ranges under 1 GiB limit, morsels=" + wideEv.getMorsels(),
-                            wideEv.getMorsels() > 1);
+                    Assert.assertTrue("expected parallel ranges under 1 GiB limit, morsels=" + wideEv.getMetric(PlanAnalysis.Metric.MORSELS),
+                            wideEv.getMetric(PlanAnalysis.Metric.MORSELS) > 1);
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 }
@@ -698,16 +699,15 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
                         ((SqlExecutionContextImpl) context).with(prevBreaker);
                     }
                     // Factory must still succeed cleanly with multi-range execution after cancellation.
-                    try (RecordCursor cursor = factory.getCursor(context)) {
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                         long rows = 0;
                         while (cursor.hasNext()) {
                             rows++;
                         }
                         Assert.assertEquals(64_000L, rows);
-                        final ExchangeEvidence ev = new ExchangeEvidence();
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(ev);
-                        Assert.assertTrue("expected multi-range SPLICE after cancel, morsels=" + ev.getMorsels(),
-                                ev.getMorsels() > 1);
+                        final long morsels = metrics.get(PlanAnalysis.Metric.MORSELS);
+                        Assert.assertTrue("expected multi-range SPLICE after cancel, morsels=" + morsels,
+                                morsels > 1);
                     }
                 } finally {
                     context.setQueryEngine(previousEngine);
@@ -823,62 +823,62 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
     @Test
     public void testSpliceInputPlanWidthAndRangeRows() {
         // planWidth across worker counts 1, 8, 9, 16, 32, 64, 128
-        Assert.assertEquals(2, BatchTestHooks.planSpliceWidth(1, true));
-        Assert.assertEquals(16, BatchTestHooks.planSpliceWidth(8, true));
-        Assert.assertEquals(16, BatchTestHooks.planSpliceWidth(9, true));
-        Assert.assertEquals(16, BatchTestHooks.planSpliceWidth(16, true));
-        Assert.assertEquals(32, BatchTestHooks.planSpliceWidth(32, true));
-        Assert.assertEquals(32, BatchTestHooks.planSpliceWidth(64, true));
-        Assert.assertEquals(32, BatchTestHooks.planSpliceWidth(128, true));
+        Assert.assertEquals(2, JoinTestHooks.planSpliceWidth(1, true));
+        Assert.assertEquals(16, JoinTestHooks.planSpliceWidth(8, true));
+        Assert.assertEquals(16, JoinTestHooks.planSpliceWidth(9, true));
+        Assert.assertEquals(16, JoinTestHooks.planSpliceWidth(16, true));
+        Assert.assertEquals(32, JoinTestHooks.planSpliceWidth(32, true));
+        Assert.assertEquals(32, JoinTestHooks.planSpliceWidth(64, true));
+        Assert.assertEquals(32, JoinTestHooks.planSpliceWidth(128, true));
 
-        Assert.assertEquals(2, BatchTestHooks.planSpliceWidth(1, false));
-        Assert.assertEquals(16, BatchTestHooks.planSpliceWidth(8, false));
-        Assert.assertEquals(18, BatchTestHooks.planSpliceWidth(9, false));
-        Assert.assertEquals(32, BatchTestHooks.planSpliceWidth(16, false));
-        Assert.assertEquals(64, BatchTestHooks.planSpliceWidth(32, false));
-        Assert.assertEquals(64, BatchTestHooks.planSpliceWidth(64, false));
-        Assert.assertEquals(64, BatchTestHooks.planSpliceWidth(128, false));
+        Assert.assertEquals(2, JoinTestHooks.planSpliceWidth(1, false));
+        Assert.assertEquals(16, JoinTestHooks.planSpliceWidth(8, false));
+        Assert.assertEquals(18, JoinTestHooks.planSpliceWidth(9, false));
+        Assert.assertEquals(32, JoinTestHooks.planSpliceWidth(16, false));
+        Assert.assertEquals(64, JoinTestHooks.planSpliceWidth(32, false));
+        Assert.assertEquals(64, JoinTestHooks.planSpliceWidth(64, false));
+        Assert.assertEquals(64, JoinTestHooks.planSpliceWidth(128, false));
 
         // rowCount = 0 returns positive floor without throwing
-        final long zeroRows = BatchTestHooks.planSpliceRangeRows(
+        final long zeroRows = JoinTestHooks.planSpliceRangeRows(
                 0, 100_000, 8, 32, 0, 0, true, false, false, 0, false
         );
         Assert.assertTrue(zeroRows > 0);
 
         // hasCopiedTexts under memory limit forces single range (0)
-        Assert.assertEquals(0, BatchTestHooks.planSpliceRangeRows(
+        Assert.assertEquals(0, JoinTestHooks.planSpliceRangeRows(
                 1_000_000, 100_000, 8, 64, 0, 0, false, false, true, 64L << 20, true
         ));
 
         // Very tight memory limit (< MIN_LIMITED_RANGE_ROWS) forces single range (0)
-        Assert.assertEquals(0, BatchTestHooks.planSpliceRangeRows(
+        Assert.assertEquals(0, JoinTestHooks.planSpliceRangeRows(
                 1_000_000, 100_000, 8, 64, 0, 0, false, false, true, 1L << 20, false
         ));
 
         // M1: limitedRows >= MIN_LIMITED_RANGE_ROWS (8,192) but < maxParquetFrameRows (100_000) -> single range (0)
-        Assert.assertEquals(0, BatchTestHooks.planSpliceRangeRows(
+        Assert.assertEquals(0, JoinTestHooks.planSpliceRangeRows(
                 1_000_000, 100_000, 8, 40, 100_000, 100_000, false, false, true, 32L << 20, false
         ));
         // Native (maxParquetFrameRows = 0) with the same limit stays parallel (>= 8,192)
-        Assert.assertTrue(BatchTestHooks.planSpliceRangeRows(
+        Assert.assertTrue(JoinTestHooks.planSpliceRangeRows(
                 1_000_000, 100_000, 8, 40, 0, 0, false, false, true, 32L << 20, false
         ) >= 8_192);
         // Parquet with generous limit (limitedRows >= maxParquetFrameRows) stays parallel
-        Assert.assertTrue(BatchTestHooks.planSpliceRangeRows(
+        Assert.assertTrue(JoinTestHooks.planSpliceRangeRows(
                 10_000_000, 100_000, 8, 40, 50_000, 50_000, false, false, true, 512L << 20, false
         ) >= 50_000);
 
         // Parquet RG alignment snaps range rows up to parquetRowGroupRows when within [MIN_RANGE_ROWS, ceiling]
-        final long aligned = BatchTestHooks.planSpliceRangeRows(
+        final long aligned = JoinTestHooks.planSpliceRangeRows(
                 1_000_000, 100_000, 8, 32, 80_000, 80_000, false, false, false, 0, false
         );
         Assert.assertEquals(80_000, aligned);
 
         // Ordered unlimited caps live bytes (256 MiB) for wide rows when !isFixed; isFixed ignores orderedCap
-        final long orderedWide = BatchTestHooks.planSpliceRangeRows(
+        final long orderedWide = JoinTestHooks.planSpliceRangeRows(
                 50_000_000, 100_000, 32, 2_048, 0, 0, true, false, false, 0, false
         );
-        final long fixedWide = BatchTestHooks.planSpliceRangeRows(
+        final long fixedWide = JoinTestHooks.planSpliceRangeRows(
                 50_000_000, 100_000, 32, 2_048, 0, 0, true, true, false, 0, false
         );
         Assert.assertTrue("expected orderedWide (" + orderedWide + ") < fixedWide (" + fixedWide + ")", orderedWide < fixedWide);
@@ -928,16 +928,88 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
     }
 
     /**
-     * Test #11 (M5 + DriverSegment): Verifies ExecutionMemory Phase 3 renews non-operators before
-     * operators, and that a synchronous failure in DriverSegment.openDrivers on driver i releases
-     * driver i cleanly without leaking FrameTable holds or memory.
+     * Test #11 (M5 + DriverSegment): Verifies ExecutionMemory.end() keeps and renews all objects at or
+     * below MAX_IDLE_BYTES and destroys all above budget, and that a synchronous failure in
+     * DriverSegment.openDrivers on driver i releases driver i cleanly without leaking FrameTable holds
+     * or memory.
      */
     @Test
     public void testExecutionMemoryPhase3OrderAndDriverSegmentOpenFailure() throws Exception {
-        // Part A (M5): ExecutionMemory.end() Phase 3 non-operator-before-operator ordering.
+        // Part A: ExecutionMemory.end() keeps and renews all objects at/below MAX_IDLE_BYTES, and destroys all above.
         assertMemoryLeak(() -> {
-            final String err = BatchTestHooks.verifyExecutionMemoryPhase3Order();
-            Assert.assertNull(err, err);
+            final int[] sequence = new int[4];
+            final int[] renewCount = new int[1];
+            final int[] destroyCount = new int[1];
+            final ExecutionMemory memory = new ExecutionMemory(null);
+            long extra = 0;
+            try {
+                memory.setNext();
+                memory.begin(null);
+                final long smallBlock = 4096;
+                final long[] addr1 = new long[]{memory.calloc(smallBlock)};
+                final long[] addr2 = new long[]{memory.calloc(smallBlock)};
+                final ExecutionMemory.Kept first = new ExecutionMemory.Kept() {
+                    @Override
+                    public void destroy() {
+                        destroyCount[0]++;
+                        if (addr1[0] != 0) {
+                            addr1[0] = memory.free(addr1[0], smallBlock);
+                            memory.remove(this);
+                        }
+                    }
+
+                    @Override
+                    public void renew() {
+                        sequence[renewCount[0]++] = 1;
+                    }
+                };
+                final ExecutionMemory.Kept second = new ExecutionMemory.Kept() {
+                    @Override
+                    public void destroy() {
+                        destroyCount[0]++;
+                        if (addr2[0] != 0) {
+                            addr2[0] = memory.free(addr2[0], smallBlock);
+                            memory.remove(this);
+                        }
+                    }
+
+                    @Override
+                    public int getMemoryTag() {
+                        return MemoryTag.NATIVE_JOIN_MAP;
+                    }
+
+                    @Override
+                    public void renew() {
+                        sequence[renewCount[0]++] = 2;
+                    }
+                };
+                memory.add(first);
+                memory.add(second);
+                Assert.assertNull(memory.end(false, null));
+                Assert.assertEquals(2, renewCount[0]);
+                Assert.assertEquals(2, sequence[0]);
+                Assert.assertEquals(1, sequence[1]);
+                Assert.assertEquals(0, destroyCount[0]);
+
+                // Exceeding MAX_IDLE_BYTES renews once, sees excess remains, and destroys all kept objects cleanly.
+                memory.begin(null);
+                extra = memory.calloc(ExecutionMemory.MAX_IDLE_BYTES);
+                Assert.assertNull(memory.end(false, null));
+                Assert.assertEquals(4, renewCount[0]);
+                Assert.assertEquals(2, destroyCount[0]);
+                Assert.assertEquals(0L, addr1[0] | addr2[0]);
+
+                memory.begin(null);
+                extra = memory.free(extra, ExecutionMemory.MAX_IDLE_BYTES);
+                Assert.assertNull(memory.end(false, null));
+            } finally {
+                if (extra != 0) {
+                    memory.begin(null);
+                    memory.free(extra, ExecutionMemory.MAX_IDLE_BYTES);
+                    memory.end(true, null);
+                }
+                memory.close();
+            }
         });
 
         // Part B: Synchronous failure during DriverSegment.openDrivers on driver 1 releases driver 1 cleanly.
@@ -1122,11 +1194,12 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try {
-            final ExchangeEvidence evidence = new ExchangeEvidence();
+            final PlanAnalysis evidence = PlanAnalysis.forMetrics();
             TestUtils.assertEquals(expected, printFactory(batchFactory, context, evidence));
             if (expectParallel) {
+                final long morsels = evidence.getMetric(PlanAnalysis.Metric.MORSELS);
                 Assert.assertTrue("expected multi-range execution (morsels > 1) for: " + sql
-                        + ", got morsels=" + evidence.getMorsels(), evidence.getMorsels() > 1);
+                        + ", got morsels=" + morsels, morsels > 1);
             }
         } finally {
             context.setQueryEngine(previousEngine);
@@ -1151,11 +1224,12 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
             String sql
     ) throws SqlException {
         final String expected = printSql(engine, compiler, context, sql, QueryEngine.LEGACY);
-        final ExchangeEvidence evidence = new ExchangeEvidence();
+        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
         final String actual = printSqlWithEvidence(engine, compiler, context, sql, QueryEngine.BATCH, evidence);
         TestUtils.assertEquals(sql, expected, actual);
+        final long morsels = evidence.getMetric(PlanAnalysis.Metric.MORSELS);
         Assert.assertTrue("expected multi-range parallel execution (morsels > 1) for: " + sql
-                + ", got morsels=" + evidence.getMorsels(), evidence.getMorsels() > 1);
+                + ", got morsels=" + morsels, morsels > 1);
     }
 
     private static void drainFactory(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
@@ -1470,14 +1544,14 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
     private static String printFactory(
             RecordCursorFactory factory,
             SqlExecutionContext context,
-            ExchangeEvidence evidence
+            PlanAnalysis evidence
     ) throws SqlException {
         final StringSink sink = new StringSink();
-        try (RecordCursor cursor = factory.getCursor(context)) {
+        try (
+                BatchMetrics ignored = evidence != null ? BatchMetrics.open(evidence) : null;
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
             println(factory.getMetadata(), cursor, sink);
-            if (evidence != null && factory.getBaseFactory() instanceof BatchRecordCursorFactory batch) {
-                batch.readExchangeEvidence(evidence);
-            }
         }
         return sink.toString();
     }
@@ -1498,7 +1572,7 @@ public class TimeJoinWave3Test extends AbstractCairoTest {
             SqlExecutionContext context,
             String sql,
             QueryEngine mode,
-            ExchangeEvidence evidence
+            PlanAnalysis evidence
     ) throws SqlException {
         final QueryEngine prev = context.getQueryEngine();
         context.setQueryEngine(mode);

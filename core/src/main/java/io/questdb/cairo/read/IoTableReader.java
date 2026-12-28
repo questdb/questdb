@@ -195,10 +195,6 @@ public final class IoTableReader implements QuietCloseable {
         return reader.getMetadata().getColumnType(columnIndexes.getQuick(columnIndex));
     }
 
-    public FilesFacade getFilesFacade() {
-        return ff;
-    }
-
     /**
      * The largest gap between two ranges of a column file that one read of selected rows spans, see {@link ExtentPlan}.
      */
@@ -300,16 +296,6 @@ public final class IoTableReader implements QuietCloseable {
      */
     public void setBindLock(Object bindLock) {
         this.bindLock = bindLock;
-    }
-
-    /**
-     * Replaces the queue that future partition opens and interval searches submit tasks to before any search is active.
-     */
-    public void setQueue(@Nullable FileReadQueue queue) {
-        assert search == null || !search.isPending() : "queue changed while search is active";
-        synchronized (bindLock) {
-            this.queue = queue;
-        }
     }
 
     /**

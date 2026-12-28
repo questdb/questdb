@@ -67,16 +67,16 @@ final class GuardedInput extends EitherInput {
     }
 
     @Override
+    public SegmentInput chosen() {
+        return isFilterApplied ? first : second;
+    }
+
+    @Override
     public void close() {
         Throwable failure = releaseGuard(null);
         failure = Misc.freeBestEffort(failure, guard);
         failure = Misc.freeBestEffort(failure, first);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, second));
-    }
-
-    @Override
-    public void finishRead() {
-        chosen().get().finishRead();
     }
 
     @Override
@@ -94,11 +94,6 @@ final class GuardedInput extends EitherInput {
         return isChosenOpen ? chosen().releasePreparations(failure) : failure;
     }
 
-    @Override
-    public Rows chosen() {
-        return isFilterApplied ? first : second;
-    }
-
     private void evaluateGuard(BatchOpen open) throws SqlException {
         isGuardOpen = true;
         try {
@@ -114,7 +109,7 @@ final class GuardedInput extends EitherInput {
 
     private void openChosen(BatchOpen open) throws SqlException {
         isChosenOpen = true;
-        chosen().get().beginOpen(open);
+        chosen().beginOpen(open);
     }
 
     private @Nullable Throwable releaseGuard(@Nullable Throwable failure) {

@@ -29,7 +29,6 @@ import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferPool;
 import io.questdb.griffin.batch.DriverSource;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptDriver;
 import io.questdb.griffin.batch.SegmentInput;
@@ -356,14 +355,6 @@ final class ParallelMergeInput implements SegmentInput {
                     NativeSlices.beginRangeDesc(address, from, to, hasNulls);
                 }
                 branchRows.getQuick(b).getPipeline().resetStages();
-            }
-        }
-
-        @Override
-        public void readEvidence(ExchangeEvidence sink) {
-            pool.readEvidence(sink);
-            for (int b = 0, n = branchRows.size(); b < n; b++) {
-                branchRows.getQuick(b).getPipeline().readEvidence(sink);
             }
         }
 

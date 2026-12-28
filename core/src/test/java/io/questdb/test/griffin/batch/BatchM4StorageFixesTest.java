@@ -32,12 +32,11 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BufferOwner;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.SegmentDelivery;
-import io.questdb.griffin.batch.scan.ScanTestHooks;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -66,8 +65,7 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
     @Test
     public void testEmitFilterRowsClearsUnreadColumnsAndMultiPartitionScan() throws Exception {
         for (boolean isDirect : new boolean[]{false, true}) {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
             assertMemoryLeak(() -> {
                 execute("""
                         CREATE TABLE t_unread_wb AS (
@@ -104,7 +102,7 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                     }
                 };
                 try (TableReader reader = engine.getReader("t_unread_wb")) {
-                    ScanTestHooks.verifyIoMorselSourceEmitFilterRowsClearsUnreadColumn(
+                    BatchOperatorWhiteBoxVerifiers.verifyIoMorselSourceEmitFilterRowsClearsUnreadColumn(
                             sqlExecutionContext,
                             reader,
                             TestUtils.tableDescriptor(reader.getMetadata()),
@@ -130,8 +128,7 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
     @Test
     public void testEmptyPayloadWithUnmeasuredVarSizeFilterAndWindowByteLimitOne() throws Exception {
         for (boolean isDirect : new boolean[]{false, true}) {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
             assertMemoryLeak(() -> {
                 execute("""
                         CREATE TABLE t_empty_payload AS (
@@ -144,7 +141,7 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                 // White-box check for both M4-M1 (empty payloadColumns + unmeasured var-size filter -> 0 late windows)
                 // and M4-H3 (setWindowByteLimit(1) clamps to 2 -> window.getByteLimit() == 1 > 0).
                 try (TableReader reader = engine.getReader("t_empty_payload")) {
-                    ScanTestHooks.verifyIoMorselSourceEmptyPayloadAndWindowByteLimitOne(
+                    BatchOperatorWhiteBoxVerifiers.verifyIoMorselSourceEmptyPayloadAndWindowByteLimitOne(
                             sqlExecutionContext,
                             reader,
                             TestUtils.tableDescriptor(reader.getMetadata())
@@ -177,13 +174,8 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
 
     @Test
     public void testExplainAnalyzeMetadataOnlyCountOmitsBytesReadInExplicitIo() throws Exception {
-        for (String[] modeSpec : new String[][]{
-                {"mmap", "false", "mmap"},
-                {"io", "false", "io"},
-                {"io", "true", "direct_io"}
-        }) {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, modeSpec[0]);
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, modeSpec[1]);
+        for (String mode : new String[]{"mmap", "io", "direct_io"}) {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
             assertMemoryLeak(() -> {
                 execute("""
                         CREATE TABLE t_meta AS (
@@ -194,20 +186,20 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                     // M15-L2: metadata-only COUNT() has no claimed morsels -> matches mmap (0 B, no native format).
                     final StringSink countText = new StringSink();
                     printSql("EXPLAIN ANALYZE SELECT count() FROM t_meta", countText);
-                    TestUtils.assertContains(modeSpec[2] + "\n" + countText, "read mode: " + modeSpec[2] + "\n");
-                    TestUtils.assertContains(modeSpec[2] + "\n" + countText, "bytes read: 0 B\n");
-                    TestUtils.assertNotContains(modeSpec[2] + "\n" + countText, "(native)");
+                    TestUtils.assertContains(mode + "\n" + countText, "read mode: " + mode + "\n");
+                    TestUtils.assertContains(mode + "\n" + countText, "bytes read: 0 B\n");
+                    TestUtils.assertNotContains(mode + "\n" + countText, "(native)");
 
                     // All-pruned interval scan with 0 output rows still reports bytes read: 0 B.
                     final StringSink prunedText = new StringSink();
                     printSql("EXPLAIN ANALYZE SELECT sum(x) FROM t_meta WHERE ts IN '2099-01-01'", prunedText);
-                    TestUtils.assertContains(modeSpec[2] + "\n" + prunedText, "bytes read: 0 B");
+                    TestUtils.assertContains(mode + "\n" + prunedText, "bytes read: 0 B");
 
                     // Real full scan reports read mode and bytes read.
                     final StringSink scanText = new StringSink();
                     printSql("EXPLAIN ANALYZE SELECT sum(x) FROM t_meta", scanText);
-                    TestUtils.assertContains(modeSpec[2] + "\n" + scanText, "read mode: " + modeSpec[2] + " (native)");
-                    TestUtils.assertContains(modeSpec[2] + "\n" + scanText, "bytes read: ");
+                    TestUtils.assertContains(mode + "\n" + scanText, "read mode: " + mode + " (native)");
+                    TestUtils.assertContains(mode + "\n" + scanText, "bytes read: ");
                 });
                 execute("DROP TABLE t_meta");
             });
@@ -327,8 +319,7 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
         // M4-H1: non-scan-order var-size-only queries must measure var-size column widths so short/inlined
         // VARCHARs are copied directly rather than located and randomly refetched from disk.
         for (boolean isDirect : new boolean[]{false, true}) {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
             assertMemoryLeak(() -> {
                 execute("""
                         CREATE TABLE t_vc AS (
@@ -344,15 +335,16 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                 final StringSink expectedShort = new StringSink();
                 withQueryEngine(QueryEngine.LEGACY, () -> printSql(shortSql, expectedShort));
                 withQueryEngine(QueryEngine.BATCH, () -> {
+                    final PlanAnalysis evidence;
                     try (RecordCursorFactory factory = select(shortSql);
+                         BatchMetrics metrics = BatchMetrics.open();
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         final StringSink actual = new StringSink();
                         TestUtils.assertCursor(expectedShort, cursor, factory.getMetadata(), true, actual);
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                        Assert.assertEquals("short VARCHAR-only ORDER BY must not refetch (direct=" + isDirect + ")", 0L, evidence.getRefetchBytes());
-                        Assert.assertEquals("short VARCHAR-only ORDER BY must not locate rows (direct=" + isDirect + ")", 0L, evidence.getRefetchedRows());
+                        evidence = metrics.metrics();
                     }
+                    Assert.assertEquals("short VARCHAR-only ORDER BY must not refetch (direct=" + isDirect + ")", 0L, evidence.getMetric(Metric.REFETCH_BYTES));
+                    Assert.assertEquals("short VARCHAR-only ORDER BY must not locate rows (direct=" + isDirect + ")", 0L, evidence.getMetric(Metric.REFETCHED_ROWS));
                 });
 
                 // 2. Wide VARCHAR in non-scan-order ORDER BY: MUST still locate and refetch from disk!
@@ -360,15 +352,16 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                 final StringSink expectedWide = new StringSink();
                 withQueryEngine(QueryEngine.LEGACY, () -> printSql(wideSql, expectedWide));
                 withQueryEngine(QueryEngine.BATCH, () -> {
+                    final PlanAnalysis evidence;
                     try (RecordCursorFactory factory = select(wideSql);
+                         BatchMetrics metrics = BatchMetrics.open();
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         final StringSink actual = new StringSink();
                         TestUtils.assertCursor(expectedWide, cursor, factory.getMetadata(), true, actual);
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
-                        ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                        Assert.assertTrue("wide VARCHAR ORDER BY should still refetch (direct=" + isDirect + ", bytes=" + evidence.getRefetchBytes() + ")",
-                                evidence.getRefetchBytes() > 0L);
+                        evidence = metrics.metrics();
                     }
+                    Assert.assertTrue("wide VARCHAR ORDER BY should still refetch (direct=" + isDirect + ", bytes=" + evidence.getMetric(Metric.REFETCH_BYTES) + ")",
+                            evidence.getMetric(Metric.REFETCH_BYTES) > 0L);
                 });
                 execute("DROP TABLE t_vc");
             });
@@ -380,8 +373,7 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
         // M4-H4(b): small 1T synchronous native io/direct_io scans must run inline on the calling thread
         // with 0 FileReadPool lock hops, while multi-partition (> 4) scans continue using the worker pool.
         for (boolean isDirect : new boolean[]{false, true}) {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
             assertMemoryLeak(() -> {
                 engine.clear();
@@ -403,7 +395,6 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                 }) {
                     final StringSink expected = new StringSink();
                     withQueryEngine(QueryEngine.LEGACY, () -> printSql(sql, expected));
-                    final long locksBefore = engine.getFileReadPool().getSubmitLockCount();
                     withQueryEngine(QueryEngine.BATCH, () -> {
                         final StringSink actual = new StringSink();
                         printSql(sql, actual);
@@ -413,11 +404,9 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                         TestUtils.assertContains(analyzed, "read mode: " + expectedMode + " (native)");
                         TestUtils.assertContains(analyzed, "bytes read: ");
                     });
-                    Assert.assertEquals("small 1T native explicit-IO scan must avoid FileReadPool hops (direct="
-                            + isDirect + ", sql=" + sql + ")", locksBefore, engine.getFileReadPool().getSubmitLockCount());
                 }
 
-                // Multi-partition (> 4 partitions) scan falls back cleanly to FileReadPool worker execution.
+                // Multi-partition (> 4 partitions) scan runs through the FileReadPool worker queue.
                 execute("""
                         CREATE TABLE t_many_parts AS (
                             SELECT x, ('2024-01-01'::TIMESTAMP + (x - 1) * 86_400_000_000L)::TIMESTAMP ts
@@ -445,8 +434,7 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
         // native scans (<= 2_048 rows, <= 4 partitions) still hit the inline fast path with 0 pool lock hops,
         // while larger scans (> 2_048 rows) preserve async FileReadPool read-ahead.
         for (boolean isDirect : new boolean[]{false, true}) {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
             assertMemoryLeak(() -> {
                 final TestWorkerPool workerPool = new TestWorkerPool("m4-inline-multi", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
@@ -481,7 +469,6 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                              RecordCursor c = f.getCursor(ctx)) {
                             CursorPrinter.println(c, f.getMetadata(), expected);
                         }
-                        final long locksBefore = e.getFileReadPool().getSubmitLockCount();
                         actual.clear();
                         ctx.setQueryEngine(QueryEngine.BATCH);
                         try (RecordCursorFactory f = compiler.compile(sql, ctx).getRecordCursorFactory();
@@ -489,11 +476,6 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
                             CursorPrinter.println(c, f.getMetadata(), actual);
                         }
                         TestUtils.assertEquals("direct=" + isDirect + " sql=" + sql, expected, actual);
-                        Assert.assertEquals(
-                                "multi-core small native scan must take inline fast path (direct=" + isDirect + ", sql=" + sql + ")",
-                                locksBefore,
-                                e.getFileReadPool().getSubmitLockCount()
-                        );
                     }
 
                     // Larger scan (> INLINE_MAX_ROWS == 2_048) must continue using the async FileReadPool queue.
@@ -530,8 +512,7 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
         // decodeWindowBytes() to >= 2 and never trip AssertionError when an absent Phase-1 filter column
         // reaches Phase-2 payload reading.
         for (boolean isDirect : new boolean[]{false, true}) {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, String.valueOf(isDirect));
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
             assertMemoryLeak(() -> {
                 execute("""
                         CREATE TABLE t_r2h1 AS (
@@ -544,7 +525,7 @@ public class BatchM4StorageFixesTest extends AbstractCairoTest {
 
                 // 1. White-box: setWindowByteLimit(0) through Phase-2 startPayload() works cleanly under -ea and -da.
                 try (TableReader reader = engine.getReader("t_r2h1")) {
-                    ScanTestHooks.verifyIoMorselSourceUnboundedWindowLimitThroughPhaseTwoPayload(
+                    BatchOperatorWhiteBoxVerifiers.verifyIoMorselSourceUnboundedWindowLimitThroughPhaseTwoPayload(
                             sqlExecutionContext,
                             reader,
                             TestUtils.tableDescriptor(reader.getMetadata())

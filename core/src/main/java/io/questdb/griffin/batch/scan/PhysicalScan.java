@@ -110,25 +110,6 @@ public final class PhysicalScan extends PhysicalTableScan {
                    boolean hasParquetPartitions, boolean hasCatalogPartitions, boolean isExplicitCatalogReadSupported,
                    long partitionTableVersion, RecordMetadata metadata,
                    IntList columnIndexes, IntList columnSizeShifts, @Nullable Index index, @Nullable TableToken liveView, boolean isUpdate,
-                   @Nullable IntervalModelTemplate intervals, boolean isIntervalWaiting) throws SqlException {
-        this(readPaths, configuration, scan, table, partitionBy, hasParquetPartitions, hasCatalogPartitions, isExplicitCatalogReadSupported,
-                partitionTableVersion, metadata, columnIndexes, columnSizeShifts, index, liveView, isUpdate, intervals, isIntervalWaiting, false);
-    }
-
-    public PhysicalScan(ReadPathPolicy readPaths, CairoConfiguration configuration, ScanPlan scan, TableDescriptor table, int partitionBy,
-                   boolean hasParquetPartitions, boolean hasCatalogPartitions, boolean isExplicitCatalogReadSupported,
-                   long partitionTableVersion, RecordMetadata metadata,
-                   IntList columnIndexes, IntList columnSizeShifts, @Nullable Index index, @Nullable TableToken liveView, boolean isUpdate,
-                   @Nullable IntervalModelTemplate intervals, boolean isIntervalWaiting, boolean forceAscending) throws SqlException {
-        this(readPaths, configuration, scan, table, partitionBy, hasParquetPartitions, hasCatalogPartitions, isExplicitCatalogReadSupported,
-                partitionTableVersion, metadata, columnIndexes, columnSizeShifts, index, liveView, isUpdate, intervals, isIntervalWaiting,
-                forceAscending, null);
-    }
-
-    public PhysicalScan(ReadPathPolicy readPaths, CairoConfiguration configuration, ScanPlan scan, TableDescriptor table, int partitionBy,
-                   boolean hasParquetPartitions, boolean hasCatalogPartitions, boolean isExplicitCatalogReadSupported,
-                   long partitionTableVersion, RecordMetadata metadata,
-                   IntList columnIndexes, IntList columnSizeShifts, @Nullable Index index, @Nullable TableToken liveView, boolean isUpdate,
                    @Nullable IntervalModelTemplate intervals, boolean isIntervalWaiting, boolean forceAscending,
                    @Nullable RuntimeIntrinsicIntervalModel initialIntervals) throws SqlException {
         super(readPaths.ofTableScan(index != null, liveView != null || scan.getTableToken().isLiveView(), isUpdate, hasCatalogPartitions,

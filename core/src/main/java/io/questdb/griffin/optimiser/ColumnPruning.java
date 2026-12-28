@@ -305,9 +305,7 @@ final class ColumnPruning implements OptimiserPass {
                 output.retain(retainedColumnIndexes);
             }
             stepOutput.copyFrom(output);
-            stepOutput.setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, i + 1));
         }
-        output.setTimestampColumnId(ordered.getLast().getOutput().getTimestampColumnId());
     }
 
     private void deriveOutputsAbove(LogicalPlan bottom, LogicalPlan top) {
@@ -390,7 +388,6 @@ final class ColumnPruning implements OptimiserPass {
                 projection.getOutput().setColumnName(i - mark, context.joinedName(output, output.getColumnId(index)), null);
             }
         }
-        projection.getOutput().setTimestampColumnId(output.getTimestampColumnId());
         return projection;
     }
 
@@ -492,7 +489,6 @@ final class ColumnPruning implements OptimiserPass {
     }
 
     private void pruneColumns0(LogicalPlan plan) throws SqlException {
-        final int timestampId = plan.getOutput().getTimestampColumnId();
         switch (plan) {
             case ScanPlan scan -> {
                 pruneOutput(scan);
@@ -658,7 +654,6 @@ final class ColumnPruning implements OptimiserPass {
                 return;
             }
             case ProjectPlan project -> {
-                final int inputTimestampId = project.getChild().getOutput().getTimestampColumnId();
                 columnReads.retainOutputs(project);
                 if (!context.isBatch()) {
                     retainGroupingKeys(project);
@@ -674,22 +669,6 @@ final class ColumnPruning implements OptimiserPass {
                 }
                 alignScanColumns(project);
                 alignLatestByInput(project);
-                final OutputSchema input = project.getChild().getOutput();
-                if (!project.hasTimestampDeclaration() && project.getOutput().getTimestampIndex() < 0 && input.getTimestampIndex() >= 0
-                        && (timestampId >= 0 || inputTimestampId != input.getTimestampColumnId())) {
-                    // Pruning one timestamp alias can make another alias the designated
-                    // output. Refresh its consumers without undoing an explicit loss of
-                    // designation at an unchanged ORDER BY/projection boundary.
-                    for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-                        if (project.getExpressions().getQuick(i) instanceof ColumnExpression column
-                                && column.isDirectReference() && column.getColumnId() == input.getTimestampColumnId()) {
-                            if (project.getOutput().getTimestampIndex() < 0 || Chars.equalsIgnoreCase(
-                                    project.getOutput().getColumnName(i), input.getColumnName(input.getTimestampIndex()))) {
-                                project.getOutput().setTimestampIndex(i);
-                            }
-                        }
-                    }
-                }
                 return;
             }
             case FilterPlan _, LatestByPlan _ -> columnReads.collectInputReads(plan);
@@ -882,7 +861,6 @@ final class ColumnPruning implements OptimiserPass {
                 // column identities, without defining new expression occurrences.
                 projection.getOutput().addColumnFrom(inputSchema, index);
             }
-            projection.getOutput().setTimestampColumnId(inputSchema.getTimestampColumnId());
             plan.replaceInput(i, projection);
         }
         plan.retainColumns(retainedColumnIndexes, remappedSymbolColumns);

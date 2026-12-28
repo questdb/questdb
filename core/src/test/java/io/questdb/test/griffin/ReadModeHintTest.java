@@ -73,7 +73,6 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
     @Test
     public void testCompilerPoolReuseZeroStaleState() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         assertMemoryLeak(() -> {
             createFactTables();
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
@@ -116,7 +115,6 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
         // Server defaults: LEGACY engine, mmap read mode, direct_io disabled
         setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "legacy");
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         runParallel((engine, compiler, context) -> {
             engine.execute("""
                     CREATE TABLE pfact AS (
@@ -180,7 +178,6 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
     @Test
     public void testDuplicatesConflictsUnmatchedAndInnerPlacement() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         assertMemoryLeak(() -> {
             createFactTables();
             final String joinSql = " f.id, d.name FROM fact f JOIN dim d ON f.k = d.k ORDER BY f.id, d.name";
@@ -395,7 +392,6 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
     public void testOrderPlanningHonorsReadModeHint() throws Exception {
         // Under mmap default, ORDER BY ts DESC, a uses backward scan; read_mode(io) disables it.
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ord (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO ord VALUES (1, '2024-01-01T00:00:01'), (2, '2024-01-01T00:00:01'), (3, '2024-01-02T00:00:01')");
@@ -412,7 +408,6 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
 
         // Under io default, ORDER BY ts DESC, a avoids backward scan; read_mode(mmap) enables it.
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ord2 (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO ord2 VALUES (1, '2024-01-01T00:00:01'), (2, '2024-01-01T00:00:01'), (3, '2024-01-02T00:00:01')");
@@ -431,7 +426,6 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
     @Test
     public void testPerTableTargetedAndQbNameScoping() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         runParallel((engine, compiler, context) -> {
             engine.execute("CREATE TABLE fact AS (SELECT x::INT id, (x % 7)::INT k, (x % 3)::INT g, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("CREATE TABLE dim (k INT, name VARCHAR)", context);
@@ -499,7 +493,6 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
     public void testPhysicalFallbackReasonsEmitClearNotes() throws Exception {
         // Server default mmap: read_mode(direct_io) explicitly requests direct I/O and hits every physical fallback reason cleanly
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         runParallel((engine, compiler, context) -> {
             engine.execute("""
                     CREATE TABLE t AS (
@@ -628,7 +621,6 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
     @Test
     public void testPivotSubqueryReadModeOutcomesPreserved() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE piv_data (ts TIMESTAMP, k SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO piv_data VALUES"
@@ -652,17 +644,16 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
 
     @Test
     public void testStatementLevelOverridesAllThreeServerDefaultsOnNativeAndParquet() throws Exception {
-        final String[][] serverDefaults = {
-                {"mmap", "false"},
-                {"io", "false"},
-                {"io", "true"}
+        final String[] serverDefaults = {
+                "mmap",
+                "io",
+                "direct_io"
         };
         for (int defIdx = 0; defIdx < serverDefaults.length; defIdx++) {
-            final String[] def = serverDefaults[defIdx];
+            final String def = serverDefaults[defIdx];
             final String natTbl = "nat_" + defIdx;
             final String pqTbl = "pq_" + defIdx;
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, def[0]);
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, def[1]);
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, def);
             runParallel((engine, compiler, context) -> {
                 engine.execute("CREATE TABLE " + natTbl + " AS ("
                         + " SELECT x, ('s_' || x)::VARCHAR s, timestamp_sequence('2024-01-01', 3_600_000_000L) ts"

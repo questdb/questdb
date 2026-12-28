@@ -220,8 +220,6 @@ public interface SegmentDelivery {
      */
     int publish(BatchLease lease);
 
-    void readEvidence(ExchangeEvidence sink);
-
     /**
      * Re-parks {@code driver} under the delivery's lock after it released its decode pages on eviction, if the
      * delivery still requires the driver to stay parked waiting for consumer backpressure.
@@ -369,10 +367,6 @@ public interface SegmentDelivery {
         @Override
         public int morselRowLimit() {
             return Integer.MAX_VALUE;
-        }
-
-        @Override
-        public void readEvidence(ExchangeEvidence sink) {
         }
 
         void clearTracker() {

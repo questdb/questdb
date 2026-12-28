@@ -26,7 +26,7 @@ package io.questdb.griffin.batch.scan;
 
 import io.questdb.griffin.batch.BatchDelivery;
 import io.questdb.griffin.batch.BatchRuntime;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.TableUtils;
@@ -142,11 +142,11 @@ public final class IndexScan implements QuietCloseable {
     private long frameMatches;
     private long frameRows;
     private boolean hasNullKey;
-    private long indexMatchCounts;
     private boolean isIndexRead;
     private int keyRank;
     // the first key of the next unit of a latest read over the claimed frame
     private int latestKeyLo;
+    private @Nullable PlanAnalysis metrics;
     // the symbols of the listed keys, where a consumer asked for them, see #trackListedKeys
     private @Nullable IntList listedKeys;
     // the rows of the Parquet partitions that have rows of the keys, once these are counted
@@ -541,7 +541,9 @@ public final class IndexScan implements QuietCloseable {
         if (posting != null) {
             frameMatches = 0;
             for (int i = keyLo(); i < keyHi(); i++) {
-                indexMatchCounts++;
+                if (metrics != null) {
+                    metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, 1);
+                }
                 final long matches = countMatches(posting, keys.get(i), frameLo, frameHi - 1);
                 if (matches < 0) {
                     frameMatches = -1;
@@ -551,7 +553,9 @@ public final class IndexScan implements QuietCloseable {
             }
         } else {
             // the index counts the rows of the partition alone
-            indexMatchCounts += keyHi() - keyLo();
+            if (metrics != null) {
+                metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, keyHi() - keyLo());
+            }
             final long matches = Math.min(partitionRows, BitmapSnapshot.countRows(snapshots, slot, keys, keyLo(), keyHi()));
             final long denom = Math.max(frameRows, partitionRows);
             frameMatches = matches > 0
@@ -559,10 +563,6 @@ public final class IndexScan implements QuietCloseable {
                     : 0;
         }
         return frameMatches > 0;
-    }
-
-    void readEvidence(ExchangeEvidence sink) {
-        sink.addIndexMatchCounts(indexMatchCounts);
     }
 
     /**
@@ -588,6 +588,7 @@ public final class IndexScan implements QuietCloseable {
         frozenPostingReaders.clear();
         isUsingHeapLatest = false;
         isListedKeyOrder = false;
+        metrics = null;
         heapKeyCount = 0;
         Misc.free(keyBits);
         Misc.free(foundSerials);
@@ -705,7 +706,7 @@ public final class IndexScan implements QuietCloseable {
         keys.setMemoryTracker(executionContext.getMemoryTracker());
         keys.clear();
         hasNullKey = false;
-        indexMatchCounts = 0;
+        metrics = PlanAnalysis.metricsOf(executionContext);
         keyRank = 0;
         parquetRows = 0;
         rowBound = -1;
@@ -949,7 +950,9 @@ public final class IndexScan implements QuietCloseable {
                 sampledRows += rowHi - rowLo;
                 for (int i = 0; i < keyCount; i++) {
                     final int key = keys.get(i);
-                    indexMatchCounts++;
+                    if (metrics != null) {
+                        metrics.addMetric(PlanAnalysis.Metric.INDEX_MATCH_COUNTS, 1);
+                    }
                     final long matches;
                     if (reader instanceof AbstractPostingIndexReader posting) {
                         matches = countMatches(posting, key, rowLo, rowHi - 1);

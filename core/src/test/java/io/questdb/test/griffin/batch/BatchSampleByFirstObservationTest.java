@@ -45,8 +45,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.LaunchResult;
@@ -93,20 +92,20 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
             // Empty table & 1-row table with forced multi-driver sharing
             engine.getBatchTestHooks().setSmallDataShared(true);
             try {
-                final ExchangeEvidence emptyEv = assertMatchesLegacyWithEvidence(
+                final PlanAnalysis emptyEv = assertMatchesLegacyWithEvidence(
                         compiler, context,
                         "SELECT ts, k, sum(v) FROM empty_t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k"
                 );
-                Assert.assertEquals("empty table should not peek", 0, emptyEv.getFirstObservationPeeks());
-                Assert.assertEquals("empty table should not wait", 0, emptyEv.getFirstObservationWaits());
+                Assert.assertEquals("empty table should not peek", 0, emptyEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals("empty table should not wait", 0, emptyEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
 
-                final ExchangeEvidence oneRowEv = assertMatchesLegacyWithEvidence(
+                final PlanAnalysis oneRowEv = assertMatchesLegacyWithEvidence(
                         compiler, context,
                         "SELECT ts, k, sum(v) FROM one_row SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k"
                 );
-                Assert.assertEquals("1-row table should open once", 1, oneRowEv.getFirstObservationOpens());
-                Assert.assertEquals("1-row table should seed via O(1) peek", 1, oneRowEv.getFirstObservationPeeks());
-                Assert.assertEquals("1-row table should incur zero waits", 0, oneRowEv.getFirstObservationWaits());
+                Assert.assertEquals("1-row table should open once", 1, oneRowEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("1-row table should seed via O(1) peek", 1, oneRowEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals("1-row table should incur zero waits", 0, oneRowEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
 
                 // All-NULL timestamps and leading NULL timestamps followed by valid timestamps
                 assertMatchesLegacy(
@@ -125,33 +124,33 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
             }
 
             // Computed/shifted timestamp and cast timestamp must NOT peek raw scan timestamp
-            final ExchangeEvidence shiftedEv = assertMatchesLegacyWithEvidence(
+            final PlanAnalysis shiftedEv = assertMatchesLegacyWithEvidence(
                     compiler, context,
                     "SELECT t, count(), sum(v) FROM (SELECT dateadd('u', 7, ts) t, v FROM t) TIMESTAMP(t) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY t"
             );
-            Assert.assertEquals("shifted timestamp must not peek scan origin", 0, shiftedEv.getFirstObservationPeeks());
+            Assert.assertEquals("shifted timestamp must not peek scan origin", 0, shiftedEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
 
-            final ExchangeEvidence castNsEv = assertMatchesLegacyWithEvidence(
+            final PlanAnalysis castNsEv = assertMatchesLegacyWithEvidence(
                     compiler, context,
                     "SELECT t, count(), sum(v) FROM (SELECT ts::TIMESTAMP_NS t, v FROM t) TIMESTAMP(t) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY t"
             );
-            Assert.assertEquals("cast TIMESTAMP_NS must not peek raw TIMESTAMP origin", 0, castNsEv.getFirstObservationPeeks());
+            Assert.assertEquals("cast TIMESTAMP_NS must not peek raw TIMESTAMP origin", 0, castNsEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
 
             // Pure pass-through projection subquery DOES peek scan origin
-            final ExchangeEvidence projectedEv = assertMatchesLegacyWithEvidence(
+            final PlanAnalysis projectedEv = assertMatchesLegacyWithEvidence(
                     compiler, context,
                     "SELECT t, k, sum(v) FROM (SELECT ts t, k, v FROM t) TIMESTAMP(t) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY t, k"
             );
-            Assert.assertEquals("pass-through projection should peek scan origin", 1, projectedEv.getFirstObservationPeeks());
-            Assert.assertEquals("pass-through projection should have zero waits", 0, projectedEv.getFirstObservationWaits());
+            Assert.assertEquals("pass-through projection should peek scan origin", 1, projectedEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+            Assert.assertEquals("pass-through projection should have zero waits", 0, projectedEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
 
             // LIMIT 1, LIMIT 10 (brief delivery / leading driver), and LIMIT -5
             for (String limit : new String[]{"LIMIT 1", "LIMIT 10", "LIMIT -5"}) {
-                final ExchangeEvidence limEv = assertMatchesLegacyWithEvidence(
+                final PlanAnalysis limEv = assertMatchesLegacyWithEvidence(
                         compiler, context,
                         "SELECT ts, k, sum(v) FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k " + limit
                 );
-                Assert.assertEquals("LIMIT " + limit + " should incur zero waits", 0, limEv.getFirstObservationWaits());
+                Assert.assertEquals("LIMIT " + limit + " should incur zero waits", 0, limEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
             }
 
             // Runtime gate disables scan peek and returns exact results for both true and false gates
@@ -164,10 +163,10 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                     binds.setInt(0, flag);
                     final String expected = rows(compiler, context, QueryEngine.LEGACY, gatedSql);
                     context.setQueryEngine(QueryEngine.BATCH);
-                    final ExchangeEvidence gateEv = new ExchangeEvidence();
+                    final PlanAnalysis gateEv = PlanAnalysis.forMetrics();
                     final String actual = rowsWithEvidence(factory, context, gateEv);
                     TestUtils.assertEquals("gate flag=" + flag, expected, actual);
-                    Assert.assertEquals("gated scan must not peek origin", 0, gateEv.getFirstObservationPeeks());
+                    Assert.assertEquals("gated scan must not peek origin", 0, gateEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
                 }
             }
 
@@ -187,25 +186,25 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
             );
 
             // UNION ALL of two SAMPLE BY ALIGN TO FIRST OBSERVATION branches: both branches seed via O(1) peek
-            final ExchangeEvidence unionEv = assertMatchesLegacyWithEvidence(
+            final PlanAnalysis unionEv = assertMatchesLegacyWithEvidence(
                     compiler, context,
                     "(SELECT ts, sum(v) s FROM t SAMPLE BY 2h ALIGN TO FIRST OBSERVATION) "
                             + "UNION ALL "
                             + "(SELECT ts, sum(v) s FROM t SAMPLE BY 3h ALIGN TO FIRST OBSERVATION) "
                             + "ORDER BY ts, s"
             );
-            Assert.assertEquals("UNION ALL of two SAMPLE BY branches should open twice", 2, unionEv.getFirstObservationOpens());
-            Assert.assertEquals("UNION ALL of two SAMPLE BY branches should peek twice", 2, unionEv.getFirstObservationPeeks());
-            Assert.assertEquals("UNION ALL of two SAMPLE BY branches should incur zero waits", 0, unionEv.getFirstObservationWaits());
+            Assert.assertEquals("UNION ALL of two SAMPLE BY branches should open twice", 2, unionEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+            Assert.assertEquals("UNION ALL of two SAMPLE BY branches should peek twice", 2, unionEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+            Assert.assertEquals("UNION ALL of two SAMPLE BY branches should incur zero waits", 0, unionEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
 
             // FILL(PREV), FILL(NULL), FILL(LINEAR) with ALIGN TO FIRST OBSERVATION
             for (String fill : new String[]{"FILL(PREV)", "FILL(NULL)", "FILL(LINEAR)"}) {
-                final ExchangeEvidence fillEv = assertMatchesLegacyWithEvidence(
+                final PlanAnalysis fillEv = assertMatchesLegacyWithEvidence(
                         compiler, context,
                         "SELECT ts, sum(v) s FROM t SAMPLE BY 1h " + fill + " ALIGN TO FIRST OBSERVATION"
                 );
-                Assert.assertEquals(fill + " should peek scan origin", 1, fillEv.getFirstObservationPeeks());
-                Assert.assertEquals(fill + " should have zero waits", 0, fillEv.getFirstObservationWaits());
+                Assert.assertEquals(fill + " should peek scan origin", 1, fillEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals(fill + " should have zero waits", 0, fillEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
             }
 
             // EXPLAIN: parallel(4) runs multi-worker Sample By; parallel(1) collapses to single-box zero-Gather plan
@@ -218,11 +217,11 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
             final String singlePlan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + singleSql);
             Assert.assertFalse("unexpected Gather in parallel(1) plan:\n" + singlePlan, singlePlan.contains("Gather"));
             final long launchesBefore = runtime.getLaunchCount(LaunchResult.LAUNCHED);
-            final ExchangeEvidence singleEv = assertMatchesLegacyWithEvidence(compiler, context, singleSql, singleSql.replace("/*+ parallel(1) */ ", ""));
+            final PlanAnalysis singleEv = assertMatchesLegacyWithEvidence(compiler, context, singleSql, singleSql.replace("/*+ parallel(1) */ ", ""));
             Assert.assertEquals("parallel(1) must launch 0 fibers", launchesBefore, runtime.getLaunchCount(LaunchResult.LAUNCHED));
-            Assert.assertEquals("parallel(1) must not open FirstObservation", 0, singleEv.getFirstObservationOpens());
-            Assert.assertEquals("parallel(1) must not peek FirstObservation", 0, singleEv.getFirstObservationPeeks());
-            Assert.assertEquals("parallel(1) must not wait FirstObservation", 0, singleEv.getFirstObservationWaits());
+            Assert.assertEquals("parallel(1) must not open FirstObservation", 0, singleEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+            Assert.assertEquals("parallel(1) must not peek FirstObservation", 0, singleEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+            Assert.assertEquals("parallel(1) must not wait FirstObservation", 0, singleEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
         });
 
         // Verify across sharedQueryWorkerCount = 0, 1, and 8
@@ -237,10 +236,10 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                             ) TIMESTAMP(ts) PARTITION BY DAY""");
                     final String sql = "SELECT ts, k, sum(v) FROM w0 SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k";
                     try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                        final ExchangeEvidence ev = assertMatchesLegacyWithEvidence(compiler, sqlExecutionContext, sql);
-                        Assert.assertEquals("workers=0 must not open FirstObservation", 0, ev.getFirstObservationOpens());
-                        Assert.assertEquals("workers=0 must not peek FirstObservation", 0, ev.getFirstObservationPeeks());
-                        Assert.assertEquals("workers=0 must not wait FirstObservation", 0, ev.getFirstObservationWaits());
+                        final PlanAnalysis ev = assertMatchesLegacyWithEvidence(compiler, sqlExecutionContext, sql);
+                        Assert.assertEquals("workers=0 must not open FirstObservation", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                        Assert.assertEquals("workers=0 must not peek FirstObservation", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                        Assert.assertEquals("workers=0 must not wait FirstObservation", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
                     }
                 });
             } else {
@@ -252,11 +251,11 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                                 FROM long_sequence(40_000)
                             ) TIMESTAMP(ts) PARTITION BY DAY""", context);
                     final String sql = "SELECT ts, k, sum(v) FROM wn SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k";
-                    final ExchangeEvidence ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
+                    final PlanAnalysis ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
                     // With 1+ shared query workers, execution runs workerCount+1 drivers (>= 2) in parallel.
-                    Assert.assertEquals("workers=" + workers + " should open FirstObservation once", 1, ev.getFirstObservationOpens());
-                    Assert.assertEquals("workers=" + workers + " should seed via O(1) peek", 1, ev.getFirstObservationPeeks());
-                    Assert.assertEquals("workers=" + workers + " should incur zero waits", 0, ev.getFirstObservationWaits());
+                    Assert.assertEquals("workers=" + workers + " should open FirstObservation once", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                    Assert.assertEquals("workers=" + workers + " should seed via O(1) peek", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                    Assert.assertEquals("workers=" + workers + " should incur zero waits", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
                 });
             }
         }
@@ -266,7 +265,6 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
     public void testMutationsDropDetachTruncateO3AddColumnAndCursorReuse() throws Exception {
         for (String readMode : new String[]{"mmap", "io"}) {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
             assertOnWorkers(4, (engine, compiler, context, runtime) -> {
                 // Multi-day table with non-zero minute offset so calendar != first observation
@@ -317,13 +315,13 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                         INSERT INTO mut
                         SELECT (x % 10)::INT, x, timestamp_sequence('2024-01-12T00:05:00.000000Z', 10_000_000), x * 3
                         FROM long_sequence(20_000)""", context);
-                final ExchangeEvidence addColEv = assertMatchesLegacyWithEvidence(
+                final PlanAnalysis addColEv = assertMatchesLegacyWithEvidence(
                         compiler, context,
                         "SELECT ts, k, sum(v), sum(extra) FROM mut SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k"
                 );
-                Assert.assertEquals(readMode + " ADD COLUMN opens", 1, addColEv.getFirstObservationOpens());
-                Assert.assertEquals(readMode + " ADD COLUMN peeks", 1, addColEv.getFirstObservationPeeks());
-                Assert.assertEquals(readMode + " ADD COLUMN waits", 0, addColEv.getFirstObservationWaits());
+                Assert.assertEquals(readMode + " ADD COLUMN opens", 1, addColEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals(readMode + " ADD COLUMN peeks", 1, addColEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals(readMode + " ADD COLUMN waits", 0, addColEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
             });
         }
     }
@@ -352,10 +350,10 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                     "SELECT ts, k, sum(v) FROM dst SAMPLE BY 1h FROM '2024-03-10T00:13:00.000000Z' TO '2024-03-15T00:00:00.000000Z' FILL(PREV) ORDER BY ts, k",
             };
             for (String sql : calendarQueries) {
-                final ExchangeEvidence ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
-                Assert.assertEquals("spurious FirstObservation open for: " + sql, 0, ev.getFirstObservationOpens());
-                Assert.assertEquals("spurious FirstObservation peek for: " + sql, 0, ev.getFirstObservationPeeks());
-                Assert.assertEquals("spurious FirstObservation wait for: " + sql, 0, ev.getFirstObservationWaits());
+                final PlanAnalysis ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
+                Assert.assertEquals("spurious FirstObservation open for: " + sql, 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("spurious FirstObservation peek for: " + sql, 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals("spurious FirstObservation wait for: " + sql, 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
             }
 
             // Runtime bind variable for TIME ZONE under ALIGN TO CALENDAR: offset is '00:00', so even NULL zone stays calendar-aligned
@@ -369,12 +367,12 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                     binds.setStr(0, zone);
                     final String expected = rows(compiler, context, QueryEngine.LEGACY, tzBindSql);
                     context.setQueryEngine(QueryEngine.BATCH);
-                    final ExchangeEvidence ev = new ExchangeEvidence();
+                    final PlanAnalysis ev = PlanAnalysis.forMetrics();
                     final String actual = rowsWithEvidence(factory, context, ev);
                     TestUtils.assertEquals("tz bind=" + zone, expected, actual);
-                    Assert.assertEquals("ALIGN TO CALENDAR TIME ZONE bind=" + zone + " must skip FirstObservation open", 0, ev.getFirstObservationOpens());
-                    Assert.assertEquals("ALIGN TO CALENDAR TIME ZONE bind=" + zone + " must skip FirstObservation peek", 0, ev.getFirstObservationPeeks());
-                    Assert.assertEquals("ALIGN TO CALENDAR TIME ZONE bind=" + zone + " must have 0 waits", 0, ev.getFirstObservationWaits());
+                    Assert.assertEquals("ALIGN TO CALENDAR TIME ZONE bind=" + zone + " must skip FirstObservation open", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                    Assert.assertEquals("ALIGN TO CALENDAR TIME ZONE bind=" + zone + " must skip FirstObservation peek", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                    Assert.assertEquals("ALIGN TO CALENDAR TIME ZONE bind=" + zone + " must have 0 waits", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
                 }
             }
         });
@@ -392,22 +390,22 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                         ) TIMESTAMP(ts) PARTITION BY MONTH""", context);
 
                 // Implicit first-observation alignment (no ALIGN TO clause) -> opens=1, peeks=1, waits=0
-                final ExchangeEvidence implicitFoEv = assertMatchesLegacyWithEvidence(
+                final PlanAnalysis implicitFoEv = assertMatchesLegacyWithEvidence(
                         compiler, context,
                         "SELECT ts, k, sum(v) FROM dst_fo SAMPLE BY 1h ORDER BY ts, k"
                 );
-                Assert.assertEquals("implicit first-obs opens", 1, implicitFoEv.getFirstObservationOpens());
-                Assert.assertEquals("implicit first-obs peeks", 1, implicitFoEv.getFirstObservationPeeks());
-                Assert.assertEquals("implicit first-obs waits", 0, implicitFoEv.getFirstObservationWaits());
+                Assert.assertEquals("implicit first-obs opens", 1, implicitFoEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("implicit first-obs peeks", 1, implicitFoEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals("implicit first-obs waits", 0, implicitFoEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
 
                 // Constant non-null FROM with offset == null -> compile-time FirstObservation elimination (opens=0)
-                final ExchangeEvidence constFromEv = assertMatchesLegacyWithEvidence(
+                final PlanAnalysis constFromEv = assertMatchesLegacyWithEvidence(
                         compiler, context,
                         "SELECT ts, k, sum(v) FROM dst_fo SAMPLE BY 1h FROM '2024-03-10T00:13:00.000000Z' ORDER BY ts, k"
                 );
-                Assert.assertEquals("constant FROM must skip FirstObservation open", 0, constFromEv.getFirstObservationOpens());
-                Assert.assertEquals("constant FROM must skip FirstObservation peek", 0, constFromEv.getFirstObservationPeeks());
-                Assert.assertEquals("constant FROM must skip FirstObservation wait", 0, constFromEv.getFirstObservationWaits());
+                Assert.assertEquals("constant FROM must skip FirstObservation open", 0, constFromEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("constant FROM must skip FirstObservation peek", 0, constFromEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals("constant FROM must skip FirstObservation wait", 0, constFromEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
 
                 // Runtime bind variable for FROM with offset == null: SampleByGrid treats any FROM bind as calendar-aligned (even NULL)
                 final BindVariableService binds = context.getBindVariableService();
@@ -424,23 +422,23 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                         binds.setTimestamp(0, fromTs);
                         final String expected = rows(compiler, context, QueryEngine.LEGACY, fromBindSql);
                         context.setQueryEngine(QueryEngine.BATCH);
-                        final ExchangeEvidence ev = new ExchangeEvidence();
+                        final PlanAnalysis ev = PlanAnalysis.forMetrics();
                         final String actual = rowsWithEvidence(factory, context, ev);
                         TestUtils.assertEquals("from bind=" + fromTs, expected, actual);
-                        Assert.assertEquals("FROM bind must skip FirstObservation open", 0, ev.getFirstObservationOpens());
-                        Assert.assertEquals("FROM bind must skip FirstObservation peek", 0, ev.getFirstObservationPeeks());
-                        Assert.assertEquals("FROM bind must skip FirstObservation wait", 0, ev.getFirstObservationWaits());
+                        Assert.assertEquals("FROM bind must skip FirstObservation open", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                        Assert.assertEquals("FROM bind must skip FirstObservation peek", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                        Assert.assertEquals("FROM bind must skip FirstObservation wait", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
                     }
                 }
 
                 // Constant CAST(NULL AS TIMESTAMP) for FROM with offset == null -> first observation aligned
                 // (SampleByBinder attaches a FROM range comparison filter, so FirstObservation opens via Tier 3)
-                final ExchangeEvidence nullFromEv = assertMatchesLegacyWithEvidence(
+                final PlanAnalysis nullFromEv = assertMatchesLegacyWithEvidence(
                         compiler, context,
                         "SELECT ts, k, sum(v) FROM dst_fo SAMPLE BY 1h FROM CAST(NULL AS TIMESTAMP) ORDER BY ts, k"
                 );
-                Assert.assertEquals("FROM CAST(NULL) should open FirstObservation", 1, nullFromEv.getFirstObservationOpens());
-                Assert.assertEquals("FROM CAST(NULL) should not peek filtered scan", 0, nullFromEv.getFirstObservationPeeks());
+                Assert.assertEquals("FROM CAST(NULL) should open FirstObservation", 1, nullFromEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("FROM CAST(NULL) should not peek filtered scan", 0, nullFromEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
             });
         } finally {
             setProperty(PropertyKey.CAIRO_SQL_SAMPLEBY_DEFAULT_ALIGNMENT_CALENDAR, "true");
@@ -449,17 +447,9 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
 
     @Test(timeout = 120_000)
     public void testTier1OriginPeekAcrossReadModesFormatsWalAndTimestampTypes() throws Exception {
-        final String[][] modes = {
-                {"mmap", "false"},
-                {"io", "false"},
-                {"io", "true"},
-        };
-        for (String[] mode : modes) {
-            final String readMode = mode[0];
-            final String directIo = mode[1];
-            final String tag = readMode + (Boolean.parseBoolean(directIo) ? "+direct" : "");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, directIo);
+        for (String mode : new String[]{"mmap", "io", "direct_io"}) {
+            final String tag = mode;
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4_096);
 
@@ -529,13 +519,13 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                 };
 
                 for (String sql : queries) {
-                    final ExchangeEvidence ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
-                    Assert.assertEquals(tag + " opens for " + sql, 1, ev.getFirstObservationOpens());
+                    final PlanAnalysis ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
+                    Assert.assertEquals(tag + " opens for " + sql, 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
                     // PARTITION BY NONE leaves _txn minTimestamp unset: mmap peeks row 0 via Tier 2, io avoids blocking open()
-                    final long expectedPeeks = sql.contains("t_unpart") && "io".equals(readMode) ? 0 : 1;
-                    Assert.assertEquals(tag + " peek for " + sql, expectedPeeks, ev.getFirstObservationPeeks());
+                    final long expectedPeeks = sql.contains("t_unpart") && !"mmap".equals(mode) ? 0 : 1;
+                    Assert.assertEquals(tag + " peek for " + sql, expectedPeeks, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
                     if (expectedPeeks == 1) {
-                        Assert.assertEquals(tag + " zero waits for " + sql, 0, ev.getFirstObservationWaits());
+                        Assert.assertEquals(tag + " zero waits for " + sql, 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
                     }
                 }
             });
@@ -547,7 +537,6 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
         // 1) mmap mode: Tier 2 peeks first frame for native mid-table intervals and Parquet rgLo == 0,
         //    falls back cleanly to Tier 3 for Parquet mid-row-group (rgLo > 0), and serves peekedFrame exactly once.
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4_096);
         assertOnWorkers(4, (engine, compiler, context, runtime) -> {
             // 5 days, 1 row every 10s => 8_640 rows/day, 43_200 rows total
@@ -582,11 +571,11 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
             }
 
             // Disjoint BETWEEN OR stays a residual filter -> safely skips scan peek (peeks == 0) while matching LEGACY
-            final ExchangeEvidence residualOrEv = assertMatchesLegacyWithEvidence(
+            final PlanAnalysis residualOrEv = assertMatchesLegacyWithEvidence(
                     compiler, context,
                     "SELECT ts, k, sum(v) FROM mid_nat WHERE (ts BETWEEN '2024-01-01T04:11:00Z' AND '2024-01-01T22:00:00Z') OR (ts BETWEEN '2024-01-03T01:00:00Z' AND '2024-01-05T00:00:00Z') SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k"
             );
-            Assert.assertEquals("residual OR filter must not peek scan origin", 0, residualOrEv.getFirstObservationPeeks());
+            Assert.assertEquals("residual OR filter must not peek scan origin", 0, residualOrEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
 
             // Intervals strictly before minTs or strictly after maxTs -> exact intervalSize() == 0 short-circuits
             // before FirstObservation.open() (0 opens, 0 peeks, 0 waits)
@@ -615,19 +604,18 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                 final String expected = rows(compiler, context, QueryEngine.LEGACY, pqMidRgSql);
                 for (int run = 0; run < 2; run++) {
                     context.setQueryEngine(QueryEngine.BATCH);
-                    final ExchangeEvidence ev = new ExchangeEvidence();
+                    final PlanAnalysis ev = PlanAnalysis.forMetrics();
                     final String actual = rowsWithEvidenceAndToTop(factory, context, ev);
                     TestUtils.assertEquals("Parquet mid-RG run=" + run, expected, actual);
-                    Assert.assertEquals("Parquet mid-RG opens", 1, ev.getFirstObservationOpens());
-                    Assert.assertEquals("Parquet mid-RG must not use Tier 2 peek", 0, ev.getFirstObservationPeeks());
+                    Assert.assertEquals("Parquet mid-RG opens", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                    Assert.assertEquals("Parquet mid-RG must not use Tier 2 peek", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
                 }
             }
         });
 
         // 2) io and direct_io modes: mid-table interval never blocks open() -> falls back to Tier 3 cleanly
-        for (String directIo : new String[]{"false", "true"}) {
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, directIo);
+        for (String mode : new String[]{"io", "direct_io"}) {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
             assertOnWorkers(4, (engine, compiler, context, runtime) -> {
                 engine.execute("""
@@ -637,9 +625,9 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                             FROM long_sequence(43_200)
                         ) TIMESTAMP(ts) PARTITION BY DAY""", context);
                 final String sql = "SELECT ts, k, sum(v) FROM mid_io WHERE ts >= '2024-01-02T03:25:00Z' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k";
-                final ExchangeEvidence ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
-                Assert.assertEquals("io mid-table interval opens (direct=" + directIo + ")", 1, ev.getFirstObservationOpens());
-                Assert.assertEquals("io mid-table interval must not block to peek (direct=" + directIo + ")", 0, ev.getFirstObservationPeeks());
+                final PlanAnalysis ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
+                Assert.assertEquals("io mid-table interval opens (mode=" + mode + ")", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("io mid-table interval must not block to peek (mode=" + mode + ")", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
             });
         }
     }
@@ -648,7 +636,6 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
     public void testTier3SelectiveFilterEmptyLeadingMorselsAndTightMemoryLimit() throws Exception {
         for (String readMode : new String[]{"mmap", "io"}) {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
             // Small page frames so K empty leading morsels span 1, 4, and 16+ morsels deterministically
             setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 4_096);
@@ -673,32 +660,32 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                             // Unkeyed streaming SAMPLE BY fits cleanly even under 256 KiB tight memory limit
                             final String unkeyedSql = "SELECT ts, sum(v) FROM sel WHERE v > " + threshold
                                     + " SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
-                            final ExchangeEvidence unkeyedEv = assertMatchesLegacyWithEvidence(compiler, context, unkeyedSql);
+                            final PlanAnalysis unkeyedEv = assertMatchesLegacyWithEvidence(compiler, context, unkeyedSql);
                             Assert.assertEquals(
                                     readMode + " unkeyed limit=" + limitBytes + " threshold=" + threshold + " must not peek residual scan",
                                     0,
-                                    unkeyedEv.getFirstObservationPeeks()
+                                    unkeyedEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS)
                             );
                             Assert.assertEquals(
                                     readMode + " unkeyed limit=" + limitBytes + " threshold=" + threshold + " opens",
                                     1,
-                                    unkeyedEv.getFirstObservationOpens()
+                                    unkeyedEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS)
                             );
 
                             // Keyed SAMPLE BY + ORDER BY tested under unlimited and 1 MiB limits
                             if (limitBytes != 256 * 1024) {
                                 final String keyedSql = "SELECT ts, k, sum(v) FROM sel WHERE v > " + threshold
                                         + " SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k";
-                                final ExchangeEvidence keyedEv = assertMatchesLegacyWithEvidence(compiler, context, keyedSql);
+                                final PlanAnalysis keyedEv = assertMatchesLegacyWithEvidence(compiler, context, keyedSql);
                                 Assert.assertEquals(
                                         readMode + " keyed limit=" + limitBytes + " threshold=" + threshold + " must not peek residual scan",
                                         0,
-                                        keyedEv.getFirstObservationPeeks()
+                                        keyedEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS)
                                 );
                                 Assert.assertEquals(
                                         readMode + " keyed limit=" + limitBytes + " threshold=" + threshold + " opens",
                                         1,
-                                        keyedEv.getFirstObservationOpens()
+                                        keyedEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS)
                                 );
                             }
                         }
@@ -714,7 +701,6 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
     public void testDeltaPartitionDisablesOriginPeekAcrossReadModes() throws Exception {
         for (String readMode : new String[]{"mmap", "io"}) {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
             final boolean[] hasDelta = {false};
             assertOnWorkersWithDelta(4, hasDelta, (engine, compiler, context, runtime) -> {
@@ -728,9 +714,9 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                 hasDelta[0] = true;
                 DeltaStates.addDelta(engine, "delta_t");
                 final String sql = "SELECT ts, k, sum(v) FROM delta_t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k";
-                final ExchangeEvidence ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
-                Assert.assertEquals(readMode + " delta partition opens", 1, ev.getFirstObservationOpens());
-                Assert.assertEquals(readMode + " delta partition must disable scan origin peek", 0, ev.getFirstObservationPeeks());
+                final PlanAnalysis ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
+                Assert.assertEquals(readMode + " delta partition opens", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals(readMode + " delta partition must disable scan origin peek", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
             });
         }
     }
@@ -759,10 +745,10 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                 final String plan = rows(compiler, context, QueryEngine.BATCH, "EXPLAIN " + sql);
                 TestUtils.assertContains("expected JoinSides BuildSide.SMALLER in plan:\n" + plan,
                         plan, "builds the input that reports fewer rows");
-                final ExchangeEvidence ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
-                Assert.assertEquals("JoinSides opens for " + sql, 1, ev.getFirstObservationOpens());
-                Assert.assertEquals("JoinSides peeks for " + sql, 1, ev.getFirstObservationPeeks());
-                Assert.assertEquals("JoinSides waits for " + sql, 0, ev.getFirstObservationWaits());
+                final PlanAnalysis ev = assertMatchesLegacyWithEvidence(compiler, context, sql);
+                Assert.assertEquals("JoinSides opens for " + sql, 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("JoinSides peeks for " + sql, 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals("JoinSides waits for " + sql, 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
             }
 
             // 2) AdaptiveWindowInput over SAMPLE BY ALIGN TO FIRST OBSERVATION in both streamed (!isStored) and stored (isStored) modes
@@ -771,10 +757,10 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
             for (long threshold : new long[]{1_000_000, 10}) {
                 engine.getBatchTestHooks().setUnpartitionedWindowParallelRows(threshold);
                 try {
-                    final ExchangeEvidence ev = assertMatchesLegacyWithEvidence(compiler, context, winSql);
-                    Assert.assertEquals("AdaptiveWindow threshold=" + threshold + " opens", 1, ev.getFirstObservationOpens());
-                    Assert.assertEquals("AdaptiveWindow threshold=" + threshold + " peeks", 1, ev.getFirstObservationPeeks());
-                    Assert.assertEquals("AdaptiveWindow threshold=" + threshold + " waits", 0, ev.getFirstObservationWaits());
+                    final PlanAnalysis ev = assertMatchesLegacyWithEvidence(compiler, context, winSql);
+                    Assert.assertEquals("AdaptiveWindow threshold=" + threshold + " opens", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                    Assert.assertEquals("AdaptiveWindow threshold=" + threshold + " peeks", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                    Assert.assertEquals("AdaptiveWindow threshold=" + threshold + " waits", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
                 } finally {
                     engine.getBatchTestHooks().setUnpartitionedWindowParallelRows(0);
                 }
@@ -807,12 +793,12 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                     binds.setStr(0, bound);
                     final String expected = rows(compiler, context, QueryEngine.LEGACY, guardedSql);
                     context.setQueryEngine(QueryEngine.BATCH);
-                    final ExchangeEvidence ev = new ExchangeEvidence();
+                    final PlanAnalysis ev = PlanAnalysis.forMetrics();
                     final String actual = rowsWithEvidence(factory, context, ev);
                     TestUtils.assertEquals("GuardedInput bound=" + bound, expected, actual);
-                    Assert.assertEquals("GuardedInput SAMPLE BY opens bound=" + bound, 1, ev.getFirstObservationOpens());
-                    Assert.assertEquals("GuardedInput SAMPLE BY peeks bound=" + bound, 1, ev.getFirstObservationPeeks());
-                    Assert.assertEquals("GuardedInput SAMPLE BY waits bound=" + bound, 0, ev.getFirstObservationWaits());
+                    Assert.assertEquals("GuardedInput SAMPLE BY opens bound=" + bound, 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                    Assert.assertEquals("GuardedInput SAMPLE BY peeks bound=" + bound, 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                    Assert.assertEquals("GuardedInput SAMPLE BY waits bound=" + bound, 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
                 }
             }
 
@@ -830,12 +816,12 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                     binds.setInt(0, val);
                     final String expected = rows(compiler, context, QueryEngine.LEGACY, guardedFilterSql);
                     context.setQueryEngine(QueryEngine.BATCH);
-                    final ExchangeEvidence ev = new ExchangeEvidence();
+                    final PlanAnalysis ev = PlanAnalysis.forMetrics();
                     final String actual = rowsWithEvidence(factory, context, ev);
                     TestUtils.assertEquals("guarded_filter bind=" + val, expected, actual);
-                    Assert.assertEquals("guarded_filter SAMPLE BY opens", 1, ev.getFirstObservationOpens());
-                    Assert.assertEquals("guarded_filter SAMPLE BY peeks", 1, ev.getFirstObservationPeeks());
-                    Assert.assertEquals("guarded_filter SAMPLE BY waits", 0, ev.getFirstObservationWaits());
+                    Assert.assertEquals("guarded_filter SAMPLE BY opens", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                    Assert.assertEquals("guarded_filter SAMPLE BY peeks", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                    Assert.assertEquals("guarded_filter SAMPLE BY waits", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
                 }
             }
         });
@@ -844,7 +830,6 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
     @Test(timeout = 120_000)
     public void testTier2EarlyCloseAndTier3FailureRecovery() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 4_096);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 2_048);
 
@@ -866,21 +851,21 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                     Assert.assertTrue(cursor.hasNext());
                 }
                 // Full reopen on the same factory must see every row with zero drops/duplicates
-                final ExchangeEvidence ev = new ExchangeEvidence();
+                final PlanAnalysis ev = PlanAnalysis.forMetrics();
                 final String actual = rowsWithEvidenceAndToTop(factory, context, ev);
                 TestUtils.assertEquals("Tier 2 reopen after early close", tier2Expected, actual);
-                Assert.assertEquals("Tier 2 reopen opens", 1, ev.getFirstObservationOpens());
-                Assert.assertEquals("Tier 2 reopen peeks", 1, ev.getFirstObservationPeeks());
-                Assert.assertEquals("Tier 2 reopen waits", 0, ev.getFirstObservationWaits());
+                Assert.assertEquals("Tier 2 reopen opens", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("Tier 2 reopen peeks", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+                Assert.assertEquals("Tier 2 reopen waits", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
             }
 
             // Tier 2 mid-table interval with LIMIT 1
-            final ExchangeEvidence lim1Ev = assertMatchesLegacyWithEvidence(
+            final PlanAnalysis lim1Ev = assertMatchesLegacyWithEvidence(
                     compiler, context,
                     "SELECT ts, sum(v) s FROM rec WHERE ts >= '2024-01-02T03:25:00Z' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION LIMIT 1"
             );
-            Assert.assertEquals("Tier 2 LIMIT 1 peeks", 1, lim1Ev.getFirstObservationPeeks());
-            Assert.assertEquals("Tier 2 LIMIT 1 waits", 0, lim1Ev.getFirstObservationWaits());
+            Assert.assertEquals("Tier 2 LIMIT 1 peeks", 1, lim1Ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+            Assert.assertEquals("Tier 2 LIMIT 1 waits", 0, lim1Ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
 
             // 2) Tier 3 cancellation and OOM failure followed by clean reuse of the same compiled factory
             final String tier3Sql = "SELECT ts, k, sum(v) FROM rec WHERE v > 20_000 SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k";
@@ -902,10 +887,10 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                     });
                     Assert.assertTrue("expected interruption error, got: " + cancelEx.getFlyweightMessage(), cancelEx.isInterruption());
                     breaker.reset();
-                    final ExchangeEvidence afterCancelEv = new ExchangeEvidence();
+                    final PlanAnalysis afterCancelEv = PlanAnalysis.forMetrics();
                     TestUtils.assertEquals("Tier 3 reuse after cancel", tier3Expected, rowsWithEvidence(factory, context, afterCancelEv));
-                    Assert.assertEquals("Tier 3 reuse after cancel opens", 1, afterCancelEv.getFirstObservationOpens());
-                    Assert.assertEquals("Tier 3 reuse after cancel peeks", 0, afterCancelEv.getFirstObservationPeeks());
+                    Assert.assertEquals("Tier 3 reuse after cancel opens", 1, afterCancelEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                    Assert.assertEquals("Tier 3 reuse after cancel peeks", 0, afterCancelEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
                 } finally {
                     ((SqlExecutionContextImpl) context).with(savedBreaker);
                 }
@@ -918,10 +903,10 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 }
-                final ExchangeEvidence afterOomEv = new ExchangeEvidence();
+                final PlanAnalysis afterOomEv = PlanAnalysis.forMetrics();
                 TestUtils.assertEquals("Tier 3 reuse after OOM", tier3Expected, rowsWithEvidence(factory, context, afterOomEv));
-                Assert.assertEquals("Tier 3 reuse after OOM opens", 1, afterOomEv.getFirstObservationOpens());
-                Assert.assertEquals("Tier 3 reuse after OOM peeks", 0, afterOomEv.getFirstObservationPeeks());
+                Assert.assertEquals("Tier 3 reuse after OOM opens", 1, afterOomEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                Assert.assertEquals("Tier 3 reuse after OOM peeks", 0, afterOomEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
             }
         });
     }
@@ -929,7 +914,6 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
     @Test(timeout = 120_000)
     public void testTimestampNsParquetTier2AndDisabledParquetStatistics() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
-        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4_096);
 
         assertOnWorkers(4, (engine, compiler, context, runtime) -> {
@@ -957,11 +941,11 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                 final String expected = rows(compiler, context, QueryEngine.LEGACY, nsMidRgSql);
                 for (int run = 0; run < 2; run++) {
                     context.setQueryEngine(QueryEngine.BATCH);
-                    final ExchangeEvidence ev = new ExchangeEvidence();
+                    final PlanAnalysis ev = PlanAnalysis.forMetrics();
                     final String actual = rowsWithEvidenceAndToTop(factory, context, ev);
                     TestUtils.assertEquals("TIMESTAMP_NS Parquet mid-RG run=" + run, expected, actual);
-                    Assert.assertEquals("TIMESTAMP_NS Parquet mid-RG opens", 1, ev.getFirstObservationOpens());
-                    Assert.assertEquals("TIMESTAMP_NS Parquet mid-RG peeks", 0, ev.getFirstObservationPeeks());
+                    Assert.assertEquals("TIMESTAMP_NS Parquet mid-RG opens", 1, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+                    Assert.assertEquals("TIMESTAMP_NS Parquet mid-RG peeks", 0, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
                 }
             }
         });
@@ -1002,23 +986,23 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
     ) throws SqlException {
         final String expected = rows(compiler, context, QueryEngine.LEGACY, sql);
         context.setQueryEngine(QueryEngine.BATCH);
-        final ExchangeEvidence ev = new ExchangeEvidence();
+        final PlanAnalysis ev = PlanAnalysis.forMetrics();
         final String actual = checkToTop ? rowsWithEvidenceAndToTop(factory, context, ev) : rowsWithEvidence(factory, context, ev);
         TestUtils.assertEquals(label, expected, actual);
-        Assert.assertEquals(label + " opens", expectedOpens, ev.getFirstObservationOpens());
-        Assert.assertEquals(label + " peeks", expectedPeeks, ev.getFirstObservationPeeks());
-        Assert.assertEquals(label + " waits", expectedWaits, ev.getFirstObservationWaits());
+        Assert.assertEquals(label + " opens", expectedOpens, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_OPENS));
+        Assert.assertEquals(label + " peeks", expectedPeeks, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+        Assert.assertEquals(label + " waits", expectedWaits, ev.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_WAITS));
     }
 
     private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
         assertMatchesLegacyWithEvidence(compiler, context, sql, sql);
     }
 
-    private static ExchangeEvidence assertMatchesLegacyWithEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+    private static PlanAnalysis assertMatchesLegacyWithEvidence(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
         return assertMatchesLegacyWithEvidence(compiler, context, sql, sql);
     }
 
-    private static ExchangeEvidence assertMatchesLegacyWithEvidence(
+    private static PlanAnalysis assertMatchesLegacyWithEvidence(
             SqlCompiler compiler,
             SqlExecutionContext context,
             String batchSql,
@@ -1027,7 +1011,7 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
         final String expected = rows(compiler, context, QueryEngine.LEGACY, legacySql);
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
-        final ExchangeEvidence ev = new ExchangeEvidence();
+        final PlanAnalysis ev = PlanAnalysis.forMetrics();
         try (RecordCursorFactory factory = compiler.compile(batchSql, context).getRecordCursorFactory()) {
             final String actual = rowsWithEvidence(factory, context, ev);
             TestUtils.assertEquals(batchSql, expected, actual);
@@ -1084,25 +1068,25 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
         }
     }
 
-    private static String rowsWithEvidence(RecordCursorFactory factory, SqlExecutionContext context, ExchangeEvidence evidence) throws SqlException {
+    private static String rowsWithEvidence(RecordCursorFactory factory, SqlExecutionContext context, PlanAnalysis evidence) throws SqlException {
         final StringSink sink = new StringSink();
-        try (RecordCursor cursor = factory.getCursor(context)) {
+        try (
+                BatchMetrics ignored = evidence != null ? BatchMetrics.open(evidence) : null;
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
             CursorPrinter.println(cursor, factory.getMetadata(), sink);
-            if (evidence != null) {
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            }
         }
         return sink.toString();
     }
 
-    private static String rowsWithEvidenceAndToTop(RecordCursorFactory factory, SqlExecutionContext context, ExchangeEvidence evidence) throws SqlException {
+    private static String rowsWithEvidenceAndToTop(RecordCursorFactory factory, SqlExecutionContext context, PlanAnalysis evidence) throws SqlException {
         final StringSink firstPass = new StringSink();
         final StringSink secondPass = new StringSink();
-        try (RecordCursor cursor = factory.getCursor(context)) {
+        try (
+                BatchMetrics ignored = evidence != null ? BatchMetrics.open(evidence) : null;
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
             CursorPrinter.println(cursor, factory.getMetadata(), firstPass);
-            if (evidence != null) {
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-            }
             cursor.toTop();
             CursorPrinter.println(cursor, factory.getMetadata(), secondPass);
         }

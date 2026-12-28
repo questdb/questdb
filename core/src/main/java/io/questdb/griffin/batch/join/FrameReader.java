@@ -30,12 +30,12 @@ import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.KeptRecords;
 import io.questdb.griffin.batch.NativeBatch;
 import io.questdb.griffin.batch.NativeOutputs;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.SharedOpen;
 import io.questdb.griffin.batch.expr.NativeExpressionState;
 import io.questdb.griffin.batch.expr.NativePredicate;
@@ -100,10 +100,12 @@ public final class FrameReader implements TimeSlave {
     private boolean isLimited;
     // whether the frame that the kernel has open is gone, see takeReleased()
     private boolean isReleased;
+    private @Nullable PlanAnalysis metrics;
     // the most bytes that the decoded frames of the reader needed in this execution, see measureFrames()
     private long observedFrameBytes;
     // the rows of the frame that the reader opened last
     private BatchView openRows;
+    private long reportedDecodes;
 
     /**
      * The reader of {@code table}, whose rows {@code predicate} selects, or all when null. {@code hasDictionaries}: the
@@ -194,6 +196,8 @@ public final class FrameReader implements TimeSlave {
     public void open(BatchOpen open) throws SqlException {
         final SqlExecutionContext executionContext = open.getExecutionContext();
         hold.attach(executionContext);
+        metrics = PlanAnalysis.metricsOf(executionContext);
+        reportedDecodes = 0;
         final MemoryTracker tracker = executionContext.getMemoryTracker();
         isLimited = tracker != null && tracker.hasLimit();
         // the source reads the frames of the execution
@@ -206,7 +210,7 @@ public final class FrameReader implements TimeSlave {
             filter.open(table, executionContext);
         }
         if (dictionaries != null && !executionContext.getCairoEngine().getBatchTestHooks().isDictionaryFilterDeclined()) {
-            dictionaries.open(tracker);
+            dictionaries.open(tracker, metrics);
             source.openDictionaries(dictionaries);
         }
     }
@@ -216,6 +220,9 @@ public final class FrameReader implements TimeSlave {
         if (!hold.isAttached()) {
             return failure;
         }
+        reportDecodes();
+        metrics = null;
+        reportedDecodes = 0;
         error.clear();
         if (dictionaries != null) {
             dictionaries.release();
@@ -381,6 +388,7 @@ public final class FrameReader implements TimeSlave {
         final int rowCount = isTested && dictionaries.getKeptRowCount() == 0 ? 0 : (int) frames.getFrameRowCounts().get(index);
         if (rowCount > 0) {
             openRows = source.viewFrame(index, 0, rowCount);
+            reportDecodes();
             // the table stays open, and its pages mapped, for as long as a reader of it
             frame.findLasting(openRows);
             Unsafe.putLong(address + NativeTimeJoins.OPEN_FRAME_COLUMNS_OFFSET, frame.describe(openRows, 0));
@@ -391,15 +399,6 @@ public final class FrameReader implements TimeSlave {
         Unsafe.putInt(address + NativeTimeJoins.OPEN_FRAME_COLUMN_COUNT_OFFSET, rowCount > 0 ? frame.getColumnCount() : 0);
         Unsafe.putLong(address + NativeTimeJoins.OPEN_FRAME_IS_DECIDED_OFFSET, isTested && dictionaries.isDecided() ? 1 : 0);
         return address;
-    }
-
-    /**
-     * Adds what the reader read of the frames in this execution to {@code sink}.
-     */
-    void readEvidence(ExchangeEvidence sink) {
-        if (dictionaries != null && hold.isAttached()) {
-            dictionaries.readEvidence(sink);
-        }
     }
 
     /**
@@ -423,5 +422,15 @@ public final class FrameReader implements TimeSlave {
         final boolean wasReleased = isReleased;
         isReleased = false;
         return wasReleased;
+    }
+
+    private void reportDecodes() {
+        if (metrics != null) {
+            final long decodes = source.viewPool().getDecodeCount();
+            if (decodes > reportedDecodes) {
+                metrics.addMetric(PlanAnalysis.Metric.FRAME_DECODES, decodes - reportedDecodes);
+                reportedDecodes = decodes;
+            }
+        }
     }
 }

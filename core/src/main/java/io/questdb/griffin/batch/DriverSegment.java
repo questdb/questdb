@@ -340,17 +340,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         return isOpen && openDriverCount > 0 ? drivers.getQuick(0).getPipeline().getSymbolTable(columnIndex) : null;
     }
 
-    SymbolTable getStageSymbolTable(int stageIndex, int columnIndex) {
-        return drivers.getQuick(0).getPipeline().getStageSymbolTable(stageIndex, columnIndex);
-    }
-
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return drivers.getQuick(0).getPipeline().newSymbolTable(columnIndex);
-    }
-
-    SymbolTable newStageSymbolTable(int stageIndex, int columnIndex) {
-        return drivers.getQuick(0).getPipeline().newStageSymbolTable(stageIndex, columnIndex);
     }
 
     void collectStageUnbuiltProducedFilters(ObjList<RuntimeFilter> out) {
@@ -469,23 +461,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     @Override
-    public @Nullable BatchView nextBuffered() {
-        if (isStarted && !isAlone() && !isStopped && !driverError.hasError() && delivery instanceof OrderedGather gather) {
-            final BatchLease lease;
-            try {
-                lease = gather.takeBuffered(wakeups, deliveredOrdinal);
-            } finally {
-                scheduler.resumeClaims(delivery.consumed(), wakeups);
-                wakeDrivers();
-            }
-            if (lease != null) {
-                return deliveredView(lease);
-            }
-        }
-        return null;
-    }
-
-    @Override
     public void beginOpen(BatchOpen open) throws SqlException {
         resetOpenState(open);
         rows.beginOpen(open);
@@ -539,12 +514,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * Whether this segment has multiple drivers and the runtime dispatcher currently has active worker threads.
      */
     public boolean hasActiveWorkers(SqlExecutionContext executionContext) {
-        if (drivers.size() <= 1) {
-            return false;
-        }
-        final QueryParallelFiberDispatcher dispatcher = executionContext.getCairoEngine().getMessageBus().getQueryParallelFiberDispatcher();
-        return dispatcher != null && dispatcher.hasWorkers() && !dispatcher.isQuiescing()
-                && BatchRuntime.executionDriverCount(executionContext) > 1;
+        return BatchRuntime.hasActiveWorkers(executionContext, drivers.size());
     }
 
     private BatchView deliveredView(BatchLease lease) {
@@ -653,7 +623,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
         isPoolOpen = true;
         hasUsedPool = true;
-        pool.open(executionContext);
+        pool.open(executionContext, PlanAnalysis.metricsOf(executionContext));
     }
 
     /**
@@ -677,6 +647,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             for (int i = first; i < openDriverCount; i++) {
                 drivers.getQuick(i).getPipeline().resumeAfterErrors();
             }
+        }
+        final PlanAnalysis metrics = PlanAnalysis.metricsOf(context);
+        if (metrics != null && openDriverCount > 0) {
+            metrics.maxMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS, openDriverCount);
         }
     }
 
@@ -883,6 +857,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         failure = stopDrivers(failure);
         failure = taskCount > 0 ? stopTasks(failure) : closeProgress(failure);
         failure = phaseAhead.closeWait(failure);
+        final PlanAnalysis metrics = context != null ? PlanAnalysis.metricsOf(context) : null;
+        if (metrics != null && openDriverCount > 0) {
+            metrics.maxMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS, openDriverCount);
+        }
         context = null;
         failure = rows.releasePreparations(releaseDelivery(failure));
         driverError.clear();
@@ -1506,26 +1484,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     /**
-     * Adds what the delivery of the open execution observed, what the scans of its drivers decoded, what their
-     * operators keep, where the batch buffers they wrote are, and how the preparation of the segment ran, to
-     * {@code sink}.
-     */
-    public void readSegmentEvidence(ExchangeEvidence sink) {
-        delivery.readEvidence(sink);
-        sink.addHeldClaims(scheduler.getHeldClaimCount());
-        final int count = Math.min(isOpen ? openDriverCount : lastOpenDriverCount, drivers.size());
-        for (int i = 0; i < count; i++) {
-            final BatchDriver driver = drivers.getQuick(i);
-            driver.readDecodeEvidence(sink);
-            driver.getPipeline().readEvidence(sink);
-        }
-        if (hasUsedPool) {
-            pool.readEvidence(sink);
-        }
-        rows.readEvidence(sink);
-    }
-
-    /**
      * Delivers this execution's rows to {@code sink}, the local sink of the consumer's lanes, which the execution opened
      * with. Call it once the segment opened, before its first {@link #next()}.
      */
@@ -1602,11 +1560,11 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             isDeliveryOpen = true;
         } else {
             if (gather == null || gather.driverCount() != activeDriverCount) {
-                gather = new OrderedGather(scheduler, rows.getInput().isScanned(), activeDriverCount, Math.max(0, rows.ownedRowBytes()), nanoClock);
+                gather = new OrderedGather(scheduler, rows.getInput().isScanned(), activeDriverCount, Math.max(0, rows.ownedRowBytes()));
             } else {
                 gather.setScheduler(scheduler);
             }
-            gather.reset(tracker, context.getCairoEngine().getBatchTestHooks().getGatherWaitObserver());
+            gather.reset(tracker, context.getCairoEngine().getBatchTestHooks().getGatherWaitObserver(), PlanAnalysis.metricsOf(context));
             delivery = gather;
             isDeliveryOpen = true;
         }
@@ -1614,7 +1572,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (writers > 0 && tracker != null && tracker.hasLimit()) {
             tracker.getBudget().register(batchWriters.withWriters(writers));
         }
-        scheduler.reset(delivery, rows);
+        scheduler.reset(delivery, rows, PlanAnalysis.metricsOf(context));
     }
 
     private Throwable releaseDelivery(Throwable failure) {
@@ -2122,6 +2080,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         final QueryBudget budget = batchWriters.getBudget();
         if (budget != null) {
             budget.startWriting(batchWriters);
+        }
+        final PlanAnalysis metrics = PlanAnalysis.metricsOf(context);
+        if (metrics != null && openDriverCount > 0) {
+            metrics.maxMetric(PlanAnalysis.Metric.ACTIVE_DRIVERS, openDriverCount);
         }
         if (mode == Mode.PARALLEL) {
             startTasks(isOwnerDrivingFirst);

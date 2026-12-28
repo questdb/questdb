@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.batch.scan;
 
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.SqlExecutionContext;
@@ -65,12 +64,6 @@ public final class LateReadRows {
         if (rows != null) {
             rows.open(executionContext);
             isLate = !rows.isRepublishCheap();
-        }
-    }
-
-    public void readEvidence(ExchangeEvidence sink) {
-        if (rows != null) {
-            rows.readEvidence(sink);
         }
     }
 

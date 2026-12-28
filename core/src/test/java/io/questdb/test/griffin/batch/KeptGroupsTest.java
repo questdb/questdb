@@ -27,7 +27,6 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -35,8 +34,8 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -126,7 +125,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
      */
     @Test
     public void testLeadingDriverHandsOverNoBucket() throws Exception {
-        Assume.assumeFalse("no driver leads others where its reads wait for a device", configuration.getBatchReadMode() == ColumnReadMode.IO);
+        Assume.assumeFalse("no driver leads others where its reads wait for a device", configuration.getBatchReadMode().isExplicit());
         assertOnWorkers((engine, compiler, context) -> {
             // the time in which the first driver reads alone does not pass
             setCurrentMicros(0);
@@ -139,14 +138,14 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                 final String expected = legacyRows(sql, 0, compiler, context);
                 try (RecordCursorFactory factory = compile(sql, compiler, context)) {
                     for (int i = 0; i < 5; i++) {
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                         final long before = Unsafe.getMallocCount() + Unsafe.getReallocCount();
                         final String actual = rowsWithEvidence(factory, context, evidence);
                         final long allocations = Unsafe.getMallocCount() + Unsafe.getReallocCount() - before;
                         Assert.assertEquals(sql, expected, actual);
-                        Assert.assertEquals(sql, 1, evidence.getActiveDrivers());
+                        Assert.assertEquals(sql, 1, evidence.getMetric(Metric.ACTIVE_DRIVERS));
                         // 28 partitions, and the last bucket
-                        Assert.assertTrue(sql + ", morsels=" + evidence.getMorsels(), evidence.getMorsels() > 28);
+                        Assert.assertTrue(sql + ", morsels=" + evidence.getMetric(Metric.MORSELS), evidence.getMetric(Metric.MORSELS) > 28);
                         if (i > 1) {
                             Assert.assertEquals(sql, 0, allocations);
                         }
@@ -162,7 +161,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
     @Test
     public void testTheGroupsLeaveRoomForTheOrder() throws Exception {
         // hash groups, the sort, the output batches of both, the fetch reader, and the native fetch struct stay kept
-        final boolean isExplicitIo = configuration.getBatchReadMode() == ColumnReadMode.IO;
+        final boolean isExplicitIo = configuration.getBatchReadMode().isExplicit();
         final String sql = "SELECT k, count(*) c FROM f GROUP BY k ORDER BY k";
         assertOnWorkers((engine, compiler, context) -> {
             engine.execute("CREATE TABLE f AS (SELECT * FROM t LIMIT 5)", context);
@@ -310,23 +309,23 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
             final String lateReadSql = "SELECT v, k, wide, row_number() OVER (PARTITION BY k ORDER BY v DESC) rn FROM wl";
             final String expectedWindow = legacyRows(lateReadSql, 10, compiler, context);
             final long beforeWindow = operatorMemory();
-            final boolean isExplicitIo = configuration.getBatchReadMode() == ColumnReadMode.IO;
+            final boolean isExplicitIo = configuration.getBatchReadMode().isExplicit();
             try (RecordCursorFactory factory = compile(lateReadSql, compiler, context)) {
                 final long compiled = idleMemory();
                 long firstAllocs = 0;
                 long steadyAllocs = Long.MAX_VALUE;
                 for (int i = 0; i < 5; i++) {
-                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                     final long allocBefore = Unsafe.getMallocCount() + Unsafe.getReallocCount();
                     final String actual = rowsWithEvidence(factory, context, evidence);
                     final long allocs = Unsafe.getMallocCount() + Unsafe.getReallocCount() - allocBefore;
                     Assert.assertEquals(expectedWindow, actual);
                     if (isExplicitIo) {
-                        Assert.assertTrue("LateRead io must refetch late column: iter=" + i + ", rows=" + evidence.getRefetchedRows(),
-                                evidence.getRefetchedRows() > 0);
+                        Assert.assertTrue("LateRead io must refetch late column: iter=" + i + ", rows=" + evidence.getMetric(Metric.REFETCHED_ROWS),
+                                evidence.getMetric(Metric.REFETCHED_ROWS) > 0);
                     } else {
-                        Assert.assertTrue("LateRead Parquet must decode late column: iter=" + i + ", decodes=" + evidence.getFetchDecodes(),
-                                evidence.getFetchDecodes() > 0);
+                        Assert.assertTrue("LateRead Parquet must decode late column: iter=" + i + ", decodes=" + evidence.getMetric(Metric.FETCH_DECODES),
+                                evidence.getMetric(Metric.FETCH_DECODES) > 0);
                     }
                     if (i == 0) {
                         firstAllocs = allocs;
@@ -350,11 +349,11 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                 try (RecordCursorFactory factory = compile(ioFetchSql, compiler, context)) {
                     final long compiled = idleMemory();
                     for (int i = 0; i < 4; i++) {
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                         final String actual = rowsWithEvidence(factory, context, evidence);
                         Assert.assertEquals(expectedIo, actual);
-                        Assert.assertTrue("IoRowFetch must refetch wide column: iter=" + i + ", rows=" + evidence.getRefetchedRows(),
-                                evidence.getRefetchedRows() > 0);
+                        Assert.assertTrue("IoRowFetch must refetch wide column: iter=" + i + ", rows=" + evidence.getMetric(Metric.REFETCHED_ROWS),
+                                evidence.getMetric(Metric.REFETCHED_ROWS) > 0);
                         Assert.assertTrue("io idle=" + (idleMemory() - compiled), idleMemory() - compiled <= MAX_IDLE_BYTES);
                     }
                 }
@@ -387,7 +386,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                     "SELECT ts, k, sum(v) s FROM p SAMPLE BY 12h",
                     "SELECT ts, sum(v) s FROM p SAMPLE BY 6h LIMIT 5",
             };
-            final boolean isExplicitIo = configuration.getBatchReadMode() == ColumnReadMode.IO;
+            final boolean isExplicitIo = configuration.getBatchReadMode().isExplicit();
             for (String sql : queries) {
                 final String expected = legacyRows(sql, 0, compiler, context);
                 final long before = operatorMemory();
@@ -396,7 +395,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                     long firstAllocs = 0;
                     long steadyAllocs = Long.MAX_VALUE;
                     for (int i = 0; i < 5; i++) {
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
+                        final PlanAnalysis evidence = PlanAnalysis.forMetrics();
                         final long allocBefore = Unsafe.getMallocCount() + Unsafe.getReallocCount();
                         final String actual = rowsWithEvidence(factory, context, evidence);
                         final long allocs = Unsafe.getMallocCount() + Unsafe.getReallocCount() - allocBefore;
@@ -478,7 +477,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                         }
                     }
                     Assert.assertTrue(sql + " idle after cancel", idleMemory() - compiled <= MAX_IDLE_BYTES);
-                    Assert.assertEquals(sql + " after cancel", expected, rowsWithEvidence(factory, context, new ExchangeEvidence()));
+                    Assert.assertEquals(sql + " after cancel", expected, rowsWithEvidence(factory, context, null));
 
                     // Tight memory limit fails cleanly without leaking and leaves the factory reusable.
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_024);
@@ -502,7 +501,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                     }
                     Assert.assertTrue(sql + " idle after OOM", idleMemory() - compiled <= MAX_IDLE_BYTES);
-                    Assert.assertEquals(sql + " after OOM", expected, rowsWithEvidence(factory, context, new ExchangeEvidence()));
+                    Assert.assertEquals(sql + " after OOM", expected, rowsWithEvidence(factory, context, null));
                 }
                 Assert.assertEquals(sql, before, operatorMemory());
             }
@@ -519,7 +518,7 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
                     final long compiled = idleMemory();
                     for (int i = 0; i < 3; i++) {
                         Assert.assertEquals(sql + " iter=" + i, expected,
-                                rowsWithEvidence(factory, context, new ExchangeEvidence()));
+                                rowsWithEvidence(factory, context, null));
                         final long idle = idleMemory() - compiled;
                         Assert.assertTrue(sql + " iter=" + i + " idle=" + idle, idle <= MAX_IDLE_BYTES);
                     }
@@ -543,12 +542,16 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
         Assert.assertEquals(sql, sql.contains("ts"), plan.contains("Stream Group By"));
     }
 
-    private static String rowsWithEvidence(RecordCursorFactory factory, SqlExecutionContext context, ExchangeEvidence evidence)
+    private static String rowsWithEvidence(RecordCursorFactory factory, SqlExecutionContext context, @org.jetbrains.annotations.Nullable PlanAnalysis evidence)
             throws SqlException {
         final StringSink sink = new StringSink();
+        final PlanAnalysis previous = evidence != null ? io.questdb.griffin.batch.BatchTestHooks.setMetrics(evidence) : null;
         try (RecordCursor cursor = factory.getCursor(context)) {
             CursorPrinter.println(cursor, factory.getMetadata(), sink, false, false);
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+        } finally {
+            if (evidence != null) {
+                io.questdb.griffin.batch.BatchTestHooks.setMetrics(previous);
+            }
         }
         final String[] lines = sink.toString().split("\n");
         Arrays.sort(lines);

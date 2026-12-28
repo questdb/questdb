@@ -28,7 +28,6 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
-import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
@@ -110,8 +109,6 @@ public final class TableScan extends AbstractTableScan {
     // ample parallel morsel granularity across drivers while collapsing claim-lock overhead.
     private static final int COALESCE_MIN_PARTITIONS = 256;
     private static final int COALESCE_TARGET_MORSELS = 64;
-    // Minimum effective row limit required to engage sequential scan hints when a row limit is active.
-    private static final long SCAN_PROFILE_MIN_LIMIT_ROWS = (long) BatchRuntime.BATCH_ROW_COUNT * 256;
     private final ObjList<AtomicFrameSlice> atomicFrameCache = new ObjList<>(0);
     private final IntList columnSizeShifts;
     private final RecordCursor.Counter counter = new RecordCursor.Counter();
@@ -150,8 +147,6 @@ public final class TableScan extends AbstractTableScan {
     // first non-empty frame read ahead by peekFirstTimestamp(), consumed by the first nextFrame() call
     private @Nullable PageFrame peekedFrame;
     private long peekedTimestamp = Numbers.LONG_NULL;
-    private @Nullable TableReader profileReader;
-    private int scanProfileState = TableReader.SCAN_PROFILE_NONE;
     private TablePageFrameCursor tailCursor;
     // the row ids a consumer reads besides those of the retainer, see #rowIds
     private RowIds requestedRowIds = RowIds.NONE;
@@ -345,11 +340,6 @@ public final class TableScan extends AbstractTableScan {
         return ((TablePageFrameCursor) pageFrameCursor).getTableReader().getTxn();
     }
 
-    @Override
-    public boolean isUpdate() {
-        return isUpdate;
-    }
-
     public int getColumnCount() {
         return metadata.getColumnCount();
     }
@@ -394,11 +384,6 @@ public final class TableScan extends AbstractTableScan {
      * The frames of the execution in scan order, valid until {@link #release()}.
      */
     public PageFrameCursor getPageFrameCursor() {
-        return openCursor;
-    }
-
-    @Override
-    public SymbolTableSource getScanSymbols() {
         return openCursor;
     }
 
@@ -492,7 +477,6 @@ public final class TableScan extends AbstractTableScan {
         isSingleFrameBound = false;
         isAllNativeOpen = canClaimOpenNativeFrame();
         resetClaims();
-        refreshScanProfile();
     }
 
     /**
@@ -575,13 +559,6 @@ public final class TableScan extends AbstractTableScan {
             }
         }
         return Numbers.LONG_NULL;
-    }
-
-    @Override
-    public void readEvidence(ExchangeEvidence sink) {
-        if (index != null) {
-            index.readEvidence(sink);
-        }
     }
 
     @Override
@@ -703,7 +680,6 @@ public final class TableScan extends AbstractTableScan {
             }
             analysis = null;
         }
-        releaseScanProfile();
         if (retainer != null) {
             retainer.unbind();
         }
@@ -1192,7 +1168,6 @@ public final class TableScan extends AbstractTableScan {
             tailCursor = null;
             throw th;
         }
-        refreshScanProfile();
         return true;
     }
 
@@ -1581,93 +1556,6 @@ public final class TableScan extends AbstractTableScan {
         peekedTimestamp = Numbers.LONG_NULL;
     }
 
-    private static long countScannedPartitions(TablePageFrameCursor tableCursor, TableReader reader, long countLimit) {
-        final int partitionCount = reader.getPartitionCount();
-        if (partitionCount == 0 || !PartitionBy.isPartitioned(reader.getPartitionedBy())) {
-            return partitionCount;
-        }
-        if (!tableCursor.hasIntervalFilter()) {
-            return partitionCount;
-        }
-        final LongList intervals = tableCursor.getIntervals();
-        if (intervals == null || intervals.size() == 0) {
-            return 0;
-        }
-        final long minTimestamp = reader.getMinTimestamp();
-        final long maxTimestamp = reader.getMaxTimestamp();
-        long count = 0;
-        int prevPartitionHi = -1;
-        for (int i = 0, n = intervals.size(); i < n; i += 2) {
-            final long intervalLo = Math.max(intervals.getQuick(i), minTimestamp);
-            final long intervalHi = Math.min(intervals.getQuick(i + 1), maxTimestamp);
-            if (intervalLo > intervalHi) {
-                continue;
-            }
-            int partitionLo = Math.max(0, reader.getPartitionIndexByTimestamp(intervalLo));
-            if (partitionLo < partitionCount && reader.getPartitionMaxTimestampFromMetadata(partitionLo) < intervalLo) {
-                partitionLo++;
-            }
-            partitionLo = Math.max(partitionLo, prevPartitionHi + 1);
-            final int partitionHi = Math.min(partitionCount - 1, reader.getPartitionIndexByTimestamp(intervalHi));
-            if (partitionLo <= partitionHi) {
-                count += partitionHi - partitionLo + 1;
-                prevPartitionHi = partitionHi;
-                if (count >= countLimit) {
-                    return count;
-                }
-            }
-        }
-        return count;
-    }
-
-    private int computeDesiredScanProfile(TablePageFrameCursor tableCursor, TableReader reader) {
-        final CairoConfiguration config = reader.getConfiguration();
-        if (!config.isBatchScanProfileEnabled() || config.getFilesFacade().getPosixMadvSequential() == -1) {
-            return TableReader.SCAN_PROFILE_NONE;
-        }
-        if (isUpdate || index != null || isBackward || frames != null || liveView != null || tailCursor != null) {
-            return TableReader.SCAN_PROFILE_VETO;
-        }
-        if (rowHi != Long.MAX_VALUE && rowHi - rowLo <= SCAN_PROFILE_MIN_LIMIT_ROWS) {
-            return TableReader.SCAN_PROFILE_VETO;
-        }
-        final long maxOpenPartitions = config.getInactiveReaderMaxOpenPartitions();
-        final long cachedThreshold = Math.max(4L, maxOpenPartitions);
-        final long evictMultiplier = config.getBatchScanProfileEvictPartitionMultiplier();
-        final long evictThreshold = maxOpenPartitions <= 0 ? 0L : evictMultiplier * maxOpenPartitions;
-        final long countLimit = Math.max(cachedThreshold, evictThreshold) + 1;
-        final long scannedPartitions = countScannedPartitions(tableCursor, reader, countLimit);
-        if (scannedPartitions <= cachedThreshold) {
-            return TableReader.SCAN_PROFILE_VETO;
-        }
-        return scannedPartitions > evictThreshold
-                ? TableReader.SCAN_PROFILE_EVICT
-                : TableReader.SCAN_PROFILE_CACHED;
-    }
-
-    private void refreshScanProfile() {
-        final TablePageFrameCursor tableCursor = pageFrameCursor;
-        if (tableCursor == null || tableCursor.isExternal()) {
-            releaseScanProfile();
-            return;
-        }
-        final TableReader reader = tableCursor.getTableReader();
-        if (reader == null) {
-            releaseScanProfile();
-            return;
-        }
-        if (profileReader != null && profileReader != reader) {
-            releaseScanProfile();
-        }
-        final int desired = computeDesiredScanProfile(tableCursor, reader);
-        if (desired == scanProfileState) {
-            return;
-        }
-        reader.updateScanProfileHolder(scanProfileState, desired);
-        scanProfileState = desired;
-        profileReader = desired == TableReader.SCAN_PROFILE_NONE ? null : reader;
-    }
-
     private boolean nextFrame() {
         while (true) {
             final PageFrame next;
@@ -1744,18 +1632,6 @@ public final class TableScan extends AbstractTableScan {
         analyzedLastFrameSerial = -1;
     }
 
-    private void releaseScanProfile() {
-        if (scanProfileState != TableReader.SCAN_PROFILE_NONE) {
-            final int prev = scanProfileState;
-            final TableReader reader = profileReader;
-            scanProfileState = TableReader.SCAN_PROFILE_NONE;
-            profileReader = null;
-            if (reader != null) {
-                reader.updateScanProfileHolder(prev, TableReader.SCAN_PROFILE_NONE);
-            }
-        }
-    }
-
     @Override
     public void rewind() {
         if (analysis != null && openCursor != null) {
@@ -1767,7 +1643,6 @@ public final class TableScan extends AbstractTableScan {
             index.rewind();
         }
         resetClaims();
-        refreshScanProfile();
     }
 
     private static long prorateBytes(long totalBytes, long partRows, long totalRows) {

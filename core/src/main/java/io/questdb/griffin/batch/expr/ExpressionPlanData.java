@@ -75,11 +75,6 @@ public final class ExpressionPlanData implements QuietCloseable {
      * new one, which the node keeps and owns. Builds on several threads may create the same program at once; they all
      * return the one the first of them kept.
      */
-    public NativeExpression program(ObjList<BoundExpression> expressions, @Nullable IntList types, OutputSchema input,
-                             FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
-        return program(expressions, types, null, input, instantiator, context);
-    }
-
     public NativeExpression program(ObjList<BoundExpression> expressions, @Nullable IntList types, @Nullable BitSet compactRoots, OutputSchema input,
                              FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
         return program(expressions, types, compactRoots, input, instantiator, context, true);

@@ -160,6 +160,9 @@ public final class NativeBatch implements QuietCloseable {
         final long descriptor = descriptors() + (long) metadata.getColumnCount() * NativeExpressions.COLUMN_DESC_SIZE;
         rest.copyFrom(batch.getRowIds(), rowLo);
         rest.describe(descriptor, ColumnType.LONG);
+        // Mark row-id descriptors with ROW_ID layout so Rust RowBatch::select preserves their mapping
+        // instead of clearing index/identity fields as it does for value-less ABSENT data columns.
+        Unsafe.putInt(descriptor + NativeExpressions.COLUMN_DESC_LAYOUT_OFFSET, NativeExpressions.COLUMN_LAYOUT_ROW_ID);
         return descriptor;
     }
 
@@ -291,7 +294,6 @@ public final class NativeBatch implements QuietCloseable {
     private void describeLocators(BatchView batch, int rowLo) {
         if (batch.hasRowIds()) {
             final long descriptor = describeRowIds(batch, rowLo);
-            Unsafe.putInt(descriptor + NativeExpressions.COLUMN_DESC_LAYOUT_OFFSET, NativeExpressions.COLUMN_LAYOUT_ROW_ID);
             Unsafe.putLong(descriptor + NativeExpressions.COLUMN_DESC_AUX_OFFSET, RetainedRows.locatorOffset(batch));
         } else {
             rest.ofAbsent();

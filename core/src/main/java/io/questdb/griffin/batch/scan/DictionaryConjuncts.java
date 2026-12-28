@@ -25,7 +25,7 @@
 package io.questdb.griffin.batch.scan;
 
 import io.questdb.griffin.batch.BatchView;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.expr.BatchPredicate;
 import io.questdb.griffin.batch.expr.NativeExpression;
 import io.questdb.griffin.batch.expr.NativePredicate;
@@ -64,10 +64,6 @@ public final class DictionaryConjuncts {
     private final long @Nullable [] rfBindingDictSkipped;
     private final @Nullable ObjList<RuntimeFilter> rfFilters;
     private final @Nullable IntList rfTestedBindingIndexes;
-    // the morsels of the execution whose filter a test decided, the pages the tests decompressed, the rows they dropped, and
-    // the morsels that listed the others
-    private long decidedMorselCount;
-    private long decompressedPageCount;
     private long droppedRowCount;
     // null until the first test of an execution
     private @Nullable ParquetDictionaryFilter filter;
@@ -80,7 +76,7 @@ public final class DictionaryConjuncts {
     // whether the batch holds a range of the rows of the test, not those alone that it left
     private boolean isRange;
     private int lastMorselDroppedRows;
-    private long listedMorselCount;
+    private @Nullable PlanAnalysis metrics;
     private int rfActiveBindingCount;
     // the row of the test that the first row of the batch is, and the rows after it, the ones before it when backward
     private int row;
@@ -322,35 +318,29 @@ public final class DictionaryConjuncts {
     void listKeptRows(DirectIntList target, int rowLo, boolean isDescending) {
         assert filter != null;
         filter.listKeptRows(target, rowLo, isDescending);
-        listedMorselCount++;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS, 1);
+        }
     }
 
-    public void open(@Nullable MemoryTracker memoryTracker) {
+    public void open(@Nullable MemoryTracker memoryTracker, @Nullable PlanAnalysis metrics) {
         tracker = memoryTracker;
+        this.metrics = metrics;
         isApplied = false;
         isMorselDroppedCounted = false;
         lastMorselDroppedRows = 0;
-        decidedMorselCount = 0;
-        decompressedPageCount = 0;
         if (rfBindingDictSkipped != null) {
             for (int i = 0; i < rfBindingDictSkipped.length; i++) {
                 rfBindingDictSkipped[i] = 0;
             }
         }
         droppedRowCount = 0;
-        listedMorselCount = 0;
-    }
-
-    /** Adds what the tests of the execution did to {@code sink}. */
-    public void readEvidence(ExchangeEvidence sink) {
-        if (filter != null) {
-            sink.addDictionaryFilter(decompressedPageCount, droppedRowCount, decidedMorselCount, listedMorselCount);
-        }
     }
 
     public void release() {
         isApplied = false;
         filter = Misc.free(filter);
+        metrics = null;
         tracker = null;
     }
 
@@ -445,7 +435,12 @@ public final class DictionaryConjuncts {
             if (!ok) {
                 return false;
             }
-            decompressedPageCount += progress.getDecompressedPageCount() - decompressedPages;
+            if (metrics != null) {
+                final long delta = progress.getDecompressedPageCount() - decompressedPages;
+                if (delta > 0) {
+                    metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_PAGES, delta);
+                }
+            }
         } while (chunks != null && chunks.readMissing());
         final int kept = filter.getKeptRowCount();
         final int droppedRows = rowHi - rowLo - kept;
@@ -454,13 +449,16 @@ public final class DictionaryConjuncts {
         isApplied = hasDroppedRows || filter.getProvenConjuncts() != 0;
         if (isApplied) {
             droppedRowCount += droppedRows;
+            if (metrics != null && droppedRows > 0) {
+                metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS, droppedRows);
+            }
             if (kept == 0 && droppedRows > 0) {
                 // Entire morsel eliminated at dictionary level: execute() will not see these rows.
                 recordDictSkippedRows(droppedRows);
                 isMorselDroppedCounted = true;
             }
-            if (isDecided()) {
-                decidedMorselCount++;
+            if (isDecided() && metrics != null) {
+                metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS, 1);
             }
         }
         return isApplied;

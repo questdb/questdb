@@ -293,10 +293,6 @@ final class CoveredIndexRows implements QuietCloseable {
         output.setRowCount(rowCount);
     }
 
-    void publish(BatchView values, BatchView output, long places, int rowCount, @Nullable BufferOwner owner) {
-        publish(values, output, places, 0, rowCount, owner);
-    }
-
     void release() {
         for (int i = 0; i < mapping.length; i++) {
             symbols.setQuick(i, null);

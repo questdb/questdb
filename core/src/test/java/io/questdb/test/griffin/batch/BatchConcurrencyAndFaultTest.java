@@ -45,6 +45,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchTestHooks;
+import io.questdb.griffin.batch.ExecutionMemory;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
@@ -151,7 +152,7 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
      */
     @Test(timeout = 30_000)
     public void testResourceGroupCrossThreadBufferOwnerUnpin() throws Exception {
-        assertMemoryLeak(BatchTestHooks::verifyCrossThreadResourceGroupUnpin);
+        assertMemoryLeak(BatchWhiteBoxVerifiers::verifyCrossThreadResourceGroupUnpin);
     }
 
     /**
@@ -160,7 +161,7 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
      */
     @Test(timeout = 30_000)
     public void testSharedRowsFinishWhileProducingAndStopRace() throws Exception {
-        assertMemoryLeak(() -> BatchTestHooks.verifySharedRowsFinishWhileProducingAndStopRace(sqlExecutionContext));
+        assertMemoryLeak(() -> BatchWhiteBoxVerifiers.verifySharedRowsFinishWhileProducingAndStopRace(sqlExecutionContext));
     }
 
     /**
@@ -369,13 +370,13 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
     @Test(timeout = 30_000)
     public void testMorselSchedulerMonotonicityAndClaimWaiterWakeups() throws Exception {
         assertOnWorkers(4, (engine, compiler, context) ->
-                BatchTestHooks.verifyMorselSchedulerMonotonicityAndWakeups(engine, context));
+                BatchWhiteBoxVerifiers.verifyMorselSchedulerMonotonicityAndWakeups(engine, context));
     }
 
     @Test(timeout = 30_000)
     public void testMorselSchedulerCompleteAndPhaseEndedClaimWakeups() throws Exception {
         assertOnWorkers(4, (engine, compiler, context) ->
-                BatchTestHooks.verifyMorselSchedulerCompleteAndPhaseEndedClaimWakeups(engine, context));
+                BatchWhiteBoxVerifiers.verifyMorselSchedulerCompleteAndPhaseEndedClaimWakeups(engine, context));
     }
 
     /**
@@ -488,7 +489,7 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
             // Part B: letGoOfPagesFor() (via source.forgetPages()) throws under memory limit
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16L << 20);
             try {
-                BatchTestHooks.verifyBatchDriverLetGoOfPagesFault(engine, context);
+                BatchWhiteBoxVerifiers.verifyBatchDriverLetGoOfPagesFault(engine, context);
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
@@ -502,9 +503,142 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
     @Test(timeout = 30_000)
     public void testExecutionMemoryLeavePinnedAndBatchOpenResumeFaults() throws Exception {
         assertMemoryLeak(() -> {
-            BatchTestHooks.verifyExecutionMemoryLeavePinnedFaults();
-            BatchTestHooks.verifyBatchOpenResumeSinkFailure(sqlExecutionContext);
+            verifyExecutionMemoryLeavePinnedFaults();
+            BatchWhiteBoxVerifiers.verifyBatchOpenResumeSinkFailure(sqlExecutionContext);
         });
+    }
+
+    private static void verifyExecutionMemoryLeavePinnedFaults() {
+        // Case 1: destroy() throws for one Kept; remaining Kept destroys, pinned Kept receives PinnedMemory, close() is safe.
+        {
+            final ExecutionMemory memory = new ExecutionMemory(null);
+            final AtomicInteger destroyed0 = new AtomicInteger();
+            final AtomicInteger destroyed1 = new AtomicInteger();
+            final AtomicReference<ExecutionMemory.PinnedMemory> pinnedRef = new AtomicReference<>();
+            try {
+                memory.setNext();
+                memory.begin(null);
+                final long[] addr0 = new long[]{memory.calloc(4096)};
+                final long[] addr1 = new long[]{memory.calloc(4096)};
+                final ExecutionMemory.Kept kept0 = new ExecutionMemory.Kept() {
+                    @Override
+                    public void destroy() {
+                        destroyed0.incrementAndGet();
+                        if (addr0[0] != 0) {
+                            addr0[0] = memory.free(addr0[0], 4096);
+                            memory.remove(this);
+                        }
+                    }
+
+                    @Override
+                    public void renew() {
+                    }
+                };
+                final ExecutionMemory.Kept kept1 = new ExecutionMemory.Kept() {
+                    @Override
+                    public void destroy() {
+                        destroyed1.incrementAndGet();
+                        if (addr1[0] != 0) {
+                            addr1[0] = memory.free(addr1[0], 4096);
+                        }
+                        // Deliberately throw before calling memory.remove(this)
+                        throw new RuntimeException("injected destroy fault");
+                    }
+
+                    @Override
+                    public void renew() {
+                    }
+                };
+                final ExecutionMemory.Kept kept2 = new ExecutionMemory.Kept() {
+                    @Override
+                    public void destroy() {
+                        memory.remove(this);
+                    }
+
+                    @Override
+                    public boolean isPinned() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean leave(ExecutionMemory.PinnedMemory pinned) {
+                        pinned.retain();
+                        pinnedRef.set(pinned);
+                        return true;
+                    }
+
+                    @Override
+                    public void renew() {
+                    }
+                };
+                memory.add(kept0);
+                memory.add(kept1);
+                memory.add(kept2);
+                final Throwable failure = memory.end(true, null);
+                Assert.assertNotNull("expected injected destroy fault", failure);
+                Assert.assertTrue(failure.getMessage(), failure.getMessage().contains("injected destroy fault"));
+                Assert.assertEquals(1, destroyed0.get());
+                Assert.assertEquals(1, destroyed1.get());
+                Assert.assertNotNull("expected pinned object to receive PinnedMemory", pinnedRef.get());
+                pinnedRef.get().release();
+            } finally {
+                memory.close();
+            }
+            Assert.assertEquals("ExecutionMemory.close() double-destroyed failed Kept", 1, destroyed1.get());
+        }
+
+        // Case 2: leave() itself throws; other Kept still destroys and pinned.release() still runs in finally.
+        {
+            final ExecutionMemory memory = new ExecutionMemory(null);
+            final AtomicInteger destroyed0 = new AtomicInteger();
+            try {
+                memory.setNext();
+                memory.begin(null);
+                final long[] addr0 = new long[]{memory.calloc(4096)};
+                final ExecutionMemory.Kept kept0 = new ExecutionMemory.Kept() {
+                    @Override
+                    public void destroy() {
+                        destroyed0.incrementAndGet();
+                        if (addr0[0] != 0) {
+                            addr0[0] = memory.free(addr0[0], 4096);
+                            memory.remove(this);
+                        }
+                    }
+
+                    @Override
+                    public void renew() {
+                    }
+                };
+                final ExecutionMemory.Kept faultyLeave = new ExecutionMemory.Kept() {
+                    @Override
+                    public void destroy() {
+                        memory.remove(this);
+                    }
+
+                    @Override
+                    public boolean isPinned() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean leave(ExecutionMemory.PinnedMemory pinned) {
+                        throw new RuntimeException("injected leave fault");
+                    }
+
+                    @Override
+                    public void renew() {
+                    }
+                };
+                memory.add(kept0);
+                memory.add(faultyLeave);
+                final Throwable failure = memory.end(true, null);
+                Assert.assertNotNull("expected injected leave fault", failure);
+                Assert.assertTrue(failure.getMessage(), failure.getMessage().contains("injected leave fault"));
+                Assert.assertEquals("expected kept0 destroy after leave fault", 1, destroyed0.get());
+            } finally {
+                memory.close();
+            }
+        }
     }
 
     /**
@@ -874,7 +1008,7 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
      */
     @Test(timeout = 30_000)
     public void testGatherConcurrentStopAndReleaseDrain() throws Exception {
-        assertOnWorkers(2, (engine, compiler, context) -> BatchTestHooks.verifyGatherConcurrentStopAndReleaseDrain(engine, context));
+        assertOnWorkers(2, (engine, compiler, context) -> BatchWhiteBoxVerifiers.verifyGatherConcurrentStopAndReleaseDrain(engine, context));
     }
 
     /**
@@ -892,7 +1026,7 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
                     RecordCursorFactory f1 = select("SELECT x, ts FROM sp");
                     RecordCursorFactory f2 = select("SELECT x, ts FROM sp")
             ) {
-                BatchTestHooks.verifySnapshotPagesCrossThreadReuseRace(f1, f2, sqlExecutionContext);
+                BatchOperatorWhiteBoxVerifiers.verifySnapshotPagesCrossThreadReuseRace(f1, f2, sqlExecutionContext);
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
@@ -905,7 +1039,7 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
      */
     @Test(timeout = 30_000)
     public void testBufferPoolLocalCacheAndSpentReopenFaults() throws Exception {
-        assertMemoryLeak(BatchTestHooks::verifyBufferPoolLocalCacheAndSpentReopenFaults);
+        assertMemoryLeak(BatchWhiteBoxVerifiers::verifyBufferPoolLocalCacheAndSpentReopenFaults);
     }
 
     /**
@@ -1090,7 +1224,7 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
                         throw new AssertionError(queryErr.get());
                     }
                     TestUtils.assertEquals(expected, actual);
-                    BatchTestHooks.assertReusableOpenClosed(factory);
+                    BatchWhiteBoxVerifiers.assertReusableOpenClosed(factory);
                 }
             }, walConfig, LOG);
         });

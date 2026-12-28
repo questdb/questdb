@@ -164,10 +164,6 @@ public final class ColumnView {
         return dataSize;
     }
 
-    public long getDictId() {
-        return dictId;
-    }
-
     public int getIdentityStart() {
         return identityStart;
     }

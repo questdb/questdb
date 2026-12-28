@@ -44,7 +44,8 @@ import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnBuffer;
 import io.questdb.griffin.batch.ColumnView;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.std.Chars;
@@ -95,16 +96,16 @@ public class BatchRuntimeWireBindRegressionTest extends AbstractCairoTest {
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select("SELECT id, s, payload, ts FROM " + tail)) {
                 node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024L);
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final PlanAnalysis evidence;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     TestUtils.assertCursor(expected.toString(), cursor, factory.getMetadata(), true, actual);
+                    evidence = metrics.metrics();
                 } finally {
                     node1.setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
                 }
                 Assert.assertTrue("expected BatchRecordCursorFactory", factory.getBaseFactory() instanceof BatchRecordCursorFactory);
-                final ExchangeEvidence evidence = new ExchangeEvidence();
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
-                Assert.assertTrue("expected fetch decodes accumulated across OOM retries", evidence.getFetchDecodes() > 0);
-                Assert.assertTrue("expected emitted batch bytes reported", evidence.getEmittedBatchBytes() > 0);
+                Assert.assertTrue("expected fetch decodes accumulated across OOM retries", evidence.getMetric(Metric.FETCH_DECODES) > 0);
+                Assert.assertTrue("expected emitted batch bytes reported", evidence.getMetric(Metric.EMITTED_BATCH_BYTES) > 0);
             } finally {
                 sqlExecutionContext.setQueryEngine(prev);
             }

@@ -99,10 +99,6 @@ public final class ParquetFile {
         return openId;
     }
 
-    public boolean isDirect() {
-        return isDirect;
-    }
-
     /**
      * Lazily reads the Parquet Thrift footer (coalesced with the contiguous page-index tail when
      * the tail fits within {@link #MAX_SINGLE_TAIL_READ_BYTES}) once for this open file and
@@ -534,10 +530,6 @@ public final class ParquetFile {
      * and reads its metadata as of the snapshot, in which the file has {@code committedSize} bytes. What it opened stays
      * with the partition when it fails, see {@link #close()}.
      */
-    void open(Path path, long committedSize, boolean isDirect) {
-        open(path, committedSize, isDirect, 0);
-    }
-
     void open(Path path, long committedSize, boolean isDirect, int metadataSlot) {
         final int partitionPathLen = path.size();
         final CharSequence metadataFile = metadataSlot == 0

@@ -27,7 +27,6 @@ package io.questdb.test.griffin.batch;
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
-import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -38,9 +37,9 @@ import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.BatchTestHooks;
-import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.batch.PlanAnalysis.Metric;
 import io.questdb.griffin.batch.SegmentInput;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.mp.WorkerPoolMode;
@@ -95,7 +94,7 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                     "SELECT v FROM t UNION ALL SELECT -v FROM t LIMIT 5",
             }) {
                 assertLaunches(true, sql, engine, compiler, context, runtime);
-                Assert.assertEquals(sql, 1, assertRows(sql, compiler, context).getActiveDrivers());
+                Assert.assertEquals(sql, 1, assertRows(sql, compiler, context).getMetric(Metric.ACTIVE_DRIVERS));
             }
         });
     }
@@ -169,7 +168,7 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                     "SELECT v FROM t WHERE v % 3 = 0 LIMIT -5",
             }) {
                 assertLaunches(false, sql, engine, compiler, context, runtime);
-                Assert.assertEquals(sql, 5, assertRows(sql, compiler, context).getActiveDrivers());
+                Assert.assertEquals(sql, 5, assertRows(sql, compiler, context).getMetric(Metric.ACTIVE_DRIVERS));
             }
         });
     }
@@ -188,7 +187,7 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                     "SELECT * FROM p WHERE s = 's7' LIMIT 5",
             }) {
                 assertLaunches(true, sql, engine, compiler, context, runtime);
-                Assert.assertEquals(sql, 1, assertRows(sql, compiler, context).getActiveDrivers());
+                Assert.assertEquals(sql, 1, assertRows(sql, compiler, context).getMetric(Metric.ACTIVE_DRIVERS));
             }
         });
     }
@@ -211,13 +210,13 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                         final StringSink expected = new StringSink();
                         TestUtils.printSql(compiler, context, "SELECT v FROM " + table + " LIMIT " + rows, expected);
                         context.setQueryEngine(QueryEngine.BATCH);
-                        final ExchangeEvidence evidence = new ExchangeEvidence();
-                        try (RecordCursor cursor = factory.getCursor(context)) {
+                        final PlanAnalysis evidence;
+                        try (BatchMetrics scope = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                            evidence = scope.metrics();
                         }
                         if (rows > 0) {
-                            Assert.assertEquals(table + ", rows=" + rows, rows <= 2_048 ? 1 : 5, evidence.getActiveDrivers());
+                            Assert.assertEquals(table + ", rows=" + rows, rows <= 2_048 ? 1 : 5, evidence.getMetric(Metric.ACTIVE_DRIVERS));
                         }
                     }
                 }
@@ -313,10 +312,10 @@ public class BatchSmallDataTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE t AS (SELECT x v, (x * 864_000_000)::TIMESTAMP ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
             for (String call : new String[]{"count(*)", "sum(v)"}) {
                 final String sql = "SELECT ts, " + call + " c FROM t SAMPLE BY 1d";
-                Assert.assertEquals(sql, 201 + 1, assertRows(sql, compiler, context).getMorsels());
+                Assert.assertEquals(sql, 201 + 1, assertRows(sql, compiler, context).getMetric(Metric.MORSELS));
                 // the third bucket ends in the fourth partition, and 5 drivers run up to 20 morsels ahead of the one the query
                 // reads
-                final long morsels = assertRows(sql + " LIMIT 3", compiler, context).getMorsels();
+                final long morsels = assertRows(sql + " LIMIT 3", compiler, context).getMetric(Metric.MORSELS);
                 Assert.assertTrue(sql + ", morsels=" + morsels, morsels <= 4 + 20);
             }
         });
@@ -377,15 +376,15 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                         "SELECT * FROM t LIMIT -5",
                         "SELECT * FROM t LIMIT -7, -2",
                 }) {
-                    final ExchangeEvidence evidence = assertRowsNoLaunches(sql, compiler, context, runtime);
-                    Assert.assertTrue(sql + ", drivers=" + evidence.getActiveDrivers(), evidence.getActiveDrivers() <= 1);
-                    Assert.assertTrue(sql + ", morsels=" + evidence.getMorsels(), evidence.getMorsels() <= 1);
+                    final PlanAnalysis evidence = assertRowsNoLaunches(sql, compiler, context, runtime);
+                    Assert.assertTrue(sql + ", drivers=" + evidence.getMetric(Metric.ACTIVE_DRIVERS), evidence.getMetric(Metric.ACTIVE_DRIVERS) <= 1);
+                    Assert.assertTrue(sql + ", morsels=" + evidence.getMetric(Metric.MORSELS), evidence.getMetric(Metric.MORSELS) <= 1);
                     if (!isExplicitRead()) {
                         // Single-frame mapped reads run directly on driver 0 via MorselSource.tryBindSingleFrame
                         // with zero fiber launches, zero BufferPool allocations, and zero FrameStorages.
-                        Assert.assertEquals(sql + ", freshColumns", 0, evidence.getFreshColumns());
-                        Assert.assertEquals(sql + ", freshMappings", 0, evidence.getFreshMappings());
-                        Assert.assertEquals(sql + ", builtStorages", 0, evidence.getBuiltStorages());
+                        Assert.assertEquals(sql + ", freshColumns", 0, evidence.getMetric(Metric.FRESH_COLUMNS));
+                        Assert.assertEquals(sql + ", freshMappings", 0, evidence.getMetric(Metric.FRESH_MAPPINGS));
+                        Assert.assertEquals(sql + ", builtStorages", 0, evidence.getMetric(Metric.BUILT_STORAGES));
                     }
                 }
                 engine.execute("DROP TABLE t", context);
@@ -605,14 +604,14 @@ public class BatchSmallDataTest extends AbstractCairoTest {
      * Expects {@code expected} from {@code factory}, twice from one cursor, and {@code drivers} drivers in all.
      */
     private static void assertDrivers(int drivers, String expected, RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
-        final ExchangeEvidence evidence = new ExchangeEvidence();
-        try (RecordCursor cursor = factory.getCursor(context)) {
+        final PlanAnalysis evidence;
+        try (BatchMetrics scope = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
             cursor.toTop();
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-            ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+            evidence = scope.metrics();
         }
-        Assert.assertEquals(expected, drivers, evidence.getActiveDrivers());
+        Assert.assertEquals(expected, drivers, evidence.getMetric(Metric.ACTIVE_DRIVERS));
     }
 
     /**
@@ -620,9 +619,9 @@ public class BatchSmallDataTest extends AbstractCairoTest {
      * the step that runs the most.
      */
     private static void assertDrivers(String sql, long morsels, int drivers, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
-        final ExchangeEvidence evidence = assertRows(sql, compiler, context);
-        Assert.assertEquals(sql, morsels, evidence.getMorsels());
-        Assert.assertEquals(sql, drivers, evidence.getActiveDrivers());
+        final PlanAnalysis evidence = assertRows(sql, compiler, context);
+        Assert.assertEquals(sql, morsels, evidence.getMetric(Metric.MORSELS));
+        Assert.assertEquals(sql, drivers, evidence.getMetric(Metric.ACTIVE_DRIVERS));
     }
 
     /**
@@ -685,22 +684,22 @@ public class BatchSmallDataTest extends AbstractCairoTest {
     /**
      * Expects the rows of legacy from the batch engine, and returns what its execution cost.
      */
-    private static ExchangeEvidence assertRows(String sql, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
+    private static PlanAnalysis assertRows(String sql, SqlCompiler compiler, SqlExecutionContext context) throws SqlException {
         return assertRowsNoLaunches(sql, compiler, context, null);
     }
 
-    private static ExchangeEvidence assertRowsNoLaunches(String sql, SqlCompiler compiler, SqlExecutionContext context,
-                                                         FiberRuntime runtime) throws SqlException {
+    private static PlanAnalysis assertRowsNoLaunches(String sql, SqlCompiler compiler, SqlExecutionContext context,
+                                                     FiberRuntime runtime) throws SqlException {
         context.setQueryEngine(QueryEngine.LEGACY);
         final StringSink expected = new StringSink();
         TestUtils.printSql(compiler, context, sql, expected);
         context.setQueryEngine(QueryEngine.BATCH);
         final long launches = runtime != null ? runtime.getLaunchCount(LaunchResult.LAUNCHED) : 0;
-        final ExchangeEvidence evidence = new ExchangeEvidence();
+        final PlanAnalysis evidence;
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-            try (RecordCursor cursor = factory.getCursor(context)) {
+            try (BatchMetrics scope = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
                 TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-                ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                evidence = scope.metrics();
             }
         }
         if (runtime != null) {
@@ -710,7 +709,7 @@ public class BatchSmallDataTest extends AbstractCairoTest {
     }
 
     private static boolean isExplicitRead() {
-        return configuration.getBatchReadMode() != ColumnReadMode.MMAP;
+        return configuration.getBatchReadMode().isExplicit();
     }
 
     /**

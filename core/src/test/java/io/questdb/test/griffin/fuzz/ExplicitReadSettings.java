@@ -25,7 +25,7 @@
 package io.questdb.test.griffin.fuzz;
 
 import io.questdb.PropertyKey;
-import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.std.Chars;
 import io.questdb.std.Hash;
 import io.questdb.std.Rnd;
@@ -83,16 +83,13 @@ public record ExplicitReadSettings(boolean isExplicitRead, int readWorkerCount, 
         if (pinnedReadMode == null || Chars.equalsLowerCaseAscii(pinnedReadMode, "random")) {
             isExplicitRead = isPickedExplicit;
             isDirectIo = isPickedDirectIo;
-        } else if (Chars.equalsLowerCaseAscii(pinnedReadMode, "direct_io")) {
-            isExplicitRead = true;
-            isDirectIo = true;
         } else {
-            final ColumnReadMode mode = ColumnReadMode.of(pinnedReadMode);
+            final ScanReadMode mode = ScanReadMode.of(pinnedReadMode);
             if (mode == null) {
                 throw new IllegalArgumentException("unknown batch read mode: " + pinnedReadMode);
             }
-            isExplicitRead = mode == ColumnReadMode.IO;
-            isDirectIo = isPickedDirectIo;
+            isExplicitRead = mode.isExplicit();
+            isDirectIo = mode == ScanReadMode.DIRECT_IO || (mode == ScanReadMode.IO && isPickedDirectIo);
         }
         return new ExplicitReadSettings(
                 isExplicitRead,
@@ -108,10 +105,9 @@ public record ExplicitReadSettings(boolean isExplicitRead, int readWorkerCount, 
      * Sets the run's configuration; the file read pool takes its worker count as the engine opens it.
      */
     public void apply(Overrides overrides) {
-        overrides.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isExplicitRead ? "io" : "mmap");
+        overrides.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isExplicitRead ? (isDirectIo ? "direct_io" : "io") : "mmap");
         if (isExplicitRead) {
             overrides.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, readWorkerCount);
-            overrides.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, isDirectIo);
             overrides.setBatchReadWindowByteLimit(windowByteLimit);
             overrides.setBatchReadLateFractionLimit(lateFractionLimit);
             overrides.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES, lateGapBytes);

@@ -2355,7 +2355,6 @@ final class WindowJoinDecomposition implements OptimiserPass {
                 }
             }
         }
-        projOutput.setTimestampIndex(origOutput.getTimestampIndex());
         hasRewrittenAny = true;
         return project;
     }
