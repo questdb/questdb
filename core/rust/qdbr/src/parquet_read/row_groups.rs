@@ -2771,6 +2771,7 @@ impl ParquetDecoder {
                                 allow_borrowed_varchar,
                                 want_dict_codes,
                                 defer_varchar_slice_fixup: false,
+                                is_returning_chunk_rows: false,
                             },
                         )
                     })
@@ -3037,6 +3038,7 @@ impl ParquetDecoder {
                 allow_borrowed_varchar,
                 want_dict_codes,
                 defer_varchar_slice_fixup: false,
+                is_returning_chunk_rows: true,
             },
         )
     }

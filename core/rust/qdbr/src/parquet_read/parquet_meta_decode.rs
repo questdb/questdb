@@ -531,6 +531,7 @@ pub fn decode_row_group(
                 allow_borrowed_varchar,
                 want_dict_codes,
                 defer_varchar_slice_fixup: false,
+                is_returning_chunk_rows: false,
             },
         );
         if chunk_decoded.is_err() {
@@ -539,9 +540,7 @@ pub fn decode_row_group(
                 progress.chunk(column_idx).discard();
             }
         }
-        decoded = chunk_decoded?
-            .min(row_group_hi)
-            .saturating_sub(row_group_lo);
+        decoded = chunk_decoded?;
 
         if will_copy_varchar_slices && column_chunk_bufs.dict_id == 0 {
             copy_varchar_slices(column_chunk_bufs)?;
@@ -963,6 +962,7 @@ pub fn decode_row_group_range(
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
                     defer_varchar_slice_fixup: rg != row_group_hi_idx,
+                    is_returning_chunk_rows: false,
                 },
             )?;
             if takes_counted_top {
@@ -1093,6 +1093,7 @@ pub fn decode_row_group_range_step_from_buffers(
                 allow_borrowed_varchar: false,
                 want_dict_codes: false,
                 defer_varchar_slice_fixup: !is_last,
+                is_returning_chunk_rows: false,
             },
         )?;
         if takes_counted_top {
@@ -1239,6 +1240,7 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
                 allow_borrowed_varchar,
                 want_dict_codes,
                 defer_varchar_slice_fixup: false,
+                is_returning_chunk_rows: false,
             },
         );
         if chunk_decoded.is_err() {

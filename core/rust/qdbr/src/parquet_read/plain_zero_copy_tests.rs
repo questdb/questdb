@@ -106,6 +106,7 @@ fn decode_column_chunk_with_borrow(
             allow_borrowed_varchar,
             want_dict_codes: false,
             defer_varchar_slice_fixup: false,
+            is_returning_chunk_rows: false,
         },
     )
 }

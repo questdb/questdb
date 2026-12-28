@@ -73,6 +73,7 @@ final class NullRowEvaluator implements Mutable {
     private final ObjList<ArgumentValues> argumentValues = new ObjList<>();
     private final OptimiserContext context;
     private final RetainedCapacity depthRoom = new RetainedCapacity(0);
+    private final ObjList<BoundExpression> droppedWithSubqueries = new ObjList<>();
     // the NullValue of the expression fold() returned last
     private int foldedValue;
     private @Nullable IntPredicate nullColumns;
@@ -90,6 +91,7 @@ final class NullRowEvaluator implements Mutable {
     public void clear() {
         final int retainedDepths = depthRoom.endUse(usedDepths);
         usedDepths = 0;
+        droppedWithSubqueries.clear();
         if (argumentValues.size() > retainedDepths) {
             argumentValues.remove(retainedDepths, argumentValues.size() - 1);
         }
@@ -372,7 +374,7 @@ final class NullRowEvaluator implements Mutable {
         boolean hasIdentityConstant = false;
         int observedCount = 0;
         int lastObservedIndex = -1;
-        boolean allConstants = true;
+        boolean isAllConstants = true;
         for (int i = 0; i < count; i++) {
             final BoundExpression argument = arguments.getQuick(i);
             if (SqlExecutionRequirements.isObservedIncludingSubqueries(argument)) {
@@ -388,7 +390,7 @@ final class NullRowEvaluator implements Mutable {
                     hasIdentityConstant = true;
                 }
             } else {
-                allConstants = false;
+                isAllConstants = false;
             }
         }
         if (deciderIndex >= 0 && (observedCount == 0 || observedCount == 1 && lastObservedIndex == deciderIndex)) {
@@ -409,7 +411,7 @@ final class NullRowEvaluator implements Mutable {
         if (!hasIdentityConstant) {
             return null;
         }
-        if (allConstants && deciderIndex < 0 && observedCount == 0) {
+        if (isAllConstants && deciderIndex < 0 && observedCount == 0) {
             final ConstantExpression last = (ConstantExpression) arguments.getQuick(count - 1);
             foldedValue = identity ? NullValue.TRUE : NullValue.FALSE;
             final RequirementFact fact = firstAdministrative(call, arguments);
@@ -485,39 +487,38 @@ final class NullRowEvaluator implements Mutable {
         if (hasKeptConstant) {
             return null;
         }
-        ObjList<BoundExpression> droppedWithSubqueries = null;
-        int write = 0;
-        for (int i = 0; i < count; i++) {
-            final BoundExpression argument = arguments.getQuick(i);
-            if (argument instanceof ConstantExpression constant
-                    && constant.getBooleanValue() == identity
-                    && !SqlExecutionRequirements.isObservedIncludingSubqueries(constant)
-                    && RequirementFact.firstAdministrative(constant) == null) {
-                if (hasDroppedSubqueries && rewriter.hasTrackedSubqueries(constant)) {
-                    if (droppedWithSubqueries == null) {
-                        droppedWithSubqueries = new ObjList<>();
+        droppedWithSubqueries.clear();
+        try {
+            int write = 0;
+            for (int i = 0; i < count; i++) {
+                final BoundExpression argument = arguments.getQuick(i);
+                if (argument instanceof ConstantExpression constant
+                        && constant.getBooleanValue() == identity
+                        && !SqlExecutionRequirements.isObservedIncludingSubqueries(constant)
+                        && RequirementFact.firstAdministrative(constant) == null) {
+                    if (hasDroppedSubqueries && rewriter.hasTrackedSubqueries(constant)) {
+                        droppedWithSubqueries.add(constant);
                     }
-                    droppedWithSubqueries.add(constant);
+                } else {
+                    arguments.setQuick(write, argument);
+                    values.setQuick(write++, values.getQuick(i));
                 }
-            } else {
-                arguments.setQuick(write, argument);
-                values.setQuick(write++, values.getQuick(i));
             }
-        }
-        foldedValue = values.getQuick(0);
-        for (int i = 1; i < keptCount; i++) {
-            final int value = values.getQuick(i);
-            foldedValue = foldedValue == NullValue.MAY_FAIL || value == NullValue.MAY_FAIL ? NullValue.MAY_FAIL : NullValue.and(foldedValue, value);
-        }
-        // an AND, for an OR has two arguments
-        arguments.setPos(keptCount);
-        final BoundExpression result = rewriter.replaceConjuncts(call, arguments);
-        if (droppedWithSubqueries != null) {
+            foldedValue = values.getQuick(0);
+            for (int i = 1; i < keptCount; i++) {
+                final int value = values.getQuick(i);
+                foldedValue = foldedValue == NullValue.MAY_FAIL || value == NullValue.MAY_FAIL ? NullValue.MAY_FAIL : NullValue.and(foldedValue, value);
+            }
+            // an AND, for an OR has two arguments
+            arguments.setPos(keptCount);
+            final BoundExpression result = rewriter.replaceConjuncts(call, arguments);
             for (int i = 0, n = droppedWithSubqueries.size(); i < n; i++) {
                 rewriter.collectSubqueriesOnto(result, droppedWithSubqueries.getQuick(i));
             }
+            return result;
+        } finally {
+            droppedWithSubqueries.clear();
         }
-        return result;
     }
 
     /**

@@ -1,9 +1,9 @@
 //! Reusable-context ZSTD page decompression into uninitialized buffer capacity.
 //!
-//! `parquet2::compression::decompress_page` creates a fresh ZSTD decoder for every page.
-//! Reusing a `zstd_safe::DCtx` across the pages decoded through a `DecodeContext` avoids
-//! re-initializing the ~96 KiB decompression context on every ZSTD page while still writing
-//! straight into spare buffer capacity and rejecting any decompressed size mismatch.
+//! `zstd_decompress_page` binds the reusable `zstd_safe::DCtx` (~96 KiB) lifetime to
+//! `DecodeContext`, avoiding `parquet2`'s permanent per-thread TLS `DCtx` and `RefCell`
+//! borrow while enabling per-context reuse tracking, writing straight into spare buffer
+//! capacity, and rejecting any decompressed size mismatch.
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use std::io::Cursor;

@@ -323,6 +323,7 @@ impl Decode {
             allow_borrowed_varchar: true,
             want_dict_codes,
             defer_varchar_slice_fixup: false,
+            is_returning_chunk_rows: false,
         };
         let (bufs, chunk, info) = (&mut self.bufs, file.chunk(column), col_info(tag));
         match rows {
@@ -618,6 +619,7 @@ fn a_decode_short_of_memory_grows_page_by_page() -> ParquetResult<()> {
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )?;
         }

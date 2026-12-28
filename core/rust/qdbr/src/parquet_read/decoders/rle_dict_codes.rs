@@ -1208,6 +1208,7 @@ mod tests {
                     allow_borrowed_varchar: false,
                     want_dict_codes: true,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )
             .unwrap();
@@ -1247,6 +1248,7 @@ mod tests {
                     allow_borrowed_varchar: false,
                     want_dict_codes: true,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )
             .unwrap();
@@ -1567,6 +1569,7 @@ mod tests {
                             allow_borrowed_varchar: allow_borrow,
                             want_dict_codes: true,
                             defer_varchar_slice_fixup: false,
+                            is_returning_chunk_rows: true,
                         },
                     )
                     .unwrap();
@@ -1618,6 +1621,7 @@ mod tests {
                             allow_borrowed_varchar: true,
                             want_dict_codes: true,
                             defer_varchar_slice_fixup: false,
+                            is_returning_chunk_rows: true,
                         },
                     )
                     .unwrap();
@@ -1750,6 +1754,7 @@ mod tests {
                     allow_borrowed_varchar: false,
                     want_dict_codes: true,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )
             .unwrap();
@@ -1782,6 +1787,7 @@ mod tests {
                     allow_borrowed_varchar: false,
                     want_dict_codes: true,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )
             .unwrap();
@@ -1815,6 +1821,7 @@ mod tests {
                     allow_borrowed_varchar: false,
                     want_dict_codes: true,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             );
             assert!(full_res.is_err());

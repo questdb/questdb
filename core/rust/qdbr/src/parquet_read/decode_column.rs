@@ -107,6 +107,11 @@ pub(crate) struct DecodeColumnOptions<'a> {
     /// intermediate row group converts spill offsets into raw `data_vec` pointers that
     /// would dangle if a subsequent row group appends to `data_vec` and reallocates it.
     pub(crate) defer_varchar_slice_fixup: bool,
+    /// Whether `decode_column_chunk_with_options` returns the full chunk row count instead of
+    /// the rows decoded in `[row_lo, row_hi)`. Callers that only need the decoded window count
+    /// set this to `false`, which also stops reading trailing pages past `row_hi` for repeated
+    /// (`max_rep_level > 0`) columns.
+    pub(crate) is_returning_chunk_rows: bool,
 }
 
 /// Decode a single i64 timestamp value from a column chunk. Both the `_pm`
@@ -243,7 +248,7 @@ pub fn decode_column_chunk_with_params(
     records_top_rows: bool,
     window: Option<WindowDecode<'_>>,
 ) -> ParquetResult<usize> {
-    let rc = decode_column_chunk_with_options(
+    decode_column_chunk_with_options(
         ctx,
         bufs,
         chunk,
@@ -263,9 +268,9 @@ pub fn decode_column_chunk_with_params(
             allow_borrowed_varchar: false,
             want_dict_codes: false,
             defer_varchar_slice_fixup: false,
+            is_returning_chunk_rows: false,
         },
-    )?;
-    Ok(rc.min(row_hi).saturating_sub(row_lo))
+    )
 }
 
 /// Returns the fixed byte width when `(physical_type, tag)` has an exact binary-identical
@@ -795,6 +800,7 @@ pub(crate) fn decode_column_chunk_with_options(
         allow_borrowed_varchar,
         want_dict_codes,
         defer_varchar_slice_fixup,
+        is_returning_chunk_rows,
     } = opts;
     if !reset_bufs && (bufs.borrowed_data || bufs.dict_id != 0) {
         return Err(fmt_err!(
@@ -1135,11 +1141,16 @@ pub(crate) fn decode_column_chunk_with_options(
                                 }
                             };
                             row_count = checked_row_end(page_row, page_row_count)?;
-                            if row_count >= row_hi && chunk.descriptor.max_rep_level == 0 {
-                                if let Ok(total) = usize::try_from(chunk.num_values) {
-                                    row_count = row_count.max(total);
+                            if row_count >= row_hi {
+                                if !is_returning_chunk_rows {
+                                    break;
                                 }
-                                break;
+                                if chunk.descriptor.max_rep_level == 0 {
+                                    if let Ok(total) = usize::try_from(chunk.num_values) {
+                                        row_count = row_count.max(total);
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1148,6 +1159,11 @@ pub(crate) fn decode_column_chunk_with_options(
             }
         }
     };
+    let decoded_rows = if is_returning_chunk_rows {
+        row_count
+    } else {
+        row_count.min(row_hi).saturating_sub(row_lo)
+    };
     finish_chunk_decode(
         is_varchar_slice,
         defer_varchar_slice_fixup,
@@ -1155,7 +1171,7 @@ pub(crate) fn decode_column_chunk_with_options(
         varchar_slice_page_bufs,
         varchar_slice_dict_bufs,
         top_rows,
-        row_count,
+        decoded_rows,
     )
 }
 
@@ -2200,6 +2216,7 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
             allow_borrowed_varchar: false,
             want_dict_codes: false,
             defer_varchar_slice_fixup: false,
+            is_returning_chunk_rows: false,
         },
     )
 }
@@ -4512,6 +4529,7 @@ mod tests {
                     allow_borrowed_varchar: true,
                     want_dict_codes: false,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: true,
                 },
             )
             .unwrap();
@@ -4568,6 +4586,7 @@ mod tests {
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )
             .unwrap();
@@ -4619,6 +4638,7 @@ mod tests {
                     allow_borrowed_varchar: true,
                     want_dict_codes,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )
             .unwrap();
@@ -4666,6 +4686,7 @@ mod tests {
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )
             .unwrap();
@@ -4702,6 +4723,7 @@ mod tests {
                     allow_borrowed_varchar: true,
                     want_dict_codes: false,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )
             .unwrap();
@@ -4730,6 +4752,7 @@ mod tests {
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 };
                 if fill_nulls {
                     super::decode_column_chunk_filtered_with_options::<true>(
@@ -4789,6 +4812,7 @@ mod tests {
                     allow_borrowed_varchar: true,
                     want_dict_codes: true,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )
             .unwrap();
@@ -4871,6 +4895,7 @@ mod tests {
                         allow_borrowed_varchar: true,
                         want_dict_codes: false,
                         defer_varchar_slice_fixup: false,
+                        is_returning_chunk_rows: false,
                     },
                 )
                 .unwrap();
@@ -4903,6 +4928,7 @@ mod tests {
                             allow_borrowed_varchar: true,
                             want_dict_codes: false,
                             defer_varchar_slice_fixup: false,
+                            is_returning_chunk_rows: false,
                         },
                     )
                     .unwrap();
@@ -4970,6 +4996,7 @@ mod tests {
                         allow_borrowed_varchar: false,
                         want_dict_codes: false,
                         defer_varchar_slice_fixup: false,
+                        is_returning_chunk_rows: false,
                     },
                 )
                 .unwrap();
@@ -5007,6 +5034,7 @@ mod tests {
                         allow_borrowed_varchar: false,
                         want_dict_codes: false,
                         defer_varchar_slice_fixup: false,
+                        is_returning_chunk_rows: false,
                     },
                 )
                 .unwrap_err();
@@ -5057,6 +5085,7 @@ mod tests {
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
                     defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
                 },
             )
             .unwrap();
@@ -5249,5 +5278,272 @@ mod tests {
         assert!(dctx.varchar_slice_dict_bufs_scratch.is_empty());
         assert_eq!(alloc(&dctx.varchar_slice_dict_bufs_scratch), dict_alloc);
         assert_eq!(dctx.varchar_slice_page_bufs_scratch.capacity(), 0);
+    }
+
+    #[test]
+    fn repeated_array_chunk_stops_early_before_corrupt_trailing_page() {
+        use parquet::basic::{Compression as P1Compression, Repetition as P1Repetition};
+        use parquet::data_type::DoubleType;
+        use parquet::file::properties::{WriterProperties, WriterVersion};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::types::Type;
+        use parquet2::read::{SlicePageReader, SlicedPage};
+        use qdb_core::col_type::encode_array_type;
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        const ROWS: usize = 30;
+        let elem = Type::primitive_type_builder("element", parquet::basic::Type::DOUBLE)
+            .with_repetition(P1Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let list = Type::group_type_builder("list")
+            .with_repetition(P1Repetition::REPEATED)
+            .with_fields(vec![Arc::new(elem)])
+            .build()
+            .unwrap();
+        let col_field = Type::group_type_builder("arr")
+            .with_repetition(P1Repetition::OPTIONAL)
+            .with_converted_type(parquet::basic::ConvertedType::LIST)
+            .with_fields(vec![Arc::new(list)])
+            .build()
+            .unwrap();
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![Arc::new(col_field)])
+                .build()
+                .unwrap(),
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_writer_version(WriterVersion::PARQUET_1_0)
+                .set_compression(P1Compression::UNCOMPRESSED)
+                .set_dictionary_enabled(false)
+                .set_data_page_size_limit(64)
+                .set_write_batch_size(4)
+                .build(),
+        );
+
+        let mut parquet_bytes = Vec::new();
+        {
+            let mut cursor = Cursor::new(&mut parquet_bytes);
+            let mut writer = SerializedFileWriter::new(&mut cursor, schema, props).unwrap();
+            let mut rg = writer.next_row_group().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            for r in 0..ROWS {
+                let base = (r * 3) as f64;
+                col.typed::<DoubleType>()
+                    .write_batch(
+                        &[base, base + 0.5, base + 1.0],
+                        Some(&[3, 3, 3]),
+                        Some(&[0, 1, 1]),
+                    )
+                    .unwrap();
+            }
+            col.close().unwrap();
+            rg.close().unwrap();
+            writer.close().unwrap();
+        }
+
+        let mut cursor = Cursor::new(&parquet_bytes);
+        let meta = parquet2::read::read_metadata(&mut cursor).unwrap();
+        let col_meta = &meta.row_groups[0].columns()[0];
+        let (start, len) = col_meta.byte_range();
+        let raw_chunk = parquet_bytes[start as usize..(start + len) as usize].to_vec();
+        let desc = &meta.schema_descr.columns()[0].descriptor;
+        assert!(
+            desc.max_rep_level > 0,
+            "array column must have max_rep_level > 0"
+        );
+        let descriptor = reconstruct_descriptor(
+            5,
+            0,
+            desc.max_rep_level as u8,
+            desc.max_def_level as u8,
+            desc.primitive_type.field_info.repetition,
+        );
+        let array_type = encode_array_type(ColumnTypeTag::Double, 1).unwrap();
+        let col_info = QdbMetaCol {
+            column_type: array_type,
+            column_top: 0,
+            format: None,
+            ascii: None,
+            id: None,
+        };
+
+        // Measure rows in page 0 and byte offset of page 1 so we can corrupt the trailing pages.
+        let mut reader = SlicePageReader::from_parts(
+            &raw_chunk,
+            0,
+            raw_chunk.len(),
+            parquet2::compression::Compression::Uncompressed,
+            descriptor.clone(),
+            col_meta.metadata().num_values,
+            usize::MAX,
+        )
+        .unwrap();
+        let first_page = reader.next().expect("page 0 must exist").unwrap();
+        let page0_rows = match first_page {
+            SlicedPage::Data(p) => {
+                let mut scratch = Vec::new();
+                let decompressed =
+                    super::decompress_sliced_data(&p, &mut scratch, &mut None).unwrap();
+                super::page_row_count(&decompressed, array_type).unwrap()
+            }
+            SlicedPage::Dict(_) => panic!("dictionary encoding was disabled"),
+        };
+        assert!(
+            page0_rows > 0 && page0_rows < ROWS,
+            "expected multi-page array chunk, got page0_rows={page0_rows} of {ROWS}"
+        );
+        let page1_offset = reader.offset();
+        assert!(page1_offset < raw_chunk.len());
+
+        // Corrupt page 1's header so reading past page 0 fails.
+        let mut corrupt_chunk = raw_chunk.clone();
+        for b in &mut corrupt_chunk[page1_offset..] {
+            *b = 0xFF;
+        }
+
+        let make_raw_chunk = || ColumnChunk {
+            bytes: raw_chunk.as_slice().into(),
+            compression: parquet2::compression::Compression::Uncompressed,
+            descriptor: descriptor.clone(),
+            num_values: col_meta.metadata().num_values,
+        };
+        let make_corrupt_chunk = || ColumnChunk {
+            bytes: corrupt_chunk.as_slice().into(),
+            compression: parquet2::compression::Compression::Uncompressed,
+            descriptor: descriptor.clone(),
+            num_values: col_meta.metadata().num_values,
+        };
+
+        let tas = TestAllocatorState::new();
+        let mut expected_bufs = ColumnChunkBuffers::new(tas.allocator());
+        let mut expected_ctx = DecodeContext::new(raw_chunk.as_ptr(), raw_chunk.len() as u64);
+        let expected_rc = super::decode_column_chunk_with_params(
+            &mut expected_ctx,
+            &mut expected_bufs,
+            make_raw_chunk(),
+            col_info,
+            0,
+            page0_rows,
+            "arr",
+            0,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(expected_rc, page0_rows);
+
+        // `is_returning_chunk_rows: false` (via `decode_column_chunk_with_params`) stops at
+        // `row_hi == page0_rows` without touching the corrupt trailing page.
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        let mut ctx = DecodeContext::new(corrupt_chunk.as_ptr(), corrupt_chunk.len() as u64);
+        let rc = super::decode_column_chunk_with_params(
+            &mut ctx,
+            &mut bufs,
+            make_corrupt_chunk(),
+            col_info,
+            0,
+            page0_rows,
+            "arr",
+            0,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rc, page0_rows);
+        assert_eq!(bufs.aux_vec.as_slice(), expected_bufs.aux_vec.as_slice());
+        assert_eq!(bufs.data_vec.as_slice(), expected_bufs.data_vec.as_slice());
+
+        // Non-zero `row_lo` returns only the decoded window length without touching page 1.
+        if page0_rows > 1 {
+            let sub_rc = super::decode_column_chunk_with_params(
+                &mut ctx,
+                &mut bufs,
+                make_corrupt_chunk(),
+                col_info,
+                1,
+                page0_rows,
+                "arr",
+                0,
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(sub_rc, page0_rows - 1);
+        }
+
+        // Reading past `page0_rows` hits the corrupt trailing page and fails.
+        assert!(super::decode_column_chunk_with_params(
+            &mut ctx,
+            &mut bufs,
+            make_corrupt_chunk(),
+            col_info,
+            0,
+            ROWS,
+            "arr",
+            0,
+            true,
+            false,
+            None,
+        )
+        .is_err());
+
+        // `is_returning_chunk_rows: true` on a repeated column must keep scanning pages to count
+        // total rows, so it returns `ROWS` on the intact chunk and rejects the corrupt trailing page.
+        let full_rc = super::decode_column_chunk_with_options(
+            &mut expected_ctx,
+            &mut expected_bufs,
+            make_raw_chunk(),
+            col_info,
+            super::DecodeColumnOptions {
+                row_lo: 0,
+                row_hi: page0_rows,
+                column_name: "arr",
+                row_group_index: 0,
+                reset_bufs: true,
+                records_top_rows: false,
+                window: None,
+                offset_index: None,
+                page_index: None,
+                col_index: 0,
+                allow_borrowed_data: false,
+                allow_borrowed_varchar: false,
+                want_dict_codes: false,
+                defer_varchar_slice_fixup: false,
+                is_returning_chunk_rows: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(full_rc, ROWS);
+        assert!(super::decode_column_chunk_with_options(
+            &mut ctx,
+            &mut bufs,
+            make_corrupt_chunk(),
+            col_info,
+            super::DecodeColumnOptions {
+                row_lo: 0,
+                row_hi: page0_rows,
+                column_name: "arr",
+                row_group_index: 0,
+                reset_bufs: true,
+                records_top_rows: false,
+                window: None,
+                offset_index: None,
+                page_index: None,
+                col_index: 0,
+                allow_borrowed_data: false,
+                allow_borrowed_varchar: false,
+                want_dict_codes: false,
+                defer_varchar_slice_fixup: false,
+                is_returning_chunk_rows: true,
+            },
+        )
+        .is_err());
     }
 }

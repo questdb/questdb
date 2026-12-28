@@ -65,9 +65,9 @@ final class ValueListMerge implements OptimiserPass, PlanExpressionVisitor {
     // By term, the next test of the same value, or NONE.
     private final IntList next = new IntList();
     private final PlanRewriter plans = this::mergeReads;
-    private final BoundExpressionRewriter.CallRule rule = this::merge;
     // Rebuilt conjuncts for a single n-ary AND chain, cleared immediately after replaceConjuncts().
     private final ObjList<BoundExpression> rebuiltConjuncts = new ObjList<>();
+    private final BoundExpressionRewriter.CallRule rule = this::merge;
     // The terms of the chains being merged, an inner chain above those around it. A term merged into another is null.
     private final ObjList<BoundExpression> terms = new ObjList<>();
     // The error of a binding, which a visit cannot throw.

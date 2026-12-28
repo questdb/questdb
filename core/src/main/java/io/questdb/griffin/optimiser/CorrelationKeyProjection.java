@@ -68,6 +68,7 @@ final class CorrelationKeyProjection implements OptimiserPass {
     private static final int MIXED = -3;
     private static final int NONE = -4;
     private final IntIntHashMap columnIds = new IntIntHashMap();
+    private final ObjList<BoundExpression> conjuncts = new ObjList<>();
     private final OptimiserContext context;
     // those of the steps of a join that read values of several of its inputs, which filter the rows of the whole join
     private final ObjList<BoundExpression> joinedEqualities = new ObjList<>();
@@ -154,6 +155,7 @@ final class CorrelationKeyProjection implements OptimiserPass {
         bodyKeys = null;
         canLift = false;
         columnIds.clear();
+        conjuncts.clear();
         hasRewritten = false;
         hasStepBarrier = false;
         join = null;
@@ -344,16 +346,20 @@ final class CorrelationKeyProjection implements OptimiserPass {
             return null;
         }
         if (condition instanceof FunctionExpression call && call.isAnd()) {
-            final int n = call.getArgumentCount();
-            final ObjList<BoundExpression> rewritten = new ObjList<>(n);
-            boolean isChanged = false;
-            for (int i = 0; i < n; i++) {
-                final BoundExpression argument = call.argumentAt(i);
-                final BoundExpression next = rewriteFilterCondition(argument);
-                rewritten.add(next);
-                isChanged |= next != argument;
+            conjuncts.clear();
+            try {
+                LogicalPlans.collectConjuncts(call, conjuncts);
+                boolean isChanged = false;
+                for (int i = 0, n = conjuncts.size(); i < n; i++) {
+                    final BoundExpression argument = conjuncts.getQuick(i);
+                    final BoundExpression next = keyConjunct(argument);
+                    conjuncts.setQuick(i, next);
+                    isChanged |= next != argument;
+                }
+                return isChanged ? context.getRewriter().replaceConjuncts(call, conjuncts) : call;
+            } finally {
+                conjuncts.clear();
             }
-            return isChanged ? context.getRewriter().replaceConjuncts(call, rewritten) : call;
         }
         return keyConjunct(condition);
     }
@@ -365,17 +371,23 @@ final class CorrelationKeyProjection implements OptimiserPass {
      */
     private @Nullable BoundExpression rewriteJoinCondition(BoundExpression condition) throws SqlException {
         if (condition instanceof FunctionExpression call && call.isAnd()) {
-            final int n = call.getArgumentCount();
-            final ObjList<BoundExpression> rewritten = new ObjList<>(n);
-            rewritten.setPos(n);
-            boolean isChanged = false;
-            for (int i = n - 1; i >= 0; i--) {
-                final BoundExpression argument = call.argumentAt(i);
-                final BoundExpression next = rewriteJoinCondition(argument);
-                rewritten.setQuick(i, next);
-                isChanged |= next != argument;
+            conjuncts.clear();
+            try {
+                LogicalPlans.collectConjuncts(call, conjuncts);
+                boolean isChanged = false;
+                for (int i = conjuncts.size() - 1; i >= 0; i--) {
+                    final BoundExpression argument = conjuncts.getQuick(i);
+                    final BoundExpression next = keyConjunct(argument);
+                    if (next != null && isFallibleOrObserved(next)) {
+                        canLift = false;
+                    }
+                    conjuncts.setQuick(i, next);
+                    isChanged |= next != argument;
+                }
+                return isChanged ? context.getRewriter().replaceConjuncts(call, conjuncts) : call;
+            } finally {
+                conjuncts.clear();
             }
-            return isChanged ? context.getRewriter().replaceConjuncts(call, rewritten) : call;
         }
         final BoundExpression rewritten = keyConjunct(condition);
         if (rewritten != null && isFallibleOrObserved(rewritten)) {

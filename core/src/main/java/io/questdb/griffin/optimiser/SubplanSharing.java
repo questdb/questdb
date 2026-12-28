@@ -127,6 +127,10 @@ final class SubplanSharing implements OptimiserPass {
      */
     private final ObjObjHashMap<LogicalPlan, SharedReadPlan> reads = new ObjObjHashMap<>();
     /**
+     * Per nesting depth of {@link #compareColumns}, the rewritten conjuncts of an n-ary AND.
+     */
+    private final ObjList<ObjList<BoundExpression>> rewrittenConjuncts = new ObjList<>();
+    /**
      * Per sub-query of the statement, how many positions read it other than the comparisons that can read a joined row.
      */
     private final ObjIntHashMap<Subquery> otherReadCounts = new ObjIntHashMap<>();
@@ -194,6 +198,7 @@ final class SubplanSharing implements OptimiserPass {
      * The designated timestamp of the input of a GROUP BY.
      */
     private int inputTimestampId;
+    private int rewrittenDepth;
     private final ExpressionVisitor timestampReads = expression ->
             expression instanceof ColumnExpression column && column.getColumnId() == inputTimestampId ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private LogicalPlan searchedPlan;
@@ -249,6 +254,10 @@ final class SubplanSharing implements OptimiserPass {
         owners.clear();
         previous.clear();
         reads.clear();
+        for (int i = 0, n = rewrittenConjuncts.size(); i < n; i++) {
+            rewrittenConjuncts.getQuick(i).clear();
+        }
+        rewrittenDepth = 0;
         scalarRows.clear();
         scalars.clear();
         scalarsRead.clear();
@@ -449,16 +458,25 @@ final class SubplanSharing implements OptimiserPass {
         }
         final FunctionExpression call = (FunctionExpression) condition;
         if (call.isAnd()) {
-            final int n = call.getArgumentCount();
-            final ObjList<BoundExpression> rewritten = new ObjList<>(n);
-            boolean isChanged = false;
-            for (int i = 0; i < n; i++) {
-                final BoundExpression argument = call.argumentAt(i);
-                final BoundExpression next = compareColumns(argument, input);
-                rewritten.add(next);
-                isChanged |= next != argument;
+            final int depth = rewrittenDepth++;
+            if (depth == rewrittenConjuncts.size()) {
+                rewrittenConjuncts.add(new ObjList<>());
             }
-            return isChanged ? context.getRewriter().replaceConjuncts(call, rewritten) : call;
+            final ObjList<BoundExpression> rewritten = rewrittenConjuncts.getQuick(depth);
+            rewritten.clear();
+            try {
+                boolean isChanged = false;
+                for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                    final BoundExpression argument = call.argumentAt(i);
+                    final BoundExpression next = compareColumns(argument, input);
+                    rewritten.add(next);
+                    isChanged |= next != argument;
+                }
+                return isChanged ? context.getRewriter().replaceConjuncts(call, rewritten) : call;
+            } finally {
+                rewritten.clear();
+                rewrittenDepth = depth;
+            }
         }
         final BoundExpression left = compareColumns(call.argumentAt(0), input);
         final BoundExpression right = compareColumns(call.argumentAt(1), input);

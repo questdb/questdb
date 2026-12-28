@@ -3974,6 +3974,7 @@ mod tests {
                 allow_borrowed_varchar: false,
                 want_dict_codes: false,
                 defer_varchar_slice_fixup: false,
+                is_returning_chunk_rows: true,
             },
         )?;
         assert_eq!(decoded, ROWS);
@@ -4454,6 +4455,7 @@ mod tests {
                             allow_borrowed_varchar: true,
                             want_dict_codes,
                             defer_varchar_slice_fixup: false,
+                            is_returning_chunk_rows: false,
                         };
                         let expected: Vec<Option<String>> = if is_filtered {
                             decode_column_chunk_filtered_with_options::<false>(
