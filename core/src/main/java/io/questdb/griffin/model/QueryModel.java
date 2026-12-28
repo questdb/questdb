@@ -156,10 +156,13 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     // Each IntList contains indices into groupBy for columns active in that grouping set.
     // Empty IntList = empty set () = grand total. Null means no GROUPING SETS syntax.
     private ObjList<IntList> groupingSets;
+    private CharSequence cteName;
     private ExpressionNode havingClause;
     private int havingPosition;
     private boolean isComputedSetOrderWrapper;
     private boolean isCteModel;
+    private boolean isMaterialized;
+    private boolean isNotMaterialized;
     private boolean isUpdateModel;
     // whether the parser parsed the model from the text of a view the statement reads, see isWrittenInView()
     private boolean isWrittenInView;
@@ -351,11 +354,14 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         aliasToColumnMap.clear();
         // TODO: replace booleans with an enum-like type: UPDATE/MAT_VIEW/INSERT_AS_SELECT/SELECT
         //  default is SELECT
+        cteName = null;
         isUpdateModel = false;
         isCommaJoin = false;
         isComputedSetOrderWrapper = false;
         isWrittenInView = false;
         isCteModel = false;
+        isMaterialized = false;
+        isNotMaterialized = false;
         modelType = ExecutionModel.QUERY;
         standaloneUnnest = false;
         unnestColumnAliases.clear();
@@ -904,8 +910,32 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         this.havingPosition = position;
     }
 
+    public CharSequence getCteName() {
+        return cteName;
+    }
+
+    public boolean isMaterialized() {
+        return isMaterialized;
+    }
+
+    public boolean isNotMaterialized() {
+        return isNotMaterialized;
+    }
+
+    public void setCteName(CharSequence cteName) {
+        this.cteName = cteName;
+    }
+
     public void setIsCteModel(boolean isCteModel) {
         this.isCteModel = isCteModel;
+    }
+
+    public void setMaterialized(boolean isMaterialized) {
+        this.isMaterialized = isMaterialized;
+    }
+
+    public void setNotMaterialized(boolean isNotMaterialized) {
+        this.isNotMaterialized = isNotMaterialized;
     }
 
     public void setIsUpdate(boolean isUpdate) {

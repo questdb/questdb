@@ -44,6 +44,7 @@ import org.jetbrains.annotations.TestOnly;
 import static io.questdb.std.Vect.BIN_SEARCH_SCAN_UP;
 
 public abstract class AbstractIntervalPartitionFrameCursor implements PartitionFrameCursor {
+    private static final int MAX_INTERVAL_SIZE_SEARCHES = 16;
     protected final IntervalPartitionFrame frame = new IntervalPartitionFrame();
     protected final RuntimeIntrinsicIntervalModel intervalModel;
     protected final ParquetPartitionDecoder parquetDecoder;
@@ -59,6 +60,7 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
     protected int partitionLo;
     protected TableReader reader;
     protected long sizeSoFar = 0;
+    private long cachedIntervalSize = -1;
     private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
     private long currentLogicalRowCount;
     private long currentPartitionFrameState;
@@ -68,6 +70,7 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
     private int initialPartitionHi;
     private int initialPartitionLo;
     private boolean isFrameCountUpperBoundComputed;
+    private boolean isIntervalSizeComputed;
     private @Nullable MemoryTracker memoryTracker;
     private LongList normalizedIntervals;
 
@@ -210,6 +213,26 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
     }
 
     @Override
+    public long intervalSize() {
+        if (isIntervalSizeComputed) {
+            return cachedIntervalSize;
+        }
+        // Never overwrite live timestamp finders or parquetDecoder mid-iteration, and do not cache -1
+        // so a subsequent toTop() + intervalSize() still computes the exact size.
+        if (sizeSoFar > 0
+                || intervalsLo != initialIntervalsLo
+                || intervalsHi != initialIntervalsHi
+                || partitionLo != initialPartitionLo
+                || partitionHi != initialPartitionHi
+                || frame.partitionFrameState != 0) {
+            return -1;
+        }
+        cachedIntervalSize = computeIntervalSize();
+        isIntervalSizeComputed = true;
+        return cachedIntervalSize;
+    }
+
+    @Override
     public long size() {
         return -1;
     }
@@ -283,6 +306,8 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
 
     private void calculateRanges(TableReader reader, LongList intervals) {
         isFrameCountUpperBoundComputed = false;
+        isIntervalSizeComputed = false;
+        cachedIntervalSize = -1;
         if (intervals.size() > 0) {
             if (PartitionBy.isPartitioned(reader.getPartitionedBy())) {
                 // _txn min/max include Delta rows, so the cull also holds for Delta tables.
@@ -303,6 +328,93 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
             initialPartitionHi = 0;
         }
         toTop();
+    }
+
+    private long computeIntervalSize() {
+        final TableReader reader = this.reader;
+        if (reader == null || intervals == null || hasAnyDelta()) {
+            return -1;
+        }
+        if (initialIntervalsLo >= initialIntervalsHi || initialPartitionLo >= initialPartitionHi) {
+            return 0;
+        }
+        final boolean isPartitioned = PartitionBy.isPartitioned(reader.getPartitionedBy());
+        final long minTimestamp = reader.getMinTimestamp();
+        final long maxTimestamp = reader.getMaxTimestamp();
+        if (isPartitioned && (minTimestamp == Long.MAX_VALUE || maxTimestamp == Long.MIN_VALUE || minTimestamp > maxTimestamp)) {
+            return -1;
+        }
+        circuitBreaker.statefulThrowExceptionIfTripped();
+        long total = 0;
+        int checked = 0;
+        int searches = 0;
+        int searchPartition = -1;
+        long searchLo = 0;
+        for (int i = initialIntervalsLo; i < initialIntervalsHi; i++) {
+            final long intervalLo = intervals.getQuick(2 * i);
+            final long intervalHi = intervals.getQuick(2 * i + 1);
+            final int pLo;
+            final int pHi;
+            if (isPartitioned) {
+                final long clampedLo = Math.max(intervalLo, minTimestamp);
+                final long clampedHi = Math.min(intervalHi, maxTimestamp);
+                if (clampedLo > clampedHi) {
+                    continue;
+                }
+                pLo = Math.max(reader.getPartitionIndexByTimestamp(clampedLo), initialPartitionLo);
+                pHi = Math.min(reader.getPartitionIndexByTimestamp(clampedHi), initialPartitionHi - 1);
+            } else {
+                pLo = initialPartitionLo;
+                pHi = initialPartitionHi - 1;
+            }
+            for (int p = pLo; p <= pHi; p++) {
+                if ((++checked & 1023) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTripped();
+                }
+                final long baseRowCount = reader.getPartitionRowCountFromMetadata(p);
+                if (baseRowCount <= 0) {
+                    continue;
+                }
+                if (isPartitioned) {
+                    final long partMin = reader.getPartitionMinTimestampFromMetadata(p);
+                    final long partMax = reader.getPartitionMaxTimestampFromMetadata(p);
+                    if (intervalHi < partMin) {
+                        break;
+                    }
+                    if (intervalLo > partMax) {
+                        continue;
+                    }
+                    if (partMin <= partMax && intervalLo <= partMin && partMax <= intervalHi) {
+                        total = Math.addExact(total, baseRowCount);
+                        searchPartition = -1;
+                        continue;
+                    }
+                }
+                if (++searches > MAX_INTERVAL_SIZE_SEARCHES) {
+                    return -1;
+                }
+                circuitBreaker.statefulThrowExceptionIfTripped();
+                final TimestampFinder finder = initTimestampFinder(p, baseRowCount);
+                if (finder.minTimestampLowerBound() > intervalHi) {
+                    break;
+                }
+                if (finder.maxTimestampUpperBound() < intervalLo) {
+                    continue;
+                }
+                reader.openPartition(p);
+                finder.prepare();
+                final long limitLo = searchPartition == p ? searchLo : 0;
+                final long lo = finder.countBefore(intervalLo, limitLo, baseRowCount - 1);
+                final long hi = finder.countThrough(intervalHi, lo, baseRowCount - 1);
+                validateIntervalBounds(p, lo, hi);
+                searchPartition = p;
+                searchLo = hi;
+                if (lo < hi) {
+                    total = Math.addExact(total, hi - lo);
+                }
+            }
+        }
+        return total;
     }
 
     private long computeFrameCountUpperBound() {
@@ -402,6 +514,8 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
     }
 
     protected void detachResources() {
+        isIntervalSizeComputed = false;
+        cachedIntervalSize = -1;
         if (timestampFinder != null) {
             timestampFinder.clear();
         }

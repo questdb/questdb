@@ -142,6 +142,11 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         return address == 0 ? 0 : address + ((long) nextRow << shift);
     }
 
+    /** Current row offset within the active {@link BatchView}. */
+    public int getNextRow() {
+        return nextRow;
+    }
+
     /** Appends a range of the current SELECT batch without advancing its consumption position. */
     public void copyTo(BatchCopier copier, int lo, int hi, BatchView target) {
         final BatchView source = selectBatch();

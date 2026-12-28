@@ -8007,6 +8007,13 @@ public class SqlParser {
                 if (withClause != null) {
                     QueryModel cteModel = parseWith(lexer, withClause, sqlParserCallback, referencePosition);
                     cteModel.setIsCteModel(true);
+                    cteModel.setCteName(unquote(tableName));
+                    if (withClause.isMaterialized()) {
+                        cteModel.setMaterialized(true);
+                    }
+                    if (withClause.isNotMaterialized()) {
+                        cteModel.setNotMaterialized(true);
+                    }
                     model.setNestedModel(cteModel);
                     model.setAlias(literal(tableName, expr.position));
                     // the column alias list of the reference, if any, renames these names in turn
@@ -8570,6 +8577,52 @@ public class SqlParser {
         // same name twice.
         final int firstWithModel = withModels.size();
         do {
+            boolean isMaterialized = false;
+            boolean isNotMaterialized = false;
+            while (true) {
+                final CharSequence maybeHint = SqlUtil.fetchNext(lexer, true);
+                if (maybeHint != null && Chars.equals(maybeHint, "/*+")) {
+                    int parenDepth = 0;
+                    boolean isPendingMaterialize = false;
+                    boolean hasPendingArg = false;
+                    CharSequence hintTok;
+                    while ((hintTok = SqlUtil.fetchNextHintToken(lexer)) != null) {
+                        if (parenDepth == 0) {
+                            if (Chars.equals(hintTok, '(')) {
+                                parenDepth = 1;
+                                hasPendingArg = false;
+                            } else if (Chars.equals(hintTok, ')')) {
+                                isPendingMaterialize = false;
+                            } else {
+                                if (isPendingMaterialize) {
+                                    isMaterialized = true;
+                                }
+                                isPendingMaterialize = Chars.equalsIgnoreCase(hintTok, SqlHints.MATERIALIZE_HINT);
+                            }
+                        } else if (Chars.equals(hintTok, '(')) {
+                            parenDepth++;
+                            hasPendingArg = true;
+                        } else if (Chars.equals(hintTok, ')')) {
+                            if (--parenDepth == 0) {
+                                if (isPendingMaterialize && !hasPendingArg) {
+                                    isMaterialized = true;
+                                }
+                                isPendingMaterialize = false;
+                            }
+                        } else {
+                            hasPendingArg = true;
+                        }
+                    }
+                    if (isPendingMaterialize && parenDepth == 0) {
+                        isMaterialized = true;
+                    }
+                } else {
+                    if (maybeHint != null) {
+                        lexer.unparseLast();
+                    }
+                    break;
+                }
+            }
             ExpressionNode name = expectLiteral(lexer);
             if (name.token.isEmpty()) {
                 throw SqlException.$(name.position, "empty common table expression name");
@@ -8593,6 +8646,17 @@ public class SqlParser {
                 lexer.unparseLast();
             }
             expectTok(lexer, "as");
+            final CharSequence afterAs = optTok(lexer);
+            if (afterAs != null && Chars.equalsIgnoreCase(afterAs, "materialized")) {
+                isMaterialized = true;
+                isNotMaterialized = false;
+            } else if (afterAs != null && Chars.equalsIgnoreCase(afterAs, "not")) {
+                expectTok(lexer, "materialized");
+                isNotMaterialized = true;
+                isMaterialized = false;
+            } else if (afterAs != null) {
+                lexer.unparseLast();
+            }
             expectTok(lexer, '(');
             int lo = lexer.lastTokenPosition();
             final int definitionDigit = digit;
@@ -8623,7 +8687,7 @@ public class SqlParser {
                 visibleCtes = withClausesCopyPool.next();
                 visibleCtes.putAll(model);
             }
-            wcm.of(lo + 1, visibleCtes, definitionModel, isDefinitionViewReadOverridden);
+            wcm.of(lo + 1, visibleCtes, definitionModel, isDefinitionViewReadOverridden, isMaterialized, isNotMaterialized);
             // For every later reference, see parseWith(). The declarations stay as the definition's
             // parse saw them: they belong to the query that holds this WITH, whose DECLARE block
             // comes ahead of the WITH. A statement's top-level WITH has only the variables a client

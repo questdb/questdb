@@ -171,7 +171,7 @@ public abstract class PhysicalTableScan extends PhysicalNode<MorselScan> {
     /**
      * See {@link TableScan#isRowBackward()}.
      */
-    abstract boolean isRowBackward();
+    public abstract boolean isRowBackward();
 
     /**
      * The type of the table's native designated timestamp column, or {@link ColumnType#UNDEFINED} when unavailable.

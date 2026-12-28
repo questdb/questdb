@@ -256,6 +256,7 @@ final class SqlHintParser {
      * Parses the arguments of a hint that is no plan hint: words, which hold no parentheses.
      */
     private boolean parseHint(GenericLexer lexer, QueryModel model, CharSequence name) {
+        final boolean isPreserveQuotes = Chars.equalsIgnoreCase(name, SqlHints.MATERIALIZE_HINT);
         CharacterStoreEntry arguments = null;
         while (next(lexer) && !Chars.equals(token, '(')) {
             if (Chars.equals(token, ')')) {
@@ -267,7 +268,9 @@ final class SqlHintParser {
             } else {
                 arguments.put(SqlHints.HINTS_PARAMS_DELIMITER);
             }
-            if (Chars.isQuoted(token)) {
+            if (isPreserveQuotes) {
+                putUnquotedName(arguments, token, 0, token.length());
+            } else if (Chars.isQuoted(token)) {
                 arguments.put(token, 1, token.length() - 1);
             } else {
                 arguments.put(token);

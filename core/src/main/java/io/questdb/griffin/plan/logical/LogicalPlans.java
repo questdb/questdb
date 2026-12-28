@@ -1143,6 +1143,45 @@ public final class LogicalPlans {
     }
 
     /**
+     * Whether a stream GROUP BY in the batch engine may stream over {@code plan}: accepts the same stable plans as
+     * {@link #isResultStable} plus ASOF and LT temporal joins whose conditions and inputs are stable, since batch
+     * stream grouping reads its ordered input in one pass.
+     */
+    public static boolean isBatchStreamBaseStable(LogicalPlan plan, boolean isParallelGroupByEnabled) {
+        if (isResultStable(plan, isParallelGroupByEnabled, null)) {
+            return true;
+        }
+        return switch (plan) {
+            case FilterPlan filter -> isStable(filter.getPredicate())
+                    && isBatchStreamBaseStable(filter.getChild(), isParallelGroupByEnabled);
+            case ProjectPlan project -> areStable(project.getExpressions(), project.getOutput(), 0, null)
+                    && isBatchStreamBaseStable(project.getChild(), isParallelGroupByEnabled);
+            case SortPlan sort -> !sort.isMarkoutHorizon()
+                    && isBatchStreamBaseStable(sort.getChild(), isParallelGroupByEnabled);
+            case JoinPlan join -> isBatchStreamJoinStable(join, isParallelGroupByEnabled);
+            default -> false;
+        };
+    }
+
+    private static boolean isBatchStreamJoinStable(JoinPlan join, boolean isParallelGroupByEnabled) {
+        if (!areStable(join.getFilterConjuncts())) {
+            return false;
+        }
+        final ObjList<JoinInput> inputs = join.getInputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final JoinInput input = inputs.getQuick(i);
+            final JoinKind kind = input.getJoinType();
+            if (input.getInput() == null || input.isDependent()
+                    || !(kind.isRelational() || kind == JoinKind.ASOF || kind == JoinKind.LT)
+                    || !hasStableConditions(input)
+                    || !isBatchStreamBaseStable(input.getInput(), isParallelGroupByEnabled)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Whether a rewind of an open cursor over the plan yields the rows of its first pass: no node of the plan computes
      * an expression a second evaluation may give another value, see {@link #isUnstableWithinExecution}, and no function
      * source of it returns other rows. The other operators read the same snapshot in the same way again. It asks less

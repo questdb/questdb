@@ -30,16 +30,22 @@ import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
+import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.Fallibility;
+import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
+import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -50,11 +56,18 @@ import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
+import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationKind;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.griffin.plan.logical.WindowJoinPlan;
+import io.questdb.griffin.plan.logical.WindowPlan;
+import io.questdb.griffin.plan.logical.WindowSpec;
+import io.questdb.std.BoolList;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjHashSet;
@@ -95,6 +108,11 @@ final class SubplanSharing implements OptimiserPass {
     private final ExpressionVisitor absorbedReads = expression ->
             expression instanceof CursorExpression cursor && isAbsorbed(cursor) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final BoundExpressionRewriter.ConjunctTest isAbsorbing = conjunct -> !conjunct.walk(absorbedReads);
+    /**
+     * Per candidate, whether replacing it with a {@link SharedReadPlan} (which carries no designated timestamp) is safe
+     * for its consumers.
+     */
+    private final BoolList canReplace = new BoolList();
     /**
      * The plans to share, of the statement first and then of each of its scalar sub-queries, each before those in it.
      */
@@ -220,7 +238,7 @@ final class SubplanSharing implements OptimiserPass {
             return plan;
         }
         try {
-            collect(plan, 0, false);
+            collect(plan, 0, false, false, false);
             final int statementCandidates = candidates.size();
             shareCandidates(0);
             collectSurvivingScalars(plan);
@@ -228,7 +246,7 @@ final class SubplanSharing implements OptimiserPass {
                 for (int i = 0, n = scalars.size(); i < n; i++) {
                     // the plan can take over a sub-query that nothing else reads
                     if (otherReadCounts.get(scalars.getQuick(i)) == 0) {
-                        collect(scalars.getQuick(i).getRoot(), i + 1, false);
+                        collect(scalars.getQuick(i).getRoot(), i + 1, false, false, false);
                     }
                 }
                 if (candidates.size() > statementCandidates) {
@@ -244,6 +262,7 @@ final class SubplanSharing implements OptimiserPass {
     @Override
     public void clear() {
         absorbed.clear();
+        canReplace.clear();
         candidates.clear();
         comparedPlans = 0;
         ends.clear();
@@ -336,16 +355,80 @@ final class SubplanSharing implements OptimiserPass {
     }
 
     /**
+     * Whether {@code child} is the build-side input of a keyed relational hash join step of {@code join}, making an
+     * equal filtered scan or sub-join a profitable shared hash build candidate.
+     */
+    private static boolean isKeyedRelationalJoinInput(JoinPlan join, LogicalPlan child) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int pos = 1, n = ordered.size(); pos < n; pos++) {
+            final JoinInput occurrence = ordered.getQuick(pos);
+            if (occurrence.getInput() == child) {
+                final JoinKind kind = occurrence.getJoinType();
+                return occurrence.isKeyed()
+                        && kind.isRelational()
+                        && !kind.isMasterNulling()
+                        && occurrence.getHintedBuildSide() != BuildSide.MASTER;
+            }
+        }
+        return false;
+    }
+
+    private static void deriveJoinTimestamps(JoinPlan join) {
+        final ObjList<JoinInput> steps = join.getOrderedInputs();
+        for (int i = 0, n = steps.size(); i < n; i++) {
+            steps.getQuick(i).getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, i + 1));
+        }
+        join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, steps.size()));
+    }
+
+    private static boolean hasTemporalJoinStep(JoinPlan join) {
+        final ObjList<JoinInput> steps = join.getOrderedInputs();
+        for (int i = 1, n = steps.size(); i < n; i++) {
+            if (!steps.getQuick(i).getJoinType().isRelational()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasTimestampWindowFunction(WindowPlan window) {
+        final ObjList<FunctionExpression> functions = window.getFunctions();
+        final ObjList<WindowSpec> specs = window.getSpecs();
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            final FunctionExpression fn = functions.getQuick(i);
+            if ((fn.getFunctionFlags() & BoundExpression.DESIGNATED_TIMESTAMP) != 0
+                    || WindowPlan.readsDesignatedTimestamp(fn, specs.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Lists the plans to share in the plan, and, of the statement itself, the scalar sub-queries that its conditions
      * compare values with. {@code isHandedOut}: the consumer of the rows of the plan is a GROUP BY that takes them as
-     * they come. Returns the signature of the plan, which every plan that is the same has.
+     * they come. {@code isKeyedJoinInput}: the plan feeds the build side of a keyed relational hash join step.
+     * {@code isTimestampRequired}: a consumer above requires this plan to preserve its designated timestamp. Returns
+     * the signature of the plan, which every plan that is the same has.
      */
-    private int collect(LogicalPlan plan, int owner, boolean isHandedOut) {
+    private int collect(
+            LogicalPlan plan,
+            int owner,
+            boolean isHandedOut,
+            boolean isKeyedJoinInput,
+            boolean isTimestampRequired
+    ) {
         final int index = candidates.size();
-        final boolean isCandidate = plan instanceof AggregatePlan aggregate && isSharedGrouping(aggregate)
-                || isHandedOut && plan instanceof JoinPlan;
+        final boolean isCandidate = !plan.isNotMaterialized() && (
+                plan instanceof AggregatePlan aggregate && isSharedGrouping(aggregate)
+                        || isHandedOut && plan instanceof JoinPlan
+                        || owner == 0 && isKeyedJoinInput && (plan instanceof JoinPlan
+                        || plan instanceof FilterPlan filter && filter.getLimitCount() == null && !LogicalPlans.hasSubquery(filter.getPredicate()))
+                        || plan.isMaterialized() && !(plan instanceof ReadPlan)
+        );
         if (isCandidate) {
             candidates.add(plan);
+            canReplace.add(!isTimestampRequired || plan.getOutput().getTimestampIndex() < 0);
             ends.add(0);
             owners.add(owner);
             previous.add(-1);
@@ -361,9 +444,37 @@ final class SubplanSharing implements OptimiserPass {
             case ProjectPlan project -> isHandedOut && !project.hasTimestampDeclaration();
             default -> false;
         };
+        final boolean isProjectKeyedJoin = isKeyedJoinInput
+                && plan instanceof ProjectPlan project
+                && !project.hasTimestampDeclaration()
+                && LogicalPlans.isPlainColumnProjection(project);
+        final boolean isTemporalJoin = plan instanceof JoinPlan join && hasTemporalJoinStep(join);
         int signature = plan instanceof ScanPlan scan ? scan.getTableToken().getTableId() : 0;
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
-            signature = 31 * signature + collect(plan.inputAt(i), owner, isInputHandedOut);
+            final LogicalPlan child = plan.inputAt(i);
+            final boolean isChildKeyedJoin = plan instanceof JoinPlan join
+                    ? isKeyedRelationalJoinInput(join, child)
+                    : isProjectKeyedJoin;
+            final boolean isChildTimestampRequired = switch (plan) {
+                case SampleByPlan _, FillPlan _, LatestByPlan _, HorizonJoinPlan _, WindowJoinPlan _,
+                     GuardedReadPlan _ -> true;
+                case SetOperationPlan operation ->
+                        isTimestampRequired || operation.getOutput().getTimestampIndex() >= 0
+                                || operation.getOperation() != SetOperationKind.UNION_ALL;
+                case AggregatePlan aggregate ->
+                        aggregate.getTimestampColumnId() >= 0 || aggregate.getOutput().getTimestampIndex() >= 0;
+                case SortPlan sort -> sort.isMarkoutHorizon();
+                case ProjectPlan project ->
+                        project.hasTimestampDeclaration() || isTimestampRequired && project.getOutput().getTimestampIndex() >= 0;
+                case WindowPlan window -> isTimestampRequired || hasTimestampWindowFunction(window);
+                case JoinPlan join -> isTemporalJoin
+                        || ((isTimestampRequired || join.hasExplicitTimestamp())
+                        && join.getOrderedInputs().size() > 0
+                        && child == join.getOrderedInputs().getQuick(0).getInput());
+                case FilterPlan _, LimitPlan _, DistinctPlan _ -> isTimestampRequired;
+                default -> true;
+            };
+            signature = 31 * signature + collect(child, owner, isInputHandedOut, isChildKeyedJoin, isChildTimestampRequired);
         }
         if (!(plan instanceof ProjectPlan)) {
             // one copy may hold a projection that the other one does not need
@@ -624,6 +735,10 @@ final class SubplanSharing implements OptimiserPass {
             } else if (plan instanceof ProjectPlan project && !project.hasTimestampDeclaration()
                     && project.getChild().getOutput().getTimestampIndex() < 0) {
                 project.getOutput().setTimestampIndex(-1);
+            } else if (plan instanceof WindowPlan window) {
+                window.getOutput().setTimestampColumnId(window.getChild().getOutput().getTimestampColumnId());
+            } else if (plan instanceof JoinPlan join) {
+                deriveJoinTimestamps(join);
             }
         }
         LogicalPlan rewritten = plan;
@@ -707,6 +822,7 @@ final class SubplanSharing implements OptimiserPass {
         context.uniqueReadNames(read);
         matcher.replaceOthers();
         context.recordSharedSource();
+        plan.markSharedProducer();
         reads.put(copy, read);
         sharedPlans.add(plan);
         sharedReads.add(read);
@@ -724,11 +840,13 @@ final class SubplanSharing implements OptimiserPass {
             final int signature = signatures.getQuick(i);
             final int owner = owners.getQuick(i);
             boolean isReplaced = false;
-            for (int k = latest.get(signature); k > -1 && !isReplaced && comparedPlans < MAX_COMPARED_PLANS; k = previous.getQuick(k)) {
-                // the plans of one sub-query met when it was optimised itself
-                if (owner == 0 || owners.getQuick(k) != owner) {
-                    comparedPlans++;
-                    isReplaced = share(k, i);
+            if (canReplace.get(i)) {
+                for (int k = latest.get(signature); k > -1 && !isReplaced && comparedPlans < MAX_COMPARED_PLANS; k = previous.getQuick(k)) {
+                    // a candidate cannot read an ancestor of itself, and the plans of one sub-query met when it was optimised itself
+                    if (i >= ends.getQuick(k) && (owner == 0 || owners.getQuick(k) != owner)) {
+                        comparedPlans++;
+                        isReplaced = share(k, i);
+                    }
                 }
             }
             if (isReplaced) {

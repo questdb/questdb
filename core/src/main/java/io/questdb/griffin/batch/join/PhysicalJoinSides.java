@@ -64,7 +64,7 @@ public final class PhysicalJoinSides extends PhysicalEitherInput {
 
     @Override
     protected SegmentInput build(ExecutionScope scope, SegmentRows master, SegmentRows slave) {
-        final JoinSides sides = new JoinSides(master, slave);
+        final JoinSides sides = new JoinSides(master, slave, isExplainMasterBuilt);
         scope.put(handle, sides);
         return sides.probed();
     }

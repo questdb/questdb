@@ -529,6 +529,7 @@ final class AccessPathPlanning implements Mutable {
             ScanPlan scan,
             LatestByPlan latest,
             BoundExpression residual,
+            @Nullable BoundExpression preLatestResidual,
             SymbolKeyExtractor latestKeys,
             FunctionExpression within,
             boolean hasExtractor
@@ -568,8 +569,13 @@ final class AccessPathPlanning implements Mutable {
             scan.setExcludedKeys(latestKeys.getExcludedValues());
             scan.setIndex(keyId, !isIndexed || excludedCount > 0 ? ScanPlan.IndexRead.NONE
                     : isCovered ? ScanPlan.IndexRead.COVERING : ScanPlan.IndexRead.INDEX);
+            // In batch mode without an index, keep the selective symbol filter on the scan so BatchFilter
+            // runs SIMD filtering, late materialisation, Parquet dictionary pruning and missing-symbol early-exit
+            // ahead of LatestOn, while LatestOn still stops once all listed keys are found.
+            final BoundExpression effectiveResidual = context.isBatch() && !isIndexed && valueCount > 0
+                    && excludedCount == 0 && preLatestResidual != null ? preLatestResidual : residual;
             scan.setAccessPath(valueCount == 1 && excludedCount == 0 ? ScanPlan.AccessPath.LATEST_BY_VALUE : ScanPlan.AccessPath.LATEST_BY_VALUES,
-                    residual);
+                    effectiveResidual);
             return;
         }
         if (residual == null && isSingleKeyBitmap) {
@@ -766,6 +772,7 @@ final class AccessPathPlanning implements Mutable {
         final boolean isSequencedUpdate = scan.isSequencedUpdate();
         final boolean isLiveView = scan.getTableToken().isLiveView();
         BoundExpression residual = null;
+        BoundExpression preLatestResidual = null;
         BoundExpression intervalPredicate = null;
         SymbolKeyExtractor latestKeys = null;
         FunctionExpression within = null;
@@ -785,6 +792,7 @@ final class AccessPathPlanning implements Mutable {
                 residual = predicate;
             }
             residual = foldSelfComparisons(residual);
+            preLatestResidual = residual;
             if (latest != null) {
                 final int candidateColumnId = latest.getKeyColumnIds().size() == 1 ? latest.getKeyColumnIds().getQuick(0) : -1;
                 residual = keys.extract(residual, candidateColumnId, context.getRewriter());
@@ -834,7 +842,7 @@ final class AccessPathPlanning implements Mutable {
             return;
         }
         if (latest != null) {
-            planLatestBy(scan, latest, residual, latestKeys, within, hasExtractor);
+            planLatestBy(scan, latest, residual, preLatestResidual, latestKeys, within, hasExtractor);
             capture(hasModel);
             return;
         }

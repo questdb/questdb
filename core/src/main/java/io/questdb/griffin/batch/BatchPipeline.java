@@ -25,8 +25,8 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.griffin.batch.expr.NativeRun;
-import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.griffin.batch.join.RuntimeFilter;
+import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -317,6 +317,12 @@ public final class BatchPipeline extends StageChain implements BatchSource {
 
     private boolean drive(Consumer<BatchView> sink, boolean stopAfterBatch, long rows) {
         prepareChain(false);
+        if (finishStage < 0 && operators.size() > 0 && operators.getQuick(0).isAlwaysEmpty()) {
+            final ScanAccess access = source.scanAccess();
+            if (access != null && access.frameScan() != null) {
+                finishStage = 0;
+            }
+        }
         demand = rows;
         batchByteLimit = budget != null ? budget.getBatchShare() : 0;
         return driveStages(sink, stopAfterBatch, operators.size());
@@ -424,6 +430,11 @@ public final class BatchPipeline extends StageChain implements BatchSource {
         @Override
         public boolean canLimitRows() {
             return scan().canLimitRows();
+        }
+
+        @Override
+        public @Nullable TableScan frameScan() {
+            return traits.isColumnSelection() ? scan().frameScan() : null;
         }
 
         @Override

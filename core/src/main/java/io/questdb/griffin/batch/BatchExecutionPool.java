@@ -27,7 +27,9 @@ package io.questdb.griffin.batch;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
@@ -36,16 +38,34 @@ import org.jetbrains.annotations.Nullable;
  * to the consumer of its cursor until that consumer closes the cursor, and survives eviction until then. An execution
  * that failed after it opened, or whose cleanup failed, never returns to the pool, which discards it, also the first one,
  * which the plan's compilation built. An open that fails releases what it opened, so its execution returns. An open takes
- * an idle execution that fits its context, see {@link #isFit}, and a new one when none does.
+ * the most recently returned idle execution that fits its context, see {@link #isFit}, and creates a new one when none
+ * does. Retained idle executions are bounded by count ({@code maxIdle}) and cumulative idle memory bytes
+ * ({@code maxIdleBytes}).
  */
 public abstract class BatchExecutionPool<T> implements QuietCloseable {
-    private final T primary;
+    public static final int DEFAULT_MAX_IDLE = 16;
+    public static final long DEFAULT_MAX_IDLE_BYTES = 4L * 1024 * 1024;
+    private final ObjList<T> idle;
+    private final LongList idleBytes;
+    private final int maxIdle;
+    private final long maxIdleBytes;
+    private long idleMemoryBytes;
     private boolean isClosed;
-    private boolean isPrimaryIdle = true;
-    private T spare;
+    private boolean isFirstUnmeasured;
 
     protected BatchExecutionPool(T first) {
-        primary = first;
+        this(first, DEFAULT_MAX_IDLE, DEFAULT_MAX_IDLE_BYTES);
+    }
+
+    protected BatchExecutionPool(T first, int maxIdle, long maxIdleBytes) {
+        this.maxIdle = Math.max(1, maxIdle);
+        this.maxIdleBytes = Math.max(0L, maxIdleBytes);
+        this.idle = new ObjList<>(Math.min(this.maxIdle, 8));
+        this.idleBytes = new LongList(Math.min(this.maxIdle, 8));
+        // Defer calling overridable idleBytes(first) until after subclass construction completes.
+        this.idle.add(first);
+        this.idleBytes.add(0L);
+        this.isFirstUnmeasured = true;
     }
 
     public T acquire(SqlExecutionContext context) throws SqlException {
@@ -53,14 +73,17 @@ public abstract class BatchExecutionPool<T> implements QuietCloseable {
             if (isClosed) {
                 throw new IllegalStateException("query plan is closed");
             }
-            if (isPrimaryIdle && isFit(primary, context)) {
-                isPrimaryIdle = false;
-                return primary;
-            }
-            if (spare != null && isFit(spare, context)) {
-                final T execution = spare;
-                spare = null;
-                return execution;
+            for (int i = idle.size() - 1; i >= 0; i--) {
+                final T execution = idle.getQuick(i);
+                if (isFit(execution, context)) {
+                    idle.remove(i);
+                    idleMemoryBytes -= idleBytes.getQuick(i);
+                    idleBytes.removeIndex(i);
+                    if (i == 0 && isFirstUnmeasured) {
+                        isFirstUnmeasured = false;
+                    }
+                    return execution;
+                }
             }
         }
         return newExecution(context);
@@ -68,19 +91,27 @@ public abstract class BatchExecutionPool<T> implements QuietCloseable {
 
     @Override
     public void close() {
-        final T first;
-        final T second;
+        final ObjList<T> toDiscard;
         synchronized (this) {
             if (isClosed) {
                 return;
             }
             isClosed = true;
-            first = isPrimaryIdle ? primary : null;
-            second = spare;
-            spare = null;
+            isFirstUnmeasured = false;
+            if (idle.size() == 0) {
+                return;
+            }
+            toDiscard = new ObjList<>(idle.size());
+            toDiscard.addAll(idle);
+            idle.clear();
+            idleBytes.clear();
+            idleMemoryBytes = 0;
         }
-        final Throwable failure = discardIdle(first, null);
-        CairoException.rethrowCleanupFailure(discardIdle(second, failure));
+        Throwable failure = null;
+        for (int i = 0, n = toDiscard.size(); i < n; i++) {
+            failure = discardIdle(toDiscard.getQuick(i), failure);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void release(T execution) {
@@ -93,22 +124,39 @@ public abstract class BatchExecutionPool<T> implements QuietCloseable {
      */
     public @Nullable Throwable release(T execution, boolean isFailed, @Nullable Throwable cleanupFailure) {
         final boolean isReusable = !isFailed && cleanupFailure == null;
+        final long bytes = isReusable ? Math.max(0L, idleBytes(execution)) : 0L;
         synchronized (this) {
-            if (!isClosed && isReusable) {
-                if (execution == primary) {
-                    isPrimaryIdle = true;
-                    return cleanupFailure;
+            if (isFirstUnmeasured) {
+                isFirstUnmeasured = false;
+                if (idle.size() > 0) {
+                    final long firstBytes = Math.max(0L, idleBytes(idle.getQuick(0)));
+                    idleBytes.setQuick(0, firstBytes);
+                    idleMemoryBytes = firstBytes;
                 }
-                if (spare == null) {
-                    spare = execution;
-                    return cleanupFailure;
-                }
+            }
+            if (!isClosed
+                    && isReusable
+                    && idle.size() < maxIdle
+                    && idleMemoryBytes <= maxIdleBytes
+                    && bytes <= maxIdleBytes - idleMemoryBytes) {
+                idle.add(execution);
+                idleBytes.add(bytes);
+                idleMemoryBytes += bytes;
+                return cleanupFailure;
             }
         }
         return discardIdle(execution, cleanupFailure);
     }
 
     protected abstract void discard(T execution);
+
+    /**
+     * Idle memory bytes held by {@code execution} while pooled. Subclasses with native retained memory override this
+     * so the pool enforces {@code maxIdleBytes}.
+     */
+    protected long idleBytes(T execution) {
+        return 0L;
+    }
 
     /**
      * Whether the idle {@code execution} may serve an open for {@code context}; every execution may unless the plan's

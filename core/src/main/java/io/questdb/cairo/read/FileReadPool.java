@@ -27,8 +27,10 @@ package io.questdb.cairo.read;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.CarrierIdentity;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -54,6 +56,10 @@ import org.jetbrains.annotations.TestOnly;
 public final class FileReadPool implements QuietCloseable {
     // a worker thread's name is this prefix followed by the worker's index
     public static final String WORKER_NAME_PREFIX = "questdb-file-read-";
+    private static final long INLINE_COLD_THRESHOLD_NANOS = 500_000L;
+    private static final long INLINE_WARM_MAX_BATCH_BYTES = 2L << 20;
+    private static final long NOWAIT_EAGAIN = -2L;
+    private static final long NOWAIT_UNSUPPORTED = -3L;
     private static final Log LOG = LogFactory.getLog(FileReadPool.class);
     // the queue of the reads submitted to the pool itself
     private final FileReadQueue defaultQueue;
@@ -67,6 +73,8 @@ public final class FileReadPool implements QuietCloseable {
     private final ObjList<Thread> workers;
     // the callers that wait for the pool to run and hold no work, see awaitIdle
     private int idleWaiterCount;
+    // true on Linux until preadNowait0 reports ENOSYS/EOPNOTSUPP
+    private volatile boolean isNowaitSupported = Os.isLinux();
     private boolean isQueueOpen;
     // the queues with work waiting below the limit, in the order the workers serve them
     private FileReadQueue readyHead;
@@ -296,6 +304,7 @@ public final class FileReadPool implements QuietCloseable {
             assert !queue.hasWork() : "file read queue released while it has work";
             assert !queue.isReleased : "file read queue released twice";
             if (queue.inFlight == 0) {
+                queue.resetForPool();
                 spareQueues.add(queue);
             } else {
                 queue.isReleased = true;
@@ -333,6 +342,10 @@ public final class FileReadPool implements QuietCloseable {
     void submit(FileReadQueue queue, FileRead read) {
         assert !read.isPending : "file read resubmitted before its listener ran";
         read.isPending = true;
+        if (queue.isTryNonBlocking() && ff.isCachingSafe() && tryReadSingleNonBlocking(queue, read)) {
+            completeRead(read);
+            return;
+        }
         synchronized (lock) {
             if (isQueueOpen) {
                 submitLockCount++;
@@ -365,6 +378,18 @@ public final class FileReadPool implements QuietCloseable {
             assert !current.isPending : "file read resubmitted before its listener ran";
             current.isPending = true;
         }
+        if (queue.isTryNonBlocking() && ff.isCachingSafe()) {
+            final FileRead remaining = tryReadBatchNonBlocking(queue, head, tail);
+            if (remaining == null) {
+                return;
+            }
+            head = remaining;
+            int remainingCount = 0;
+            for (FileRead current = head; current != null; current = current.next) {
+                remainingCount++;
+            }
+            count = remainingCount;
+        }
         synchronized (lock) {
             if (isQueueOpen) {
                 submitLockCount++;
@@ -381,6 +406,152 @@ public final class FileReadPool implements QuietCloseable {
             executeRead(current);
             completeRead(current);
             current = next;
+        }
+    }
+
+    private static native long preadNowait0(int fd, long buf, long len, long offset);
+
+    /**
+     * Attempts a single read without blocking the calling driver thread: uses Linux
+     * {@code preadv2(..., RWF_NOWAIT)} when available, or a latency-guarded warm page-cache
+     * read otherwise. Returns true when {@code read}'s outcome has been populated.
+     */
+    private boolean tryReadSingleNonBlocking(FileReadQueue queue, FileRead read) {
+        if (isNowaitSupported) {
+            final long len = read.getLength();
+            final long res = preadNowait0(Files.toOsFd(read.getFd()), read.getAddress(), len, read.getOffset());
+            if (res == len) {
+                read.setOutcome(res, 0);
+                return true;
+            }
+            if (res == NOWAIT_EAGAIN) {
+                return false;
+            }
+            if (res == NOWAIT_UNSUPPORTED) {
+                isNowaitSupported = false;
+            } else {
+                // Short read (EOF) or error: let the normal FilesFacade path report exact length/errno.
+                return false;
+            }
+        }
+        if (read.getLength() > INLINE_WARM_MAX_BATCH_BYTES || !queue.shouldTryInlineProbe()) {
+            return false;
+        }
+        final long startNs = System.nanoTime();
+        executeRead(read);
+        if (System.nanoTime() - startNs >= INLINE_COLD_THRESHOLD_NANOS) {
+            queue.onColdReadDetected();
+        }
+        return true;
+    }
+
+    /**
+     * Attempts to satisfy reads in {@code head..tail} without blocking on the submitting driver thread.
+     * Completed reads have their listeners invoked immediately; returns the first uncompleted read
+     * (detached at its {@code prev} link) to submit asynchronously, or {@code null} when every read
+     * in the batch completed inline. If an unexpected {@link Throwable} escapes mid-batch, any
+     * untouched suffix is handed to the pool (or executed inline if closed) so no read is stranded
+     * with {@code isPending == true}.
+     */
+    private @Nullable FileRead tryReadBatchNonBlocking(FileReadQueue queue, FileRead head, FileRead tail) {
+        if (isNowaitSupported) {
+            FileRead current = head;
+            while (current != null) {
+                final long len = current.getLength();
+                final long res = preadNowait0(Files.toOsFd(current.getFd()), current.getAddress(), len, current.getOffset());
+                if (res == len) {
+                    final FileRead next = current.next;
+                    current.prev = null;
+                    current.next = null;
+                    if (next != null) {
+                        next.prev = null;
+                    }
+                    current.setOutcome(res, 0);
+                    try {
+                        completeRead(current);
+                    } catch (Throwable th) {
+                        if (next != null) {
+                            submitSuffixAfterFailure(queue, next, tail, th);
+                        }
+                        throw th;
+                    }
+                    current = next;
+                    continue;
+                }
+                if (res == NOWAIT_UNSUPPORTED) {
+                    isNowaitSupported = false;
+                    head = current;
+                    break;
+                }
+                // EAGAIN, EINTR, short EOF read, or error: submit the remaining suffix asynchronously.
+                return current;
+            }
+            if (current == null) {
+                return null;
+            }
+        }
+        long totalBytes = 0;
+        for (FileRead r = head; r != null; r = r.next) {
+            totalBytes += r.getLength();
+            if (totalBytes > INLINE_WARM_MAX_BATCH_BYTES) {
+                return head;
+            }
+        }
+        if (!queue.shouldTryInlineProbe()) {
+            return head;
+        }
+        final long startNs = System.nanoTime();
+        FileRead current = head;
+        while (current != null) {
+            final FileRead next = current.next;
+            current.prev = null;
+            current.next = null;
+            if (next != null) {
+                next.prev = null;
+            }
+            try {
+                executeRead(current);
+                completeRead(current);
+            } catch (Throwable th) {
+                if (next != null) {
+                    submitSuffixAfterFailure(queue, next, tail, th);
+                }
+                throw th;
+            }
+            current = next;
+            if (System.nanoTime() - startNs >= INLINE_COLD_THRESHOLD_NANOS) {
+                queue.onColdReadDetected();
+                return current;
+            }
+        }
+        return null;
+    }
+
+    private void submitSuffixAfterFailure(FileReadQueue queue, FileRead head, FileRead tail, Throwable primary) {
+        try {
+            int remainingCount = 0;
+            for (FileRead r = head; r != null; r = r.next) {
+                remainingCount++;
+            }
+            synchronized (lock) {
+                if (isQueueOpen) {
+                    submitLockCount++;
+                    queue.pushBatch(head, tail);
+                    offer(queue, remainingCount);
+                    return;
+                }
+            }
+            FileRead current = head;
+            while (current != null) {
+                final FileRead next = current.next;
+                current.prev = null;
+                current.next = null;
+                executeRead(current);
+                completeRead(current);
+                current = next;
+            }
+        } catch (Throwable secondary) {
+            primary.addSuppressed(secondary);
         }
     }
 
@@ -488,6 +659,7 @@ public final class FileReadPool implements QuietCloseable {
                 link(queue);
             } else if (inFlight == 0 && queue.isReleased) {
                 queue.isReleased = false;
+                queue.resetForPool();
                 spareQueues.add(queue);
             }
         }
@@ -602,5 +774,9 @@ public final class FileReadPool implements QuietCloseable {
                 CarrierIdentity.unbind();
             }
         }
+    }
+
+    static {
+        Os.init();
     }
 }

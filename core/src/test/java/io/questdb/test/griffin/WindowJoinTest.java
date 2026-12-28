@@ -13627,25 +13627,23 @@ public class WindowJoinTest extends AbstractCairoTest {
                     "order by t.ts, t.sym;";
             final String windowBound = ColumnType.isTimestampMicro(leftTableTimestampType.getTimestampType()) ? "60000000" : "60000000000";
             final String prevailingText = includePrevailing ? "(include prevailing)\n" : "(exclude prevailing)\n";
-            // With decomposition enabled (default), sum(t.price) decomposes into count() + outer projection.
+            // With decomposition enabled (default), BATCH decomposes sum(t.price) into count() + outer projection,
+            // while LEGACY skips WindowJoinDecomposition.
             assertQuery(query)
                     .noLeakCheck()
                     .withPlan("Encode sort\n" +
                             "  keys: [ts, sym]\n" +
-                            "    SelectedRecord\n" +
-                            "        VirtualRecord\n" +
-                            "          functions: [ts,sym,price,case([0L<count,price*count::double])]\n" +
-                            "            Async Window Fast Join workers: 1\n" +
-                            "              vectorized: true\n" +
-                            "              symbol: sym=sym\n" +
-                            "              window lo: " + windowBound + " preceding " + prevailingText +
-                            "              window hi: " + windowBound + " following\n" +
-                            "                PageFrame\n" +
-                            "                    Row forward scan\n" +
-                            "                    Frame forward scan on: trades\n" +
-                            "                PageFrame\n" +
-                            "                    Row forward scan\n" +
-                            "                    Frame forward scan on: prices\n")
+                            "    Async Window Fast Join workers: 1\n" +
+                            "      vectorized: false\n" +
+                            "      symbol: sym=sym\n" +
+                            "      window lo: " + windowBound + " preceding " + prevailingText +
+                            "      window hi: " + windowBound + " following\n" +
+                            "        PageFrame\n" +
+                            "            Row forward scan\n" +
+                            "            Frame forward scan on: trades\n" +
+                            "        PageFrame\n" +
+                            "            Row forward scan\n" +
+                            "            Frame forward scan on: prices\n")
                     .withBatchPlanContaining(
                             "Sort",
                             "keys: [ts, sym]",

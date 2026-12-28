@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
@@ -37,6 +38,7 @@ import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctSplit;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctTest;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
@@ -68,6 +70,8 @@ import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
+import io.questdb.std.Chars;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
@@ -85,6 +89,7 @@ import java.util.function.IntPredicate;
  * decorrelation domain other consumers read, see {@link AggregatePlan#getReaderCount()}.
  */
 final class FilterPushdown implements OptimiserPass {
+    private static final int MAX_TRANSITIVE_FACTS_PER_COLUMN = 8;
     private static final int NO_POSITION = -1;
     private static final ExpressionVisitor NO_WITHIN = conjunct -> conjunct instanceof FunctionExpression call
             && call.getPatternMatch() == FunctionFactory.PatternMatch.GEOHASH_PREFIX ? TreeWalk.STOP : TreeWalk.CONTINUE;
@@ -106,6 +111,7 @@ final class FilterPushdown implements OptimiserPass {
     private final IntIntHashMap columnMap;
     // the root of each equivalence class of key columns to the index of its fact in equivalentFacts
     private final IntIntHashMap classFacts = new IntIntHashMap();
+    private final IntList classFactNext = new IntList();
     private final ConjunctSplit conjunctSplit = new ConjunctSplit();
     private final OptimiserContext context;
     // the key columns that hold a fact or take a derived filter, see planEquivalentFilters()
@@ -130,10 +136,12 @@ final class FilterPushdown implements OptimiserPass {
     private final NullRowEvaluator nullRowEvaluator;
     private final ObjList<BoundExpression> tmpExpressions;
     private final IntList transitiveFactNullRejections;
+    private final IntList transitiveFactNext = new IntList();
     private final IntList transitiveFactOrigins;
     // the index in transitiveFacts of the fact on each column, see collectTransitiveFacts()
     private final IntIntHashMap transitiveFactIndexes = new IntIntHashMap();
     private final ObjList<BoundExpression> transitiveFacts;
+    private final IntHashSet visitedEquivalentColumns = new IntHashSet();
     private final ConjunctTarget joinInputTargets = conjunct -> singleSourceTarget(conjunct, this.splitJoin, this.splitLastInput, this.isSplitFallibleKept, this.splitMinBarrier);
     private final ConjunctTarget setTargets = conjunct -> isSetConjunctPushable(conjunct) ? 0 : -1;
     // the conjuncts of the conjunction splitGuardedConjunctions() rewrites
@@ -367,6 +375,7 @@ final class FilterPushdown implements OptimiserPass {
         substitutedJoin = null;
         substitutedMinBarrier = -1;
         classFacts.clear();
+        classFactNext.clear();
         equivalentColumns.clear();
         equivalentFacts.clear();
         equivalentTargetFacts.clear();
@@ -374,7 +383,9 @@ final class FilterPushdown implements OptimiserPass {
         equivalentTargets.clear();
         keyColumns.clear();
         transitiveFactIndexes.clear();
+        transitiveFactNext.clear();
         transitiveJoinStepCount = 0;
+        visitedEquivalentColumns.clear();
         unqualifiedStep = null;
         walkedJoin = null;
     }
@@ -428,7 +439,7 @@ final class FilterPushdown implements OptimiserPass {
         return true;
     }
 
-    private static int factColumnId(BoundExpression fact) {
+    private int factColumnId(BoundExpression fact) {
         final ColumnExpression column = transitiveFilterColumn(fact);
         assert column != null;
         return column.getColumnId();
@@ -475,7 +486,7 @@ final class FilterPushdown implements OptimiserPass {
         return false;
     }
 
-    private static boolean isColumnValueComparison(BoundExpression predicate) {
+    private boolean isColumnValueComparison(BoundExpression predicate) {
         if (!(predicate instanceof FunctionExpression call) || !call.isEquality()) {
             return false;
         }
@@ -594,27 +605,79 @@ final class FilterPushdown implements OptimiserPass {
         return false;
     }
 
+    private static boolean isConstantOrRuntimeConstantValue(BoundExpression expression) {
+        return (expression.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0
+                && !(expression instanceof CursorExpression)
+                && !hasNullLiteral(expression)
+                && !(expression instanceof ConstantExpression constant && constant.isNull());
+    }
+
+    private static boolean isBetweenCall(FunctionExpression call) {
+        return call.getArgumentCount() == 3 && Chars.equalsIgnoreCase(call.getName(), "between");
+    }
+
+    private static boolean hasMasterKeyForSlave(JoinInput step, int masterId, int slaveId) {
+        final ObjList<JoinKey> keys = step.getKeys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final JoinKey key = keys.getQuick(i);
+            if (key.getMasterColumnId() == masterId && key.getSlaveColumnId() == slaveId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
-     * A conjunct that pins a direct column reference, free of NULL literals: column = value, a value that holds one
-     * value per execution, constant or runtime constant, or column ~ pattern, whose pattern reads no column: the regex
-     * functions bind only a constant or runtime constant pattern. A copy of the fact over a column the join keys equal
-     * to its column holds wherever the fact does, so the pass derives such copies by this one rule both from the join's
-     * own conjuncts and from a filter it pushes into the join.
+     * A conjunct that pins or bounds a direct column reference, free of NULL literals: column = value, a value that
+     * holds one value per execution, constant or runtime constant, or column ~ pattern, whose pattern reads no column.
+     * In the batch engine, also accepts range comparisons ({@code <}, {@code <=}, {@code >}, {@code >=}),
+     * {@code BETWEEN}, and constant/runtime-constant {@code IN} predicates on same-type join keys. A copy of the fact
+     * over a column the join keys equal to its column holds wherever the fact does, so the pass derives such copies by
+     * this one rule both from the join's own conjuncts and from a filter it pushes into the join.
      */
-    private static boolean isTransitiveFact(BoundExpression predicate) {
+    private boolean isTransitiveFact(BoundExpression predicate) {
         final ColumnExpression column = transitiveFilterColumn(predicate);
         if (column == null) {
             return false;
         }
         final FunctionExpression call = (FunctionExpression) predicate;
-        final BoundExpression value = call.argumentAt(call.argumentAt(0) == column ? 1 : 0);
-        if (hasNullLiteral(value)) {
+        if (call.getArgumentCount() == 2) {
+            final BoundExpression value = call.argumentAt(call.argumentAt(0) == column ? 1 : 0);
+            if (hasNullLiteral(value)) {
+                return false;
+            }
+            if (call.isEquality()) {
+                return (value.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
+            }
+            if (call.getPatternMatch() == FunctionFactory.PatternMatch.REGEX) {
+                return true;
+            }
+            if (context.isBatch() && !Fallibility.mayFailOnColumnValue(call)) {
+                final ComparisonOperator op = call.getComparisonOperator();
+                if (op == ComparisonOperator.LESS
+                        || op == ComparisonOperator.LESS_OR_EQUAL
+                        || op == ComparisonOperator.GREATER
+                        || op == ComparisonOperator.GREATER_OR_EQUAL) {
+                    return isConstantOrRuntimeConstantValue(value);
+                }
+            }
+        }
+        if (!context.isBatch() || Fallibility.mayFailOnColumnValue(call) || call.argumentAt(0) != column) {
             return false;
         }
-        if (call.isEquality()) {
-            return (value.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
+        if (isBetweenCall(call)) {
+            return isConstantOrRuntimeConstantValue(call.argumentAt(1))
+                    && isConstantOrRuntimeConstantValue(call.argumentAt(2));
         }
-        return call.getPatternMatch() == FunctionFactory.PatternMatch.REGEX;
+        if (call.isMembershipTest() && call.getArgumentCount() >= 2 && !LogicalPlans.hasSubquery(call)) {
+            for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+                if (!isConstantOrRuntimeConstantValue(call.argumentAt(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -890,6 +953,9 @@ final class FilterPushdown implements OptimiserPass {
         if (call.getPatternMatch() == FunctionFactory.PatternMatch.REGEX) {
             return true;
         }
+        if (!call.isEquality()) {
+            return sourceType == targetType;
+        }
         final BoundExpression value = call.argumentAt(call.argumentAt(0) == column ? 1 : 0);
         final int valueType = value.getDataType();
         if (ColumnType.isSymbolOrStringOrVarchar(sourceType)) {
@@ -920,15 +986,25 @@ final class FilterPushdown implements OptimiserPass {
         return true;
     }
 
-    private static ColumnExpression transitiveFilterColumn(BoundExpression predicate) {
-        if (predicate instanceof FunctionExpression call && call.getArgumentCount() == 2) {
+    private ColumnExpression transitiveFilterColumn(BoundExpression predicate) {
+        if (!(predicate instanceof FunctionExpression call)) {
+            return null;
+        }
+        final int argCount = call.getArgumentCount();
+        if (argCount == 2) {
             if (call.argumentAt(0) instanceof ColumnExpression column && column.isDirectReference()) {
                 return column;
             }
-            if (call.isEquality()
+            if ((call.isEquality() || context.isBatch() && call.getComparisonOperator() != null
+                    && call.getComparisonOperator() != ComparisonOperator.NOT_EQUAL)
                     && call.argumentAt(1) instanceof ColumnExpression column && column.isDirectReference()) {
                 return column;
             }
+            return null;
+        }
+        if (context.isBatch() && argCount >= 2 && (isBetweenCall(call) || call.isMembershipTest())
+                && call.argumentAt(0) instanceof ColumnExpression column && column.isDirectReference()) {
+            return column;
         }
         return null;
     }
@@ -953,6 +1029,7 @@ final class FilterPushdown implements OptimiserPass {
         transitiveFacts.clear();
         transitiveFactOrigins.clear();
         transitiveFactIndexes.clear();
+        transitiveFactNext.clear();
         final ObjList<BoundExpression> conjuncts = join.getFilterConjuncts();
         final IntList origins = join.getFilterConjunctOrigins();
         for (int i = 0, n = conjuncts.size(); i < n; i++) {
@@ -974,6 +1051,25 @@ final class FilterPushdown implements OptimiserPass {
                 transitiveFactIndexes.putAt(keyIndex, columnId, transitiveFacts.size());
                 transitiveFacts.add(conjunct);
                 transitiveFactOrigins.add(origin);
+                transitiveFactNext.add(-1);
+            } else if (context.isBatch()) {
+                int head = transitiveFactIndexes.valueAt(keyIndex);
+                int count = 0;
+                boolean isDuplicate = false;
+                for (int idx = head; idx > -1; idx = transitiveFactNext.getQuick(idx)) {
+                    if (LogicalPlans.isSameExpression(transitiveFacts.getQuick(idx), conjunct)) {
+                        isDuplicate = true;
+                        break;
+                    }
+                    count++;
+                }
+                if (!isDuplicate && count < MAX_TRANSITIVE_FACTS_PER_COLUMN) {
+                    final int nextIdx = transitiveFacts.size();
+                    transitiveFacts.add(conjunct);
+                    transitiveFactOrigins.add(origin);
+                    transitiveFactNext.add(head);
+                    transitiveFactIndexes.putAt(keyIndex, columnId, nextIdx);
+                }
             } else {
                 final int index = transitiveFactIndexes.valueAt(keyIndex);
                 assert origin < 0 || transitiveFactOrigins.getQuick(index) >= 0;
@@ -1142,7 +1238,7 @@ final class FilterPushdown implements OptimiserPass {
         if (isBatchObserved(predicate)) {
             return false;
         }
-        if (predicate instanceof FunctionExpression call && call.getArgumentCount() == 2
+        if (predicate instanceof FunctionExpression call && (context.isBatch() || call.getArgumentCount() == 2)
                 && isTransitiveFact(call) && joinSourceOrdinal(call, join) >= 0) {
             equivalentFacts.add(call);
         }
@@ -1167,6 +1263,53 @@ final class FilterPushdown implements OptimiserPass {
         keyColumns.clear();
         equivalentColumns.clear();
         classFacts.clear();
+        classFactNext.clear();
+        visitedEquivalentColumns.clear();
+        if (context.isBatch()) {
+            for (int i = 1, n = ordered.size(); i < n; i++) {
+                transitiveJoinStepCount++;
+                final ObjList<JoinKey> keys = ordered.getQuick(i).getKeys();
+                for (int k = 0, count = keys.size(); k < count; k++) {
+                    final JoinKey key = keys.getQuick(k);
+                    final int masterId = key.getMasterColumnId();
+                    final int slaveId = key.getSlaveColumnId();
+                    if (LogicalPlans.isKeyEqualityType(output.getColumnType(output.getColumnIndexById(masterId)),
+                            output.getColumnType(output.getColumnIndexById(slaveId)))) {
+                        keyColumns.equate(masterId, slaveId);
+                    }
+                }
+            }
+            final int localCount = factCount - factBase;
+            classFactNext.setAll(localCount, -1);
+            for (int f = factBase; f < factCount; f++) {
+                final int columnClass = keyColumns.classOf(factColumnId(equivalentFacts.getQuick(f)));
+                final int keyIndex = classFacts.keyIndex(columnClass);
+                if (keyIndex > -1) {
+                    classFacts.putAt(keyIndex, columnClass, f);
+                } else {
+                    int head = classFacts.valueAt(keyIndex);
+                    int count = 0;
+                    for (int cur = head; cur > -1; cur = classFactNext.getQuick(cur - factBase)) {
+                        count++;
+                    }
+                    if (count < MAX_TRANSITIVE_FACTS_PER_COLUMN) {
+                        classFactNext.setQuick(f - factBase, head);
+                        classFacts.putAt(keyIndex, columnClass, f);
+                    }
+                }
+            }
+            for (int i = 1, n = ordered.size(); i < n; i++) {
+                transitiveJoinStepCount++;
+                final JoinInput step = ordered.getQuick(i);
+                final ObjList<JoinKey> keys = step.getKeys();
+                for (int k = 0, count = keys.size(); k < count; k++) {
+                    final JoinKey key = keys.getQuick(k);
+                    planBatchEquivalentFilters(join, key.getMasterColumnId(), null, factBase, minBarrier);
+                    planBatchEquivalentFilters(join, key.getSlaveColumnId(), step, factBase, minBarrier);
+                }
+            }
+            return;
+        }
         for (int f = factBase; f < factCount; f++) {
             equivalentColumns.put(factColumnId(equivalentFacts.getQuick(f)), f);
         }
@@ -1202,6 +1345,30 @@ final class FilterPushdown implements OptimiserPass {
                 planEquivalentFilter(join, key.getMasterColumnId(), null, minBarrier);
                 planEquivalentFilter(join, key.getSlaveColumnId(), step, minBarrier);
             }
+        }
+    }
+
+    private void planBatchEquivalentFilters(JoinPlan join, int columnId, @Nullable JoinInput step, int factBase, int minBarrier) {
+        if (!visitedEquivalentColumns.add(columnId)) {
+            return;
+        }
+        final int head = classFacts.get(keyColumns.classOf(columnId));
+        if (head < 0) {
+            return;
+        }
+        final JoinInput target = step != null ? step : join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, columnId));
+        if (minBarrier >= 0 && join.getOrderedInputs().indexOf(target) <= minBarrier) {
+            return;
+        }
+        for (int f = head; f > -1; f = classFactNext.getQuick(f - factBase)) {
+            final BoundExpression fact = equivalentFacts.getQuick(f);
+            final int factCol = factColumnId(fact);
+            if (factCol == columnId || step != null && hasMasterKeyForSlave(step, factCol, columnId)) {
+                continue;
+            }
+            equivalentTargets.add(target);
+            equivalentTargetFacts.add(fact);
+            equivalentTargetIds.add(columnId);
         }
     }
 
@@ -1247,7 +1414,7 @@ final class FilterPushdown implements OptimiserPass {
         columnMap.clear();
         columnMap.put(column.getColumnId(), targetId);
         FunctionExpression derived = (FunctionExpression) context.getRewriter().copyRemappedColumns(predicate, columnMap);
-        if (predicate.argumentAt(1) == column) {
+        if (predicate.getArgumentCount() == 2 && predicate.isEquality() && predicate.argumentAt(1) == column) {
             derived = context.getRewriter().commuteEquality(derived);
         }
         return targetType == column.getDataType() ? derived : context.bindCall(derived.getName(),
@@ -1275,7 +1442,7 @@ final class FilterPushdown implements OptimiserPass {
         for (int i = Math.max(firstDerivedFilterStep(ordered), minBarrier + 1), n = ordered.size(); i < n; i++) {
             final JoinInput slave = ordered.getQuick(i);
             transitiveJoinStepCount++;
-            if (slave.getJoinType() == JoinKind.SPLICE) {
+            if (slave.getJoinType() == JoinKind.SPLICE || context.isBatch() && slave.getJoinType().isMasterNulling()) {
                 continue;
             }
             for (int k = 0, count = slave.getKeys().size(); k < count; k++) {
@@ -1283,8 +1450,7 @@ final class FilterPushdown implements OptimiserPass {
                 if (pushedPredicate != null) {
                     deriveTransitiveFilter(pushedPredicate, -1, masterId, slave, k);
                 } else {
-                    final int f = transitiveFactIndexes.get(masterId);
-                    if (f > -1) {
+                    for (int f = transitiveFactIndexes.get(masterId); f > -1; f = transitiveFactNext.getQuick(f)) {
                         final BoundExpression fact = transitiveFacts.getQuick(f);
                         final int origin = transitiveFactOrigins.getQuick(f);
                         if (isInnerRegion || (origin < 0
@@ -1314,7 +1480,7 @@ final class FilterPushdown implements OptimiserPass {
         if (isBatchObserved(predicate)) {
             return false;
         }
-        if (predicate instanceof FunctionExpression call && call.getArgumentCount() == 2 && isTransitiveFact(call)) {
+        if (predicate instanceof FunctionExpression call && (context.isBatch() || call.getArgumentCount() == 2) && isTransitiveFact(call)) {
             final int source = joinSourceOrdinal(call, join);
             if (source >= 0 && isTransitiveFactSafe(join, source, isMasterNulled, predicate, -1)) {
                 deriveTransitiveFilters(join, predicate, minBarrier);
@@ -1854,6 +2020,9 @@ final class FilterPushdown implements OptimiserPass {
         ProjectPlan crossedProject = null;
         boolean isOrderCrossed = false;
         while (true) {
+            if (context.isBatch() && filter.getChild().isMaterialized()) {
+                return result;
+            }
             final UnaryPlan crossed;
             final BoundExpression predicate;
             switch (filter.getChild()) {
@@ -1983,10 +2152,46 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Moves the conjuncts over the keys of the aggregate a keyed fill fills below the aggregate: the fill emits the same
-     * buckets for each key that survives.
+     * Whether a keyed fill has a fixed bucket range independent of which keys survive below it:
+     * non-null constant timestamp FROM and TO bounds (with {@code FROM <= TO}) and no calendar
+     * offset or time zone shift (whose local-vs-UTC boundary can still depend on the first observed row).
+     */
+    private static boolean hasFixedFillRange(FillPlan fill) {
+        if (fill.getOffset() != null || fill.getTimezone() != null) {
+            return false;
+        }
+        final int tsIndex = fill.getOutput().getTimestampIndex();
+        if (tsIndex < 0) {
+            return false;
+        }
+        final int tsType = fill.getOutput().getColumnType(tsIndex);
+        if (!ColumnType.isTimestamp(tsType)) {
+            return false;
+        }
+        if (!(fill.getFrom() instanceof ConstantExpression from)
+                || !ColumnType.isTimestamp(from.getDataType())
+                || from.isNull()
+                || !(fill.getTo() instanceof ConstantExpression to)
+                || !ColumnType.isTimestamp(to.getDataType())
+                || to.isNull()) {
+            return false;
+        }
+        final TimestampDriver driver = ColumnType.getTimestampDriver(tsType);
+        final long fromTs = driver.from(from.getLongValue(), from.getDataType());
+        final long toTs = driver.from(to.getLongValue(), to.getDataType());
+        return fromTs != Numbers.LONG_NULL && toTs != Numbers.LONG_NULL && fromTs <= toTs;
+    }
+
+    /**
+     * Moves the conjuncts over the keys of the aggregate a keyed fill fills below the aggregate.
+     * In the batch engine, pushes only when FROM and TO fix the bucket range; otherwise removing other
+     * keys would shrink the first and last buckets that the fill emits. LEGACY keeps its existing behavior
+     * (questdb#8973).
      */
     private LogicalPlan pushDownFilterBelowFill(LogicalPlan result, UnaryPlan parent, FilterPlan filter, FillPlan fill) throws SqlException {
+        if (context.isBatch() && !hasFixedFillRange(fill)) {
+            return result;
+        }
         final LogicalPlan fillInput = fill.inputAt(0);
         if (!(fillInput instanceof AggregatePlan aggregate) || !mapGroupingKeys(aggregate)
                 || !LogicalPlans.isOrderIndependent(filter.getPredicate()) || isImmovable(filter.getPredicate())) {

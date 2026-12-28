@@ -45,7 +45,10 @@ public abstract sealed class LogicalPlan implements PlanFactSource
     private final OutputSchema output = new OutputSchema();
     private int cachedDerivedProperties = UNSET_DERIVED_PROPERTIES;
     private int cachedTimestampIndex = UNSET_TIMESTAMP_INDEX;
+    private boolean isMaterialized;
+    private boolean isNotMaterialized;
     private boolean isPhysicalFrozen;
+    private boolean isSharedProducer;
     private RowCopy outputCopy;
     private int position = -1;
     private RowOrder rowOrder = RowOrder.REQUIRED;
@@ -59,7 +62,10 @@ public abstract sealed class LogicalPlan implements PlanFactSource
     public void clear() {
         cachedDerivedProperties = UNSET_DERIVED_PROPERTIES;
         cachedTimestampIndex = UNSET_TIMESTAMP_INDEX;
+        isMaterialized = false;
+        isNotMaterialized = false;
         isPhysicalFrozen = false;
+        isSharedProducer = false;
         output.clearAndTrim();
         outputCopy = null;
         position = -1;
@@ -125,6 +131,14 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         return stage;
     }
 
+    public boolean isMaterialized() {
+        return isMaterialized;
+    }
+
+    public boolean isNotMaterialized() {
+        return isNotMaterialized;
+    }
+
     /**
      * Whether a read of a physical fact of the node sees what physical planning recorded, null while it is undecided:
      * at every stage physical planning reads, see {@link PlanStage#isRewritten}, and at any stage outside paranoia,
@@ -140,6 +154,22 @@ public abstract sealed class LogicalPlan implements PlanFactSource
      */
     public boolean isPhysicalFrozen() {
         return isPhysicalFrozen;
+    }
+
+    public boolean isSharedProducer() {
+        return isSharedProducer;
+    }
+
+    public void markMaterialized() {
+        isMaterialized = true;
+    }
+
+    public void markNotMaterialized() {
+        isNotMaterialized = true;
+    }
+
+    public void markSharedProducer() {
+        isSharedProducer = true;
     }
 
     /**
@@ -234,7 +264,10 @@ public abstract sealed class LogicalPlan implements PlanFactSource
     public void visitFacts(PlanFactRecorder visitor) {
         visitor.fact("cachedDerivedProperties", cachedDerivedProperties);
         visitor.fact("cachedTimestampIndex", cachedTimestampIndex);
+        visitor.fact("isMaterialized", isMaterialized);
+        visitor.fact("isNotMaterialized", isNotMaterialized);
         visitor.fact("isPhysicalFrozen", isPhysicalFrozen);
+        visitor.fact("isSharedProducer", isSharedProducer);
         visitor.output("output", output);
         visitor.fact("outputCopy", outputCopy);
         visitor.fact("position", position);

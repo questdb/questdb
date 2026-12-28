@@ -129,8 +129,10 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     private final ObjList<DeltaBaseReader> spareBaseReaders = new ObjList<>();
     private final ObjList<DeltaExtentReads> spareExtents = new ObjList<>();
     private final ObjList<DeltaBaseReader.NativeWindowOwner> spareNativeWindows = new ObjList<>();
+    private final MorselStoragePool<SubframeLease> subframeLeases = new MorselStoragePool<>(() -> new SubframeLease(this));
     private final DirectLongList tmpBaseViews = new DirectLongList(64, MemoryTag.NATIVE_TABLE_READER, true);
     private final LongList tmpSliceBounds = new LongList();
+    private final MorselStoragePool<WindowPin> windowPins = new MorselStoragePool<>(() -> new WindowPin(this));
     private @Nullable ParquetColumnResolver baseOnlyDictResolver;
     private int baseOnlyDictSerial;
     private @Nullable MorselFrame baseOnlyMorselFrame;
@@ -238,6 +240,13 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
             isPoolOpen = true;
             poolTracker = tracker;
             isPoolMemoryLimited = tracker != null && tracker.getEffectiveLimit() > 0;
+        }
+        windowPins.open(tracker);
+        subframeLeases.open(tracker);
+        if (isPoolMemoryLimited) {
+            CairoException.rethrowCleanupFailure(subframeLeases.stopKeepingMemory(null));
+        } else {
+            subframeLeases.setByteLimit(budget.effective() > 0 ? budget.effective() : 16L << 20);
         }
         readWindows = 0;
         readBytes = 0;
@@ -413,6 +422,9 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     @Override
     public void limitWindowBytes(long bytes) {
         budget.forceLimit(bytes);
+        if (!isPoolMemoryLimited) {
+            subframeLeases.setByteLimit(budget.effective() > 0 ? budget.effective() : 16L << 20);
+        }
     }
 
     public long capNativeBaseSliceRows(long subframeRows, long rowBytes) {
@@ -429,12 +441,22 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     }
 
     void freeSpareMemory() {
-        releaseSpareBuffers();
+        Throwable failure = drainSpareExtents(null);
+        failure = subframeLeases.freeWarm(failure);
+        if (partition == null) {
+            closeScratchLists();
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
     public void freeWarmStorages() {
-        releaseSpareBuffers();
+        Throwable failure = drainSpareExtents(null);
+        failure = subframeLeases.freeWarm(failure);
+        if (partition == null) {
+            closeScratchLists();
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -444,7 +466,12 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
 
     @Override
     public void releaseSpareMemory() {
-        releaseSpareBuffers();
+        Throwable failure = drainSpareExtents(null);
+        failure = subframeLeases.stopKeepingMemory(failure);
+        if (partition == null) {
+            closeScratchLists();
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -599,6 +626,9 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     @Override
     public void setWindowByteLimit(long bytes) {
         budget.setBase(bytes > 0 ? bytes : configuration.getBatchReadWindowByteLimit());
+        if (!isPoolMemoryLimited) {
+            subframeLeases.setByteLimit(budget.effective() > 0 ? budget.effective() : 16L << 20);
+        }
     }
 
     @Override
@@ -781,7 +811,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                         }
                         continue;
                     }
-                    currentWindowPin = new WindowPin(tracker);
+                    currentWindowPin = takeWindowPin();
                     if (baseRows == 0) {
                         tmpBaseViews.reopen();
                         tmpBaseViews.clear();
@@ -853,8 +883,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                             continue;
                         }
                         if (scan.isServingRowIds()) {
-                            final DirectLongList ids = allocEncodedRowIds(sliceLen);
-                            currentWindowPin.baseOnlyRowIds = ids;
+                            final DirectLongList ids = currentWindowPin.acquireBaseOnlyRowIds(sliceLen);
                             final int partIdx = partition.getPartitionIndex();
                             for (int r = 0; r < sliceLen; r++) {
                                 ids.add(DeltaLocators.encodeRowId(partIdx, baseRowOffset + baseSliceLo + r));
@@ -1176,7 +1205,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         baseSliceLo = baseSliceBounds.getQuick(sliceIdx);
         baseSliceHi = baseSliceBounds.getQuick(sliceIdx + 1);
         final int sliceLen = Math.toIntExact(baseSliceHi - baseSliceLo);
-        currentWindowPin = new WindowPin(tracker);
+        currentWindowPin = takeWindowPin();
         final DirectIntList neededBase = isCoalescedPhase1 ? allBaseColumns : primaryBaseColumns;
         currentWindowPin.phase1Base = takeBaseReader();
         currentWindowPin.phase1Base.startFull(scan, metadata, partition, windowIndex, baseRowOffset + baseSliceLo,
@@ -1313,7 +1342,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                 subHi = (int) Math.min(logicalRows, subLo + subframeSize);
             }
 
-            final SubframeLease lease = new SubframeLease(decoder, currentWindowPin, tracker);
+            final SubframeLease lease = takeSubframeLease(decoder, currentWindowPin);
             try {
                 lease.buffers.reopen();
                 lease.resource = decoder.decodeSubframe(lease.buffers, subLo, subHi);
@@ -1350,8 +1379,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                     if (refsAddr == 0) {
                         throw CairoException.critical(0).put("delta subframe decode did not provide source row refs for retained rows");
                     }
-                    final DirectLongList ids = allocEncodedRowIds(decodedCount);
-                    lease.encodedRowIds = ids;
+                    final DirectLongList ids = lease.acquireEncodedRowIds(decodedCount);
                     final int partIdx = partition.getPartitionIndex();
                     for (int r = 0; r < decodedCount; r++) {
                         ids.add(DeltaLocators.encodeRowId(partIdx, Unsafe.getLong(refsAddr + (long) r * Long.BYTES)));
@@ -1450,14 +1478,6 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         phase = PHASE_DECODE;
     }
 
-    private DirectLongList allocEncodedRowIds(int count) {
-        final DirectLongList ids = new DirectLongList(0, MemoryTag.NATIVE_TABLE_READER, true);
-        ids.setMemoryTracker(tracker);
-        ids.reopen();
-        ids.ensureCapacity(count);
-        return ids;
-    }
-
     private void beginReadySlice(int sLo, int sHi) {
         sliceLo = sLo;
         sliceHi = sHi;
@@ -1473,7 +1493,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     }
 
     private void materializePhase2Sync(DirectLongList survivors, long remainingBaseViewsAddr, int remainingBaseViewsCount, int remainingBaseLayout) {
-        final SubframeLease payLease = new SubframeLease(decoder, currentWindowPin, tracker);
+        final SubframeLease payLease = takeSubframeLease(decoder, currentWindowPin);
         try {
             payLease.buffers.reopen();
             payLease.resource = decoder.supportsLazyRemainingBase()
@@ -1649,13 +1669,6 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         return Math.max(1L, bytes);
     }
 
-    private void releaseSpareBuffers() {
-        CairoException.rethrowCleanupFailure(drainSpareExtents(null));
-        if (partition == null) {
-            closeScratchLists();
-        }
-    }
-
     private boolean testBaseOnlyParquetDictionaries(int rowLo, int rowHi) {
         if (dictionaries == null || scan.earlyColumns() != null || currentWindowPin == null
                 || currentWindowPin.phase1Base == null || currentWindowPin.phase1Base.getParquetStorage() == null
@@ -1708,6 +1721,8 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     }
 
     private @Nullable Throwable closePools(@Nullable Throwable failure) {
+        failure = subframeLeases.release(failure);
+        failure = windowPins.release(failure);
         synchronized (poolLock) {
             isClosed = true;
             isPoolOpen = false;
@@ -1826,6 +1841,8 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     }
 
     private @Nullable Throwable releasePoolsForExecution(@Nullable Throwable failure) {
+        failure = subframeLeases.release(failure);
+        failure = windowPins.release(failure);
         synchronized (poolLock) {
             isPoolOpen = false;
             isPoolMemoryLimited = true;
@@ -1835,6 +1852,20 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
             }
         }
         return drainSpareExtents(failure);
+    }
+
+    private SubframeLease takeSubframeLease(DecodeResourceReleaser releaser, WindowPin pin) {
+        final SubframeLease lease = subframeLeases.take(!isPoolMemoryLimited);
+        lease.open(releaser, pin, tracker);
+        lease.acquire();
+        return lease;
+    }
+
+    private WindowPin takeWindowPin() {
+        final WindowPin pin = windowPins.take(false);
+        pin.open(tracker);
+        pin.acquire();
+        return pin;
     }
 
     private DeltaBaseReader takeBaseReader() {
@@ -1867,23 +1898,35 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
     /**
      * Owns one decoded subframe's {@link RowGroupBuffers}, native {@code DecodeResource},
      * optional encoded locator vector, and a pin on its enclosing {@link WindowPin}.
+     * Pooled via {@link MorselStoragePool} to avoid per-subframe allocations.
      * Always releases {@code DecodeResource} BEFORE releasing {@link WindowPin}.
      */
-    private static final class SubframeLease extends BufferOwner {
+    private static final class SubframeLease extends PooledStorage {
         final RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
-        private final DecodeResourceReleaser releaser;
-        private final @Nullable MemoryTracker tracker;
-        private final WindowPin windowPin;
+        private final IoDeltaMorselSource home;
         @Nullable DirectLongList encodedRowIds;
+        private @Nullable DecodeResourceReleaser releaser;
         long resource;
+        private @Nullable WindowPin windowPin;
 
-        SubframeLease(DecodeResourceReleaser releaser, WindowPin windowPin, @Nullable MemoryTracker tracker) {
-            this.releaser = releaser;
-            this.windowPin = windowPin;
-            this.tracker = tracker;
-            this.buffers.setMemoryTracker(tracker);
-            windowPin.retain();
-            acquire();
+        SubframeLease(IoDeltaMorselSource home) {
+            this.home = home;
+        }
+
+        DirectLongList acquireEncodedRowIds(int count) {
+            if (encodedRowIds == null) {
+                encodedRowIds = new DirectLongList(0, MemoryTag.NATIVE_TABLE_READER, true);
+            }
+            encodedRowIds.setMemoryTracker(tracker);
+            encodedRowIds.reopen();
+            encodedRowIds.clear();
+            encodedRowIds.ensureCapacity(count);
+            return encodedRowIds;
+        }
+
+        @Override
+        public @Nullable Throwable free(@Nullable Throwable failure) {
+            return home.subframeLeases.recycle(this, failure);
         }
 
         @Override
@@ -1893,21 +1936,26 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         }
 
         @Override
-        public BufferOwner getPages() {
+        public @Nullable BufferOwner getPages() {
             return windowPin;
         }
 
-        @Override
-        public @Nullable Throwable free(@Nullable Throwable failure) {
-            if (resource != 0) {
-                final long res = resource;
-                resource = 0;
-                try {
-                    releaser.releaseDecodeResource(res);
-                } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
-                }
+        void open(DecodeResourceReleaser releaser, WindowPin windowPin, @Nullable MemoryTracker tracker) {
+            resetCopiedBytes();
+            this.tracker = tracker;
+            this.releaser = releaser;
+            this.windowPin = windowPin;
+            this.resource = 0;
+            this.buffers.setMemoryTracker(tracker);
+            if (encodedRowIds != null) {
+                encodedRowIds.clear();
             }
+            windowPin.retain();
+        }
+
+        @Override
+        @Nullable Throwable clear(@Nullable Throwable failure) {
+            failure = releaseDecodeResourceOnly(failure);
             failure = Misc.freeBestEffort(failure, buffers);
             try {
                 buffers.setMemoryTracker(null);
@@ -1915,47 +1963,100 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
                 failure = Misc.foldCleanupFailure(failure, th);
             }
             if (encodedRowIds != null) {
-                final DirectLongList ids = encodedRowIds;
-                encodedRowIds = null;
-                failure = Misc.freeBestEffort(failure, ids);
+                failure = Misc.freeBestEffort(failure, encodedRowIds);
                 try {
-                    ids.setMemoryTracker(null);
+                    encodedRowIds.setMemoryTracker(null);
                 } catch (Throwable th) {
                     failure = Misc.foldCleanupFailure(failure, th);
                 }
             }
-            return windowPin.release(failure);
+            return releaseWindowPinOnly(failure);
         }
 
         @Override
-        public @Nullable MemoryTracker getMemoryTracker() {
-            return tracker;
+        @Nullable Throwable forgetExecution(@Nullable Throwable failure) {
+            failure = clear(failure);
+            tracker = null;
+            return failure;
+        }
+
+        @Override
+        long getKeptBytes() {
+            return getCapacity();
+        }
+
+        @Override
+        boolean isParkable() {
+            return true;
+        }
+
+        @Override
+        @Nullable Throwable park(@Nullable Throwable failure) {
+            failure = releaseDecodeResourceOnly(failure);
+            try {
+                buffers.reset();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+            if (encodedRowIds != null) {
+                encodedRowIds.clear();
+            }
+            return releaseWindowPinOnly(failure);
+        }
+
+        private @Nullable Throwable releaseDecodeResourceOnly(@Nullable Throwable failure) {
+            final long res = resource;
+            final DecodeResourceReleaser rel = releaser;
+            resource = 0;
+            releaser = null;
+            if (res != 0 && rel != null) {
+                try {
+                    rel.releaseDecodeResource(res);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            return failure;
+        }
+
+        private @Nullable Throwable releaseWindowPinOnly(@Nullable Throwable failure) {
+            final WindowPin pin = windowPin;
+            windowPin = null;
+            if (pin != null) {
+                failure = pin.release(failure);
+            }
+            return failure;
         }
     }
 
     /**
      * Keeps a Delta window's base buffers and zero-copy external Run extents alive until every
      * {@link SubframeLease} (and retained downstream {@link BatchView}) has released its
-     * {@code DecodeResource}.
+     * {@code DecodeResource}. Pooled via {@link MorselStoragePool} to avoid per-window allocations.
      */
-    private final class WindowPin extends BufferOwner {
+    private static final class WindowPin extends PooledStorage {
+        private final IoDeltaMorselSource home;
         private final ObjList<DeltaBaseReader> phase2Bases = new ObjList<>();
         private final ObjList<DeltaExtentReads> phase2Extents = new ObjList<>();
         private final AtomicLong trackedCapacity = new AtomicLong();
-        private final @Nullable MemoryTracker tracker;
         @Nullable DirectLongList baseOnlyRowIds;
         long dedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
         @Nullable DeltaBaseReader phase1Base;
         @Nullable DeltaExtentReads phase1Extents;
 
-        WindowPin(@Nullable MemoryTracker tracker) {
-            this.tracker = tracker;
-            acquire();
+        WindowPin(IoDeltaMorselSource home) {
+            this.home = home;
         }
 
-        @Override
-        public long getCapacity() {
-            return trackedCapacity.get();
+        DirectLongList acquireBaseOnlyRowIds(int count) {
+            if (baseOnlyRowIds == null) {
+                baseOnlyRowIds = new DirectLongList(0, MemoryTag.NATIVE_TABLE_READER, true);
+            }
+            baseOnlyRowIds.setMemoryTracker(tracker);
+            baseOnlyRowIds.reopen();
+            baseOnlyRowIds.clear();
+            baseOnlyRowIds.ensureCapacity(count);
+            return baseOnlyRowIds;
         }
 
         void adoptPhase2Base(DeltaBaseReader base) {
@@ -1966,6 +2067,23 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         void adoptPhase2Extents(DeltaExtentReads extents) {
             phase2Extents.add(extents);
             refreshCapacity();
+        }
+
+        @Override
+        public @Nullable Throwable free(@Nullable Throwable failure) {
+            return home.windowPins.recycle(this, failure);
+        }
+
+        @Override
+        public long getCapacity() {
+            return trackedCapacity.get();
+        }
+
+        void open(@Nullable MemoryTracker tracker) {
+            resetCopiedBytes();
+            this.tracker = tracker;
+            this.dedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+            this.trackedCapacity.set(0);
         }
 
         void refreshCapacity() {
@@ -1986,42 +2104,58 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         }
 
         @Override
-        public @Nullable Throwable free(@Nullable Throwable failure) {
+        @Nullable Throwable clear(@Nullable Throwable failure) {
             if (phase1Extents != null) {
                 final DeltaExtentReads ext = phase1Extents;
                 phase1Extents = null;
-                failure = recycleExtentReads(ext, failure);
+                failure = home.recycleExtentReads(ext, failure);
             }
             for (int i = 0, n = phase2Extents.size(); i < n; i++) {
-                failure = recycleExtentReads(phase2Extents.getQuick(i), failure);
+                failure = home.recycleExtentReads(phase2Extents.getQuick(i), failure);
             }
             phase2Extents.clear();
             if (phase1Base != null) {
                 final DeltaBaseReader base = phase1Base;
                 phase1Base = null;
-                failure = recycleBaseReader(base, failure);
+                failure = home.recycleBaseReader(base, failure);
             }
             for (int i = 0, n = phase2Bases.size(); i < n; i++) {
-                failure = recycleBaseReader(phase2Bases.getQuick(i), failure);
+                failure = home.recycleBaseReader(phase2Bases.getQuick(i), failure);
             }
             phase2Bases.clear();
             if (baseOnlyRowIds != null) {
-                final DirectLongList ids = baseOnlyRowIds;
-                baseOnlyRowIds = null;
-                failure = Misc.freeBestEffort(failure, ids);
+                failure = Misc.freeBestEffort(failure, baseOnlyRowIds);
                 try {
-                    ids.setMemoryTracker(null);
+                    baseOnlyRowIds.setMemoryTracker(null);
                 } catch (Throwable th) {
                     failure = Misc.foldCleanupFailure(failure, th);
                 }
             }
+            dedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
             trackedCapacity.set(0);
             return failure;
         }
 
         @Override
-        public @Nullable MemoryTracker getMemoryTracker() {
-            return tracker;
+        @Nullable Throwable forgetExecution(@Nullable Throwable failure) {
+            failure = clear(failure);
+            tracker = null;
+            return failure;
+        }
+
+        @Override
+        long getKeptBytes() {
+            return 0;
+        }
+
+        @Override
+        boolean isParkable() {
+            return false;
+        }
+
+        @Override
+        @Nullable Throwable park(@Nullable Throwable failure) {
+            return failure;
         }
     }
 }

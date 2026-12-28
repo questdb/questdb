@@ -683,7 +683,7 @@ final class BatchSegmentPlanner {
     private PhysicalFilter.DriverReads filterReads(PhysicalTableScan described, @Nullable ScanPlan scan, OutputSchema output,
                                                      @Nullable IntHashSet lateColumns, @Nullable BoundExpression consumerResidual, int base) {
         if (!described.isParquetRead()) {
-            return new PhysicalFilter.DriverReads(lateColumns, false, null);
+            return new PhysicalFilter.DriverReads(lateColumns, false, null, described.isRowBackward());
         }
         final IntHashSet consumed = new IntHashSet();
         final PlanExpressionVisitor reads = new PlanExpressionVisitor() {
@@ -720,10 +720,10 @@ final class BatchSegmentPlanner {
         }
         // an aggregate and a projection compute their output from their expressions alone
         if (at < base || !(state.chain.getQuick(at) instanceof AggregatePlan || state.chain.getQuick(at) instanceof ProjectPlan)) {
-            return new PhysicalFilter.DriverReads(lateColumns, true, null);
+            return new PhysicalFilter.DriverReads(lateColumns, true, null, described.isRowBackward());
         }
         state.chain.getQuick(at).visitReads(reads);
-        return new PhysicalFilter.DriverReads(lateColumns, true, consumed.size() < output.getColumnCount() ? consumed : null);
+        return new PhysicalFilter.DriverReads(lateColumns, true, consumed.size() < output.getColumnCount() ? consumed : null, described.isRowBackward());
     }
 
     /**

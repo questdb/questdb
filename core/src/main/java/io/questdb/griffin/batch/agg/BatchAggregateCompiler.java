@@ -42,9 +42,16 @@ import io.questdb.griffin.engine.groupby.hyperloglog.HyperLogLog;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PhysicalProperties;
+import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -194,6 +201,94 @@ public final class BatchAggregateCompiler {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether {@code plan} is a single-group aggregate whose calls all read endpoints or counts of a guaranteed
+     * non-null, ordered designated timestamp column from a table scan, eligible for {@link TimestampEndpoints}.
+     */
+    public static boolean isTimestampEndpointOnly(AggregatePlan plan) {
+        final ObjList<FunctionExpression> calls = plan.getAggregates();
+        if (!plan.isSingleGroup() || calls.size() == 0) {
+            return false;
+        }
+        final LogicalPlan child = plan.getChild();
+        final OutputSchema input = child.getOutput();
+        final int tsIdx = input.getTimestampIndex();
+        if (tsIdx < 0) {
+            return false;
+        }
+        final PhysicalProperties.ScanDirection dir = PhysicalProperties.orderOf(child, tsIdx);
+        if (dir != PhysicalProperties.ScanDirection.FORWARD && dir != PhysicalProperties.ScanDirection.BACKWARD) {
+            return false;
+        }
+        final int tsColId = input.getColumnId(tsIdx);
+        if (!hasNonNullNativeTimestamp(child, tsColId)) {
+            return false;
+        }
+        boolean hasTimestampEndpoint = false;
+        for (int i = 0, n = calls.size(); i < n; i++) {
+            final FunctionExpression call = calls.getQuick(i);
+            final FunctionFactoryDescriptor overload = call.getOverload();
+            if (overload.getImplementation() instanceof FilteredAggregateFactory) {
+                return false;
+            }
+            final AggregateLowering.Family family = overload.getAggregateLowering();
+            if (family == null) {
+                return false;
+            }
+            switch (family) {
+                case COUNT_STAR -> {
+                    if (call.getArgumentCount() != 0) {
+                        return false;
+                    }
+                }
+                case MIN, MAX, FIRST, LAST, FIRST_NOT_NULL, LAST_NOT_NULL, COUNT -> {
+                    if (call.getArgumentCount() != 1) {
+                        return false;
+                    }
+                    final BoundExpression arg = call.argumentAt(0);
+                    if (!(arg instanceof ColumnExpression col)
+                            || col.isCast()
+                            || !ColumnType.isTimestamp(col.getDataType())
+                            || input.getColumnIndexById(col.getColumnId()) != tsIdx) {
+                        return false;
+                    }
+                    hasTimestampEndpoint = true;
+                }
+                default -> {
+                    return false;
+                }
+            }
+        }
+        return hasTimestampEndpoint;
+    }
+
+    private static boolean hasNonNullNativeTimestamp(LogicalPlan plan, int columnId) {
+        LogicalPlan current = plan;
+        int colId = columnId;
+        while (current != null) {
+            if (current instanceof ScanPlan scan) {
+                return scan.getNativeTimestampColumnId() == colId;
+            }
+            if (current instanceof FilterPlan || current instanceof LimitPlan || current instanceof SortPlan) {
+                current = ((UnaryPlan) current).getChild();
+            } else if (current instanceof ProjectPlan project) {
+                final int idx = project.getOutput().getColumnIndexById(colId);
+                if (idx < 0 || idx >= project.getExpressions().size()) {
+                    return false;
+                }
+                final BoundExpression expr = project.getExpressions().getQuick(idx);
+                if (!(expr instanceof ColumnExpression col) || col.isCast()) {
+                    return false;
+                }
+                colId = col.getColumnId();
+                current = project.getChild();
+            } else {
+                return false;
+            }
+        }
+        return false;
     }
 
     /**

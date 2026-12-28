@@ -200,6 +200,6 @@ final class SourceReadInlining implements OptimiserPass {
         columnReads.ofSourceRead(read, readColumnIds);
         final SourceReadPlan.Shape shape = PlanToFactoryRules.sourceReadShape(source, context.isParallelGroupByEnabled(), readColumnIds, queryReadColumnIds);
         return shape == SourceReadPlan.Shape.UNREADABLE
-                || shape == SourceReadPlan.Shape.REREADABLE && (!context.isBatch() || isStreamed(source));
+                || shape == SourceReadPlan.Shape.REREADABLE && (!context.isBatch() || source.isNotMaterialized() || !source.isMaterialized() && isStreamed(source));
     }
 }

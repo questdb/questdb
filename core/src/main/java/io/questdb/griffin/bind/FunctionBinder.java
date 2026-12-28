@@ -2638,6 +2638,10 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         }
     }
 
+    void detachValueSubquery(Subquery subquery) {
+        subqueryCompiler.detachSubquery(subquery);
+    }
+
     /**
      * Scopes view authority for an expression sub-query. A sub-query written in the text of a view whose definition
      * records sub-query reads inherits the enclosing view; any other sub-query (one written by the statement, carried

@@ -67,6 +67,11 @@ public class TestFilesFacadeImpl extends FilesFacadeImpl {
     }
 
     @Override
+    public boolean isCachingSafe() {
+        return getClass() == TestFilesFacadeImpl.class;
+    }
+
+    @Override
     public boolean isMadviseHugePageSupported() {
         return super.isMadviseHugePageSupported();
     }

@@ -412,7 +412,7 @@ final class OrderPlanning implements OptimiserPass {
                 final AggregatePlan sortedAggregate = LogicalPlans.skipProjectsAndFilters(sort.getChild()) instanceof AggregatePlan aggregate
                         && isGroupingKeySorted(sort, aggregate) ? aggregate : null;
                 final LogicalPlan input = removeReorderedSorts0(sort.getChild(), Reordering.RESORTED, sort.isMarkoutHorizon(), sortedAggregate);
-                if (source instanceof WindowPlan) {
+                if (sort.isSharedProducer() || source instanceof WindowPlan) {
                     sort.replaceInput(0, input);
                     return sort;
                 }

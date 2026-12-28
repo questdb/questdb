@@ -736,7 +736,17 @@ public final class SqlBinder implements Mutable {
             if (ctx.activeViewExpr != null) {
                 executionContext.setTableFunctionView(TableUtils.getTableFunctionView(ctx.activeViewExpr, executionContext));
             }
-            return bindQueryWithHints(model, executionContext);
+            final LogicalPlan bound = bindQueryWithHints(model, executionContext);
+            if (executionContext.getQueryEngine() == QueryEngine.BATCH) {
+                if (model.isNotMaterialized()) {
+                    markNotMaterializedRoot(bound);
+                } else if (model.isMaterialized()
+                        || isBareMaterializeHint(model)
+                        || model.isCteModel() && isMaterializeHintForCte(previousHints, model.getCteName())) {
+                    bound.markMaterialized();
+                }
+            }
+            return bound;
         } finally {
             modelDepth--;
             scope.currentHints = previousHints;
@@ -1469,6 +1479,52 @@ public final class SqlBinder implements Mutable {
      */
     private boolean isRowCountColumn(QueryModel model, int index, SqlExecutionContext executionContext) throws SqlException {
         return ctx.isRowCount(ctx.selectAst(model, index), executionContext);
+    }
+
+    private static boolean isBareMaterializeHint(QueryModel model) {
+        final int idx = model.getHints().keyIndex(SqlHints.MATERIALIZE_HINT);
+        if (idx >= 0) {
+            return false;
+        }
+        final CharSequence params = model.getHints().valueAt(idx);
+        return params == null || params.isEmpty();
+    }
+
+    private static void markNotMaterializedRoot(LogicalPlan bound) {
+        LogicalPlan cur = bound;
+        while (cur != null && !cur.isMaterialized()) {
+            cur.markNotMaterialized();
+            if (cur instanceof ProjectPlan project) {
+                cur = project.getChild();
+            } else {
+                break;
+            }
+        }
+    }
+
+    private boolean isMaterializeHintForCte(
+            @Nullable LowerCaseCharSequenceObjHashMap<CharSequence> hints,
+            @Nullable CharSequence cteName
+    ) {
+        if (hints == null || cteName == null) {
+            return false;
+        }
+        final int idx = hints.keyIndex(SqlHints.MATERIALIZE_HINT);
+        if (idx >= 0) {
+            return false;
+        }
+        final CharSequence params = hints.valueAt(idx);
+        if (params == null || params.isEmpty()) {
+            return false;
+        }
+        final CharSequence unquoted = GenericLexer.unquote(cteName);
+        final HintArguments args = ctx.hintArguments.of(params);
+        for (HintArguments.Token tok = args.next(); tok != HintArguments.Token.END; tok = args.next()) {
+            if (tok == HintArguments.Token.NAME && !args.hasBlock() && args.isTable(unquoted)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private LowerCaseCharSequenceObjHashMap<CharSequence> mergeHints(

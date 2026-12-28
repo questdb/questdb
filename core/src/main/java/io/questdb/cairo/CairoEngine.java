@@ -147,6 +147,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionLease;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchTestHooks;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
 import io.questdb.griffin.engine.ops.CreateMatViewOperation;
@@ -334,6 +335,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final MessageBusImpl messageBus;
     private final Metrics metrics;
     private final AtomicLong nextLiveViewLifecycleIdentity = new AtomicLong(1);
+    private final ParquetFooterCache parquetFooterCache = new ParquetFooterCache();
     private final PartitionCompactionRequestQueue partitionCompactionRequestQueue = new PartitionCompactionRequestQueue(PARTITION_COMPACTION_REQUEST_QUEUE_CAPACITY);
     private final PartitionOverwriteControl partitionOverwriteControl = new PartitionOverwriteControl();
     // Tables, by directory name, that a writer has opened in this process; see isPartitionPurgeSafe().
@@ -1497,6 +1499,7 @@ public class CairoEngine implements Closeable, WriterSource {
         partitionCompactionRequestQueue.clear();
         partitionOverwriteControl.clear();
         frameFactory.clear();
+        parquetFooterCache.clear();
         copyExportContext.clear();
         // The close completes the reads in flight, which free the windows released before they completed and return
         // the trackers that charge them, see ColumnWindow.release.
@@ -1587,6 +1590,7 @@ public class CairoEngine implements Closeable, WriterSource {
             failure = Misc.freeBestEffort(failure, matViewStateStore);
             failure = Misc.freeBestEffort(failure, settingsStore);
             failure = Misc.freeBestEffort(failure, frameFactory);
+            failure = Misc.freeBestEffort(failure, parquetFooterCache);
             failure = Misc.freeBestEffort(failure, walLocker);
             failure = Misc.freeBestEffort(failure, memoryTrackerProvider);
         } finally {
@@ -2615,6 +2619,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public FrameFactory getFrameFactory() {
         return frameFactory;
+    }
+
+    public ParquetFooterCache getParquetFooterCache() {
+        return parquetFooterCache;
     }
 
     /**
@@ -4217,6 +4225,7 @@ public class CairoEngine implements Closeable, WriterSource {
         useful |= walWriterPool.releaseInactive();
         useful |= viewWalWriterPool.releaseInactive();
         useful |= scoreboardPool.releaseInactive();
+        useful |= parquetFooterCache.releaseInactive();
         return useful;
     }
 

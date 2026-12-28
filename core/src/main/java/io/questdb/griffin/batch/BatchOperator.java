@@ -259,6 +259,14 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Whether the operator proved during {@link #beginOpen} that its output is empty for the current execution,
+     * with no side effects or row errors possible from skipping upstream rows.
+     */
+    default boolean isAlwaysEmpty() {
+        return false;
+    }
+
+    /**
      * Whether the operator is a direct COUNT of its input's rows, which then reads the size its input calculates for a
      * count, see {@link BatchSource#calculateSizeForCount()}, when {@link #isInputSizeCalculated}.
      */

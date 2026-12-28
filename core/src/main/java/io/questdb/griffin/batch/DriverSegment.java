@@ -123,6 +123,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     // the steps of an open, which each execution takes
     private final BatchOpen.Step openConsumerSymbolTables = this::openConsumerSymbolTables;
     private final BatchOpen.Step openDrivers = this::openDrivers;
+    private final boolean isFrameColumnSelection;
     private final boolean isFrameProjection;
     // whether a stage of the drivers looks up frames of a table, see BatchOperator#looksUpFrames
     private final boolean hasFrameLookups;
@@ -264,6 +265,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         this.canReadTail = isScanOutput && traits.canReadTail();
         // a consumer that reads the frames of the scan passes no gate
         this.isFrameProjection = isScanOutput && !scan.isIndexed() && traits.isProjection() && spec.getGates().size() == 0;
+        this.isFrameColumnSelection = isFrameProjection && traits.isColumnSelection();
         this.retainsNativePages = isScanOutput && scan.hasMappedPages() && traits.isStream();
         this.hasPhases = rows.getPhaseCount() > 1;
         this.handedInput = rows.getHandedInput();
@@ -770,11 +772,14 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     /**
-     * Whether the open input has so few rows that one driver may read them all sooner than others start.
+     * Whether the open input has so few rows (or is a mapped scan with an unknown row bound) that one driver may
+     * lead for at most {@link #LEAD_NANOS} before waking the rest.
      */
     private boolean isInputBrief() {
         final long bound = rows.workBound();
-        return bound >= 0 && bound <= LEAD_ROWS && (scan == null || scan.hasMappedPages());
+        return scan != null
+                ? scan.hasMappedPages() && bound <= LEAD_ROWS
+                : bound >= 0 && bound <= LEAD_ROWS;
     }
 
     /**
@@ -918,6 +923,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     @Override
     public long rowBound() {
+        if (hasAlwaysEmptyInputStage()) {
+            return 0;
+        }
         return rows.rowBound();
     }
 
@@ -1609,6 +1617,11 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     @Override
+    public @Nullable TableScan frameScan() {
+        return isFrameColumnSelection ? scan.getFrameScan() : null;
+    }
+
+    @Override
     public @Nullable TableScan getFrameScan() {
         return isFrameProjection ? scan.getFrameScan() : null;
     }
@@ -1906,12 +1919,20 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
     }
 
+    private boolean hasAlwaysEmptyInputStage() {
+        return scan != null && handedInput == null && openDriverCount > 0
+                && drivers.getQuick(0).getPipeline().hasAlwaysEmptyInputStage();
+    }
+
     /**
      * Prepares the phase of the rows that the drivers read next, and opens it with those after it that need no
      * preparation; false when no phase is left. It may return with saved state after registering a task wait, and the
      * next call goes on.
      */
     private boolean openPhases() {
+        if (hasAlwaysEmptyInputStage()) {
+            return false;
+        }
         final int phaseCount = rows.getPhaseCount();
         int phase = scheduler.getPhase();
         while (phase < phaseCount) {
@@ -2006,7 +2027,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         } else {
             final long rowCount = Math.min(enoughRows, rowLimit);
             final boolean hasFewRows = local == null && BatchRuntime.isSmall(rowCount);
-            final boolean canEndEarly = hasFewRows || local != null && (local.canEndInput() || latestKeyCount() >= 0);
+            final boolean canEndEarly = hasFewRows || latestKeyCount() >= 0 || local != null && local.canEndInput();
             final boolean isLeading = openDriverCount < activeDriverCount
                     && !rows.hasCostlyRows()
                     && scheduler.getFailedMorsel() < 0
@@ -2183,12 +2204,13 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 || rows.hasRuntimeFilters()
                 || PlanAnalysis.of(context) != null
                 || !rows.getSpec().getScheduler().isSingle()
-                || rows.getInput().reportedSize() == 0) {
+                || rows.getInput().reportedSize() == 0
+                || hasAlwaysEmptyInputStage()) {
             return;
         }
         final long rowCount = Math.min(enoughRows, rowLimit);
         final boolean hasFewRows = local == null && BatchRuntime.isSmall(rowCount);
-        final boolean canEndEarly = hasFewRows || local != null && (local.canEndInput() || latestKeyCount() >= 0);
+        final boolean canEndEarly = hasFewRows || latestKeyCount() >= 0 || local != null && local.canEndInput();
         if (canEndEarly || isInputBrief()) {
             return;
         }

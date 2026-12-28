@@ -49,6 +49,9 @@ import org.jetbrains.annotations.Nullable;
  * accounting, and {@link MemoryTracker} lifecycle across mmap cursors and explicit-IO scans.
  */
 public final class ParquetFilterState implements QuietCloseable {
+    // Skip parsing the Thrift footer / PageIndex for tiny mmap row groups below 128 KiB,
+    // matching IoRowGroups.MIN_IO_PAGE_INDEX_RG_BYTES.
+    private static final long MIN_MMAP_PAGE_INDEX_RG_BYTES = 128L << 10;
     private @Nullable ObjList<PushdownFilterCondition> combinedConditions;
     private @Nullable IntList dynamicConditionIndexes;
     private @Nullable ObjList<PushdownFilterCondition> dynamicConditions;
@@ -356,7 +359,11 @@ public final class ParquetFilterState implements QuietCloseable {
             return false;
         }
         ensureSliceBuffers();
-        final int pruneCount = pruneRowGroupPages(decoder, null, rg, null, 0, tmpPruneRanges, false);
+        final boolean isPruneAllowed = metadata.getPageIndexPtr() != 0
+                || projectedRowGroupBytes(metadata, rg) >= MIN_MMAP_PAGE_INDEX_RG_BYTES;
+        final int pruneCount = isPruneAllowed
+                ? pruneRowGroupPages(decoder, null, rg, null, 0, tmpPruneRanges, false)
+                : -1;
         final boolean isSlicingAllowed = !(isBackward && isRowIdOrderSensitive)
                 && shouldSliceRowGroup(metadata, reader, hasIntervalFilter, workerCount);
         return appendPrunedSlices(decoder, null, rg, pruneCount, rgLocalLo, rgLocalHi, rowLimit, minSlice,
@@ -365,7 +372,6 @@ public final class ParquetFilterState implements QuietCloseable {
 
     public void prepareMmapSlicing(ParquetPartitionDecoder decoder, TableReaderMetadata tableMeta, IntList columnIndexes) {
         ensureSliceBuffers();
-        decoder.ensureMmapPageIndex();
         ParquetMetaFileReader.collectProjectedColumns(decoder.metadata(), tableMeta, columnIndexes, projectedParquetCols);
     }
 

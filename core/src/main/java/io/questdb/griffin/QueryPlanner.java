@@ -286,6 +286,16 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @Override
+    public void detachSubquery(Subquery subquery) {
+        for (int i = subqueries.size() - 1; i >= 0; i--) {
+            if (subqueries.getQuick(i) == subquery) {
+                subqueries.remove(i);
+                return;
+            }
+        }
+    }
+
+    @Override
     public RecordCursorFactory generateSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
         subqueryGenerationCount++;
         final int depth = scopes.depth();

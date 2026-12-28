@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.table;
 
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
@@ -41,6 +42,7 @@ import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache.CachedParquetFile;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
@@ -96,6 +98,7 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
     private final ParquetRecord record;
     private final RowGroupBuffers rowGroupBuffers;
     private long addr = 0;
+    private @Nullable CachedParquetFile cachedFile;
     private SqlExecutionCircuitBreaker circuitBreaker;
     private int currentRowInRowGroup;
     private long fd = -1;
@@ -236,6 +239,12 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
         Misc.free(record);
         Misc.free(filterList);
         Misc.free(filterValues);
+        Throwable failure = null;
+        if (cachedFile != null) {
+            final CachedParquetFile file = cachedFile;
+            cachedFile = null;
+            failure = file.release(failure);
+        }
         if (fd != -1) {
             ff.close(fd);
             fd = -1;
@@ -244,6 +253,7 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
             ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
             addr = 0;
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -294,11 +304,32 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
 
     public void of(LPSZ path, SqlExecutionContext executionContext) throws SqlException {
         this.circuitBreaker = executionContext.getCircuitBreaker();
-        // Reopen the file, it could have changed
-        this.fd = TableUtils.openRO(ff, path, LOG);
-        this.fileSize = ff.length(fd);
-        this.addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-        decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+        // Release any previous handle before reopening
+        Misc.free(decoder);
+        if (cachedFile != null) {
+            final CachedParquetFile prev = cachedFile;
+            cachedFile = null;
+            CairoException.rethrowCleanupFailure(prev.release(null));
+        }
+        if (fd != -1) {
+            ff.close(fd);
+            fd = -1;
+        }
+        if (addr != 0) {
+            ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+            addr = 0;
+        }
+        final CairoEngine engine = executionContext.getCairoEngine();
+        final ParquetFooterCache footerCache = engine != null ? engine.getParquetFooterCache() : null;
+        if (footerCache != null) {
+            cachedFile = footerCache.acquire(ff, path, LOG);
+            decoder.of(cachedFile.getDecoder());
+        } else {
+            this.fd = TableUtils.openRO(ff, path, LOG);
+            this.fileSize = ff.length(fd);
+            this.addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+            decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+        }
         rowGroupBuffers.setMemoryTracker(executionContext.getMemoryTracker());
         rowGroupBuffers.reopen();
         columns.reopen();

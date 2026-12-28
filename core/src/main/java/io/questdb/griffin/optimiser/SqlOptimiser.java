@@ -199,6 +199,7 @@ public final class SqlOptimiser implements Mutable {
         // Window calls merge before pruning drops the columns a merge leaves unread.
         windowCallMerge = new WindowCallMerge(context, tmpPlans, tmpPlanPath, tmpIndexes, substitution, tmpOrder, tmpPairs, tmpColumnMap);
         passes.add(windowCallMerge);
+        passes.add(new WindowTopN(context, planNodes));
         // Sharing takes over a sub-query that a single expression reads.
         passes.add(new SubqueryMerge(context));
         // Sharing meets the plans of the statement with every column that its sub-queries, optimised already, may read.

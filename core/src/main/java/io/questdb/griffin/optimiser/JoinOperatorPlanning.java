@@ -621,6 +621,9 @@ final class JoinOperatorPlanning implements Mutable {
         final ObjList<JoinInput> steps = proof.getSteps();
         for (int i = 0, n = steps.size(); i < n; i++) {
             final JoinInput step = steps.getQuick(i);
+            if (step.getHintedBuildSide() != null) {
+                continue;
+            }
             final int index = undecidedSteps.indexOf(step);
             final JoinPlan join = undecidedJoins.getQuick(index);
             // only the step over the first ordered input has a rule, see buildSideRule()

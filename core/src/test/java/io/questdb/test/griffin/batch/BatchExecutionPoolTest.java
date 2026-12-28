@@ -36,7 +36,7 @@ public class BatchExecutionPoolTest {
     @Test
     public void testFailedExecutionsNeverReturnToThePool() throws Exception {
         final Set<Integer> discarded = new HashSet<>();
-        final BatchExecutionPool<Integer> pool = new BatchExecutionPool<>(0) {
+        final BatchExecutionPool<Integer> pool = new BatchExecutionPool<>(0, 2, BatchExecutionPool.DEFAULT_MAX_IDLE_BYTES) {
             private int next;
 
             @Override
@@ -64,20 +64,21 @@ public class BatchExecutionPoolTest {
             pool.release(third);
             Assert.assertEquals(2, pool.acquire(null).intValue());
             Assert.assertEquals(3, pool.acquire(null).intValue());
+            final Integer fourth = pool.acquire(null);
+            Assert.assertEquals(4, fourth.intValue());
             pool.release(2);
             pool.release(3);
-            Assert.assertEquals(Set.of(0, 1, 3), discarded);
+            pool.release(4);
+            Assert.assertEquals(Set.of(0, 1, 4), discarded);
         }
-        Assert.assertEquals(Set.of(0, 1, 2, 3), discarded);
+        Assert.assertEquals(Set.of(0, 1, 2, 3, 4), discarded);
     }
 
     @Test
     public void testIdleExecutionsServeOnlyTheContextsTheyFit() throws Exception {
-        // an execution fits the opens whose driver count its tens digit is: the plan's own execution serves only
-        // those, and so does the spare, so an open for any other count builds an execution of its own
         final Set<Integer> discarded = new HashSet<>();
         final int[] drivers = {4};
-        final BatchExecutionPool<Integer> pool = new BatchExecutionPool<>(40) {
+        final BatchExecutionPool<Integer> pool = new BatchExecutionPool<>(40, 2, BatchExecutionPool.DEFAULT_MAX_IDLE_BYTES) {
             private int next;
 
             @Override
@@ -99,7 +100,7 @@ public class BatchExecutionPoolTest {
             drivers[0] = 2;
             Assert.assertEquals(21, pool.acquire(null).intValue());
             pool.release(21);
-            // the spare fits no open of one driver, nor does the plan's execution
+            // pool holds [40, 21] (at maxIdle=2); an execution of 1 driver cannot fit either and is discarded on return
             drivers[0] = 1;
             Assert.assertEquals(12, pool.acquire(null).intValue());
             pool.release(12);
@@ -108,12 +109,11 @@ public class BatchExecutionPoolTest {
             Assert.assertEquals(21, pool.acquire(null).intValue());
             drivers[0] = 4;
             Assert.assertEquals(40, pool.acquire(null).intValue());
-            // the plan's execution is checked out: another open of four builds its own, which returns first and stays
-            // as the spare, so the execution of two that returns after it is discarded
             Assert.assertEquals(43, pool.acquire(null).intValue());
             pool.release(43);
-            pool.release(21);
             pool.release(40);
+            // pool is full at [43, 40], so returning 21 discards it
+            pool.release(21);
             Assert.assertEquals(Set.of(12, 21), discarded);
             Assert.assertEquals(40, pool.acquire(null).intValue());
             Assert.assertEquals(43, pool.acquire(null).intValue());
@@ -124,9 +124,9 @@ public class BatchExecutionPoolTest {
     }
 
     @Test
-    public void testKeepPlanAndOneSpareAcrossOverlappingExecutions() throws Exception {
+    public void testKeepBoundedStackAcrossOverlappingExecutions() throws Exception {
         final Set<Integer> discarded = new HashSet<>();
-        final BatchExecutionPool<Integer> pool = new BatchExecutionPool<>(0) {
+        final BatchExecutionPool<Integer> pool = new BatchExecutionPool<>(0, 8, BatchExecutionPool.DEFAULT_MAX_IDLE_BYTES) {
             private int next;
 
             @Override
@@ -145,20 +145,98 @@ public class BatchExecutionPoolTest {
                 opened[i] = pool.acquire(null);
                 Assert.assertEquals(i, opened[i].intValue());
             }
-            for (int i = 1; i < opened.length; i++) {
+            for (int i = 0; i < opened.length; i++) {
                 pool.release(opened[i]);
             }
-            Assert.assertEquals(10, discarded.size());
-            pool.release(opened[0]);
-            final Integer first = pool.acquire(null);
-            final Integer second = pool.acquire(null);
-            Assert.assertEquals(Set.of(0, 1), Set.of(first, second));
-            pool.release(first);
+            // Keeps 8 idle executions (0..7) and discards the 4 excess (8..11).
+            Assert.assertEquals(Set.of(8, 9, 10, 11), discarded);
+            // Re-acquiring 8 concurrent executions reuses all 8 pooled executions in LIFO order with zero new allocations.
+            final Set<Integer> reused = new HashSet<>();
+            for (int i = 0; i < 8; i++) {
+                reused.add(pool.acquire(null));
+            }
+            Assert.assertEquals(Set.of(0, 1, 2, 3, 4, 5, 6, 7), reused);
+            for (Integer e : reused) {
+                if (e != 7) {
+                    pool.release(e);
+                }
+            }
             pool.close();
             Assert.assertThrows(IllegalStateException.class, () -> pool.acquire(null));
-            Assert.assertFalse(discarded.contains(second));
-            pool.release(second);
+            Assert.assertFalse(discarded.contains(7));
+            pool.release(7);
         }
         Assert.assertEquals(12, discarded.size());
+    }
+
+    @Test
+    public void testMemoryBudgetBoundsIdleExecutions() throws Exception {
+        final Set<Integer> discarded = new HashSet<>();
+        final BatchExecutionPool<Integer> pool = new BatchExecutionPool<>(0, 16, 100L) {
+            private int next;
+
+            @Override
+            protected void discard(Integer execution) {
+                Assert.assertTrue(discarded.add(execution));
+            }
+
+            @Override
+            protected long idleBytes(Integer execution) {
+                return 40L;
+            }
+
+            @Override
+            protected Integer newExecution(SqlExecutionContext context) {
+                return ++next;
+            }
+        };
+        try (pool) {
+            final Integer a = pool.acquire(null);
+            final Integer b = pool.acquire(null);
+            final Integer c = pool.acquire(null);
+            pool.release(a); // 40 bytes <= 100
+            pool.release(b); // 80 bytes <= 100
+            pool.release(c); // 120 bytes > 100 -> discarded
+            Assert.assertEquals(Set.of(c), discarded);
+        }
+        Assert.assertEquals(3, discarded.size());
+    }
+
+    @Test
+    public void testConstructorDoesNotCallIdleBytesAndBudgetDoesNotOverflow() throws Exception {
+        final Set<Integer> discarded = new HashSet<>();
+        final boolean[] isIdleBytesCalledDuringCtor = {false};
+        final BatchExecutionPool<Integer> pool = new BatchExecutionPool<>(0, 4, Long.MAX_VALUE) {
+            private final boolean isInitialized = true;
+            private int next;
+
+            @Override
+            protected void discard(Integer execution) {
+                Assert.assertTrue(discarded.add(execution));
+            }
+
+            @Override
+            protected long idleBytes(Integer execution) {
+                if (!isInitialized) {
+                    isIdleBytesCalledDuringCtor[0] = true;
+                }
+                return Long.MAX_VALUE - 10L;
+            }
+
+            @Override
+            protected Integer newExecution(SqlExecutionContext context) {
+                return ++next;
+            }
+        };
+        Assert.assertFalse("constructor must not call overridable idleBytes()", isIdleBytesCalledDuringCtor[0]);
+        try (pool) {
+            final Integer a = pool.acquire(null);
+            final Integer b = pool.acquire(null);
+            // Releasing a fills almost Long.MAX_VALUE; releasing b must not overflow signed long and must discard b.
+            pool.release(a);
+            pool.release(b);
+            Assert.assertEquals(Set.of(b), discarded);
+        }
+        Assert.assertEquals(Set.of(0, 1), discarded);
     }
 }

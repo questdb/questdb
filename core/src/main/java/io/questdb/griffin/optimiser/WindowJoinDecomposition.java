@@ -66,9 +66,9 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * Decomposes mixed master+slave aggregates in a {@link WindowJoinPlan} into pure-slave aggregates
- * plus a post-join {@link ProjectPlan} computing the algebraic reconstruction, unlocking dense
- * range aggregation ({@code Adder::Ranges} with segment-tree blocks and sliding prefix sums in
- * the batch engine, and vectorized window-join execution in the legacy engine).
+ * plus a post-join {@link ProjectPlan} computing the algebraic reconstruction in the batch engine,
+ * unlocking dense range aggregation ({@code Adder::Ranges} with segment-tree blocks and sliding
+ * prefix sums).
  * <p>
  * Applies depth-bounded recursive peel-one-layer rewrites (depth &lt;= 6):
  * <ul>
@@ -161,7 +161,7 @@ final class WindowJoinDecomposition implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
-        if (!configuration.isSqlWindowJoinDecomposeEnabled()) {
+        if (!context.isBatch() || !configuration.isSqlWindowJoinDecomposeEnabled()) {
             return plan;
         }
         hasRewrittenAny = false;
@@ -2043,15 +2043,10 @@ final class WindowJoinDecomposition implements OptimiserPass {
         final OutputSchema scope = step.getScope();
         final OutputSchema slaveOut = step.getSlave().getOutput();
         final int splitIndex = scope.getColumnCount() - slaveOut.getColumnCount();
-        final boolean isBatch = context.isBatch();
-        int legacyKeyCount = 0;
         for (int i = 0, n = filterConjuncts.size(); i < n; i++) {
             final BoundExpression conjunct = filterConjuncts.getQuick(i);
             if (LogicalPlans.constantTruth(conjunct) == 1) {
                 continue;
-            }
-            if (!isBatch && step.isDynamic()) {
-                return false;
             }
             if (!(conjunct instanceof FunctionExpression call) || !call.isEquality()
                     || call.getArgumentCount() != 2
@@ -2069,16 +2064,8 @@ final class WindowJoinDecomposition implements OptimiserPass {
             final int slaveIdx = Math.max(leftIdx, rightIdx);
             final int masterType = scope.getColumnType(masterIdx);
             final int slaveType = scope.getColumnType(slaveIdx);
-            if (isBatch) {
-                if (!LogicalPlans.isExactKeyType(masterType, slaveType)) {
-                    return false;
-                }
-            } else {
-                if (++legacyKeyCount > 1
-                        || masterType != ColumnType.SYMBOL || slaveType != ColumnType.SYMBOL
-                        || !scope.isSymbolTableStatic(masterIdx) || !scope.isSymbolTableStatic(slaveIdx)) {
-                    return false;
-                }
+            if (!LogicalPlans.isExactKeyType(masterType, slaveType)) {
+                return false;
             }
         }
         return true;

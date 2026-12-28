@@ -27,6 +27,8 @@ package io.questdb.cairo.read;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * The reads and tasks of one owner, the execution of a scan, which a {@link FileReadPool} runs in turn with those of
  * the other owners, see {@link FileReadPool#acquireQueue()}. The queue runs its tasks before its reads, each kind in the
@@ -37,6 +39,8 @@ public final class FileReadQueue implements QuietCloseable {
     static final int LIST_NONE = 0;
     static final int LIST_READY = 1;
     static final int LIST_YIELDING = 2;
+    // Remaining batches to send directly to the async pool after a slow (cold-cache) inline probe.
+    private final AtomicInteger coldReadBackoff = new AtomicInteger();
     private final boolean isInline;
     private final FileReadPool pool;
     // the reads and tasks that a worker runs, which the pool counts while it holds them, see FileReadPool
@@ -47,6 +51,9 @@ public final class FileReadQueue implements QuietCloseable {
     // the pool links the queues that have work waiting through these fields
     FileReadQueue nextQueue;
     FileReadQueue previousQueue;
+    // Whether reads submitted to this queue first attempt a non-blocking read on the submitting thread
+    // before falling back to worker threads.
+    private volatile boolean isTryNonBlocking;
     private FileRead readHead;
     private FileRead readTail;
     private FileTask taskHead;
@@ -92,6 +99,23 @@ public final class FileReadQueue implements QuietCloseable {
         return !isInline && pool.getWorkerCount() > 0;
     }
 
+    public boolean isTryNonBlocking() {
+        return isTryNonBlocking;
+    }
+
+    /**
+     * Whether this queue is currently attempting warm non-blocking reads on the driver thread
+     * rather than backing off to async worker threads.
+     */
+    public boolean isWarmNonBlocking() {
+        return isTryNonBlocking && coldReadBackoff.get() == 0;
+    }
+
+    public void setTryNonBlocking(boolean isTryNonBlocking) {
+        this.isTryNonBlocking = isTryNonBlocking;
+        this.coldReadBackoff.set(0);
+    }
+
     /**
      * Queues the read for a worker behind the reads of this queue, which the workers serve in turn with the other
      * queues, as {@link FileReadPool#submit(FileRead)} does.
@@ -122,6 +146,27 @@ public final class FileReadQueue implements QuietCloseable {
             return;
         }
         pool.submitBatch(this, head, tail, count);
+    }
+
+    void onColdReadDetected() {
+        coldReadBackoff.set(64);
+    }
+
+    void resetForPool() {
+        isTryNonBlocking = false;
+        coldReadBackoff.set(0);
+    }
+
+    boolean shouldTryInlineProbe() {
+        while (true) {
+            final int backoff = coldReadBackoff.get();
+            if (backoff <= 0) {
+                return true;
+            }
+            if (coldReadBackoff.compareAndSet(backoff, backoff - 1)) {
+                return false;
+            }
+        }
     }
 
     @Nullable FileWindow.ReleaseObserver getReleaseObserver() {

@@ -338,10 +338,16 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
         assert executions == null && plan != null;
         preparedPlan = prepared;
         final PhysicalPlan physicalPlan = plan;
-        final BatchExecutionPool<BatchExecution> pool = new BatchExecutionPool<>(firstExecution) {
+        final int maxIdle = Math.max(8, Math.min(32, Math.max(1, firstExecution.getDriverCount()) * 2));
+        final BatchExecutionPool<BatchExecution> pool = new BatchExecutionPool<>(firstExecution, maxIdle, BatchExecutionPool.DEFAULT_MAX_IDLE_BYTES) {
             @Override
             protected void discard(BatchExecution execution) {
                 execution.close();
+            }
+
+            @Override
+            protected long idleBytes(BatchExecution execution) {
+                return execution.getIdleMemoryBytes();
             }
 
             @Override

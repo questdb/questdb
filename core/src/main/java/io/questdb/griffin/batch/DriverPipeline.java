@@ -184,6 +184,10 @@ public final class DriverPipeline extends StageChain {
         return driverSource;
     }
 
+    boolean hasAlwaysEmptyInputStage() {
+        return lateRows.size() == 0 && operators.size() > 0 && operators.getQuick(0).isAlwaysEmpty();
+    }
+
     /**
      * Whether the consumer of the segment needs no more rows than a stage has read, see
      * {@link BatchOperator#hasEnoughInput}.

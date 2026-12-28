@@ -593,7 +593,7 @@ final class ColumnPruning implements OptimiserPass {
                 functions.setPos(keptCount);
                 specs.setPos(keptCount);
                 functionColumnIds.setPos(keptCount);
-                if (keptCount == 0) {
+                if (keptCount == 0 && !window.isSharedProducer()) {
                     removeWindow(window);
                     return;
                 }
@@ -911,8 +911,8 @@ final class ColumnPruning implements OptimiserPass {
         UnaryPlan boundary = null;
         LogicalPlan input = aggregate.getChild();
         while (true) {
-            // Only the fused consumer of a HORIZON JOIN reads the join directly.
-            if (input instanceof ProjectPlan project && LogicalPlans.isColumnProjection(project)
+            // Only the fused consumer of a HORIZON JOIN reads the join directly, and a shared producer must stay intact.
+            if (input instanceof ProjectPlan project && !project.isSharedProducer() && LogicalPlans.isColumnProjection(project)
                     && !(project.getChild() instanceof HorizonJoinPlan horizon && horizon.getConsumer() == HorizonJoinPlan.Consumer.PROJECTION)) {
                 projectionMerge.absorbColumnProject(aggregate, project, boundary);
             } else if (input instanceof LimitPlan limit) {
@@ -932,7 +932,7 @@ final class ColumnPruning implements OptimiserPass {
                 boundary = limit;
                 candidate = limit.getChild();
             }
-            if (!(candidate instanceof ProjectPlan project)) {
+            if (!(candidate instanceof ProjectPlan project) || project.isSharedProducer()) {
                 return;
             }
             final LogicalPlan input = project.getChild();

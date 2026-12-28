@@ -26,6 +26,7 @@ package io.questdb.cutlass.qwp.codec;
 
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cutlass.qwp.protocol.QwpVarint;
+import io.questdb.griffin.batch.ColumnView;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -36,6 +37,8 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.Utf8Sequence;
+
+import java.util.Arrays;
 
 /**
  * Per-column native scratch used by {@link QwpResultBatchBuffer} during one
@@ -60,6 +63,8 @@ import io.questdb.std.str.Utf8Sequence;
 final class QwpColumnScratch implements QuietCloseable {
 
     private static final int INITIAL_BYTES = 4096;
+    // Direct flat-array cache cap for native symbol key -> (connId + 1) lookups; keys >= cap fall back to connKeyToConnId.
+    private static final int MAX_DIRECT_SYMBOL_KEY = 65_536;
     // Growth factor to shrink to, vs. peak observed in the last query. Realloc
     // target is max(INITIAL_BYTES, SHRINK_TARGET_FACTOR * peak). Combined with
     // SHRINK_TRIGGER_FACTOR, this produces a stable hysteresis band: peaks
@@ -69,15 +74,20 @@ final class QwpColumnScratch implements QuietCloseable {
     // Shrink threshold: a buffer whose capacity exceeds SHRINK_TRIGGER_FACTOR *
     // peak-seen-in-the-query is eligible for a trim at query boundary.
     private static final int SHRINK_TRIGGER_FACTOR = 4;
+    // Flat direct-mapped cache for native symbol keys in [0, MAX_DIRECT_SYMBOL_KEY), storing (connId + 1); 0 = uncached.
+    private int[] directKeyToConnId;
+    private int directKeyHighWater;
+    // the dictionary the keys of connKeyToConnId belong to
+    private SymbolTable keyDictionary;
     // Dedup by native symbol-table key -> connection-scoped dict id. Persists across
     // batches on this connection for the lifetime of a single query. Reset via
     // {@link #resetConnSymbolMap} when a new query begins so that native keys from
     // a different cursor/table don't reuse stale mappings.
     final IntIntHashMap connKeyToConnId = new IntIntHashMap();
-    // the dictionary the keys of connKeyToConnId belong to
-    private SymbolTable keyDictionary;
     final Decimal128 decimal128Sink = new Decimal128();
     final Decimal256 decimal256Sink = new Decimal256();
+    // Number of distinct native keys cached for the active keyDictionary.
+    int cachedSymbolKeyCount;
     long arrayHeapAddr;
     int arrayHeapCapacity;
     int arrayHeapPos;
@@ -760,42 +770,320 @@ final class QwpColumnScratch implements QuietCloseable {
         rowCount += n;
     }
 
+    void appendColumnBooleanSelected(long dataAddr, long idxAddr, int startOffset, int n) {
+        int startBit = nonNullCount;
+        int bytesNeeded = (startBit + n + 7) >>> 3;
+        ensureValuesCapacity(bytesNeeded);
+        long idxPtr = idxAddr + ((long) startOffset << 2);
+        for (int i = 0; i < n; i++, idxPtr += 4) {
+            int bitIdx = startBit + i;
+            long byteAddr = valuesAddr + (bitIdx >>> 3);
+            if ((bitIdx & 7) == 0) {
+                Unsafe.putByte(byteAddr, (byte) 0);
+            }
+            if (Unsafe.getByte(dataAddr + Unsafe.getInt(idxPtr)) != 0) {
+                byte cur = Unsafe.getByte(byteAddr);
+                Unsafe.putByte(byteAddr, (byte) (cur | (1 << (bitIdx & 7))));
+            }
+        }
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    void appendColumnBooleanConst(boolean value, int n) {
+        if (!value) {
+            appendColumnBooleanZero(n);
+            return;
+        }
+        int startBit = nonNullCount;
+        int bytesNeeded = (startBit + n + 7) >>> 3;
+        ensureValuesCapacity(bytesNeeded);
+        for (int i = 0; i < n; i++) {
+            int bitIdx = startBit + i;
+            long byteAddr = valuesAddr + (bitIdx >>> 3);
+            if ((bitIdx & 7) == 0) {
+                Unsafe.putByte(byteAddr, (byte) 1);
+            } else {
+                byte cur = Unsafe.getByte(byteAddr);
+                Unsafe.putByte(byteAddr, (byte) (cur | (1 << (bitIdx & 7))));
+            }
+        }
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    void appendColumnDouble8Selected(long dataAddr, long idxAddr, int startOffset, int n) {
+        int startRow = rowCount;
+        ensureNullBitmapCapacity(startRow + n);
+        ensureValuesCapacity(valuesPos + n * 8);
+        long dst = valuesAddr + valuesPos;
+        int nonNullWritten = 0;
+        long idxPtr = idxAddr + ((long) startOffset << 2);
+        for (int i = 0; i < n; i++, idxPtr += 4) {
+            double v = Unsafe.getDouble(dataAddr + ((long) Unsafe.getInt(idxPtr) << 3));
+            if (Double.isNaN(v)) {
+                setNullBit(startRow + i);
+                nullCount++;
+            } else {
+                Unsafe.putDouble(dst, v);
+                dst += 8;
+                nonNullWritten++;
+            }
+        }
+        valuesPos += nonNullWritten * 8;
+        nonNullCount += nonNullWritten;
+        rowCount += n;
+    }
+
+    void appendColumnDouble8Const(double v, int n) {
+        if (Double.isNaN(v)) {
+            appendNullColumn(n);
+            return;
+        }
+        if (nullCount > 0) {
+            ensureNullBitmapCapacity(rowCount + n);
+        }
+        ensureValuesCapacity(valuesPos + n * 8);
+        long dst = valuesAddr + valuesPos;
+        for (int i = 0; i < n; i++, dst += 8) {
+            Unsafe.putDouble(dst, v);
+        }
+        valuesPos += n * 8;
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    void appendColumnFixedNoNullSelected(long dataAddr, long idxAddr, int startOffset, int n, int typeSize) {
+        int bytes = n * typeSize;
+        ensureValuesCapacity(valuesPos + bytes);
+        long dst = valuesAddr + valuesPos;
+        long idxPtr = idxAddr + ((long) startOffset << 2);
+        if (typeSize == 2) {
+            for (int i = 0; i < n; i++, idxPtr += 4, dst += 2) {
+                Unsafe.putShort(dst, Unsafe.getShort(dataAddr + ((long) Unsafe.getInt(idxPtr) << 1)));
+            }
+        } else {
+            assert typeSize == 1 : "unsupported fixed width: " + typeSize;
+            for (int i = 0; i < n; i++, idxPtr += 4, dst++) {
+                Unsafe.putByte(dst, Unsafe.getByte(dataAddr + Unsafe.getInt(idxPtr)));
+            }
+        }
+        valuesPos += bytes;
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    void appendColumnFixedNoNullConst(long value, int n, int typeSize) {
+        int bytes = n * typeSize;
+        ensureValuesCapacity(valuesPos + bytes);
+        long dst = valuesAddr + valuesPos;
+        if (typeSize == 2) {
+            short s = (short) value;
+            for (int i = 0; i < n; i++, dst += 2) {
+                Unsafe.putShort(dst, s);
+            }
+        } else {
+            assert typeSize == 1 : "unsupported fixed width: " + typeSize;
+            Unsafe.setMemory(dst, bytes, (byte) value);
+        }
+        valuesPos += bytes;
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    void appendColumnFloat4Selected(long dataAddr, long idxAddr, int startOffset, int n) {
+        int startRow = rowCount;
+        ensureNullBitmapCapacity(startRow + n);
+        ensureValuesCapacity(valuesPos + n * 4);
+        long dst = valuesAddr + valuesPos;
+        int nonNullWritten = 0;
+        long idxPtr = idxAddr + ((long) startOffset << 2);
+        for (int i = 0; i < n; i++, idxPtr += 4) {
+            float v = Unsafe.getFloat(dataAddr + ((long) Unsafe.getInt(idxPtr) << 2));
+            if (Float.isNaN(v)) {
+                setNullBit(startRow + i);
+                nullCount++;
+            } else {
+                Unsafe.putFloat(dst, v);
+                dst += 4;
+                nonNullWritten++;
+            }
+        }
+        valuesPos += nonNullWritten * 4;
+        nonNullCount += nonNullWritten;
+        rowCount += n;
+    }
+
+    void appendColumnFloat4Const(float v, int n) {
+        if (Float.isNaN(v)) {
+            appendNullColumn(n);
+            return;
+        }
+        if (nullCount > 0) {
+            ensureNullBitmapCapacity(rowCount + n);
+        }
+        ensureValuesCapacity(valuesPos + n * 4);
+        long dst = valuesAddr + valuesPos;
+        for (int i = 0; i < n; i++, dst += 4) {
+            Unsafe.putFloat(dst, v);
+        }
+        valuesPos += n * 4;
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    void appendColumnInt4WithSentinelSelected(long dataAddr, long idxAddr, int startOffset, int n, int sentinel) {
+        int startRow = rowCount;
+        ensureNullBitmapCapacity(startRow + n);
+        ensureValuesCapacity(valuesPos + n * 4);
+        long dst = valuesAddr + valuesPos;
+        int nonNullWritten = 0;
+        long idxPtr = idxAddr + ((long) startOffset << 2);
+        for (int i = 0; i < n; i++, idxPtr += 4) {
+            int v = Unsafe.getInt(dataAddr + ((long) Unsafe.getInt(idxPtr) << 2));
+            if (v == sentinel) {
+                setNullBit(startRow + i);
+                nullCount++;
+            } else {
+                Unsafe.putInt(dst, v);
+                dst += 4;
+                nonNullWritten++;
+            }
+        }
+        valuesPos += nonNullWritten * 4;
+        nonNullCount += nonNullWritten;
+        rowCount += n;
+    }
+
+    void appendColumnInt4WithSentinelConst(int v, int n, int sentinel) {
+        if (v == sentinel) {
+            appendNullColumn(n);
+            return;
+        }
+        if (nullCount > 0) {
+            ensureNullBitmapCapacity(rowCount + n);
+        }
+        ensureValuesCapacity(valuesPos + n * 4);
+        long dst = valuesAddr + valuesPos;
+        for (int i = 0; i < n; i++, dst += 4) {
+            Unsafe.putInt(dst, v);
+        }
+        valuesPos += n * 4;
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    void appendColumnLong8WithSentinelSelected(long dataAddr, long idxAddr, int startOffset, int n) {
+        int startRow = rowCount;
+        ensureNullBitmapCapacity(startRow + n);
+        ensureValuesCapacity(valuesPos + n * 8);
+        long dst = valuesAddr + valuesPos;
+        int nonNullWritten = 0;
+        long idxPtr = idxAddr + ((long) startOffset << 2);
+        for (int i = 0; i < n; i++, idxPtr += 4) {
+            long v = Unsafe.getLong(dataAddr + ((long) Unsafe.getInt(idxPtr) << 3));
+            if (v == Numbers.LONG_NULL) {
+                setNullBit(startRow + i);
+                nullCount++;
+            } else {
+                Unsafe.putLong(dst, v);
+                dst += 8;
+                nonNullWritten++;
+            }
+        }
+        valuesPos += nonNullWritten * 8;
+        nonNullCount += nonNullWritten;
+        rowCount += n;
+    }
+
+    void appendColumnLong8WithSentinelConst(long v, int n) {
+        if (v == Numbers.LONG_NULL) {
+            appendNullColumn(n);
+            return;
+        }
+        if (nullCount > 0) {
+            ensureNullBitmapCapacity(rowCount + n);
+        }
+        ensureValuesCapacity(valuesPos + n * 8);
+        long dst = valuesAddr + valuesPos;
+        for (int i = 0; i < n; i++, dst += 8) {
+            Unsafe.putLong(dst, v);
+        }
+        valuesPos += n * 8;
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    /**
+     * Resolves native symbol {@code key} through the flat direct array cache (or hash map for large keys),
+     * inserting into {@code dict} on miss.
+     */
+    int lookupOrAddSymbolKey(int key, SymbolTable st, QwpEgressConnSymbolDict dict) {
+        if ((key & ~(MAX_DIRECT_SYMBOL_KEY - 1)) == 0) {
+            int[] direct = directKeyToConnId;
+            if (direct != null && key < direct.length) {
+                int encoded = direct[key];
+                if (encoded != 0) {
+                    return encoded - 1;
+                }
+            }
+            return addDirectSymbolKey(key, st, dict);
+        }
+        IntIntHashMap k2c = connKeyToConnId;
+        int mapIdx = k2c.keyIndex(key);
+        if (mapIdx < 0) {
+            return k2c.valueAt(mapIdx);
+        }
+        int connId = dict.addEntry(st.valueOf(key));
+        k2c.putAt(mapIdx, key, connId);
+        cachedSymbolKeyCount++;
+        return connId;
+    }
+
+    private int addDirectSymbolKey(int key, SymbolTable st, QwpEgressConnSymbolDict dict) {
+        int[] direct = directKeyToConnId;
+        if (direct == null || key >= direct.length) {
+            int newLen = direct == null ? 256 : direct.length;
+            while (newLen <= key) {
+                newLen <<= 1;
+            }
+            if (newLen > MAX_DIRECT_SYMBOL_KEY) {
+                newLen = MAX_DIRECT_SYMBOL_KEY;
+            }
+            direct = direct == null ? new int[newLen] : Arrays.copyOf(direct, newLen);
+            directKeyToConnId = direct;
+        }
+        int connId = dict.addEntry(st.valueOf(key));
+        direct[key] = connId + 1;
+        if (key + 1 > directKeyHighWater) {
+            directKeyHighWater = key + 1;
+        }
+        cachedSymbolKeyCount++;
+        return connId;
+    }
+
     /**
      * SYMBOL column bulk append: reads {@code n} 4-byte native symbol keys
      * from {@code srcAddr}. Each non-null key is translated into a
-     * connection-scoped dict id via the per-column {@link #connKeyToConnId}
-     * map; on first sight it is inserted into {@code dict} and the new id
-     * cached. Null keys ({@link SymbolTable#VALUE_IS_NULL}) go into the null
-     * bitmap.
+     * connection-scoped dict id via the flat direct cache (falling back to
+     * {@link #connKeyToConnId} for large keys); on first sight it is inserted
+     * into {@code dict} and cached. Null keys ({@link SymbolTable#VALUE_IS_NULL})
+     * go into the null bitmap.
      */
     void appendColumnSymbolKeys(long srcAddr, int n, SymbolTable st, QwpEgressConnSymbolDict dict) {
         int startRow = rowCount;
         ensureNullBitmapCapacity(startRow + n);
         ensureSymbolIdsCapacity(4 * (nonNullCount + n));
-        // Pre-grow cum-bytes buffer too, mirroring the symbolIds pre-grow.
-        int cumNeeded = 4 * (nonNullCount + n + 1);
-        if (symbolBytesCumCapacity < cumNeeded) {
-            int newCap = Math.max(symbolBytesCumCapacity * 2, Math.max(INITIAL_BYTES, cumNeeded));
-            symbolBytesCumAddr = Unsafe.realloc(symbolBytesCumAddr, symbolBytesCumCapacity, newCap, MemoryTag.NATIVE_HTTP_CONN);
-            symbolBytesCumCapacity = newCap;
-        }
+        ensureSymbolBytesCumCapacity(4 * (nonNullCount + n + 1));
         int cum = nonNullCount == 0 ? 0 : Unsafe.getInt(symbolBytesCumAddr + 4L * nonNullCount);
-        IntIntHashMap k2c = connKeyToConnId;
         int nonNullWritten = 0;
         for (int i = 0; i < n; i++) {
-            int key = Unsafe.getInt(srcAddr + i * 4L);
+            int key = Unsafe.getInt(srcAddr + ((long) i << 2));
             if (key == SymbolTable.VALUE_IS_NULL) {
                 setNullBit(startRow + i);
                 nullCount++;
             } else {
-                int mapIdx = k2c.keyIndex(key);
-                int connId;
-                if (mapIdx < 0) {
-                    connId = k2c.valueAt(mapIdx);
-                } else {
-                    connId = dict.addEntry(st.valueOf(key));
-                    k2c.putAt(mapIdx, key, connId);
-                }
+                int connId = lookupOrAddSymbolKey(key, st, dict);
                 int slot = nonNullCount + nonNullWritten;
                 Unsafe.putInt(symbolIdsAddr + 4L * slot, connId);
                 cum += QwpVarint.encodedLength(connId);
@@ -811,30 +1099,17 @@ final class QwpColumnScratch implements QuietCloseable {
         int startRow = rowCount;
         ensureNullBitmapCapacity(startRow + n);
         ensureSymbolIdsCapacity(4 * (nonNullCount + n));
-        int cumNeeded = 4 * (nonNullCount + n + 1);
-        if (symbolBytesCumCapacity < cumNeeded) {
-            int newCap = Math.max(symbolBytesCumCapacity * 2, Math.max(INITIAL_BYTES, cumNeeded));
-            symbolBytesCumAddr = Unsafe.realloc(symbolBytesCumAddr, symbolBytesCumCapacity, newCap, MemoryTag.NATIVE_HTTP_CONN);
-            symbolBytesCumCapacity = newCap;
-        }
+        ensureSymbolBytesCumCapacity(4 * (nonNullCount + n + 1));
         int cum = nonNullCount == 0 ? 0 : Unsafe.getInt(symbolBytesCumAddr + 4L * nonNullCount);
-        IntIntHashMap k2c = connKeyToConnId;
         int nonNullWritten = 0;
-        long src = srcAddr + (n - 1) * 4L;
+        long src = srcAddr + ((long) (n - 1) << 2);
         for (int i = 0; i < n; i++, src -= 4) {
             int key = Unsafe.getInt(src);
             if (key == SymbolTable.VALUE_IS_NULL) {
                 setNullBit(startRow + i);
                 nullCount++;
             } else {
-                int mapIdx = k2c.keyIndex(key);
-                int connId;
-                if (mapIdx < 0) {
-                    connId = k2c.valueAt(mapIdx);
-                } else {
-                    connId = dict.addEntry(st.valueOf(key));
-                    k2c.putAt(mapIdx, key, connId);
-                }
+                int connId = lookupOrAddSymbolKey(key, st, dict);
                 int slot = nonNullCount + nonNullWritten;
                 Unsafe.putInt(symbolIdsAddr + 4L * slot, connId);
                 cum += QwpVarint.encodedLength(connId);
@@ -844,6 +1119,267 @@ final class QwpColumnScratch implements QuietCloseable {
         }
         nonNullCount += nonNullWritten;
         rowCount += n;
+    }
+
+    /**
+     * Returns true when every non-null key in {@code col[startOffset..startOffset+n)} is valid, in-bounds,
+     * and already present in this column's dictionary cache (so bulk append cannot mutate {@code dict} or hit
+     * {@code dictBudget}).
+     */
+    boolean canBulkAppendSymbolKeysCached(ColumnView col, int startOffset, int n, SymbolTable st) {
+        if (keyDictionary != st) {
+            return false;
+        }
+        final int layout = col.getLayout();
+        if (layout == ColumnView.LAYOUT_ABSENT) {
+            return true;
+        }
+        if (layout != ColumnView.LAYOUT_FIXED) {
+            return false;
+        }
+        final long dataAddr = col.getDataAddress();
+        if (dataAddr == 0) {
+            return true;
+        }
+        final long dataSize = col.getDataSize();
+        if (col.isConstant()) {
+            final long phys = col.mappedRow(startOffset);
+            if (phys < 0 || ((phys + 1L) << 2) > dataSize) {
+                return false;
+            }
+            final int key = Unsafe.getInt(dataAddr + (phys << 2));
+            return key == SymbolTable.VALUE_IS_NULL || isSymbolKeyCached(key);
+        }
+        final long idxAddr = col.getIndexAddress();
+        if (idxAddr == 0) {
+            final int step = col.getIdentityStep();
+            if (step != 1 && step != -1) {
+                return false;
+            }
+            final long firstPhys = (long) col.getIdentityStart() + (long) step * startOffset;
+            final long lastPhys = firstPhys + (long) step * (n - 1);
+            final long minPhys = Math.min(firstPhys, lastPhys);
+            final long maxPhys = Math.max(firstPhys, lastPhys);
+            if (minPhys < 0 || ((maxPhys + 1L) << 2) > dataSize) {
+                return false;
+            }
+            long ptr = dataAddr + (firstPhys << 2);
+            final long stride = (long) step << 2;
+            for (int i = 0; i < n; i++, ptr += stride) {
+                final int key = Unsafe.getInt(ptr);
+                if (key != SymbolTable.VALUE_IS_NULL && !isSymbolKeyCached(key)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        long idxPtr = idxAddr + ((long) startOffset << 2);
+        for (int i = 0; i < n; i++, idxPtr += 4) {
+            final int phys = Unsafe.getInt(idxPtr);
+            if (phys < 0 || (((long) phys + 1L) << 2) > dataSize) {
+                return false;
+            }
+            final int key = Unsafe.getInt(dataAddr + ((long) phys << 2));
+            if (key != SymbolTable.VALUE_IS_NULL && !isSymbolKeyCached(key)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isSymbolKeyCached(int key) {
+        if ((key & ~(MAX_DIRECT_SYMBOL_KEY - 1)) == 0) {
+            final int[] direct = directKeyToConnId;
+            return direct != null && key < direct.length && direct[key] != 0;
+        }
+        return connKeyToConnId.keyIndex(key) < 0;
+    }
+
+    /**
+     * Bulk-appends up to {@code n} rows of a {@link ColumnView} SYMBOL column, checking {@code dictBudget} only
+     * when a cache miss adds a new entry to {@code dict}. Returns the exact number of rows written (stopping right
+     * after the first row whose miss crosses {@code dictBudget}, matching per-row semantics), or {@code -1} when
+     * the column view layout/stride/bounds require per-row fallback.
+     */
+    int appendColumnSymbolKeysWithBudget(
+            ColumnView col,
+            int startOffset,
+            int n,
+            SymbolTable st,
+            QwpEgressConnSymbolDict dict,
+            int batchDeltaStart,
+            long batchDeltaWireBytesAtStart,
+            int dictBudget
+    ) {
+        final int layout = col.getLayout();
+        if (layout == ColumnView.LAYOUT_ABSENT) {
+            appendNullColumn(n);
+            return n;
+        }
+        if (layout != ColumnView.LAYOUT_FIXED) {
+            return -1;
+        }
+        final long dataAddr = col.getDataAddress();
+        if (dataAddr == 0) {
+            appendNullColumn(n);
+            return n;
+        }
+        final long dataSize = col.getDataSize();
+        if (col.isConstant()) {
+            final long phys = col.mappedRow(startOffset);
+            if (phys < 0 || ((phys + 1L) << 2) > dataSize) {
+                return -1;
+            }
+            final int key = Unsafe.getInt(dataAddr + (phys << 2));
+            if (key == SymbolTable.VALUE_IS_NULL) {
+                appendNullColumn(n);
+                return n;
+            }
+            final int prevSize = dict.size();
+            final int connId = lookupOrAddSymbolKey(key, st, dict);
+            int writeRows = n;
+            if (dict.size() != prevSize && deltaWireBytes(dict, batchDeltaStart, batchDeltaWireBytesAtStart) > dictBudget) {
+                writeRows = 1;
+            }
+            if (nullCount > 0) {
+                ensureNullBitmapCapacity(rowCount + writeRows);
+            }
+            ensureSymbolIdsCapacity(4 * (nonNullCount + writeRows));
+            ensureSymbolBytesCumCapacity(4 * (nonNullCount + writeRows + 1));
+            int cum = nonNullCount == 0 ? 0 : Unsafe.getInt(symbolBytesCumAddr + 4L * nonNullCount);
+            final int encodedLen = QwpVarint.encodedLength(connId);
+            for (int i = 0; i < writeRows; i++) {
+                int slot = nonNullCount + i;
+                Unsafe.putInt(symbolIdsAddr + 4L * slot, connId);
+                cum += encodedLen;
+                Unsafe.putInt(symbolBytesCumAddr + 4L * (slot + 1), cum);
+            }
+            nonNullCount += writeRows;
+            rowCount += writeRows;
+            return writeRows;
+        }
+        final long idxAddr = col.getIndexAddress();
+        if (idxAddr == 0) {
+            final int step = col.getIdentityStep();
+            if (step != 1 && step != -1) {
+                return -1;
+            }
+            final long firstPhys = (long) col.getIdentityStart() + (long) step * startOffset;
+            final long lastPhys = firstPhys + (long) step * (n - 1);
+            final long minPhys = Math.min(firstPhys, lastPhys);
+            final long maxPhys = Math.max(firstPhys, lastPhys);
+            if (minPhys < 0 || ((maxPhys + 1L) << 2) > dataSize) {
+                return -1;
+            }
+        } else {
+            long checkPtr = idxAddr + ((long) startOffset << 2);
+            for (int i = 0; i < n; i++, checkPtr += 4) {
+                final int phys = Unsafe.getInt(checkPtr);
+                if (phys < 0 || (((long) phys + 1L) << 2) > dataSize) {
+                    return -1;
+                }
+            }
+        }
+        int startRow = rowCount;
+        ensureNullBitmapCapacity(startRow + n);
+        ensureSymbolIdsCapacity(4 * (nonNullCount + n));
+        ensureSymbolBytesCumCapacity(4 * (nonNullCount + n + 1));
+        int cum = nonNullCount == 0 ? 0 : Unsafe.getInt(symbolBytesCumAddr + 4L * nonNullCount);
+        int nonNullWritten = 0;
+        if (idxAddr == 0) {
+            final int step = col.getIdentityStep();
+            long ptr = dataAddr + (((long) col.getIdentityStart() + (long) step * startOffset) << 2);
+            final long stride = (long) step << 2;
+            for (int i = 0; i < n; i++, ptr += stride) {
+                int key = Unsafe.getInt(ptr);
+                if (key == SymbolTable.VALUE_IS_NULL) {
+                    setNullBit(startRow + i);
+                    nullCount++;
+                } else {
+                    int connId;
+                    boolean isMiss = false;
+                    if ((key & ~(MAX_DIRECT_SYMBOL_KEY - 1)) == 0 && directKeyToConnId != null && key < directKeyToConnId.length) {
+                        int encoded = directKeyToConnId[key];
+                        if (encoded != 0) {
+                            connId = encoded - 1;
+                        } else {
+                            int prevSize = dict.size();
+                            connId = addDirectSymbolKey(key, st, dict);
+                            isMiss = dict.size() != prevSize;
+                        }
+                    } else {
+                        int prevSize = dict.size();
+                        connId = lookupOrAddSymbolKey(key, st, dict);
+                        isMiss = dict.size() != prevSize;
+                    }
+                    int slot = nonNullCount + nonNullWritten;
+                    Unsafe.putInt(symbolIdsAddr + 4L * slot, connId);
+                    cum += QwpVarint.encodedLength(connId);
+                    Unsafe.putInt(symbolBytesCumAddr + 4L * (slot + 1), cum);
+                    nonNullWritten++;
+                    if (isMiss && deltaWireBytes(dict, batchDeltaStart, batchDeltaWireBytesAtStart) > dictBudget) {
+                        nonNullCount += nonNullWritten;
+                        rowCount += i + 1;
+                        return i + 1;
+                    }
+                }
+            }
+        } else {
+            long idxPtr = idxAddr + ((long) startOffset << 2);
+            for (int i = 0; i < n; i++, idxPtr += 4) {
+                int key = Unsafe.getInt(dataAddr + ((long) Unsafe.getInt(idxPtr) << 2));
+                if (key == SymbolTable.VALUE_IS_NULL) {
+                    setNullBit(startRow + i);
+                    nullCount++;
+                } else {
+                    int connId;
+                    boolean isMiss = false;
+                    if ((key & ~(MAX_DIRECT_SYMBOL_KEY - 1)) == 0 && directKeyToConnId != null && key < directKeyToConnId.length) {
+                        int encoded = directKeyToConnId[key];
+                        if (encoded != 0) {
+                            connId = encoded - 1;
+                        } else {
+                            int prevSize = dict.size();
+                            connId = addDirectSymbolKey(key, st, dict);
+                            isMiss = dict.size() != prevSize;
+                        }
+                    } else {
+                        int prevSize = dict.size();
+                        connId = lookupOrAddSymbolKey(key, st, dict);
+                        isMiss = dict.size() != prevSize;
+                    }
+                    int slot = nonNullCount + nonNullWritten;
+                    Unsafe.putInt(symbolIdsAddr + 4L * slot, connId);
+                    cum += QwpVarint.encodedLength(connId);
+                    Unsafe.putInt(symbolBytesCumAddr + 4L * (slot + 1), cum);
+                    nonNullWritten++;
+                    if (isMiss && deltaWireBytes(dict, batchDeltaStart, batchDeltaWireBytesAtStart) > dictBudget) {
+                        nonNullCount += nonNullWritten;
+                        rowCount += i + 1;
+                        return i + 1;
+                    }
+                }
+            }
+        }
+        nonNullCount += nonNullWritten;
+        rowCount += n;
+        return n;
+    }
+
+    private static int deltaWireBytes(QwpEgressConnSymbolDict dict, int batchDeltaStart, long batchDeltaWireBytesAtStart) {
+        int deltaCount = dict.size() - batchDeltaStart;
+        long entryBytes = dict.getTotalWireBytes() - batchDeltaWireBytesAtStart;
+        return QwpVarint.encodedLength(batchDeltaStart)
+                + QwpVarint.encodedLength(deltaCount)
+                + (int) entryBytes;
+    }
+
+    private void ensureSymbolBytesCumCapacity(int cumNeeded) {
+        if (symbolBytesCumCapacity < cumNeeded) {
+            int newCap = Math.max(symbolBytesCumCapacity * 2, Math.max(INITIAL_BYTES, cumNeeded));
+            symbolBytesCumAddr = Unsafe.realloc(symbolBytesCumAddr, symbolBytesCumCapacity, newCap, MemoryTag.NATIVE_HTTP_CONN);
+            symbolBytesCumCapacity = newCap;
+        }
     }
 
     void appendDecimal128(long lo, long hi) {
@@ -1109,13 +1645,18 @@ final class QwpColumnScratch implements QuietCloseable {
     /** Binds the dictionary of the keys this column appends: the keys of another dictionary mean other values. */
     void bindKeyDictionary(SymbolTable dictionary) {
         if (keyDictionary != dictionary) {
-            connKeyToConnId.clear();
+            clearConnKeyMap();
             keyDictionary = dictionary;
         }
     }
 
     void clearConnKeyMap() {
         connKeyToConnId.clear();
+        if (directKeyToConnId != null && directKeyHighWater > 0) {
+            Arrays.fill(directKeyToConnId, 0, directKeyHighWater, 0);
+            directKeyHighWater = 0;
+        }
+        cachedSymbolKeyCount = 0;
         keyDictionary = null;
     }
 

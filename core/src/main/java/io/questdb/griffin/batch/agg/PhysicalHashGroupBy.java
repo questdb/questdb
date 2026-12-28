@@ -56,6 +56,7 @@ public final class PhysicalHashGroupBy extends PhysicalOperator<BatchOperator> {
 
     private PhysicalHashGroupBy(PhysicalHashGroups groups, int countColumnCount, @Nullable Handle<DriverSegment> segment, boolean isKeepingTexts) {
         super(countColumnCount > 0 || groups.getSpec().isRowCount() || groups.getSpec().isSymbolDistinctCount()
+                || groups.getSpec().isTimestampEndpoints()
                 ? RowCount.TRAITS : BatchTraits.BLOCKING);
         this.groups = groups;
         this.countColumnCount = countColumnCount;
@@ -88,6 +89,11 @@ public final class PhysicalHashGroupBy extends PhysicalOperator<BatchOperator> {
             final CountDistinctSymbol count = new CountDistinctSymbol(groups.getSpec(), rows, scope.getMemory());
             scope.onBuild(groups, count.getSink());
             return count;
+        }
+        if (groups.getSpec().isTimestampEndpoints()) {
+            final TimestampEndpoints endpoints = new TimestampEndpoints(groups.getSpec(), rows, scope.getMemory());
+            scope.onBuild(groups, endpoints.getSink());
+            return endpoints;
         }
         if (!groups.getSpec().isRowCount()) {
             return new HashGroupBy((HashGroups) groups.newInstance(scope, driver), rows, isKeepingTexts);

@@ -533,9 +533,276 @@ fn without_verbatim_prefix(path: String) -> String {
     }
 }
 
+#[cfg(unix)]
+#[inline]
+#[allow(clippy::unnecessary_cast)]
+unsafe fn write_unix_stat_identity(st: &libc::stat, out_ptr: *mut i64) {
+    *out_ptr = st.st_dev as i64;
+    *out_ptr.add(1) = st.st_ino as i64;
+    *out_ptr.add(2) = st.st_size as i64;
+    *out_ptr.add(3) = st.st_mtime as i64;
+    *out_ptr.add(4) = st.st_mtime_nsec as i64;
+    *out_ptr.add(5) = st.st_ctime as i64;
+    *out_ptr.add(6) = st.st_ctime_nsec as i64;
+}
+
+/// Writes the file identity `[dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec]`
+/// (7 `i64`s) for the NUL-terminated UTF-8 path at `path_ptr` into `out_ptr`. Returns `0` on
+/// success and `-1` on error. Allocates nothing on Unix.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_functions_table_ParquetFooterCache_statFileIdentity0(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    path_ptr: *const std::ffi::c_char,
+    out_ptr: *mut i64,
+) -> jni::sys::jint {
+    if path_ptr.is_null() || out_ptr.is_null() {
+        return -1;
+    }
+    #[cfg(unix)]
+    {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(path_ptr, &mut st) } != 0 {
+            return -1;
+        }
+        unsafe { write_unix_stat_identity(&st, out_ptr) };
+        0
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(path_str) = (unsafe { std::ffi::CStr::from_ptr(path_ptr) }).to_str() else {
+            return -1;
+        };
+        let Ok(meta) = std::fs::metadata(path_str) else {
+            return -1;
+        };
+        let (sec, nsec) = match meta.modified() {
+            Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+                Err(_) => (0, 0),
+            },
+            Err(_) => (0, 0),
+        };
+        unsafe {
+            *out_ptr = 0;
+            *out_ptr.add(1) = 0;
+            *out_ptr.add(2) = meta.len() as i64;
+            *out_ptr.add(3) = sec;
+            *out_ptr.add(4) = nsec;
+            *out_ptr.add(5) = sec;
+            *out_ptr.add(6) = nsec;
+        }
+        0
+    }
+}
+
+/// Writes the file identity `[dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec]`
+/// (7 `i64`s) for an already-open OS file descriptor `fd` via `fstat(2)` into `out_ptr`.
+/// Eliminates TOCTOU races between `stat(path)` and `open(path)`. Returns `0` on success and
+/// `-1` on error or non-Unix platforms.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_functions_table_ParquetFooterCache_fstatFileIdentity0(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    fd: jni::sys::jint,
+    out_ptr: *mut i64,
+) -> jni::sys::jint {
+    if fd < 0 || out_ptr.is_null() {
+        return -1;
+    }
+    #[cfg(unix)]
+    {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return -1;
+        }
+        unsafe { write_unix_stat_identity(&st, out_ptr) };
+        0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fd, out_ptr);
+        -1
+    }
+}
+
+/// Splits a 64-bit byte offset into the `(pos_l, pos_h)` syscall arguments expected by Linux
+/// `SYS_preadv2`: on 64-bit kernels `pos_l` carries the full 64-bit `off_t` and `pos_h` is `0`;
+/// on 32-bit kernels the offset is split across the low and high 32-bit words.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn split_preadv2_offset(offset: u64, is_64bit: bool) -> (u64, u64) {
+    if is_64bit {
+        (offset, 0)
+    } else {
+        (offset & 0xFFFF_FFFF, offset >> 32)
+    }
+}
+
+/// Attempts a non-blocking positional read from page cache on Linux using `preadv2(..., RWF_NOWAIT)`.
+///
+/// Return values:
+/// - `>= 0`: bytes read into `buf` without blocking
+/// - `-2`: `EAGAIN` / `EWOULDBLOCK` / `EINTR` (caller should submit to async pool)
+/// - `-3`: `ENOSYS` / `EOPNOTSUPP` / `EINVAL` or non-Linux OS (non-blocking pread is unsupported)
+/// - `-1`: other I/O error
+fn pread_nowait_impl(fd: i32, buf: u64, len: i64, offset: i64) -> i64 {
+    #[cfg(target_os = "linux")]
+    {
+        if buf == 0 || len < 0 || offset < 0 {
+            return -1;
+        }
+        if len == 0 {
+            return 0;
+        }
+        const RWF_NOWAIT: libc::c_int = 0x0000_0008;
+        let iov = libc::iovec {
+            iov_base: buf as *mut libc::c_void,
+            iov_len: len as usize,
+        };
+        let (pos_l, pos_h) = split_preadv2_offset(offset as u64, cfg!(target_pointer_width = "64"));
+        let res = unsafe {
+            libc::syscall(
+                libc::SYS_preadv2,
+                fd as libc::c_long,
+                &iov as *const libc::iovec,
+                1 as libc::c_long,
+                pos_l as libc::c_ulong,
+                pos_h as libc::c_ulong,
+                RWF_NOWAIT as libc::c_long,
+            )
+        };
+        if res >= 0 {
+            return res as i64;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err == libc::EAGAIN || err == libc::EWOULDBLOCK || err == libc::EINTR {
+            return -2;
+        }
+        if err == libc::ENOSYS || err == libc::EOPNOTSUPP || err == libc::EINVAL {
+            return -3;
+        }
+        -1
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, buf, len, offset);
+        -3
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_cairo_read_FileReadPool_preadNowait0(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    fd: jni::sys::jint,
+    buf: jni::sys::jlong,
+    len: jni::sys::jlong,
+    offset: jni::sys::jlong,
+) -> jni::sys::jlong {
+    pread_nowait_impl(fd, buf as u64, len, offset)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::without_verbatim_prefix;
+    use super::{pread_nowait_impl, split_preadv2_offset, without_verbatim_prefix};
+
+    #[test]
+    fn split_preadv2_offset_preserves_offsets_above_4gib() {
+        let over_4gib: u64 = (4u64 << 30) + 12_345;
+        assert_eq!((over_4gib, 0), split_preadv2_offset(over_4gib, true));
+        assert_eq!((12_345, 1), split_preadv2_offset(over_4gib, false));
+        assert_eq!((0, 0), split_preadv2_offset(0, true));
+        assert_eq!(
+            (i64::MAX as u64, 0),
+            split_preadv2_offset(i64::MAX as u64, true)
+        );
+        assert_eq!(
+            (0xFFFF_FFFF, 0x7FFF_FFFF),
+            split_preadv2_offset(i64::MAX as u64, false)
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn pread_nowait_reports_unsupported_off_linux() {
+        let mut byte = 0u8;
+        assert_eq!(
+            -3,
+            pread_nowait_impl(0, (&mut byte as *mut u8) as u64, 1, 0)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pread_nowait_reads_above_4gib_sparse_offset() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse_over_4gib.bin");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let offset: u64 = (4u64 << 30) + 4096;
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        let expected = b"QUESTDB_4GIB_OK!";
+        f.write_all(expected).unwrap();
+        let mut buf = [0u8; 16];
+        let res = pread_nowait_impl(
+            f.as_raw_fd(),
+            buf.as_mut_ptr() as u64,
+            buf.len() as i64,
+            offset as i64,
+        );
+        if res >= 0 {
+            assert_eq!(expected.len() as i64, res);
+            assert_eq!(expected, &buf);
+        } else {
+            assert!(
+                res == -2 || res == -3,
+                "unexpected pread_nowait error: {res}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fstat_and_stat_identities_match() {
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stat_id.bin");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"hello parquet cache").unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let mut st_path: libc::stat = unsafe { std::mem::zeroed() };
+        let mut st_fd: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(0, unsafe { libc::stat(c_path.as_ptr(), &mut st_path) });
+        assert_eq!(0, unsafe { libc::fstat(f.as_raw_fd(), &mut st_fd) });
+        let mut out_path = [0i64; 7];
+        let mut out_fd = [0i64; 7];
+        unsafe {
+            super::write_unix_stat_identity(&st_path, out_path.as_mut_ptr());
+            super::write_unix_stat_identity(&st_fd, out_fd.as_mut_ptr());
+        }
+        assert_eq!(out_path, out_fd);
+        assert_eq!(19, out_fd[2]);
+    }
 
     #[test]
     fn verbatim_prefix_is_dropped() {

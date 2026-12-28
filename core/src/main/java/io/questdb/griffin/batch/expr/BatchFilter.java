@@ -27,14 +27,19 @@ package io.questdb.griffin.batch.expr;
 import io.questdb.griffin.batch.BatchMapping;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
+import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.ExchangeEvidence;
 import io.questdb.griffin.batch.LiveViewWalInput;
 import io.questdb.griffin.batch.scan.DictionaryConjuncts;
 import io.questdb.griffin.batch.scan.LateFilterRows;
 import io.questdb.griffin.batch.scan.MorselReader;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.SymbolMapReader;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
@@ -44,6 +49,12 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -57,14 +68,22 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     private final @Nullable LateFilterRows configuredLateRows;
     // raised after the rows kept before the row that failed are out, as a row-at-a-time execution raises it
     private final AsyncQueryErrorState error = new AsyncQueryErrorState();
+    private final boolean isDirectBackwardSymbolEq;
     private final LongList mappingKeys = new LongList();
+    private final @Nullable ObjList<MissingSymbolCheck> missingSymbolChecks;
+    private final @Nullable StringSink missingSymbolSink;
     private final BatchPredicate predicate;
     private final BatchTraits traits;
     // the rows the consumer still reads from the output, see BatchOperator#demand
     private long demand = Long.MAX_VALUE;
     private @Nullable DictionaryConjuncts dictionaries;
+    private int directSymbolColIndex = -1;
+    private @Nullable SymbolMapReader directSymbolReader;
+    private int directSymbolTargetKey = -1;
     private @Nullable SqlExecutionContext executionContext;
     private SymbolTableSource input;
+    // whether beginOpen proved this filter rejects every row via a static SymbolMapReader lookup
+    private boolean isAlwaysEmpty;
     // the filter has more rows of its input than its output holds, or an error that comes after them
     private boolean isInputPending;
     // whether predicate.open has completed (deferred for variable-size slot values until first non-empty batch)
@@ -86,12 +105,16 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
      * its input may test on dictionaries before it reads the rows, or null.
      */
     BatchFilter(int columnCount, BatchTraits traits, BatchPredicate predicate, @Nullable IntHashSet lateColumns,
-                @Nullable DictionaryConjuncts dictionaries) {
+                @Nullable DictionaryConjuncts dictionaries, @Nullable ObjList<MissingSymbolCheck> missingSymbolChecks,
+                boolean isDirectBackwardSymbolEq) {
         this.columnCount = columnCount;
         this.traits = traits;
         this.predicate = predicate;
         this.configuredDictionaries = dictionaries;
         this.configuredLateRows = lateColumns != null ? new LateFilterRows(lateColumns) : null;
+        this.missingSymbolChecks = missingSymbolChecks;
+        this.missingSymbolSink = missingSymbolChecks != null ? new StringSink() : null;
+        this.isDirectBackwardSymbolEq = isDirectBackwardSymbolEq;
     }
 
     /**
@@ -115,7 +138,9 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
 
     @Override
     public void close() {
-        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(release(null), predicate));
+        Throwable failure = release(null);
+        failure = Misc.freeObjListBestEffort(failure, missingSymbolChecks);
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, predicate));
     }
 
     @Override
@@ -126,6 +151,10 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
 
     @Override
     public Progress execute(BatchView input, BatchView output) {
+        if (isAlwaysEmpty) {
+            output.setRowCount(0);
+            return Progress.NEED_INPUT;
+        }
         if (lateRows != null && lateRows.hasOutput()) {
             return emit(output);
         }
@@ -136,22 +165,33 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
             output.setRowCount(0);
             return Progress.NEED_INPUT;
         }
+        if (directSymbolTargetKey >= 0 && !isResuming
+                && (lateRows == null || !lateRows.isKept())
+                && (dictionaries == null || !dictionaries.isApplied())) {
+            final Progress direct = tryExecuteDirectSymbolEq(input, output);
+            if (direct != null) {
+                return direct;
+            }
+        }
         ensureOpen();
         final boolean isTested = dictionaries != null && dictionaries.isApplied();
         if (isTested && dictionaries.isPassing()) {
             output.slice(input, 0, input.getRowCount());
             return Progress.NEED_INPUT;
         }
-        final BatchMapping selection = output.getIntList(0, input.getRowCount());
+        final int totalRows = input.getRowCount();
+        final int from = rowLo;
+        final int remaining = totalRows - from;
+        final int sliceRows = isDirectBackwardSymbolEq && (lateRows == null || !lateRows.isKept()) && remaining > BatchRuntime.BATCH_ROW_COUNT
+                ? BatchRuntime.BATCH_ROW_COUNT : remaining;
+        final BatchMapping selection = output.getIntList(0, sliceRows);
         if (!isResuming) {
             selection.clear();
         }
         isResuming = false;
         isInputPending = false;
-        final int from = rowLo;
-        rowLo = 0;
         try {
-            final BatchView rows = from > 0 ? restOf(input, from) : input;
+            final BatchView rows = from > 0 || sliceRows < totalRows ? restOf(input, from, sliceRows) : input;
             if (isTested) {
                 dictionaries.select(rows, from, selection);
             } else {
@@ -176,12 +216,110 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         for (long i = 0, n = from > 0 ? selection.size() : 0; i < n; i++) {
             selection.set(i, from + selection.get(i));
         }
+        if (isInputPending) {
+            // predicate.select still has unread rows inside [from, from + sliceRows); keep rowLo at from.
+            rowLo = from;
+        } else if (!error.hasError() && from + sliceRows < totalRows) {
+            // Current slice completed, advance to the next slice regardless of demand so unread rows are never dropped.
+            rowLo = from + sliceRows;
+            isInputPending = true;
+        } else {
+            rowLo = 0;
+        }
         isInputPending |= error.hasError();
         if (lateRows != null && lateRows.collect(input, selection, error.hasError())) {
             return emit(output);
         }
-        if (from == 0 && selection.size() == input.getRowCount()) {
-            output.slice(input, 0, input.getRowCount());
+        if (from == 0 && sliceRows == totalRows && selection.size() == totalRows) {
+            output.slice(input, 0, totalRows);
+        } else {
+            BatchView.select(input, selection, output, mappingKeys);
+        }
+        return isInputPending ? Progress.HAVE_MORE_OUTPUT : Progress.NEED_INPUT;
+    }
+
+    private @Nullable Progress tryExecuteDirectSymbolEq(BatchView input, BatchView output) {
+        final ColumnView col = input.getColumn(directSymbolColIndex);
+        if (col.getLayout() != ColumnView.LAYOUT_FIXED || col.getIndexAddress() != 0 || col.hasRowErrors()) {
+            return null;
+        }
+        final SymbolTable colSymbols = col.getSymbolTable();
+        if (colSymbols != null && colSymbols.getBackingSymbolMapReader() != directSymbolReader) {
+            return null;
+        }
+        final int step = col.getIdentityStep();
+        final long base = col.getDataAddress();
+        if (base == 0 || (step != -1 && step != 1)) {
+            return null;
+        }
+        final int rows = input.getRowCount();
+        final int from = rowLo;
+        final int start = col.getIdentityStart();
+        final int firstPhys = start + from * step;
+        final int lastPhys = start + (rows - 1) * step;
+        final int minPhys = Math.min(firstPhys, lastPhys);
+        final int maxPhys = Math.max(firstPhys, lastPhys);
+        if (minPhys < 0 || (((long) maxPhys + 1L) << 2) > col.getDataSize()) {
+            return null;
+        }
+        rowLo = 0;
+        final int target = directSymbolTargetKey;
+        boolean hasHit = false;
+        int p = minPhys;
+        final int unrolledHi = maxPhys - 3;
+        for (; p <= unrolledHi; p += 4) {
+            final long off = base + ((long) p << 2);
+            if (Unsafe.getInt(off) == target
+                    | Unsafe.getInt(off + 4) == target
+                    | Unsafe.getInt(off + 8) == target
+                    | Unsafe.getInt(off + 12) == target) {
+                hasHit = true;
+                break;
+            }
+        }
+        if (!hasHit) {
+            for (; p <= maxPhys; p++) {
+                if (Unsafe.getInt(base + ((long) p << 2)) == target) {
+                    hasHit = true;
+                    break;
+                }
+            }
+        }
+        if (!hasHit) {
+            isInputPending = false;
+            output.setRowCount(0);
+            return Progress.NEED_INPUT;
+        }
+        final long stride = (long) step << 2;
+        long ptr = base + ((long) firstPhys << 2);
+        int r = from;
+        for (; r < rows; r++, ptr += stride) {
+            if (Unsafe.getInt(ptr) == target) {
+                break;
+            }
+        }
+        final long cap = Math.max(1L, Math.min(demand, BatchRuntime.BATCH_ROW_COUNT));
+        final int initCap = (int) Math.min(rows - r, cap);
+        final BatchMapping selection = output.getIntList(0, initCap);
+        selection.clear();
+        int matched = 0;
+        for (; r < rows; r++, ptr += stride) {
+            if (Unsafe.getInt(ptr) == target) {
+                selection.add(r);
+                if (++matched >= cap) {
+                    r++;
+                    break;
+                }
+            }
+        }
+        if (r < rows) {
+            rowLo = r;
+            isInputPending = true;
+        } else {
+            isInputPending = false;
+        }
+        if (from == 0 && !isInputPending && selection.size() == rows) {
+            output.slice(input, 0, rows);
         } else {
             BatchView.select(input, selection, output, mappingKeys);
         }
@@ -189,13 +327,13 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     }
 
     /**
-     * The rows of {@code input} from row {@code from} on.
+     * The {@code count} rows of {@code input} from row {@code from} on.
      */
-    private BatchView restOf(BatchView input, int from) {
+    private BatchView restOf(BatchView input, int from, int count) {
         if (rest == null) {
             rest = new BatchView(columnCount);
         }
-        rest.slice(input, from, input.getRowCount() - from);
+        rest.slice(input, from, count);
         return rest;
     }
 
@@ -236,9 +374,23 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     }
 
     @Override
+    public boolean isAlwaysEmpty() {
+        return isAlwaysEmpty;
+    }
+
+    @Override
     public void beginOpen(SymbolTableSource input, long inputSize, BatchOpen batchOpen) throws SqlException {
         final SqlExecutionContext executionContext = batchOpen.getExecutionContext();
         this.input = input;
+        this.directSymbolColIndex = -1;
+        this.directSymbolReader = null;
+        this.directSymbolTargetKey = -1;
+        this.isAlwaysEmpty = missingSymbolChecks != null && checkAllMissingSymbols(input, executionContext);
+        if (isAlwaysEmpty) {
+            this.executionContext = executionContext;
+            this.isPredicateOpen = false;
+            return;
+        }
         // Only a morsel reader can defer payload reads: a single native frame exposes all its columns, and the preparation
         // that reads the first rows of a scan reads them whole.
         if (configuredLateRows != null && input instanceof MorselReader reader) {
@@ -246,7 +398,8 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
             reader.openLateFilter(lateRows, executionContext.getMemoryTracker());
         }
         if (configuredDictionaries == null && !predicate.isWaiting()
-                && predicate instanceof NativePredicate np && np.shouldDeferFilterOpen()) {
+                && predicate instanceof NativePredicate np
+                && (directSymbolTargetKey >= 0 || np.shouldDeferFilterOpen())) {
             np.init(input, executionContext);
             this.executionContext = executionContext;
             isPredicateOpen = false;
@@ -295,7 +448,11 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         }
         failure = predicate.releaseScratch(failure, retainScratch);
         demand = Long.MAX_VALUE;
+        directSymbolColIndex = -1;
+        directSymbolReader = null;
+        directSymbolTargetKey = -1;
         executionContext = null;
+        isAlwaysEmpty = false;
         isInputPending = false;
         isPredicateOpen = false;
         isResuming = false;
@@ -333,6 +490,93 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         }
     }
 
+    private boolean checkAllMissingSymbols(SymbolTableSource source, SqlExecutionContext context) throws SqlException {
+        assert missingSymbolChecks != null && missingSymbolSink != null;
+        for (int i = 0, n = missingSymbolChecks.size(); i < n; i++) {
+            final MissingSymbolCheck check = missingSymbolChecks.getQuick(i);
+            final SymbolTable table = source.getSymbolTable(check.columnIndex);
+            final SymbolMapReader reader = table != null ? table.getBackingSymbolMapReader() : null;
+            if (reader == null) {
+                continue;
+            }
+            if (isDirectBackwardSymbolEq && n == 1 && check.values.size() == 1) {
+                final int key = check.resolveSingleKey(reader, source, context, missingSymbolSink);
+                if (key == SymbolTable.VALUE_NOT_FOUND) {
+                    return true;
+                }
+                if (key >= 0) {
+                    directSymbolColIndex = check.columnIndex;
+                    directSymbolReader = reader;
+                    directSymbolTargetKey = key;
+                }
+                return false;
+            }
+            if (check.areAllValuesMissing(reader, source, context, missingSymbolSink)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static final class MissingSymbolCheck implements QuietCloseable {
+        final int columnIndex;
+        final ObjList<Function> values;
+
+        MissingSymbolCheck(int columnIndex, ObjList<Function> values) {
+            this.columnIndex = columnIndex;
+            this.values = values;
+        }
+
+        int resolveSingleKey(SymbolMapReader reader, SymbolTableSource source, SqlExecutionContext context, StringSink sink) throws SqlException {
+            final Function fn = values.getQuick(0);
+            fn.init(source, context);
+            if (ColumnType.tagOf(fn.getType()) == ColumnType.VARCHAR) {
+                final Utf8Sequence utf8 = fn.getVarcharA(null);
+                if (utf8 == null) {
+                    return SymbolTable.VALUE_IS_NULL;
+                }
+                sink.clear();
+                if (!Utf8s.utf8ToUtf16(utf8, sink)) {
+                    return SymbolTable.VALUE_IS_NULL;
+                }
+                return reader.keyOf(sink);
+            }
+            final CharSequence cs = fn.getStrA(null);
+            return cs == null ? SymbolTable.VALUE_IS_NULL : reader.keyOf(cs);
+        }
+
+        boolean areAllValuesMissing(SymbolMapReader reader, SymbolTableSource source, SqlExecutionContext context, StringSink sink) throws SqlException {
+            for (int i = 0, n = values.size(); i < n; i++) {
+                final Function fn = values.getQuick(i);
+                fn.init(source, context);
+                if (ColumnType.tagOf(fn.getType()) == ColumnType.VARCHAR) {
+                    final Utf8Sequence utf8 = fn.getVarcharA(null);
+                    if (utf8 == null) {
+                        return false;
+                    }
+                    sink.clear();
+                    if (!Utf8s.utf8ToUtf16(utf8, sink)) {
+                        return false;
+                    }
+                    if (reader.keyOf(sink) != SymbolTable.VALUE_NOT_FOUND) {
+                        return false;
+                    }
+                } else {
+                    final CharSequence cs = fn.getStrA(null);
+                    if (cs == null || reader.keyOf(cs) != SymbolTable.VALUE_NOT_FOUND) {
+                        return false;
+                    }
+                }
+            }
+            return values.size() > 0;
+        }
+
+        @Override
+        public void close() {
+            Misc.freeObjList(values);
+        }
+    }
+
     /**
      * A predicate that fails evaluates whole batches, unless it can wait, and tells the rows of a batch that failed.
      */
@@ -361,12 +605,12 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
 
     @Override
     public boolean isNative() {
-        return isPredicateOpen ? predicate.getKernelState() != 0 : predicate instanceof NativePredicate np && np.isSelfContained();
+        return !isDirectBackwardSymbolEq && (isPredicateOpen ? predicate.getKernelState() != 0 : predicate instanceof NativePredicate np && np.isSelfContained());
     }
 
     @Override
     public boolean readsLongBatches() {
-        return predicate.readsLongBatches();
+        return isDirectBackwardSymbolEq && configuredDictionaries == null || predicate.readsLongBatches();
     }
 
     @Override

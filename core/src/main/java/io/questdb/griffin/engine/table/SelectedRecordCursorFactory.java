@@ -722,6 +722,11 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public long intervalSize() {
+            return baseCursor.intervalSize();
+        }
+
+        @Override
         public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
             baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
         }

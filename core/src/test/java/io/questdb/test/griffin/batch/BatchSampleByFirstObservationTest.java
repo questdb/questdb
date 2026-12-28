@@ -588,14 +588,15 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
             );
             Assert.assertEquals("residual OR filter must not peek scan origin", 0, residualOrEv.getFirstObservationPeeks());
 
-            // Intervals strictly before minTs or strictly after maxTs -> 0 rows, 0 peeks, 0 waits
+            // Intervals strictly before minTs or strictly after maxTs -> exact intervalSize() == 0 short-circuits
+            // before FirstObservation.open() (0 opens, 0 peeks, 0 waits)
             for (String emptyIntervalSql : new String[]{
                     "SELECT ts, k, sum(v) FROM mid_nat WHERE ts < '2024-01-01T00:00:00Z' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k",
                     "SELECT ts, k, sum(v) FROM mid_nat WHERE ts > '2024-12-31T00:00:00Z' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k",
             }) {
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(emptyIntervalSql, context).getRecordCursorFactory()) {
-                    assertFactoryMatchesLegacy(compiler, context, factory, emptyIntervalSql, true, 1, 0, 0, "empty interval: " + emptyIntervalSql);
+                    assertFactoryMatchesLegacy(compiler, context, factory, emptyIntervalSql, true, 0, 0, 0, "empty interval: " + emptyIntervalSql);
                 }
             }
 

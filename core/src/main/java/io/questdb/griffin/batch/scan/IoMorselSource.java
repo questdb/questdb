@@ -106,6 +106,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private final MorselStoragePool<WindowStorage> storages = new MorselStoragePool<>(() -> new WindowStorage(this));
     // the window read after the one the source serves
     private @Nullable WindowStorage ahead;
+    // a second prefetched window in flight behind ahead on cold/async fixed-width scans
+    private @Nullable WindowStorage ahead2;
     private long claimedHi;
     private long claimedLo;
     private SqlExecutionContext context;
@@ -187,6 +189,11 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             totalReadBytes += next.window.getReadBytes();
             totalNeededBytes += next.window.getNeededBytes();
         }
+        final WindowStorage next2 = ahead2;
+        if (next2 != null) {
+            totalReadBytes += next2.window.getReadBytes();
+            totalNeededBytes += next2.window.getNeededBytes();
+        }
         final WindowStorage pay = payload;
         if (pay != null) {
             totalReadBytes += pay.window.getReadBytes();
@@ -203,7 +210,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      */
     @Override
     public long aheadWindowBytes() {
-        return ahead != null ? ahead.window.getByteLimit() : 0;
+        return (ahead != null ? ahead.window.getByteLimit() : 0)
+                + (ahead2 != null ? ahead2.window.getByteLimit() : 0);
     }
 
     @Override
@@ -344,17 +352,24 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             releaseCurrent();
             rest.close();
             current = ahead;
-            ahead = null;
+            ahead = ahead2;
+            ahead2 = null;
             served = 0;
             measure(current);
             if (lateFilter != null) {
                 beginLateWindow();
             }
             planFollowingWindow();
-            if (isWindowDue && readLo < readHi && hasRoomAhead()) {
+            if (ahead == null && isWindowDue && readLo < readHi && hasRoomAhead()) {
                 // the window ahead may give rows back but takes none: the rows due as the call began are still unread
                 startWindow();
             }
+            if (ahead != null && ahead2 == null && readLo < readHi && canPrefetchSecondAhead()) {
+                startSecondAhead();
+            }
+        }
+        if (ahead != null && ahead2 == null && readLo < readHi && canPrefetchSecondAhead()) {
+            startSecondAhead();
         }
         if (ahead != null && !isMemoryLimited()) {
             // starts the data reads of a window ahead whose aux reads have completed; under a memory limit defer until
@@ -597,7 +612,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      * the caller.
      */
     void claim(IoPartition partition, long lo, long hi) {
-        assert this.partition == null && current == null && ahead == null;
+        assert this.partition == null && current == null && ahead == null && ahead2 == null;
         this.partition = partition;
         claimedLo = readLo = lo;
         claimedHi = readHi = hi;
@@ -614,12 +629,29 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      */
     private boolean advanceAhead() {
         final boolean isReady = ahead.window.advance();
-        if (scan.isBackward()) {
-            readHi = ahead.window.getRowLo();
-        } else {
-            readLo = ahead.window.getRowLo() + ahead.window.getRowCount();
+        if (ahead2 == null) {
+            if (scan.isBackward()) {
+                readHi = ahead.window.getRowLo();
+            } else {
+                readLo = ahead.window.getRowLo() + ahead.window.getRowCount();
+            }
         }
         return isReady;
+    }
+
+    /**
+     * Whether a second window ahead may be prefetched into {@link #ahead2}: only for fixed-width
+     * unbounded scans executing asynchronously on the file read pool (cold/direct I/O), where
+     * {@link #ahead} cannot shrink its row range after aux reads.
+     */
+    private boolean canPrefetchSecondAhead() {
+        return fixedRowBytes > 0
+                && windowRowLimit == 0
+                && !isMemoryLimited()
+                && lateFilter == null
+                && readAheadObserver == null
+                && scan.getQueue().isAsync()
+                && !scan.getQueue().isWarmNonBlocking();
     }
 
     /**
@@ -711,7 +743,9 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      * {@link #releaseWindow}. No thread waits for them.
      */
     private void endMorsel() {
-        Throwable failure = releaseWindow(ahead, null);
+        Throwable failure = releaseWindow(ahead2, null);
+        ahead2 = null;
+        failure = releaseWindow(ahead, failure);
         ahead = null;
         failure = releaseWindow(payload, failure);
         payload = null;
@@ -1089,6 +1123,27 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             selected.add((int) rows.get(i));
         }
         storage.window.readRows(partition, window.getRowLo(), window.getRowLo() + window.getRowCount(), payloadColumns, selected);
+    }
+
+    private void startSecondAhead() {
+        assert ahead != null && ahead2 == null && fixedRowBytes > 0;
+        final int rows = nextWindowRows(nextPlannedRowBytes(), 0);
+        final long byteLimit = nextWindowBytes();
+        final WindowStorage storage = takeStorage(byteLimit);
+        ahead2 = storage;
+        final long lo;
+        final long hi;
+        if (scan.isBackward()) {
+            hi = readHi;
+            lo = hi - rows;
+            readHi = lo;
+        } else {
+            lo = readLo;
+            hi = lo + rows;
+            readLo = hi;
+        }
+        storage.isLate = false;
+        storage.window.read(partition, lo, hi, scan.earlyColumns(), null);
     }
 
     private void startWindow() {

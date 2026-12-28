@@ -377,6 +377,11 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     @Override
+    public long intervalSize() {
+        return partitionFrameCursor.intervalSize();
+    }
+
+    @Override
     public long size() {
         return partitionFrameCursor.size();
     }

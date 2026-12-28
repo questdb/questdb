@@ -109,7 +109,7 @@ public class QueryProgress extends AbstractRecordCursorFactory {
         this.sqlText = Chars.toString(sqlText);
         if (base.supportsConcurrentExecutions()) {
             planReferences = new AtomicInteger(1);
-            executions = new BatchExecutionPool<>(new Execution()) {
+            executions = new BatchExecutionPool<>(new Execution(), 32, BatchExecutionPool.DEFAULT_MAX_IDLE_BYTES) {
                 @Override
                 protected void discard(Execution execution) {
                     execution.closeCursors();
@@ -884,6 +884,11 @@ public class QueryProgress extends AbstractRecordCursorFactory {
             @Override
             public boolean hasInexactFrames() {
                 return baseCursor.hasInexactFrames();
+            }
+
+            @Override
+            public long intervalSize() {
+                return baseCursor.intervalSize();
             }
 
             @Override

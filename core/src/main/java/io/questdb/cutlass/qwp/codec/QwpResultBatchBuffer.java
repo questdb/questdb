@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpGorillaEncoder;
 import io.questdb.cutlass.qwp.protocol.QwpVarint;
+import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntIntHashMap;
@@ -48,6 +49,7 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Column-major accumulator for one QWP egress {@code RESULT_BATCH} table block.
@@ -104,6 +106,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     // emit -- without it the partial-emit binary search re-walks the column list
     // on every probe.
     private int inlineSchemaBytes;
+    private boolean hasFallibleOrderedColumns;
     private boolean hasSymbolColumns;
     private int orderedColumnCount;
     private int[] orderedColumnIndexes = EMPTY_INTS;
@@ -111,6 +114,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     private int[] qdbTypesArr = EMPTY_INTS;
     private QwpColumnScratch[] scratchesArr = EMPTY_SCRATCHES;
     private int startRow;
+    private int symbolColumnCount;
     private SymbolTable[] symbolTablesArr = EMPTY_SYMBOL_TABLES;
     // the dictionaries of the SYMBOL columns of the execution batch appendBatch appends, which can change per batch
     private SymbolTable[] batchSymbolTablesArr = EMPTY_SYMBOL_TABLES;
@@ -164,18 +168,36 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             return rows;
         }
 
-        if (orderedColumnCount > 0) {
-            for (int row = 0; row < rows; row++) {
-                final Record record = batch.peekRow(row);
+        final int startOffset = batch.getNextRow();
+        final boolean isBulkSymbols = canBulkAppendSymbols(batch, sts, startOffset, rows);
+        if (isBulkSymbols) {
+            if (symbolColumnCount == 1) {
+                final int symCol = orderedColumnIndexes[0];
+                final ColumnView symView = batch.mappedColumn(symCol);
+                final int written = symView != null && !symView.hasRowErrors()
+                        ? scratchesArr[symCol].appendColumnSymbolKeysWithBudget(
+                                symView, startOffset, rows, sts[symCol], connDict,
+                                batchDeltaStart, batchDeltaWireBytesAtStart, dictBudget
+                        )
+                        : -1;
+                if (written >= 0) {
+                    rows = written;
+                } else {
+                    rows = appendOrderedColumns(batch, rows, dictBudget, sts);
+                }
+            } else {
                 for (int c = 0; c < orderedColumnCount; c++) {
                     final int ci = orderedColumnIndexes[c];
-                    appendCell(record, ci, scratchesArr[ci], wireTypesArr[ci], qdbTypesArr[ci], defsArr[ci], sts[ci]);
-                }
-                if (hasSymbolColumns && currentBatchDeltaWireBytes() > dictBudget) {
-                    rows = row + 1;
-                    break;
+                    final ColumnView symView = batch.mappedColumn(ci);
+                    final int written = scratchesArr[ci].appendColumnSymbolKeysWithBudget(
+                            symView, startOffset, rows, sts[ci], connDict,
+                            batchDeltaStart, batchDeltaWireBytesAtStart, dictBudget
+                    );
+                    assert written == rows : "cached multi-symbol bulk append wrote " + written + " != " + rows;
                 }
             }
+        } else if (orderedColumnCount > 0) {
+            rows = appendOrderedColumns(batch, rows, dictBudget, sts);
         }
         int ordered = 0;
         for (int ci = 0; ci < columnCount; ci++) {
@@ -186,20 +208,169 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             final byte wireType = wireTypesArr[ci];
             final int qdbType = qdbTypesArr[ci];
             final int shift = fixedColumnShift(wireType, qdbType);
-            final long address = shift < 0 ? 0 : batch.contiguousAddress(ci, shift);
             final QwpColumnScratch scratch = scratchesArr[ci];
-            if (address != 0) {
-                appendFixedColumn(scratch, wireType, address, rows);
-            } else {
-                for (int row = 0; row < rows; row++) {
-                    appendCell(batch.peekRow(row), ci, scratch, wireType, qdbType, defsArr[ci], null);
-                }
+            if (shift >= 0 && appendFixedColumnView(scratch, wireType, shift, batch.mappedColumn(ci), startOffset, rows)) {
+                continue;
+            }
+            for (int row = 0; row < rows; row++) {
+                appendCell(batch.peekRow(row), ci, scratch, wireType, qdbType, defsArr[ci], null);
             }
         }
         assert physicalRowCount <= Integer.MAX_VALUE - rows;
         physicalRowCount += rows;
         batch.skip(rows);
         return rows;
+    }
+
+    private int appendOrderedColumns(ResultBatch batch, int rows, int dictBudget, SymbolTable[] sts) {
+        for (int row = 0; row < rows; row++) {
+            final Record record = batch.peekRow(row);
+            for (int c = 0; c < orderedColumnCount; c++) {
+                final int ci = orderedColumnIndexes[c];
+                appendCell(record, ci, scratchesArr[ci], wireTypesArr[ci], qdbTypesArr[ci], defsArr[ci], sts[ci]);
+            }
+            if (hasSymbolColumns && currentBatchDeltaWireBytes() > dictBudget) {
+                return row + 1;
+            }
+        }
+        return rows;
+    }
+
+    private boolean canBulkAppendSymbols(ResultBatch batch, SymbolTable[] sts, int startOffset, int rows) {
+        if (!hasSymbolColumns || hasFallibleOrderedColumns) {
+            return false;
+        }
+        if (symbolColumnCount == 1) {
+            final int ci = orderedColumnIndexes[0];
+            final ColumnView symView = batch.mappedColumn(ci);
+            return sts[ci] != null && symView != null && !symView.hasRowErrors();
+        }
+        // Multiple SYMBOL columns run column-major only when every column view is error-free and every
+        // non-null key in the slice is already in the connection cache, guaranteeing zero connDict growth,
+        // zero dictBudget cutoffs, and identical row counts across all columns.
+        for (int c = 0; c < orderedColumnCount; c++) {
+            final int ci = orderedColumnIndexes[c];
+            final SymbolTable st = sts[ci];
+            final ColumnView symView = batch.mappedColumn(ci);
+            if (symView == null
+                    || symView.hasRowErrors()
+                    || !(st instanceof StaticSymbolTable staticTable)
+                    || staticTable.getSymbolCount() < 0
+                    || scratchesArr[ci].cachedSymbolKeyCount < staticTable.getSymbolCount()
+                    || !scratchesArr[ci].canBulkAppendSymbolKeysCached(symView, startOffset, rows, st)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean appendFixedColumnView(
+            QwpColumnScratch scratch,
+            byte type,
+            int shift,
+            @Nullable ColumnView col,
+            int startOffset,
+            int rows
+    ) {
+        if (col == null || col.hasRowErrors()) {
+            return false;
+        }
+        final int layout = col.getLayout();
+        if (layout == ColumnView.LAYOUT_ABSENT) {
+            appendFixedColumn(scratch, type, 0, rows);
+            return true;
+        }
+        if (layout != ColumnView.LAYOUT_FIXED) {
+            return false;
+        }
+        final long dataAddr = col.getDataAddress();
+        if (dataAddr == 0) {
+            appendFixedColumn(scratch, type, 0, rows);
+            return true;
+        }
+        final long idxAddr = col.getIndexAddress();
+        if (idxAddr == 0) {
+            final int step = col.getIdentityStep();
+            if (step == 1) {
+                final int start = col.getIdentityStart() + startOffset;
+                if (start < 0) {
+                    return false;
+                }
+                appendFixedColumn(scratch, type, dataAddr + ((long) start << shift), rows);
+                return true;
+            }
+            if (step == -1) {
+                final int hi = col.getIdentityStart() - startOffset;
+                final int lo = hi - (rows - 1);
+                if (lo < 0) {
+                    return false;
+                }
+                appendFixedColumnBwd(scratch, type, dataAddr + ((long) lo << shift), rows);
+                return true;
+            }
+            if (step == 0) {
+                final long valAddr = dataAddr + ((long) col.getIdentityStart() << shift);
+                appendFixedColumnConst(scratch, type, valAddr, rows);
+                return true;
+            }
+            return false;
+        }
+        switch (type) {
+            case QwpConstants.TYPE_DECIMAL64, QwpConstants.TYPE_LONG, QwpConstants.TYPE_DATE,
+                 QwpConstants.TYPE_TIMESTAMP, QwpConstants.TYPE_TIMESTAMP_NANOS ->
+                    scratch.appendColumnLong8WithSentinelSelected(dataAddr, idxAddr, startOffset, rows);
+            case QwpConstants.TYPE_DOUBLE ->
+                    scratch.appendColumnDouble8Selected(dataAddr, idxAddr, startOffset, rows);
+            case QwpConstants.TYPE_INT ->
+                    scratch.appendColumnInt4WithSentinelSelected(dataAddr, idxAddr, startOffset, rows, Numbers.INT_NULL);
+            case QwpConstants.TYPE_IPV4 ->
+                    scratch.appendColumnInt4WithSentinelSelected(dataAddr, idxAddr, startOffset, rows, Numbers.IPv4_NULL);
+            case QwpConstants.TYPE_FLOAT ->
+                    scratch.appendColumnFloat4Selected(dataAddr, idxAddr, startOffset, rows);
+            case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR ->
+                    scratch.appendColumnFixedNoNullSelected(dataAddr, idxAddr, startOffset, rows, Short.BYTES);
+            case QwpConstants.TYPE_BYTE ->
+                    scratch.appendColumnFixedNoNullSelected(dataAddr, idxAddr, startOffset, rows, Byte.BYTES);
+            case QwpConstants.TYPE_BOOLEAN ->
+                    scratch.appendColumnBooleanSelected(dataAddr, idxAddr, startOffset, rows);
+            default -> {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void appendFixedColumnBwd(QwpColumnScratch scratch, byte type, long address, int rows) {
+        switch (type) {
+            case QwpConstants.TYPE_DECIMAL64, QwpConstants.TYPE_LONG, QwpConstants.TYPE_DATE,
+                 QwpConstants.TYPE_TIMESTAMP, QwpConstants.TYPE_TIMESTAMP_NANOS ->
+                    scratch.appendColumnLong8WithSentinelBwd(address, rows);
+            case QwpConstants.TYPE_DOUBLE -> scratch.appendColumnDouble8Bwd(address, rows);
+            case QwpConstants.TYPE_INT -> scratch.appendColumnInt4WithSentinelBwd(address, rows, Numbers.INT_NULL);
+            case QwpConstants.TYPE_IPV4 -> scratch.appendColumnInt4WithSentinelBwd(address, rows, Numbers.IPv4_NULL);
+            case QwpConstants.TYPE_FLOAT -> scratch.appendColumnFloat4Bwd(address, rows);
+            case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR -> scratch.appendColumnFixedNoNullBwd(address, rows, Short.BYTES);
+            case QwpConstants.TYPE_BYTE -> scratch.appendColumnFixedNoNullBwd(address, rows, Byte.BYTES);
+            case QwpConstants.TYPE_BOOLEAN -> scratch.appendColumnBooleanBwd(address, rows);
+            default -> throw new AssertionError(type);
+        }
+    }
+
+    private static void appendFixedColumnConst(QwpColumnScratch scratch, byte type, long valAddr, int rows) {
+        switch (type) {
+            case QwpConstants.TYPE_DECIMAL64, QwpConstants.TYPE_LONG, QwpConstants.TYPE_DATE,
+                 QwpConstants.TYPE_TIMESTAMP, QwpConstants.TYPE_TIMESTAMP_NANOS ->
+                    scratch.appendColumnLong8WithSentinelConst(Unsafe.getLong(valAddr), rows);
+            case QwpConstants.TYPE_DOUBLE -> scratch.appendColumnDouble8Const(Unsafe.getDouble(valAddr), rows);
+            case QwpConstants.TYPE_INT -> scratch.appendColumnInt4WithSentinelConst(Unsafe.getInt(valAddr), rows, Numbers.INT_NULL);
+            case QwpConstants.TYPE_IPV4 -> scratch.appendColumnInt4WithSentinelConst(Unsafe.getInt(valAddr), rows, Numbers.IPv4_NULL);
+            case QwpConstants.TYPE_FLOAT -> scratch.appendColumnFloat4Const(Unsafe.getFloat(valAddr), rows);
+            case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR ->
+                    scratch.appendColumnFixedNoNullConst(Unsafe.getShort(valAddr), rows, Short.BYTES);
+            case QwpConstants.TYPE_BYTE -> scratch.appendColumnFixedNoNullConst(Unsafe.getByte(valAddr), rows, Byte.BYTES);
+            case QwpConstants.TYPE_BOOLEAN -> scratch.appendColumnBooleanConst(Unsafe.getByte(valAddr) != 0, rows);
+            default -> throw new AssertionError(type);
+        }
     }
 
     /**
@@ -466,7 +637,9 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             batchSymbolTablesArr = new SymbolTable[cap];
         }
         orderedColumnCount = 0;
+        symbolColumnCount = 0;
         hasSymbolColumns = false;
+        hasFallibleOrderedColumns = false;
         for (int i = 0; i < columnCount; i++) {
             QwpEgressColumnDef def = columns.getQuick(i);
             QwpColumnScratch scratch = scratches.getQuick(i);
@@ -478,10 +651,13 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             switch (wireTypesArr[i]) {
                 case QwpConstants.TYPE_SYMBOL -> {
                     hasSymbolColumns = true;
+                    symbolColumnCount++;
                     orderedColumnIndexes[orderedColumnCount++] = i;
                 }
-                case QwpConstants.TYPE_BINARY, QwpConstants.TYPE_DOUBLE_ARRAY, QwpConstants.TYPE_LONG_ARRAY ->
-                        orderedColumnIndexes[orderedColumnCount++] = i;
+                case QwpConstants.TYPE_BINARY, QwpConstants.TYPE_DOUBLE_ARRAY, QwpConstants.TYPE_LONG_ARRAY -> {
+                    hasFallibleOrderedColumns = true;
+                    orderedColumnIndexes[orderedColumnCount++] = i;
+                }
             }
             SymbolTable st = null;
             if (symbolTables != null && wireTypesArr[i] == QwpConstants.TYPE_SYMBOL) {
@@ -1072,18 +1248,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                     if (key == SymbolTable.VALUE_IS_NULL) {
                         scratch.appendNull();
                     } else {
-                        IntIntHashMap k2c = scratch.connKeyToConnId;
-                        int mapIdx = k2c.keyIndex(key);
-                        int connId;
-                        if (mapIdx < 0) {
-                            connId = k2c.valueAt(mapIdx);
-                        } else {
-                            // First sight of this native key on this connection. Encode the
-                            // UTF-8 bytes once into the shared connection dict and remember
-                            // the assigned conn-id. Subsequent rows hit the cached branch.
-                            connId = connDict.addEntry(st.valueOf(key));
-                            k2c.putAt(mapIdx, key, connId);
-                        }
+                        int connId = scratch.lookupOrAddSymbolKey(key, st, connDict);
                         scratch.appendSymbolConnId(connId);
                     }
                 } else {

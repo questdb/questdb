@@ -96,7 +96,7 @@ public class WindowJoinDecompositionTest extends AbstractCairoTest {
                     RANGE BETWEEN 0 SECONDS PRECEDING AND 5 SECONDS FOLLOWING
                     EXCLUDE PREVAILING
                     """;
-            // Enabled (default): rewritten on both BATCH and LEGACY.
+            // Enabled (default): rewritten on BATCH, untouched on LEGACY.
             assertDecomposedPlans(sql, true, "values: [avg(mid)]", "Projection");
 
             // Disabled: stays un-rewritten on both BATCH and LEGACY.
@@ -1155,7 +1155,7 @@ public class WindowJoinDecompositionTest extends AbstractCairoTest {
                     final String legacyExpected = TestUtils.printSqlToString(eng, ctx, bigSql, new StringSink()).toString();
                     ctx.setQueryEngine(QueryEngine.BATCH);
                     final String batchActual = TestUtils.printSqlToString(eng, ctx, bigSql, new StringSink()).toString();
-                    TestUtils.assertEquals(bigSql, legacyExpected, batchActual);
+                    assertRowsMatchWithFloatTolerance("BATCH vs LEGACY", bigSql, legacyExpected, batchActual, 1e-12);
                 }, configuration, LOG);
             }
         });
@@ -2239,11 +2239,11 @@ public class WindowJoinDecompositionTest extends AbstractCairoTest {
         }
         if (isLegacyVectorizedChecked) {
             final String legacyOn = explain(sql, QueryEngine.LEGACY);
-            TestUtils.assertContains(legacyOn, "vectorized: true");
+            TestUtils.assertContains(legacyOn, "vectorized: false");
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED, "false");
             try {
                 final String legacyOff = explain(sql, QueryEngine.LEGACY);
-                TestUtils.assertContains(legacyOff, "vectorized: false");
+                TestUtils.assertEquals("LEGACY plan must not be rewritten by WindowJoinDecomposition", legacyOff, legacyOn);
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_WINDOW_JOIN_DECOMPOSE_ENABLED, "true");
             }

@@ -1312,15 +1312,30 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
 
     @Test
     public void testSymbolSetFilter() throws Exception {
-        // a SYMBOL column IN a sub-query that reads no column of the block filters by the set, which the scan may read
-        // through an index; a correlated sub-query, or a column of another type, joins
+        // In batch mode, unindexed SYMBOL IN / NOT IN sub-queries lower to parallel Hash Semi / Anti Joins,
+        // while a small uncorrelated SYMBOL IN sub-query on an indexed SYMBOL column stays on the IN set filter
+        // so the scan can read through the symbol index.
         assertMemoryLeak(() -> {
             createTables();
-            for (String sql : new String[]{"SELECT id FROM t WHERE s IN (SELECT s FROM u)", "SELECT id FROM t WHERE s NOT IN (SELECT s FROM u)"}) {
-                final String plan = explainPlan(sql);
-                Assert.assertFalse(plan, plan.contains("Join"));
-                TestUtils.assertContains(plan, "IN (subquery #1)");
-            }
+            TestUtils.assertContains(explainPlan("SELECT id FROM t WHERE s IN (SELECT s FROM u)"), "Hash Semi Join");
+            TestUtils.assertContains(explainPlan("SELECT id FROM t WHERE s NOT IN (SELECT s FROM u)"), "Hash Anti Join");
+            execute("CREATE TABLE t_idx (id INT, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_idx SELECT id, s, ts FROM t");
+            final String indexedInPlan = explainPlan("SELECT id FROM t_idx WHERE s IN (SELECT s FROM u)");
+            Assert.assertFalse(indexedInPlan, indexedInPlan.contains("Join"));
+            TestUtils.assertContains(indexedInPlan, "IN (subquery #1)");
+            assertRows("SELECT id FROM t_idx WHERE s IN (SELECT s FROM u) ORDER BY id", """
+                    id
+                    1
+                    4
+                    5
+                    """);
+            TestUtils.assertContains(explainPlan("SELECT id FROM t_idx WHERE s NOT IN (SELECT s FROM u)"), "Hash Anti Join");
+            assertRows("SELECT id FROM t_idx WHERE s NOT IN (SELECT s FROM u) ORDER BY id", """
+                    id
+                    2
+                    3
+                    """);
             // DuckDB keeps 1, 5: NULL = NULL holds in the correlation and in the set
             assertRows("SELECT id FROM t WHERE s IN (SELECT s FROM u WHERE u.a = t.a) ORDER BY id", """
                     id
@@ -1337,7 +1352,7 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     "Hash Semi Join");
             TestUtils.assertContains(explainPlan("SELECT id FROM t WHERE v IN (SELECT v FROM u)"),
                     "Hash Semi Join");
-            // over a join, the set filters the input of the column: u's rows with b > 10 hold x and w
+            // over a join, an unindexed SYMBOL IN sub-query also lowers to a Hash Semi Join: u's rows with b > 10 hold x and w
             final String overJoin = "SELECT t.id FROM t JOIN u ON t.a = u.a WHERE t.s IN (SELECT s FROM u WHERE b > 10) ORDER BY t.id";
             assertRows(overJoin, """
                     id
@@ -1347,8 +1362,7 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     5
                     """);
             final String plan = explainPlan(overJoin);
-            Assert.assertFalse(plan, plan.contains("Semi"));
-            TestUtils.assertContains(plan, "filter: t.s IN (subquery #1)");
+            TestUtils.assertContains(plan, "Hash Semi Join");
         });
     }
 

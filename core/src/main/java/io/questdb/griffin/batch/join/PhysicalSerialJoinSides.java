@@ -66,7 +66,7 @@ public final class PhysicalSerialJoinSides extends PhysicalSource<BatchSource> {
         BatchPipeline right = null;
         try {
             right = slave.instantiate(scope);
-            final SerialJoinSides sides = new SerialJoinSides(left, right);
+            final SerialJoinSides sides = new SerialJoinSides(left, right, isExplainMasterBuilt);
             scope.put(handle, sides);
             return sides.probed();
         } catch (Throwable th) {

@@ -58,8 +58,10 @@ import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
@@ -73,10 +75,14 @@ import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -138,6 +144,7 @@ public final class TableScan extends AbstractTableScan {
     private boolean isFrameRead;
     // the drivers share the rows of a frame, see #newReader
     private boolean isFrameShared;
+    private boolean isSingleFrameBound;
     private PageFrameCursor openCursor;
     private TablePageFrameCursor pageFrameCursor;
     // first non-empty frame read ahead by peekFirstTimestamp(), consumed by the first nextFrame() call
@@ -213,8 +220,16 @@ public final class TableScan extends AbstractTableScan {
 
     @Override
     public long workBound() {
-        final long bound = index != null ? index.getWorkBound() : -1;
-        return bound < 0 ? reportedSize() : bound;
+        if (index != null) {
+            final long bound = index.getWorkBound();
+            if (bound >= 0) {
+                return bound;
+            }
+            if (index.isLatest() || index.isIndexRead()) {
+                return -1;
+            }
+        }
+        return openCursor.intervalSize();
     }
 
     @Override
@@ -474,6 +489,7 @@ public final class TableScan extends AbstractTableScan {
         beginAnalysis(activeAnalysis, skippedPartitions);
         resetBounds();
         frameSerial = 0;
+        isSingleFrameBound = false;
         isAllNativeOpen = canClaimOpenNativeFrame();
         resetClaims();
         refreshScanProfile();
@@ -693,6 +709,7 @@ public final class TableScan extends AbstractTableScan {
         }
         coveredReader = null;
         frame = null;
+        isSingleFrameBound = false;
         clearPeeked();
         if (index != null) {
             index.release();
@@ -741,7 +758,7 @@ public final class TableScan extends AbstractTableScan {
 
     @Override
     public long preDynamicFilterReportedSize() {
-        return openCursor.hasActivePushdownFilter() ? -1 : openCursor.size();
+        return openCursor.hasActivePushdownFilter() ? -1 : openCursor.intervalSize();
     }
 
     /**
@@ -754,14 +771,24 @@ public final class TableScan extends AbstractTableScan {
 
     @Override
     public long rowBound() {
-        final long bound = index != null ? index.getRowBound() : -1;
-        return bound < 0 ? preDynamicFilterReportedSize() : bound;
+        final long intervalBound = openCursor.intervalSize();
+        if (index != null) {
+            final long bound = index.getRowBound();
+            if (bound >= 0) {
+                return intervalBound >= 0 ? Math.min(bound, intervalBound) : bound;
+            }
+            if (index.isLatest()) {
+                final long keys = index.getKeyCount();
+                return intervalBound >= 0 ? Math.min(keys, intervalBound) : keys;
+            }
+        }
+        return intervalBound;
     }
 
     @Override
     public long estimateRows() {
         // with the rows that a filter may prune, as a scan of explicit reads has it
-        final long size = openCursor.size();
+        final long size = openCursor.intervalSize();
         final long rows = index != null && size > 0 ? index.estimateRows(size) : size;
         return rows < 0 ? -1 : limit(rows);
     }
@@ -783,7 +810,7 @@ public final class TableScan extends AbstractTableScan {
         if (openCursor.hasActivePushdownFilter()) {
             return -1;
         }
-        final long size = openCursor.size();
+        final long size = openCursor.intervalSize();
         if (size > -1) {
             return size;
         }
@@ -1239,14 +1266,17 @@ public final class TableScan extends AbstractTableScan {
         if (rowLo != 0 || rowHi != Long.MAX_VALUE) {
             return null;
         }
-        final long size = reportedSize();
-        if (size > 0 && size <= BatchRuntime.BATCH_ROW_COUNT && pageFrameCursor.getTableReader().getPartitionCount() == 1
-                && !pageFrameCursor.getTableReader().hasParquetPartitions()) {
+        final long size = openCursor.hasActivePushdownFilter() ? -1 : openCursor.intervalSize();
+        final boolean isIntervalScan = partitionFrames instanceof IntervalPartitionFrameCursorFactory;
+        if (size > 0 && size <= BatchRuntime.BATCH_ROW_COUNT
+                && (isIntervalScan || (pageFrameCursor.getTableReader().getPartitionCount() == 1
+                && !pageFrameCursor.getTableReader().hasParquetPartitions()))) {
             final PageFrame next = openCursor.next();
             if (next != null && next.getFormat() == PartitionFormat.NATIVE && next.getPartitionHi() - next.getPartitionLo() == size) {
                 if (retainer != null) {
                     retainer.add(0, next);
                 }
+                isSingleFrameBound = true;
                 return next;
             }
             openCursor.toTop();
@@ -1255,8 +1285,283 @@ public final class TableScan extends AbstractTableScan {
     }
 
     public boolean canReadSingleFrame() {
-        return !hasRuntimeFilters() && partitionFrames instanceof FullPartitionFrameCursorFactory && !partitionFrames.isNonDeterministic()
+        return !hasRuntimeFilters()
+                && (partitionFrames instanceof FullPartitionFrameCursorFactory || partitionFrames instanceof IntervalPartitionFrameCursorFactory)
+                && !partitionFrames.isNonDeterministic()
                 && liveView == null && !isBackward && index == null && !isUpdate;
+    }
+
+    /**
+     * Reads exact row count and designated-timestamp endpoints directly from the table or interval frames without
+     * scanning interior rows. Writes {@code [rowCount, minTs, maxTs, isBackward ? 1 : 0]} into {@code out} when
+     * direct access succeeds, or returns false so the caller falls back to batch execution.
+     */
+    public boolean tryReadTimestampEndpoints(
+            long[] out,
+            ParquetSliceScratch sliceScratch,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        if (hasRuntimeFilters() || tailCursor != null || index != null || isUpdate || liveView != null || frames != null
+                || rowLo != 0 || rowHi != Long.MAX_VALUE || frameSerial != 0 || peekedFrame != null
+                || openCursor == null || openCursor != pageFrameCursor
+                || openCursor.hasActivePushdownFilter() || pageFrameCursor.hasCustomFrames()) {
+            return false;
+        }
+        final TableReader reader = pageFrameCursor.getTableReader();
+        if (reader == null || reader.hasAnyDelta() || reader.hasCatalogPartitions()) {
+            return false;
+        }
+        final int tableTsIdx = reader.getMetadata().getTimestampIndex();
+        if (tableTsIdx < 0) {
+            return false;
+        }
+        final int tsType = reader.getMetadata().getColumnType(tableTsIdx);
+        if (!pageFrameCursor.hasIntervalFilter()) {
+            return tryReadUnfilteredTimestampEndpoints(reader, tableTsIdx, tsType, out);
+        }
+        if (isSingleFrameBound) {
+            return false;
+        }
+        final int frameTsCol = columnIndexes.indexOf(tableTsIdx, 0, columnIndexes.size());
+        if (frameTsCol < 0) {
+            return false;
+        }
+        return tryReadIntervalTimestampEndpoints(frameTsCol, tsType, out, sliceScratch, circuitBreaker, tracker);
+    }
+
+    private static long readPartitionTimestampEndpoint(TableReader reader, int partitionIndex, int tableTsIdx, int tsType, boolean isLast) {
+        final byte format = reader.getPartitionFormat(partitionIndex);
+        if (format == PartitionFormat.NATIVE) {
+            if (reader.getTxFile().isPartitionComposite(partitionIndex)) {
+                return Numbers.LONG_NULL;
+            }
+            final long partRows = reader.openPartition(partitionIndex);
+            if (partRows <= 0) {
+                return Numbers.LONG_NULL;
+            }
+            final int base = reader.getColumnBase(partitionIndex);
+            if (reader.getColumnTop(base, tableTsIdx) != 0) {
+                return Numbers.LONG_NULL;
+            }
+            final MemoryR col = reader.getColumn(TableReader.getPrimaryColumnIndex(base, tableTsIdx));
+            final long row = isLast ? partRows - 1 : 0;
+            return col.getLong(row << 3);
+        }
+        if (format == PartitionFormat.PARQUET) {
+            final long partRows = reader.openPartition(partitionIndex);
+            if (partRows <= 0) {
+                return Numbers.LONG_NULL;
+            }
+            final ParquetPartitionDecoder decoder = reader.getAndInitParquetPartitionDecoder(partitionIndex);
+            if (decoder == null) {
+                return Numbers.LONG_NULL;
+            }
+            final ParquetMetaFileReader meta = decoder.metadata();
+            final int parquetTsIdx = meta.getDesignatedTimestampColumnIndex();
+            final int rgCount = meta.getRowGroupCount();
+            if (parquetTsIdx < 0 || rgCount <= 0
+                    || ColumnType.setDesignatedTimestampBit(meta.getColumnType(parquetTsIdx), false) != tsType) {
+                return Numbers.LONG_NULL;
+            }
+            return isLast
+                    ? decoder.rowGroupMaxTimestamp(rgCount - 1, parquetTsIdx)
+                    : decoder.rowGroupMinTimestamp(0, parquetTsIdx);
+        }
+        return Numbers.LONG_NULL;
+    }
+
+    private boolean tryReadUnfilteredTimestampEndpoints(TableReader reader, int tableTsIdx, int tsType, long[] out) {
+        final long totalRows = pageFrameCursor.size();
+        if (totalRows < 0) {
+            return false;
+        }
+        if (totalRows == 0) {
+            out[0] = 0;
+            out[1] = Numbers.LONG_NULL;
+            out[2] = Numbers.LONG_NULL;
+            out[3] = isBackward ? 1L : 0L;
+            return true;
+        }
+        final int partCount = reader.getPartitionCount();
+        int pFirst = -1;
+        for (int p = 0; p < partCount; p++) {
+            if (reader.getPartitionRowCountFromMetadata(p) > 0) {
+                pFirst = p;
+                break;
+            }
+        }
+        int pLast = -1;
+        for (int p = partCount - 1; p >= 0; p--) {
+            if (reader.getPartitionRowCountFromMetadata(p) > 0) {
+                pLast = p;
+                break;
+            }
+        }
+        if (pFirst < 0 || pLast < 0) {
+            return false;
+        }
+        final long minTs = readPartitionTimestampEndpoint(reader, pFirst, tableTsIdx, tsType, false);
+        final long maxTs = readPartitionTimestampEndpoint(reader, pLast, tableTsIdx, tsType, true);
+        if (minTs == Numbers.LONG_NULL || maxTs == Numbers.LONG_NULL || minTs > maxTs) {
+            return false;
+        }
+        out[0] = totalRows;
+        out[1] = minTs;
+        out[2] = maxTs;
+        out[3] = isBackward ? 1L : 0L;
+        return true;
+    }
+
+    private boolean tryReadIntervalTimestampEndpoints(
+            int frameTsCol,
+            int tsType,
+            long[] out,
+            ParquetSliceScratch sliceScratch,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        long totalRows = 0;
+        long minTs = Long.MAX_VALUE;
+        long maxTs = Long.MIN_VALUE;
+        boolean hasRows = false;
+        int framesSeen = 0;
+        pageFrameCursor.toTop();
+        try {
+            PageFrame frame;
+            while ((frame = pageFrameCursor.next()) != null) {
+                if ((++framesSeen & 1023) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTripped();
+                }
+                if (frame.getPartitionFrameState() != 0 || !frame.isExactRowCount() || frame.isSkipSkeleton()) {
+                    return false;
+                }
+                final long rows = frame.getPartitionHi() - frame.getPartitionLo();
+                if (rows <= 0) {
+                    continue;
+                }
+                final long loVal;
+                final long hiVal;
+                final byte format = frame.getFormat();
+                if (format == PartitionFormat.NATIVE) {
+                    final long addr = frame.getPageAddress(frameTsCol);
+                    if (addr == 0 || frame.getPageSize(frameTsCol) < rows * Long.BYTES) {
+                        return false;
+                    }
+                    loVal = Unsafe.getLong(addr);
+                    hiVal = Unsafe.getLong(addr + ((rows - 1) << 3));
+                } else if (format == PartitionFormat.PARQUET
+                        && frame.getParquetDecoder() instanceof ParquetPartitionDecoder decoder) {
+                    final ParquetMetaFileReader meta = decoder.metadata();
+                    final int parquetTsIdx = meta.getDesignatedTimestampColumnIndex();
+                    final int rg = frame.getParquetRowGroup();
+                    if (parquetTsIdx < 0 || rg < 0 || rg >= meta.getRowGroupCount()
+                            || ColumnType.setDesignatedTimestampBit(meta.getColumnType(parquetTsIdx), false) != tsType) {
+                        return false;
+                    }
+                    final int rgLo = frame.getParquetRowGroupLo();
+                    final int rgHi = frame.getParquetRowGroupHi();
+                    final long rgSize = meta.getRowGroupSize(rg);
+                    if (rgLo == 0 && rgHi == rgSize) {
+                        loVal = decoder.rowGroupMinTimestamp(rg, parquetTsIdx);
+                        hiVal = decoder.rowGroupMaxTimestamp(rg, parquetTsIdx);
+                    } else if (rgLo >= 0 && rgHi > rgLo && rgHi <= rgSize) {
+                        final DirectIntList colIds = sliceScratch.prepareColIds(parquetTsIdx, tsType, tracker);
+                        final RowGroupBuffers buffers = sliceScratch.buffers(tracker);
+                        decoder.decodeRowGroup(buffers, colIds, rg, rgLo, rgLo + 1);
+                        loVal = Unsafe.getLong(buffers.getChunkDataPtr(0));
+                        if (rgHi - rgLo == 1) {
+                            hiVal = loVal;
+                        } else {
+                            decoder.decodeRowGroup(buffers, colIds, rg, rgHi - 1, rgHi);
+                            hiVal = Unsafe.getLong(buffers.getChunkDataPtr(0));
+                        }
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                if (loVal == Numbers.LONG_NULL || hiVal == Numbers.LONG_NULL || loVal > hiVal) {
+                    return false;
+                }
+                if (!hasRows) {
+                    minTs = loVal;
+                    maxTs = hiVal;
+                    hasRows = true;
+                } else {
+                    if (loVal < minTs) {
+                        minTs = loVal;
+                    }
+                    if (hiVal > maxTs) {
+                        maxTs = hiVal;
+                    }
+                }
+                totalRows += rows;
+            }
+        } finally {
+            pageFrameCursor.toTop();
+        }
+        out[0] = totalRows;
+        out[1] = hasRows ? minTs : Numbers.LONG_NULL;
+        out[2] = hasRows ? maxTs : Numbers.LONG_NULL;
+        out[3] = isBackward ? 1L : 0L;
+        return true;
+    }
+
+    /**
+     * Reusable native scratch allocated lazily only when an interval endpoint scan slices a Parquet row group.
+     */
+    public static final class ParquetSliceScratch implements QuietCloseable {
+        private @Nullable MemoryTracker boundTracker;
+        private @Nullable RowGroupBuffers buffers;
+        private @Nullable DirectIntList colIds;
+
+        @Override
+        public void close() {
+            buffers = Misc.free(buffers);
+            colIds = Misc.free(colIds);
+            boundTracker = null;
+        }
+
+        public void release() {
+            close();
+        }
+
+        RowGroupBuffers buffers(@Nullable MemoryTracker tracker) {
+            bindTracker(tracker);
+            if (buffers == null) {
+                buffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+            }
+            buffers.setMemoryTracker(tracker);
+            buffers.reopen();
+            return buffers;
+        }
+
+        DirectIntList prepareColIds(int parquetColIndex, int columnType, @Nullable MemoryTracker tracker) {
+            bindTracker(tracker);
+            if (colIds == null) {
+                colIds = new DirectIntList(2, MemoryTag.NATIVE_DEFAULT, true);
+            }
+            colIds.setMemoryTracker(tracker);
+            colIds.reopen();
+            colIds.clear();
+            colIds.add(parquetColIndex);
+            colIds.add(columnType);
+            return colIds;
+        }
+
+        private void bindTracker(@Nullable MemoryTracker tracker) {
+            if (boundTracker != tracker) {
+                if (buffers != null) {
+                    buffers.close();
+                }
+                if (colIds != null) {
+                    colIds.close();
+                }
+                boundTracker = tracker;
+            }
+        }
     }
 
     private boolean canClaimOpenNativeFrame() {
@@ -1430,6 +1735,7 @@ public final class TableScan extends AbstractTableScan {
         atomicFrameNext = 0;
         coveredReader = null;
         frame = null;
+        isSingleFrameBound = false;
         clearPeeked();
         frameRow = frameRowHi = 0;
         resetCommonState(index != null && isIndexOpen && index.isEmpty() ? 0 : rowHi - rowLo);

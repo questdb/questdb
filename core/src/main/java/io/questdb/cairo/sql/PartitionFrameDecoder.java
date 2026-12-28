@@ -34,6 +34,11 @@ import io.questdb.std.QuietCloseable;
  * The state itself belongs to {@link io.questdb.cairo.TableReader}. A caller
  * prepares one borrowed base-view set for a window, materializes any number of
  * logical subframes, then releases the window before the backing views.
+ * <p>
+ * Subframe decode handles returned by this interface may outlive both
+ * {@link #releaseWindow()} and {@link #close()} when retained by downstream
+ * batches; see {@link DecodeResourceReleaser#releaseDecodeResource(long)} for
+ * the required cross-thread and post-close release contract.
  */
 public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietCloseable {
     int DEFAULT_COALESCE_SELECTIVITY_PERMILLE = 600;

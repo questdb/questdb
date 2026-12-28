@@ -45,6 +45,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BufferOwner;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache.CachedParquetFile;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
@@ -100,7 +101,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private boolean isFilterListPrepared;
     private boolean isParquetPrefixCapped;
     private boolean isReenteringRowGroup;
-    private @Nullable MappedFilePages mappedPages;
+    private @Nullable CachedParquetFile mappedPages;
     private int parquetPageIndexMinSliceRows = ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS;
     private int pendingSliceCursor;
     private int pendingSliceRg = -1;
@@ -112,7 +113,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private long rowCount;
     private int rowGroupCount;
     private long skippedRowGroups;
-    private @Nullable MappedFilePages unreleasedPages;
+    private @Nullable CachedParquetFile unreleasedPages;
 
     public ReadParquetPageFrameCursor(FilesFacade ff, RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions) {
         this.ff = ff;
@@ -180,7 +181,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private void closeMappedPages() {
         if (mappedPages != null) {
             assert unreleasedPages == null;
-            final MappedFilePages pages = mappedPages;
+            final CachedParquetFile pages = mappedPages;
             mappedPages = null;
             final Throwable failure = pages.release(null);
             if (failure != null && pages.hasResources()) {
@@ -188,7 +189,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             }
             CairoException.rethrowCleanupFailure(failure);
         } else if (unreleasedPages != null) {
-            final MappedFilePages pages = unreleasedPages;
+            final CachedParquetFile pages = unreleasedPages;
             final Throwable failure = pages.free(null);
             if (!pages.hasResources()) {
                 unreleasedPages = null;
@@ -490,17 +491,46 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
         if (circuitBreaker != null) {
             circuitBreaker.init(sourceBreaker);
         }
-        long openedFd = -1;
-        long mappedAddr = 0;
-        long size = 0;
+        final ParquetFooterCache footerCache = engine != null ? engine.getParquetFooterCache() : null;
         try {
-            openedFd = TableUtils.openRO(ff, path, LOG);
-            size = ff.length(openedFd);
-            mappedAddr = TableUtils.mapRO(ff, openedFd, size, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-            mappedPages = new MappedFilePages(ff, openedFd, mappedAddr, size);
-            openedFd = -1;
-            mappedAddr = 0;
-            decoder.of(mappedPages.addr, size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            if (footerCache != null) {
+                mappedPages = footerCache.acquire(ff, path, LOG);
+                decoder.of(mappedPages.getDecoder());
+            } else {
+                long openedFd = -1;
+                long mappedAddr = 0;
+                long size = 0;
+                ParquetFileDecoder ownedDecoder = null;
+                try {
+                    openedFd = TableUtils.openRO(ff, path, LOG);
+                    size = ff.length(openedFd);
+                    mappedAddr = TableUtils.mapRO(ff, openedFd, size, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+                    ownedDecoder = new ParquetFileDecoder();
+                    ownedDecoder.of(mappedAddr, size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    mappedPages = new CachedParquetFile(ff, openedFd, mappedAddr, size, ownedDecoder);
+                    openedFd = -1;
+                    mappedAddr = 0;
+                    ownedDecoder = null;
+                    decoder.of(mappedPages.getDecoder());
+                } catch (Throwable inner) {
+                    Misc.freeBestEffort(inner, ownedDecoder);
+                    if (openedFd != -1) {
+                        try {
+                            ff.close(openedFd);
+                        } catch (Throwable cleanup) {
+                            Misc.foldCleanupFailure(inner, cleanup);
+                        }
+                    }
+                    if (mappedAddr != 0) {
+                        try {
+                            ff.munmap(mappedAddr, size, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+                        } catch (Throwable cleanup) {
+                            Misc.foldCleanupFailure(inner, cleanup);
+                        }
+                    }
+                    throw inner;
+                }
+            }
             columnMapping.clear();
             if (!canProjectMetadata(metadata, decoder, null, columnMapping)) {
                 // We need to recompile the factory as the Parquet metadata has changed.
@@ -510,25 +540,14 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             Misc.freeBestEffort(th, decoder);
             if (mappedPages != null) {
                 assert unreleasedPages == null;
-                final MappedFilePages pages = mappedPages;
+                final CachedParquetFile pages = mappedPages;
                 mappedPages = null;
-                pages.release(th);
-                if (pages.hasResources()) {
-                    unreleasedPages = pages;
-                }
-            }
-            if (openedFd != -1) {
-                try {
-                    ff.close(openedFd);
-                } catch (Throwable cleanup) {
-                    Misc.foldCleanupFailure(th, cleanup);
-                }
-            }
-            if (mappedAddr != 0) {
-                try {
-                    ff.munmap(mappedAddr, size, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-                } catch (Throwable cleanup) {
-                    Misc.foldCleanupFailure(th, cleanup);
+                final Throwable releaseFailure = pages.release(null);
+                if (releaseFailure != null) {
+                    Misc.foldCleanupFailure(th, releaseFailure);
+                    if (pages.hasResources()) {
+                        unreleasedPages = pages;
+                    }
                 }
             }
             throw th;
@@ -700,61 +719,6 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
         @Override
         public long getPartitionLo() {
             return partitionLo;
-        }
-    }
-
-    private static final class MappedFilePages extends BufferOwner {
-        private final FilesFacade ff;
-        private final long fileSize;
-        private long addr;
-        private long fd;
-
-        private MappedFilePages(FilesFacade ff, long fd, long addr, long fileSize) {
-            this.ff = ff;
-            this.fd = fd;
-            this.addr = addr;
-            this.fileSize = fileSize;
-            acquire();
-        }
-
-        @Override
-        public @Nullable Throwable free(@Nullable Throwable failure) {
-            if (fd != -1) {
-                try {
-                    ff.close(fd);
-                    fd = -1;
-                } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
-                }
-            }
-            if (addr != 0) {
-                try {
-                    ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-                    addr = 0;
-                } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
-                }
-            }
-            return failure;
-        }
-
-        @Override
-        public long getCapacity() {
-            return 0;
-        }
-
-        @Override
-        public @Nullable MemoryTracker getMemoryTracker() {
-            return null;
-        }
-
-        boolean hasResources() {
-            return fd != -1 || addr != 0;
-        }
-
-        @Override
-        public boolean isLasting() {
-            return true;
         }
     }
 }

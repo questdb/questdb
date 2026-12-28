@@ -244,6 +244,15 @@ public interface FilesFacade {
 
     int hardLinkDirRecursive(Path src, Path dst, int dirMode);
 
+    /**
+     * Whether this facade delegates directly to the OS filesystem without custom interception
+     * or fault injection, so callers may safely reuse cached read-only file metadata or
+     * attempt non-blocking OS page-cache reads.
+     */
+    default boolean isCachingSafe() {
+        return false;
+    }
+
     boolean isCrossDeviceCopyError(int errno);
 
     boolean isDirOrSoftLinkDir(LPSZ path);

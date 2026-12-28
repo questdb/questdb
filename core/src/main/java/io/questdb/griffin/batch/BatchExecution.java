@@ -188,6 +188,10 @@ public final class BatchExecution implements QuietCloseable {
         return driverCount;
     }
 
+    long getIdleMemoryBytes() {
+        return memory.getIdleBytes();
+    }
+
     /**
      * Whether this execution lowered clock-reading expressions for the default system clock.
      */

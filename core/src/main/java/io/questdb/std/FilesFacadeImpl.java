@@ -366,6 +366,11 @@ public class FilesFacadeImpl implements FilesFacade {
     }
 
     @Override
+    public boolean isCachingSafe() {
+        return getClass() == FilesFacadeImpl.class;
+    }
+
+    @Override
     public boolean isCrossDeviceCopyError(int errno) {
         return Os.isPosix() && errno == 18;
     }

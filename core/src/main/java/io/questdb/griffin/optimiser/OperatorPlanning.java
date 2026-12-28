@@ -907,7 +907,8 @@ final class OperatorPlanning implements Mutable {
         final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
         final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
         if (!executionContext.isStreamGroupByEnabled()
-                || !LogicalPlans.isResultStable(base, context.isParallelGroupByEnabled(), null)) {
+                || !(context.isBatch() ? LogicalPlans.isBatchStreamBaseStable(base, context.isParallelGroupByEnabled())
+                : LogicalPlans.isResultStable(base, context.isParallelGroupByEnabled(), null))) {
             return false;
         }
         for (int i = 0, n = aggregates.size(); i < n; i++) {
@@ -1009,7 +1010,7 @@ final class OperatorPlanning implements Mutable {
             joinPlanning.planHorizonAggregate(aggregate, (HorizonJoinPlan) aggregate.getChild());
             return;
         }
-        if (context.isParallelHashJoinGroupByEnabled()
+        if (!context.isBatch() && context.isParallelHashJoinGroupByEnabled()
                 && (factory == PlanToFactoryRules.AggregateFactory.GROUP_BY || factory == PlanToFactoryRules.AggregateFactory.COUNT)) {
             final HashJoinAggregation hashJoin = hashJoinPlanning.plan(aggregate);
             if (hashJoin != null) {

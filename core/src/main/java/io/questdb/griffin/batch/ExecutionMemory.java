@@ -298,6 +298,11 @@ public final class ExecutionMemory implements QuietCloseable {
         return Math.max((excessTag == MemoryTag.NATIVE_DEFAULT ? memory.getBytes() : memory.getBytes(excessTag)) - maxBytes, 0);
     }
 
+    /** Native bytes retained while this execution is idle in its pool. */
+    public synchronized long getIdleBytes() {
+        return idleBytes;
+    }
+
     public synchronized void remove(Kept object) {
         final ObjList<Kept> list = listOf(object);
         int i = list.size() - 1;

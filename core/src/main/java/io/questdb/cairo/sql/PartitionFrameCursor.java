@@ -135,6 +135,15 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
     long size();
 
     /**
+     * Returns the exact number of rows across all partition frames when cheaply known (including exact
+     * interval counts computed from partition metadata row counts and boundary binary searches), or -1
+     * when unavailable or too costly. Does not change {@link #size()}.
+     */
+    default long intervalSize() {
+        return size();
+    }
+
+    /**
      * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening
      * partitions or binding Delta Runs, or -1 if unavailable. May over- or under-count on
      * cold Delta tables; callers that need an exact count must use {@link #size()}.

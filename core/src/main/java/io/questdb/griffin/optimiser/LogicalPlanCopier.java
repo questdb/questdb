@@ -369,6 +369,12 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         };
         clone.getOutput().copyFrom(plan.getOutput());
         clone.setRowOrder(plan.getRowOrder());
+        if (plan.isMaterialized()) {
+            clone.markMaterialized();
+        }
+        if (plan.isNotMaterialized()) {
+            clone.markNotMaterialized();
+        }
         return clone;
     }
 

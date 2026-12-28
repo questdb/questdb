@@ -115,7 +115,8 @@ final class ProjectionMerge implements OptimiserPass {
      * The plan under the filters and sorts over it.
      */
     private static LogicalPlan filteredSource(LogicalPlan plan) {
-        while (plan instanceof FilterPlan || plan instanceof SortPlan) {
+        while ((plan instanceof FilterPlan || plan instanceof SortPlan)
+                && !plan.isMaterialized() && !plan.isSharedProducer()) {
             plan = plan.inputAt(0);
         }
         return plan;
@@ -185,7 +186,7 @@ final class ProjectionMerge implements OptimiserPass {
      */
     private static boolean isSortableBelow(ProjectPlan project, SortPlan sort, IntHashSet columnIds) {
         final LogicalPlan input = project.getChild();
-        if (!(input instanceof AggregatePlan || input instanceof FillPlan)
+        if (project.isSharedProducer() || project.isMaterialized() || sort.isSharedProducer() || sort.isMaterialized() || !(input instanceof AggregatePlan || input instanceof FillPlan)
                 || sort.isMarkoutHorizon() || project.hasTimestampDeclaration() || !LogicalPlans.isColumnProjection(project)
                 || LogicalPlans.hasRepeatedColumn(project, columnIds)) {
             return false;
@@ -283,7 +284,7 @@ final class ProjectionMerge implements OptimiserPass {
      * columns of its rows, their names.
      */
     private ProjectPlan absorbableProject(LogicalPlan input) {
-        if (!(input instanceof ProjectPlan inner) || !LogicalPlans.isColumnProjection(inner) || inner.hasTimestampDeclaration()) {
+        if (!(input instanceof ProjectPlan inner) || inner.isSharedProducer() || inner.isMaterialized() || !LogicalPlans.isColumnProjection(inner) || inner.hasTimestampDeclaration()) {
             return null;
         }
         final OutputSchema innerInput = inner.getChild().getOutput();
@@ -399,12 +400,16 @@ final class ProjectionMerge implements OptimiserPass {
         if (!(plan instanceof ProjectPlan project)) {
             return plan;
         }
-        if (context.isBatch() && project.getChild() instanceof ProjectPlan inner && !LogicalPlans.isColumnProjection(inner)) {
+        if (context.isBatch() && project.getChild() instanceof ProjectPlan inner && !inner.isSharedProducer() && !inner.isMaterialized() && !LogicalPlans.isColumnProjection(inner)) {
             mergeComputingProject(project, inner);
         }
         if (!LogicalPlans.isColumnProjection(project)) {
             absorbColumnProject(project);
             if (project.getChild() instanceof SortPlan sort
+                    && !project.isSharedProducer()
+                    && !project.isMaterialized()
+                    && !sort.isSharedProducer()
+                    && !sort.isMaterialized()
                     && !project.hasTimestampDeclaration()
                     && sort.getChild() instanceof JoinPlan
                     && !sort.isMarkoutHorizon()
@@ -413,7 +418,7 @@ final class ProjectionMerge implements OptimiserPass {
             }
             return plan;
         }
-        if (project.getChild() instanceof SortPlan sort) {
+        if (project.getChild() instanceof SortPlan sort && !project.isSharedProducer() && !project.isMaterialized() && !sort.isSharedProducer() && !sort.isMaterialized()) {
             LogicalPlan input = sort.getChild();
             while (input instanceof ProjectPlan permutation && isCompleteColumnPermutation(permutation, tmpIds)) {
                 input = permutation.getChild();
@@ -437,7 +442,7 @@ final class ProjectionMerge implements OptimiserPass {
                 boundary = limit;
                 input = limit.getChild();
             }
-            if (!(input instanceof ProjectPlan inner) || !LogicalPlans.isColumnProjection(inner) || !readsOnlyInput(inner)) {
+            if (!(input instanceof ProjectPlan inner) || inner.isSharedProducer() || inner.isMaterialized() || !LogicalPlans.isColumnProjection(inner) || !readsOnlyInput(inner)) {
                 return project;
             }
             // Generation elides an identity declaration over an undesignated input, which
@@ -722,6 +727,7 @@ final class ProjectionMerge implements OptimiserPass {
         }
         final boolean isOverSourceRows = mergeNestedProjections(inner);
         if (project.hasUpdateConversions() || project.hasTimestampDeclaration() || inner.hasTimestampDeclaration()
+                || inner.isMaterialized() || inner.isSharedProducer()
                 || !isOverSourceRows && project.getChild() != inner) {
             return isOverSourceRows;
         }

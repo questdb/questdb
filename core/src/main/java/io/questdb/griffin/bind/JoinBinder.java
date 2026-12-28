@@ -40,6 +40,8 @@ import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinDependency;
@@ -54,9 +56,12 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
@@ -73,6 +78,9 @@ import org.jetbrains.annotations.TestOnly;
 import static io.questdb.griffin.bind.BindContext.*;
 
 final class JoinBinder implements Mutable {
+    // Maximum subquery row count kept as an IN-cursor set filter over an indexed SYMBOL column so small lookups
+    // still use SYMBOL_SUBQUERY index scans while larger subqueries lower to parallel hash semi-joins.
+    private static final long MAX_INDEXED_SYMBOL_SET_ROWS = 4_096;
     // stops at a window, which a correlated value sub-query does not compute, see bindValueInput()
     private static final PlanVisitor NO_WINDOWS = plan -> plan instanceof WindowPlan ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final SqlBinder binder;
@@ -1059,7 +1067,8 @@ final class JoinBinder implements Mutable {
             }
             final int sourceInputCount = join.getInputs().size();
             if (joinedSubqueries.hasPending(joinedMark)) {
-                resolveSetFilters(lateralBinder.correlationScope(join, sourceInputCount), joinedMark, executionContext);
+                final LogicalPlan singleInput = sourceInputCount == 1 ? join.getInputs().getQuick(0).getInput() : null;
+                resolveSetFilters(lateralBinder.correlationScope(join, sourceInputCount), singleInput, joinedMark, executionContext);
             }
             where = joinedSubqueries.detachJoined(where, joinedMark);
             for (int i = joinedMark; i < joinedEnd; i++) {
@@ -1399,10 +1408,16 @@ final class JoinBinder implements Mutable {
     /**
      * Whether WHERE keeps the set filter candidate at {@code predicate} in {@link #joinedSubqueries} as a filter, see
      * {@link #resolveSetFilters}: it binds the candidate's query over {@code scope} to learn whether the query reads a
-     * column of the block. It records a query that reads none for WHERE to read as its cursor, and one that reads some
-     * for {@link #bindPredicateInput} to join, so that the query, and those nested in it, bind once.
+     * column of the block. In batch mode, non-trivial SYMBOL {@code IN}/{@code NOT IN} sub-queries lower to parallel
+     * hash SEMI/ANTI joins unless the sub-query returns at most one row, has a non-text output column (preserving
+     * untyped {@code SELECT NULL} and type errors), or feeds a small set into an indexed SYMBOL column.
      */
-    private boolean isSetFilter(int predicate, OutputSchema scope, SqlExecutionContext executionContext) throws SqlException {
+    private boolean isSetFilter(
+            int predicate,
+            OutputSchema scope,
+            @Nullable LogicalPlan singleInput,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final int column = FunctionBinder.findColumn(joinedSubqueries.getInValue(predicate), scope, null);
         if (column < 0 || !ColumnType.isSymbol(scope.getColumnType(column))) {
             return false;
@@ -1413,8 +1428,91 @@ final class JoinBinder implements Mutable {
             joinedSubqueries.setSubquery(predicate, subquery);
             return false;
         }
-        ctx.functionBinder.addValueSubquery(node.queryModel, subquery, -1);
-        return true;
+        final LogicalPlan root = subquery.getRoot();
+        if (!isSymbolSemiJoinCandidate(root)
+                || isAtMostOneRowSubquery(root, node.queryModel)
+                || (!joinedSubqueries.isAnti(predicate) && isSmallIndexedSymbolSet(singleInput, scope.getColumnId(column), root))) {
+            ctx.functionBinder.addValueSubquery(node.queryModel, subquery, -1);
+            return true;
+        }
+        ctx.functionBinder.detachValueSubquery(subquery);
+        joinedSubqueries.setSubquery(predicate, subquery);
+        return false;
+    }
+
+    private static boolean isAtMostOneRowSubquery(LogicalPlan root, @Nullable QueryModel model) {
+        if (LogicalPlans.isAtMostOneRow(root)) {
+            return true;
+        }
+        QueryModel cur = model;
+        while (cur != null
+                && cur.getJoinModels().size() == 1
+                && cur.getUnionModel() == null
+                && cur.getSampleBy() == null
+                && cur.getGroupingSets() == null) {
+            final ExpressionNode tableExpr = cur.getTableNameExpr();
+            if (tableExpr != null && tableExpr.type == ExpressionNode.FUNCTION
+                    && Chars.equalsIgnoreCase(tableExpr.token, "long_sequence")
+                    && tableExpr.paramCount == 1 && tableExpr.rhs != null
+                    && tableExpr.rhs.type == ExpressionNode.CONSTANT
+                    && (Chars.equals(tableExpr.rhs.token, "0") || Chars.equals(tableExpr.rhs.token, "1"))) {
+                return true;
+            }
+            cur = cur.getNestedModel();
+        }
+        return false;
+    }
+
+    private static boolean isSymbolSemiJoinCandidate(LogicalPlan root) {
+        final OutputSchema out = root.getOutput();
+        for (int i = 0, n = out.getColumnCount(); i < n; i++) {
+            if (out.isVisible(i)) {
+                final int tag = ColumnType.tagOf(out.getColumnType(i));
+                return tag == ColumnType.SYMBOL || tag == ColumnType.VARCHAR || tag == ColumnType.STRING;
+            }
+        }
+        return false;
+    }
+
+    private boolean isSmallIndexedSymbolSet(@Nullable LogicalPlan singleInput, int columnId, LogicalPlan subqueryRoot) {
+        if (!(singleInput instanceof ScanPlan scan)
+                || scan.hasHint(ScanPlan.HINT_NO_INDEX)
+                || !scan.getIndexedColumnIds().contains(columnId)) {
+            return false;
+        }
+        LogicalPlan cur = subqueryRoot;
+        while (cur != null) {
+            if (cur instanceof LimitPlan limit) {
+                final BoundExpression hi = limit.getHi();
+                final BoundExpression lo = limit.getLo();
+                if (hi instanceof ConstantExpression hiConst && !hiConst.isNull()) {
+                    final long hiVal = hiConst.getLongValue();
+                    if (hiVal >= 0 && hiVal <= MAX_INDEXED_SYMBOL_SET_ROWS) {
+                        return true;
+                    }
+                    if (lo instanceof ConstantExpression loConst && !loConst.isNull()) {
+                        final long loVal = loConst.getLongValue();
+                        if (loVal >= 0 && hiVal >= loVal && (hiVal - loVal) <= MAX_INDEXED_SYMBOL_SET_ROWS) {
+                            return true;
+                        }
+                    }
+                } else if (lo instanceof ConstantExpression loConst && !loConst.isNull()) {
+                    final long loVal = loConst.getLongValue();
+                    if (Math.abs(loVal) <= MAX_INDEXED_SYMBOL_SET_ROWS) {
+                        return true;
+                    }
+                }
+                cur = limit.getChild();
+            } else if (cur instanceof ProjectPlan || cur instanceof FilterPlan || cur instanceof DistinctPlan
+                    || cur instanceof SortPlan || cur instanceof AggregatePlan) {
+                cur = ((UnaryPlan) cur).getChild();
+            } else if (cur instanceof ScanPlan subScan) {
+                return ctx.planTables.of(subScan).getRowCount() <= MAX_INDEXED_SYMBOL_SET_ROWS;
+            } else {
+                return false;
+            }
+        }
+        return false;
     }
 
     /**
@@ -2848,25 +2946,26 @@ final class JoinBinder implements Mutable {
 
     /**
      * Decides the set filter candidates of the block's WHERE from {@code joinedMark} on over its single source, the
-     * bound {@code input} that {@code alias} names, see {@link #resolveSetFilters(OutputSchema, int, SqlExecutionContext)}.
+     * bound {@code input} that {@code alias} names, see {@link #resolveSetFilters(OutputSchema, LogicalPlan, int, SqlExecutionContext)}.
      */
     void resolveSetFilters(LogicalPlan input, CharSequence alias, int joinedMark, SqlExecutionContext executionContext)
             throws SqlException {
-        resolveSetFilters(lateralBinder.correlationScope(input.getOutput(), alias), joinedMark, executionContext);
+        resolveSetFilters(lateralBinder.correlationScope(input.getOutput(), alias), input, joinedMark, executionContext);
     }
 
     /**
      * Decides the set filter candidates of the block's WHERE from {@code joinedMark} on over {@code scope}, the
-     * block's sources, see {@link JoinedSubqueries#resolve}: WHERE
-     * keeps {@code column IN (query)} as a filter when the column is a SYMBOL column of the sources and the query
-     * reads no column of the block, a set that the filter translates into the column's symbol keys, which a scan may
-     * read through an index. WHERE then reads the query bound here as its cursor, see
-     * {@link FunctionBinder#addValueSubquery}. The block joins any other candidate.
+     * block's sources, see {@link JoinedSubqueries#resolve}.
      */
-    void resolveSetFilters(OutputSchema scope, int joinedMark, SqlExecutionContext executionContext) throws SqlException {
+    void resolveSetFilters(
+            OutputSchema scope,
+            @Nullable LogicalPlan singleInput,
+            int joinedMark,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         for (int i = joinedMark, n = joinedSubqueries.size(); i < n; i++) {
             if (joinedSubqueries.isPendingTopLevel(i)) {
-                joinedSubqueries.resolve(i, isSetFilter(i, scope, executionContext));
+                joinedSubqueries.resolve(i, isSetFilter(i, scope, singleInput, executionContext));
             } else if (joinedSubqueries.isPendingNested(i)) {
                 resolveNestedIn(i, scope, executionContext);
             }

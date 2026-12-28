@@ -276,13 +276,17 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
                     + " AND sum(s.amount) > (SELECT min(s.amount)" + from + ") ORDER BY 1");
             final String outer = " FROM shops o LEFT JOIN sales s ON s.shop = o.shop AND s.qty > 2";
             assertShared(1, "SELECT o.name, sum(s.amount) v, count(s.id) c" + outer + " GROUP BY o.name HAVING count(s.id) >= (SELECT count(*)::DOUBLE / 10" + outer + ") ORDER BY 1");
-            // a GROUP BY that reads its rows in order, a condition with a sub-query, other keys, another join
-            assertShared(0, "SELECT * FROM (SELECT s.item, first(s.amount) v" + from + " GROUP BY s.item) a JOIN (SELECT count(*) c, last(s.id) l" + from + ") b ON a.v <> b.c ORDER BY 1");
+            // a GROUP BY that reads its rows in order does not share the join itself, though equal filtered hash-build inputs share
+            final String orderedJoin = "SELECT * FROM (SELECT s.item, first(s.amount) v" + from + " GROUP BY s.item) a JOIN (SELECT count(*) c, last(s.id) l" + from + ") b ON a.v <> b.c ORDER BY 1";
+            assertShared(1, orderedJoin);
+            Assert.assertEquals(2, explain(QueryEngine.BATCH, orderedJoin).split("Hash Join", -1).length - 1);
             assertShared(0, "SELECT s.item, sum(s.amount) v" + from + " AND s.amount > (SELECT avg(s.amount)" + from + ") GROUP BY s.item ORDER BY 1");
             assertShared(0, "SELECT s.item, sum(s.amount) v" + from + " GROUP BY s.item HAVING sum(s.amount) > (SELECT avg(s.amount) FROM sales s JOIN shops o ON s.qty = o.shop WHERE o.region = 1) ORDER BY 1");
             assertShared(0, "SELECT s.item, sum(s.amount) v" + from + " GROUP BY s.item HAVING sum(s.amount) > (SELECT avg(s.amount) FROM sales s LEFT JOIN shops o ON s.shop = o.shop AND o.region = 1) ORDER BY 1");
-            // rows that anything else reads
-            assertShared(0, "SELECT count(*) FROM (SELECT s.id" + from + " ORDER BY s.id LIMIT 5) a JOIN (SELECT s.id" + from + " ORDER BY s.id LIMIT 7) b ON a.id = b.id");
+            // rows that anything else reads do not share the join itself, though equal filtered hash-build inputs share
+            final String limitedJoin = "SELECT count(*) FROM (SELECT s.id" + from + " ORDER BY s.id LIMIT 5) a JOIN (SELECT s.id" + from + " ORDER BY s.id LIMIT 7) b ON a.id = b.id";
+            assertShared(1, limitedJoin);
+            Assert.assertEquals(3, explain(QueryEngine.BATCH, limitedJoin).split("Hash Join", -1).length - 1);
         });
     }
 

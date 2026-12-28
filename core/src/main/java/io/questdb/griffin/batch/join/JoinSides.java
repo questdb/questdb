@@ -49,6 +49,7 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
     // have fewer. The build of a slave has no such bound.
     static final int FEW_ROWS = 1 << 16;
     private final SegmentInput built;
+    private final boolean isPlannedMasterBuilt;
     private final EitherInput.Rows master;
     private final SegmentInput probed;
     private final EitherInput.Rows slave;
@@ -57,11 +58,22 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
     /**
      * Takes {@code master} and {@code slave}, which as many drivers put out.
      */
-    JoinSides(SegmentRows master, SegmentRows slave) {
+    JoinSides(SegmentRows master, SegmentRows slave, boolean isPlannedMasterBuilt) {
         this.master = new EitherInput.Rows(master);
         this.slave = new EitherInput.Rows(slave);
+        this.isPlannedMasterBuilt = isPlannedMasterBuilt;
         this.built = new Side(true);
         this.probed = new Side(false);
+    }
+
+    static boolean chooseMasterBuilt(long masterRows, long slaveRows, boolean isPlannedMasterBuilt) {
+        if (masterRows >= 0 && slaveRows >= 0) {
+            return isPlannedMasterBuilt ? masterRows <= slaveRows : masterRows < slaveRows;
+        }
+        if (isPlannedMasterBuilt) {
+            return !(slaveRows >= 0 && slaveRows <= FEW_ROWS);
+        }
+        return masterRows >= 0 && masterRows <= FEW_ROWS;
     }
 
     @Override
@@ -92,9 +104,7 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
     }
 
     private void choose(BatchOpen open) {
-        final long masterRows = master.get().rowBound();
-        final long slaveRows = slave.get().preDynamicFilterReportedSize();
-        isMasterBuilt = masterRows >= 0 && (slaveRows >= 0 ? masterRows < slaveRows : masterRows <= FEW_ROWS);
+        isMasterBuilt = chooseMasterBuilt(master.get().rowBound(), slave.get().preDynamicFilterReportedSize(), isPlannedMasterBuilt);
     }
 
     /**

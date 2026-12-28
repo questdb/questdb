@@ -68,6 +68,12 @@ public interface SubqueryCompiler {
     RecordCursorFactory compileSubqueryFactory(QueryModel model, int position, SqlExecutionContext executionContext) throws SqlException;
 
     /**
+     * Removes a bound uncorrelated sub-query from the statement's standalone sub-query list when the enclosing block
+     * joins its plan directly as a SEMI or ANTI step instead of reading it as a value sub-query.
+     */
+    void detachSubquery(Subquery subquery);
+
+    /**
      * Generates a new, owned factory of an optimised sub-query.
      */
     RecordCursorFactory generateSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException;

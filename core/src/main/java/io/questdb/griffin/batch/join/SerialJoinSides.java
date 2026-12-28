@@ -45,6 +45,7 @@ import org.jetbrains.annotations.Nullable;
  */
 final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
     private final BatchSource built = new Side(true);
+    private final boolean isPlannedMasterBuilt;
     private final BatchPipeline master;
     private final BatchSource probed = new Side(false);
     private final BatchPipeline slave;
@@ -53,9 +54,10 @@ final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietClosea
     private boolean isMasterOpen;
     private boolean isSlaveOpen;
 
-    SerialJoinSides(BatchPipeline master, BatchPipeline slave) {
+    SerialJoinSides(BatchPipeline master, BatchPipeline slave, boolean isPlannedMasterBuilt) {
         this.master = master;
         this.slave = slave;
+        this.isPlannedMasterBuilt = isPlannedMasterBuilt;
     }
 
     BatchSource built() {
@@ -77,9 +79,7 @@ final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietClosea
     }
 
     private void choose(BatchOpen open) {
-        final long masterRows = master.rowBound();
-        final long slaveRows = slave.preDynamicFilterReportedSize();
-        isMasterBuilt = masterRows >= 0 && (slaveRows >= 0 ? masterRows < slaveRows : masterRows <= JoinSides.FEW_ROWS);
+        isMasterBuilt = JoinSides.chooseMasterBuilt(master.rowBound(), slave.preDynamicFilterReportedSize(), isPlannedMasterBuilt);
         isChosen = true;
     }
 

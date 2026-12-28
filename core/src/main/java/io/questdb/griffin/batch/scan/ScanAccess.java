@@ -26,6 +26,7 @@ package io.questdb.griffin.batch.scan;
 
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The scan whose rows a consumer reads in order, as the stages between them pass the rows on: a LIMIT reads the tail
@@ -67,6 +68,13 @@ public interface ScanAccess {
      */
     default boolean canLimitRows() {
         return true;
+    }
+
+    /**
+     * The underlying mapped table scan when every stage before this access keeps every row, or null.
+     */
+    default @Nullable TableScan frameScan() {
+        return null;
     }
 
     /**

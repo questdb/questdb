@@ -167,6 +167,9 @@ final class GuardedReadSplit implements OptimiserPass {
      * {@link #isIntervalRead}.
      */
     private LogicalPlan splitRead(LogicalPlan plan, boolean isFrameReadRequired) throws SqlException {
+        if (plan.isSharedProducer()) {
+            return plan;
+        }
         if (plan instanceof ProjectPlan project) {
             project.replaceInput(project.getChild(), splitRead(project.getChild(), isFrameReadRequired));
             return project;

@@ -1459,8 +1459,9 @@ public final class PlanVerifier {
     }
 
     /**
-     * Checks a shared read: each of its columns pairs with a column of the shared plan of its type, and that plan, a
-     * GROUP BY or a join, lies in the tree of the read, which {@link #verify} asserts once the walk has visited every node.
+     * Checks a shared read: each of its columns pairs with a column of the shared producer of its type, and that
+     * producer (any non-read plan node such as a GROUP BY, join, filtered scan, or materialized CTE) lies in the
+     * tree of the read, which {@link #verify} asserts once the walk has visited every node.
      */
     private void sharedRead(SharedReadPlan read) {
         final OutputSchema output = read.getOutput();
@@ -1478,7 +1479,7 @@ public final class PlanVerifier {
                 fail(SHARED_READ_COLUMNS, output.getColumnId(i));
             }
         }
-        if (!(target instanceof AggregatePlan || target instanceof JoinPlan)) {
+        if (target instanceof ReadPlan) {
             fail(SHARED_READ_PRODUCER);
         }
         sharedReads.add(read);

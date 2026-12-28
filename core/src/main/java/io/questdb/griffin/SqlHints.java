@@ -51,6 +51,10 @@ public final class SqlHints {
      */
     public static final String LEADING_HINT = "leading";
     public static final String MARKOUT_HORIZON_HINT = "markout_horizon";
+    /**
+     * Forces a CTE or query block to materialize and share its result across readers in the batch engine.
+     */
+    public static final String MATERIALIZE_HINT = "materialize";
     public static final String NO_COVERING_HINT = "no_covering";
     public static final String NO_INDEX_HINT = "no_index";
     public static final String NO_SYMBOL_PATTERN_INDEX_HINT = "no_symbol_pattern_index";
