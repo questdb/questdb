@@ -366,6 +366,7 @@ impl PartDistinctSource {
 }
 
 /// Key source for a pushed batch in [`push_batch`].
+#[derive(Copy, Clone)]
 pub(super) enum KeySource<'a> {
     /// Zero-copy dense `i32` key slice from `KeyReader::integers()`.
     I32(&'a [i32]),
@@ -440,8 +441,12 @@ impl KeySource<'_> {
     }
 }
 
-/// Vectorized push of one batch into `source.spread` through `filter`, running completely inside
-/// `dispatch(tier, ...)` (NEON / AVX2 / AVX-512).
+/// Vectorized push of one batch into `source.spread` through `filter`.
+///
+/// Key loading, NULL compaction, zigzag encoding, 8-wide SIMD hashing, and L1
+/// filtering run inside allocation-free per-chunk `SimdTask` dispatches (NEON /
+/// AVX2 / AVX-512), while `Vector::values` validation and `Spread::place`
+/// scatter stay outside `#[target_feature]`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_batch(
     pd: PartDistinctSpec,
@@ -456,19 +461,264 @@ pub(super) fn push_batch(
     if rows == 0 || sel.is_empty() {
         return Ok(());
     }
+    let pair_kind = PairKind::of(pd);
+    let mut miss_keys = [0u64; CHUNK];
+    let mut miss_vals = [0u64; CHUNK];
+    let mut miss_hashes = [0u64; CHUNK];
+    let mut targets = [0u64; CHUNK];
+
     if values.is_scalar() {
         let Some(scalar_val) = read_scalar_nonnull(pd.value_kind, values)? else {
             return Ok(());
         };
-        return dispatch(
-            tier,
-            PushScalarTask { pd, keys, scalar_val, sel, rows, source, filter },
-        );
+        match sel {
+            Sel::All(_) => {
+                for first in (0..rows).step_by(CHUNK) {
+                    let count = CHUNK.min(rows - first);
+                    let misses = dispatch(
+                        tier,
+                        FilterScalarChunkTask {
+                            keys,
+                            scalar_val,
+                            sel: ScalarChunkSel::All { first, count },
+                            filter,
+                            miss_keys: &mut miss_keys,
+                            miss_vals: &mut miss_vals,
+                            miss_hashes: &mut miss_hashes,
+                        },
+                    );
+                    if misses > 0 {
+                        scatter_misses(
+                            pair_kind,
+                            &miss_keys,
+                            &miss_vals,
+                            &miss_hashes,
+                            misses,
+                            &mut targets,
+                            source,
+                        )?;
+                    }
+                }
+            }
+            Sel::Rows(selected) => {
+                for chunk in selected.chunks(CHUNK) {
+                    let misses = dispatch(
+                        tier,
+                        FilterScalarChunkTask {
+                            keys,
+                            scalar_val,
+                            sel: ScalarChunkSel::Rows(chunk),
+                            filter,
+                            miss_keys: &mut miss_keys,
+                            miss_vals: &mut miss_vals,
+                            miss_hashes: &mut miss_hashes,
+                        },
+                    );
+                    if misses > 0 {
+                        scatter_misses(
+                            pair_kind,
+                            &miss_keys,
+                            &miss_vals,
+                            &miss_hashes,
+                            misses,
+                            &mut targets,
+                            source,
+                        )?;
+                    }
+                }
+            }
+        }
+        return Ok(());
     }
-    dispatch(
-        tier,
-        PushDenseTask { pd, keys, values, sel, rows, source, filter },
-    )
+
+    match pd.value_kind {
+        DistinctValueKind::I64 => {
+            let slice = values.values::<i64>()?;
+            match sel {
+                Sel::All(_) => {
+                    for first in (0..rows).step_by(CHUNK) {
+                        let count = CHUNK.min(rows - first);
+                        let misses = dispatch(
+                            tier,
+                            FilterDenseChunkTask {
+                                keys,
+                                input: DenseChunkInput::I64All {
+                                    slice: &slice[first..first + count],
+                                    first,
+                                },
+                                filter,
+                                miss_keys: &mut miss_keys,
+                                miss_vals: &mut miss_vals,
+                                miss_hashes: &mut miss_hashes,
+                            },
+                        );
+                        if misses > 0 {
+                            scatter_misses(
+                                pair_kind,
+                                &miss_keys,
+                                &miss_vals,
+                                &miss_hashes,
+                                misses,
+                                &mut targets,
+                                source,
+                            )?;
+                        }
+                    }
+                }
+                Sel::Rows(selected) => {
+                    for chunk in selected.chunks(CHUNK) {
+                        let misses = dispatch(
+                            tier,
+                            FilterDenseChunkTask {
+                                keys,
+                                input: DenseChunkInput::I64Rows { slice, rows: chunk },
+                                filter,
+                                miss_keys: &mut miss_keys,
+                                miss_vals: &mut miss_vals,
+                                miss_hashes: &mut miss_hashes,
+                            },
+                        );
+                        if misses > 0 {
+                            scatter_misses(
+                                pair_kind,
+                                &miss_keys,
+                                &miss_vals,
+                                &miss_hashes,
+                                misses,
+                                &mut targets,
+                                source,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        DistinctValueKind::I32 | DistinctValueKind::Ipv4 => {
+            let slice = values.values::<u32>()?;
+            let null_val = pd.value_kind.free_val() as u32;
+            match sel {
+                Sel::All(_) => {
+                    for first in (0..rows).step_by(CHUNK) {
+                        let count = CHUNK.min(rows - first);
+                        let misses = dispatch(
+                            tier,
+                            FilterDenseChunkTask {
+                                keys,
+                                input: DenseChunkInput::U32All {
+                                    slice: &slice[first..first + count],
+                                    first,
+                                    null_val,
+                                },
+                                filter,
+                                miss_keys: &mut miss_keys,
+                                miss_vals: &mut miss_vals,
+                                miss_hashes: &mut miss_hashes,
+                            },
+                        );
+                        if misses > 0 {
+                            scatter_misses(
+                                pair_kind,
+                                &miss_keys,
+                                &miss_vals,
+                                &miss_hashes,
+                                misses,
+                                &mut targets,
+                                source,
+                            )?;
+                        }
+                    }
+                }
+                Sel::Rows(selected) => {
+                    for chunk in selected.chunks(CHUNK) {
+                        let misses = dispatch(
+                            tier,
+                            FilterDenseChunkTask {
+                                keys,
+                                input: DenseChunkInput::U32Rows { slice, rows: chunk, null_val },
+                                filter,
+                                miss_keys: &mut miss_keys,
+                                miss_vals: &mut miss_vals,
+                                miss_hashes: &mut miss_hashes,
+                            },
+                        );
+                        if misses > 0 {
+                            scatter_misses(
+                                pair_kind,
+                                &miss_keys,
+                                &miss_vals,
+                                &miss_hashes,
+                                misses,
+                                &mut targets,
+                                source,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        DistinctValueKind::Short => {
+            let slice = values.values::<i16>()?;
+            match sel {
+                Sel::All(_) => {
+                    for first in (0..rows).step_by(CHUNK) {
+                        let count = CHUNK.min(rows - first);
+                        let misses = dispatch(
+                            tier,
+                            FilterDenseChunkTask {
+                                keys,
+                                input: DenseChunkInput::ShortAll {
+                                    slice: &slice[first..first + count],
+                                    first,
+                                },
+                                filter,
+                                miss_keys: &mut miss_keys,
+                                miss_vals: &mut miss_vals,
+                                miss_hashes: &mut miss_hashes,
+                            },
+                        );
+                        if misses > 0 {
+                            scatter_misses(
+                                pair_kind,
+                                &miss_keys,
+                                &miss_vals,
+                                &miss_hashes,
+                                misses,
+                                &mut targets,
+                                source,
+                            )?;
+                        }
+                    }
+                }
+                Sel::Rows(selected) => {
+                    for chunk in selected.chunks(CHUNK) {
+                        let misses = dispatch(
+                            tier,
+                            FilterDenseChunkTask {
+                                keys,
+                                input: DenseChunkInput::ShortRows { slice, rows: chunk },
+                                filter,
+                                miss_keys: &mut miss_keys,
+                                miss_vals: &mut miss_vals,
+                                miss_hashes: &mut miss_hashes,
+                            },
+                        );
+                        if misses > 0 {
+                            scatter_misses(
+                                pair_kind,
+                                &miss_keys,
+                                &miss_vals,
+                                &miss_hashes,
+                                misses,
+                                &mut targets,
+                                source,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_scalar_nonnull(kind: DistinctValueKind, values: &Vector) -> KernelResult<Option<u64>> {
@@ -493,28 +743,26 @@ fn read_scalar_nonnull(kind: DistinctValueKind, values: &Vector) -> KernelResult
     })
 }
 
-/// Filters `(keys[..count], vals[..count])` through `filter` using SIMD hashes and scatters
-/// surviving misses into `source.spread`.
+/// Filters `(keys[..count], vals[..count])` through `filter` using 8-wide SIMD hashes,
+/// collecting surviving misses into `miss_keys`/`miss_vals`/`miss_hashes` and returning
+/// the miss count. Allocation-free and safe inside `#[target_feature]` functions.
 #[inline(always)]
-fn filter_and_scatter(
-    pair_kind: PairKind,
+fn filter_chunk(
     keys: &[u64; CHUNK],
     vals: &[u64; CHUNK],
     count: usize,
-    source: &mut PartDistinctSource,
     filter: &mut L1PairFilter,
-) -> KernelResult<()> {
+    miss_keys: &mut [u64; CHUNK],
+    miss_vals: &mut [u64; CHUNK],
+    miss_hashes: &mut [u64; CHUNK],
+) -> usize {
     if count == 0 {
-        return Ok(());
+        return 0;
     }
     let mut hashes = [0u64; CHUNK];
     hash_pairs_chunk(keys, vals, &mut hashes, count);
 
-    let mut miss_keys = [0u64; CHUNK];
-    let mut miss_vals = [0u64; CHUNK];
-    let mut miss_hashes = [0u64; CHUNK];
     let mut misses = 0usize;
-
     for i in 0..count {
         let k = keys[i];
         let v = vals[i];
@@ -530,19 +778,27 @@ fn filter_and_scatter(
         miss_hashes[misses] = h;
         misses += 1;
     }
+    misses
+}
 
-    if misses == 0 {
-        return Ok(());
-    }
-    let mut targets = [0u64; CHUNK];
-    let targets = &mut targets[..misses];
+/// Scatters `misses` L1-filter misses into `source.spread` outside `#[target_feature]`.
+fn scatter_misses(
+    pair_kind: PairKind,
+    miss_keys: &[u64; CHUNK],
+    miss_vals: &[u64; CHUNK],
+    miss_hashes: &[u64; CHUNK],
+    misses: usize,
+    targets: &mut [u64; CHUNK],
+    source: &mut PartDistinctSource,
+) -> KernelResult<()> {
+    let dsts = &mut targets[..misses];
     let stride = pair_kind.stride();
     source
         .spread
-        .place(source.partitioning, &miss_hashes, stride, targets)?;
+        .place(source.partitioning, miss_hashes, stride, dsts)?;
     for i in 0..misses {
-        // SAFETY: `targets[i]` points to `stride` writable bytes placed by `Spread::place`.
-        unsafe { pair_kind.write(targets[i], miss_keys[i], miss_vals[i]) };
+        // SAFETY: `dsts[i]` points to `stride` writable bytes placed by `Spread::place`.
+        unsafe { pair_kind.write(dsts[i], miss_keys[i], miss_vals[i]) };
     }
     Ok(())
 }
@@ -682,184 +938,201 @@ fn encode_short_chunk(slice: &[i16], out_vals: &mut [u64; CHUNK]) {
     }
 }
 
-struct PushScalarTask<'a> {
-    pd: PartDistinctSpec,
-    keys: KeySource<'a>,
-    scalar_val: u64,
-    sel: Sel<'a>,
-    rows: usize,
-    source: &'a mut PartDistinctSource,
-    filter: &'a mut L1PairFilter,
+enum ScalarChunkSel<'a> {
+    All { first: usize, count: usize },
+    Rows(&'a [u32]),
 }
 
-impl SimdTask for PushScalarTask<'_> {
-    type Output = KernelResult<()>;
+struct FilterScalarChunkTask<'a> {
+    keys: KeySource<'a>,
+    scalar_val: u64,
+    sel: ScalarChunkSel<'a>,
+    filter: &'a mut L1PairFilter,
+    miss_keys: &'a mut [u64; CHUNK],
+    miss_vals: &'a mut [u64; CHUNK],
+    miss_hashes: &'a mut [u64; CHUNK],
+}
+
+impl SimdTask for FilterScalarChunkTask<'_> {
+    type Output = usize;
 
     #[inline(always)]
-    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
-        let Self { pd, keys, scalar_val, sel, rows, source, filter } = self;
-        let pair_kind = PairKind::of(pd);
+    fn run<S: IsaSimd>(self, _simd: S) -> usize {
+        let Self {
+            keys,
+            scalar_val,
+            sel,
+            filter,
+            miss_keys,
+            miss_vals,
+            miss_hashes,
+        } = self;
         let mut key_buf = [0u64; CHUNK];
         let val_buf = [scalar_val; CHUNK];
-        match sel {
-            Sel::All(_) => {
-                for first in (0..rows).step_by(CHUNK) {
-                    let count = CHUNK.min(rows - first);
-                    keys.load_chunk(first, count, &mut key_buf);
-                    filter_and_scatter(pair_kind, &key_buf, &val_buf, count, source, filter)?;
-                }
+        let count = match sel {
+            ScalarChunkSel::All { first, count } => {
+                keys.load_chunk(first, count, &mut key_buf);
+                count
             }
-            Sel::Rows(selected) => {
-                for chunk in selected.chunks(CHUNK) {
-                    for (i, &row) in chunk.iter().enumerate() {
-                        key_buf[i] = keys.key_at(row as usize);
-                    }
-                    filter_and_scatter(pair_kind, &key_buf, &val_buf, chunk.len(), source, filter)?;
+            ScalarChunkSel::Rows(chunk) => {
+                for (i, &row) in chunk.iter().enumerate() {
+                    key_buf[i] = keys.key_at(row as usize);
                 }
+                chunk.len()
             }
-        }
-        Ok(())
+        };
+        filter_chunk(
+            &key_buf,
+            &val_buf,
+            count,
+            filter,
+            miss_keys,
+            miss_vals,
+            miss_hashes,
+        )
     }
 }
 
-struct PushDenseTask<'a> {
-    pd: PartDistinctSpec,
-    keys: KeySource<'a>,
-    values: &'a Vector,
-    sel: Sel<'a>,
-    rows: usize,
-    source: &'a mut PartDistinctSource,
-    filter: &'a mut L1PairFilter,
+enum DenseChunkInput<'a> {
+    I64All {
+        slice: &'a [i64],
+        first: usize,
+    },
+    I64Rows {
+        slice: &'a [i64],
+        rows: &'a [u32],
+    },
+    U32All {
+        slice: &'a [u32],
+        first: usize,
+        null_val: u32,
+    },
+    U32Rows {
+        slice: &'a [u32],
+        rows: &'a [u32],
+        null_val: u32,
+    },
+    ShortAll {
+        slice: &'a [i16],
+        first: usize,
+    },
+    ShortRows {
+        slice: &'a [i16],
+        rows: &'a [u32],
+    },
 }
 
-impl SimdTask for PushDenseTask<'_> {
-    type Output = KernelResult<()>;
+struct FilterDenseChunkTask<'a> {
+    keys: KeySource<'a>,
+    input: DenseChunkInput<'a>,
+    filter: &'a mut L1PairFilter,
+    miss_keys: &'a mut [u64; CHUNK],
+    miss_vals: &'a mut [u64; CHUNK],
+    miss_hashes: &'a mut [u64; CHUNK],
+}
+
+impl SimdTask for FilterDenseChunkTask<'_> {
+    type Output = usize;
 
     #[inline(always)]
-    fn run<S: IsaSimd>(self, _simd: S) -> KernelResult<()> {
-        let Self { pd, keys, values, sel, rows, source, filter } = self;
-        let pair_kind = PairKind::of(pd);
+    fn run<S: IsaSimd>(self, _simd: S) -> usize {
+        let Self {
+            keys,
+            input,
+            filter,
+            miss_keys,
+            miss_vals,
+            miss_hashes,
+        } = self;
         let mut raw_keys = [0u64; CHUNK];
         let mut compact_keys = [0u64; CHUNK];
         let mut val_buf = [0u64; CHUNK];
 
-        match pd.value_kind {
-            DistinctValueKind::I64 => {
-                let slice = values.values::<i64>()?;
-                match sel {
-                    Sel::All(_) => {
-                        for first in (0..rows).step_by(CHUNK) {
-                            let count = CHUNK.min(rows - first);
-                            keys.load_chunk(first, count, &mut raw_keys);
-                            let (n, all_valid) = pack_i64_nonnull(
-                                &slice[first..first + count],
-                                &raw_keys,
-                                &mut compact_keys,
-                                &mut val_buf,
-                            );
-                            let k = if all_valid { &raw_keys } else { &compact_keys };
-                            filter_and_scatter(pair_kind, k, &val_buf, n, source, filter)?;
-                        }
-                    }
-                    Sel::Rows(selected) => {
-                        for chunk in selected.chunks(CHUNK) {
-                            let mut n = 0usize;
-                            for &row in chunk {
-                                let v = slice[row as usize];
-                                if v != i64::MIN {
-                                    compact_keys[n] = keys.key_at(row as usize);
-                                    val_buf[n] = v as u64;
-                                    n += 1;
-                                }
-                            }
-                            filter_and_scatter(
-                                pair_kind,
-                                &compact_keys,
-                                &val_buf,
-                                n,
-                                source,
-                                filter,
-                            )?;
-                        }
-                    }
-                }
+        match input {
+            DenseChunkInput::I64All { slice, first } => {
+                keys.load_chunk(first, slice.len(), &mut raw_keys);
+                let (n, all_valid) =
+                    pack_i64_nonnull(slice, &raw_keys, &mut compact_keys, &mut val_buf);
+                let k = if all_valid { &raw_keys } else { &compact_keys };
+                filter_chunk(k, &val_buf, n, filter, miss_keys, miss_vals, miss_hashes)
             }
-            DistinctValueKind::I32 | DistinctValueKind::Ipv4 => {
-                let slice = values.values::<u32>()?;
-                let null_val = pd.value_kind.free_val() as u32;
-                match sel {
-                    Sel::All(_) => {
-                        for first in (0..rows).step_by(CHUNK) {
-                            let count = CHUNK.min(rows - first);
-                            keys.load_chunk(first, count, &mut raw_keys);
-                            let (n, all_valid) = pack_u32_nonnull(
-                                &slice[first..first + count],
-                                null_val,
-                                &raw_keys,
-                                &mut compact_keys,
-                                &mut val_buf,
-                            );
-                            let k = if all_valid { &raw_keys } else { &compact_keys };
-                            filter_and_scatter(pair_kind, k, &val_buf, n, source, filter)?;
-                        }
-                    }
-                    Sel::Rows(selected) => {
-                        for chunk in selected.chunks(CHUNK) {
-                            let mut n = 0usize;
-                            for &row in chunk {
-                                let v = slice[row as usize];
-                                if v != null_val {
-                                    compact_keys[n] = keys.key_at(row as usize);
-                                    val_buf[n] = v as u64;
-                                    n += 1;
-                                }
-                            }
-                            filter_and_scatter(
-                                pair_kind,
-                                &compact_keys,
-                                &val_buf,
-                                n,
-                                source,
-                                filter,
-                            )?;
-                        }
+            DenseChunkInput::I64Rows { slice, rows } => {
+                let mut n = 0usize;
+                for &row in rows {
+                    let v = slice[row as usize];
+                    if v != i64::MIN {
+                        compact_keys[n] = keys.key_at(row as usize);
+                        val_buf[n] = v as u64;
+                        n += 1;
                     }
                 }
+                filter_chunk(
+                    &compact_keys,
+                    &val_buf,
+                    n,
+                    filter,
+                    miss_keys,
+                    miss_vals,
+                    miss_hashes,
+                )
             }
-            DistinctValueKind::Short => {
-                let slice = values.values::<i16>()?;
-                match sel {
-                    Sel::All(_) => {
-                        for first in (0..rows).step_by(CHUNK) {
-                            let count = CHUNK.min(rows - first);
-                            keys.load_chunk(first, count, &mut raw_keys);
-                            encode_short_chunk(&slice[first..first + count], &mut val_buf);
-                            filter_and_scatter(
-                                pair_kind, &raw_keys, &val_buf, count, source, filter,
-                            )?;
-                        }
-                    }
-                    Sel::Rows(selected) => {
-                        for chunk in selected.chunks(CHUNK) {
-                            for (i, &row) in chunk.iter().enumerate() {
-                                let v = slice[row as usize] as i32;
-                                compact_keys[i] = keys.key_at(row as usize);
-                                val_buf[i] = ((v << 1) ^ (v >> 31)) as u32 as u64;
-                            }
-                            filter_and_scatter(
-                                pair_kind,
-                                &compact_keys,
-                                &val_buf,
-                                chunk.len(),
-                                source,
-                                filter,
-                            )?;
-                        }
+            DenseChunkInput::U32All { slice, first, null_val } => {
+                keys.load_chunk(first, slice.len(), &mut raw_keys);
+                let (n, all_valid) =
+                    pack_u32_nonnull(slice, null_val, &raw_keys, &mut compact_keys, &mut val_buf);
+                let k = if all_valid { &raw_keys } else { &compact_keys };
+                filter_chunk(k, &val_buf, n, filter, miss_keys, miss_vals, miss_hashes)
+            }
+            DenseChunkInput::U32Rows { slice, rows, null_val } => {
+                let mut n = 0usize;
+                for &row in rows {
+                    let v = slice[row as usize];
+                    if v != null_val {
+                        compact_keys[n] = keys.key_at(row as usize);
+                        val_buf[n] = v as u64;
+                        n += 1;
                     }
                 }
+                filter_chunk(
+                    &compact_keys,
+                    &val_buf,
+                    n,
+                    filter,
+                    miss_keys,
+                    miss_vals,
+                    miss_hashes,
+                )
+            }
+            DenseChunkInput::ShortAll { slice, first } => {
+                keys.load_chunk(first, slice.len(), &mut raw_keys);
+                encode_short_chunk(slice, &mut val_buf);
+                filter_chunk(
+                    &raw_keys,
+                    &val_buf,
+                    slice.len(),
+                    filter,
+                    miss_keys,
+                    miss_vals,
+                    miss_hashes,
+                )
+            }
+            DenseChunkInput::ShortRows { slice, rows } => {
+                for (i, &row) in rows.iter().enumerate() {
+                    let v = slice[row as usize] as i32;
+                    compact_keys[i] = keys.key_at(row as usize);
+                    val_buf[i] = ((v << 1) ^ (v >> 31)) as u32 as u64;
+                }
+                filter_chunk(
+                    &compact_keys,
+                    &val_buf,
+                    rows.len(),
+                    filter,
+                    miss_keys,
+                    miss_vals,
+                    miss_hashes,
+                )
             }
         }
-        Ok(())
     }
 }
 
@@ -1082,6 +1355,7 @@ impl DedupSet64 {
             .next_power_of_two()
             .max(INITIAL_BUCKETS);
         let empty = Bucket64 { vals: [self.free_val; 4], keys: [0; 4] };
+        self.len = 0;
         if self.buckets.len() < min_buckets {
             self.buckets.clear();
             self.buckets.resize(min_buckets, empty)?;
@@ -1094,14 +1368,13 @@ impl DedupSet64 {
                 self.buckets.fill(empty);
             }
         }
-        self.len = 0;
         Ok(())
     }
 
     #[inline(always)]
     fn is_full(&self, added: usize) -> bool {
         // 75% load factor (3 of 4 slots per cache line).
-        self.len + added >= self.buckets.len() * 3
+        self.len.saturating_add(added) >= self.buckets.len().saturating_mul(3)
     }
 
     #[inline(always)]
@@ -1177,9 +1450,18 @@ impl DedupSet64 {
             *n = 0;
         }
 
-        let mut cap = (self.buckets.len() * 2).max(INITIAL_BUCKETS);
-        while self.len + added >= cap * 3 {
-            cap *= 2;
+        let target = self
+            .len
+            .checked_add(added)
+            .ok_or_else(KernelError::out_of_memory)?;
+        let mut cap = self
+            .buckets
+            .len()
+            .checked_mul(2)
+            .ok_or_else(KernelError::out_of_memory)?
+            .max(INITIAL_BUCKETS);
+        while target >= cap.checked_mul(3).ok_or_else(KernelError::out_of_memory)? {
+            cap = cap.checked_mul(2).ok_or_else(KernelError::out_of_memory)?;
         }
         let empty = Bucket64 { vals: [self.free_val; 4], keys: [0; 4] };
         let mut next = AcVec::new_in(self.buckets.allocator().clone());
@@ -1270,6 +1552,7 @@ impl DedupSetPacked64 {
             .next_power_of_two()
             .max(INITIAL_BUCKETS / 2);
         let empty = BucketPacked64 { entries: [self.free_entry; 8] };
+        self.len = 0;
         if self.buckets.len() < min_buckets {
             self.buckets.clear();
             self.buckets.resize(min_buckets, empty)?;
@@ -1279,14 +1562,13 @@ impl DedupSetPacked64 {
         } else {
             self.buckets.fill(empty);
         }
-        self.len = 0;
         Ok(())
     }
 
     #[inline(always)]
     fn is_full(&self, added: usize) -> bool {
         // 75% load factor (6 of 8 slots per cache line).
-        self.len + added >= self.buckets.len() * 6
+        self.len.saturating_add(added) >= self.buckets.len().saturating_mul(6)
     }
 
     #[inline(always)]
@@ -1357,9 +1639,18 @@ impl DedupSetPacked64 {
             *n = 0;
         }
 
-        let mut cap = (self.buckets.len() * 2).max(INITIAL_BUCKETS / 2);
-        while self.len + added >= cap * 6 {
-            cap *= 2;
+        let target = self
+            .len
+            .checked_add(added)
+            .ok_or_else(KernelError::out_of_memory)?;
+        let mut cap = self
+            .buckets
+            .len()
+            .checked_mul(2)
+            .ok_or_else(KernelError::out_of_memory)?
+            .max(INITIAL_BUCKETS / 2);
+        while target >= cap.checked_mul(6).ok_or_else(KernelError::out_of_memory)? {
+            cap = cap.checked_mul(2).ok_or_else(KernelError::out_of_memory)?;
         }
         let empty = BucketPacked64 { entries: [self.free_entry; 8] };
         let mut next = AcVec::new_in(self.buckets.allocator().clone());
@@ -1680,6 +1971,7 @@ impl KeyCountMap {
             .next_power_of_two()
             .max(64);
         let empty = BucketKV64 { keys: [0; 4], values: [0; 4] };
+        self.len = 0;
         if self.buckets.len() < cap {
             self.buckets.clear();
             self.buckets.resize(cap, empty)?;
@@ -1689,13 +1981,12 @@ impl KeyCountMap {
         } else {
             self.buckets.fill(empty);
         }
-        self.len = 0;
         Ok(())
     }
 
     #[inline(always)]
     fn is_full(&self, added: usize) -> bool {
-        self.len + added >= self.buckets.len() * 3
+        self.len.saturating_add(added) >= self.buckets.len().saturating_mul(3)
     }
 
     /// Increments the count for `key` without resizing.
@@ -1730,9 +2021,18 @@ impl KeyCountMap {
     /// Doubles capacity and rehashes existing entries outside `#[target_feature]` so AVX2/AVX-512
     /// functions never call baseline-SSE `AcVec::resize` helpers.
     fn grow(&mut self, tier: Tier, added: usize) -> KernelResult<()> {
-        let mut cap = (self.buckets.len() * 2).max(64);
-        while self.len + added >= cap * 3 {
-            cap *= 2;
+        let target = self
+            .len
+            .checked_add(added)
+            .ok_or_else(KernelError::out_of_memory)?;
+        let mut cap = self
+            .buckets
+            .len()
+            .checked_mul(2)
+            .ok_or_else(KernelError::out_of_memory)?
+            .max(64);
+        while target >= cap.checked_mul(3).ok_or_else(KernelError::out_of_memory)? {
+            cap = cap.checked_mul(2).ok_or_else(KernelError::out_of_memory)?;
         }
         let empty = BucketKV64 { keys: [0; 4], values: [0; 4] };
         let mut next = AcVec::new_in(self.buckets.allocator().clone());
@@ -1954,7 +2254,7 @@ impl DirectDistinctMerge {
     }
 }
 
-/// Counts sink used by [`dedup_buffers_simd`].
+/// Counts sink used by [`dedup_run_simd`].
 enum CountSink<'a> {
     Direct {
         lookup: &'a KeyToGroup,
@@ -2081,46 +2381,27 @@ fn probe_partition_unique(
     dedup: &mut DedupSet,
     runs: &mut AcVec<RowRun>,
 ) -> KernelResult<usize> {
-    enum ProbeProgress {
-        Done {
-            rows_seen: usize,
-        },
-        GrowDedup {
-            next_offset: usize,
-            rows_seen: usize,
-            needed: usize,
-        },
-    }
-
     struct ProbeRunTask<'a> {
         pair_kind: PairKind,
         run: RowRun,
-        offset: usize,
         limit: usize,
         dedup: &'a mut DedupSet,
     }
 
     impl SimdTask for ProbeRunTask<'_> {
-        type Output = ProbeProgress;
+        type Output = usize;
 
         #[inline(always)]
-        fn run<S: IsaSimd>(self, _simd: S) -> ProbeProgress {
-            let Self { pair_kind, run, mut offset, limit, dedup } = self;
+        fn run<S: IsaSimd>(self, _simd: S) -> usize {
+            let Self { pair_kind, run, limit, dedup } = self;
             let stride = pair_kind.stride();
             let mut keys = [0u64; AHEAD];
             let mut vals = [0u64; AHEAD];
             let mut hashes = [0u64; AHEAD];
             let mut new_keys = [0u64; AHEAD];
-            let mut rows_seen = 0usize;
-            while offset < run.rows && rows_seen < limit {
-                let count = AHEAD.min(run.rows - offset).min(limit - rows_seen);
-                if dedup.is_full(count) {
-                    return ProbeProgress::GrowDedup {
-                        next_offset: offset,
-                        rows_seen,
-                        needed: count,
-                    };
-                }
+            let mut offset = 0usize;
+            while offset < run.rows && offset < limit {
+                let count = AHEAD.min(run.rows - offset).min(limit - offset);
                 let base = run.start as u64 + (offset * stride) as u64;
                 for i in 0..count {
                     // SAFETY: `base + i * stride` lies inside `run`.
@@ -2131,13 +2412,13 @@ fn probe_partition_unique(
                 hash_pairs_ahead(&keys, &vals, &mut hashes, count);
                 let _ = dedup.insert_batch_unchecked(&keys, &vals, &hashes, count, &mut new_keys);
                 offset += count;
-                rows_seen += count;
             }
-            ProbeProgress::Done { rows_seen }
+            offset
         }
     }
 
     dedup.reset(RESPLIT_PROBE_ROWS + AHEAD)?;
+    assert!(!dedup.is_full(RESPLIT_PROBE_ROWS));
     let stride = pair_kind.stride();
     let mut seen = 0usize;
     for buffer in buffers.iter_mut() {
@@ -2147,27 +2428,11 @@ fn probe_partition_unique(
         runs.clear();
         buffer.runs(stride, runs)?;
         for run in runs.iter() {
-            let mut offset = 0usize;
-            while seen < RESPLIT_PROBE_ROWS && offset < run.rows {
-                let limit = RESPLIT_PROBE_ROWS - seen;
-                match dispatch(
-                    tier,
-                    ProbeRunTask { pair_kind, run: *run, offset, limit, dedup },
-                ) {
-                    ProbeProgress::Done { rows_seen } => {
-                        seen += rows_seen;
-                        break;
-                    }
-                    ProbeProgress::GrowDedup { next_offset, rows_seen, needed } => {
-                        seen += rows_seen;
-                        dedup.grow(tier, needed)?;
-                        offset = next_offset;
-                    }
-                }
-            }
             if seen >= RESPLIT_PROBE_ROWS {
                 break;
             }
+            let limit = RESPLIT_PROBE_ROWS - seen;
+            seen += dispatch(tier, ProbeRunTask { pair_kind, run: *run, limit, dedup });
         }
     }
     Ok(dedup.len())
@@ -2324,7 +2589,8 @@ pub(super) enum DistinctStepOutcome {
 }
 
 /// Advances one distinct-partition merge task by up to [`MERGE_DISTINCT_STEP_ROWS`] rows,
-/// running all hashing, sub-partitioning, and dedup probing inside `dispatch(tier, ...)`.
+/// dispatching chunk hashing, dedup probing, and rehashing via `dispatch(tier, ...)` while
+/// keeping allocations, spread placement, and locking outside `#[target_feature]`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_distinct_task(
     task: &mut ActiveDistinctTask,
@@ -2708,6 +2974,462 @@ mod tests {
                 assert_eq!(total_counted, (num_keys * vals_per_key) as u64);
             }
         }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    fn write_pairs_into_buffers(
+        pair_kind: PairKind,
+        pairs: &[(u64, u64)],
+        split_at: usize,
+        alloc: &QdbAllocator,
+    ) -> AcVec<RowBuffer> {
+        let stride = pair_kind.stride();
+        let single = Partitioning { prior_bits: 0, bits: 0 };
+        let mut buffers = AcVec::new_in(alloc.clone());
+        let slices = if split_at > 0 && split_at < pairs.len() {
+            vec![&pairs[..split_at], &pairs[split_at..]]
+        } else {
+            vec![pairs]
+        };
+        let hashes = [0u64; CHUNK];
+        let mut targets = [0u64; CHUNK];
+        for slice in slices {
+            let mut spread = Spread::of_partitions(single, alloc).unwrap();
+            for chunk in slice.chunks(CHUNK) {
+                let dsts = &mut targets[..chunk.len()];
+                spread.place(single, &hashes, stride, dsts).unwrap();
+                for (i, &(k, v)) in chunk.iter().enumerate() {
+                    // SAFETY: `dsts[i]` points to `stride` writable bytes from `Spread::place`.
+                    unsafe { pair_kind.write(dsts[i], k, v) };
+                }
+            }
+            spread.take(single, 0, stride, &mut buffers).unwrap();
+        }
+        buffers
+    }
+
+    #[test]
+    fn dedup_run_simd_edge_cases_direct_oom_and_all_tiers() {
+        let pd64 = PartDistinctSpec {
+            agg_index: 0,
+            input_index: 1,
+            condition_index: None,
+            state_offset: 0,
+            value_kind: DistinctValueKind::I64,
+            key_form: KeyForm::Word64,
+            pair_stride: 16,
+        };
+        let pd32 = PartDistinctSpec {
+            agg_index: 0,
+            input_index: 1,
+            condition_index: None,
+            state_offset: 0,
+            value_kind: DistinctValueKind::I32,
+            key_form: KeyForm::Word32,
+            pair_stride: 8,
+        };
+
+        // 1. All supported SIMD tiers: non-AHEAD/non-8 tails, simultaneous GrowDedup +
+        //    GrowKeyCounts at the same offset (starting uninitialized at buckets.len() == 0
+        //    and crossing cap*3 = 768 together), and CountSink::Direct across GrowDedup.
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else {
+                continue;
+            };
+            let tas = TestAllocatorState::new();
+            let alloc = tas.allocator();
+            {
+                for (pd, pair_kind) in [(pd64, PairKind::K64V64), (pd32, PairKind::K32V32)] {
+                    let stride = pair_kind.stride();
+                    // 1,013 unique (key, val) pairs (not divisible by AHEAD=32 or 8),
+                    // with vals_per_key = 1 so DedupSet64 and KeyCountMap hit cap*3 = 768
+                    // at the exact same offset, followed by 37 duplicate pairs.
+                    let unique_rows = 1_013usize;
+                    let total_rows = unique_rows + 37;
+                    let mut raw = vec![0u8; total_rows * stride];
+                    for i in 0..total_rows {
+                        let base_i = if i < unique_rows { i } else { i - unique_rows };
+                        let key = (base_i as i32 - 500) as i64 as u64;
+                        let val = (base_i as i32 + 1) as u32 as u64;
+                        let dst = raw.as_mut_ptr() as u64 + (i * stride) as u64;
+                        // SAFETY: `dst` points to `stride` writable bytes inside `raw`.
+                        unsafe { pair_kind.write(dst, key, val) };
+                    }
+                    let run = RowRun { start: raw.as_ptr(), rows: total_rows };
+
+                    // Map sink starting from buckets.len() == 0 (triggers both GrowDedup and
+                    // GrowKeyCounts at offset 0 AND again together at offset 768).
+                    let mut dedup = DedupSet::new(pd, &alloc);
+                    let mut map = KeyCountMap::new(&alloc);
+                    let mut sink = CountSink::Map(&mut map);
+                    dedup_run_simd(tier, pair_kind, run, &mut dedup, &mut sink).unwrap();
+                    assert_eq!(dedup.len(), unique_rows);
+                    assert_eq!(map.len, unique_rows);
+                    let mut total_count = 0u64;
+                    for b in map.buckets.iter() {
+                        for &c in b.values.iter() {
+                            if c != 0 {
+                                assert_eq!(c, 1);
+                                total_count += c;
+                            }
+                        }
+                    }
+                    assert_eq!(total_count, unique_rows as u64);
+
+                    // Direct sink starting from buckets.len() == 0 across GrowDedup.
+                    let key_size = match pd.key_form {
+                        KeyForm::Word32 => size_of::<u32>(),
+                        KeyForm::Word64 | KeyForm::Hash => size_of::<u64>(),
+                    };
+                    let mut key_bytes = vec![0u8; unique_rows * key_size];
+                    for i in 0..unique_rows {
+                        let k = (i as i32 - 500) as i64 as u64;
+                        let dst = key_bytes.as_mut_ptr() as u64 + (i * key_size) as u64;
+                        // SAFETY: `dst` points to `key_size` writable bytes.
+                        unsafe {
+                            match pd.key_form {
+                                KeyForm::Word32 => (dst as *mut u32).write_unaligned(k as u32),
+                                KeyForm::Word64 | KeyForm::Hash => {
+                                    (dst as *mut u64).write_unaligned(k)
+                                }
+                            }
+                        }
+                    }
+                    let whole = GroupRun {
+                        rows: unique_rows,
+                        keys: key_bytes.as_ptr() as u64,
+                        key_stride: key_size,
+                        states: 0,
+                        state_stride: 0,
+                    };
+                    // SAFETY: `whole` holds `unique_rows` valid keys of `pd.key_form`.
+                    let lookup = unsafe { KeyToGroup::build(whole, pd.key_form, &alloc).unwrap() };
+                    let mut counts = vec![0u64; unique_rows];
+                    let mut dedup_direct = DedupSet::new(pd, &alloc);
+                    let mut direct_sink =
+                        CountSink::Direct { lookup: &lookup, counts: &mut counts };
+                    dedup_run_simd(tier, pair_kind, run, &mut dedup_direct, &mut direct_sink)
+                        .unwrap();
+                    assert_eq!(dedup_direct.len(), unique_rows);
+                    assert!(counts.iter().all(|&c| c == 1));
+                }
+            }
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+
+        // 2. Mid-run OOM inside GrowDedup and GrowKeyCounts + reset() OOM hygiene (zero leaks).
+        let tier = Tier::detect();
+        {
+            let stride = PairKind::K64V64.stride();
+            let rows = 1_200usize;
+            let mut raw = vec![0u8; rows * stride];
+            for i in 0..rows {
+                let dst = raw.as_mut_ptr() as u64 + (i * stride) as u64;
+                // SAFETY: `dst` points to `stride` writable bytes inside `raw`.
+                unsafe { PairKind::K64V64.write(dst, i as u64, i as u64) };
+            }
+            let run = RowRun { start: raw.as_ptr(), rows };
+
+            // Tight limit allowing initial buckets (16 KiB + 4 KiB) but failing GrowKeyCounts
+            // (8 KiB) or GrowDedup (32 KiB) mid-run with zero leaks.
+            let mut saw_oom = false;
+            for limit in [8 << 10, 24 << 10, 40 << 10] {
+                let tas = TestAllocatorState::new().with_memory_tracker();
+                tas.set_tracker_limit(limit);
+                let alloc = tas.allocator();
+                {
+                    let mut dedup = DedupSet::new(pd64, &alloc);
+                    let mut map = KeyCountMap::new(&alloc);
+                    let mut sink = CountSink::Map(&mut map);
+                    let res = dedup_run_simd(tier, PairKind::K64V64, run, &mut dedup, &mut sink);
+                    if let Err(err) = res {
+                        assert!(err.is_out_of_memory(), "expected OOM, got {err:?}");
+                        saw_oom = true;
+                    }
+                }
+                assert_eq!(tas.rss_mem_used(), 0, "RSS leak at limit {limit}");
+            }
+            assert!(saw_oom, "expected at least one mid-run OOM failure");
+
+            // Verify reset() clears `len` to 0 even when resize hits OOM.
+            let tas = TestAllocatorState::new().with_memory_tracker();
+            tas.set_tracker_limit(32 << 10);
+            let alloc = tas.allocator();
+            {
+                let mut set64 = DedupSet64::new(i64::MIN as u64, &alloc);
+                set64.reset(16).unwrap();
+                assert!(set64.insert(1, 2, hash_pair_scalar(1, 2)));
+                assert_eq!(set64.len, 1);
+                assert!(set64.reset(100_000).unwrap_err().is_out_of_memory());
+                assert_eq!(set64.len, 0);
+
+                let mut set32 = DedupSetPacked64::new(i32::MIN as u32 as u64, &alloc);
+                set32.reset(16).unwrap();
+                assert!(set32.insert(1, 2, hash_pair_scalar(1, 2)));
+                assert_eq!(set32.len, 1);
+                assert!(set32.reset(100_000).unwrap_err().is_out_of_memory());
+                assert_eq!(set32.len, 0);
+
+                let mut kv = KeyCountMap::new(&alloc);
+                kv.reset(8).unwrap();
+                kv.increment_unchecked(42);
+                assert_eq!(kv.len, 1);
+                assert!(kv.reset(100_000).unwrap_err().is_out_of_memory());
+                assert_eq!(kv.len, 0);
+
+                // Verify overflow guard in grow() returns OOM cleanly.
+                assert!(set64.grow(tier, usize::MAX).unwrap_err().is_out_of_memory());
+                assert!(set32.grow(tier, usize::MAX).unwrap_err().is_out_of_memory());
+                assert!(kv.grow(tier, usize::MAX).unwrap_err().is_out_of_memory());
+            }
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+    }
+
+    #[test]
+    fn probe_resplit_and_sub_partition_step_distinct_task() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // 1. `probe_partition_unique` across multiple buffers/runs stopping at RESPLIT_PROBE_ROWS
+        //    on every supported SIMD tier for both Pair64 and Packed64.
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else {
+                continue;
+            };
+            for (pd, pair_kind) in [
+                (
+                    PartDistinctSpec {
+                        agg_index: 0,
+                        input_index: 1,
+                        condition_index: None,
+                        state_offset: 0,
+                        value_kind: DistinctValueKind::I64,
+                        key_form: KeyForm::Word64,
+                        pair_stride: 16,
+                    },
+                    PairKind::K64V64,
+                ),
+                (
+                    PartDistinctSpec {
+                        agg_index: 0,
+                        input_index: 1,
+                        condition_index: None,
+                        state_offset: 0,
+                        value_kind: DistinctValueKind::I32,
+                        key_form: KeyForm::Word32,
+                        pair_stride: 8,
+                    },
+                    PairKind::K32V32,
+                ),
+            ] {
+                let total = RESPLIT_PROBE_ROWS + 777;
+                let pairs: Vec<(u64, u64)> = (0..total)
+                    .map(|i| (((i % 13) as i32 - 6) as i64 as u64, (i as u32 + 1) as u64))
+                    .collect();
+                let mut buffers = write_pairs_into_buffers(pair_kind, &pairs, 1_111, &alloc);
+                let mut dedup = DedupSet::new(pd, &alloc);
+                let mut runs = AcVec::new_in(alloc.clone());
+                let unique =
+                    probe_partition_unique(tier, pair_kind, &mut buffers, &mut dedup, &mut runs)
+                        .unwrap();
+                assert_eq!(unique, RESPLIT_PROBE_ROWS);
+            }
+        }
+
+        // 2. `resplit_buffers_simd` (HashChunkTask) across all 4 PairKinds and non-CHUNK-aligned
+        //    row counts, verifying exact hash-bit placement and pair fidelity.
+        let tier = Tier::detect();
+        let sub = Partitioning { prior_bits: 8, bits: 4 };
+        for pair_kind in [
+            PairKind::K32V32,
+            PairKind::K32V64,
+            PairKind::K64V32,
+            PairKind::K64V64,
+        ] {
+            let n = CHUNK * 2 + 37;
+            let pairs: Vec<(u64, u64)> = (0..n)
+                .map(|i| {
+                    let k = match pair_kind {
+                        PairKind::K32V32 | PairKind::K32V64 => (i as i32 - 500) as i64 as u64,
+                        PairKind::K64V32 | PairKind::K64V64 => (i as i64 * 1_000_003 - 777) as u64,
+                    };
+                    let v = match pair_kind {
+                        PairKind::K32V32 | PairKind::K64V32 => (i as u32 + 10) as u64,
+                        PairKind::K32V64 | PairKind::K64V64 => {
+                            (i as i64 * 7_919 + 123_456_789_012) as u64
+                        }
+                    };
+                    (k, v)
+                })
+                .collect();
+            let mut buffers = write_pairs_into_buffers(pair_kind, &pairs, CHUNK + 19, &alloc);
+            let mut sub_spread = Spread::of_partitions(sub, &alloc).unwrap();
+            let mut runs = AcVec::new_in(alloc.clone());
+            resplit_buffers_simd(
+                tier,
+                pair_kind,
+                sub,
+                &mut buffers,
+                &mut sub_spread,
+                &mut runs,
+            )
+            .unwrap();
+            assert!(buffers.is_empty());
+
+            let stride = pair_kind.stride();
+            let mut seen = Vec::with_capacity(n);
+            let mut part_bufs = AcVec::new_in(alloc.clone());
+            for p in 0..sub.count() {
+                part_bufs.clear();
+                sub_spread.take(sub, p, stride, &mut part_bufs).unwrap();
+                while let Some(mut buf) = pop(&mut part_bufs) {
+                    runs.clear();
+                    buf.runs(stride, &mut runs).unwrap();
+                    for run in runs.iter() {
+                        for row in 0..run.rows {
+                            let addr = run.start as u64 + (row * stride) as u64;
+                            // SAFETY: `addr` lies inside `run`.
+                            let (k, v) = unsafe { pair_kind.read(addr) };
+                            assert_eq!(sub.of(hash_pair_scalar(k, v)), p);
+                            seen.push((k, v));
+                        }
+                    }
+                }
+            }
+            seen.sort_unstable();
+            let mut expected = pairs;
+            expected.sort_unstable();
+            assert_eq!(seen, expected);
+        }
+
+        // 3. `step_distinct_task` sub-partitioning path (`total_rows > RESPLIT_MIN_ROWS`) for
+        //    both Direct and Spread targets, stepping cooperatively through NotDone -> Done.
+        {
+            use crate::kernel::agg::create::Function;
+            use crate::kernel::expr::types::SqlType;
+            use crate::kernel::group::AggregateCall;
+
+            let calls = [AggregateCall {
+                function: Function::CountDistinct,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            }];
+            let spec = GroupSpec::new(&[(0, SqlType::INT)], &calls, &alloc).unwrap();
+            let pd = spec.part_distinct.unwrap();
+            let pair_kind = PairKind::of(pd);
+            let num_groups = 16usize;
+            let distinct_per_group = (RESPLIT_MIN_ROWS / num_groups) + 125;
+            let total_rows = num_groups * distinct_per_group;
+            let pairs: Vec<(u64, u64)> = (0..total_rows)
+                .map(|i| {
+                    (
+                        ((i % num_groups) as i32) as i64 as u64,
+                        (i / num_groups + 1) as u64,
+                    )
+                })
+                .collect();
+            let distinct_part = Partitioning { prior_bits: 0, bits: 8 };
+
+            // Direct target with cooperative resplit stepping.
+            let mut key_words: Vec<u32> = (0..num_groups as u32).collect();
+            let mut state_buf = vec![0u8; num_groups * spec.state_size];
+            // SAFETY: `spec.empty` spans `spec.state_size` initialized bytes.
+            let empty_bytes = unsafe {
+                std::slice::from_raw_parts(spec.empty.as_ptr() as *const u8, spec.state_size)
+            };
+            for g in 0..num_groups {
+                state_buf[g * spec.state_size..(g + 1) * spec.state_size]
+                    .copy_from_slice(empty_bytes);
+            }
+            let whole = GroupRun {
+                rows: num_groups,
+                keys: key_words.as_mut_ptr() as u64,
+                key_stride: size_of::<u32>(),
+                states: state_buf.as_mut_ptr() as u64,
+                state_stride: spec.state_size,
+            };
+            // SAFETY: `whole` owns `num_groups` valid keys and states.
+            let direct = unsafe { DirectDistinctMerge::new(whole, pd, 1, &alloc).unwrap() };
+            let mut target =
+                DistinctMergeTarget::Direct(Box::try_new_in(direct, alloc.clone()).unwrap());
+            let buffers = write_pairs_into_buffers(pair_kind, &pairs, total_rows / 2, &alloc);
+            let mut task = ActiveDistinctTask::new(buffers, &alloc);
+            let mut scratch = None;
+            let mut steps = 0usize;
+            loop {
+                steps += 1;
+                match step_distinct_task(
+                    &mut task,
+                    &spec,
+                    pd,
+                    distinct_part,
+                    &target,
+                    &mut scratch,
+                    0,
+                    tier,
+                    &alloc,
+                )
+                .unwrap()
+                {
+                    DistinctStepOutcome::NotDone => {
+                        assert!(
+                            task.sub.is_some(),
+                            "expected sub-partition resplit to engage"
+                        );
+                    }
+                    DistinctStepOutcome::Done => break,
+                }
+            }
+            assert!(steps >= 1);
+            if let DistinctMergeTarget::Direct(ref mut d) = target {
+                // SAFETY: all workers done, `whole` states valid.
+                unsafe { d.fold_into_whole(whole, pd).unwrap() };
+            }
+            for g in 0..num_groups {
+                let ptr = (whole.state(g) + pd.state_offset) as *const Set<i64>;
+                // SAFETY: `fold_into_whole` initialized each group's `Set<i64>`.
+                let set = unsafe { ptr.read_unaligned() };
+                assert!(set.is_counted());
+                assert_eq!(set.counted_value(), distinct_per_group);
+            }
+
+            // Spread target with cooperative resplit stepping.
+            let group_part = Partitioning { prior_bits: 0, bits: 4 };
+            let spread_merge = SpreadDistinctMerge::new(group_part, 1, &alloc).unwrap();
+            let mut spread_target =
+                DistinctMergeTarget::Spread(Box::try_new_in(spread_merge, alloc.clone()).unwrap());
+            let buffers2 = write_pairs_into_buffers(pair_kind, &pairs, total_rows / 2, &alloc);
+            let mut task2 = ActiveDistinctTask::new(buffers2, &alloc);
+            while let DistinctStepOutcome::NotDone = step_distinct_task(
+                &mut task2,
+                &spec,
+                pd,
+                distinct_part,
+                &spread_target,
+                &mut scratch,
+                0,
+                tier,
+                &alloc,
+            )
+            .unwrap()
+            {
+                assert!(
+                    task2.sub.is_some(),
+                    "expected sub-partition resplit to engage"
+                );
+            }
+            let mut drained = AcVec::new_in(alloc.clone());
+            if let DistinctMergeTarget::Spread(ref mut sm) = spread_target {
+                sm.drain_spreads(&mut drained).unwrap();
+            }
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained[0].rows(), num_groups);
+        }
+
         assert_eq!(tas.rss_mem_used(), 0);
     }
 

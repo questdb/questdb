@@ -110,11 +110,13 @@ impl GroupRun {
     };
 
     /// The address of the key of a group.
+    #[inline(always)]
     pub fn key(&self, group: usize) -> u64 {
         self.keys + (group * self.key_stride) as u64
     }
 
     /// The address of the states of a group.
+    #[inline(always)]
     pub fn state(&self, group: usize) -> u64 {
         self.states + (group * self.state_stride) as u64
     }
