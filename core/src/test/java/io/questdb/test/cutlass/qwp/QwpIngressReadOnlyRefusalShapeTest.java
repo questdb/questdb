@@ -26,18 +26,29 @@ package io.questdb.test.cutlass.qwp;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
+import io.questdb.cutlass.line.tcp.DefaultColumnTypes;
+import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.QwpIngressProcessorState;
+import io.questdb.cutlass.qwp.server.QwpTudCache;
+import io.questdb.mp.Job;
 import io.questdb.mp.SOCountDownLatch;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
@@ -45,6 +56,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Pins the read-only REFUSAL-SHAPE contract on the QWP ingress path. A
@@ -558,6 +572,558 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
                 fakeEngine.close();
             }
         });
+    }
+
+    @Test
+    public void testStagedBatchDroppedStagedSiblingAbortsWithoutPartialCommitOrSchemaMismatch() throws Exception {
+        // [Staged_ok, Staged_dropped] across prepare, acquire, wait, and stage drops:
+        // zero rows committed to Staged_ok, hasCommittedNonDedupInLastBatch()==false (no terminal
+        // SCHEMA_MISMATCH escalation), dropped TUD evicted, failedSchemaFeedback recorded.
+        for (DropPhase dropPhase : new DropPhase[]{DropPhase.PREPARE, DropPhase.ACQUIRE, DropPhase.WAIT, DropPhase.STAGE}) {
+            assertMemoryLeak(() -> {
+                final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+                final LineHttpProcessorConfiguration lineConfig =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+                final AtomicInteger stagedOkAccepts = new AtomicInteger();
+                final AtomicInteger stagedOkFinishes = new AtomicInteger();
+                final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                    @Override
+                    public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                        final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                        if ("staged_ok".equals(tableToken.getTableName())) {
+                            return new ScriptedStagedWriter(delegate, DropPhase.NONE, stagedOkAccepts, stagedOkFinishes, null);
+                        }
+                        if ("staged_dropped".equals(tableToken.getTableName())) {
+                            return new ScriptedStagedWriter(delegate, dropPhase, new AtomicInteger(), new AtomicInteger(), null);
+                        }
+                        return delegate;
+                    }
+                };
+                try {
+                    fakeEngine.execute("CREATE TABLE staged_ok (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    fakeEngine.execute("CREATE TABLE staged_dropped (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                    final LowerCaseCharSequenceObjHashMap<String> failedFeedback = new LowerCaseCharSequenceObjHashMap<>();
+                    try (QwpTudCache cache = new QwpTudCache(
+                            fakeEngine,
+                            true,
+                            true,
+                            new DefaultColumnTypes(lineConfig),
+                            PartitionBy.DAY
+                    )) {
+                        cache.setFailedSchemaFeedback(failedFeedback);
+                        appendOneRow(cache, "staged_ok", 10L);
+                        appendOneRow(cache, "staged_dropped", 20L);
+
+                        final CairoException ce = assertCommitAllThrowsDropped(cache, "staged_dropped", "phase=" + dropPhase);
+                        Assert.assertFalse("dropped-table refusal must be non-critical [phase=" + dropPhase + ']', ce.isCritical());
+                        Assert.assertEquals("staged_ok must not accept [phase=" + dropPhase + ']', 0, stagedOkAccepts.get());
+                        Assert.assertFalse(
+                                "zero tables committed so non-dedup latch must be false [phase=" + dropPhase + ']',
+                                cache.hasCommittedNonDedupInLastBatch()
+                        );
+                        Assert.assertEquals(
+                                "must remain retriable NOT_ACCEPTING_WRITES, not terminal SCHEMA_MISMATCH [phase=" + dropPhase + ']',
+                                QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES,
+                                QwpIngressProcessorState.resolveCommitErrorStatus(
+                                        QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES,
+                                        false,
+                                        cache.hasCommittedNonDedupInLastBatch()
+                                )
+                        );
+                        Assert.assertNull(
+                                "dropped TUD must be evicted [phase=" + dropPhase + ']',
+                                cache.getCachedTableUpdateDetails(new Utf8String("staged_dropped"))
+                        );
+                        Assert.assertEquals(
+                                "failedSchemaFeedback must record dropped table [phase=" + dropPhase + ']',
+                                "staged_dropped",
+                                failedFeedback.get("staged_dropped")
+                        );
+                        if (dropPhase != DropPhase.PREPARE) {
+                            Assert.assertEquals("staged_ok must run finishStagedCommit rollback [phase=" + dropPhase + ']', 1, stagedOkFinishes.get());
+                        }
+                    }
+
+                    // Also verify end-to-end through QwpIngressProcessorState (deferred frame 1 + closing frame 2):
+                    // must NOT escalate to terminal SCHEMA_MISMATCH.
+                    stagedOkAccepts.set(0);
+                    final QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, fakeEngine, lineConfig);
+                    try {
+                        state.of(1, AllowAllSecurityContext.INSTANCE);
+                        final byte[] deferredOk = oneRowMessage("staged_ok");
+                        deferredOk[5] |= QwpConstants.FLAG_DEFER_COMMIT;
+                        Assert.assertFalse(driveBatch(state, deferredOk));
+                        Assert.assertTrue("deferred frame must succeed [phase=" + dropPhase + ']', state.isOk());
+                        state.clearMessageState();
+
+                        Assert.assertFalse(driveBatch(state, oneRowMessage("staged_dropped")));
+                        Assert.assertFalse("batch must be refused [phase=" + dropPhase + ']', state.isOk());
+                        Assert.assertEquals(
+                                "QwpIngressProcessorState must answer retriable NOT_ACCEPTING_WRITES, not SCHEMA_MISMATCH [phase=" + dropPhase + ']',
+                                QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES,
+                                state.getStatus()
+                        );
+                        TestUtils.assertContains(state.getErrorText(), "dropped table discarded buffered rows, cannot acknowledge: staged_dropped");
+                        Assert.assertEquals("staged_ok must not accept via state [phase=" + dropPhase + ']', 0, stagedOkAccepts.get());
+                    } finally {
+                        state.onDisconnected();
+                        state.close();
+                    }
+
+                    drainWalApply(fakeEngine);
+                    assertRowCount(fakeEngine, "staged_ok", 0L);
+                    assertRowCount(fakeEngine, "staged_dropped", 0L);
+                } finally {
+                    fakeEngine.close();
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testStagedBatchDroppedWalSiblingAbortsBeforeAcceptingStaged() throws Exception {
+        // [Staged_ok, Wal_dropped]: test (a) dropped before commitAll, (b) dropped concurrently
+        // during stagePreparedCommit so commitNonStagedWritersUnderFence hits isTableDropped(),
+        // (c) [Wal_ok, Wal_dropped, Staged_ok] dropped before commitAll, and
+        // (d) pre-dropped TUD with buffered rows.
+        for (int scenario = 0; scenario < 4; scenario++) {
+            final int mode = scenario;
+            assertMemoryLeak(() -> {
+                final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+                final LineHttpProcessorConfiguration lineConfig =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+                final AtomicInteger stagedOkAccepts = new AtomicInteger();
+                final AtomicInteger stagedOkFinishes = new AtomicInteger();
+                final AtomicReference<CairoEngine> engineRef = new AtomicReference<>();
+                final Runnable onStageHook = mode == 1
+                        ? () -> {
+                            try {
+                                engineRef.get().execute("DROP TABLE wal_dropped");
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        }
+                        : null;
+                final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                    @Override
+                    public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                        final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                        if ("staged_ok".equals(tableToken.getTableName())) {
+                            return new ScriptedStagedWriter(delegate, DropPhase.NONE, stagedOkAccepts, stagedOkFinishes, onStageHook);
+                        }
+                        return delegate;
+                    }
+                };
+                engineRef.set(fakeEngine);
+                try {
+                    fakeEngine.execute("CREATE TABLE staged_ok (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    fakeEngine.execute("CREATE TABLE wal_dropped (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    if (mode == 2) {
+                        fakeEngine.execute("CREATE TABLE wal_ok (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    }
+
+                    final LowerCaseCharSequenceObjHashMap<String> failedFeedback = new LowerCaseCharSequenceObjHashMap<>();
+                    try (QwpTudCache cache = new QwpTudCache(
+                            fakeEngine,
+                            true,
+                            true,
+                            new DefaultColumnTypes(lineConfig),
+                            PartitionBy.DAY
+                    )) {
+                        cache.setFailedSchemaFeedback(failedFeedback);
+                        if (mode == 2) {
+                            appendOneRow(cache, "wal_ok", 1L);
+                        }
+                        appendOneRow(cache, "staged_ok", 2L);
+                        final WalTableUpdateDetails walDroppedTud = appendOneRow(cache, "wal_dropped", 3L);
+
+                        if (mode == 0 || mode == 2) {
+                            fakeEngine.execute("DROP TABLE wal_dropped");
+                        } else if (mode == 3) {
+                            walDroppedTud.setIsDropped();
+                        }
+
+                        final CairoException ce = assertCommitAllThrowsDropped(cache, "wal_dropped", "mode=" + mode);
+                        Assert.assertFalse("must be non-critical [mode=" + mode + ']', ce.isCritical());
+                        Assert.assertEquals("staged_ok must not accept [mode=" + mode + ']', 0, stagedOkAccepts.get());
+                        Assert.assertFalse(
+                                "non-dedup latch must stay false when 0 tables committed [mode=" + mode + ']',
+                                cache.hasCommittedNonDedupInLastBatch()
+                        );
+                        Assert.assertNull(
+                                "wal_dropped TUD must be evicted [mode=" + mode + ']',
+                                cache.getCachedTableUpdateDetails(new Utf8String("wal_dropped"))
+                        );
+                        Assert.assertEquals(
+                                "failedSchemaFeedback must record wal_dropped [mode=" + mode + ']',
+                                "wal_dropped",
+                                failedFeedback.get("wal_dropped")
+                        );
+                        if (mode == 1) {
+                            Assert.assertEquals("staged_ok must be rolled back via finishStagedCommit", 1, stagedOkFinishes.get());
+                        }
+                    }
+
+                    drainWalApply(fakeEngine);
+                    assertRowCount(fakeEngine, "staged_ok", 0L);
+                    if (mode == 2) {
+                        assertRowCount(fakeEngine, "wal_ok", 0L);
+                    }
+                } finally {
+                    fakeEngine.close();
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testStagedBatchWalSiblingNotCommittedWhenStagedTableDropped() throws Exception {
+        // [Wal_ok, Staged_dropped] across prepare (stagedBatch.size()==0 path), acquire, wait,
+        // and stage drops: zero rows committed to Wal_ok (no 2x duplication on retry), dropped TUD evicted.
+        for (DropPhase dropPhase : new DropPhase[]{DropPhase.PREPARE, DropPhase.ACQUIRE, DropPhase.WAIT, DropPhase.STAGE}) {
+            assertMemoryLeak(() -> {
+                final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+                final LineHttpProcessorConfiguration lineConfig =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+                final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                    @Override
+                    public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                        final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                        if ("staged_dropped".equals(tableToken.getTableName())) {
+                            return new ScriptedStagedWriter(delegate, dropPhase, new AtomicInteger(), new AtomicInteger(), null);
+                        }
+                        return delegate;
+                    }
+                };
+                try {
+                    fakeEngine.execute("CREATE TABLE wal_ok (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    fakeEngine.execute("CREATE TABLE staged_dropped (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                    final LowerCaseCharSequenceObjHashMap<String> failedFeedback = new LowerCaseCharSequenceObjHashMap<>();
+                    try (QwpTudCache cache = new QwpTudCache(
+                            fakeEngine,
+                            true,
+                            true,
+                            new DefaultColumnTypes(lineConfig),
+                            PartitionBy.DAY
+                    )) {
+                        cache.setFailedSchemaFeedback(failedFeedback);
+                        appendOneRow(cache, "wal_ok", 100L);
+                        appendOneRow(cache, "staged_dropped", 200L);
+
+                        final CairoException ce = assertCommitAllThrowsDropped(cache, "staged_dropped", "phase=" + dropPhase);
+                        Assert.assertFalse("must be non-critical [phase=" + dropPhase + ']', ce.isCritical());
+                        Assert.assertFalse(
+                                "non-dedup latch must be false [phase=" + dropPhase + ']',
+                                cache.hasCommittedNonDedupInLastBatch()
+                        );
+                        Assert.assertNull(
+                                "staged_dropped TUD must be evicted [phase=" + dropPhase + ']',
+                                cache.getCachedTableUpdateDetails(new Utf8String("staged_dropped"))
+                        );
+                        Assert.assertEquals(
+                                "failedSchemaFeedback must record staged_dropped [phase=" + dropPhase + ']',
+                                "staged_dropped",
+                                failedFeedback.get("staged_dropped")
+                        );
+                    }
+
+                    drainWalApply(fakeEngine);
+                    assertRowCount(fakeEngine, "wal_ok", 0L);
+                    assertRowCount(fakeEngine, "staged_dropped", 0L);
+                } finally {
+                    fakeEngine.close();
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testStagedBatchZeroBufferedRowDroppedTableDoesNotFailHealthySiblings() throws Exception {
+        // Zero-buffered-row dropped tables (isFirstRow()==true, e.g. after an earlier commit or
+        // max-uncommitted-rows threshold commit) must preserve commitAllSinglePass semantics:
+        // healthy staged + WAL siblings still commit cleanly, pre-dropped zero-row entries are
+        // evicted without recording failedSchemaFeedback or failing the commit.
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+            final AtomicBoolean dropZeroStaged = new AtomicBoolean(false);
+            final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                @Override
+                public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                    final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                    if ("staged_ok".equals(tableToken.getTableName())) {
+                        return new ScriptedStagedWriter(delegate, DropPhase.NONE, new AtomicInteger(), new AtomicInteger(), null);
+                    }
+                    if ("zero_dropped_staged".equals(tableToken.getTableName())) {
+                        return new ScriptedStagedWriter(delegate, DropPhase.NONE, new AtomicInteger(), new AtomicInteger(), null) {
+                            @Override
+                            public TableToken prepareForStagedCommit() {
+                                if (dropZeroStaged.get()) {
+                                    throw CairoException.tableDropped(delegate.getTableToken());
+                                }
+                                return super.prepareForStagedCommit();
+                            }
+                        };
+                    }
+                    return delegate;
+                }
+            };
+            try {
+                fakeEngine.execute("CREATE TABLE staged_ok (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE wal_ok (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE zero_dropped_wal (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE zero_dropped_staged (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE zero_pre_dropped (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                final LowerCaseCharSequenceObjHashMap<String> failedFeedback = new LowerCaseCharSequenceObjHashMap<>();
+                try (QwpTudCache cache = new QwpTudCache(
+                        fakeEngine,
+                        true,
+                        true,
+                        new DefaultColumnTypes(lineConfig),
+                        PartitionBy.DAY
+                )) {
+                    cache.setFailedSchemaFeedback(failedFeedback);
+
+                    // Flush initial rows so the three zero-row tables remain cached with isFirstRow()==true.
+                    appendOneRow(cache, "zero_dropped_wal", 1L);
+                    appendOneRow(cache, "zero_dropped_staged", 2L);
+                    final WalTableUpdateDetails preDroppedTud = appendOneRow(cache, "zero_pre_dropped", 3L);
+                    try {
+                        cache.commitAll();
+                    } catch (Throwable th) {
+                        throw new AssertionError("initial commit must succeed", th);
+                    }
+                    Assert.assertTrue(cache.getCachedTableUpdateDetails(new Utf8String("zero_dropped_wal")).isFirstRow());
+                    Assert.assertTrue(cache.getCachedTableUpdateDetails(new Utf8String("zero_dropped_staged")).isFirstRow());
+                    Assert.assertTrue(preDroppedTud.isFirstRow());
+
+                    // Drop those tables while they have 0 buffered rows.
+                    fakeEngine.execute("DROP TABLE zero_dropped_wal");
+                    dropZeroStaged.set(true);
+                    preDroppedTud.setIsDropped();
+
+                    // Buffer rows only for healthy staged_ok and wal_ok, then commitAll().
+                    appendOneRow(cache, "staged_ok", 10L);
+                    appendOneRow(cache, "wal_ok", 20L);
+                    try {
+                        cache.commitAll();
+                    } catch (Throwable th) {
+                        throw new AssertionError("zero-buffered-row dropped tables must not fail healthy commit", th);
+                    }
+
+                    Assert.assertEquals("zero-buffered-row dropped tables must not record failedSchemaFeedback", 0, failedFeedback.size());
+                    Assert.assertNull(
+                            "pre-dropped zero-row entry must be evicted cleanly",
+                            cache.getCachedTableUpdateDetails(new Utf8String("zero_pre_dropped"))
+                    );
+                }
+
+                drainWalApply(fakeEngine);
+                assertRowCount(fakeEngine, "staged_ok", 1L);
+                assertRowCount(fakeEngine, "wal_ok", 1L);
+            } finally {
+                fakeEngine.close();
+            }
+        });
+    }
+
+    @Test
+    public void testStagedBatchPostAcceptDropStopsRemainingSiblingsAndLatchesNonDedup() throws Exception {
+        // If staged_0 (lower tableId) genuinely accepts in acceptAll and staged_1 throws tableDropped
+        // in acceptAll (before crossing acceptance), staged_2 must NOT accept, staged_1 must be evicted,
+        // and hasCommittedNonDedupInLastBatch() must truthfully return true because staged_0 committed.
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+            final AtomicInteger staged0Accepts = new AtomicInteger();
+            final AtomicInteger staged2Accepts = new AtomicInteger();
+            final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                @Override
+                public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                    final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                    return switch (tableToken.getTableName()) {
+                        case "staged_0" -> new ScriptedStagedWriter(delegate, DropPhase.NONE, staged0Accepts, new AtomicInteger(), null);
+                        case "staged_1" -> new ScriptedStagedWriter(delegate, DropPhase.ACCEPT, new AtomicInteger(), new AtomicInteger(), null);
+                        case "staged_2" -> new ScriptedStagedWriter(delegate, DropPhase.NONE, staged2Accepts, new AtomicInteger(), null);
+                        default -> delegate;
+                    };
+                }
+            };
+            try {
+                fakeEngine.execute("CREATE TABLE staged_0 (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE staged_1 (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE staged_2 (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                final LowerCaseCharSequenceObjHashMap<String> failedFeedback = new LowerCaseCharSequenceObjHashMap<>();
+                try (QwpTudCache cache = new QwpTudCache(
+                        fakeEngine,
+                        true,
+                        true,
+                        new DefaultColumnTypes(lineConfig),
+                        PartitionBy.DAY
+                )) {
+                    cache.setFailedSchemaFeedback(failedFeedback);
+                    appendOneRow(cache, "staged_0", 1L);
+                    appendOneRow(cache, "staged_1", 2L);
+                    appendOneRow(cache, "staged_2", 3L);
+
+                    final CairoException ce = assertCommitAllThrowsDropped(cache, "staged_1", "post-accept");
+                    Assert.assertFalse(ce.isCritical());
+                    Assert.assertEquals("staged_0 accepted before staged_1 failed", 1, staged0Accepts.get());
+                    Assert.assertEquals("staged_2 must NOT accept after staged_1 dropped", 0, staged2Accepts.get());
+                    Assert.assertTrue(
+                            "hasCommittedNonDedupInLastBatch must be true because staged_0 genuinely accepted",
+                            cache.hasCommittedNonDedupInLastBatch()
+                    );
+                    Assert.assertNull(
+                            "staged_1 must be evicted",
+                            cache.getCachedTableUpdateDetails(new Utf8String("staged_1"))
+                    );
+                    Assert.assertEquals("staged_1", failedFeedback.get("staged_1"));
+                }
+
+                drainWalApply(fakeEngine);
+                assertRowCount(fakeEngine, "staged_0", 1L);
+                assertRowCount(fakeEngine, "staged_1", 0L);
+                assertRowCount(fakeEngine, "staged_2", 0L);
+            } finally {
+                fakeEngine.close();
+            }
+        });
+    }
+
+    private enum DropPhase {
+        NONE,
+        PREPARE,
+        ACQUIRE,
+        WAIT,
+        STAGE,
+        ACCEPT
+    }
+
+    private static class ScriptedStagedWriter extends StagedDelegateWriter {
+        private final AtomicInteger accepts;
+        private final TableWriterAPI delegate;
+        private final DropPhase dropPhase;
+        private final AtomicInteger finishes;
+        private final Runnable onStageHook;
+        private boolean busyOnce;
+
+        private ScriptedStagedWriter(
+                TableWriterAPI delegate,
+                DropPhase dropPhase,
+                AtomicInteger accepts,
+                AtomicInteger finishes,
+                Runnable onStageHook
+        ) {
+            super(delegate, new AtomicBoolean(), new AtomicReference<>());
+            this.delegate = delegate;
+            this.dropPhase = dropPhase;
+            this.accepts = accepts;
+            this.finishes = finishes;
+            this.onStageHook = onStageHook;
+            this.busyOnce = dropPhase == DropPhase.WAIT;
+        }
+
+        @Override
+        public void acceptAndPublishStagedCommit() {
+            if (dropPhase == DropPhase.ACCEPT) {
+                throw CairoException.tableDropped(delegate.getTableToken());
+            }
+            accepts.incrementAndGet();
+            delegate.commit();
+        }
+
+        @Override
+        public void awaitStagedPublicationRetry(long deadlineNanos) {
+            if (dropPhase == DropPhase.WAIT) {
+                throw CairoException.tableDropped(delegate.getTableToken());
+            }
+        }
+
+        @Override
+        public void finishStagedCommit(Throwable failure) {
+            finishes.incrementAndGet();
+            if (failure != null) {
+                delegate.rollback();
+            }
+        }
+
+        @Override
+        public TableToken prepareForStagedCommit() {
+            if (dropPhase == DropPhase.PREPARE) {
+                throw CairoException.tableDropped(delegate.getTableToken());
+            }
+            return delegate.getTableToken();
+        }
+
+        @Override
+        public void stagePreparedCommit() {
+            if (onStageHook != null) {
+                onStageHook.run();
+            }
+            if (dropPhase == DropPhase.STAGE) {
+                throw CairoException.tableDropped(delegate.getTableToken());
+            }
+        }
+
+        @Override
+        public boolean tryAcquireStagedPublication() {
+            if (dropPhase == DropPhase.ACQUIRE) {
+                throw CairoException.tableDropped(delegate.getTableToken());
+            }
+            if (busyOnce) {
+                busyOnce = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    private static WalTableUpdateDetails appendOneRow(QwpTudCache cache, String tableName, long value) {
+        final WalTableUpdateDetails tud = cache.getTableUpdateDetails(
+                AllowAllSecurityContext.INSTANCE,
+                new Utf8String(tableName),
+                null,
+                null,
+                16
+        );
+        final TableWriter.Row row = tud.getWriter().newRow(1_000_000L);
+        row.putLong(0, value);
+        row.append();
+        return tud;
+    }
+
+    private static CairoException assertCommitAllThrowsDropped(QwpTudCache cache, String droppedTableName, String label) {
+        try {
+            cache.commitAll();
+            Assert.fail("expected dropped-table exception for " + droppedTableName + " [" + label + ']');
+            return null;
+        } catch (CairoException ce) {
+            TestUtils.assertContains(ce.getFlyweightMessage(), "dropped table discarded buffered rows, cannot acknowledge: " + droppedTableName);
+            return ce;
+        } catch (Throwable th) {
+            throw new AssertionError("unexpected throwable [" + label + ']', th);
+        }
+    }
+
+    private static void assertRowCount(CairoEngine engine, String tableName, long expected) {
+        try (TableReader reader = engine.getReader(tableName)) {
+            Assert.assertEquals("unexpected row count for " + tableName, expected, reader.size());
+        }
+    }
+
+    private static void drainWalApply(CairoEngine engine) {
+        try (ApplyWal2TableJob job = new ApplyWal2TableJob(engine, 0)) {
+            while (job.run(Job.RUNNING_STATUS)) {
+                // drain WAL apply
+            }
+        }
     }
 
     private static class StagedDelegateWriter implements io.questdb.cairo.TableWriterAPI, io.questdb.cairo.StagedTableWriter {

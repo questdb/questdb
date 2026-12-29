@@ -168,6 +168,12 @@ public final class StagedTableWriterBatch<T> {
         return count;
     }
 
+    private static <T> void recordDropped(@Nullable ObjList<T> droppedSink, T tag) {
+        if (droppedSink != null) {
+            droppedSink.add(tag);
+        }
+    }
+
     /**
      * Accepts all staged writers inside {@code roleSwitchReadLock}. Dropped tables are marked
      * {@link EntryState#DROPPED} rather than evicted inline so {@code finishStagedCommit} still
@@ -181,14 +187,14 @@ public final class StagedTableWriterBatch<T> {
                 entry.state = EntryState.ACCEPTED;
                 acceptedAny = true;
             } catch (CairoException ex) {
-                if (!entry.writer.hasAcceptedStagedCommit() && ignoreDropped && ex.isTableDropped()) {
-                    entry.state = EntryState.DROPPED;
-                    if (droppedSink != null) {
-                        droppedSink.add(entry.tag);
+                if (!entry.writer.hasAcceptedStagedCommit() && ex.isTableDropped()) {
+                    recordDropped(droppedSink, entry.tag);
+                    if (ignoreDropped) {
+                        entry.state = EntryState.DROPPED;
+                        continue;
                     }
-                } else {
-                    throw ex;
                 }
+                throw ex;
             } finally {
                 if (entry.state == EntryState.PENDING && entry.writer.hasAcceptedStagedCommit()) {
                     acceptedAny = true;
@@ -218,13 +224,16 @@ public final class StagedTableWriterBatch<T> {
                 try {
                     acquired = dw.tryAcquireStagedPublication();
                 } catch (CairoException ex) {
-                    if (ignoreDropped && ex.isTableDropped()) {
-                        for (int j = acquiredCount - 1; j >= 0; j--) {
-                            entries.getQuick(j).writer.releaseAcquiredStagedPublication();
+                    if (ex.isTableDropped()) {
+                        if (ignoreDropped) {
+                            for (int j = acquiredCount - 1; j >= 0; j--) {
+                                entries.getQuick(j).writer.releaseAcquiredStagedPublication();
+                            }
+                            evictDroppedAt(i, ex, droppedSink);
+                            droppedOne = true;
+                            break;
                         }
-                        evictDroppedAt(i, ex, droppedSink);
-                        droppedOne = true;
-                        break;
+                        recordDropped(droppedSink, entries.getQuick(i).tag);
                     }
                     throw ex;
                 }
@@ -247,11 +256,14 @@ public final class StagedTableWriterBatch<T> {
             try {
                 blocker.awaitStagedPublicationRetry(deadline);
             } catch (CairoException ex) {
-                if (ignoreDropped && ex.isTableDropped()) {
+                if (ex.isTableDropped()) {
                     final int idx = indexOfWriter(blocker);
                     if (idx >= 0) {
-                        evictDroppedAt(idx, ex, droppedSink);
-                        continue;
+                        if (ignoreDropped) {
+                            evictDroppedAt(idx, ex, droppedSink);
+                            continue;
+                        }
+                        recordDropped(droppedSink, entries.getQuick(idx).tag);
                     }
                 }
                 throw ex;
@@ -292,9 +304,12 @@ public final class StagedTableWriterBatch<T> {
                 entries.getQuick(i).writer.stagePreparedCommit();
                 i++;
             } catch (CairoException ex) {
-                if (ignoreDropped && ex.isTableDropped()) {
-                    evictDroppedAt(i, ex, droppedSink);
-                    continue;
+                if (ex.isTableDropped()) {
+                    if (ignoreDropped) {
+                        evictDroppedAt(i, ex, droppedSink);
+                        continue;
+                    }
+                    recordDropped(droppedSink, entries.getQuick(i).tag);
                 }
                 throw ex;
             }
@@ -311,9 +326,7 @@ public final class StagedTableWriterBatch<T> {
         }
         count--;
         entries.setQuick(count, evicted);
-        if (droppedSink != null) {
-            droppedSink.add(tag);
-        }
+        recordDropped(droppedSink, tag);
         dw.finishStagedCommit(cause);
     }
 
