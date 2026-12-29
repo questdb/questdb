@@ -1138,8 +1138,9 @@ impl DedupSet64 {
     }
 
     /// Doubles capacity and rehashes existing entries using SIMD batch hashing.
-    #[inline(always)]
-    fn grow<S: IsaSimd>(&mut self, simd: S, added: usize) -> KernelResult<()> {
+    /// Allocates the new bucket array outside `#[target_feature]` so AVX2/AVX-512
+    /// functions never call baseline-SSE `AcVec::resize` helpers.
+    fn grow(&mut self, tier: Tier, added: usize) -> KernelResult<()> {
         #[inline(always)]
         fn flush_rehash_64(
             k_batch: &[u64; AHEAD],
@@ -1148,7 +1149,7 @@ impl DedupSet64 {
             n: &mut usize,
             free_val: u64,
             mask: usize,
-            next: &mut AcVec<Bucket64>,
+            next: &mut [Bucket64],
         ) {
             let count = *n;
             if count == 0 {
@@ -1176,31 +1177,32 @@ impl DedupSet64 {
             *n = 0;
         }
 
-        struct GrowTask<'a> {
-            set: &'a mut DedupSet64,
-            added: usize,
+        let mut cap = (self.buckets.len() * 2).max(INITIAL_BUCKETS);
+        while self.len + added >= cap * 3 {
+            cap *= 2;
         }
-        impl SimdTask for GrowTask<'_> {
-            type Output = KernelResult<()>;
+        let empty = Bucket64 { vals: [self.free_val; 4], keys: [0; 4] };
+        let mut next = AcVec::new_in(self.buckets.allocator().clone());
+        next.resize(cap, empty)?;
+
+        struct Rehash64Task<'a> {
+            old: &'a [Bucket64],
+            next: &'a mut [Bucket64],
+            free_val: u64,
+        }
+        impl SimdTask for Rehash64Task<'_> {
+            type Output = ();
 
             #[inline(always)]
-            fn run<I: IsaSimd>(self, _simd: I) -> KernelResult<()> {
-                let set = self.set;
-                let mut cap = (set.buckets.len() * 2).max(INITIAL_BUCKETS);
-                while set.len + self.added >= cap * 3 {
-                    cap *= 2;
-                }
-                let empty = Bucket64 { vals: [set.free_val; 4], keys: [0; 4] };
-                let mut next = AcVec::new_in(set.buckets.allocator().clone());
-                next.resize(cap, empty)?;
-                let mask = cap - 1;
-                let free_val = set.free_val;
+            fn run<I: IsaSimd>(self, _simd: I) {
+                let mask = self.next.len() - 1;
+                let free_val = self.free_val;
                 let mut k_batch = [0u64; AHEAD];
                 let mut v_batch = [0u64; AHEAD];
                 let mut h_batch = [0u64; AHEAD];
                 let mut n = 0usize;
 
-                for bucket in set.buckets.iter() {
+                for bucket in self.old.iter() {
                     for s in 0..4 {
                         let v = bucket.vals[s];
                         if v != free_val {
@@ -1215,7 +1217,7 @@ impl DedupSet64 {
                                     &mut n,
                                     free_val,
                                     mask,
-                                    &mut next,
+                                    self.next,
                                 );
                             }
                         }
@@ -1228,13 +1230,20 @@ impl DedupSet64 {
                     &mut n,
                     free_val,
                     mask,
-                    &mut next,
+                    self.next,
                 );
-                set.buckets = next;
-                Ok(())
             }
         }
-        simd.call(GrowTask { set: self, added })
+        dispatch(
+            tier,
+            Rehash64Task {
+                old: &self.buckets[..],
+                next: &mut next[..],
+                free_val: self.free_val,
+            },
+        );
+        self.buckets = next;
+        Ok(())
     }
 }
 
@@ -1310,8 +1319,7 @@ impl DedupSetPacked64 {
         }
     }
 
-    #[inline(always)]
-    fn grow<S: IsaSimd>(&mut self, simd: S, added: usize) -> KernelResult<()> {
+    fn grow(&mut self, tier: Tier, added: usize) -> KernelResult<()> {
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
         fn flush_rehash_packed64(
@@ -1322,7 +1330,7 @@ impl DedupSetPacked64 {
             n: &mut usize,
             free_entry: u64,
             mask: usize,
-            next: &mut AcVec<BucketPacked64>,
+            next: &mut [BucketPacked64],
         ) {
             let count = *n;
             if count == 0 {
@@ -1349,32 +1357,33 @@ impl DedupSetPacked64 {
             *n = 0;
         }
 
-        struct GrowTask<'a> {
-            set: &'a mut DedupSetPacked64,
-            added: usize,
+        let mut cap = (self.buckets.len() * 2).max(INITIAL_BUCKETS / 2);
+        while self.len + added >= cap * 6 {
+            cap *= 2;
         }
-        impl SimdTask for GrowTask<'_> {
-            type Output = KernelResult<()>;
+        let empty = BucketPacked64 { entries: [self.free_entry; 8] };
+        let mut next = AcVec::new_in(self.buckets.allocator().clone());
+        next.resize(cap, empty)?;
+
+        struct RehashPacked64Task<'a> {
+            old: &'a [BucketPacked64],
+            next: &'a mut [BucketPacked64],
+            free_entry: u64,
+        }
+        impl SimdTask for RehashPacked64Task<'_> {
+            type Output = ();
 
             #[inline(always)]
-            fn run<I: IsaSimd>(self, _simd: I) -> KernelResult<()> {
-                let set = self.set;
-                let mut cap = (set.buckets.len() * 2).max(INITIAL_BUCKETS / 2);
-                while set.len + self.added >= cap * 6 {
-                    cap *= 2;
-                }
-                let empty = BucketPacked64 { entries: [set.free_entry; 8] };
-                let mut next = AcVec::new_in(set.buckets.allocator().clone());
-                next.resize(cap, empty)?;
-                let mask = cap - 1;
-                let free_entry = set.free_entry;
+            fn run<I: IsaSimd>(self, _simd: I) {
+                let mask = self.next.len() - 1;
+                let free_entry = self.free_entry;
                 let mut k_batch = [0u64; AHEAD];
                 let mut v_batch = [0u64; AHEAD];
                 let mut p_batch = [0u64; AHEAD];
                 let mut h_batch = [0u64; AHEAD];
                 let mut n = 0usize;
 
-                for bucket in set.buckets.iter() {
+                for bucket in self.old.iter() {
                     for &packed in bucket.entries.iter() {
                         if packed != free_entry {
                             k_batch[n] = (packed as u32 as i32 as i64) as u64;
@@ -1390,7 +1399,7 @@ impl DedupSetPacked64 {
                                     &mut n,
                                     free_entry,
                                     mask,
-                                    &mut next,
+                                    self.next,
                                 );
                             }
                         }
@@ -1404,13 +1413,20 @@ impl DedupSetPacked64 {
                     &mut n,
                     free_entry,
                     mask,
-                    &mut next,
+                    self.next,
                 );
-                set.buckets = next;
-                Ok(())
             }
         }
-        simd.call(GrowTask { set: self, added })
+        dispatch(
+            tier,
+            RehashPacked64Task {
+                old: &self.buckets[..],
+                next: &mut next[..],
+                free_entry: self.free_entry,
+            },
+        );
+        self.buckets = next;
+        Ok(())
     }
 }
 
@@ -1439,6 +1455,21 @@ impl DedupSet {
     }
 
     #[inline(always)]
+    fn is_full(&self, added: usize) -> bool {
+        match self {
+            Self::Packed64(s) => s.is_full(added),
+            Self::Pair64(s) => s.is_full(added),
+        }
+    }
+
+    fn grow(&mut self, tier: Tier, added: usize) -> KernelResult<()> {
+        match self {
+            Self::Packed64(s) => s.grow(tier, added),
+            Self::Pair64(s) => s.grow(tier, added),
+        }
+    }
+
+    #[inline(always)]
     fn len(&self) -> usize {
         match self {
             Self::Packed64(s) => s.len,
@@ -1446,24 +1477,23 @@ impl DedupSet {
         }
     }
 
-    /// Probes and inserts `count` (`<= AHEAD`) pre-hashed pairs, collecting keys of newly
-    /// inserted pairs into `new_keys` and returning how many were new.
+    /// Probes and inserts `count` (`<= AHEAD`) pre-hashed pairs without resizing, collecting keys
+    /// of newly inserted pairs into `new_keys` and returning how many were new.
+    ///
+    /// Caller must ensure `!self.is_full(count)` before calling.
     #[inline(always)]
-    fn insert_batch<S: IsaSimd>(
+    fn insert_batch_unchecked(
         &mut self,
-        simd: S,
         keys: &[u64; AHEAD],
         vals: &[u64; AHEAD],
         hashes: &[u64; AHEAD],
         count: usize,
         new_keys: &mut [u64; AHEAD],
-    ) -> KernelResult<usize> {
+    ) -> usize {
+        debug_assert!(!self.is_full(count));
         let mut added = 0usize;
         match self {
             Self::Packed64(set) => {
-                if set.is_full(count) {
-                    set.grow(simd, count)?;
-                }
                 for &h in &hashes[..count] {
                     prefetch_read(set.bucket_ptr(h));
                 }
@@ -1475,9 +1505,6 @@ impl DedupSet {
                 }
             }
             Self::Pair64(set) => {
-                if set.is_full(count) {
-                    set.grow(simd, count)?;
-                }
                 for &h in &hashes[..count] {
                     prefetch_read(set.bucket_ptr(h));
                 }
@@ -1489,7 +1516,7 @@ impl DedupSet {
                 }
             }
         }
-        Ok(added)
+        added
     }
 }
 
@@ -1667,10 +1694,15 @@ impl KeyCountMap {
     }
 
     #[inline(always)]
-    fn increment<S: IsaSimd>(&mut self, simd: S, key: u64) -> KernelResult<()> {
-        if self.len + 1 >= self.buckets.len() * 3 {
-            self.grow(simd)?;
-        }
+    fn is_full(&self, added: usize) -> bool {
+        self.len + added >= self.buckets.len() * 3
+    }
+
+    /// Increments the count for `key` without resizing.
+    /// Caller must ensure `!self.is_full(1)` before calling.
+    #[inline(always)]
+    fn increment_unchecked(&mut self, key: u64) {
+        debug_assert!(!self.is_full(1));
         let mask = self.buckets.len() - 1;
         let wanted = Simd::<u64, 4>::splat(key);
         let zero = Simd::<u64, 4>::splat(0);
@@ -1683,42 +1715,49 @@ impl KeyCountMap {
             let hit = Simd::from_array(b.keys).simd_eq(wanted) & occupied;
             if let Some(slot) = hit.first_set() {
                 b.values[slot] += 1;
-                return Ok(());
+                return;
             }
             if let Some(slot) = (!occupied).first_set() {
                 b.keys[slot] = key;
                 b.values[slot] = 1;
                 self.len += 1;
-                return Ok(());
+                return;
             }
             idx = (idx + 1) & mask;
         }
     }
 
-    #[inline(always)]
-    fn grow<S: IsaSimd>(&mut self, simd: S) -> KernelResult<()> {
-        struct GrowKVTask<'a>(&'a mut KeyCountMap);
-        impl SimdTask for GrowKVTask<'_> {
-            type Output = KernelResult<()>;
+    /// Doubles capacity and rehashes existing entries outside `#[target_feature]` so AVX2/AVX-512
+    /// functions never call baseline-SSE `AcVec::resize` helpers.
+    fn grow(&mut self, tier: Tier, added: usize) -> KernelResult<()> {
+        let mut cap = (self.buckets.len() * 2).max(64);
+        while self.len + added >= cap * 3 {
+            cap *= 2;
+        }
+        let empty = BucketKV64 { keys: [0; 4], values: [0; 4] };
+        let mut next = AcVec::new_in(self.buckets.allocator().clone());
+        next.resize(cap, empty)?;
+
+        struct RehashKVTask<'a> {
+            old: &'a [BucketKV64],
+            next: &'a mut [BucketKV64],
+        }
+        impl SimdTask for RehashKVTask<'_> {
+            type Output = ();
 
             #[inline(always)]
-            fn run<I: IsaSimd>(self, _simd: I) -> KernelResult<()> {
-                let map = self.0;
-                let cap = (map.buckets.len() * 2).max(64);
-                let mask = cap - 1;
-                let empty = BucketKV64 { keys: [0; 4], values: [0; 4] };
-                let mut next = AcVec::new_in(map.buckets.allocator().clone());
-                next.resize(cap, empty)?;
+            fn run<I: IsaSimd>(self, _simd: I) {
+                let mask = self.next.len() - 1;
                 let zero = Simd::<u64, 4>::splat(0);
-                for b in map.buckets.iter() {
+                for b in self.old.iter() {
                     for s in 0..4 {
                         let v = b.values[s];
                         if v != 0 {
                             let k = b.keys[s];
                             let mut idx = hash_word(k) as usize & mask;
                             loop {
-                                // SAFETY: `idx <= mask < next.len()`.
-                                let dst = unsafe { next.get_unchecked_mut(idx) };
+                                // SAFETY: `idx <= mask < self.next.len()`.
+                                let dst = unsafe { self.next.get_unchecked_mut(idx) };
                                 if let Some(slot) =
                                     Simd::from_array(dst.values).simd_eq(zero).first_set()
                                 {
@@ -1731,11 +1770,14 @@ impl KeyCountMap {
                         }
                     }
                 }
-                map.buckets = next;
-                Ok(())
             }
         }
-        simd.call(GrowKVTask(self))
+        dispatch(
+            tier,
+            RehashKVTask { old: &self.buckets[..], next: &mut next[..] },
+        );
+        self.buckets = next;
+        Ok(())
     }
 
     /// Emits every `(key, count)` pair as a synthetic `(key, spec.empty + Set::of_counted(count))`
@@ -1923,7 +1965,15 @@ enum CountSink<'a> {
 
 impl CountSink<'_> {
     #[inline(always)]
-    fn add_keys<S: IsaSimd>(&mut self, simd: S, keys: &[u64]) -> KernelResult<()> {
+    fn needs_grow(&self, max_added: usize) -> bool {
+        match self {
+            Self::Direct { .. } => false,
+            Self::Map(map) => map.is_full(max_added),
+        }
+    }
+
+    #[inline(always)]
+    fn add_keys_unchecked(&mut self, keys: &[u64]) {
         match self {
             Self::Direct { lookup, counts } => {
                 for &k in keys {
@@ -1932,69 +1982,163 @@ impl CountSink<'_> {
                         unsafe { *counts.get_unchecked_mut(gid) += 1 };
                     }
                 }
-                Ok(())
             }
             Self::Map(map) => {
                 for &k in keys {
-                    map.increment(simd, k)?;
+                    map.increment_unchecked(k);
                 }
-                Ok(())
             }
         }
     }
 }
 
-/// Deduplicates all `(key, val)` pairs in `runs` of `buffer` using 8-wide SIMD hashing,
-/// 32-ahead bucket prefetching, and SIMD bucket probing.
-#[inline(always)]
-fn dedup_run_simd<S: IsaSimd>(
-    simd: S,
+enum DedupRunProgress {
+    Done,
+    GrowDedup { next_offset: usize, needed: usize },
+    GrowKeyCounts { next_offset: usize, needed: usize },
+}
+
+/// Deduplicates all `(key, val)` pairs in `run` using 8-wide SIMD hashing, 32-ahead bucket
+/// prefetching, and SIMD bucket probing. Resizing happens outside `#[target_feature]` so the
+/// AVX2/AVX-512 loop stays allocation-free and never calls baseline-SSE `AcVec::resize` helpers.
+fn dedup_run_simd(
+    tier: Tier,
     pair_kind: PairKind,
     run: RowRun,
     dedup: &mut DedupSet,
     sink: &mut CountSink<'_>,
 ) -> KernelResult<()> {
-    let stride = pair_kind.stride();
-    let mut keys = [0u64; AHEAD];
-    let mut vals = [0u64; AHEAD];
-    let mut hashes = [0u64; AHEAD];
-    let mut new_keys = [0u64; AHEAD];
-    let mut offset = 0usize;
-    while offset < run.rows {
-        let count = AHEAD.min(run.rows - offset);
-        let base = run.start as u64 + (offset * stride) as u64;
-        for i in 0..count {
-            // SAFETY: `base + i * stride` lies inside `run`.
-            let (k, v) = unsafe { pair_kind.read(base + (i * stride) as u64) };
-            keys[i] = k;
-            vals[i] = v;
-        }
-        hash_pairs_ahead(&keys, &vals, &mut hashes, count);
-        let added = dedup.insert_batch(simd, &keys, &vals, &hashes, count, &mut new_keys)?;
-        if added > 0 {
-            sink.add_keys(simd, &new_keys[..added])?;
-        }
-        offset += count;
+    struct DedupRunTask<'a, 'b> {
+        pair_kind: PairKind,
+        run: RowRun,
+        offset: usize,
+        dedup: &'a mut DedupSet,
+        sink: &'a mut CountSink<'b>,
     }
-    Ok(())
+
+    impl SimdTask for DedupRunTask<'_, '_> {
+        type Output = DedupRunProgress;
+
+        #[inline(always)]
+        fn run<S: IsaSimd>(self, _simd: S) -> DedupRunProgress {
+            let Self { pair_kind, run, mut offset, dedup, sink } = self;
+            let stride = pair_kind.stride();
+            let mut keys = [0u64; AHEAD];
+            let mut vals = [0u64; AHEAD];
+            let mut hashes = [0u64; AHEAD];
+            let mut new_keys = [0u64; AHEAD];
+            while offset < run.rows {
+                let count = AHEAD.min(run.rows - offset);
+                if dedup.is_full(count) {
+                    return DedupRunProgress::GrowDedup { next_offset: offset, needed: count };
+                }
+                if sink.needs_grow(count) {
+                    return DedupRunProgress::GrowKeyCounts { next_offset: offset, needed: count };
+                }
+                let base = run.start as u64 + (offset * stride) as u64;
+                for i in 0..count {
+                    // SAFETY: `base + i * stride` lies inside `run`.
+                    let (k, v) = unsafe { pair_kind.read(base + (i * stride) as u64) };
+                    keys[i] = k;
+                    vals[i] = v;
+                }
+                hash_pairs_ahead(&keys, &vals, &mut hashes, count);
+                let added =
+                    dedup.insert_batch_unchecked(&keys, &vals, &hashes, count, &mut new_keys);
+                if added > 0 {
+                    sink.add_keys_unchecked(&new_keys[..added]);
+                }
+                offset += count;
+            }
+            DedupRunProgress::Done
+        }
+    }
+
+    let mut offset = 0usize;
+    loop {
+        match dispatch(tier, DedupRunTask { pair_kind, run, offset, dedup, sink }) {
+            DedupRunProgress::Done => return Ok(()),
+            DedupRunProgress::GrowDedup { next_offset, needed } => {
+                dedup.grow(tier, needed)?;
+                offset = next_offset;
+            }
+            DedupRunProgress::GrowKeyCounts { next_offset, needed } => {
+                if let CountSink::Map(map) = sink {
+                    map.grow(tier, needed)?;
+                }
+                offset = next_offset;
+            }
+        }
+    }
 }
 
 /// Probes up to `RESPLIT_PROBE_ROWS` across `buffers` to estimate cardinality inside a large
 /// partition before choosing direct dedup vs L2-hot sub-partitioning.
-#[inline(always)]
-fn probe_partition_unique<S: IsaSimd>(
-    simd: S,
+fn probe_partition_unique(
+    tier: Tier,
     pair_kind: PairKind,
     buffers: &mut [RowBuffer],
     dedup: &mut DedupSet,
     runs: &mut AcVec<RowRun>,
 ) -> KernelResult<usize> {
-    dedup.reset(RESPLIT_PROBE_ROWS)?;
+    enum ProbeProgress {
+        Done {
+            rows_seen: usize,
+        },
+        GrowDedup {
+            next_offset: usize,
+            rows_seen: usize,
+            needed: usize,
+        },
+    }
+
+    struct ProbeRunTask<'a> {
+        pair_kind: PairKind,
+        run: RowRun,
+        offset: usize,
+        limit: usize,
+        dedup: &'a mut DedupSet,
+    }
+
+    impl SimdTask for ProbeRunTask<'_> {
+        type Output = ProbeProgress;
+
+        #[inline(always)]
+        fn run<S: IsaSimd>(self, _simd: S) -> ProbeProgress {
+            let Self { pair_kind, run, mut offset, limit, dedup } = self;
+            let stride = pair_kind.stride();
+            let mut keys = [0u64; AHEAD];
+            let mut vals = [0u64; AHEAD];
+            let mut hashes = [0u64; AHEAD];
+            let mut new_keys = [0u64; AHEAD];
+            let mut rows_seen = 0usize;
+            while offset < run.rows && rows_seen < limit {
+                let count = AHEAD.min(run.rows - offset).min(limit - rows_seen);
+                if dedup.is_full(count) {
+                    return ProbeProgress::GrowDedup {
+                        next_offset: offset,
+                        rows_seen,
+                        needed: count,
+                    };
+                }
+                let base = run.start as u64 + (offset * stride) as u64;
+                for i in 0..count {
+                    // SAFETY: `base + i * stride` lies inside `run`.
+                    let (k, v) = unsafe { pair_kind.read(base + (i * stride) as u64) };
+                    keys[i] = k;
+                    vals[i] = v;
+                }
+                hash_pairs_ahead(&keys, &vals, &mut hashes, count);
+                let _ = dedup.insert_batch_unchecked(&keys, &vals, &hashes, count, &mut new_keys);
+                offset += count;
+                rows_seen += count;
+            }
+            ProbeProgress::Done { rows_seen }
+        }
+    }
+
+    dedup.reset(RESPLIT_PROBE_ROWS + AHEAD)?;
     let stride = pair_kind.stride();
-    let mut keys = [0u64; AHEAD];
-    let mut vals = [0u64; AHEAD];
-    let mut hashes = [0u64; AHEAD];
-    let mut new_keys = [0u64; AHEAD];
     let mut seen = 0usize;
     for buffer in buffers.iter_mut() {
         if seen >= RESPLIT_PROBE_ROWS {
@@ -2003,20 +2147,23 @@ fn probe_partition_unique<S: IsaSimd>(
         runs.clear();
         buffer.runs(stride, runs)?;
         for run in runs.iter() {
-            let mut off = 0usize;
-            while off < run.rows && seen < RESPLIT_PROBE_ROWS {
-                let count = AHEAD.min(run.rows - off).min(RESPLIT_PROBE_ROWS - seen);
-                let base = run.start as u64 + (off * stride) as u64;
-                for i in 0..count {
-                    // SAFETY: `base + i * stride` lies inside `run`.
-                    let (k, v) = unsafe { pair_kind.read(base + (i * stride) as u64) };
-                    keys[i] = k;
-                    vals[i] = v;
+            let mut offset = 0usize;
+            while seen < RESPLIT_PROBE_ROWS && offset < run.rows {
+                let limit = RESPLIT_PROBE_ROWS - seen;
+                match dispatch(
+                    tier,
+                    ProbeRunTask { pair_kind, run: *run, offset, limit, dedup },
+                ) {
+                    ProbeProgress::Done { rows_seen } => {
+                        seen += rows_seen;
+                        break;
+                    }
+                    ProbeProgress::GrowDedup { next_offset, rows_seen, needed } => {
+                        seen += rows_seen;
+                        dedup.grow(tier, needed)?;
+                        offset = next_offset;
+                    }
                 }
-                hash_pairs_ahead(&keys, &vals, &mut hashes, count);
-                let _ = dedup.insert_batch(simd, &keys, &vals, &hashes, count, &mut new_keys)?;
-                off += count;
-                seen += count;
             }
             if seen >= RESPLIT_PROBE_ROWS {
                 break;
@@ -2028,14 +2175,40 @@ fn probe_partition_unique<S: IsaSimd>(
 
 /// Sub-partitions `buffers` by the next `sub.bits` hash bits into L2-hot sub-buffers using
 /// 8-wide SIMD hashing, freeing each input `RowBuffer` as it is consumed.
-#[inline(always)]
 fn resplit_buffers_simd(
+    tier: Tier,
     pair_kind: PairKind,
     sub: Partitioning,
     buffers: &mut AcVec<RowBuffer>,
     sub_spread: &mut Spread,
     runs: &mut AcVec<RowRun>,
 ) -> KernelResult<()> {
+    struct HashChunkTask<'a> {
+        pair_kind: PairKind,
+        base: u64,
+        count: usize,
+        keys: &'a mut [u64; CHUNK],
+        vals: &'a mut [u64; CHUNK],
+        hashes: &'a mut [u64; CHUNK],
+    }
+
+    impl SimdTask for HashChunkTask<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: IsaSimd>(self, _simd: S) {
+            let Self { pair_kind, base, count, keys, vals, hashes } = self;
+            let stride = pair_kind.stride();
+            for i in 0..count {
+                // SAFETY: `base + i * stride` lies inside the caller's validated `RowRun`.
+                let (k, v) = unsafe { pair_kind.read(base + (i * stride) as u64) };
+                keys[i] = k;
+                vals[i] = v;
+            }
+            hash_pairs_chunk(keys, vals, hashes, count);
+        }
+    }
+
     let stride = pair_kind.stride();
     let mut keys = [0u64; CHUNK];
     let mut vals = [0u64; CHUNK];
@@ -2049,13 +2222,17 @@ fn resplit_buffers_simd(
             while off < run.rows {
                 let count = CHUNK.min(run.rows - off);
                 let base = run.start as u64 + (off * stride) as u64;
-                for i in 0..count {
-                    // SAFETY: `base + i * stride` lies inside `run`.
-                    let (k, v) = unsafe { pair_kind.read(base + (i * stride) as u64) };
-                    keys[i] = k;
-                    vals[i] = v;
-                }
-                hash_pairs_chunk(&keys, &vals, &mut hashes, count);
+                dispatch(
+                    tier,
+                    HashChunkTask {
+                        pair_kind,
+                        base,
+                        count,
+                        keys: &mut keys,
+                        vals: &mut vals,
+                        hashes: &mut hashes,
+                    },
+                );
                 let dsts = &mut targets[..count];
                 sub_spread.place(sub, &hashes, stride, dsts)?;
                 for i in 0..count {
@@ -2164,221 +2341,175 @@ pub(super) fn step_distinct_task(
         DistinctMergeTarget::Direct(d) => Some(d.as_ref()),
         DistinctMergeTarget::Spread(_) => None,
     };
-    struct StepTask<'a> {
-        task: &'a mut ActiveDistinctTask,
-        pd: PartDistinctSpec,
-        distinct_part: Partitioning,
-        direct: Option<&'a DirectDistinctMerge>,
-        scratch: &'a mut Option<Box<PartDistinctScratch, QdbAllocator>>,
-        worker_id: usize,
-        allocator: &'a QdbAllocator,
-    }
+    let pair_kind = PairKind::of(pd);
+    let stride = pair_kind.stride();
 
-    impl SimdTask for StepTask<'_> {
-        type Output = KernelResult<bool>;
+    // Check out reusable scratch on first step.
+    if !task.initialized {
+        let total_rows: usize = task.buffers.iter().map(|b| b.count(stride)).sum();
+        if total_rows == 0 {
+            task.initialized = true;
+            return Ok(DistinctStepOutcome::Done);
+        }
+        let mut dedup = match scratch.as_mut() {
+            Some(s) => std::mem::replace(&mut s.dedup, DedupSet::new(pd, allocator)),
+            None => DedupSet::new(pd, allocator),
+        };
+        let mut key_counts = if direct.is_none() {
+            let mut kc = match scratch.as_mut() {
+                Some(s) => std::mem::replace(&mut s.key_counts, KeyCountMap::new(allocator)),
+                None => KeyCountMap::new(allocator),
+            };
+            kc.reset(total_rows.min(16_384))?;
+            Some(kc)
+        } else {
+            None
+        };
 
-        #[inline(always)]
-        fn run<S: IsaSimd>(self, simd: S) -> KernelResult<bool> {
-            let Self {
-                task,
-                pd,
-                distinct_part,
-                direct,
-                scratch,
-                worker_id,
-                allocator,
-            } = self;
-            let pair_kind = PairKind::of(pd);
-            let stride = pair_kind.stride();
-
-            // Check out reusable scratch on first step.
-            if !task.initialized {
-                let total_rows: usize = task.buffers.iter().map(|b| b.count(stride)).sum();
-                if total_rows == 0 {
-                    task.initialized = true;
-                    return Ok(true);
-                }
-                let mut dedup = match scratch.as_mut() {
-                    Some(s) => std::mem::replace(&mut s.dedup, DedupSet::new(pd, allocator)),
-                    None => DedupSet::new(pd, allocator),
-                };
-                let mut key_counts = if direct.is_none() {
-                    let mut kc = match scratch.as_mut() {
-                        Some(s) => {
-                            std::mem::replace(&mut s.key_counts, KeyCountMap::new(allocator))
-                        }
-                        None => KeyCountMap::new(allocator),
-                    };
-                    kc.reset(total_rows.min(16_384))?;
-                    Some(kc)
-                } else {
-                    None
-                };
-
-                let next_prior = distinct_part.prior_bits + distinct_part.bits;
-                let mut chosen_sub: Option<(Partitioning, Spread)> = None;
-                if total_rows > RESPLIT_MIN_ROWS && next_prior + 3 <= 60 {
-                    let probe_unique = probe_partition_unique(
-                        simd,
+        let next_prior = distinct_part.prior_bits + distinct_part.bits;
+        let mut chosen_sub: Option<(Partitioning, Spread)> = None;
+        if total_rows > RESPLIT_MIN_ROWS && next_prior + 3 <= 60 {
+            let probe_unique = probe_partition_unique(
+                tier,
+                pair_kind,
+                &mut task.buffers,
+                &mut dedup,
+                &mut task.runs,
+            )?;
+            if probe_unique > RESPLIT_PROBE_MIN_UNIQUE {
+                let sub_bits = (total_rows / 16_384)
+                    .next_power_of_two()
+                    .trailing_zeros()
+                    .clamp(3, 5)
+                    .min(60 - next_prior);
+                let needed = total_rows
+                    .saturating_mul(stride)
+                    .saturating_add((1usize << sub_bits) * 4_096);
+                if allocator.has_room(needed) {
+                    let sub = Partitioning { prior_bits: next_prior, bits: sub_bits };
+                    let mut sub_spread = Spread::of_partitions(sub, allocator)?;
+                    resplit_buffers_simd(
+                        tier,
                         pair_kind,
+                        sub,
                         &mut task.buffers,
-                        &mut dedup,
+                        &mut sub_spread,
                         &mut task.runs,
                     )?;
-                    if probe_unique > RESPLIT_PROBE_MIN_UNIQUE {
-                        let sub_bits = (total_rows / 16_384)
-                            .next_power_of_two()
-                            .trailing_zeros()
-                            .clamp(3, 5)
-                            .min(60 - next_prior);
-                        let needed = total_rows
-                            .saturating_mul(stride)
-                            .saturating_add((1usize << sub_bits) * 4_096);
-                        if allocator.has_room(needed) {
-                            let sub = Partitioning { prior_bits: next_prior, bits: sub_bits };
-                            let mut sub_spread = Spread::of_partitions(sub, allocator)?;
-                            resplit_buffers_simd(
-                                pair_kind,
-                                sub,
-                                &mut task.buffers,
-                                &mut sub_spread,
-                                &mut task.runs,
-                            )?;
-                            chosen_sub = Some((sub, sub_spread));
-                        }
-                    }
+                    chosen_sub = Some((sub, sub_spread));
                 }
-                if let Some((sub, sub_spread)) = chosen_sub {
-                    task.sub = Some((sub, sub_spread, 0));
-                } else {
-                    dedup.reset(total_rows.min(65_536))?;
-                }
-                task.dedup = Some(dedup);
-                task.key_counts = key_counts.take();
-                task.initialized = true;
             }
+        }
+        if let Some((sub, sub_spread)) = chosen_sub {
+            task.sub = Some((sub, sub_spread, 0));
+        } else {
+            dedup.reset(total_rows.min(65_536))?;
+        }
+        task.dedup = Some(dedup);
+        task.key_counts = key_counts.take();
+        task.initialized = true;
+    }
 
-            let mut step_rows = 0usize;
-            if let Some((sub, sub_spread, sub_idx)) = task.sub.as_mut() {
-                let sub = *sub;
-                let dedup = task
-                    .dedup
-                    .as_mut()
-                    .ok_or_else(|| KernelError::invalid("missing distinct dedup set"))?;
-                while *sub_idx < sub.count() {
-                    task.sub_buffers.clear();
-                    let sub_rows = sub_spread.take(sub, *sub_idx, stride, &mut task.sub_buffers)?;
-                    *sub_idx += 1;
-                    if sub_rows == 0 {
-                        continue;
-                    }
-                    dedup.reset(sub_rows.min(65_536))?;
-                    if let Some(direct) = direct {
-                        let slot = worker_id % direct.worker_counts.len();
-                        let mut guard = direct.worker_counts[slot]
-                            .lock()
-                            .map_err(|_| KernelError::invalid("distinct worker counts poisoned"))?;
-                        if guard.len() != direct.num_groups {
-                            guard.resize(direct.num_groups, 0u64)?;
-                        }
-                        let mut sink =
-                            CountSink::Direct { lookup: &direct.lookup, counts: &mut guard[..] };
-                        while let Some(mut buf) = pop(&mut task.sub_buffers) {
-                            task.runs.clear();
-                            buf.runs(stride, &mut task.runs)?;
-                            for run in task.runs.iter() {
-                                dedup_run_simd(simd, pair_kind, *run, dedup, &mut sink)?;
-                            }
-                        }
-                    } else {
-                        let kc = task
-                            .key_counts
-                            .as_mut()
-                            .ok_or_else(|| KernelError::invalid("missing key count map"))?;
-                        let mut sink = CountSink::Map(kc);
-                        while let Some(mut buf) = pop(&mut task.sub_buffers) {
-                            task.runs.clear();
-                            buf.runs(stride, &mut task.runs)?;
-                            for run in task.runs.iter() {
-                                dedup_run_simd(simd, pair_kind, *run, dedup, &mut sink)?;
-                            }
-                        }
-                    }
-                    step_rows += sub_rows;
-                    if *sub_idx < sub.count() && step_rows >= MERGE_DISTINCT_STEP_ROWS {
-                        task.runs.clear();
-                        return Ok(false);
+    let mut step_rows = 0usize;
+    if let Some((sub, sub_spread, sub_idx)) = task.sub.as_mut() {
+        let sub = *sub;
+        let dedup = task
+            .dedup
+            .as_mut()
+            .ok_or_else(|| KernelError::invalid("missing distinct dedup set"))?;
+        while *sub_idx < sub.count() {
+            task.sub_buffers.clear();
+            let sub_rows = sub_spread.take(sub, *sub_idx, stride, &mut task.sub_buffers)?;
+            *sub_idx += 1;
+            if sub_rows == 0 {
+                continue;
+            }
+            dedup.reset(sub_rows.min(65_536))?;
+            if let Some(direct) = direct {
+                let slot = worker_id % direct.worker_counts.len();
+                let mut guard = direct.worker_counts[slot]
+                    .lock()
+                    .map_err(|_| KernelError::invalid("distinct worker counts poisoned"))?;
+                if guard.len() != direct.num_groups {
+                    guard.resize(direct.num_groups, 0u64)?;
+                }
+                let mut sink = CountSink::Direct { lookup: &direct.lookup, counts: &mut guard[..] };
+                while let Some(mut buf) = pop(&mut task.sub_buffers) {
+                    task.runs.clear();
+                    buf.runs(stride, &mut task.runs)?;
+                    for run in task.runs.iter() {
+                        dedup_run_simd(tier, pair_kind, *run, dedup, &mut sink)?;
                     }
                 }
-                task.sub = None;
             } else {
-                let dedup = task
-                    .dedup
+                let kc = task
+                    .key_counts
                     .as_mut()
-                    .ok_or_else(|| KernelError::invalid("missing distinct dedup set"))?;
-                if let Some(direct) = direct {
-                    let slot = worker_id % direct.worker_counts.len();
-                    let mut guard = direct.worker_counts[slot]
-                        .lock()
-                        .map_err(|_| KernelError::invalid("distinct worker counts poisoned"))?;
-                    if guard.len() != direct.num_groups {
-                        guard.resize(direct.num_groups, 0u64)?;
-                    }
-                    let mut sink =
-                        CountSink::Direct { lookup: &direct.lookup, counts: &mut guard[..] };
-                    while let Some(mut buf) = pop(&mut task.buffers) {
-                        task.runs.clear();
-                        buf.runs(stride, &mut task.runs)?;
-                        for run in task.runs.iter() {
-                            dedup_run_simd(simd, pair_kind, *run, dedup, &mut sink)?;
-                            step_rows += run.rows;
-                        }
-                        if !task.buffers.is_empty() && step_rows >= MERGE_DISTINCT_STEP_ROWS {
-                            task.runs.clear();
-                            return Ok(false);
-                        }
-                    }
-                } else {
-                    let kc = task
-                        .key_counts
-                        .as_mut()
-                        .ok_or_else(|| KernelError::invalid("missing key count map"))?;
-                    let mut sink = CountSink::Map(kc);
-                    while let Some(mut buf) = pop(&mut task.buffers) {
-                        task.runs.clear();
-                        buf.runs(stride, &mut task.runs)?;
-                        for run in task.runs.iter() {
-                            dedup_run_simd(simd, pair_kind, *run, dedup, &mut sink)?;
-                            step_rows += run.rows;
-                        }
-                        if !task.buffers.is_empty() && step_rows >= MERGE_DISTINCT_STEP_ROWS {
-                            task.runs.clear();
-                            return Ok(false);
-                        }
+                    .ok_or_else(|| KernelError::invalid("missing key count map"))?;
+                let mut sink = CountSink::Map(kc);
+                while let Some(mut buf) = pop(&mut task.sub_buffers) {
+                    task.runs.clear();
+                    buf.runs(stride, &mut task.runs)?;
+                    for run in task.runs.iter() {
+                        dedup_run_simd(tier, pair_kind, *run, dedup, &mut sink)?;
                     }
                 }
             }
-
-            task.runs.clear();
-            Ok(true)
+            step_rows += sub_rows;
+            if *sub_idx < sub.count() && step_rows >= MERGE_DISTINCT_STEP_ROWS {
+                task.runs.clear();
+                return Ok(DistinctStepOutcome::NotDone);
+            }
+        }
+        task.sub = None;
+    } else {
+        let dedup = task
+            .dedup
+            .as_mut()
+            .ok_or_else(|| KernelError::invalid("missing distinct dedup set"))?;
+        if let Some(direct) = direct {
+            let slot = worker_id % direct.worker_counts.len();
+            let mut guard = direct.worker_counts[slot]
+                .lock()
+                .map_err(|_| KernelError::invalid("distinct worker counts poisoned"))?;
+            if guard.len() != direct.num_groups {
+                guard.resize(direct.num_groups, 0u64)?;
+            }
+            let mut sink = CountSink::Direct { lookup: &direct.lookup, counts: &mut guard[..] };
+            while let Some(mut buf) = pop(&mut task.buffers) {
+                task.runs.clear();
+                buf.runs(stride, &mut task.runs)?;
+                for run in task.runs.iter() {
+                    dedup_run_simd(tier, pair_kind, *run, dedup, &mut sink)?;
+                    step_rows += run.rows;
+                }
+                if !task.buffers.is_empty() && step_rows >= MERGE_DISTINCT_STEP_ROWS {
+                    task.runs.clear();
+                    return Ok(DistinctStepOutcome::NotDone);
+                }
+            }
+        } else {
+            let kc = task
+                .key_counts
+                .as_mut()
+                .ok_or_else(|| KernelError::invalid("missing key count map"))?;
+            let mut sink = CountSink::Map(kc);
+            while let Some(mut buf) = pop(&mut task.buffers) {
+                task.runs.clear();
+                buf.runs(stride, &mut task.runs)?;
+                for run in task.runs.iter() {
+                    dedup_run_simd(tier, pair_kind, *run, dedup, &mut sink)?;
+                    step_rows += run.rows;
+                }
+                if !task.buffers.is_empty() && step_rows >= MERGE_DISTINCT_STEP_ROWS {
+                    task.runs.clear();
+                    return Ok(DistinctStepOutcome::NotDone);
+                }
+            }
         }
     }
 
-    let is_done = dispatch(
-        tier,
-        StepTask {
-            task,
-            pd,
-            distinct_part,
-            direct,
-            scratch,
-            worker_id,
-            allocator,
-        },
-    )?;
-    if !is_done {
-        return Ok(DistinctStepOutcome::NotDone);
-    }
+    task.runs.clear();
     if let DistinctMergeTarget::Spread(spread_merge) = target {
         if let Some(kc) = task.key_counts.as_ref().filter(|kc| kc.len > 0) {
             let slot = worker_id % spread_merge.worker_spreads.len();
@@ -2449,68 +2580,133 @@ mod tests {
     fn dedup_sets_and_key_count_map_handle_growth_and_null_keys() {
         let tas = TestAllocatorState::new();
         let alloc = tas.allocator();
+        let tier = Tier::detect();
         {
-            struct RunSets<'a>(&'a QdbAllocator);
-            impl SimdTask for RunSets<'_> {
-                type Output = ();
-
-                #[inline(always)]
-                fn run<S: IsaSimd>(self, simd: S) {
-                    let mut set64 = DedupSet64::new(i64::MIN as u64, self.0);
-                    set64.reset(16).unwrap();
-                    let mut inserted = 0usize;
-                    for g in [0u64, 229, i32::MIN as i64 as u64, i64::MIN as u64, u64::MAX] {
-                        for v in 0..400i64 {
-                            if set64.is_full(1) {
-                                set64.grow(simd, 1).unwrap();
-                            }
-                            let h = hash_pair_scalar(g, v as u64);
-                            assert!(set64.insert(g, v as u64, h));
-                            assert!(!set64.insert(g, v as u64, h));
-                            inserted += 1;
-                        }
+            let mut set64 = DedupSet64::new(i64::MIN as u64, &alloc);
+            set64.reset(16).unwrap();
+            let mut inserted = 0usize;
+            for g in [0u64, 229, i32::MIN as i64 as u64, i64::MIN as u64, u64::MAX] {
+                for v in 0..400i64 {
+                    if set64.is_full(1) {
+                        set64.grow(tier, 1).unwrap();
                     }
-                    assert_eq!(set64.len, inserted);
-
-                    let mut set32 = DedupSetPacked64::new(i32::MIN as u32 as u64, self.0);
-                    set32.reset(16).unwrap();
-                    let mut inserted32 = 0usize;
-                    for g in [0u64, 229, i32::MIN as i64 as u64] {
-                        for v in -200..200i32 {
-                            if set32.is_full(1) {
-                                set32.grow(simd, 1).unwrap();
-                            }
-                            let val = v as u32 as u64;
-                            let h = hash_pair_scalar(g, val);
-                            assert!(set32.insert(g, val, h));
-                            assert!(!set32.insert(g, val, h));
-                            inserted32 += 1;
-                        }
-                    }
-                    assert_eq!(set32.len, inserted32);
-
-                    let mut kv = KeyCountMap::new(self.0);
-                    kv.reset(8).unwrap();
-                    let test_keys = [
-                        0u64,
-                        1,
-                        229,
-                        i32::MIN as i64 as u64,
-                        i64::MIN as u64,
-                        u64::MAX,
-                    ];
-                    for &k in &test_keys {
-                        for _ in 0..7 {
-                            kv.increment(simd, k).unwrap();
-                        }
-                    }
-                    for i in 1_000..1_500u64 {
-                        kv.increment(simd, i).unwrap();
-                    }
-                    assert_eq!(kv.len, test_keys.len() + 500);
+                    let h = hash_pair_scalar(g, v as u64);
+                    assert!(set64.insert(g, v as u64, h));
+                    assert!(!set64.insert(g, v as u64, h));
+                    inserted += 1;
                 }
             }
-            dispatch(Tier::detect(), RunSets(&alloc));
+            assert_eq!(set64.len, inserted);
+
+            let mut set32 = DedupSetPacked64::new(i32::MIN as u32 as u64, &alloc);
+            set32.reset(16).unwrap();
+            let mut inserted32 = 0usize;
+            for g in [0u64, 229, i32::MIN as i64 as u64] {
+                for v in -200..200i32 {
+                    if set32.is_full(1) {
+                        set32.grow(tier, 1).unwrap();
+                    }
+                    let val = v as u32 as u64;
+                    let h = hash_pair_scalar(g, val);
+                    assert!(set32.insert(g, val, h));
+                    assert!(!set32.insert(g, val, h));
+                    inserted32 += 1;
+                }
+            }
+            assert_eq!(set32.len, inserted32);
+
+            let mut kv = KeyCountMap::new(&alloc);
+            kv.reset(8).unwrap();
+            let test_keys = [
+                0u64,
+                1,
+                229,
+                i32::MIN as i64 as u64,
+                i64::MIN as u64,
+                u64::MAX,
+            ];
+            for &k in &test_keys {
+                for _ in 0..7 {
+                    if kv.is_full(1) {
+                        kv.grow(tier, 1).unwrap();
+                    }
+                    kv.increment_unchecked(k);
+                }
+            }
+            for i in 1_000..1_500u64 {
+                if kv.is_full(1) {
+                    kv.grow(tier, 1).unwrap();
+                }
+                kv.increment_unchecked(i);
+            }
+            assert_eq!(kv.len, test_keys.len() + 500);
+
+            // Verify `dedup_run_simd` resumes cleanly across multiple mid-run `GrowDedup`
+            // and `GrowKeyCounts` yields for both `Pair64` and `Packed64` sets.
+            for (pd, pair_kind) in [
+                (
+                    PartDistinctSpec {
+                        agg_index: 0,
+                        input_index: 1,
+                        condition_index: None,
+                        state_offset: 0,
+                        value_kind: DistinctValueKind::I64,
+                        key_form: KeyForm::Word64,
+                        pair_stride: 16,
+                    },
+                    PairKind::K64V64,
+                ),
+                (
+                    PartDistinctSpec {
+                        agg_index: 0,
+                        input_index: 1,
+                        condition_index: None,
+                        state_offset: 0,
+                        value_kind: DistinctValueKind::I32,
+                        key_form: KeyForm::Word32,
+                        pair_stride: 8,
+                    },
+                    PairKind::K32V32,
+                ),
+            ] {
+                let stride = pair_kind.stride();
+                let num_keys = 400usize;
+                let vals_per_key = 5usize;
+                let total_rows = num_keys * vals_per_key * 2;
+                let mut raw = vec![0u8; total_rows * stride];
+                let mut idx = 0usize;
+                for _dup in 0..2 {
+                    for k in 0..num_keys {
+                        for v in 0..vals_per_key {
+                            let key = (k as i32 - 200) as i64 as u64;
+                            let val = v as u64;
+                            let dst = raw.as_mut_ptr() as u64 + (idx * stride) as u64;
+                            // SAFETY: `dst` points to `stride` writable bytes inside `raw`.
+                            unsafe { pair_kind.write(dst, key, val) };
+                            idx += 1;
+                        }
+                    }
+                }
+                let run = RowRun { start: raw.as_ptr(), rows: total_rows };
+                let mut dedup = DedupSet::new(pd, &alloc);
+                dedup.reset(16).unwrap();
+                let mut map = KeyCountMap::new(&alloc);
+                map.reset(8).unwrap();
+                let mut sink = CountSink::Map(&mut map);
+                dedup_run_simd(tier, pair_kind, run, &mut dedup, &mut sink).unwrap();
+                assert_eq!(dedup.len(), num_keys * vals_per_key);
+                assert_eq!(map.len, num_keys);
+                let mut total_counted = 0u64;
+                for b in map.buckets.iter() {
+                    for &c in b.values.iter() {
+                        if c != 0 {
+                            assert_eq!(c, vals_per_key as u64);
+                            total_counted += c;
+                        }
+                    }
+                }
+                assert_eq!(total_counted, (num_keys * vals_per_key) as u64);
+            }
         }
         assert_eq!(tas.rss_mem_used(), 0);
     }
