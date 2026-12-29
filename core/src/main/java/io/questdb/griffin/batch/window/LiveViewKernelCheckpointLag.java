@@ -86,11 +86,12 @@ final class LiveViewKernelCheckpointLag implements LiveViewKernelCheckpoint {
         final long lagOffset = kernel.offset;
         final long firstIdx = source.getLong(offset);
         final long count = source.getLong(offset + Long.BYTES);
-        if (firstIdx < 0 || firstIdx >= lagOffset || count < 0) {
-            throw CairoException.critical(0).put("invalid live view LAG checkpoint position or count");
+        long pos = offset + 2 * Long.BYTES;
+        if (firstIdx < 0 || firstIdx >= lagOffset || count < 0 || kernel.ringBytes > source.size() - pos) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("invalid live view LAG checkpoint position or count");
         }
         final long ring = heap.malloc(kernel.ringBytes);
-        long pos = offset + 2 * Long.BYTES;
         for (long i = 0; i < lagOffset; i++) {
             Unsafe.putLong(ring + (i << 3), source.getLong(pos));
             pos += Long.BYTES;

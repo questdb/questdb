@@ -160,10 +160,12 @@ final class LiveViewKernelCheckpointRows implements LiveViewKernelCheckpoint {
         }
         final long count = source.getLong(offset);
         final long next = source.getLong(offset + Long.BYTES);
-        if (count < 0 || isLoBounded && count > capacity || next < 0 || next >= capacity) {
-            throw CairoException.critical(0).put("invalid live view ROWS count or ring position");
-        }
         offset += 2 * Long.BYTES;
+        if (count < 0 || isLoBounded && count > capacity || next < 0 || next >= capacity
+                || capacity * slotWidth > source.size() - offset) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("invalid live view ROWS count or ring position");
+        }
         final long ring = state + ringOffset;
         WindowRing.initialize(ring, next);
         // Restore all slots from the oldest. Unused and NULL slots have the same initialized contents.

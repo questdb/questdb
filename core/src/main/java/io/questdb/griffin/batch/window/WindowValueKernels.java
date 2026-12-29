@@ -99,6 +99,7 @@ final class WindowValueKernels {
     static final class NonNullRange extends Value {
         private final boolean isLast;
         private final boolean isPartitioned;
+        private RuntimeException failure;
 
         NonNullRange(int kind, int type, WindowFrame frame, boolean isPartitioned) {
             super(kind, type, frame, 0);
@@ -114,7 +115,22 @@ final class WindowValueKernels {
         }
 
         @Override
+        public void raise() {
+            final RuntimeException error = failure;
+            failure = null;
+            throw error;
+        }
+
+        @Override
+        public void release() {
+            failure = null;
+        }
+
+        @Override
         public int stream(Batch batch, long output) {
+            if (batch.rowValue != null) {
+                return streamOnCapture(batch, output);
+            }
             for (int i = 0; i < batch.count; i++) {
                 final long state = Unsafe.getLong(batch.states + ((long) i << 3));
                 final long ring = state + RING;
@@ -158,6 +174,51 @@ final class WindowValueKernels {
         @Override
         long firstSearchEnd(long end, long row) {
             return hi == 0 && (!isPartitioned || row > 0) ? end - 1 : end;
+        }
+
+        boolean isSingleCapture() {
+            return !isLast && lo == Long.MIN_VALUE;
+        }
+
+        /**
+         * Evaluates arg(0) lazily for unbounded-lo FIRST_VALUE IGNORE NULLS until the partition captures its first
+         * non-NULL value, matching legacy's {@code if (!frameLoBounded && size > 0)} early return.
+         */
+        private int streamOnCapture(Batch batch, long output) {
+            assert isSingleCapture();
+            for (int i = 0; i < batch.count; i++) {
+                final long state = Unsafe.getLong(batch.states + ((long) i << 3));
+                final long ring = state + RING;
+                final long timestamp = Unsafe.getLong(batch.timestamps + ((long) i << 3));
+                long end = Unsafe.getLong(state + COUNT);
+                final long first = WindowRing.baseOf(ring);
+                if (end == first) {
+                    final long captured = state + VALUE;
+                    try {
+                        batch.rowValue.write(batch.inputLo + i, captured);
+                    } catch (RuntimeException error) {
+                        BatchOperator.checkRowError(error);
+                        failure = error;
+                        return i;
+                    }
+                    if (!WindowValues.isNull(tag, captured)) {
+                        final long entry = WindowRing.append(ring, batch.heap, entrySize, end++);
+                        Unsafe.putLong(entry, timestamp);
+                        WindowValues.copy(width, captured, entry + Long.BYTES);
+                    }
+                }
+                final long target = output + ((long) i << shift);
+                final long entry = first < end ? WindowRing.addressOf(ring, entrySize, first) : 0;
+                if (entry != 0 && Numbers.saturatedAbsDiff(timestamp, Unsafe.getLong(entry)) >= -hi) {
+                    WindowValues.copy(width, entry + Long.BYTES, target);
+                } else {
+                    WindowValues.putNull(tag, target);
+                }
+                Unsafe.putLong(state + COUNT, end);
+                Unsafe.putLong(state + START, first);
+                Unsafe.putLong(state + POSITION, 0);
+            }
+            return batch.count;
         }
     }
 

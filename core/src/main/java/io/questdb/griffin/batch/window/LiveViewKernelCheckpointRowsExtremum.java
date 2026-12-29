@@ -111,9 +111,15 @@ final class LiveViewKernelCheckpointRowsExtremum implements LiveViewKernelCheckp
         offset += Long.BYTES;
         long dqEnd = source.getLong(offset);
         offset += Long.BYTES;
-        // Check bounds before normalization so a corrupt checkpoint cannot overflow dqEnd - dqStart.
-        if (loIdx < 0 || loIdx >= bufSize || dqStart < 0 || dqEnd < dqStart || dqEnd - dqStart > dqSize) {
-            throw CairoException.critical(0).put("invalid live view extremum ROWS ring or deque state");
+        // Check bounds and remaining page length before allocating the slab.
+        // At checkpoint rest the deque holds at most dequeBufferSize - 1 active entries.
+        if (loIdx < 0 || loIdx >= bufSize || dqStart < 0 || dqEnd < dqStart || dqEnd - dqStart > kernel.maxDequeAtRest) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("invalid live view extremum ROWS ring or deque state");
+        }
+        if (kernel.slabBytes > source.size() - offset) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("truncated live view extremum ROWS checkpoint");
         }
         // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
         if (dqStart >= dqSize) {
@@ -133,10 +139,63 @@ final class LiveViewKernelCheckpointRowsExtremum implements LiveViewKernelCheckp
             LiveViewKernelCheckpointWords.restoreValue(source, offset, deque + (i << shift), width);
             offset += width;
         }
+        validateActiveDeque(slab, deque, loIdx, dqStart, dqEnd, bufSize, dqSize, shift);
         Unsafe.putLong(state + LO_IDX, loIdx);
         Unsafe.putLong(state + DEQUE_START, dqStart);
         Unsafe.putLong(state + DEQUE_END, dqEnd);
         Unsafe.putLong(state + SLAB, slab);
         return offset;
+    }
+
+    /**
+     * Verifies that every active deque entry is non-NULL, monotonic, and present in chronological order in the active
+     * ring window so future evictions preserve {@code dqEnd - dqStart < dequeBufferSize}.
+     */
+    private void validateActiveDeque(
+            long slab,
+            long deque,
+            long loIdx,
+            long dqStart,
+            long dqEnd,
+            long bufSize,
+            long dqSize,
+            int shift
+    ) {
+        final long dqLen = dqEnd - dqStart;
+        if (dqLen == 0) {
+            return;
+        }
+        final int tag = kernel.tag;
+        final long activeRingCount = kernel.maxDequeAtRest;
+        long ringPos = 0;
+        long prevEntry = 0;
+        for (long d = 0; d < dqLen; d++) {
+            long dqSlot = dqStart + d;
+            if (dqSlot >= dqSize) {
+                dqSlot -= dqSize;
+            }
+            final long dqEntry = deque + (dqSlot << shift);
+            if (WindowValues.isNull(tag, dqEntry) || prevEntry != 0 && kernel.isBetter(dqEntry, prevEntry)) {
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                        .put("corrupt live view extremum ROWS deque state");
+            }
+            boolean isMatched = false;
+            while (ringPos < activeRingCount) {
+                long rIdx = loIdx + ringPos++;
+                if (rIdx >= bufSize) {
+                    rIdx -= bufSize;
+                }
+                final long ringEntry = slab + (rIdx << shift);
+                if (!WindowValues.isNull(tag, ringEntry) && kernel.isEqual(ringEntry, dqEntry)) {
+                    isMatched = true;
+                    break;
+                }
+            }
+            if (!isMatched) {
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                        .put("corrupt live view extremum ROWS deque entry missing from ring");
+            }
+            prevEntry = dqEntry;
+        }
     }
 }

@@ -59,6 +59,7 @@ abstract class LiveViewKernelCheckpointRange implements
     final boolean isBounded;
     final boolean sizeOnly;
     private final int entrySize;
+    private final boolean isCountBoundedBySize;
     private final boolean keepsNulls;
     private final WindowKernel kernel;
     private final int ringOffset;
@@ -82,7 +83,8 @@ abstract class LiveViewKernelCheckpointRange implements
             int sumBytes,
             int valueType,
             boolean keepsNulls,
-            boolean sizeOnly
+            boolean sizeOnly,
+            boolean isCountBoundedBySize
     ) {
         this.kernel = kernel;
         this.isBounded = lo != Long.MIN_VALUE;
@@ -96,6 +98,7 @@ abstract class LiveViewKernelCheckpointRange implements
         this.valueWidth = valueType != ColumnType.UNDEFINED ? ColumnType.sizeOf(valueType) : 0;
         this.keepsNulls = keepsNulls;
         this.sizeOnly = sizeOnly;
+        this.isCountBoundedBySize = isCountBoundedBySize;
     }
 
     @Override
@@ -107,13 +110,15 @@ abstract class LiveViewKernelCheckpointRange implements
     public void accept(long timestamp, long valueBits) {
         // Accumulators validate contributing values. Positional bindings restore the rows present on the page.
         if (!keepsNulls && valueType == ColumnType.DOUBLE && !Numbers.isFinite(Double.longBitsToDouble(valueBits))) {
-            throw CairoException.critical(0).put("live view checkpoint avg RANGE ring value is not finite");
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("live view checkpoint avg RANGE ring value is not finite");
         }
         if (!keepsNulls && (valueType == ColumnType.DECIMAL8 && valueBits == Decimals.DECIMAL8_NULL
                 || valueType == ColumnType.DECIMAL16 && valueBits == Decimals.DECIMAL16_NULL
                 || valueType == ColumnType.DECIMAL32 && valueBits == Decimals.DECIMAL32_NULL
                 || valueType == ColumnType.DECIMAL64 && valueBits == Decimals.DECIMAL64_NULL)) {
-            throw CairoException.critical(0).put("live view checkpoint decimal RANGE ring value is null");
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("live view checkpoint decimal RANGE ring value is null");
         }
         final long value = append(restoreState, restoredRows++, timestamp, restoreHeap);
         switch (valueType) {
@@ -127,7 +132,8 @@ abstract class LiveViewKernelCheckpointRange implements
     @Override
     public void accept(long timestamp, long hi, long lo) {
         if (!keepsNulls && Decimal128.isNull(hi, lo)) {
-            throw CairoException.critical(0).put("live view checkpoint decimal RANGE ring value is null");
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("live view checkpoint decimal RANGE ring value is null");
         }
         final long value = append(restoreState, restoredRows++, timestamp, restoreHeap);
         Unsafe.putLong(value, hi);
@@ -137,7 +143,8 @@ abstract class LiveViewKernelCheckpointRange implements
     @Override
     public void accept(long timestamp, long hh, long hl, long lh, long ll) {
         if (!keepsNulls && Decimal256.isNull(hh, hl, lh, ll)) {
-            throw CairoException.critical(0).put("live view checkpoint decimal RANGE ring value is null");
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("live view checkpoint decimal RANGE ring value is null");
         }
         final long value = append(restoreState, restoredRows++, timestamp, restoreHeap);
         Unsafe.putLong(value, hh);
@@ -220,6 +227,11 @@ abstract class LiveViewKernelCheckpointRange implements
             offset += Long.BYTES;
         }
         checkFrameSize(count, size);
+        final long entryBytes = Long.BYTES + valueWidth;
+        if (size > (source.size() - offset) / entryBytes) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("truncated live view RANGE ring checkpoint");
+        }
         for (long i = 0; i < size; i++) {
             final long ts = source.getLong(offset);
             offset += Long.BYTES;
@@ -272,7 +284,8 @@ abstract class LiveViewKernelCheckpointRange implements
                 default -> source.forEachRow((LiveViewCheckpointRingStateSource.RowConsumer) this);
             }
             if (restoredRows != size) {
-                throw CairoException.critical(0).put("live view aggregate RANGE ring row count mismatch");
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                        .put("live view aggregate RANGE ring row count mismatch");
             }
             for (int off = sumOffset; off < countOffset; off += Long.BYTES) {
                 Unsafe.putLong(state + off, source.getScalarWord((off - sumOffset) / Long.BYTES));
@@ -286,8 +299,9 @@ abstract class LiveViewKernelCheckpointRange implements
     }
 
     private void checkFrameSize(long count, long size) {
-        if (count < 0 || size < 0 || isBounded && (count > size || includesCurrent && count != size)) {
-            throw CairoException.critical(0).put("live view aggregate RANGE ring frame size mismatch");
+        if (count < 0 || size < 0 || isCountBoundedBySize && count > size || isBounded && includesCurrent && count != size) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("live view aggregate RANGE ring frame size mismatch");
         }
     }
 
@@ -330,7 +344,7 @@ abstract class LiveViewKernelCheckpointRange implements
             // The accumulator ring allocates at least one word per value, including COUNT's implicit 1.0.
             super(kernel, kernel.lo, kernel.hi, ringOffset, endOffset,
                     Long.BYTES + (valueType == ColumnType.UNDEFINED ? Long.BYTES : Math.max(Long.BYTES, ColumnType.sizeOf(valueType))),
-                    rowOffset - Long.BYTES, sumBytes, valueType, false, false);
+                    rowOffset - Long.BYTES, sumBytes, valueType, false, false, kernel.lo != Long.MIN_VALUE);
             this.rowOffset = rowOffset;
             this.frameEndOffset = frameEndOffset;
         }
@@ -355,7 +369,7 @@ abstract class LiveViewKernelCheckpointRange implements
 
         Positional(WindowValueKernels.Value kernel) {
             super(kernel, kernel.lo, kernel.hi, WindowValueKernels.RING, WindowValueKernels.COUNT, kernel.entrySize,
-                    0, 0, kernel.tag, true, kernel.keepsLatestRangeRow || kernel.isIgnoreNulls);
+                    0, 0, kernel.tag, true, kernel.keepsLatestRangeRow || kernel.isIgnoreNulls, true);
             this.firstIgnoresNulls = kernel.isIgnoreNulls;
         }
 

@@ -65,6 +65,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
@@ -415,7 +416,407 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
                     bad.putLong(32, triple[0]);
                     bad.putLong(32 + 8, triple[1]);
                     bad.putLong(32 + 16, triple[2]);
-                    Assert.assertThrows(CairoException.class, () -> restoreRawSnapshot(normalized, bad.array()));
+                    final CairoException e = Assert.assertThrows(CairoException.class, () -> restoreRawSnapshot(normalized, bad.array()));
+                    Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBoundedRowsExtremaFullDequeStrictlyDecreasingRoundTripAndCorruptionGuards() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k LONG, v LONG, x DOUBLE, d256 DECIMAL(76, 2)) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // Strictly decreasing values hit the maximum reachable deque length at rest (dequeBufferSize - 1)
+            // for both hi == 0 and hi < 0, plus signed-zero eviction sequences for MAX(DOUBLE).
+            execute("INSERT INTO base VALUES "
+                    + "(1, 1, 1000, -0.0, 1000.00m), "
+                    + "(2, 1, 900, 0.0, 900.00m), "
+                    + "(3, 1, 800, -0.0, 800.00m), "
+                    + "(4, 1, 700, -1.0, 700.00m), "
+                    + "(5, 1, 600, -2.0, 600.00m), "
+                    + "(6, 1, 500, -3.0, 500.00m), "
+                    + "(7, 1, 400, -4.0, 400.00m), "
+                    + "(8, 1, 300, -5.0, 300.00m), "
+                    + "(9, 1, 200, -6.0, 200.00m), "
+                    + "(10, 1, 100, -7.0, 100.00m)");
+            drainWalQueue();
+
+            final String[] frames = {
+                    "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW",
+                    "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW",
+                    "ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING",
+                    "ROWS BETWEEN 4 PRECEDING AND 2 PRECEDING",
+                    "ROWS BETWEEN 3 PRECEDING AND 3 PRECEDING"
+            };
+            final long[][] frameSpecs = {{2, 3}, {3, 4}, {2, 2}, {4, 3}, {3, 1}};
+            final int[] widths = {8, 8, 8, 8, 32, 32};
+            for (int f = 0; f < frames.length; f++) {
+                final String sql = "SELECT ts, k, max(v) OVER w c0, min(v) OVER w c1, max(x) OVER w c2, min(x) OVER w c3, "
+                        + "max(d256) OVER w c4, min(d256) OVER w c5 "
+                        + "FROM base WINDOW w AS (PARTITION BY k ORDER BY ts " + frames[f] + ")";
+                Assert.assertEquals(frames[f], 0, liveViewLegacyWindowCalls(sql));
+                try (KernelFolding legacy = new KernelFolding(sql, QueryEngine.LEGACY, null);
+                     KernelFolding batch = new KernelFolding(sql, QueryEngine.BATCH, null);
+                     KernelFolding fromLegacy = new KernelFolding(sql, QueryEngine.BATCH, null);
+                     KernelFolding fromBatch = new KernelFolding(sql, QueryEngine.LEGACY, null)) {
+                    assertExactFoldEqual(legacy, batch, 1, 5);
+                    assertSameRowsExtremumStates(legacy, batch, frameSpecs[f][0], frameSpecs[f][1], widths);
+                    fromLegacy.restoreFrom(legacy);
+                    fromBatch.restoreFrom(batch);
+                    final String expected = legacy.foldWithDoubleBits(6, 10);
+                    for (KernelFolding other : new KernelFolding[]{batch, fromLegacy, fromBatch}) {
+                        Assert.assertEquals(frames[f], expected, other.foldWithDoubleBits(6, 10));
+                    }
+                    assertSamePartitionStates(legacy, fromLegacy);
+                    assertSamePartitionStates(batch, fromBatch);
+                    assertSameRowsExtremumStates(legacy, batch, frameSpecs[f][0], frameSpecs[f][1], widths);
+                }
+            }
+
+            // Adversarial corrupt ROWS extremum checkpoints (CRITICAL-1): must fail cleanly with LV_CHECKPOINT_TIMELINE_INVALID
+            // and never cause an out-of-bounds native write or memory leak.
+            final String hiZeroSql = "SELECT ts, k, max(v) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) m FROM base";
+            try (KernelFolding target = new KernelFolding(hiZeroSql, QueryEngine.BATCH, null)) {
+                // 1) dqEnd - dqStart == dqSize (loIdx=0, dqStart=2, dqEnd=5, bufSize=2, dqSize=3)
+                assertRowsExtremumCorruptRejected(target, 0, 2, 5,
+                        new long[]{Numbers.LONG_NULL, Numbers.LONG_NULL}, new long[]{100, 100, 100});
+                // 2) Phantom deque entries not present in the ring (loIdx=0, dqStart=2, dqEnd=4)
+                assertRowsExtremumCorruptRejected(target, 0, 2, 4,
+                        new long[]{Numbers.LONG_NULL, Numbers.LONG_NULL}, new long[]{100, 100, 100});
+                // 3) NULL active deque entry
+                assertRowsExtremumCorruptRejected(target, 0, 0, 1,
+                        new long[]{100, 50}, new long[]{Numbers.LONG_NULL, 0, 0});
+                // 4) Non-monotonic active deque for MAX (50 followed by 100 violates MAX deque invariant)
+                assertRowsExtremumCorruptRejected(target, 0, 0, 2,
+                        new long[]{50, 100}, new long[]{50, 100, 0});
+                // 5) Out-of-order subsequence (ring=[50, 100], deque=[100, 50])
+                assertRowsExtremumCorruptRejected(target, 0, 0, 2,
+                        new long[]{50, 100}, new long[]{100, 50, 0});
+            }
+
+            // hi < 0 (ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING): bufSize=2, dqSize=2, maxDequeAtRest=1
+            final String hiNegSql = "SELECT ts, k, max(v) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) m FROM base";
+            try (KernelFolding target = new KernelFolding(hiNegSql, QueryEngine.BATCH, null)) {
+                // dqEnd - dqStart == dqSize (2 > maxDequeAtRest=1)
+                assertRowsExtremumCorruptRejected(target, 0, 1, 3,
+                        new long[]{100, 50}, new long[]{100, 50});
+                // Active deque entry only exists in buffered tail slot ring[1], not in active slot ring[0]
+                assertRowsExtremumCorruptRejected(target, 0, 0, 1,
+                        new long[]{Numbers.LONG_NULL, 100}, new long[]{100, 0});
+            }
+        });
+    }
+
+    @Test
+    public void testUnboundedLoPositionalRangeCorruptCheckpointRejectedWithoutCrash() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k LONG, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES (1, 1, 10), (2, 1, 20), (3, 1, 30)");
+            drainWalQueue();
+
+            // CRITICAL-2: unbounded-lo FIRST_VALUE / NTH_VALUE (RESPECT NULLS) Positional must enforce count <= size
+            // on both whole-state pages and shared ring chunks so a corrupt page cannot trigger a native null deref.
+            final String[] queries = {
+                    "SELECT ts, first_value(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) r FROM base",
+                    "SELECT ts, nth_value(v, 2) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) r FROM base",
+                    "SELECT ts, first_value(v) OVER (PARTITION BY k ORDER BY ts " + ANCHORED_EXCLUDED_RANGE + ") r FROM base",
+                    "SELECT ts, nth_value(v, 2) OVER (PARTITION BY k ORDER BY ts " + ANCHORED_EXCLUDED_RANGE + ") r FROM base"
+            };
+            for (int q = 0; q < queries.length; q++) {
+                final String sql = queries[q];
+                Assert.assertEquals(sql, 0, liveViewLegacyWindowCalls(sql));
+                final long badFrameSize = (q % 2 == 0) ? 1 : 2;
+                final long badSize = badFrameSize - 1;
+                try (KernelFolding batch = new KernelFolding(sql, QueryEngine.BATCH, null)) {
+                    // Whole-state page with frameSize > size
+                    final ByteBuffer page = ByteBuffer.allocate(16 + 16 + 16 + (int) badSize * 16).order(ByteOrder.LITTLE_ENDIAN);
+                    page.putInt(1).putInt(ColumnType.LONG).putLong(1);
+                    page.putLong(1L).putLong(16L + badSize * 16L);
+                    page.putLong(badFrameSize).putLong(badSize);
+                    for (int r = 0; r < badSize; r++) {
+                        page.putLong(r + 1L).putLong(10L * (r + 1));
+                    }
+                    final CairoException pageEx = Assert.assertThrows(CairoException.class, () -> restoreRawSnapshot(batch, page.array()));
+                    Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, pageEx.getErrno());
+
+                    // Shared ring chunk with frameSize > rowCount
+                    final RingBufferCapture corruptRing = new RingBufferCapture();
+                    corruptRing.putScalarState(0L, badFrameSize);
+                    for (int r = 0; r < badSize; r++) {
+                        corruptRing.putRow(r + 1L, 10L * (r + 1));
+                    }
+                    batch.plan.getWindowFactory().openForLiveViewRestore(batch.context);
+                    final WindowFunction fn = batch.plan.getWindowFactory().getWindowFunctions().getQuick(0);
+                    fn.onCheckpointRestoreBegin();
+                    final MapKey mk = fn.getPartitionMap().withKey();
+                    mk.putLong(1L);
+                    final CairoException ringEx = Assert.assertThrows(CairoException.class,
+                            () -> fn.restoreCheckpointRingState(corruptRing, mk.createValue()));
+                    Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, ringEx.getErrno());
+                }
+
+                // Truncated page claiming huge size must fail with LV_CHECKPOINT_TIMELINE_INVALID before allocating native memory.
+                try (LimitedTracker tracker = new LimitedTracker();
+                     KernelFolding batch = new KernelFolding(sql, QueryEngine.BATCH, tracker)) {
+                    batch.plan.getWindowFactory().openForLiveViewRestore(batch.context);
+                    final long usedBefore = tracker.getUsed();
+                    tracker.setLimit(usedBefore + 4_096);
+                    final ByteBuffer truncated = ByteBuffer.allocate(16 + 16 + 16).order(ByteOrder.LITTLE_ENDIAN);
+                    truncated.putInt(1).putInt(ColumnType.LONG).putLong(1);
+                    truncated.putLong(1L).putLong(16L);
+                    truncated.putLong(0L).putLong(500_000L);
+                    final CairoException truncEx = Assert.assertThrows(CairoException.class, () -> restoreRawSnapshot(batch, truncated.array()));
+                    Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, truncEx.getErrno());
+                    tracker.setLimit(0);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFirstValueIgnoreNullsUnboundedRangeLazyFallibleArgParity() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final long sec = 1_000_000L;
+            execute("INSERT INTO base VALUES "
+                    + "(1, 1, '42'), "
+                    + "(2, 1, 'bad_after_capture'), "
+                    + "(3, 1, 'still_bad'), "
+                    + "(4, 1, 'bad_after_restore'), "
+                    + "(" + (sec + 1) + ", 1, 'bad_day2')");
+            drainWalQueue();
+
+            // HIGH-1: once first non-null is captured, later rows with fallible arg(0) must NOT be evaluated.
+            final String[] windows = {
+                    "PARTITION BY k ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING",
+                    "PARTITION BY k ORDER BY ts " + ANCHORED_EXCLUDED_RANGE
+            };
+            for (String w : windows) {
+                final String sql = "SELECT ts, k, "
+                        + "first_value(s::DECIMAL(18,0)::LONG) IGNORE NULLS OVER w l, "
+                        + "first_value(s::DECIMAL(18,2)::DOUBLE) IGNORE NULLS OVER w d, "
+                        + "first_value(s::DECIMAL(38,2)) IGNORE NULLS OVER w dec "
+                        + "FROM base WINDOW w AS (" + w + ")";
+                Assert.assertEquals(w, 0, liveViewLegacyWindowCalls(sql));
+                try (KernelFolding legacy = new KernelFolding(sql, QueryEngine.LEGACY, null);
+                     KernelFolding batch = new KernelFolding(sql, QueryEngine.BATCH, null);
+                     KernelFolding fromLegacy = new KernelFolding(sql, QueryEngine.BATCH, null);
+                     KernelFolding fromBatch = new KernelFolding(sql, QueryEngine.LEGACY, null)) {
+                    assertExactFoldEqual(legacy, batch, 1, 3);
+                    assertSameCheckpointState(legacy, batch);
+                    fromLegacy.restoreFrom(legacy);
+                    fromBatch.restoreFrom(batch);
+                    final String expected = legacy.foldWithDoubleBits(4, 4);
+                    for (KernelFolding other : new KernelFolding[]{batch, fromLegacy, fromBatch}) {
+                        Assert.assertEquals(w, expected, other.foldWithDoubleBits(4, 4));
+                        assertSamePartitionStates(legacy, other);
+                    }
+                    // Verify anchor reset via real CREATE LIVE VIEW + LiveViewRefreshJob:
+                    // Bucket 0 captures '42' and skips 'bad_after_capture'; Bucket 1 resets size to 0 and faults on 'bad_day2'!
+                    if (w.contains("ANCHOR")) {
+                        execute("CREATE TABLE base_anc (ts TIMESTAMP, k LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                        execute("INSERT INTO base_anc VALUES (1, 1, '42'), (2, 1, 'bad_after_capture'), (3, 1, 'still_bad')");
+                        drainWalQueue();
+                        final String lvSql = "SELECT ts, k, "
+                                + "first_value(s::DECIMAL(18,0)::LONG) IGNORE NULLS OVER w l, "
+                                + "first_value(s::DECIMAL(18,2)::DOUBLE) IGNORE NULLS OVER w d, "
+                                + "first_value(s::DECIMAL(38,2)) IGNORE NULLS OVER w dec "
+                                + "FROM base_anc WINDOW w AS (" + w + ")";
+                        selectEngine(QueryEngine.LEGACY);
+                        execute("CREATE LIVE VIEW lv_fv_leg FLUSH EVERY 100ms START FROM BEGINNING AS " + lvSql);
+                        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                            driveRefreshToQuiescence(job);
+                            assertNoRefreshFaults("lv_fv_leg");
+                        }
+                        selectEngine(QueryEngine.BATCH);
+                        execute("CREATE LIVE VIEW lv_fv_bat FLUSH EVERY 100ms START FROM BEGINNING AS " + lvSql);
+                        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                            driveRefreshToQuiescence(job);
+                            assertNoRefreshFaults("lv_fv_bat");
+                        }
+                        assertViewsEqualBitForBit("lv_fv_leg", "lv_fv_bat");
+
+                        // Bucket 1 row resets partition state to size=0, so both engines MUST evaluate arg(0) and fault on 'bad_day2'.
+                        execute("INSERT INTO base_anc VALUES (" + (sec + 1) + ", 1, 'bad_day2')");
+                        drainWalQueue();
+                        selectEngine(QueryEngine.LEGACY);
+                        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                            for (int tick = 0; tick < 10 && engine.getLiveViewRegistry().getViewInstance("lv_fv_leg").getRefreshFaultCount() == 0; tick++) {
+                                advanceClockToNextRefreshPass();
+                                drainJob(job);
+                            }
+                        }
+                        selectEngine(QueryEngine.BATCH);
+                        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                            for (int tick = 0; tick < 10 && engine.getLiveViewRegistry().getViewInstance("lv_fv_bat").getRefreshFaultCount() == 0; tick++) {
+                                advanceClockToNextRefreshPass();
+                                drainJob(job);
+                            }
+                        }
+                        final var legInst = engine.getLiveViewRegistry().getViewInstance("lv_fv_leg");
+                        final var batInst = engine.getLiveViewRegistry().getViewInstance("lv_fv_bat");
+                        Assert.assertTrue(legInst.getRefreshFaultCount() > 0);
+                        Assert.assertTrue(batInst.getRefreshFaultCount() > 0);
+                        // Neither view published the faulting bucket-1 row.
+                        assertViewsEqualBitForBit("lv_fv_leg", "lv_fv_bat");
+                        selectEngine(QueryEngine.LEGACY);
+                        assertQuery("SELECT count() FROM lv_fv_bat").noRandomAccess().expectSize().returns("count\n3\n");
+                        execute("DROP LIVE VIEW lv_fv_leg");
+                        execute("DROP LIVE VIEW lv_fv_bat");
+                        execute("DROP TABLE base_anc");
+
+                        // Positive control across anchor reset: Bucket 1 captures '99' then skips 'bad_day2_after_capture'!
+                        execute("CREATE TABLE base_anc2 (ts TIMESTAMP, k LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                        execute("INSERT INTO base_anc2 VALUES (1, 1, '42'), (2, 1, 'bad_after_capture'), "
+                                + "(" + (sec + 1) + ", 1, '99'), (" + (sec + 2) + ", 1, 'bad_day2_after_capture')");
+                        drainWalQueue();
+                        final String lvSql2 = "SELECT ts, k, "
+                                + "first_value(s::DECIMAL(18,0)::LONG) IGNORE NULLS OVER w l, "
+                                + "first_value(s::DECIMAL(18,2)::DOUBLE) IGNORE NULLS OVER w d, "
+                                + "first_value(s::DECIMAL(38,2)) IGNORE NULLS OVER w dec "
+                                + "FROM base_anc2 WINDOW w AS (" + w + ")";
+                        selectEngine(QueryEngine.LEGACY);
+                        execute("CREATE LIVE VIEW lv_fv2_leg FLUSH EVERY 100ms START FROM BEGINNING AS " + lvSql2);
+                        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                            driveRefreshToQuiescence(job);
+                            assertNoRefreshFaults("lv_fv2_leg");
+                        }
+                        selectEngine(QueryEngine.BATCH);
+                        execute("CREATE LIVE VIEW lv_fv2_bat FLUSH EVERY 100ms START FROM BEGINNING AS " + lvSql2);
+                        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                            driveRefreshToQuiescence(job);
+                            assertNoRefreshFaults("lv_fv2_bat");
+                        }
+                        assertViewsEqualBitForBit("lv_fv2_leg", "lv_fv2_bat");
+                        selectEngine(QueryEngine.LEGACY);
+                        assertQuery("SELECT ts, l FROM lv_fv2_bat ORDER BY ts").timestamp("ts").expectSize().returns(
+                                "ts\tl\n"
+                                        + "1970-01-01T00:00:00.000001Z\tnull\n"
+                                        + "1970-01-01T00:00:00.000002Z\t42\n"
+                                        + "1970-01-01T00:00:01.000001Z\tnull\n"
+                                        + "1970-01-01T00:00:01.000002Z\t99\n"
+                        );
+                    }
+                }
+            }
+
+            // Leading NULL followed by bad row BEFORE capture must fail identically on both engines.
+            execute("CREATE TABLE base_null_bad (ts TIMESTAMP, k LONG, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_null_bad VALUES (1, 1, NULL), (2, 1, 'bad_before_capture')");
+            drainWalQueue();
+            final String badBeforeSql = "SELECT ts, first_value(s::DECIMAL(18,0)::LONG) IGNORE NULLS OVER "
+                    + "(PARTITION BY k ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) r FROM base_null_bad";
+            Assert.assertEquals(0, liveViewLegacyWindowCalls(badBeforeSql));
+            try (KernelFolding legacy = new KernelFolding(badBeforeSql, QueryEngine.LEGACY, null);
+                 KernelFolding batch = new KernelFolding(badBeforeSql, QueryEngine.BATCH, null)) {
+                final ImplicitCastException expectedErr = Assert.assertThrows(ImplicitCastException.class, () -> legacy.fold(1, 2));
+                final ImplicitCastException actualErr = Assert.assertThrows(ImplicitCastException.class, () -> batch.fold(1, 2));
+                TestUtils.assertEquals(expectedErr.getFlyweightMessage(), actualErr.getFlyweightMessage());
+                TestUtils.assertContains(actualErr.getFlyweightMessage(), "bad_before_capture");
+            }
+
+            // Key-before-value error precedence when size == 0.
+            execute("CREATE TABLE base_key_bad (ts TIMESTAMP, k VARCHAR, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_key_bad VALUES (1, 'bad_key', 'bad_val')");
+            drainWalQueue();
+            final String badKeySql = "SELECT ts, first_value(s::DECIMAL(18,0)::LONG) IGNORE NULLS OVER "
+                    + "(PARTITION BY k::DECIMAL(18,0)::LONG ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) r FROM base_key_bad";
+            Assert.assertEquals(0, liveViewLegacyWindowCalls(badKeySql));
+            try (KernelFolding legacy = new KernelFolding(badKeySql, QueryEngine.LEGACY, null);
+                 KernelFolding batch = new KernelFolding(badKeySql, QueryEngine.BATCH, null)) {
+                final ImplicitCastException expectedErr = Assert.assertThrows(ImplicitCastException.class, () -> legacy.fold(1, 1));
+                final ImplicitCastException actualErr = Assert.assertThrows(ImplicitCastException.class, () -> batch.fold(1, 1));
+                TestUtils.assertEquals(expectedErr.getFlyweightMessage(), actualErr.getFlyweightMessage());
+                TestUtils.assertContains(actualErr.getFlyweightMessage(), "bad_key");
+            }
+        });
+    }
+
+    @Test
+    public void testTruncatedAndInvalidCheckpointsReturnTimelineInvalidWithoutAllocating() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k LONG, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES (1, 1, 10)");
+            drainWalQueue();
+
+            // MEDIUM-1: truncated LAG checkpoint with large offset under a 4 KiB memory limit must fail with
+            // LV_CHECKPOINT_TIMELINE_INVALID before allocating the 4 MiB ring slab.
+            final String largeLagSql = "SELECT ts, lag(v, 500000) OVER (PARTITION BY k ORDER BY ts) r FROM base";
+            Assert.assertEquals(0, liveViewLegacyWindowCalls(largeLagSql));
+            try (LimitedTracker tracker = new LimitedTracker();
+                 KernelFolding batch = new KernelFolding(largeLagSql, QueryEngine.BATCH, tracker)) {
+                batch.plan.getWindowFactory().openForLiveViewRestore(batch.context);
+                final long usedBefore = tracker.getUsed();
+                tracker.setLimit(usedBefore + 4_096);
+                final ByteBuffer truncated = ByteBuffer.allocate(16 + 16 + 24).order(ByteOrder.LITTLE_ENDIAN);
+                truncated.putInt(1).putInt(ColumnType.LONG).putLong(1);
+                truncated.putLong(1L).putLong(24L);
+                truncated.putLong(0L).putLong(1L).putLong(10L);
+                final CairoException e = Assert.assertThrows(CairoException.class, () -> restoreRawSnapshot(batch, truncated.array()));
+                Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
+                tracker.setLimit(0);
+            }
+
+            // MEDIUM-1: truncated ROWS extremum checkpoint with large frame under a 4 KiB memory limit must fail with
+            // LV_CHECKPOINT_TIMELINE_INVALID before allocating the 8 MiB slab.
+            final String largeRowsExtSql = "SELECT ts, max(v) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 500000 PRECEDING AND CURRENT ROW) r FROM base";
+            Assert.assertEquals(0, liveViewLegacyWindowCalls(largeRowsExtSql));
+            try (LimitedTracker tracker = new LimitedTracker();
+                 KernelFolding batch = new KernelFolding(largeRowsExtSql, QueryEngine.BATCH, tracker)) {
+                batch.plan.getWindowFactory().openForLiveViewRestore(batch.context);
+                final long usedBefore = tracker.getUsed();
+                tracker.setLimit(usedBefore + 4_096);
+                final ByteBuffer truncated = ByteBuffer.allocate(16 + 16 + 32).order(ByteOrder.LITTLE_ENDIAN);
+                truncated.putInt(1).putInt(ColumnType.LONG).putLong(1);
+                truncated.putLong(1L).putLong(32L);
+                truncated.putLong(0L).putLong(0L).putLong(0L).putLong(Numbers.LONG_NULL);
+                final CairoException e = Assert.assertThrows(CairoException.class, () -> restoreRawSnapshot(batch, truncated.array()));
+                Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
+                tracker.setLimit(0);
+            }
+
+            // MEDIUM-1: truncated ROWS aggregate checkpoint must also fail with LV_CHECKPOINT_TIMELINE_INVALID before allocating.
+            final String largeRowsAggSql = "SELECT ts, sum(v::DOUBLE) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 500000 PRECEDING AND CURRENT ROW) r FROM base";
+            Assert.assertEquals(0, liveViewLegacyWindowCalls(largeRowsAggSql));
+            try (LimitedTracker tracker = new LimitedTracker();
+                 KernelFolding batch = new KernelFolding(largeRowsAggSql, QueryEngine.BATCH, tracker)) {
+                batch.plan.getWindowFactory().openForLiveViewRestore(batch.context);
+                final long usedBefore = tracker.getUsed();
+                tracker.setLimit(usedBefore + 4_096);
+                final ByteBuffer truncated = ByteBuffer.allocate(16 + 16 + 32).order(ByteOrder.LITTLE_ENDIAN);
+                truncated.putInt(1).putInt(ColumnType.LONG).putLong(1);
+                truncated.putLong(1L).putLong(32L);
+                truncated.putLong(0L).putLong(0L).putLong(0L).putLong(0L);
+                final CairoException e = Assert.assertThrows(CairoException.class, () -> restoreRawSnapshot(batch, truncated.array()));
+                Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
+                tracker.setLimit(0);
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalAggregatesKeyBeforeValueErrorParity() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k VARCHAR, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES (1, '1', '10.00'), (2, 'bad_key', 'bad_val')");
+            drainWalQueue();
+            // MEDIUM-2: legacy DECIMAL SUM / AVG / AVG(..., scale) always evaluate partition key before arg(0).
+            final String[] queries = {
+                    "SELECT ts, sum(v::DECIMAL(18,2)) OVER (PARTITION BY k::DECIMAL(18,0)::LONG ORDER BY ts) r FROM base",
+                    "SELECT ts, avg(v::DECIMAL(18,2)) OVER (PARTITION BY k::DECIMAL(18,0)::LONG ORDER BY ts) r FROM base",
+                    "SELECT ts, avg(v::DECIMAL(18,2), 4) OVER (PARTITION BY k::DECIMAL(18,0)::LONG ORDER BY ts) r FROM base",
+                    "SELECT ts, sum(v::DECIMAL(18,2)) OVER (PARTITION BY k::DECIMAL(18,0)::LONG ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) r FROM base",
+                    "SELECT ts, avg(v::DECIMAL(18,2), 4) OVER (PARTITION BY k::DECIMAL(18,0)::LONG ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) r FROM base"
+            };
+            for (String sql : queries) {
+                Assert.assertEquals(sql, 0, liveViewLegacyWindowCalls(sql));
+                try (KernelFolding legacy = new KernelFolding(sql, QueryEngine.LEGACY, null);
+                     KernelFolding batch = new KernelFolding(sql, QueryEngine.BATCH, null)) {
+                    final ImplicitCastException expectedErr = Assert.assertThrows(ImplicitCastException.class, () -> legacy.fold(1, 2));
+                    final ImplicitCastException actualErr = Assert.assertThrows(ImplicitCastException.class, () -> batch.fold(1, 2));
+                    TestUtils.assertEquals(expectedErr.getFlyweightMessage(), actualErr.getFlyweightMessage());
+                    TestUtils.assertContains(actualErr.getFlyweightMessage(), "bad_key");
                 }
             }
         });
@@ -499,7 +900,8 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
                     final ByteBuffer bad = ByteBuffer.wrap(page.clone()).order(ByteOrder.LITTLE_ENDIAN);
                     bad.putLong(stateOffset, badPair[0]);
                     bad.putLong(stateOffset + 8, badPair[1]);
-                    Assert.assertThrows(CairoException.class, () -> restoreRawSnapshot(batch, bad.array()));
+                    final CairoException e = Assert.assertThrows(CairoException.class, () -> restoreRawSnapshot(batch, bad.array()));
+                    Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
                 }
             }
         });
@@ -684,6 +1086,7 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
             final long day = 86_400_000_000L;
             execute("INSERT INTO base VALUES "
                     + "(1000, 'a', NULL, NULL, NULL, NULL), "
+                    + "(1500, 'c', NULL, NULL, NULL, NULL), "
                     + "(2000, 'a', 10, -0.0, 1.50m, 10.50m), "
                     + "(3000, 'b', NULL, NULL, NULL, NULL), "
                     + "(4000, 'a', 30, 0.0, 3.50m, 30.50m), "
@@ -700,43 +1103,58 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
                     + "WINDOW w_anc AS (PARTITION BY g ORDER BY ts ANCHOR EXPRESSION timestamp_floor('1d', ts)), "
                     + "w_rows AS (PARTITION BY g ORDER BY ts ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING)";
             final String view2Sql = "SELECT ts, g, "
-                    + "first_value(k) IGNORE NULLS OVER w first_k, first_value(x) IGNORE NULLS OVER w first_x, "
-                    + "first_value(d128) IGNORE NULLS OVER w first_d128 "
+                    + "count(*) OVER w cnt_all, count(x) OVER w cnt_x, sum(x) OVER w sum_x, avg(x) OVER w avg_x, "
+                    + "sum(d32) OVER w sum_d32, avg(d128, 4) OVER w avg_d128, "
+                    + "first_value(k) OVER w first_all_k, first_value(k) IGNORE NULLS OVER w first_k, "
+                    + "first_value(x) IGNORE NULLS OVER w first_x, first_value(d128) IGNORE NULLS OVER w first_d128, "
+                    + "nth_value(k, 2) OVER w nth_k, last_value(k) OVER w last_all_k, last_value(k) IGNORE NULLS OVER w last_k "
                     + "FROM base "
                     + "WINDOW w AS (PARTITION BY g ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW "
                     + "ANCHOR EXPRESSION timestamp_floor('1d', ts))";
+            final String view3Sql = "SELECT ts, g, "
+                    + "last_value(k) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) last_unb_k, "
+                    + "max(k) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) max_hi0_k, "
+                    + "min(x) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) min_hi0_x "
+                    + "FROM base";
 
             Assert.assertEquals(0, liveViewLegacyWindowCalls(view1Sql));
             Assert.assertEquals(0, liveViewLegacyWindowCalls(view2Sql));
+            Assert.assertEquals(0, liveViewLegacyWindowCalls(view3Sql));
 
-            // Create two pairs of live views: one pair starts on LEGACY (lv1_leg, lv2_leg), one pair starts on BATCH (lv1_bat, lv2_bat).
+            // Create pairs of live views: one set starts on LEGACY (lv*_leg), one set starts on BATCH (lv*_bat).
             selectEngine(QueryEngine.LEGACY);
             execute("CREATE LIVE VIEW lv1_leg FLUSH EVERY 100ms START FROM BEGINNING AS " + view1Sql);
             execute("CREATE LIVE VIEW lv2_leg FLUSH EVERY 100ms START FROM BEGINNING AS " + view2Sql);
+            execute("CREATE LIVE VIEW lv3_leg FLUSH EVERY 100ms START FROM BEGINNING AS " + view3Sql);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveRefreshToQuiescence(job);
                 assertNoRefreshFaults("lv1_leg");
                 assertNoRefreshFaults("lv2_leg");
+                assertNoRefreshFaults("lv3_leg");
             }
 
             selectEngine(QueryEngine.BATCH);
             execute("CREATE LIVE VIEW lv1_bat FLUSH EVERY 100ms START FROM BEGINNING AS " + view1Sql);
             execute("CREATE LIVE VIEW lv2_bat FLUSH EVERY 100ms START FROM BEGINNING AS " + view2Sql);
+            execute("CREATE LIVE VIEW lv3_bat FLUSH EVERY 100ms START FROM BEGINNING AS " + view3Sql);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveRefreshToQuiescence(job);
                 assertNoRefreshFaults("lv1_bat");
                 assertNoRefreshFaults("lv2_bat");
+                assertNoRefreshFaults("lv3_bat");
             }
 
             assertViewsEqualBitForBit("lv1_leg", "lv1_bat");
             assertViewsEqualBitForBit("lv2_leg", "lv2_bat");
+            assertViewsEqualBitForBit("lv3_leg", "lv3_bat");
 
-            // Swap engines across restart: lv1_leg/lv2_leg (written by LEGACY) now restore & refresh on BATCH,
-            // while lv1_bat/lv2_bat (written by BATCH) now restore & refresh on LEGACY!
+            // Swap engines across restart: lv*_leg (written by LEGACY) now restore & refresh on BATCH,
+            // while lv*_bat (written by BATCH) now restore & refresh on LEGACY!
             // Insert incremental Day 2 rows (anchor crossing) + an out-of-order Day 1 row (O3 repair)!
             execute("INSERT INTO base VALUES "
                     + "(2500, 'a', 5, 1.25, 0.50m, 5.50m), "
                     + "(" + (day + 1000) + ", 'a', NULL, NULL, NULL, NULL), "
+                    + "(" + (day + 1500) + ", 'c', NULL, NULL, NULL, NULL), "
                     + "(" + (day + 2000) + ", 'a', 40, -0.5, 4.00m, 40.00m), "
                     + "(" + (day + 3000) + ", 'a', 15, 3.0, 1.50m, 15.00m), "
                     + "(" + (day + 4000) + ", 'b', 99, 9.0, 9.90m, 99.90m)");
@@ -749,15 +1167,19 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
                 driveRefreshToQuiescence(job);
                 assertNoRefreshFaults("lv1_leg");
                 assertNoRefreshFaults("lv2_leg");
+                assertNoRefreshFaults("lv3_leg");
                 assertNoRefreshFaults("lv1_bat");
                 assertNoRefreshFaults("lv2_bat");
+                assertNoRefreshFaults("lv3_bat");
             }
             assertViewsEqualBitForBit("lv1_leg", "lv1_bat");
             assertViewsEqualBitForBit("lv2_leg", "lv2_bat");
+            assertViewsEqualBitForBit("lv3_leg", "lv3_bat");
 
             // Now restart with LEGACY restoring checkpoints persisted by BATCH, then insert another incremental WAL commit!
             execute("INSERT INTO base VALUES "
                     + "(" + (day + 5000) + ", 'a', 60, 0.0, 6.00m, 60.00m), "
+                    + "(" + (day + 5500) + ", 'c', 12, -3.5, 1.20m, 12.00m), "
                     + "(" + (day + 6000) + ", 'b', 50, -2.0, 5.00m, 50.00m)");
             drainWalQueue();
 
@@ -767,11 +1189,14 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
                 driveRefreshToQuiescence(job);
                 assertNoRefreshFaults("lv1_leg");
                 assertNoRefreshFaults("lv2_leg");
+                assertNoRefreshFaults("lv3_leg");
                 assertNoRefreshFaults("lv1_bat");
                 assertNoRefreshFaults("lv2_bat");
+                assertNoRefreshFaults("lv3_bat");
             }
             assertViewsEqualBitForBit("lv1_leg", "lv1_bat");
             assertViewsEqualBitForBit("lv2_leg", "lv2_bat");
+            assertViewsEqualBitForBit("lv3_leg", "lv3_bat");
         });
     }
 
@@ -861,14 +1286,14 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
         });
     }
 
-    private void assertSweepParity(String sql, int survivorStride, boolean expectMemoryReclaim) throws SqlException {
-        assertSweepParity(sql, survivorStride, expectMemoryReclaim, null, null);
+    private void assertSweepParity(String sql, int survivorStride, boolean isMemoryReclaimExpected) throws SqlException {
+        assertSweepParity(sql, survivorStride, isMemoryReclaimExpected, null, null);
     }
 
     private void assertSweepParity(
             String sql,
             int survivorStride,
-            boolean expectMemoryReclaim,
+            boolean isMemoryReclaimExpected,
             @Nullable long[] rowsExtremumSpec,
             @Nullable int[] rowsExtremumWidths
     ) throws SqlException {
@@ -895,12 +1320,12 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
                 for (int i = 0; i < legacyFns.size(); i++) {
                     legacyFns.getQuick(i).retainPartitions(survivors, survivorKeys, false);
                 }
-                final long before = expectMemoryReclaim ? Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION) : 0;
+                final long before = isMemoryReclaimExpected ? Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION) : 0;
                 final ObjList<WindowFunction> batchFns = batch.plan.getWindowFactory().getWindowFunctions();
                 for (int i = 0; i < batchFns.size(); i++) {
                     batchFns.getQuick(i).retainPartitions(survivors, survivorKeys, false);
                 }
-                if (expectMemoryReclaim) {
+                if (isMemoryReclaimExpected) {
                     final long after = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION);
                     Assert.assertTrue("expected native memory reclaim before=" + before + ", after=" + after, after < before);
                 }
@@ -1047,6 +1472,29 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
         return header + String.join("\n", partitions);
     }
 
+    private static void assertRowsExtremumCorruptRejected(
+            KernelFolding target,
+            long loIdx,
+            long dqStart,
+            long dqEnd,
+            long[] ring,
+            long[] deque
+    ) {
+        final int stateBytes = (3 + ring.length + deque.length) * Long.BYTES;
+        final ByteBuffer page = ByteBuffer.allocate(16 + 16 + stateBytes).order(ByteOrder.LITTLE_ENDIAN);
+        page.putInt(1).putInt(ColumnType.LONG).putLong(1);
+        page.putLong(1L).putLong(stateBytes);
+        page.putLong(loIdx).putLong(dqStart).putLong(dqEnd);
+        for (long v : ring) {
+            page.putLong(v);
+        }
+        for (long v : deque) {
+            page.putLong(v);
+        }
+        final CairoException e = Assert.assertThrows(CairoException.class, () -> restoreRawSnapshot(target, page.array()));
+        Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
+    }
+
     private static void assertExactFoldEqual(KernelFolding expected, KernelFolding actual, long lo, long hi) throws SqlException {
         Assert.assertEquals(expected.foldWithDoubleBits(lo, hi), actual.foldWithDoubleBits(lo, hi));
     }
@@ -1154,8 +1602,8 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
     private void assertViewsEqualBitForBit(String expectedView, String actualView) throws SqlException {
         final QueryEngine saved = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-        try (RecordCursorFactory ef = engine.select("SELECT * FROM " + expectedView + " ORDER BY ts, g", sqlExecutionContext);
-             RecordCursorFactory af = engine.select("SELECT * FROM " + actualView + " ORDER BY ts, g", sqlExecutionContext);
+        try (RecordCursorFactory ef = engine.select("SELECT * FROM " + expectedView + " ORDER BY 1, 2", sqlExecutionContext);
+             RecordCursorFactory af = engine.select("SELECT * FROM " + actualView + " ORDER BY 1, 2", sqlExecutionContext);
              RecordCursor ec = ef.getCursor(sqlExecutionContext);
              RecordCursor ac = af.getCursor(sqlExecutionContext)) {
             final var meta = ef.getMetadata();

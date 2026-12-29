@@ -24,8 +24,9 @@
 
 package io.questdb.griffin.batch.window;
 
-import io.questdb.griffin.batch.agg.AggregateArguments;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.batch.agg.AggregateArguments;
 import io.questdb.griffin.engine.functions.window.AbstractBivariateStatWindowFunctionFactory;
 import io.questdb.griffin.engine.functions.window.AbstractStdDevDoubleWindowFunctionFactory;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
@@ -936,6 +937,7 @@ final class WindowFrameKernels {
         final long frameSize;
         final boolean isCurrentIncluded;
         final boolean isMax;
+        final long maxDequeAtRest;
         final int shift;
         final long slabBytes;
         final int tag;
@@ -952,6 +954,7 @@ final class WindowFrameKernels {
             this.bufferSize = -lo;
             this.frameSize = hi - lo + (hi < 0 ? 1 : 0);
             this.dequeBufferSize = hi - lo + 1;
+            this.maxDequeAtRest = dequeBufferSize - 1;
             this.dequeOffset = bufferSize << shift;
             this.slabBytes = (bufferSize + dequeBufferSize) << shift;
         }
@@ -1012,6 +1015,10 @@ final class WindowFrameKernels {
                             break;
                         }
                     }
+                    if (dqEnd - dqStart >= dqSize) {
+                        throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                                .put("live view extremum ROWS deque invariant violated");
+                    }
                     long insertIdx = dqEnd;
                     if (insertIdx >= dqSize) {
                         insertIdx -= dqSize;
@@ -1056,7 +1063,7 @@ final class WindowFrameKernels {
             }
         }
 
-        private boolean isBetter(long candidate, long existing) {
+        boolean isBetter(long candidate, long existing) {
             final int comparison = switch (tag) {
                 case ColumnType.DOUBLE -> isMax ? Double.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing))
                         : Numbers.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing));
@@ -1067,7 +1074,7 @@ final class WindowFrameKernels {
             return isMax ? comparison > 0 : comparison < 0;
         }
 
-        private boolean isEqual(long left, long right) {
+        boolean isEqual(long left, long right) {
             return switch (tag) {
                 // Legacy equates -0.0 and +0.0 on eviction via primitive ==.
                 case ColumnType.DOUBLE -> Unsafe.getDouble(left) == Unsafe.getDouble(right);

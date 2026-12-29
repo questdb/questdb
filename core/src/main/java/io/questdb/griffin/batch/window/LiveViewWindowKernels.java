@@ -321,6 +321,7 @@ public final class LiveViewWindowKernels implements QuietCloseable {
                 || kernel instanceof WindowLagKernel.FixedRing
                 || kernel instanceof WindowFrameKernels.Extremum
                 || kernel instanceof WindowFrameKernels.LiveViewRowsExtremum
+                || kernel instanceof WindowDecimalKernels.Accumulate
                 || kernel instanceof WindowFrameKernels.Accumulate accumulate && accumulate.readsKeyBeforeValue();
     }
 

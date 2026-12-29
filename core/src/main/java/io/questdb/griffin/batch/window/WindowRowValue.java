@@ -102,7 +102,8 @@ final class WindowRowValue implements QuietCloseable {
 
     static @Nullable WindowRowValue of(FunctionExpression call, WindowKernel kernel, WindowPlan plan, OutputSchema input, RecordMetadata base,
                                        ExecutionScope scope) throws SqlException {
-        final boolean isCapture = kernel instanceof WindowValueKernels.RunningValue;
+        final boolean isCapture = kernel instanceof WindowValueKernels.RunningValue
+                || kernel instanceof WindowValueKernels.NonNullRange nonNullRange && nonNullRange.isSingleCapture();
         if (!isCapture && !BatchWindowCompiler.hasDefault(call)) {
             return null;
         }
