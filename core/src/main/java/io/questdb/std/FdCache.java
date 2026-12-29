@@ -25,6 +25,7 @@
 package io.questdb.std;
 
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import org.jetbrains.annotations.Nullable;
@@ -155,16 +156,6 @@ public class FdCache {
         }
     }
 
-    /**
-     * Evicts a path from the lookup map without performing filesystem I/O.
-     * Callers that unlink files outside {@link #remove(LPSZ)} (such as recursive directory removal)
-     * use this to prevent deleted paths from serving stale inodes without holding the cache monitor
-     * across unlink syscalls.
-     */
-    public synchronized void evictPath(LPSZ lpsz) {
-        openFdMapByPath.remove(lpsz);
-    }
-
     public synchronized long getOpenCachedFileCount() {
         return openFdMapByFd.size();
     }
@@ -252,6 +243,22 @@ public class FdCache {
      */
     public synchronized int renameDurable(LPSZ oldName, LPSZ newName) {
         return rename0(oldName, newName, true);
+    }
+
+    /**
+     * Removes an empty directory and evicts its path (both with and without trailing separator) from the cache.
+     */
+    public synchronized boolean rmdir(Path path) {
+        openFdMapByPath.remove(path.$());
+        final int len = path.size();
+        if (len > 1 && path.byteAt(len - 1) == Files.SEPARATOR) {
+            openFdMapByPath.remove(path.trimTo(len - 1).$());
+            path.slash().$();
+        } else if (len > 0 && path.byteAt(len - 1) != Files.SEPARATOR) {
+            openFdMapByPath.remove(path.slash().$());
+            path.trimTo(len).$();
+        }
+        return Files.rmdir(path.ptr());
     }
 
     private int rename0(LPSZ oldName, LPSZ newName, boolean isDurable) {

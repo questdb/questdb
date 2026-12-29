@@ -5829,7 +5829,9 @@ public class CairoEngine implements Closeable, WriterSource {
             // no sequencer. A short read gives -1.
             final FilesFacade ff = configuration.getFilesFacade();
             path.trimTo(pathLen).concat(viewToken).concat(WalUtils.SEQ_DIR).concat(WalUtils.TXNLOG_FILE_NAME);
-            final long fd = TableUtils.openRO(ff, path.$(), LOG);
+            final long fd = configuration.getBypassWalFdCache()
+                    ? TableUtils.openRONoCache(ff, path.$(), LOG)
+                    : TableUtils.openRO(ff, path.$(), LOG);
             final long publishedTxn;
             try {
                 publishedTxn = ff.readNonNegativeLong(fd, TableTransactionLogFile.MAX_TXN_OFFSET_64);

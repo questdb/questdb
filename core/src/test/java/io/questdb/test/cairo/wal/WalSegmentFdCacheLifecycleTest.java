@@ -55,6 +55,7 @@ import io.questdb.std.LongHashSet;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.DirectString;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8String;
@@ -312,21 +313,47 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
             };
 
             try (CairoEngine dynEngine = new CairoEngine(dynamicConfig)) {
-                dynEngine.execute("CREATE TABLE dyn_tbl (ts TIMESTAMP, v LONG, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                dynEngine.execute("CREATE TABLE dyn_tbl (ts TIMESTAMP, v LONG, s STRING, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 final TableToken token = dynEngine.verifyTableName("dyn_tbl");
 
-                // Commit 4 transactions into wal1/0 so we can reuse long-lived readers and writer across bypass transitions.
+                // Seed and apply one clean-band symbol so a fresh WAL writer hardlinks sym.{o,c,k,v} into wal2/.
+                try (WalWriter seedWal = dynEngine.getWalWriter(token)) {
+                    final TableWriter.Row row = seedWal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z"));
+                    row.putLong(1, -1);
+                    row.putStr(2, "seed");
+                    row.putSym(3, "clean_sym_0");
+                    row.append();
+                    seedWal.commit();
+                }
+                try (ApplyWal2TableJob seedApply = new ApplyWal2TableJob(dynEngine, 0)) {
+                    seedApply.applyWalDirect(token, Job.RUNNING_STATUS);
+                }
+                dynEngine.releaseAllWalWriters();
+
+                // Commit 4 transactions into wal2/0 (referencing clean_sym_0) to reuse live readers across bypass flips.
                 try (WalWriter wal = dynEngine.getWalWriter(token)) {
                     for (int i = 0; i < 4; i++) {
-                        final TableWriter.Row row = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z") + i * 1_000_000L);
+                        final TableWriter.Row row = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:00:01.000000Z") + i * 1_000_000L);
                         row.putLong(1, i);
                         row.putStr(2, "v" + i);
+                        row.putSym(3, i == 0 ? "clean_sym_0" : "sym_" + i);
                         row.append();
                         wal.commit();
                     }
                 }
 
-                // 1. Long-lived WalEventReader, WalReader, SequencerMetadata, TableTransactionLogV2, and TableSequencerAPI.
+                // Create an unapplied table + mat view so wal_tables() and mat-view boot exercise SEQ_DIR/_txnlog opens.
+                dynEngine.execute("CREATE TABLE dyn_tbl_uninit (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                dynEngine.execute("INSERT INTO dyn_tbl_uninit VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+                dynEngine.execute(
+                        "CREATE MATERIALIZED VIEW dyn_tbl_mv AS ("
+                                + "SELECT ts, sum(v) s FROM dyn_tbl_uninit SAMPLE BY 1h"
+                                + ") PARTITION BY DAY"
+                );
+                final DirectString symView = new DirectString();
+
+                // 1. Long-lived WalEventReader, WalReader (incl. clean-band symbol map), SequencerMetadata,
+                // TableTransactionLogV2, TableSequencerAPI, and wal_tables().
                 try (
                         Path path = new Path();
                         WalEventReader eventReader = new WalEventReader(dynamicConfig);
@@ -340,14 +367,15 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                     cachedOpens.set(0);
                     noCacheOpens.set(0);
 
-                    path.of(dynamicConfig.getDbRoot()).concat(token).concat("wal1").concat("0");
+                    path.of(dynamicConfig.getDbRoot()).concat(token).concat("wal2").concat("0");
                     final WalEventCursor c1 = eventReader.of(path, 0);
                     Assert.assertEquals(0, c1.getDataInfo().getStartRowID());
                     eventReader.close();
 
-                    walReader.of(token, "wal1", 0, 4);
+                    walReader.of(token, "wal2", 0, 4);
                     final WalDataCursor dc1 = walReader.getDataCursor();
                     Assert.assertTrue(dc1.hasNext());
+                    Assert.assertEquals("clean_sym_0", walReader.getSymbolValue(3, 0, symView).toString());
                     walReader.close();
 
                     path.of(dynamicConfig.getDbRoot()).concat(token).concat(WalUtils.SEQ_DIR);
@@ -369,14 +397,15 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                     cachedOpens.set(0);
                     noCacheOpens.set(0);
 
-                    path.of(dynamicConfig.getDbRoot()).concat(token).concat("wal1").concat("0");
+                    path.of(dynamicConfig.getDbRoot()).concat(token).concat("wal2").concat("0");
                     final WalEventCursor c2 = eventReader.of(path, 0);
                     Assert.assertEquals(0, c2.getDataInfo().getStartRowID());
                     eventReader.close();
 
-                    walReader.of(token, "wal1", 0, 4);
+                    walReader.of(token, "wal2", 0, 4);
                     final WalDataCursor dc2 = walReader.getDataCursor();
                     Assert.assertTrue(dc2.hasNext());
+                    Assert.assertEquals("clean_sym_0", walReader.getSymbolValue(3, 0, symView).toString());
                     walReader.close();
 
                     path.of(dynamicConfig.getDbRoot()).concat(token).concat(WalUtils.SEQ_DIR);
@@ -387,6 +416,16 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                     bucket.clear();
                     dynEngine.getTableSequencerAPI().forAllWalTables(bucket, false, (id, tt, lastTxn) -> {
                     });
+                    // Exercise WalTableListFunctionFactory (wal_tables()) on uninitialized tables under bypass == true.
+                    try (SqlExecutionContext dynCtx = TestUtils.createSqlExecutionCtx(dynEngine)) {
+                        assertQuery("SELECT count() >= 3 FROM wal_tables()")
+                                .withEngine(dynEngine)
+                                .withContext(dynCtx)
+                                .expectSize()
+                                .noRandomAccess()
+                                .noLeakCheck()
+                                .returns("column\ntrue\n");
+                    }
                     Assert.assertEquals("bypass readers must not use openRO", 0, cachedOpens.get());
                     Assert.assertTrue("bypass readers must open via openRONoCache", noCacheOpens.get() > 0);
 
@@ -419,7 +458,7 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                         cachedOpens.set(0);
                         noCacheOpens.set(0);
                         applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
-                        Assert.assertEquals(4, dynEngine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                        Assert.assertEquals(5, dynEngine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
                         Assert.assertTrue("cached apply must open WAL files via openRO", cachedOpens.get() > 0);
                         Assert.assertEquals("cached apply must not bypass FdCache", 0, noCacheOpens.get());
 
@@ -429,13 +468,14 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                             final TableWriter.Row row = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:00:08.000000Z"));
                             row.putLong(1, 88);
                             row.putStr(2, "bypassed");
+                            row.putSym(3, "clean_sym_0");
                             row.append();
                             wal.commit();
                         }
                         cachedOpens.set(0);
                         noCacheOpens.set(0);
                         applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
-                        Assert.assertEquals(5, dynEngine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                        Assert.assertEquals(6, dynEngine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
                         Assert.assertEquals("bypassed writer must not open WAL files via FdCache", 0, cachedOpens.get());
                         Assert.assertTrue("bypassed writer must open WAL files via openRONoCache", noCacheOpens.get() > 0);
                         synchronized (openWalColumnFds) {
@@ -448,13 +488,14 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                             final TableWriter.Row row = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:00:10.000000Z"));
                             row.putLong(1, 99);
                             row.putStr(2, "cached");
+                            row.putSym(3, "clean_sym_0");
                             row.append();
                             wal.commit();
                         }
                         cachedOpens.set(0);
                         noCacheOpens.set(0);
                         applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
-                        Assert.assertEquals(6, dynEngine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                        Assert.assertEquals(7, dynEngine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
                         Assert.assertTrue("re-enabled cache writer must resume cached opens", cachedOpens.get() > 0);
                         Assert.assertEquals("re-enabled cache writer must not bypass FdCache", 0, noCacheOpens.get());
                     }
@@ -469,6 +510,7 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                             final TableWriter.Row row = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:01:00.000000Z") + i * 1_000_000L);
                             row.putLong(1, 200 + i);
                             row.putStr(2, "mid_cache_" + i);
+                            row.putSym(3, "clean_sym_0");
                             row.append();
                             wal.commit();
                         }
@@ -505,6 +547,27 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                         }
                     }
                 }
+            }
+
+            // Phase E: boot a fresh CairoEngine with bypass == true to verify mat-view boot
+            // (CairoEngine.loadMatViewUnappliedWal) and wal_tables() bypass FdCache for SEQ_DIR/_txnlog.
+            bypass.set(true);
+            cachedOpens.set(0);
+            noCacheOpens.set(0);
+            try (CairoEngine restarted = new CairoEngine(dynamicConfig)) {
+                restarted.load();
+                restarted.buildViewGraphs();
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(restarted)) {
+                    assertQuery("SELECT count() >= 3 FROM wal_tables()")
+                            .withEngine(restarted)
+                            .withContext(ctx)
+                            .expectSize()
+                            .noRandomAccess()
+                            .noLeakCheck()
+                            .returns("column\ntrue\n");
+                }
+                Assert.assertEquals("restarted engine under bypass == true must not open WAL/seq via openRO", 0, cachedOpens.get());
+                Assert.assertTrue("restarted engine under bypass == true must open WAL/seq via openRONoCache", noCacheOpens.get() > 0);
             }
         });
     }
@@ -801,6 +864,114 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
     @Test
     public void testMidBlockBypassDisableDoesNotCacheReplacedSegmentFdsSmall() throws Exception {
         assertMidBlockBypassDisableDoesNotCacheReplacedSegmentFds(60, 100, 10, 150);
+    }
+
+    @Test
+    public void testMidLoopBypassSandwichFlipDoesNotCacheBypassedFds() throws Exception {
+        final AtomicBoolean bypass = new AtomicBoolean(false);
+        final AtomicInteger noCacheOpens = new AtomicInteger();
+        final LongHashSet openSegFds = new LongHashSet();
+        final String seg10 = "wal1" + Files.SEPARATOR + "0" + Files.SEPARATOR;
+
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                synchronized (openSegFds) {
+                    openSegFds.remove(fd);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd != -1 && Utf8s.containsAscii(name, seg10) && isColumnDataFile(name)) {
+                    synchronized (openSegFds) {
+                        openSegFds.add(fd);
+                    }
+                    // Flip bypass true strictly after ts.d opens so b.d opens via openRONoCache.
+                    if (Utf8s.endsWithAscii(name, Files.SEPARATOR + "ts.d")) {
+                        bypass.set(true);
+                    }
+                }
+                return fd;
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                final long fd = super.openRONoCache(name);
+                if (fd != -1 && Utf8s.containsAscii(name, seg10) && isColumnDataFile(name)) {
+                    noCacheOpens.incrementAndGet();
+                    synchronized (openSegFds) {
+                        openSegFds.add(fd);
+                    }
+                    // Flip bypass back false strictly before c.d opens so both mmapSegments entry and exit see false.
+                    if (Utf8s.endsWithAscii(name, Files.SEPARATOR + "b.d")) {
+                        bypass.set(false);
+                    }
+                }
+                return fd;
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            final String dbRoot = temp.newFolder("sandwich_root").getAbsolutePath();
+            final CairoConfiguration cfg = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public String getDbRoot() {
+                    return dbRoot;
+                }
+
+                @Override
+                public int getDebugWalApplyMaxTxnBlockSize() {
+                    return 1;
+                }
+
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return ff;
+                }
+
+                @Override
+                public int getWalMaxSegmentFileDescriptorsCache() {
+                    return bypass.get() ? 0 : 30;
+                }
+            };
+
+            try (CairoEngine eng = new CairoEngine(cfg)) {
+                eng.execute("CREATE TABLE t (ts TIMESTAMP, b LONG, c LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken token = eng.verifyTableName("t");
+
+                try (WalWriter wal = eng.getWalWriter(token)) {
+                    for (int i = 0; i < 2; i++) {
+                        final TableWriter.Row r = wal.newRow(MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z") + i * 1_000_000L);
+                        r.putLong(1, 10L + i);
+                        r.putLong(2, 20L + i);
+                        r.append();
+                        wal.commit();
+                    }
+                }
+
+                try (
+                        TableWriter writer = eng.getWriter(token, "sandwich-test");
+                        TransactionLogCursor cursor = eng.getTableSequencerAPI().getCursor(token, 0);
+                        Path walPath = new Path()
+                ) {
+                    writer.readWalTxnDetails(cursor);
+                    Assert.assertFalse("txn 1 must not be last segment usage", writer.getWalTnxDetails().isLastSegmentUsage(1));
+                    walPath.of(dbRoot).concat(token).concat("wal1").concat("0");
+                    writer.commitWalInsertTransactions(walPath, 1, new TableWriterPressureControlImpl(cfg), 0);
+                    Assert.assertEquals("b.d must open via openRONoCache during mid-loop flip", 1, noCacheOpens.get());
+                    synchronized (openSegFds) {
+                        Assert.assertEquals(
+                                "segment containing a bypassed column FD must never be cached in walFdCache",
+                                0,
+                                openSegFds.size()
+                        );
+                    }
+                }
+            }
+        });
     }
 
     @Test

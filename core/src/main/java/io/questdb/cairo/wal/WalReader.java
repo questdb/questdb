@@ -603,7 +603,8 @@ public class WalReader implements Closeable {
                 path.trimTo(rootLen),
                 metadata.getColumnName(col),
                 COLUMN_NAME_TXN_NONE,
-                cleanSymbolCount
+                cleanSymbolCount,
+                true
         );
         cleanSymbolReaders.extendAndSet(col, cleanReader);
         return cleanReader;

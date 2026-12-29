@@ -313,6 +313,9 @@ public class TableWriterSegmentFileCache {
                                 CairoConfiguration.O_NONE
                         );
                         untakenDataFd = -1;
+                        if (auxMem.isBypassedFdCache() || dataMem.isBypassedFdCache()) {
+                            hasBypassedFiles = true;
+                        }
                     } else {
                         MemoryCMOR primary = walColumnMemoryPool.pop();
                         walMappedColumns.add(primary);
@@ -337,6 +340,9 @@ public class TableWriterSegmentFileCache {
                                 MemoryTag.MMAP_TABLE_WRITER,
                                 CairoConfiguration.O_NONE
                         );
+                        if (primary.isBypassedFdCache()) {
+                            hasBypassedFiles = true;
+                        }
                     }
                     walPath.trimTo(walPathLen);
                 } else {

@@ -998,7 +998,12 @@ public final class Files {
 
     private native static short readNonNegativeShort(int fd, long offset);
 
-    private native static boolean rmdir(long lpsz);
+    private static boolean rmdir(Path path) {
+        if (FS_CACHE_ENABLED) {
+            return fdCache.rmdir(path);
+        }
+        return rmdir(path.ptr());
+    }
 
     private static int rmdir(Path path, boolean haltOnFail, int recursiveDepth, int maxRecursiveDepth, Log log) {
         if (recursiveDepth >= maxRecursiveDepth) {
@@ -1021,13 +1026,8 @@ public final class Files {
                     final LPSZ lpsz = path.trimTo(len).concat(nameUtf8Ptr).$();
                     type = findType(pFind);
                     if (type == Files.DT_FILE) {
-                        final boolean removed = remove(lpsz.ptr());
-                        final int errno = removed ? 0 : Os.errno();
-                        if (FS_CACHE_ENABLED) {
-                            fdCache.evictPath(lpsz);
-                        }
-                        if (!removed) {
-                            if (haltOnFail || Files.isSecurityError(errno)) {
+                        if (!remove(lpsz)) {
+                            if (haltOnFail || Files.isSecurityError(Os.errno())) {
                                 return -maxDepth - 1;
                             }
                         }
@@ -1060,7 +1060,7 @@ public final class Files {
                     return Math.max(maxDepth, res);
                 }
             } else {
-                return rmdir(path.ptr()) ? maxDepth : -maxDepth - 1;
+                return rmdir(path) ? maxDepth : -maxDepth - 1;
             }
         }
         return -maxDepth - 1;
@@ -1116,6 +1116,8 @@ public final class Files {
     static native int rename(long lpszOld, long lpszNew);
 
     static native int renameDurable0(long lpszOld, long lpszNew);
+
+    native static boolean rmdir(long lpsz);
 
     /**
      * Removes directory recursively. When function fails the caller has to check Os.errno() for the diagnostics.

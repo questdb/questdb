@@ -1893,6 +1893,8 @@ public class FilesTest {
         try {
             assertMemoryLeak(() -> {
                 final File dir = temporaryFolder.newFolder("rmdir_evict");
+                final File subDir = new File(dir, "sub");
+                Assert.assertTrue(subDir.mkdir());
                 final File file = new File(dir, "col.d");
                 final File target1 = temporaryFolder.newFile("link_target_1.d");
                 final File target2 = temporaryFolder.newFile("link_target_2.d");
@@ -1903,16 +1905,23 @@ public class FilesTest {
 
                 try (
                         Path dirPath = new Path().of(dir.getAbsolutePath());
+                        Path subDirPath = new Path().of(subDir.getAbsolutePath());
                         Path filePath = new Path().of(file.getAbsolutePath());
                         Path target1Path = new Path().of(target1.getAbsolutePath());
                         Path target2Path = new Path().of(target2.getAbsolutePath());
                         Path linkPath = new Path().of(link.getAbsolutePath())
                 ) {
                     Assert.assertEquals(0, Files.softLink(target1Path.$(), linkPath.$()));
+                    long dirFd1 = Files.openRO(dirPath.$());
+                    long subDirFd1 = Files.openRO(subDirPath.slash().$());
                     long fd1 = Files.openRO(filePath.$());
                     long linkFd1 = Files.openRO(linkPath.$());
+                    Assert.assertTrue(dirFd1 > -1);
+                    Assert.assertTrue(subDirFd1 > -1);
                     Assert.assertTrue(fd1 > -1);
                     Assert.assertTrue(linkFd1 > -1);
+                    long dirFd2 = -1;
+                    long subDirFd2 = -1;
                     long fd2 = -1;
                     long fd3 = -1;
                     long linkFd2 = -1;
@@ -1923,10 +1932,25 @@ public class FilesTest {
                         Assert.assertTrue(Files.rmdir(dirPath.slash(), true));
                         Assert.assertFalse(dir.exists());
 
-                        // Recreate the directory, regular file, and symlink at the exact same paths.
-                        Assert.assertTrue(dir.mkdirs());
+                        // Removing an already-deleted directory must fail and preserve ENOENT in Os.errno().
+                        Assert.assertFalse(Files.rmdir(dirPath, true));
+                        Assert.assertTrue(
+                                "rmdir on missing directory must preserve ENOENT",
+                                Files.isErrnoFileDoesNotExist(Os.errno())
+                        );
+
+                        // Recreate the directory, subdirectory, regular file, and symlink at the exact same paths.
+                        Assert.assertTrue(subDir.mkdirs());
                         TestUtils.writeStringToFile(file, "new-segment-content");
                         Assert.assertEquals(0, Files.softLink(target2Path.$(), linkPath.$()));
+
+                        dirFd2 = Files.openRO(dirPath.of(dir.getAbsolutePath()).$());
+                        Assert.assertTrue(dirFd2 > -1);
+                        Assert.assertNotEquals("reopened dir after rmdir must not reuse unlinked OS fd", Files.toOsFd(dirFd1), Files.toOsFd(dirFd2));
+
+                        subDirFd2 = Files.openRO(subDirPath.of(subDir.getAbsolutePath()).slash().$());
+                        Assert.assertTrue(subDirFd2 > -1);
+                        Assert.assertNotEquals("reopened subdir with trailing slash after parent rmdir must not reuse unlinked OS fd", Files.toOsFd(subDirFd1), Files.toOsFd(subDirFd2));
 
                         fd2 = Files.openRO(filePath.$());
                         Assert.assertTrue(fd2 > -1);
@@ -1978,6 +2002,18 @@ public class FilesTest {
                         }
                         if (fd1 > -1) {
                             Files.close(fd1);
+                        }
+                        if (subDirFd2 > -1) {
+                            Files.close(subDirFd2);
+                        }
+                        if (subDirFd1 > -1) {
+                            Files.close(subDirFd1);
+                        }
+                        if (dirFd2 > -1) {
+                            Files.close(dirFd2);
+                        }
+                        if (dirFd1 > -1) {
+                            Files.close(dirFd1);
                         }
                     }
                 }
