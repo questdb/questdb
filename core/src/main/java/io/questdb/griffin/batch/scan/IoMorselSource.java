@@ -372,6 +372,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             prefilterState = PREFILTER_NONE;
             measure(current);
             if (current.isPrefilter) {
+                planFollowingWindow();
                 final boolean isWarmInline = scan.getQueue().isWarmNonBlocking();
                 if (!isWarmInline && !isMemoryLimited()) {
                     if (ahead == null && readLo < readHi && hasRoomAhead()) {
@@ -655,8 +656,9 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             return true;
         }
         final boolean isNextPrefilter = isNextWindowPrefiltered();
-        final long nextRowBytes = isNextPrefilter ? prefilterColWidth : nextPlannedRowBytes();
-        final long curRowBytes = current != null && current.isPrefilter ? prefilterColWidth : nextRowBytes;
+        final long prefilterRowBytes = prefilterColWidth + Integer.BYTES;
+        final long nextRowBytes = isNextPrefilter ? prefilterRowBytes : nextPlannedRowBytes();
+        final long curRowBytes = current != null && current.isPrefilter ? prefilterRowBytes : nextRowBytes;
         final long curBytes = current != null ? current.window.getRowCount() * curRowBytes : 0;
         final long nextRows = isNextPrefilter ? nextPrefilterWindowRows() : nextWindowRows(nextRowBytes, windowRowLimit);
         return curBytes + nextRows * nextRowBytes <= budget.effective();
@@ -1306,7 +1308,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
                 return false;
             }
             final int col = sp.columnIndex();
-            if (col < 0 || col >= metadata.getColumnCount() || isUnread(col) || isVariableWidth(col)) {
+            if (col < 0 || col >= metadata.getColumnCount() || isUnread(col)
+                    || ColumnType.isVarSize(metadata.getColumnType(col))) {
                 isPrefilterDense = true;
                 return false;
             }
@@ -1357,12 +1360,13 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         if (windowByteGrant > 0 && windowByteGrant < maxBytes) {
             maxBytes = windowByteGrant;
         }
-        int rows = (int) Math.max(batchRows, (maxBytes / prefilterColWidth) / batchRows * batchRows);
+        final long prefilterRowBytes = prefilterColWidth + Integer.BYTES;
+        int rows = (int) Math.max(batchRows, (maxBytes / prefilterRowBytes) / batchRows * batchRows);
         if (windowRowLimit > 0) {
             rows = Math.min(rows, windowRowLimit);
         }
         final boolean isRestSmall = unread - rows < batchRows && (unread <= rows || !isMemoryLimited() || maxBytes == 0
-                || unread * prefilterColWidth <= maxBytes);
+                || unread * prefilterRowBytes <= maxBytes);
         return (int) (isRestSmall ? unread : rows);
     }
 
@@ -1566,14 +1570,32 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
                 served = (int) current.window.getRowCount();
                 return false;
             }
-            final WindowStorage storage = takeStorage(nextPrefilterPayloadByteLimit());
+            final long byteLimit = nextPrefilterPayloadByteLimit();
+            final long chunkLimit = byteLimit > 0 ? byteLimit : budget.halfBudget();
+            final long remaining = prefilterFullHi - prefilterFullLo;
+            final long chunkRows;
+            if (chunkLimit > 0) {
+                long payloadRowBytes = 0;
+                for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                    if (prefilterPayloadColumns.contains(i) && !current.window.isAbsent(i)) {
+                        payloadRowBytes += estimatedRowBytes(i);
+                    }
+                }
+                final long maxChunk = Math.max(batchRows, (chunkLimit / Math.max(1L, payloadRowBytes)) / batchRows * batchRows);
+                chunkRows = Math.min(remaining, maxChunk);
+            } else {
+                chunkRows = remaining;
+            }
+            final long chunkLo = isBackward ? prefilterFullHi - chunkRows : prefilterFullLo;
+            final long chunkHi = isBackward ? prefilterFullHi : prefilterFullLo + chunkRows;
+            final WindowStorage storage = takeStorage(byteLimit);
             payload = storage;
             if (metrics != null) {
                 metrics.addMetric(PlanAnalysis.Metric.PAYLOAD_WINDOWS, 1);
             }
             storage.isLate = false;
             storage.isPrefilter = false;
-            storage.window.read(partition, prefilterFullLo, prefilterFullHi, prefilterPayloadColumns, null);
+            storage.window.read(partition, chunkLo, chunkHi, prefilterPayloadColumns, null);
             prefilterFullServed = -1;
         }
         final ColumnWindow payloadWindow = payload.window;
@@ -1653,10 +1675,22 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         if (rows <= 0) {
             return;
         }
+        boolean isUpdated = false;
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             if (prefilterPayloadColumns.contains(i) && !window.isAbsent(i) && isVariableWidth(i)) {
                 columnRowBytes.setQuick(i, Math.max(1, (window.getNeededBytes(i) + rows - 1) / rows));
+                isUpdated = true;
             }
+        }
+        if (isUpdated) {
+            long bytes = 0;
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                if (!isUnread(i) && !current.window.isAbsent(i)) {
+                    bytes += estimatedRowBytes(i);
+                }
+            }
+            windowRowBytes = Math.max(1, bytes);
+            planFollowingWindow();
         }
     }
 

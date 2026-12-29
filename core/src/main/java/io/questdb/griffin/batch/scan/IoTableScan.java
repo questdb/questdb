@@ -1250,7 +1250,31 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                         openNativePart = deferredMinPart;
                         cachedBlockOff = -1;
                     }
-                    minTs = readSingleNativeTimestamp(ff, openFd, bufAddr, deferredMinPart, 0);
+                    if (deferredMinPart == deferredMaxPart && isDirectIo) {
+                        final long lastRow = deferredMaxPartRows - 1;
+                        final long lastOffset = lastRow << 3;
+                        final long bytes = ff.read(openFd, bufAddr, Files.DIRECT_IO_ALIGNMENT, 0);
+                        if (bytes < Long.BYTES) {
+                            throw shortTimestampRead(deferredMinPart, 0, bytes);
+                        }
+                        minTs = Unsafe.getLong(bufAddr);
+                        if (lastRow == 0) {
+                            recordEndpointRead(bytes, Long.BYTES, false);
+                            maxTs = minTs;
+                            deferredMaxPart = -1;
+                        } else if ((lastOffset & -Files.DIRECT_IO_ALIGNMENT) == 0) {
+                            if (bytes < lastOffset + Long.BYTES) {
+                                throw shortTimestampRead(deferredMinPart, 0, bytes);
+                            }
+                            recordEndpointRead(bytes, 2L * Long.BYTES, false);
+                            maxTs = Unsafe.getLong(bufAddr + lastOffset);
+                            deferredMaxPart = -1;
+                        } else {
+                            recordEndpointRead(bytes, Long.BYTES, false);
+                        }
+                    } else {
+                        minTs = readSingleNativeTimestamp(ff, openFd, bufAddr, deferredMinPart, 0);
+                    }
                 } else if (fmt == PartitionFormat.PARQUET) {
                     if (openPqPart != deferredMinPart) {
                         if (openPq != null) {

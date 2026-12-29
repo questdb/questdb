@@ -961,6 +961,101 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
+    @Test
+    public void testExplicitIoBytePrefilterWidePayloadUnderTightMemoryLimit() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 32_768);
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                // 1. Sparse 1-byte BYTE prefilter key + wide (~320B) VARCHAR payload across 4 partitions.
+                engine.execute(
+                        "CREATE TABLE byte_sparse AS ("
+                                + "SELECT ((x * 37) % 120)::BYTE b, "
+                                + "  rpad(('sparse_b_' || (x % 500))::VARCHAR, 320, 'p')::VARCHAR SearchPhrase, "
+                                + "  ('2024-01-01'::TIMESTAMP + ((x - 1) / 20_000) * 86_400_000_000L + ((x - 1) % 20_000) * 1_000L)::TIMESTAMP ts "
+                                + "FROM long_sequence(80_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                // 2. Skewed dense 1-byte BYTE key (always 7) -> triggers chunked emitPrefilterFullBatch + dense fallback.
+                engine.execute(
+                        "CREATE TABLE byte_dense AS ("
+                                + "SELECT 7::BYTE b, "
+                                + "  rpad(('dense_b_' || (x % 400))::VARCHAR, 320, 'd')::VARCHAR SearchPhrase, "
+                                + "  ('2024-01-01'::TIMESTAMP + ((x - 1) / 20_000) * 86_400_000_000L + ((x - 1) % 20_000) * 1_000L)::TIMESTAMP ts "
+                                + "FROM long_sequence(80_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                // 3. Absent BYTE key (ALTER TABLE ADD COLUMN -> canonical 0 on earlier partitions) -> MATCH_ALL chunked emit.
+                engine.execute(
+                        "CREATE TABLE byte_absent AS ("
+                                + "SELECT rpad(('abs_b_' || (x % 300))::VARCHAR, 320, 'a')::VARCHAR SearchPhrase, "
+                                + "  ('2024-01-01'::TIMESTAMP + ((x - 1) / 20_000) * 86_400_000_000L + ((x - 1) % 20_000) * 1_000L)::TIMESTAMP ts "
+                                + "FROM long_sequence(40_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                engine.execute("ALTER TABLE byte_absent ADD COLUMN b BYTE", context);
+                engine.execute(
+                        "INSERT INTO byte_absent "
+                                + "SELECT rpad(('abs_p3_' || (x % 300))::VARCHAR, 320, 'z')::VARCHAR, "
+                                + "  ('2024-01-03'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP, "
+                                + "  (x % 60)::BYTE "
+                                + "FROM long_sequence(20_000)",
+                        context
+                );
+
+                final String sparseSql = "SELECT b, SearchPhrase, count(*) c FROM byte_sparse GROUP BY b, SearchPhrase";
+                final String denseSql = "SELECT b, SearchPhrase, count(*) c FROM byte_dense GROUP BY b, SearchPhrase";
+                final String absentSql = "SELECT b, SearchPhrase, count(*) c FROM byte_absent GROUP BY b, SearchPhrase";
+                final HashMap<String, String> sparseRef = buildFullGroupOracle(compiler, context, sparseSql, 2);
+                final HashMap<String, String> denseRef = buildFullGroupOracle(compiler, context, denseSql, 2);
+                final HashMap<String, String> absentRef = buildFullGroupOracle(compiler, context, absentSql, 2);
+
+                final long savedLimit = configuration.getQueryMemoryLimitBytes();
+                try {
+                    for (ScanReadMode mode : new ScanReadMode[]{ScanReadMode.IO, ScanReadMode.DIRECT_IO}) {
+                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
+
+                        // Moderate memory limit (6 MiB): chunked emitPrefilterFullBatch & prefilterRowBytes MUST succeed cleanly!
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 6L << 20);
+                        final SqlExecutionContext boundedCtx = TestUtils.createSqlExecutionCtx(engine, 4);
+                        boundedCtx.setQueryEngine(QueryEngine.BATCH);
+                        assertUnorderedMatchesOracle(compiler, boundedCtx, sparseSql + " LIMIT 10", 2, 10, sparseRef);
+                        assertUnorderedMatchesOracle(compiler, boundedCtx, sparseSql + " LIMIT 32", 2, 32, sparseRef);
+                        assertUnorderedMatchesOracle(compiler, boundedCtx, denseSql + " LIMIT 10", 2, 10, denseRef);
+                        assertUnorderedMatchesOracle(compiler, boundedCtx, absentSql + " LIMIT 10", 2, 10, absentRef);
+
+                        // Tight memory limits: must either succeed with exact oracle parity or fail cleanly with OOM & 0 leaks.
+                        for (long limitBytes : new long[]{64 * 1024L, 256 * 1024L, 1024 * 1024L}) {
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
+                            for (int q = 0; q < 3; q++) {
+                                final String sql = q == 0 ? sparseSql + " LIMIT 10" : q == 1 ? denseSql + " LIMIT 10" : absentSql + " LIMIT 10";
+                                final HashMap<String, String> ref = q == 0 ? sparseRef : q == 1 ? denseRef : absentRef;
+                                final SqlExecutionContext tightCtx = TestUtils.createSqlExecutionCtx(engine, 4);
+                                tightCtx.setQueryEngine(QueryEngine.BATCH);
+                                try (RecordCursorFactory factory = compiler.compile(sql, tightCtx).getRecordCursorFactory()) {
+                                    assertCursorMatchesOracle(factory, tightCtx, 2, 10, ref, mode + " limit=" + limitBytes);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue("expected OOM, got: " + e.getMessage(), e.isOutOfMemory() || e.getMessage().contains("memory"));
+                                }
+                                assertZeroTrackedMemory(tightCtx);
+                                Assert.assertTrue(engine.getFileReadPool().awaitIdle(10_000));
+                            }
+                        }
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
     private static long measureExplicitReadBytes(
             SqlCompiler compiler,
             SqlExecutionContext context,

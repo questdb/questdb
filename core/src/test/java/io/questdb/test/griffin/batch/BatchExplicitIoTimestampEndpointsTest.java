@@ -206,12 +206,12 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
         final TestFilesFacadeImpl trackingFf = new TestFilesFacadeImpl() {
             @Override
             public boolean close(long fd) {
-                final boolean tracked = openColumnFds.remove(fd) != null;
-                final boolean ok = super.close(fd);
-                if (tracked && failNextClose.compareAndSet(true, false)) {
+                final boolean isTracked = openColumnFds.remove(fd) != null;
+                final boolean isClosed = super.close(fd);
+                if (isTracked && failNextClose.compareAndSet(true, false)) {
                     return false;
                 }
-                return ok;
+                return isClosed;
             }
 
             @Override
@@ -484,6 +484,118 @@ public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
                 );
                 Assert.assertEquals("empty interval must open 0 partitions", 0, tsOpens.get());
                 Assert.assertEquals(0, tsMmaps.get());
+
+                // 4b. Backward scan (ORDER BY ts DESC): first(ts) == max(ts) and last(ts) == min(ts),
+                // still opening ONLY 2 partitions with tiny READ_BYTES and 0 mmaps!
+                // Compare against serial LEGACY (parallel LEGACY reads backward page-frame chunks in forward order)
+                // and verify exact expected endpoints directly.
+                final SqlExecutionContextImpl serialLegacyCtx = new SqlExecutionContextImpl(engine, 0);
+                serialLegacyCtx.with(context.getSecurityContext(), null, null, -1, null);
+                serialLegacyCtx.setParallelGroupByEnabled(false);
+                serialLegacyCtx.setQueryEngine(QueryEngine.LEGACY);
+
+                final String bwdSql = "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*) "
+                        + "FROM (SELECT ts FROM hits_ts ORDER BY ts DESC)";
+                final StringSink expectedBwd = new StringSink();
+                TestUtils.printSql(compiler, serialLegacyCtx, bwdSql, expectedBwd);
+                tsOpens.set(0);
+                tsMmaps.set(0);
+                context.setQueryEngine(QueryEngine.BATCH);
+                final PlanAnalysis bwdEv;
+                try (
+                        BatchMetrics metrics = BatchMetrics.open();
+                        RecordCursorFactory f = compiler.compile(bwdSql, context).getRecordCursorFactory()
+                ) {
+                    counting.set(true);
+                    try (RecordCursor c = f.getCursor(context)) {
+                        TestUtils.assertCursor(expectedBwd, c, f.getMetadata(), true, new StringSink());
+                        counting.set(false);
+                        c.toTop();
+                        Assert.assertTrue(c.hasNext());
+                        final io.questdb.cairo.sql.Record rec = c.getRecord();
+                        final long minTs = rec.getTimestamp(0);
+                        final long maxTs = rec.getTimestamp(1);
+                        Assert.assertTrue("expected minTs < maxTs", minTs < maxTs);
+                        Assert.assertEquals("backward first(ts) must equal max(ts)", maxTs, rec.getTimestamp(2));
+                        Assert.assertEquals("backward last(ts) must equal min(ts)", minTs, rec.getTimestamp(3));
+                        Assert.assertEquals("backward first_not_null(ts) must equal max(ts)", maxTs, rec.getTimestamp(4));
+                        Assert.assertEquals("backward last_not_null(ts) must equal min(ts)", minTs, rec.getTimestamp(5));
+                        Assert.assertEquals(600_000L, rec.getLong(6));
+                        Assert.assertFalse(c.hasNext());
+                    } finally {
+                        counting.set(false);
+                    }
+                    bwdEv = metrics.metrics();
+                }
+                assertZeroTrackedMemory(context);
+                Assert.assertEquals("backward endpoint scan must open only 2 partitions", 2, tsOpens.get());
+                Assert.assertEquals(0, tsMmaps.get());
+                Assert.assertTrue(
+                        "backward endpoint READ_BYTES too high: " + bwdEv.getMetric(PlanAnalysis.Metric.READ_BYTES),
+                        bwdEv.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0
+                                && bwdEv.getMetric(PlanAnalysis.Metric.READ_BYTES) <= maxExpectedReadBytes
+                );
+
+                final String bwdIntervalSql = "SELECT min(ts), max(ts), first(ts), last(ts), count(*) "
+                        + "FROM (SELECT ts FROM hits_ts WHERE ts >= '2024-01-02' AND ts < '2024-01-12' ORDER BY ts DESC)";
+                final StringSink expectedBwdInt = new StringSink();
+                TestUtils.printSql(compiler, serialLegacyCtx, bwdIntervalSql, expectedBwdInt);
+                tsOpens.set(0);
+                tsMmaps.set(0);
+                final PlanAnalysis bwdIntervalEv;
+                try (
+                        BatchMetrics metrics = BatchMetrics.open();
+                        RecordCursorFactory f = compiler.compile(bwdIntervalSql, context).getRecordCursorFactory()
+                ) {
+                    counting.set(true);
+                    try (RecordCursor c = f.getCursor(context)) {
+                        TestUtils.assertCursor(expectedBwdInt, c, f.getMetadata(), true, new StringSink());
+                        counting.set(false);
+                        c.toTop();
+                        Assert.assertTrue(c.hasNext());
+                        final io.questdb.cairo.sql.Record rec = c.getRecord();
+                        Assert.assertEquals(rec.getTimestamp(1), rec.getTimestamp(2));
+                        Assert.assertEquals(rec.getTimestamp(0), rec.getTimestamp(3));
+                        Assert.assertEquals(500_000L, rec.getLong(4));
+                        Assert.assertFalse(c.hasNext());
+                    } finally {
+                        counting.set(false);
+                    }
+                    bwdIntervalEv = metrics.metrics();
+                }
+                assertZeroTrackedMemory(context);
+                Assert.assertTrue("backward interval must open <= 2 partitions, opened=" + tsOpens.get(), tsOpens.get() <= 2);
+                Assert.assertEquals(0, tsMmaps.get());
+                Assert.assertTrue(
+                        "backward interval READ_BYTES too high: " + bwdIntervalEv.getMetric(PlanAnalysis.Metric.READ_BYTES),
+                        bwdIntervalEv.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0
+                                && bwdIntervalEv.getMetric(PlanAnalysis.Metric.READ_BYTES) <= maxExpectedReadBytes
+                );
+
+                // 4c. Small single-partition whole interval (< 4 KiB): direct_io reuses block 0 in a single 4 KiB read.
+                engine.execute(
+                        "CREATE TABLE small_part_ts AS ("
+                                + "SELECT ('2024-06-01'::TIMESTAMP + ((x - 1) / 300) * 86_400_000_000L + ((x - 1) % 300) * 1_000L)::TIMESTAMP ts "
+                                + "FROM long_sequence(900)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                tsOpens.set(0);
+                tsMmaps.set(0);
+                final PlanAnalysis singlePartIntEv = assertMatchesLegacyCounting(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(*) FROM small_part_ts WHERE ts >= '2024-06-02' AND ts < '2024-06-03'",
+                        counting
+                );
+                Assert.assertEquals("single whole partition interval must open 1 file", 1, tsOpens.get());
+                Assert.assertEquals(0, tsMmaps.get());
+                Assert.assertEquals(
+                        "direct_io single-block whole partition interval must read 1 block only",
+                        isDirect ? Files.DIRECT_IO_ALIGNMENT : 2L * Long.BYTES,
+                        singlePartIntEv.getMetric(PlanAnalysis.Metric.READ_BYTES)
+                );
+                Assert.assertEquals(2L * Long.BYTES, singlePartIntEv.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
 
                 // 5. EXPLAIN ANALYZE + cached factory reuse across INSERT of a new partition and cursor.toTop()
                 final StringSink explainOut = new StringSink();

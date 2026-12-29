@@ -541,29 +541,33 @@ impl FrozenKeySet {
     ) -> KernelResult<i64> {
         let (ty, width, pf) = match &self.prefilter {
             Prefilter::None => return Ok(PREFILTER_SCAN_UNSUPPORTED),
-            Prefilter::ExactU64 { ty, count, vals, .. } => {
-                (*ty, 8usize, PrefilterDispatch::ExactU64 { count: *count, vals })
-            }
-            Prefilter::ExactU32 { ty, count, vals, .. } => {
-                (*ty, 4usize, PrefilterDispatch::ExactU32 { count: *count, vals })
-            }
-            Prefilter::ExactU16 { ty, count, vals, .. } => {
-                (*ty, 2usize, PrefilterDispatch::ExactU16 { count: *count, vals })
-            }
-            Prefilter::ExactU8 { ty, count, vals, .. } => {
-                (*ty, 1usize, PrefilterDispatch::ExactU8 { count: *count, vals })
-            }
+            Prefilter::ExactU64 { ty, count, vals, .. } => (
+                *ty,
+                8usize,
+                PrefilterDispatch::ExactU64 { count: *count, vals },
+            ),
+            Prefilter::ExactU32 { ty, count, vals, .. } => (
+                *ty,
+                4usize,
+                PrefilterDispatch::ExactU32 { count: *count, vals },
+            ),
+            Prefilter::ExactU16 { ty, count, vals, .. } => (
+                *ty,
+                2usize,
+                PrefilterDispatch::ExactU16 { count: *count, vals },
+            ),
+            Prefilter::ExactU8 { ty, count, vals, .. } => (
+                *ty,
+                1usize,
+                PrefilterDispatch::ExactU8 { count: *count, vals },
+            ),
             Prefilter::BitsetU8 { ty, table, .. } => {
                 (*ty, 1usize, PrefilterDispatch::BitsetU8 { table })
             }
             Prefilter::Bloom { ty, width, block_mask, blocks, .. } => (
                 *ty,
                 *width,
-                PrefilterDispatch::Bloom {
-                    width: *width,
-                    block_mask: *block_mask,
-                    blocks,
-                },
+                PrefilterDispatch::Bloom { width: *width, block_mask: *block_mask, blocks },
             ),
         };
         if col_type != ty.code() {
@@ -571,6 +575,9 @@ impl FrozenKeySet {
         }
         if rows == 0 {
             return Ok(0);
+        }
+        if rows > u32::MAX as usize {
+            return Err(KernelError::invalid("prefilter row count overflows u32"));
         }
         if is_absent {
             let Some(null_raw) = crate::kernel::expr::types::null_bytes(ty) else {
