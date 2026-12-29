@@ -2597,9 +2597,9 @@ mod tests {
                 let mut oracle_sum: HashMap<i32, i64> = HashMap::new();
                 let mut oracle_dist: HashMap<i32, HashSet<i64>> = HashMap::new();
 
-                // Drivers 0..3 get 60K rows each (crossing SWITCH_HEAP_BYTES = 256 KiB);
+                // Drivers 0..3 get 70K rows each with 64-bit UserIDs (crossing SWITCH_HEAP_BYTES = 256 KiB);
                 // driver 3 gets only 100 rows (stays in Set<i64> mode until Merge::new drains it).
-                let driver_rows = [60_000usize, 60_000, 60_000, 100];
+                let driver_rows = [70_000usize, 70_000, 70_000, 100];
                 let mut ks = vec![0i32; BATCH_ROWS];
                 let mut ds = vec![0i64; BATCH_ROWS];
                 let mut vs = vec![0i64; BATCH_ROWS];
@@ -2622,7 +2622,9 @@ mod tests {
                             let dist_v = if k == 999 || x % 29 == 0 {
                                 i64::MIN
                             } else {
-                                (x * 1_103_515_245 + 12_345 + run_idx * 99_991) % 70_000
+                                5_000_000_000
+                                    + (x.wrapping_mul(2_654_435_761) + 12_345 + run_idx * 99_991)
+                                        .rem_euclid(70_003)
                             };
                             let v = (x % 17) + 1;
                             ks[i] = k;
@@ -2672,10 +2674,25 @@ mod tests {
                         unsafe { drivers[d].push(&grouping, &input) }.unwrap();
                         pushed += len;
                     }
+                    if d < 3 {
+                        assert!(
+                            drivers[d].is_part_distinct_active(),
+                            "driver {d} expected to activate part_distinct"
+                        );
+                    } else {
+                        assert!(
+                            !drivers[d].is_part_distinct_active(),
+                            "driver {d} expected to stay below 256 KiB switch threshold"
+                        );
+                    }
                     grouping.finish(&mut drivers[d]).unwrap();
                 }
 
                 run_rounds_single(&grouping, &mut drivers[0]).unwrap();
+                assert!(
+                    grouping.used_part_distinct(),
+                    "expected single-stage partitioned distinct merge"
+                );
                 // Dense INT keys with direct array merge stay in 1 partition (`bits == 0`).
                 assert_eq!(grouping.parts().unwrap(), 1);
                 assert_eq!(grouping.count().unwrap(), oracle_cnt.len());
@@ -2756,8 +2773,9 @@ mod tests {
         let tas = TestAllocatorState::new();
         let alloc = tas.allocator();
         {
-            // Case A: 70K distinct INT keys across 2 drivers -> forces `bits > 0`
-            // (`Step::MergeDistinctToSpread` -> `KeyCountMap` -> `Set::of_counted` merge!).
+            // Case A: Skewed prefix crosses 256 KiB in Pass::Group on both drivers, followed by
+            // 70K distinct INT keys -> forces `bits > 0` (`Step::MergeDistinctToSpread` ->
+            // `SpreadDistinctMerge` -> `Step::CollectDistinctSpread` -> `Set::of_counted` merge!).
             let calls = [
                 AggregateCall {
                     function: Function::CountDistinct,
@@ -2787,11 +2805,60 @@ mod tests {
             let mut oracle: HashMap<i32, (HashSet<i32>, i64)> = HashMap::new();
             let mut ks = vec![0i32; BATCH_ROWS];
             let mut ds = vec![0i32; BATCH_ROWS];
+            let prefix_rows = 45_000usize;
+            let high_rows = 90_000usize;
             for (d_idx, drv) in [&mut d0, &mut d1].into_iter().enumerate() {
-                for start in (0..90_000usize).step_by(BATCH_ROWS) {
-                    let len = BATCH_ROWS.min(90_000 - start);
+                // Phase 1: 45K rows over 32 keys with unique INT values crosses 256 KiB while
+                // staying in `Pass::Group` so `part_distinct` activates.
+                for start in (0..prefix_rows).step_by(BATCH_ROWS) {
+                    let len = BATCH_ROWS.min(prefix_rows - start);
                     for i in 0..len {
-                        let x = (d_idx * 90_000 + start + i) as i32;
+                        let x = (d_idx * prefix_rows + start + i) as i32;
+                        let k = if x % 997 == 0 { i32::MIN } else { x % 32 };
+                        let v = if x % 23 == 0 { i32::MIN } else { x + 100_000 };
+                        ks[i] = k;
+                        ds[i] = v;
+                        let e = oracle.entry(k).or_insert_with(|| (HashSet::new(), 0));
+                        e.1 += 1;
+                        if v != i32::MIN {
+                            e.0.insert(v);
+                        }
+                    }
+                    let cols = [
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::INT.code(),
+                            data: ks.as_ptr() as u64,
+                            data_size: (len * 4) as u64,
+                            identity_step: 1,
+                            ..ColumnDesc::default()
+                        },
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::INT.code(),
+                            data: ds.as_ptr() as u64,
+                            data_size: (len * 4) as u64,
+                            identity_step: 1,
+                            ..ColumnDesc::default()
+                        },
+                    ];
+                    let input = GroupInput {
+                        columns: &cols,
+                        rows: len,
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    };
+                    unsafe { drv.push(&grouping, &input) }.unwrap();
+                }
+                assert!(
+                    drv.is_part_distinct_active(),
+                    "driver {d_idx} must activate part_distinct before high-cardinality phase"
+                );
+                // Phase 2: 90K rows spread across 70K distinct keys to force `bits > 0` merge.
+                for start in (0..high_rows).step_by(BATCH_ROWS) {
+                    let len = BATCH_ROWS.min(high_rows - start);
+                    for i in 0..len {
+                        let x = (d_idx * high_rows + start + i) as i32;
                         let k = if x % 70_001 == 0 {
                             i32::MIN
                         } else {
@@ -2839,6 +2906,10 @@ mod tests {
                 grouping.finish(drv).unwrap();
             }
             run_rounds_single(&grouping, &mut d0).unwrap();
+            assert!(
+                grouping.used_part_distinct(),
+                "Case A must execute Step::MergeDistinctToSpread"
+            );
             assert!(
                 grouping.parts().unwrap() > 1,
                 "expected partitioned bits > 0 merge for 70K groups"
@@ -2941,6 +3012,10 @@ mod tests {
             }
             grouping_s.finish(&mut ds_drv).unwrap();
             run_rounds_single(&grouping_s, &mut ds_drv).unwrap();
+            assert!(
+                grouping_s.used_part_distinct(),
+                "Case B must execute single-stage partitioned distinct with KeyToGroup::Hash"
+            );
             assert_eq!(grouping_s.parts().unwrap(), 1);
             let mut reader_s = GroupReader::new(Arc::clone(&spec_short), None, &alloc).unwrap();
             reader_s.begin(0);
@@ -3054,20 +3129,29 @@ mod tests {
         use crate::kernel::agg::create::Function;
         use crate::kernel::expr::input::{layout, ColumnDesc};
         use crate::kernel::expr::types::SqlType;
-        use crate::kernel::group::{AggregateCall, GroupDriver, GroupInput, GroupSpec, Grouping};
+        use crate::kernel::fixtures::read;
+        use crate::kernel::group::{
+            AggregateCall, GroupDriver, GroupInput, GroupReader, GroupSpec, Grouping,
+        };
+        use crate::kernel::progress::Progress;
+        use crate::kernel::row_store::RowBatch;
         use crate::kernel::tokens::Tokens;
         use crate::kernel::BATCH_ROWS;
+        use std::collections::{HashMap, HashSet};
         use std::sync::Arc;
 
-        // 4 drivers (3 cross 256 KiB, 1 stays below threshold) with 70K distinct INT keys so
-        // `bits > 0` (`Step::MergeDistinctToSpread`). Shared per-worker spreads must succeed
-        // comfortably under a 28 MiB limit (well below the old 256x256 slab amplification) and
-        // clean up with 0 leaked bytes across tight OOM limits.
-        let run_case = |limit: usize| -> (KernelResult<(usize, usize)>, usize) {
+        // 4 drivers: drivers 0..3 receive a 38K-row skewed prefix over 32 keys to cross
+        // SWITCH_HEAP_BYTES (256 KiB) while in `Pass::Group`, followed by 40K high-cardinality
+        // keys across 70K distinct INT groups (`bits > 0` -> `Step::MergeDistinctToSpread` ->
+        // `SpreadDistinctMerge` -> `Step::CollectDistinctSpread`); driver 3 gets only 200 rows
+        // (stays in `Set<i64>` mode until `Merge::new` drains it).
+        let run_case = |limit: usize,
+                        verify_exact: bool|
+         -> (KernelResult<(usize, usize, bool)>, usize) {
             let tas = TestAllocatorState::new().with_memory_tracker();
             tas.set_tracker_limit(limit);
             let alloc = tas.allocator();
-            let outcome: KernelResult<(usize, usize)> = (|| {
+            let outcome: KernelResult<(usize, usize, bool)> = (|| {
                 let calls = [
                     AggregateCall {
                         function: Function::CountDistinct,
@@ -3095,17 +3179,127 @@ mod tests {
                 for _ in 0..4 {
                     drivers.push(GroupDriver::new(Arc::clone(&spec), &alloc)?);
                 }
-                let rows_per_driver = [55_000usize, 55_000, 55_000, 200];
+                let mut oracle: HashMap<i32, (HashSet<i64>, i64)> = HashMap::new();
                 let mut ks = vec![0i32; BATCH_ROWS];
                 let mut ds = vec![0i64; BATCH_ROWS];
-                for (d, &total) in rows_per_driver.iter().enumerate() {
-                    let mut pushed = 0usize;
-                    while pushed < total {
-                        let len = BATCH_ROWS.min(total - pushed);
+                let prefix_rows = 38_000usize;
+                let high_rows = 40_000usize;
+
+                for (d, driver) in drivers.iter_mut().enumerate() {
+                    if d < 3 {
+                        // Phase 1: skewed prefix activates `part_distinct` in `Pass::Group`.
+                        let mut pushed = 0usize;
+                        while pushed < prefix_rows {
+                            let len = BATCH_ROWS.min(prefix_rows - pushed);
+                            for i in 0..len {
+                                let x = (d * 200_000 + pushed + i) as i64;
+                                let k = (x % 32) as i32;
+                                let v = if x % 29 == 0 { i64::MIN } else { x + 1_000_000 };
+                                ks[i] = k;
+                                ds[i] = v;
+                                if verify_exact {
+                                    let e = oracle.entry(k).or_insert_with(|| (HashSet::new(), 0));
+                                    e.1 += 1;
+                                    if v != i64::MIN {
+                                        e.0.insert(v);
+                                    }
+                                }
+                            }
+                            let cols = [
+                                ColumnDesc {
+                                    layout: layout::FIXED,
+                                    ty: SqlType::INT.code(),
+                                    data: ks.as_ptr() as u64,
+                                    data_size: (len * 4) as u64,
+                                    identity_step: 1,
+                                    ..ColumnDesc::default()
+                                },
+                                ColumnDesc {
+                                    layout: layout::FIXED,
+                                    ty: SqlType::LONG.code(),
+                                    data: ds.as_ptr() as u64,
+                                    data_size: (len * 8) as u64,
+                                    identity_step: 1,
+                                    ..ColumnDesc::default()
+                                },
+                            ];
+                            let input = GroupInput {
+                                columns: &cols,
+                                rows: len,
+                                tokens: Tokens::From(0),
+                                lasting: &[],
+                            };
+                            unsafe { driver.push(&grouping, &input) }?;
+                            pushed += len;
+                        }
+                        if verify_exact {
+                            assert!(
+                                driver.is_part_distinct_active(),
+                                "driver {d} must activate part_distinct on skewed prefix"
+                            );
+                        }
+                        // Phase 2: 70K high-cardinality keys force `bits > 0` spread merge.
+                        let mut pushed = 0usize;
+                        while pushed < high_rows {
+                            let len = BATCH_ROWS.min(high_rows - pushed);
+                            for i in 0..len {
+                                let x = (d * high_rows + pushed + i) as i64;
+                                let k = (x % 70_000) as i32;
+                                let v = if x % 31 == 0 {
+                                    i64::MIN
+                                } else {
+                                    (x * 1_103_515_245 + 12_345) % 90_000
+                                };
+                                ks[i] = k;
+                                ds[i] = v;
+                                if verify_exact {
+                                    let e = oracle.entry(k).or_insert_with(|| (HashSet::new(), 0));
+                                    e.1 += 1;
+                                    if v != i64::MIN {
+                                        e.0.insert(v);
+                                    }
+                                }
+                            }
+                            let cols = [
+                                ColumnDesc {
+                                    layout: layout::FIXED,
+                                    ty: SqlType::INT.code(),
+                                    data: ks.as_ptr() as u64,
+                                    data_size: (len * 4) as u64,
+                                    identity_step: 1,
+                                    ..ColumnDesc::default()
+                                },
+                                ColumnDesc {
+                                    layout: layout::FIXED,
+                                    ty: SqlType::LONG.code(),
+                                    data: ds.as_ptr() as u64,
+                                    data_size: (len * 8) as u64,
+                                    identity_step: 1,
+                                    ..ColumnDesc::default()
+                                },
+                            ];
+                            let input = GroupInput {
+                                columns: &cols,
+                                rows: len,
+                                tokens: Tokens::From(0),
+                                lasting: &[],
+                            };
+                            unsafe { driver.push(&grouping, &input) }?;
+                            pushed += len;
+                        }
+                    } else {
+                        // Driver 3 stays below 256 KiB and is drained in `Merge::new`.
+                        let len = 200usize;
                         for i in 0..len {
-                            let x = (d * 60_000 + pushed + i) as i64;
-                            ks[i] = (x % 70_000) as i32;
-                            ds[i] = (x * 1_103_515_245 + 12_345) % 90_000;
+                            let k = (i % 64) as i32;
+                            let v = 9_000_000 + i as i64;
+                            ks[i] = k;
+                            ds[i] = v;
+                            if verify_exact {
+                                let e = oracle.entry(k).or_insert_with(|| (HashSet::new(), 0));
+                                e.1 += 1;
+                                e.0.insert(v);
+                            }
                         }
                         let cols = [
                             ColumnDesc {
@@ -3131,10 +3325,15 @@ mod tests {
                             tokens: Tokens::From(0),
                             lasting: &[],
                         };
-                        unsafe { drivers[d].push(&grouping, &input) }?;
-                        pushed += len;
+                        unsafe { driver.push(&grouping, &input) }?;
+                        if verify_exact {
+                            assert!(
+                                !driver.is_part_distinct_active(),
+                                "driver 3 must stay below 256 KiB switch threshold"
+                            );
+                        }
                     }
-                    grouping.finish(&mut drivers[d])?;
+                    grouping.finish(driver)?;
                 }
                 loop {
                     let tasks = grouping.next_round()?;
@@ -3145,31 +3344,84 @@ mod tests {
                         grouping.merge_worker(&mut drivers[task % 4], task, task % 4)?;
                     }
                 }
-                Ok((grouping.parts()?, grouping.count()?))
+                let parts = grouping.parts()?;
+                let count = grouping.count()?;
+                let used_pd = grouping.used_part_distinct();
+                if verify_exact {
+                    let mut reader = GroupReader::new(Arc::clone(&spec), None, &alloc)?;
+                    let mut out = RowBatch::new(&alloc);
+                    let mut checked = 0usize;
+                    for p in 0..parts {
+                        reader.begin(p);
+                        loop {
+                            let prog = unsafe { reader.next(&grouping, &mut out) }?;
+                            if out.rows() > 0 {
+                                for r in read(out.columns(), out.rows()) {
+                                    let k = i32::from_le_bytes(
+                                        r[0].as_ref().unwrap().as_slice().try_into().unwrap(),
+                                    );
+                                    let u = i64::from_le_bytes(
+                                        r[1].as_ref().unwrap().as_slice().try_into().unwrap(),
+                                    );
+                                    let c = i64::from_le_bytes(
+                                        r[2].as_ref().unwrap().as_slice().try_into().unwrap(),
+                                    );
+                                    let (ref exp_set, exp_c) = oracle[&k];
+                                    assert_eq!(
+                                        u,
+                                        exp_set.len() as i64,
+                                        "COUNT(DISTINCT) mismatch for key {k}"
+                                    );
+                                    assert_eq!(c, exp_c, "COUNT(*) mismatch for key {k}");
+                                    checked += 1;
+                                }
+                            }
+                            if prog == Progress::NeedsInput {
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(checked, oracle.len());
+                }
+                Ok((parts, count, used_pd))
             })();
             let leaked = tas.rss_mem_used();
             (outcome, leaked)
         };
 
-        // Must succeed well under 28 MiB on `bits > 0` with 4 drivers and 70K groups.
-        let (ok_res, ok_leaked) = run_case(28 << 20);
-        let (parts, count) = ok_res.expect("bits > 0 shared worker_spreads must fit in 28 MiB");
+        // Must activate `part_distinct`, execute `Step::MergeDistinctToSpread` (`parts > 1`),
+        // match the exact oracle, and fit comfortably inside 28 MiB (proving shared
+        // `worker_spreads` avoids the old 68 MiB 256x256 slab amplification).
+        let (ok_res, ok_leaked) = run_case(28 << 20, true);
+        let (parts, count, used_pd) =
+            ok_res.expect("bits > 0 shared worker_spreads must fit in 28 MiB");
+        assert!(
+            used_pd,
+            "expected partitioned distinct activation on bits > 0"
+        );
         assert!(parts > 1, "expected partitioned bits > 0 merge");
         assert_eq!(count, 70_000);
         assert_eq!(ok_leaked, 0);
 
-        // Tight limits across activation and spread merge must cleanly report OOM with 0 leaks.
-        for limit in [2 << 20, 4 << 20, 8 << 20, 12 << 20] {
-            let (res, leaked) = run_case(limit);
+        // Tight limits across activation and spread merge must trigger OOM at least once and
+        // leave 0 leaked bytes at every limit.
+        let mut oom_hits = 0usize;
+        for limit in [1 << 20, 2 << 20, 4 << 20, 8 << 20, 12 << 20] {
+            let (res, leaked) = run_case(limit, false);
             if let Err(err) = res {
                 assert!(
                     err.is_out_of_memory(),
                     "unexpected error at {limit}: {}",
                     err.message()
                 );
+                oom_hits += 1;
             }
             assert_eq!(leaked, 0, "leaked memory at limit {limit}");
         }
+        assert!(
+            oom_hits > 0,
+            "expected at least one tight limit to exercise OOM cleanup on bits > 0"
+        );
     }
 
     #[test]
@@ -3270,6 +3522,10 @@ mod tests {
                         Progress::NeedsInput
                     );
                 }
+                assert!(
+                    driver.is_part_distinct_active(),
+                    "driver must activate part_distinct before CellError tie-break batch"
+                );
 
                 // Now push one batch with out-of-order errors where row 5 fails in BOTH columns.
                 let err_dist_late = CellError { row: 11, position: 111, ..CellError::default() };

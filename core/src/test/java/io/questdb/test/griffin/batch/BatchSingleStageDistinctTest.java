@@ -74,7 +74,7 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                                 CASE
                                     WHEN x % 509 = 0 THEN NULL::LONG
                                     WHEN x % 31 = 0 THEN NULL::LONG
-                                    ELSE (x * 1_103_515_245L + 12_345L) % 90_000L
+                                    ELSE 5_000_000_000L + abs((x * 2_654_435_761L + 12_345L) % 90_001L)
                                 END AS UserID,
                                 (x % 7)::SHORT AS AdvEngineID,
                                 (800 + (x % 1_200))::SHORT AS ResolutionWidth,
@@ -168,13 +168,17 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                 engine.execute("""
                         CREATE TABLE multi AS (
                             SELECT
-                                CASE WHEN x % 997 = 0 THEN NULL::INT ELSE (x % 80_000)::INT END AS k_high,
+                                CASE
+                                    WHEN x <= 140_000 THEN (x % 32)::INT
+                                    WHEN x % 997 = 0 THEN NULL::INT
+                                    ELSE (x % 80_000)::INT
+                                END AS k_high,
                                 CASE WHEN x % 991 = 0 THEN NULL::LONG ELSE ((x % 256)::LONG * 1_000_000_007L) END AS k_sparse,
                                 (x % 16)::INT AS k1,
                                 (x % 32)::INT AS k2,
                                 (x % 8)::INT AS k3,
                                 CASE WHEN x % 23 = 0 THEN NULL::INT ELSE ((x * 13) % 70_000)::INT END AS d_int,
-                                CASE WHEN x % 29 = 0 THEN NULL::LONG ELSE ((x * 17) % 120_000)::LONG END AS d_long,
+                                CASE WHEN x % 29 = 0 THEN NULL::LONG ELSE 5_000_000_000L + ((x * 17) % 120_000)::LONG END AS d_long,
                                 ((x * 7) % 20_000 - 10_000)::SHORT AS d_short,
                                 CASE WHEN x % 19 = 0 THEN NULL::IPv4 ELSE ((x % 60_000) + 1)::INT::IPv4 END AS d_ip,
                                 CASE WHEN x % 31 = 0 THEN NULL::DATE ELSE ((x % 60_000) * 1_000L)::DATE END AS d_date,
@@ -183,7 +187,7 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                                 CASE WHEN x % 43 = 0 THEN NULL::VARCHAR ELSE concat('vc_', x % 2_000)::VARCHAR END AS d_vc,
                                 (x % 100)::LONG AS v,
                                 timestamp_sequence('2024-02-01T00:00:00.000000Z', 1_000L) AS ts
-                            FROM long_sequence(200_000)
+                            FROM long_sequence(260_000)
                         ) TIMESTAMP(ts) PARTITION BY DAY
                         """, context);
 
@@ -305,7 +309,8 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
             engine.getBatchTestHooks().setSmallDataShared(true);
             try {
-                // Verify non-static computed SYMBOL stays on 2-stage fallback while TIMESTAMP_NS runs single-stage.
+                // Non-static computed SYMBOL stays single-stage (executed via shared per-execution Dictionary),
+                // and TIMESTAMP_NS runs single-stage on the fixed-width partitioned distinct kernel.
                 engine.execute("""
                         CREATE TABLE ns_sym AS (
                             SELECT
@@ -326,14 +331,18 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                 Assert.assertFalse(tsNanoPlan, tsNanoPlan.contains("distinct_arg"));
                 assertBatchMatchesLegacy(compiler, context, "SELECT k, COUNT(DISTINCT ts_ns) FROM ns_sym GROUP BY k ORDER BY k");
 
-                // Same-row CellError tie-breaking across the 256 KiB partitioned-distinct switch threshold
-                // (serial 1 worker so row order across batches is deterministic).
+                // Same-row CellError tie-breaking and empty-FILTER short-circuiting after crossing the
+                // 256 KiB partitioned-distinct switch threshold (serial 1 worker for deterministic order).
+                // Rows 1..75_000 carry unique LONG values across 32 keys (> 256 KiB distinct heap), while
+                // row 80_000 fails CHAR -> INT conversion with 'x' in ca and 'y' in cb.
                 engine.execute("""
                         CREATE TABLE ce_t AS (
                             SELECT
+                                x AS id,
                                 (x % 32)::INT AS k,
-                                CASE WHEN x = 80_000 THEN 'bad_a' ELSE (x % 70_000)::STRING END AS sa,
-                                CASE WHEN x = 80_000 THEN 'bad_b' ELSE ((x + 7) % 70_000)::STRING END AS sb,
+                                CASE WHEN x = 80_000 THEN 'x' ELSE '1' END AS ca,
+                                CASE WHEN x = 80_000 THEN 'y' ELSE '1' END AS cb,
+                                x + 5_000_000_000L AS d,
                                 (x % 10)::LONG AS v,
                                 timestamp_sequence('2024-05-01T00:00:00.000000Z', 1_000L) AS ts
                             FROM long_sequence(85_000)
@@ -342,25 +351,31 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
 
                 try (SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(engine, 0)
                         .with(context.getSecurityContext())) {
-                    // Empty FILTER selection on COUNT(DISTINCT) skips decoding distinct input and avoids spurious error.
+                    // Rows 1..75_000 activate part_distinct; the later 4_096-row batch holding id = 80_000
+                    // has an empty FILTER selection and skips load_input without throwing on cb::INT.
                     assertBatchMatchesLegacy(compiler, serialCtx, """
-                            SELECT k, SUM(v), COUNT(DISTINCT sb::LONG) FILTER (WHERE k < 0)
+                            SELECT k, SUM(v), COUNT(DISTINCT d + (cb::INT)) FILTER (WHERE id <= 75_000)
                             FROM ce_t
                             GROUP BY k
                             ORDER BY k
                             """);
 
-                    // Same row fails in both SUM and COUNT(DISTINCT): earlier aggregate expression wins in both orders.
-                    final String[] errQueries = {
-                            "SELECT k, SUM(sa::LONG), COUNT(DISTINCT sb::LONG) FROM ce_t GROUP BY k",
-                            "SELECT k, COUNT(DISTINCT sa::LONG), SUM(sb::LONG) FROM ce_t GROUP BY k"
-                    };
-                    for (String sql : errQueries) {
-                        final String expectedMsg = runExpectingError(compiler, serialCtx, QueryEngine.LEGACY, sql);
-                        final String actualMsg = runExpectingError(compiler, serialCtx, QueryEngine.BATCH, sql);
-                        Assert.assertEquals(sql, expectedMsg, actualMsg);
-                        assertZeroTrackedMemory(serialCtx);
-                    }
+                    // Same row (id = 80_000) fails in both SUM and COUNT(DISTINCT): earlier aggregate wins.
+                    final String sumFirstSql = "SELECT k, SUM(d + (ca::INT)), COUNT(DISTINCT d + (cb::INT)) FROM ce_t GROUP BY k";
+                    final String distFirstSql = "SELECT k, COUNT(DISTINCT d + (cb::INT)), SUM(d + (ca::INT)) FROM ce_t GROUP BY k";
+
+                    final String expectedSumFirst = runExpectingError(compiler, serialCtx, QueryEngine.LEGACY, sumFirstSql);
+                    final String actualSumFirst = runExpectingError(compiler, serialCtx, QueryEngine.BATCH, sumFirstSql);
+                    TestUtils.assertContains(expectedSumFirst, "inconvertible value: x [CHAR -> INT]");
+                    Assert.assertEquals(sumFirstSql, expectedSumFirst, actualSumFirst);
+                    assertZeroTrackedMemory(serialCtx);
+
+                    final String expectedDistFirst = runExpectingError(compiler, serialCtx, QueryEngine.LEGACY, distFirstSql);
+                    final String actualDistFirst = runExpectingError(compiler, serialCtx, QueryEngine.BATCH, distFirstSql);
+                    TestUtils.assertContains(expectedDistFirst, "inconvertible value: y [CHAR -> INT]");
+                    Assert.assertEquals(distFirstSql, expectedDistFirst, actualDistFirst);
+                    Assert.assertNotEquals(actualSumFirst, actualDistFirst);
+                    assertZeroTrackedMemory(serialCtx);
                 }
             } finally {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
@@ -381,11 +396,11 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
                     // drain until error
                 }
             }
-            Assert.fail("expected error for: " + sql);
-            return "";
-        } catch (Throwable e) {
+        } catch (Exception e) {
             return e.getMessage();
         }
+        Assert.fail("expected error for: " + sql);
+        return "";
     }
 
     private static void assertZeroTrackedMemory(SqlExecutionContext context) {

@@ -1257,6 +1257,14 @@ impl GroupDriver {
         matches!(self.pass, Pass::Skip { .. })
     }
 
+    /// Returns whether this driver has transitioned to single-stage partitioned distinct scatter.
+    #[cfg(test)]
+    pub(crate) fn is_part_distinct_active(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|source| source.part_distinct().is_some())
+    }
+
     /// Total rows that bypassed this driver's local hash table while in `Pass::Skip`.
     #[cfg(test)]
     pub(super) fn bypassed_rows(&self) -> usize {
@@ -2332,6 +2340,9 @@ struct Grouped {
     /// Synthetic `(key, Set::of_counted(delta))` spreads emitted by `Step::MergeDistinctToSpread`
     /// when `partitioning.bits > 0`, consumed and cleared in `plan_merge`.
     distinct_state_spreads: AcVec<Spread>,
+    /// Whether this merge executed the single-stage partitioned distinct path.
+    #[cfg(test)]
+    used_part_distinct: bool,
 }
 
 /// What the tasks of the rounds do.
@@ -2995,6 +3006,14 @@ impl Grouping {
         Ok(MergeTaskStep::Done)
     }
 
+    /// Whether this completed grouping executed the single-stage partitioned distinct path.
+    #[cfg(test)]
+    pub(crate) fn used_part_distinct(&self) -> bool {
+        self.rounds
+            .result()
+            .is_ok_and(|grouped| grouped.used_part_distinct)
+    }
+
     /// The number of surviving rows in a fused Top-N result, once every round ended.
     pub fn topn_rows(&self) -> KernelResult<usize> {
         let _ = self.rounds.result()?;
@@ -3134,6 +3153,8 @@ impl Merge {
                     partitioning: Partitioning { bits: 0, ..partitioning },
                     sources,
                     distinct_state_spreads: AcVec::new_in(allocator),
+                    #[cfg(test)]
+                    used_part_distinct: false,
                 },
             });
         }
@@ -3230,6 +3251,8 @@ impl Merge {
                 partitioning: Partitioning { bits, ..partitioning },
                 sources,
                 distinct_state_spreads: AcVec::new_in(allocator),
+                #[cfg(test)]
+                used_part_distinct: distinct_part.is_some(),
             },
         };
         Ok(merge)
