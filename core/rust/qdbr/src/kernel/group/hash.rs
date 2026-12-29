@@ -56,9 +56,9 @@ use crate::kernel::group::fused::{
 use crate::kernel::group::inputs::{GroupInput, Inputs, Target};
 use crate::kernel::group::spec::GroupSpec;
 use crate::kernel::group::table::{
-    add_empty, merge_states, GroupRun, Groups, Merging, StoredGroups,
+    add_empty, arg_merge_chunk_rows, merge_states, GroupRun, Groups, Merging, StoredGroups,
 };
-use crate::kernel::key_columns::{hash_rows, KeyReader};
+use crate::kernel::key_columns::{hash_rows, KeyReader, SymbolKeys};
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::{pop, Excess, Renew};
 use crate::kernel::order_by;
@@ -208,11 +208,36 @@ enum Pass {
     Skip { rows: usize },
 }
 
+/// Spilled per-partition rows of a driver that left its local table. Boxed lazily on [`Collected`]
+/// so queries that stay in the local table pay only a single nullable pointer instead of two inline
+/// [`Spread`] structs.
+struct Spilled {
+    /// Packed `(key, state)` rows by partition.
+    rows: Option<Spread>,
+    /// Compact `(key, deduplicated fixed-width args [+ conditions])` rows written during
+    /// `Pass::Skip` when [`GroupSpec::arg_row`] is `Some`.
+    arg_rows: Option<Spread>,
+}
+
+impl Spilled {
+    fn new() -> Self {
+        Self { rows: None, arg_rows: None }
+    }
+
+    fn rows(&self) -> usize {
+        self.rows.as_ref().map_or(0, Spread::rows) + self.arg_rows.as_ref().map_or(0, Spread::rows)
+    }
+
+    fn has_rows(&self) -> bool {
+        self.rows.is_some() || self.arg_rows.is_some()
+    }
+}
+
 /// The groups of a driver that left its table, and the memory of its states.
 struct Collected {
-    /// Rows of a key and its states by partition, of which a key may have several. None
-    /// before the driver gave up a table.
-    rows: Option<Spread>,
+    /// Spilled state rows and/or compact arg rows by partition. `None` before the driver leaves
+    /// its local table.
+    spilled: Option<Box<Spilled, QdbAllocator>>,
     /// The groups of the rows that the driver merged, by partition. Empty before it did, and
     /// without those that a merge of all drivers took.
     merged: AcVec<Option<Groups>>,
@@ -301,7 +326,7 @@ impl Source {
         let source = Self {
             groups: spec.keys.as_ref().map(new_groups).transpose()?,
             collected: Collected {
-                rows: None,
+                spilled: None,
                 merged: AcVec::new_in(allocator.clone()),
                 heaps: new_heaps(spec.aggregations.len(), allocator)?,
             },
@@ -334,6 +359,15 @@ impl Source {
     }
 }
 
+/// Resumable state for a bounded `Progress::NotDone` compaction step across partitions and
+/// mid-partition inside a large state/arg-row merge.
+#[derive(Copy, Clone, Debug)]
+struct CompactState {
+    partition: usize,
+    /// `Some((known_groups, partition_rows))` while mid-partition inside `MergeInput::merge_into_step`.
+    in_partition: Option<(usize, usize)>,
+}
+
 /// The state of one driver of a hash GROUP BY.
 pub struct GroupDriver {
     spec: Arc<GroupSpec, QdbAllocator>,
@@ -351,8 +385,8 @@ pub struct GroupDriver {
     seen_rows: usize,
     /// Distinct-group estimate recorded at the previous dynamic-growth checkpoint above `cap`.
     prev_est_groups: usize,
-    /// Next partition index when resuming a bounded `Progress::NotDone` compaction step.
-    compact_partition: Option<usize>,
+    /// Resumable cursor when yielding `Progress::NotDone` mid-compaction.
+    compact_state: Option<CompactState>,
     merger: Option<Box<Merger, QdbAllocator>>,
     /// What the tasks of large merges work in, see [`Waiting::run`].
     counted: AcVec<u64>,
@@ -369,10 +403,29 @@ struct Merger {
     input: MergeInput,
 }
 
+/// Resumable progress of merging a single partition's state buffers and arg buffers.
+#[derive(Copy, Clone, Debug)]
+struct PartitionMergeState {
+    total_rows: usize,
+    merged: usize,
+    is_new: bool,
+    is_sampled: bool,
+    state_run_idx: usize,
+    state_row_off: usize,
+    arg_run_idx: usize,
+    arg_row_off: usize,
+}
+
 /// The rows of a partition, and what their merge works in.
 struct MergeInput {
     buffers: AcVec<RowBuffer>,
+    arg_buffers: AcVec<RowBuffer>,
+    /// Buffer currently being drained in chunks (kept alive while `runs` / `arg_runs` point into it).
+    active_state: Option<RowBuffer>,
+    active_arg: Option<RowBuffer>,
     runs: AcVec<RowRun>,
+    arg_runs: AcVec<RowRun>,
+    state: Option<PartitionMergeState>,
     work: Merging,
     /// The rows of the last partition whose groups got a new table, and the number of these.
     last: Option<(usize, usize)>,
@@ -387,7 +440,12 @@ impl Merger {
             groups: Groups::of_partition(spec, tier, allocator)?,
             input: MergeInput {
                 buffers: AcVec::new_in(allocator.clone()),
+                arg_buffers: AcVec::new_in(allocator.clone()),
+                active_state: None,
+                active_arg: None,
                 runs: AcVec::new_in(allocator.clone()),
+                arg_runs: AcVec::new_in(allocator.clone()),
+                state: None,
                 work: Merging::new(spec, allocator),
                 last: None,
                 #[cfg(test)]
@@ -414,7 +472,18 @@ impl Merger {
 }
 
 impl MergeInput {
-    /// Adds the rows to `groups`, see [`Groups::merge`], and frees them.
+    fn reset_partition(&mut self) {
+        self.state = None;
+        self.active_state = None;
+        self.active_arg = None;
+        self.runs.clear();
+        self.arg_runs.clear();
+        self.buffers.clear();
+        self.arg_buffers.clear();
+    }
+
+    /// Adds the rows to `groups`, see [`Groups::merge`] and [`Groups::merge_arg_chunk`], and
+    /// frees their buffers.
     fn merge_into(
         &mut self,
         groups: &mut Groups,
@@ -422,41 +491,191 @@ impl MergeInput {
         keeps_texts: bool,
         heaps: &mut [Heap],
     ) -> KernelResult<()> {
-        self.runs.clear();
-        for buffer in self.buffers.iter_mut() {
-            buffer.runs(spec.row_size(), &mut self.runs)?;
-        }
-        let rows: usize = self.runs.iter().map(|run| run.rows).sum();
-        #[cfg(test)]
-        {
-            self.merged_rows += rows;
-        }
-        // the last partition tells the size of a new table, or else the first rows
-        let is_new = groups.len() == 0;
-        let mut merged = SAMPLED_ROWS;
-        if is_new {
-            let room = self.last.map(|last| room_like(last, rows));
-            if room.is_none() {
-                merged = 0;
-            }
-            groups.reserve(room.unwrap_or(rows.min(SAMPLED_ROWS)))?;
-        }
-        for run in self.runs.iter() {
-            let run = GroupRun::of_rows(spec, run.start as u64, run.rows);
-            // SAFETY: the buffers hold groups that `spread` or a skipping driver wrote, and
-            // this is their only merge. The table of the driver has their texts, or they last.
-            unsafe { groups.merge(spec, &run, keeps_texts, &mut self.work, heaps) }?;
-            let is_sampled = merged >= SAMPLED_ROWS;
-            merged += run.rows;
-            if !is_sampled && merged >= SAMPLED_ROWS && merged < rows {
-                groups.reserve(expected_groups(merged, groups.len()).min(rows))?;
-            }
-        }
-        if is_new && rows > 0 {
-            self.last = Some((rows, groups.len()));
-        }
-        self.buffers.clear();
+        let (_, is_done) = self.merge_into_step(groups, spec, keeps_texts, heaps, usize::MAX)?;
+        debug_assert!(is_done);
         Ok(())
+    }
+
+    /// Bounded cooperative version of [`MergeInput::merge_into`]: merges up to `max_rows` rows
+    /// across `self.buffers` (state rows) and `self.arg_buffers` (compact argument rows),
+    /// freeing each finished [`RowBuffer`] promptly. Returns `(merged_in_step, is_partition_done)`.
+    fn merge_into_step(
+        &mut self,
+        groups: &mut Groups,
+        spec: &GroupSpec,
+        keeps_texts: bool,
+        heaps: &mut [Heap],
+        max_rows: usize,
+    ) -> KernelResult<(usize, bool)> {
+        let result = (|| -> KernelResult<(usize, bool)> {
+            let row_size = spec.row_size();
+            let arg_row_size = spec.arg_row.as_ref().map_or(0, |a| a.row_size);
+            if self.state.is_none() {
+                let state_rows: usize = self.buffers.iter().map(|b| b.count(row_size)).sum();
+                let arg_rows: usize = if arg_row_size > 0 {
+                    self.arg_buffers.iter().map(|b| b.count(arg_row_size)).sum()
+                } else {
+                    0
+                };
+                let total_rows = state_rows.saturating_add(arg_rows);
+                // the last partition tells the size of a new table, or else the first rows
+                let is_new = groups.len() == 0;
+                let mut is_sampled = !is_new;
+                if is_new {
+                    let room = self.last.map(|last| room_like(last, total_rows));
+                    if room.is_some() {
+                        is_sampled = true;
+                    }
+                    groups.reserve(room.unwrap_or(total_rows.min(SAMPLED_ROWS)))?;
+                }
+                self.state = Some(PartitionMergeState {
+                    total_rows,
+                    merged: 0,
+                    is_new,
+                    is_sampled,
+                    state_run_idx: 0,
+                    state_row_off: 0,
+                    arg_run_idx: 0,
+                    arg_row_off: 0,
+                });
+            }
+            let Some(mut st) = self.state else {
+                return Ok((0, true));
+            };
+            let mut step_rows = 0usize;
+
+            // Phase A: merge packed state rows from `self.buffers`.
+            while step_rows < max_rows {
+                if self.active_state.is_none() {
+                    let Some(mut buffer) = pop(&mut self.buffers) else {
+                        break;
+                    };
+                    self.runs.clear();
+                    buffer.runs(row_size, &mut self.runs)?;
+                    self.active_state = Some(buffer);
+                    st.state_run_idx = 0;
+                    st.state_row_off = 0;
+                }
+                while st.state_run_idx < self.runs.len() && step_rows < max_rows {
+                    let run = self.runs[st.state_run_idx];
+                    let rem = run.rows - st.state_row_off;
+                    let take = if max_rows == usize::MAX {
+                        rem
+                    } else {
+                        rem.min(max_rows - step_rows).min(BATCH_ROWS)
+                    };
+                    let start = run.start as u64 + (st.state_row_off * row_size) as u64;
+                    let grun = GroupRun::of_rows(spec, start, take);
+                    // SAFETY: the buffers hold groups that `spread` or a skipping driver wrote,
+                    // and this is their only merge. The table of the driver has their texts, or
+                    // they last.
+                    unsafe { groups.merge(spec, &grun, keeps_texts, &mut self.work, heaps) }?;
+                    st.state_row_off += take;
+                    step_rows += take;
+                    st.merged += take;
+                    #[cfg(test)]
+                    {
+                        self.merged_rows += take;
+                    }
+                    if !st.is_sampled && st.merged >= SAMPLED_ROWS && st.merged < st.total_rows {
+                        groups
+                            .reserve(expected_groups(st.merged, groups.len()).min(st.total_rows))?;
+                        st.is_sampled = true;
+                    }
+                    if st.state_row_off >= run.rows {
+                        st.state_run_idx += 1;
+                        st.state_row_off = 0;
+                    }
+                }
+                if st.state_run_idx >= self.runs.len() {
+                    self.runs.clear();
+                    self.active_state = None;
+                }
+            }
+            if step_rows >= max_rows
+                && (self.active_state.is_some()
+                    || !self.buffers.is_empty()
+                    || self.active_arg.is_some()
+                    || !self.arg_buffers.is_empty())
+            {
+                self.state = Some(st);
+                return Ok((step_rows, false));
+            }
+
+            // Phase B: stream compact argument rows in L1-resident chunks from `self.arg_buffers`.
+            if let Some(arg_row) = spec.arg_row.as_ref() {
+                let chunk_rows = arg_merge_chunk_rows(spec);
+                while step_rows < max_rows {
+                    if self.active_arg.is_none() {
+                        let Some(mut buffer) = pop(&mut self.arg_buffers) else {
+                            break;
+                        };
+                        self.arg_runs.clear();
+                        buffer.runs(arg_row.row_size, &mut self.arg_runs)?;
+                        self.active_arg = Some(buffer);
+                        st.arg_run_idx = 0;
+                        st.arg_row_off = 0;
+                    }
+                    while st.arg_run_idx < self.arg_runs.len() && step_rows < max_rows {
+                        let run = self.arg_runs[st.arg_run_idx];
+                        let rem = run.rows - st.arg_row_off;
+                        let take = rem.min(chunk_rows).min(max_rows - step_rows);
+                        let start = run.start as u64 + (st.arg_row_off * arg_row.row_size) as u64;
+                        // SAFETY: the arg buffers hold packed `(key, args)` rows written during
+                        // `Pass::Skip`, and their key texts stay live in driver tables or input.
+                        unsafe {
+                            groups.merge_arg_chunk(
+                                spec,
+                                arg_row,
+                                start,
+                                take,
+                                keeps_texts,
+                                &mut self.work,
+                                heaps,
+                            )?;
+                        }
+                        st.arg_row_off += take;
+                        step_rows += take;
+                        st.merged += take;
+                        #[cfg(test)]
+                        {
+                            self.merged_rows += take;
+                        }
+                        if !st.is_sampled && st.merged >= SAMPLED_ROWS && st.merged < st.total_rows
+                        {
+                            groups.reserve(
+                                expected_groups(st.merged, groups.len()).min(st.total_rows),
+                            )?;
+                            st.is_sampled = true;
+                        }
+                        if st.arg_row_off >= run.rows {
+                            st.arg_run_idx += 1;
+                            st.arg_row_off = 0;
+                        }
+                    }
+                    if st.arg_run_idx >= self.arg_runs.len() {
+                        self.arg_runs.clear();
+                        self.active_arg = None;
+                    }
+                }
+                if step_rows >= max_rows
+                    && (self.active_arg.is_some() || !self.arg_buffers.is_empty())
+                {
+                    self.state = Some(st);
+                    return Ok((step_rows, false));
+                }
+            }
+
+            if st.is_new && st.total_rows > 0 {
+                self.last = Some((st.total_rows, groups.len()));
+            }
+            self.reset_partition();
+            Ok((step_rows, true))
+        })();
+        if result.is_err() {
+            self.reset_partition();
+        }
+        result
     }
 }
 
@@ -487,16 +706,29 @@ pub(super) fn new_heaps(count: usize, allocator: &QdbAllocator) -> KernelResult<
 
 impl Renew for Collected {
     fn renew(&mut self, excess: &mut Excess) {
-        self.rows = None;
+        self.spilled = None;
         self.merged = AcVec::new_in(self.heaps.allocator().clone());
         self.heaps.iter_mut().for_each(|own| own.renew(excess));
     }
 }
 
 impl Collected {
-    /// The number of rows by partition that the driver did not merge.
+    fn spilled_mut(&mut self) -> KernelResult<&mut Spilled> {
+        let allocator = self.heaps.allocator();
+        Ok(match &mut self.spilled {
+            Some(spilled) => spilled,
+            none => none.insert(Box::try_new_in(Spilled::new(), allocator.clone())?),
+        })
+    }
+
+    /// Whether this driver has any unmerged state rows or compact argument rows.
+    fn has_rows(&self) -> bool {
+        self.spilled.as_deref().is_some_and(Spilled::has_rows)
+    }
+
+    /// The number of rows by partition that the driver did not merge (both state and arg rows).
     fn rows(&self) -> usize {
-        self.rows.as_ref().map_or(0, Spread::rows)
+        self.spilled.as_deref().map_or(0, Spilled::rows)
     }
 
     /// The number of groups that it merged.
@@ -512,9 +744,11 @@ impl Collected {
         most: usize,
         groups: &mut Groups,
     ) -> KernelResult<()> {
-        let rows = match &mut self.rows {
+        let allocator = self.heaps.allocator().clone();
+        let spilled = self.spilled_mut()?;
+        let rows = match &mut spilled.rows {
             Some(rows) => rows,
-            none => none.insert(Spread::of_partitions(partitioning, self.heaps.allocator())?),
+            none => none.insert(Spread::of_partitions(partitioning, &allocator)?),
         };
         groups.spread(spec, partitioning, most, rows)
     }
@@ -534,7 +768,7 @@ impl GroupDriver {
             compact_at: 0,
             seen_rows: 0,
             prev_est_groups: 0,
-            compact_partition: None,
+            compact_state: None,
             merger: None,
             counted: AcVec::new_in(allocator.clone()),
             is_ended: false,
@@ -564,7 +798,7 @@ impl GroupDriver {
         self.compact_at = 0;
         self.seen_rows = 0;
         self.prev_est_groups = 0;
-        self.compact_partition = None;
+        self.compact_state = None;
         self.merger = None;
         self.counted.renew(excess);
         self.is_ended = false;
@@ -652,7 +886,7 @@ impl GroupDriver {
         grouping: &Grouping,
         input: &GroupInput,
     ) -> KernelResult<Progress> {
-        if self.compact_partition.is_some() {
+        if self.compact_state.is_some() {
             return self.resume_compact(grouping);
         }
         let is_batch = input.rows <= BATCH_ROWS || !self.spec.reads_columns();
@@ -671,7 +905,7 @@ impl GroupDriver {
             return Ok(progress);
         }
         if self.needs_compact(grouping) {
-            self.compact_partition = Some(0);
+            self.compact_state = Some(CompactState { partition: 0, in_partition: None });
             return self.resume_compact(grouping);
         }
         Ok(Progress::NeedsInput)
@@ -682,7 +916,7 @@ impl GroupDriver {
             return false;
         };
         source.groups.is_some()
-            && source.collected.rows.is_some()
+            && source.collected.has_rows()
             && source.collected.rows() >= self.compact_at.max(grouping.limits.compacted_rows)
     }
 
@@ -749,10 +983,12 @@ impl GroupDriver {
             return Ok(failure);
         }
         let is_skipping = self.is_skipping();
-        let source = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let Self { keys, inputs, source, apart, counted, tier, .. } = self;
+        let allocator = counted.allocator();
+        let source = &mut **source.as_mut().ok_or_else(ended)?;
         let Source { groups, collected, morsels } = source;
-        let heaps = &mut collected.heaps;
-        let (Some(keys), Some(groups), Some(key)) = (&mut self.keys, groups, &spec.keys) else {
+        let (Some(keys), Some(groups), Some(key)) = (keys, groups, &spec.keys) else {
+            let heaps = &mut collected.heaps;
             if morsels.numbers.is_empty() {
                 morsels.begin(spec, 0, heaps)?;
             }
@@ -763,35 +999,66 @@ impl GroupDriver {
             } else {
                 Target::Morsel { driver: states.row(0), morsel: last }
             };
-            return unsafe { self.inputs.add(spec, input, target, heaps) };
+            return unsafe { inputs.add(spec, input, target, heaps) };
         };
         let (columns, rows) = (input.columns, input.rows);
         keys.leave_texts(&key.columns, input.lasting)?;
         if !is_skipping && unsafe { groups.find_known(spec, keys, columns, rows) }? {
             let (numbers, states) = (groups.numbers(rows), groups.states());
             let target = Target::Numbered { numbers, states };
-            return unsafe { self.inputs.add(spec, input, target, heaps) };
+            return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
         }
-        let failure =
-            unsafe { keys.read_columns(&key.shape, columns, &key.columns, rows, self.tier) }?;
+        let failure = unsafe { keys.read_columns(&key.shape, columns, &key.columns, rows, *tier) }?;
         if failure.is_some() {
             return Ok(failure);
         }
-        let partitions = match &mut collected.rows {
-            Some(partitions) if is_skipping => partitions,
-            _ => {
-                let (numbers, states) = unsafe { groups.find(spec, keys, rows) }?;
-                let target = Target::Numbered { numbers, states };
-                return unsafe { self.inputs.add(spec, input, target, heaps) };
-            }
-        };
+        if !is_skipping || !collected.has_rows() {
+            let (numbers, states) = unsafe { groups.find(spec, keys, rows) }?;
+            let target = Target::Numbered { numbers, states };
+            return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
+        }
         let partitioning = grouping.partitioning;
         let texts = groups.texts();
-        let target = unsafe {
-            self.apart
-                .add(spec, partitioning, keys, rows, partitions, texts)
-        }?;
-        unsafe { self.inputs.add(spec, input, target, heaps) }
+        if let Some(arg_row) = spec.arg_row.as_ref() {
+            if inputs.is_intact() {
+                keys.fill_words(rows, SymbolKeys::Own, *tier)?;
+                if apart.should_use_arg_rows(spec, arg_row, keys, rows) {
+                    let spilled = collected.spilled_mut()?;
+                    let arg_partitions = match &mut spilled.arg_rows {
+                        Some(partitions) => partitions,
+                        none => none.insert(Spread::of_partitions(partitioning, allocator)?),
+                    };
+                    unsafe {
+                        apart.add_arg_rows(
+                            spec,
+                            arg_row,
+                            partitioning,
+                            keys,
+                            inputs,
+                            input,
+                            arg_partitions,
+                            texts,
+                        )?;
+                    }
+                    return Ok(None);
+                }
+                let spilled = collected.spilled_mut()?;
+                let partitions = match &mut spilled.rows {
+                    Some(partitions) => partitions,
+                    none => none.insert(Spread::of_partitions(partitioning, allocator)?),
+                };
+                let target =
+                    unsafe { apart.add_filled(spec, partitioning, keys, rows, partitions, texts) }?;
+                return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
+            }
+        }
+        let spilled = collected.spilled_mut()?;
+        let partitions = match &mut spilled.rows {
+            Some(partitions) => partitions,
+            none => none.insert(Spread::of_partitions(partitioning, allocator)?),
+        };
+        let target = unsafe { apart.add(spec, partitioning, keys, rows, partitions, texts) }?;
+        unsafe { inputs.add(spec, input, target, &mut collected.heaps) }
     }
 
     /// Decides what to do with the next batch after one of `rows` rows.
@@ -934,40 +1201,91 @@ impl GroupDriver {
         partitioning: Partitioning,
     ) -> KernelResult<Progress> {
         const COMPACT_STEP_ROWS: usize = 65_536;
-        let start_partition = self.compact_partition.unwrap_or(0);
+        let mut state = self
+            .compact_state
+            .unwrap_or(CompactState { partition: 0, in_partition: None });
         let allocator = &self.allocator().clone();
         let input = &mut Merger::of(&mut self.merger, spec, self.tier, allocator)?.input;
-        if start_partition == 0 {
+        if state.partition == 0 && state.in_partition.is_none() {
             input.last = None;
         }
         let Source { groups, collected: own, .. } =
             &mut **self.source.as_mut().ok_or_else(ended)?;
-        let (Some(table), Some(rows)) = (groups, &mut own.rows) else {
-            self.compact_partition = None;
+        let Some(table) = groups else {
+            self.compact_state = None;
             return Ok(Progress::NeedsInput);
         };
+        if !own.has_rows() && state.in_partition.is_none() {
+            self.compact_state = None;
+            return Ok(Progress::NeedsInput);
+        }
         let total_partitions = partitioning.count();
         if own.merged.len() < total_partitions {
             own.merged.resize_with(total_partitions, || None)?;
         }
+        let arg_row_size = spec.arg_row.as_ref().map_or(0, |a| a.row_size);
         let mut processed_rows = 0usize;
-        for partition in start_partition..total_partitions {
+        while state.partition < total_partitions {
+            let partition = state.partition;
             let groups = match &mut own.merged[partition] {
                 Some(groups) => groups,
                 none => none.insert(Groups::of_partition(spec, self.tier, allocator)?),
             };
-            let known = groups.len();
-            let count = rows.take(partitioning, partition, spec.row_size(), &mut input.buffers)?;
-            input.merge_into(groups, spec, table.has_texts(), &mut own.heaps)?;
+            let (known, count) = match state.in_partition {
+                Some(pair) => pair,
+                None => {
+                    let known = groups.len();
+                    let (state_count, arg_count) = match own.spilled.as_deref_mut() {
+                        Some(spilled) => {
+                            let s = match &mut spilled.rows {
+                                Some(rows) => rows.take(
+                                    partitioning,
+                                    partition,
+                                    spec.row_size(),
+                                    &mut input.buffers,
+                                )?,
+                                None => 0,
+                            };
+                            let a = match &mut spilled.arg_rows {
+                                Some(arg_rows) if arg_row_size > 0 => arg_rows.take(
+                                    partitioning,
+                                    partition,
+                                    arg_row_size,
+                                    &mut input.arg_buffers,
+                                )?,
+                                _ => 0,
+                            };
+                            (s, a)
+                        }
+                        None => (0, 0),
+                    };
+                    let count = state_count + arg_count;
+                    if count == 0 && partition > 0 {
+                        state.partition += 1;
+                        continue;
+                    }
+                    state.in_partition = Some((known, count));
+                    (known, count)
+                }
+            };
+            let budget = COMPACT_STEP_ROWS.saturating_sub(processed_rows).max(1);
+            let (done_rows, is_done) =
+                input.merge_into_step(groups, spec, table.has_texts(), &mut own.heaps, budget)?;
+            processed_rows = processed_rows.saturating_add(done_rows);
+            if !is_done {
+                self.compact_state = Some(state);
+                return Ok(Progress::NotDone);
+            }
             groups.rest();
             if partition == 0 && (groups.len() - known) * 4 > count {
-                self.compact_at = 2 * rows.rows();
-                self.compact_partition = None;
+                self.compact_at = 2 * own.rows();
+                self.compact_state = None;
                 return Ok(Progress::NeedsInput);
             }
-            processed_rows = processed_rows.saturating_add(count);
-            if partition + 1 < total_partitions && processed_rows >= COMPACT_STEP_ROWS {
-                self.compact_partition = Some(partition + 1);
+            state.partition += 1;
+            state.in_partition = None;
+            if state.partition < total_partitions && processed_rows >= COMPACT_STEP_ROWS {
+                self.compact_state = Some(state);
                 return Ok(Progress::NotDone);
             }
         }
@@ -975,7 +1293,7 @@ impl GroupDriver {
         table.clear_texts();
         // as many rows as groups bring those of a partition to the caches together
         self.compact_at = own.merged();
-        self.compact_partition = None;
+        self.compact_state = None;
         Ok(Progress::NeedsInput)
     }
 
@@ -985,9 +1303,18 @@ impl GroupDriver {
             return Err(ended());
         }
         self.is_ended = true;
-        self.compact_partition = None;
+        let is_mid_partition = self
+            .compact_state
+            .take()
+            .is_some_and(|state| state.in_partition.is_some());
         if let Some(merger) = &mut self.merger {
+            merger.input.reset_partition();
             merger.input.last = None;
+        }
+        if is_mid_partition {
+            return Err(KernelError::invalid(
+                "a driver of a GROUP BY ended mid-partition compaction",
+            ));
         }
         let Some(mut source) = self.source.take_if(|source| source.groups() > 0) else {
             return Ok(None);
@@ -1067,10 +1394,11 @@ enum Task {
         rows: Option<Spread>,
     },
     /// Merges the groups that all drivers have in a partition: `tables` of those that merged
-    /// theirs, and rows.
+    /// theirs, state-row `buffers`, and compact argument-row `arg_buffers`.
     Merge {
         tables: AcVec<Groups>,
         buffers: AcVec<RowBuffer>,
+        arg_buffers: AcVec<RowBuffer>,
     },
     /// The task `task` of a merge of two states that is too large for one thread.
     MergeStates { merge: Waiting, task: usize },
@@ -1636,7 +1964,7 @@ impl Merge {
             .map(|source| source.table_groups())
             .max()
             .unwrap_or(0);
-        let has_rows = sources.iter().any(|source| source.collected.rows.is_some());
+        let has_rows = sources.iter().any(|source| source.collected.has_rows());
         let has_merged = sources.iter().any(|source| source.collected.merged() > 0);
         let state_bytes: usize = sources.iter().map(|source| source.state_bytes()).sum();
         // groups that are all in one table are the result
@@ -1706,7 +2034,7 @@ impl Merge {
                 Done::Spread { source, groups, rows } => {
                     if let Some(source) = result.sources.get_mut(source) {
                         source.groups = Some(groups);
-                        source.collected.rows = Some(rows);
+                        source.collected.spilled_mut()?.rows = Some(rows);
                     }
                 }
                 Done::Merged(merged) => {
@@ -1870,7 +2198,7 @@ impl Merge {
                 groups.free_table();
                 Ok(Done::Spread { source, groups, rows })
             }
-            Task::Merge { mut tables, mut buffers } => {
+            Task::Merge { mut tables, mut buffers, mut arg_buffers } => {
                 // Take the merger out of the driver so any OOM/error drops it instead of leaving
                 // half a partition in `driver.merger`.
                 let mut merger = match driver.merger.take() {
@@ -1882,26 +2210,34 @@ impl Merge {
                 let merge_part = self.result.partitioning;
                 let next_prior = merge_part.prior_bits + merge_part.bits;
                 let row_size = spec.row_size();
+                let arg_row_size = spec.arg_row.as_ref().map_or(0, |a| a.row_size);
                 let resplit_threshold = (MERGE_L2_BYTES / row_size.saturating_add(32))
                     .clamp(RESPLIT_MIN_GROUPS, RESPLIT_MAX_GROUPS);
                 let max_table_len = tables.iter().map(Groups::len).max().unwrap_or(0);
                 let table_rows: usize = tables.iter().map(Groups::len).sum();
                 let buffer_rows: usize = buffers.iter().map(|b| b.count(row_size)).sum();
-                let total_rows = table_rows.saturating_add(buffer_rows);
-                let has_work_to_resplit =
-                    total_rows > resplit_threshold && !(tables.len() == 1 && buffers.is_empty());
+                let arg_buffer_rows: usize = if arg_row_size > 0 {
+                    arg_buffers.iter().map(|b| b.count(arg_row_size)).sum()
+                } else {
+                    0
+                };
+                let pending_rows = buffer_rows.saturating_add(arg_buffer_rows);
+                let total_rows = table_rows.saturating_add(pending_rows);
+                let has_work_to_resplit = total_rows > resplit_threshold
+                    && !(tables.len() == 1 && buffers.is_empty() && arg_buffers.is_empty());
                 let resplit_bits = if has_work_to_resplit && next_prior + RESPLIT_MIN_BITS <= 60 {
                     let est_groups = if max_table_len >= resplit_threshold {
                         Some(max_table_len.max(table_rows / 2))
-                    } else if buffer_rows > resplit_threshold {
+                    } else if pending_rows > resplit_threshold {
                         let Merger { groups: probe, input } = &mut *merger;
                         probe.clear();
-                        // SAFETY: `buffers` hold packed `(key, state)` rows whose key texts live
-                        // in `result.sources`.
+                        // SAFETY: `buffers` hold packed `(key, state)` rows and `arg_buffers`
+                        // hold packed `(key, args)` rows whose key texts live in `result.sources`.
                         let (_sampled_rows, sampled_runs, distinct) = unsafe {
                             probe.sample_distinct(
                                 spec,
                                 &mut buffers,
+                                &mut arg_buffers,
                                 RESPLIT_SAMPLE_ROWS,
                                 &mut input.work,
                             )
@@ -1936,8 +2272,10 @@ impl Merge {
                             .trailing_zeros()
                             .clamp(RESPLIT_MIN_BITS, RESPLIT_MAX_BITS)
                             .min(60 - next_prior);
-                        let needed = total_rows
+                        let needed = table_rows
+                            .saturating_add(buffer_rows)
                             .saturating_mul(row_size)
+                            .saturating_add(arg_buffer_rows.saturating_mul(arg_row_size))
                             .saturating_add((1usize << sub_bits) * 4_096);
                         allocator.has_room(needed).then_some(sub_bits)
                     })
@@ -1948,46 +2286,100 @@ impl Merge {
                 if let Some(sub_bits) = resplit_bits {
                     let sub = Partitioning { prior_bits: next_prior, bits: sub_bits };
                     let result = (|| -> KernelResult<Done> {
-                        let mut sub_spread = Spread::of_partitions(sub, allocator)?;
+                        let mut sub_spread = if !tables.is_empty() || !buffers.is_empty() {
+                            Some(Spread::of_partitions(sub, allocator)?)
+                        } else {
+                            None
+                        };
+                        let mut sub_arg_spread = if !arg_buffers.is_empty() && arg_row_size > 0 {
+                            Some(Spread::of_partitions(sub, allocator)?)
+                        } else {
+                            None
+                        };
                         let has_table_texts = tables.iter().any(Groups::has_texts);
-                        for table in tables.iter_mut() {
-                            table.spread(spec, sub, 0, &mut sub_spread)?;
-                            // Free keys, states, and index while retaining `table`'s text arena
-                            // until every sub-partition has copied or consumed the key texts it needs.
-                            table.free_table();
+                        if let Some(sub_spread) = &mut sub_spread {
+                            for table in tables.iter_mut() {
+                                table.spread(spec, sub, 0, sub_spread)?;
+                                // Free keys, states, and index while retaining `table`'s text
+                                // arena until every sub-partition has copied or consumed the key
+                                // texts it needs.
+                                table.free_table();
+                            }
                         }
                         let mut runs = AcVec::new_in(allocator.clone());
                         let mut hashes = [0u64; CHUNK];
                         let mut targets = [0u64; CHUNK];
-                        while let Some(mut buffer) = pop(&mut buffers) {
-                            runs.clear();
-                            buffer.runs(row_size, &mut runs)?;
-                            for run in runs.iter() {
-                                for from in (0..run.rows).step_by(CHUNK) {
-                                    let len = CHUNK.min(run.rows - from);
-                                    let start = run.start as u64 + (from * row_size) as u64;
-                                    // SAFETY: packed `(key, state)` rows start with their key word.
-                                    unsafe {
-                                        hash_rows(
-                                            spec.form(),
-                                            tier,
-                                            start,
-                                            row_size,
-                                            len,
-                                            &mut hashes,
-                                        )
-                                    };
-                                    let targets = targets.get_mut(..len).unwrap_or_default();
-                                    sub_spread.place(sub, &hashes, row_size, targets)?;
-                                    for (i, &target) in targets.iter().enumerate() {
-                                        // SAFETY: distinct buffers, `row_size` bytes per row.
+                        if let Some(sub_spread) = &mut sub_spread {
+                            while let Some(mut buffer) = pop(&mut buffers) {
+                                runs.clear();
+                                buffer.runs(row_size, &mut runs)?;
+                                for run in runs.iter() {
+                                    for from in (0..run.rows).step_by(CHUNK) {
+                                        let len = CHUNK.min(run.rows - from);
+                                        let start = run.start as u64 + (from * row_size) as u64;
+                                        // SAFETY: packed `(key, state)` rows start with their key word.
                                         unsafe {
-                                            copy_row(
-                                                start + (i * row_size) as u64,
-                                                target,
+                                            hash_rows(
+                                                spec.form(),
+                                                tier,
+                                                start,
                                                 row_size,
+                                                len,
+                                                &mut hashes,
                                             )
                                         };
+                                        let targets = targets.get_mut(..len).unwrap_or_default();
+                                        sub_spread.place(sub, &hashes, row_size, targets)?;
+                                        for (i, &target) in targets.iter().enumerate() {
+                                            // SAFETY: distinct buffers, `row_size` bytes per row.
+                                            unsafe {
+                                                copy_row(
+                                                    start + (i * row_size) as u64,
+                                                    target,
+                                                    row_size,
+                                                )
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(sub_arg_spread) = &mut sub_arg_spread {
+                            while let Some(mut buffer) = pop(&mut arg_buffers) {
+                                runs.clear();
+                                buffer.runs(arg_row_size, &mut runs)?;
+                                for run in runs.iter() {
+                                    for from in (0..run.rows).step_by(CHUNK) {
+                                        let len = CHUNK.min(run.rows - from);
+                                        let start = run.start as u64 + (from * arg_row_size) as u64;
+                                        // SAFETY: packed `(key, args)` rows start with their key word.
+                                        unsafe {
+                                            hash_rows(
+                                                spec.form(),
+                                                tier,
+                                                start,
+                                                arg_row_size,
+                                                len,
+                                                &mut hashes,
+                                            )
+                                        };
+                                        let targets = targets.get_mut(..len).unwrap_or_default();
+                                        sub_arg_spread.place(
+                                            sub,
+                                            &hashes,
+                                            arg_row_size,
+                                            targets,
+                                        )?;
+                                        for (i, &target) in targets.iter().enumerate() {
+                                            // SAFETY: distinct buffers, `arg_row_size` bytes per row.
+                                            unsafe {
+                                                copy_row(
+                                                    start + (i * arg_row_size) as u64,
+                                                    target,
+                                                    arg_row_size,
+                                                )
+                                            };
+                                        }
                                     }
                                 }
                             }
@@ -1998,9 +2390,19 @@ impl Merge {
                             let mut total_count = 0usize;
                             let mut heaps = [];
                             for sub_part in 0..sub.count() {
-                                input.buffers.clear();
-                                sub_spread.take(sub, sub_part, row_size, &mut input.buffers)?;
-                                if input.buffers.is_empty() {
+                                input.reset_partition();
+                                if let Some(sub_spread) = &mut sub_spread {
+                                    sub_spread.take(sub, sub_part, row_size, &mut input.buffers)?;
+                                }
+                                if let Some(sub_arg_spread) = &mut sub_arg_spread {
+                                    sub_arg_spread.take(
+                                        sub,
+                                        sub_part,
+                                        arg_row_size,
+                                        &mut input.arg_buffers,
+                                    )?;
+                                }
+                                if input.buffers.is_empty() && input.arg_buffers.is_empty() {
                                     continue;
                                 }
                                 new.clear();
@@ -2018,9 +2420,19 @@ impl Merge {
                                 .map_err(|_| KernelError::invalid("fused consumer poisoned"))?;
                             let mut total_count = 0usize;
                             for sub_part in 0..sub.count() {
-                                input.buffers.clear();
-                                sub_spread.take(sub, sub_part, row_size, &mut input.buffers)?;
-                                if input.buffers.is_empty() {
+                                input.reset_partition();
+                                if let Some(sub_spread) = &mut sub_spread {
+                                    sub_spread.take(sub, sub_part, row_size, &mut input.buffers)?;
+                                }
+                                if let Some(sub_arg_spread) = &mut sub_arg_spread {
+                                    sub_arg_spread.take(
+                                        sub,
+                                        sub_part,
+                                        arg_row_size,
+                                        &mut input.arg_buffers,
+                                    )?;
+                                }
+                                if input.buffers.is_empty() && input.arg_buffers.is_empty() {
                                     continue;
                                 }
                                 // Do NOT defer large merges: each sub-partition is consumed and
@@ -2055,9 +2467,19 @@ impl Merge {
                         }
                         let mut out = AcVec::with_capacity_in(sub.count(), allocator.clone())?;
                         for sub_part in 0..sub.count() {
-                            input.buffers.clear();
-                            sub_spread.take(sub, sub_part, row_size, &mut input.buffers)?;
-                            if input.buffers.is_empty() {
+                            input.reset_partition();
+                            if let Some(sub_spread) = &mut sub_spread {
+                                sub_spread.take(sub, sub_part, row_size, &mut input.buffers)?;
+                            }
+                            if let Some(sub_arg_spread) = &mut sub_arg_spread {
+                                sub_arg_spread.take(
+                                    sub,
+                                    sub_part,
+                                    arg_row_size,
+                                    &mut input.arg_buffers,
+                                )?;
+                            }
+                            if input.buffers.is_empty() && input.arg_buffers.is_empty() {
                                 continue;
                             }
                             let mut sub_heaps = new_heaps(spec.aggregations.len(), allocator)?;
@@ -2084,7 +2506,7 @@ impl Merge {
 
                 if is_count_only {
                     let result = (|| -> KernelResult<Done> {
-                        if tables.is_empty() && buffers.is_empty() {
+                        if tables.is_empty() && buffers.is_empty() && arg_buffers.is_empty() {
                             return Ok(Done::Consumed(0));
                         }
                         let Merger { groups: new, input } = &mut *merger;
@@ -2108,13 +2530,17 @@ impl Merge {
                                         )
                                     }?;
                                 }
+                                input.reset_partition();
                                 input.buffers = buffers;
+                                input.arg_buffers = arg_buffers;
                                 input.merge_into(groups, spec, false, &mut heaps)?;
                                 groups.len()
                             }
                             None => {
                                 new.clear();
+                                input.reset_partition();
                                 input.buffers = buffers;
+                                input.arg_buffers = arg_buffers;
                                 input.merge_into(new, spec, false, &mut heaps)?;
                                 let count = new.len();
                                 new.clear();
@@ -2132,7 +2558,7 @@ impl Merge {
                 }
                 if is_streaming {
                     let result = (|| -> KernelResult<Done> {
-                        if tables.is_empty() && buffers.is_empty() {
+                        if tables.is_empty() && buffers.is_empty() && arg_buffers.is_empty() {
                             return Ok(Done::Consumed(0));
                         }
                         let consumer = consumer_lock
@@ -2161,7 +2587,9 @@ impl Merge {
                                         )
                                     }?;
                                 }
+                                input.reset_partition();
                                 input.buffers = buffers;
+                                input.arg_buffers = arg_buffers;
                                 input.merge_into(groups, spec, false, &mut heaps)?;
                                 let run = groups.run();
                                 // SAFETY: `groups`, `tables`, `heaps`, and `result.sources` all
@@ -2180,7 +2608,9 @@ impl Merge {
                             }
                             None => {
                                 new.clear();
+                                input.reset_partition();
                                 input.buffers = buffers;
+                                input.arg_buffers = arg_buffers;
                                 input.merge_into(new, spec, false, &mut heaps)?;
                                 let run = new.run();
                                 // SAFETY: `new`, `heaps`, and `result.sources` remain live for
@@ -2213,7 +2643,9 @@ impl Merge {
                 }
                 let result = (|| -> KernelResult<Done> {
                     let Merger { groups: new, input } = &mut *merger;
+                    input.reset_partition();
                     input.buffers = buffers;
+                    input.arg_buffers = arg_buffers;
                     let mut heaps = new_heaps(spec.aggregations.len(), allocator)?;
                     heaps.iter_mut().for_each(Heap::defer_large_merges);
                     // the most groups stay where they are
@@ -2526,7 +2958,11 @@ impl Grouped {
     fn plan_spread(&mut self, round: &mut Round<Task, Done>) -> KernelResult<()> {
         for (source, own) in self.sources.iter_mut().enumerate() {
             if let Some(groups) = own.groups.take_if(|groups| groups.len() > 0) {
-                let rows = own.collected.rows.take();
+                let rows = own
+                    .collected
+                    .spilled
+                    .as_deref_mut()
+                    .and_then(|spilled| spilled.rows.take());
                 round.push(Task::Spread { source, groups, rows })?;
             }
         }
@@ -2534,23 +2970,37 @@ impl Grouped {
     }
 
     fn plan_merge(&mut self, spec: &GroupSpec, round: &mut Round<Task, Done>) -> KernelResult<()> {
+        let arg_row_size = spec.arg_row.as_ref().map_or(0, |a| a.row_size);
         for partition in 0..self.partitioning.count() {
             let allocator = self.partitions.allocator();
             let mut tables = AcVec::new_in(allocator.clone());
             let mut buffers = AcVec::new_in(allocator.clone());
+            let mut arg_buffers = AcVec::new_in(allocator.clone());
             for source in self.sources.iter_mut() {
-                let Collected { rows, merged, .. } = &mut source.collected;
-                if let Some(rows) = rows {
-                    rows.take(self.partitioning, partition, spec.row_size(), &mut buffers)?;
+                let Collected { spilled, merged, .. } = &mut source.collected;
+                if let Some(spilled) = spilled.as_deref_mut() {
+                    if let Some(rows) = &mut spilled.rows {
+                        rows.take(self.partitioning, partition, spec.row_size(), &mut buffers)?;
+                    }
+                    if let Some(arg_rows) = &mut spilled.arg_rows {
+                        if arg_row_size > 0 {
+                            arg_rows.take(
+                                self.partitioning,
+                                partition,
+                                arg_row_size,
+                                &mut arg_buffers,
+                            )?;
+                        }
+                    }
                 }
                 if let Some(groups) = merged.get_mut(partition).and_then(Option::take) {
                     tables.push(groups)?;
                 }
             }
-            round.push(Task::Merge { tables, buffers })?;
+            round.push(Task::Merge { tables, buffers, arg_buffers })?;
         }
         for source in self.sources.iter_mut() {
-            source.collected.rows = None;
+            source.collected.spilled = None;
             source.collected.merged = AcVec::new_in(self.partitions.allocator().clone());
         }
         Ok(())

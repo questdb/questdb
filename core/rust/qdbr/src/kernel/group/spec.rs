@@ -34,7 +34,7 @@ use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::group::inputs::GroupInput;
 use crate::kernel::key_columns::KeyForm;
 use crate::kernel::key_spec::KeySpec;
-use crate::kernel::row_store::{ColumnReader, NULL_FLAG};
+use crate::kernel::row_store::{ColumnReader, Field, NULL_FLAG};
 use crate::kernel::simd::Tier;
 use std::ops::Range;
 
@@ -156,6 +156,123 @@ impl Results {
     }
 }
 
+/// Compact argument-row layout for `Pass::Skip` when every aggregate is commutative/associative,
+/// heap-free, order-independent, and reads only fixed-width scalar columns, and storing
+/// `(key, deduplicated args [, deduplicated FILTER conditions])` is strictly smaller than
+/// `(key, aggregate states)`.
+pub(super) struct ArgRowSpec {
+    /// Total byte stride of an argument row, aligned to 8 bytes and strictly less than
+    /// [`GroupSpec::row_size`].
+    pub row_size: usize,
+    /// Packed payload fields behind `key_size`: `0..spec.inputs.len()` correspond 1-to-1 with
+    /// [`GroupSpec::inputs`], followed by `spec.conditions.len()` 1-byte `BOOLEAN` fields
+    /// corresponding 1-to-1 with [`GroupSpec::conditions`].
+    pub fields: AcVec<Field>,
+}
+
+impl ArgRowSpec {
+    /// Returns whether `function` is a proven commutative/associative, order-independent,
+    /// fixed-state aggregate safe for argument-row partitioning on `Pass::Skip`.
+    fn is_eligible_function(function: Function) -> bool {
+        matches!(
+            function,
+            Function::CountStar
+                | Function::Count
+                | Function::Sum
+                | Function::SumCounted
+                | Function::Avg
+                | Function::AvgRescale
+                | Function::Min
+                | Function::Max
+                | Function::BitAnd
+                | Function::BitOr
+                | Function::BitXor
+                | Function::BoolAnd
+                | Function::BoolOr
+                | Function::StddevPop
+                | Function::StddevSamp
+                | Function::VarPop
+                | Function::VarSamp
+                | Function::CovarPop
+                | Function::CovarSamp
+                | Function::Corr
+                | Function::RegrIntercept
+                | Function::RegrR2
+                | Function::RegrSlope
+                | Function::SkewnessPop
+                | Function::SkewnessSamp
+                | Function::KurtosisPop
+                | Function::KurtosisSamp
+                | Function::WeightedAvg
+                | Function::Vwap
+                | Function::WeightedStddevFreq
+                | Function::WeightedStddevRel
+                | Function::Geomean
+        )
+    }
+
+    fn try_new(spec: &GroupSpec, allocator: &QdbAllocator) -> KernelResult<Option<Self>> {
+        if spec.keys.is_none()
+            || spec.aggregations.is_empty()
+            || spec.merges_in_order
+            || spec.can_fail_update
+        {
+            return Ok(None);
+        }
+        for aggregation in spec.aggregations.iter() {
+            if aggregation.aggregate.grows()
+                || aggregation.aggregate.can_fail_update()
+                || aggregation.reads_tokens
+                || aggregation.end.is_some()
+                || aggregation.has_variable_value
+            {
+                return Ok(None);
+            }
+        }
+        let input_count = spec.inputs.len();
+        let total_fields = input_count + spec.conditions.len();
+        let mut order: AcVec<(usize, bool, usize, SqlType)> =
+            AcVec::with_capacity_in(total_fields, allocator.clone())?;
+        for (idx, input) in spec.inputs.iter().enumerate() {
+            if input.is_null_only || input.ty.is_variable() || input.ty.tag() == tag::NULL {
+                return Ok(None);
+            }
+            let Some(width) = input.ty.fixed_width() else {
+                return Ok(None);
+            };
+            if input.ty.vector_width() != Some(width) {
+                return Ok(None);
+            }
+            order.push((width, false, idx, input.ty))?;
+        }
+        for idx in 0..spec.conditions.len() {
+            order.push((1, true, idx, SqlType::BOOLEAN))?;
+        }
+        // Place widest fields first so all 8-byte columns sit contiguously (enabling 4x8 SIMD
+        // transpose) with zero internal alignment padding.
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+        let mut fields = AcVec::with_capacity_in(total_fields, allocator.clone())?;
+        fields.resize_with(total_fields, || Field {
+            ty: SqlType::UNDEFINED,
+            width: 0,
+            offset: 0,
+        })?;
+        let mut end = spec.key_size();
+        for &(width, is_cond, idx, ty) in order.iter() {
+            end = end.next_multiple_of(width.min(8));
+            let slot = if is_cond { input_count + idx } else { idx };
+            fields[slot] = Field { ty, width, offset: end };
+            end += width;
+        }
+        let row_size = end.next_multiple_of(8);
+        if row_size >= spec.row_size() {
+            return Ok(None);
+        }
+        Ok(Some(Self { row_size, fields }))
+    }
+}
+
 /// The keys and the aggregates of a GROUP BY. One per plan, for any number of executions.
 pub struct GroupSpec {
     /// None without a key: all rows are one group.
@@ -178,6 +295,8 @@ pub struct GroupSpec {
     pub(super) merges_in_order: bool,
     /// Whether any aggregate can fail with a query error during row updates.
     pub(super) can_fail_update: bool,
+    /// Compact argument-row layout for `Pass::Skip` when strictly smaller than `row_size()`.
+    pub(super) arg_row: Option<ArgRowSpec>,
 }
 
 impl GroupSpec {
@@ -204,6 +323,7 @@ impl GroupSpec {
         } else {
             Some(KeySpec::new(keys, allocator)?)
         };
+        let mut is_arg_row_eligible = own.is_none() && keys.is_some() && !calls.is_empty();
         let mut spec = Self {
             keys,
             inputs: AcVec::new_in(allocator.clone()),
@@ -218,6 +338,7 @@ impl GroupSpec {
             empty: AcVec::new_in(allocator.clone()),
             merges_in_order: false,
             can_fail_update: false,
+            arg_row: None,
         };
         if let Some(aggregate) = own {
             spec.state_size = aggregate.state_size();
@@ -236,6 +357,7 @@ impl GroupSpec {
             })?;
         }
         for call in calls {
+            is_arg_row_eligible &= ArgRowSpec::is_eligible_function(call.function);
             spec.add(call, calls, allocator)?;
         }
         for (index, input) in spec.inputs.iter_mut().enumerate() {
@@ -265,6 +387,9 @@ impl GroupSpec {
             // SAFETY: the states lie in `empty`, which no one else uses.
             let states = unsafe { States::new(&empty, aggregation.offset) };
             aggregation.aggregate.init(states);
+        }
+        if is_arg_row_eligible {
+            spec.arg_row = ArgRowSpec::try_new(&spec, allocator)?;
         }
         Ok(spec)
     }
@@ -390,6 +515,12 @@ impl GroupSpec {
     /// The bytes of a group on its way to its partition: the key, then the states.
     pub(super) fn row_size(&self) -> usize {
         self.key_size() + self.state_size
+    }
+
+    /// The bytes of a compact argument row on `Pass::Skip`, if eligible.
+    #[cfg(test)]
+    pub(super) fn arg_row_size(&self) -> Option<usize> {
+        self.arg_row.as_ref().map(|arg_row| arg_row.row_size)
     }
 
     /// Whether it reads more of the rows than their number.

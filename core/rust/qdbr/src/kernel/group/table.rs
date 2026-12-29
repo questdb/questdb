@@ -26,19 +26,42 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::{SharedStates, States};
-use crate::kernel::error::KernelResult;
+use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::input::{ColumnDesc, DictInput};
-use crate::kernel::expr::vector::Sel;
+use crate::kernel::expr::rows::select;
+use crate::kernel::expr::vector::{OwnedVector, Sel, Vector};
 use crate::kernel::group::dict_cache::{synthetic_dict_desc, DictGroupCache};
-use crate::kernel::group::spec::GroupSpec;
+use crate::kernel::group::spec::{ArgRowSpec, GroupSpec};
 use crate::kernel::key_columns::{hash_rows, KeyReader, PendingDict, StoredKeys, SymbolKeys};
 use crate::kernel::key_map::KeyMap;
 use crate::kernel::lists::{room_for, Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
-use crate::kernel::row_store::{copy_row, copy_rows, RowArray};
+use crate::kernel::prefetch::prefetch_read;
+use crate::kernel::row_store::{
+    copy_row, copy_rows, gather_columns_stride, prepare_dense_ptr, RowArray, RowBuffer,
+    MAX_STACK_COLUMNS,
+};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
+
+#[cfg(target_arch = "aarch64")]
+const PREFETCH_LINE: u64 = 128;
+#[cfg(not(target_arch = "aarch64"))]
+const PREFETCH_LINE: u64 = 64;
+
+/// Picks an L1-resident chunk row count for streaming compact argument rows during partition
+/// merge so state cache lines stay hot in L1 across multi-aggregate updates while keeping
+/// per-chunk dispatch overhead minimal.
+pub(super) fn arg_merge_chunk_rows(spec: &GroupSpec) -> usize {
+    if spec.aggregations.len() < 2 {
+        BATCH_ROWS
+    } else if spec.state_size > 96 {
+        512
+    } else {
+        1_024
+    }
+}
 
 /// The most bytes that the texts of the groups of a partition take ahead. The last chunk of each is
 /// half empty, so chunks that went on growing would leave a fifth of the memory unused.
@@ -95,6 +118,55 @@ impl GroupRun {
     }
 }
 
+/// Reusable L1-hot columnar scratch buffers for merging compact argument rows into a partition's
+/// [`Groups`] table with zero per-chunk heap allocations.
+struct ArgMergeWork {
+    /// One dense columnar buffer per field in [`ArgRowSpec::fields`] (inputs, then FILTER conditions).
+    columns: AcVec<OwnedVector>,
+    /// Reusable [`Vector`] slices aliased onto `columns` for each `aggregate.update(...)` call.
+    args: AcVec<Vector>,
+    /// Selected row indices for `FILTER (WHERE ...)` conditions (empty when unfiltered).
+    kept_rows: AcVec<u32>,
+    /// Gathered group state addresses matching `kept_rows`.
+    filtered_addresses: AcVec<u64>,
+}
+
+impl Renew for ArgMergeWork {
+    fn renew(&mut self, excess: &mut Excess) {
+        for column in self.columns.iter_mut() {
+            column.renew(excess);
+        }
+        for arg in self.args.iter_mut() {
+            arg.clear();
+        }
+        self.kept_rows.renew(excess);
+        self.filtered_addresses.renew(excess);
+    }
+}
+
+impl ArgMergeWork {
+    fn new(spec: &GroupSpec, arg_row: &ArgRowSpec, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let mut columns = AcVec::with_capacity_in(arg_row.fields.len(), allocator.clone())?;
+        for field in arg_row.fields.iter() {
+            columns.push(OwnedVector::new(field.width, allocator.clone()))?;
+        }
+        let max_args = spec
+            .aggregations
+            .iter()
+            .map(|agg| agg.args.len())
+            .max()
+            .unwrap_or(0);
+        let mut args = AcVec::with_capacity_in(max_args, allocator.clone())?;
+        args.resize_with(max_args, || Vector::new(0))?;
+        Ok(Self {
+            columns,
+            args,
+            kept_rows: AcVec::new_in(allocator.clone()),
+            filtered_addresses: AcVec::new_in(allocator.clone()),
+        })
+    }
+}
+
 /// What merges of groups work in.
 pub(super) struct Merging {
     keys: StoredKeys,
@@ -104,6 +176,8 @@ pub(super) struct Merging {
     /// The states to add, and those that take them.
     sources: AcVec<u64>,
     addresses: AcVec<u64>,
+    /// Lazily allocated columnar scratch for merging compact argument rows.
+    arg_work: Option<Box<ArgMergeWork, QdbAllocator>>,
 }
 
 impl Renew for Merging {
@@ -112,6 +186,12 @@ impl Renew for Merging {
         self.numbers.renew(excess);
         self.sources.renew(excess);
         self.addresses.renew(excess);
+        if let Some(arg_work) = &mut self.arg_work {
+            arg_work.renew(excess);
+            if excess.takes(size_of::<ArgMergeWork>()) {
+                self.arg_work = None;
+            }
+        }
     }
 }
 
@@ -122,6 +202,7 @@ impl Merging {
             numbers: AcVec::new_in(allocator.clone()),
             sources: AcVec::new_in(allocator.clone()),
             addresses: AcVec::new_in(allocator.clone()),
+            arg_work: None,
         }
     }
 
@@ -135,7 +216,7 @@ impl Merging {
         added: &[u32],
         states: &RowArray,
     ) -> usize {
-        let Self { numbers, sources, addresses, keys } = self;
+        let Self { numbers, sources, addresses, keys, .. } = self;
         let rows = keys.rows();
         let (sources, numbers, addresses) = match (
             sources.get_mut(..rows),
@@ -617,6 +698,189 @@ impl Groups {
         Ok(())
     }
 
+    /// Merges a contiguous chunk of `rows` (`<= BATCH_ROWS`) compact argument rows starting at
+    /// `start` (stride `arg_row.row_size`) into `self`, initializing empty states only once per
+    /// newly created group, SIMD-gathering deduplicated fixed-width argument and condition columns
+    /// into reusable L1-hot scratch buffers, and running normal vectorized `aggregate.update`.
+    ///
+    /// # Safety
+    /// `start` holds `rows` packed argument rows of `arg_row.row_size` bytes belonging to `spec`,
+    /// whose key texts stay readable for the call.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn merge_arg_chunk(
+        &mut self,
+        spec: &GroupSpec,
+        arg_row: &ArgRowSpec,
+        start: u64,
+        rows: usize,
+        keeps_texts: bool,
+        work: &mut Merging,
+        heaps: &mut [Heap],
+    ) -> KernelResult<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let numbers = room_for(rows, &mut work.numbers)?;
+        let added = (|| -> KernelResult<()> {
+            // SAFETY: forwarded to the caller.
+            unsafe {
+                work.keys.read(start, arg_row.row_size, rows)?;
+                self.map.number(&mut work.keys, numbers)?;
+            }
+            if keeps_texts {
+                self.map.keep_added()?;
+            }
+            add_empty(&mut self.states, spec, self.map.added().len())
+        })();
+        if let Err(error) = added {
+            // Keep `map.len() == states.len()` on OOM so later drops/inspections never diverge.
+            self.states.clear();
+            self.map.clear();
+            if let Some(cache) = &mut self.dict_cache {
+                cache.invalidate();
+            }
+            return Err(error);
+        }
+        let all_new = self.map.added().len() == rows;
+        let addresses = room_for(rows, &mut work.addresses)?;
+        self.states.address_all(self.tier, numbers, addresses);
+
+        let allocator = self.numbers.allocator();
+        let arg_work = match &mut work.arg_work {
+            Some(arg_work) => arg_work,
+            none => none.insert(Box::try_new_in(
+                ArgMergeWork::new(spec, arg_row, allocator)?,
+                allocator.clone(),
+            )?),
+        };
+        let fields = &arg_row.fields[..];
+        for col_start in (0..fields.len()).step_by(MAX_STACK_COLUMNS) {
+            let col_end = (col_start + MAX_STACK_COLUMNS).min(fields.len());
+            let f_slice = &fields[col_start..col_end];
+            let mut out_ptrs = [std::ptr::null_mut::<u8>(); MAX_STACK_COLUMNS];
+            for (i, field) in f_slice.iter().enumerate() {
+                out_ptrs[i] =
+                    prepare_dense_ptr(&mut arg_work.columns[col_start + i], field.width, rows)?;
+            }
+            // SAFETY: `start` holds `rows` readable arg rows of stride `arg_row.row_size`, and
+            // `out_ptrs` point to freshly prepared dense scratch buffers disjoint from `start`.
+            unsafe {
+                gather_columns_stride(
+                    self.tier,
+                    f_slice,
+                    start,
+                    arg_row.row_size,
+                    rows,
+                    &out_ptrs[..f_slice.len()],
+                )?;
+            }
+        }
+
+        let state_span = (self.states.len() as u64).saturating_mul(self.states.stride() as u64);
+        let is_prefetched = if all_new {
+            // Every row's state was just initialized sequentially by `add_empty` into L1.
+            true
+        } else if spec.aggregations.len() >= 2 && state_span > (1 << 20) && spec.state_size > 0 {
+            let last_off = (spec.state_size - 1) as u64;
+            for &base in addresses.iter() {
+                let mut off = 0u64;
+                loop {
+                    prefetch_read(base.wrapping_add(off) as *const u8);
+                    let next = off.saturating_add(PREFETCH_LINE);
+                    if next > last_off {
+                        if off < last_off
+                            && (base.wrapping_add(off) / PREFETCH_LINE)
+                                != (base.wrapping_add(last_off) / PREFETCH_LINE)
+                        {
+                            prefetch_read(base.wrapping_add(last_off) as *const u8);
+                        }
+                        break;
+                    }
+                    off = next;
+                }
+            }
+            true
+        } else {
+            false
+        };
+
+        let input_count = spec.inputs.len();
+        let mut active_cond: Option<(u32, usize)> = None;
+        for &at in spec.by_condition.iter() {
+            let Some(aggregation) = spec.aggregations.get(at as usize) else {
+                return Err(KernelError::invalid("an aggregate without a spec"));
+            };
+            let (sel, state_bases): (Sel, &[u64]) = match aggregation.condition {
+                None => (Sel::All(rows), addresses),
+                Some(cond_idx) => {
+                    let kept_count = match active_cond {
+                        Some((prev, count)) if prev == cond_idx => count,
+                        _ => {
+                            let cond_vec = arg_work
+                                .columns
+                                .get(input_count + cond_idx as usize)
+                                .ok_or_else(|| {
+                                    KernelError::invalid("missing gathered condition column")
+                                })?;
+                            let kept_buf = room_for(rows, &mut arg_work.kept_rows)?;
+                            let count = select(self.tier, cond_vec, Sel::All(rows), kept_buf)?;
+                            if count > 0 && count < rows {
+                                let filtered = room_for(count, &mut arg_work.filtered_addresses)?;
+                                for (dst, &row) in
+                                    filtered.iter_mut().zip(arg_work.kept_rows[..count].iter())
+                                {
+                                    *dst = addresses.get(row as usize).copied().unwrap_or(0);
+                                }
+                            }
+                            active_cond = Some((cond_idx, count));
+                            count
+                        }
+                    };
+                    if kept_count == 0 {
+                        continue;
+                    } else if kept_count == rows {
+                        (Sel::All(rows), addresses)
+                    } else {
+                        (
+                            Sel::Rows(&arg_work.kept_rows[..kept_count]),
+                            &arg_work.filtered_addresses[..kept_count],
+                        )
+                    }
+                }
+            };
+            let arg_count = aggregation.args.len();
+            if arg_work.args.len() < arg_count {
+                arg_work.args.resize_with(arg_count, || Vector::new(0))?;
+            }
+            for (dst, &input_idx) in arg_work
+                .args
+                .iter_mut()
+                .take(arg_count)
+                .zip(aggregation.args.iter())
+            {
+                let src = arg_work
+                    .columns
+                    .get(input_idx as usize)
+                    .ok_or_else(|| KernelError::invalid("missing gathered arg column"))?;
+                *dst = Vector::new(src.room_width());
+                // SAFETY: `arg_work.columns` stays live and unmodified during `update`.
+                unsafe { dst.alias(src) };
+            }
+            let args = arg_work.args.get(..arg_count).unwrap_or_default();
+            // SAFETY: `state_bases` holds one valid group state base address per row in `sel`.
+            let states = if is_prefetched && matches!(sel, Sel::All(_)) {
+                unsafe { States::new_prefetched(state_bases, aggregation.offset) }
+            } else {
+                unsafe { States::new(state_bases, aggregation.offset) }
+            };
+            let heap = heaps
+                .get_mut(at as usize)
+                .ok_or_else(|| KernelError::invalid("an aggregate without a heap"))?;
+            aggregation.located(aggregation.aggregate.update(args, sel, states, heap))?;
+        }
+        Ok(())
+    }
+
     /// Frees the memory that only merges need, for groups that wait for the next one.
     pub fn rest(&mut self) {
         self.map.rest();
@@ -717,65 +981,89 @@ impl Groups {
         self.map.is_array_candidate(estimated_groups)
     }
 
-    /// Probes up to `max_rows` keys from `buffers` into the (empty) key map without touching
-    /// aggregate states, returning `(sampled_rows, sampled_runs, distinct_keys)` and clearing the
-    /// map before returning.
+    /// Probes up to `max_rows` keys from `buffers` (packed state rows) and `arg_buffers` (packed
+    /// argument rows) into the (empty) key map without touching aggregate states, returning
+    /// `(sampled_rows, sampled_runs, distinct_keys)` and clearing the map before returning.
     ///
     /// # Safety
-    /// Each buffer in `buffers` holds packed `(key, state)` rows of `spec.row_size()` bytes whose
-    /// key texts stay readable for the call.
+    /// Each buffer in `buffers` holds packed `(key, state)` rows of `spec.row_size()` bytes and
+    /// each buffer in `arg_buffers` holds packed `(key, args)` rows of `arg_row.row_size` bytes,
+    /// whose key texts stay readable for the call.
     pub unsafe fn sample_distinct(
         &mut self,
         spec: &GroupSpec,
-        buffers: &mut [crate::kernel::row_store::RowBuffer],
+        buffers: &mut [RowBuffer],
+        arg_buffers: &mut [RowBuffer],
         max_rows: usize,
         work: &mut Merging,
     ) -> KernelResult<(usize, usize, usize)> {
         debug_assert!(self.map.is_empty() && self.states.is_empty());
         let row_size = spec.row_size();
+        let arg_row_size = spec.arg_row.as_ref().map_or(0, |arg_row| arg_row.row_size);
         let mut runs_buf = AcVec::new_in(self.numbers.allocator().clone());
         let mut sampled_rows = 0usize;
         let mut sampled_runs = 0usize;
         // Spread the sample budget evenly across all driver buffers so cross-driver duplicates
         // register as collisions instead of reading solely from one deduplicated buffer.
-        let per_buffer = max_rows.div_ceil(buffers.len().max(1)).max(1);
+        let total_buffers = buffers.len() + arg_buffers.len();
+        let per_buffer = max_rows.div_ceil(total_buffers.max(1)).max(1);
+        let mut buf_idx = 0usize;
         let result = (|| -> KernelResult<()> {
-            for buffer in buffers.iter_mut() {
-                if sampled_rows >= max_rows {
-                    break;
+            for (slice, stride) in [(buffers, row_size), (arg_buffers, arg_row_size)] {
+                if stride == 0 {
+                    continue;
                 }
-                runs_buf.clear();
-                buffer.runs(row_size, &mut runs_buf)?;
-                let mut buf_sampled = 0usize;
-                let buf_limit = per_buffer.min(max_rows - sampled_rows);
-                for run in runs_buf.iter() {
-                    let mut from = 0usize;
-                    while from < run.rows && buf_sampled < buf_limit {
-                        let take = (run.rows - from)
-                            .min(BATCH_ROWS)
-                            .min(buf_limit - buf_sampled);
-                        let start = run.start as u64 + (from * row_size) as u64;
-                        let numbers = room_for(take, &mut work.numbers)?;
-                        // SAFETY: forwarded to the caller.
-                        unsafe {
-                            work.keys.read(start, row_size, take)?;
-                            self.map.number(&mut work.keys, numbers)?;
-                        }
-                        if let Some(&first) = numbers.first() {
-                            sampled_runs += 1;
-                            let mut prev = first;
-                            for &n in &numbers[1..] {
-                                sampled_runs += (n != prev) as usize;
-                                prev = n;
-                            }
-                        }
-                        sampled_rows += take;
-                        buf_sampled += take;
-                        from += take;
-                    }
-                    if buf_sampled >= buf_limit {
+                for buffer in slice.iter_mut() {
+                    if sampled_rows >= max_rows {
                         break;
                     }
+                    runs_buf.clear();
+                    buffer.runs(stride, &mut runs_buf)?;
+                    let mut buf_sampled = 0usize;
+                    let buf_limit = per_buffer.min(max_rows - sampled_rows);
+                    let total_buf_rows: usize = runs_buf.iter().map(|r| r.rows).sum();
+                    // Offset each buffer's sample window across its runs so drivers emitting
+                    // identical keys in the same order do not artificially collide on their prefix.
+                    let mut skip = if total_buf_rows > buf_limit {
+                        buf_idx.saturating_mul(buf_limit) % (total_buf_rows - buf_limit + 1)
+                    } else {
+                        0
+                    };
+                    for run in runs_buf.iter() {
+                        if skip >= run.rows {
+                            skip -= run.rows;
+                            continue;
+                        }
+                        let mut from = skip;
+                        skip = 0;
+                        while from < run.rows && buf_sampled < buf_limit {
+                            let take = (run.rows - from)
+                                .min(BATCH_ROWS)
+                                .min(buf_limit - buf_sampled);
+                            let start = run.start as u64 + (from * stride) as u64;
+                            let numbers = room_for(take, &mut work.numbers)?;
+                            // SAFETY: forwarded to the caller.
+                            unsafe {
+                                work.keys.read(start, stride, take)?;
+                                self.map.number(&mut work.keys, numbers)?;
+                            }
+                            if let Some(&first) = numbers.first() {
+                                sampled_runs += 1;
+                                let mut prev = first;
+                                for &n in &numbers[1..] {
+                                    sampled_runs += (n != prev) as usize;
+                                    prev = n;
+                                }
+                            }
+                            sampled_rows += take;
+                            buf_sampled += take;
+                            from += take;
+                        }
+                        if buf_sampled >= buf_limit {
+                            break;
+                        }
+                    }
+                    buf_idx += 1;
                 }
             }
             Ok(())

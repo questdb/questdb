@@ -96,7 +96,10 @@ pub use texts::{HeldTexts, LeftTexts, SharedTexts};
 pub use writer::{column_of, Kept, RowWriter};
 
 pub(crate) use batch::compose;
-pub(crate) use columns::{scatter, with_value};
+pub(crate) use columns::{
+    gather_columns_stride, prepare_dense_ptr, scatter, scatter_arg_columns, scatter_word64_0,
+    scatter_word64_1x8, scatter_word64_2x8, with_value, MAX_STACK_COLUMNS,
+};
 #[cfg(test)]
 pub(crate) use layout::inline_text_bytes;
 pub(crate) use layout::{pack_inline_text, read_inline_tail, MAX_INLINE_TEXT_BYTES};

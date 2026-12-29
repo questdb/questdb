@@ -33,7 +33,7 @@ use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::pieces::columns_from;
 use crate::kernel::expr::rows::select;
 use crate::kernel::expr::types::SqlType;
-use crate::kernel::expr::vector::Sel;
+use crate::kernel::expr::vector::{Sel, Vector};
 use crate::kernel::group::clusters::{Calls, Clusters, Way};
 use crate::kernel::group::spec::{Aggregation, GroupSpec};
 use crate::kernel::group::values::{before, Rows, Values};
@@ -430,6 +430,36 @@ impl Inputs {
         let conditions = self.kept.iter();
         let failed = conditions.filter_map(|kept| kept.reader.errors().first());
         Ok(failed.min_by_key(|error| error.row).copied())
+    }
+
+    /// Whether no input column of the current batch has failed cells.
+    pub fn is_intact(&self) -> bool {
+        self.values.is_intact()
+    }
+
+    /// Ensures every deduplicated input column of `spec` is loaded for the current batch.
+    ///
+    /// # Safety
+    /// As for [`Inputs::read`].
+    pub unsafe fn load_all_inputs(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.values.read_all(spec, input) }
+    }
+
+    /// Returns the loaded vector for arg-row payload slot `slot` (`0..spec.inputs.len()` for
+    /// inputs, `spec.inputs.len()..` for FILTER condition columns).
+    pub fn arg_vector(&self, spec: &GroupSpec, slot: usize) -> Option<&Vector> {
+        if slot < spec.inputs.len() {
+            self.values.vector(slot)
+        } else {
+            self.kept
+                .get(slot - spec.inputs.len())
+                .map(|kept| kept.reader.vector())
+        }
     }
 
     /// The errors of the cells of the batch.

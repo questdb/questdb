@@ -117,6 +117,27 @@ impl Sample {
         }
     }
 
+    /// Like [`Sample::add`], skipping consecutive equal hashes so short runs of identical keys
+    /// do not register as repeating keys.
+    pub fn add_dedup_runs(&mut self, tier: Tier, hashes: &[u64; CHUNK], rows: usize) {
+        if self.hashes.is_empty() {
+            return;
+        }
+        let sampled = dispatch(tier, SampledDedup { hashes, zeros: self.zeros });
+        let mut first = 0;
+        for (hashes, mut sampled) in hashes.as_chunks::<WORD>().0.iter().zip(sampled) {
+            sampled &= first_rows(rows.saturating_sub(first));
+            first += WORD;
+            while sampled != 0 {
+                self.add_sampled(hashes[sampled.trailing_zeros() as usize % WORD]);
+                if self.hashes.is_empty() {
+                    return;
+                }
+                sampled &= sampled - 1;
+            }
+        }
+    }
+
     fn add_sampled(&mut self, hash: u64) {
         let mut at = ((hash >> self.zeros) as usize) & (2 * KEYS - 1);
         let hash = hash | 1;
@@ -163,6 +184,44 @@ impl SimdTask for Sampled<'_> {
             for (at, hashes) in hashes.as_chunks().0.iter().enumerate() {
                 let is_sampled = (u64x8::from_array(*hashes) & lower).simd_eq(u64x8::splat(0));
                 *word |= is_sampled.to_bitmask() << (at * u64x8::LEN);
+            }
+        }
+        sampled
+    }
+}
+
+/// Like [`Sampled`], filtering out rows whose hash equals the previous row's hash in the chunk.
+struct SampledDedup<'a> {
+    hashes: &'a [u64; CHUNK],
+    zeros: u32,
+}
+
+impl SimdTask for SampledDedup<'_> {
+    type Output = [u64; CHUNK / WORD];
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> Self::Output {
+        debug_assert!(self.zeros <= MAX_ZEROS);
+        let lower = u64x8::splat((1u64 << self.zeros) - 1);
+        let zero = u64x8::splat(0);
+        let mut sampled = [0; CHUNK / WORD];
+        for (word_idx, word) in sampled.iter_mut().enumerate() {
+            let word_base = word_idx * WORD;
+            for at in 0..(WORD / u64x8::LEN) {
+                let place = word_base + at * u64x8::LEN;
+                // SAFETY: `place + 8 <= CHUNK`, and `place > 0` has a valid predecessor at `place - 1`.
+                let (own, before) = unsafe {
+                    let own = (self.hashes.as_ptr().add(place) as *const u64x8).read_unaligned();
+                    let before = if place == 0 {
+                        own.rotate_elements_right::<1>()
+                    } else {
+                        (self.hashes.as_ptr().add(place - 1) as *const u64x8).read_unaligned()
+                    };
+                    (own, before)
+                };
+                let is_sampled = (own & lower).simd_eq(zero).to_bitmask();
+                let is_new = own.simd_ne(before).to_bitmask() | (place == 0) as u64;
+                *word |= (is_sampled & is_new) << (at * u64x8::LEN);
             }
         }
         sampled
@@ -317,6 +376,98 @@ mod tests {
             (sample.zeros, sample.keys, sample.most, sample.repeats),
             (0, 0, 0, 0)
         );
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn every_tier_samples_dedup_runs_identically_to_scalar_oracle() {
+        let tas = TestAllocatorState::new();
+        for zeros in [0, 1, 6, MAX_ZEROS] {
+            let mask = (1u64 << zeros) - 1;
+            let s0 = 0u64;
+            let s1 = 1u64 << zeros;
+            let s2 = 2u64 << zeros;
+            let s3 = 3u64 << zeros;
+            let ns = mask | 1; // unsampled when zeros > 0
+
+            let mut hashes: [u64; CHUNK] = std::array::from_fn(|at| hash_word(at as u64));
+            // 1. Place 0..8: hashes[0] == hashes[7] to catch wrap-around rotate_elements_right bug
+            //    if bit 0 is not forced to `is_new = true`, plus a run crossing lane 7 -> lane 8.
+            hashes[0] = s1;
+            hashes[1] = s1;
+            hashes[2] = ns;
+            hashes[3] = ns;
+            hashes[4] = s2;
+            hashes[5] = s2;
+            hashes[6] = s1;
+            hashes[7] = s1;
+            hashes[8] = s1; // continues run across 8-lane SIMD boundary
+            hashes[9] = s0;
+            // 2. Run crossing 64-lane WORD boundary (62..67) and 128-lane boundary (126..131).
+            for h in &mut hashes[62..67] {
+                *h = s2;
+            }
+            for h in &mut hashes[126..131] {
+                *h = s3;
+            }
+            // 3. Edge bit patterns around `mask`.
+            hashes[191..196].copy_from_slice(&[0, mask, mask.wrapping_add(1), !mask, u64::MAX]);
+            hashes[196] = u64::MAX;
+
+            for &isa in Isa::ALL.iter().filter(|isa| isa.is_supported()) {
+                let tier = Tier::new(isa).unwrap();
+                let sampled = dispatch(tier, SampledDedup { hashes: &hashes, zeros });
+                for at in 0..CHUNK {
+                    let got = (sampled[at / WORD] >> (at % WORD)) & 1 == 1;
+                    let is_sampled = (hashes[at] & mask) == 0;
+                    let is_new = at == 0 || hashes[at] != hashes[at - 1];
+                    assert_eq!(
+                        got,
+                        is_sampled && is_new,
+                        "SampledDedup mismatch isa={isa:?} zeros={zeros} at={at}"
+                    );
+                }
+            }
+        }
+
+        // Verify `Sample::add_dedup_runs` with `rows < CHUNK` matches a plain scalar oracle across
+        // all supported ISAs and ignores short consecutive runs while still catching real repeats.
+        let mut hashes = [0u64; CHUNK];
+        // 50 distinct keys each repeated in a run of 3 -> 150 rows; tail 150..256 holds duplicates
+        // of key 0 that must be ignored because `rows == 150`.
+        for g in 0..50usize {
+            let h = hash_word(g as u64 + 1) & !1; // force sampled for zeros = 1
+            hashes[g * 3] = h;
+            hashes[g * 3 + 1] = h;
+            hashes[g * 3 + 2] = h;
+        }
+        let h0 = hashes[0];
+        for h in &mut hashes[150..CHUNK] {
+            *h = h0;
+        }
+        for &isa in Isa::ALL.iter().filter(|isa| isa.is_supported()) {
+            let tier = Tier::new(isa).unwrap();
+            let mut sample = Sample::new(&tas.allocator());
+            sample.begin(2_048).unwrap();
+            assert_eq!(sample.zeros, 1);
+            sample.add_dedup_runs(tier, &hashes, 150);
+            assert_eq!(
+                sample.keys, 50,
+                "expected 50 deduplicated keys for isa={isa:?}"
+            );
+            assert_eq!(
+                sample.repeats, 0,
+                "consecutive runs and tail past `rows` must not count as repeats for isa={isa:?}"
+            );
+            assert!(!sample.finds_repeats());
+
+            // Feeding the same non-consecutive keys again MUST count as repeats.
+            sample.add_dedup_runs(tier, &hashes, 150);
+            assert_eq!(sample.keys, 50);
+            assert_eq!(sample.repeats, 50);
+            assert!(sample.finds_repeats());
+            sample.renew(&mut Excess::new(usize::MAX));
+        }
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

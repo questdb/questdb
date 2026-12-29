@@ -30,6 +30,7 @@ use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{CellError, CellErrors, Failures};
 use crate::kernel::expr::input::{self, ColumnDesc};
 use crate::kernel::expr::registry::Cx;
+use crate::kernel::expr::rows::{widen_compact_128, widen_compact_256};
 use crate::kernel::expr::services::Services;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::vector::{OwnedVector, Sel, Value, Vector};
@@ -41,7 +42,7 @@ use crate::kernel::row_store::layout::RowLayout;
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use alloc_checked::claim::Claim;
 use std::ops::Range;
-use std::simd::u64x4;
+use std::simd::{u64x4, u64x8};
 
 /// Maximum rows processed per L1-resident chunk when rows are `<= 48` bytes wide (`512 * 40 = 20 KiB`,
 /// comfortably inside x86 32-48 KiB L1D).
@@ -415,12 +416,63 @@ unsafe fn gather_stride_slice<T: Value>(mut src_base: *const u8, stride: usize, 
         }
         return;
     }
-    for dst in out.iter_mut() {
+    let (chunks, rem) = out.as_chunks_mut::<4>();
+    let s1 = stride;
+    let s2 = stride * 2;
+    let s3 = stride * 3;
+    let s4 = stride * 4;
+    for dst in chunks {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            let v0 = (src_base as *const T).read_unaligned();
+            let v1 = (src_base.wrapping_add(s1) as *const T).read_unaligned();
+            let v2 = (src_base.wrapping_add(s2) as *const T).read_unaligned();
+            let v3 = (src_base.wrapping_add(s3) as *const T).read_unaligned();
+            *dst = [v0, v1, v2, v3];
+            src_base = src_base.wrapping_add(s4);
+        }
+    }
+    for dst in rem {
         // SAFETY: forwarded to the caller.
         unsafe {
             *dst = (src_base as *const T).read_unaligned();
-            src_base = src_base.add(stride);
+            src_base = src_base.wrapping_add(stride);
         }
+    }
+}
+
+/// Vectorized 2-way deinterleave gather for 8-byte fields in 16-byte strided rows (`[key, val]`).
+///
+/// # Safety
+/// `src_base` points to `row[0] + offset` where `offset <= 8`, and `row[0]..row[out.len()]` holds
+/// `out.len() * 16` readable bytes disjoint from `out`.
+#[inline(always)]
+unsafe fn gather_stride16_u64(src_base: *const u8, out: &mut [u64]) {
+    let count = out.len();
+    // Keep `i + 8 <= count - 1` so each 128-byte load stays strictly inside `count * 16` bytes
+    // even when `offset == 8`.
+    let simd_rows = count.saturating_sub(1) & !7;
+    let mut i = 0usize;
+    while i < simd_rows {
+        // SAFETY: `i + 8 <= count - 1`, so `src_base + i * 16` has 128 readable bytes inside the
+        // `count * 16` row span.
+        let (a, b) = unsafe {
+            let p = src_base.add(i * 16) as *const u64x8;
+            (p.read_unaligned(), p.add(1).read_unaligned())
+        };
+        let (vals, _) = a.deinterleave(b);
+        // SAFETY: `i + 8 <= out.len()`.
+        unsafe {
+            (out.as_mut_ptr().add(i) as *mut u64x8).write_unaligned(vals);
+        }
+        i += 8;
+    }
+    while i < count {
+        // SAFETY: `i < count`.
+        unsafe {
+            *out.get_unchecked_mut(i) = (src_base.add(i * 16) as *const u64).read_unaligned();
+        }
+        i += 1;
     }
 }
 
@@ -891,6 +943,157 @@ pub(crate) unsafe fn gather_columns_multi(
     )
 }
 
+struct GatherStrideTask<'a> {
+    fields: &'a [Field],
+    base: u64,
+    stride: usize,
+    count: usize,
+    out_ptrs: &'a [*mut u8],
+    groups: &'a [Group4x8],
+    group_mask: u64,
+    chunk_rows: usize,
+}
+
+impl SimdTask for GatherStrideTask<'_> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
+        let Self {
+            fields,
+            base: base0,
+            stride,
+            count: total,
+            out_ptrs,
+            groups,
+            group_mask,
+            chunk_rows,
+        } = self;
+        let mut first = 0usize;
+        while first < total {
+            let end = (first + chunk_rows).min(total);
+            let count = end - first;
+            let base = base0.wrapping_add((first as u64).wrapping_mul(stride as u64));
+            let mut handled = 0u64;
+            if S::HAS_WIDE_GATHER_4X8 && count >= 4 && !groups.is_empty() {
+                handled = group_mask;
+                for &(off, [c0, c1, c2, c3]) in groups {
+                    // SAFETY: `first + count <= total`, outputs are disjoint from `base`.
+                    unsafe {
+                        simd.gather_4x8_stride(
+                            (base as usize + off as usize) as *const u8,
+                            stride,
+                            [
+                                (out_ptrs[c0 as usize] as *mut u64).add(first),
+                                (out_ptrs[c1 as usize] as *mut u64).add(first),
+                                (out_ptrs[c2 as usize] as *mut u64).add(first),
+                                (out_ptrs[c3 as usize] as *mut u64).add(first),
+                            ],
+                            count,
+                        );
+                    }
+                }
+            }
+            for (col_idx, (&field, &out_ptr)) in fields.iter().zip(out_ptrs).enumerate() {
+                if col_idx < 64 && ((handled >> col_idx) & 1) != 0 {
+                    continue;
+                }
+                if field.width == 8 && stride == 16 && count >= 9 {
+                    // SAFETY: `field.offset + 8 <= 16` so `field.offset <= 8`, and `first + count <= total`.
+                    unsafe {
+                        let out =
+                            std::slice::from_raw_parts_mut((out_ptr as *mut u64).add(first), count);
+                        gather_stride16_u64((base as usize + field.offset) as *const u8, out);
+                    }
+                    continue;
+                }
+                with_value!(field.width, T => {
+                    // SAFETY: `first + count <= total` and rows are readable.
+                    unsafe {
+                        let out =
+                            std::slice::from_raw_parts_mut((out_ptr as *mut T).add(first), count);
+                        gather_stride_slice::<T>(
+                            (base as usize + field.offset) as *const u8,
+                            stride,
+                            out,
+                        );
+                    }
+                    Ok::<(), KernelError>(())
+                })?;
+            }
+            first = end;
+        }
+        Ok(())
+    }
+}
+
+/// Gathers `count` contiguous rows starting at `base` with byte stride `stride` across `fields`
+/// into pre-allocated dense output column base pointers `out_ptrs`.
+///
+/// Uses SIMD 4x4 8-byte matrix transposition on AVX2/AVX-512, SIMD 2-way deinterleave for
+/// 16-byte strided 8-byte fields across NEON/AVX2/AVX-512, and 4-way unrolled strided gathers
+/// inside a single SIMD dispatch with L1-sized chunking.
+///
+/// # Safety
+/// `fields.len() == out_ptrs.len()`. `base` has `count` readable rows of `stride` bytes covering
+/// every field in `fields`, and each `out_ptrs[c]` has `count * fields[c].width` writable bytes
+/// non-overlapping with `base..base + count * stride`.
+pub(crate) unsafe fn gather_columns_stride(
+    tier: Tier,
+    fields: &[Field],
+    base: u64,
+    stride: usize,
+    count: usize,
+    out_ptrs: &[*mut u8],
+) -> KernelResult<()> {
+    if fields.len() != out_ptrs.len() {
+        return Err(KernelError::invalid(
+            "gather_columns_stride field and output pointer counts differ",
+        ));
+    }
+    if count == 0 || fields.is_empty() {
+        return Ok(());
+    }
+    for start in (0..fields.len()).step_by(MAX_STACK_COLUMNS) {
+        let end = (start + MAX_STACK_COLUMNS).min(fields.len());
+        let f_slice = &fields[start..end];
+        let p_slice = &out_ptrs[start..end];
+        let eligible = if f_slice.len() == 64 {
+            u64::MAX
+        } else {
+            (1u64 << f_slice.len()) - 1
+        };
+        let mut groups = [std::mem::MaybeUninit::<Group4x8>::uninit(); MAX_STACK_COLUMNS / 4];
+        let (group_count, group_mask) = if tier.has_wide_gather_4x8() {
+            find_4x8_groups(f_slice, eligible, &mut groups)
+        } else {
+            (0, 0)
+        };
+        // SAFETY: `find_4x8_groups` initialized `0..group_count`.
+        let groups_init =
+            unsafe { std::slice::from_raw_parts(groups.as_ptr().cast::<Group4x8>(), group_count) };
+        let chunk_rows = if f_slice.len() > 1 {
+            l1_chunk_rows_for(count, stride, false)
+        } else {
+            count
+        };
+        dispatch(
+            tier,
+            GatherStrideTask {
+                fields: f_slice,
+                base,
+                stride,
+                count,
+                out_ptrs: p_slice,
+                groups: groups_init,
+                group_mask,
+                chunk_rows,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Gathers one chunk of `rows` across multiple `fields` into pre-allocated dense output column
 /// pointers `out_ptrs`.
 ///
@@ -1133,6 +1336,372 @@ pub(crate) unsafe fn scatter_raw_columns(
             chunk_rows,
         },
     )
+}
+
+/// Broadcasts a single scalar value from `vector` into `field` of every row in `rows`.
+///
+/// # Safety
+/// Every address in `rows` has writable storage for `field`, non-overlapping with `vector`.
+unsafe fn scatter_broadcast_field(
+    tier: Tier,
+    field: Field,
+    vector: &Vector,
+    rows: &[u64],
+) -> KernelResult<()> {
+    struct BroadcastTask<'a, T: Value> {
+        value: T,
+        offset: usize,
+        rows: &'a [u64],
+    }
+
+    impl<T: Value> SimdTask for BroadcastTask<'_, T> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let Self { value, offset, rows } = self;
+            let (chunks, rem) = rows.as_chunks::<4>();
+            for &[r0, r1, r2, r3] in chunks {
+                // SAFETY: forwarded from caller.
+                unsafe {
+                    ((r0 as usize + offset) as *mut T).write_unaligned(value);
+                    ((r1 as usize + offset) as *mut T).write_unaligned(value);
+                    ((r2 as usize + offset) as *mut T).write_unaligned(value);
+                    ((r3 as usize + offset) as *mut T).write_unaligned(value);
+                }
+            }
+            for &row in rem {
+                // SAFETY: forwarded from caller.
+                unsafe { ((row as usize + offset) as *mut T).write_unaligned(value) };
+            }
+        }
+    }
+
+    with_value!(field.width, T => {
+        let vals: &[T] = vector.values()?;
+        let Some(&value) = vals.first() else {
+            return Err(KernelError::invalid("empty scalar vector in scatter"));
+        };
+        dispatch(tier, BroadcastTask { value, offset: field.offset, rows });
+        Ok(())
+    })
+}
+
+/// Widens a compact 64-bit decimal vector (`DECIMAL128` or `DECIMAL256`) and scatters rows
+/// `first..first + rows.len()` (or the single scalar value) into `field` of `rows`.
+///
+/// # Safety
+/// Every address in `rows` has writable storage for `field` (16 or 32 bytes), non-overlapping with
+/// `vector`.
+unsafe fn scatter_compact_decimal(
+    tier: Tier,
+    field: Field,
+    vector: &Vector,
+    first: usize,
+    rows: &[u64],
+) -> KernelResult<()> {
+    struct Widen128Task<'a> {
+        values: &'a [i64],
+        is_scalar: bool,
+        offset: usize,
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Widen128Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let Self { values, is_scalar, offset, rows } = self;
+            if is_scalar {
+                if let Some(&v) = values.first() {
+                    let wide = widen_compact_128(v);
+                    for &row in rows {
+                        // SAFETY: forwarded from caller.
+                        unsafe { ((row as usize + offset) as *mut [u64; 2]).write_unaligned(wide) };
+                    }
+                }
+            } else {
+                for (&v, &row) in values.iter().zip(rows) {
+                    let wide = widen_compact_128(v);
+                    // SAFETY: forwarded from caller.
+                    unsafe { ((row as usize + offset) as *mut [u64; 2]).write_unaligned(wide) };
+                }
+            }
+        }
+    }
+
+    struct Widen256Task<'a> {
+        values: &'a [i64],
+        is_scalar: bool,
+        offset: usize,
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Widen256Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let Self { values, is_scalar, offset, rows } = self;
+            if is_scalar {
+                if let Some(&v) = values.first() {
+                    let wide = widen_compact_256(v);
+                    for &row in rows {
+                        // SAFETY: forwarded from caller.
+                        unsafe { ((row as usize + offset) as *mut [u64; 4]).write_unaligned(wide) };
+                    }
+                }
+            } else {
+                for (&v, &row) in values.iter().zip(rows) {
+                    let wide = widen_compact_256(v);
+                    // SAFETY: forwarded from caller.
+                    unsafe { ((row as usize + offset) as *mut [u64; 4]).write_unaligned(wide) };
+                }
+            }
+        }
+    }
+
+    let all: &[i64] = vector.values()?;
+    let slice = if vector.is_scalar() {
+        if all.is_empty() {
+            return Err(KernelError::invalid("empty scalar vector in scatter"));
+        }
+        all
+    } else {
+        all.get(first..first + rows.len())
+            .ok_or_else(|| KernelError::invalid("compact decimal slice out of bounds"))?
+    };
+    match field.width {
+        16 => {
+            dispatch(
+                tier,
+                Widen128Task {
+                    values: slice,
+                    is_scalar: vector.is_scalar(),
+                    offset: field.offset,
+                    rows,
+                },
+            );
+            Ok(())
+        }
+        32 => {
+            dispatch(
+                tier,
+                Widen256Task {
+                    values: slice,
+                    is_scalar: vector.is_scalar(),
+                    offset: field.offset,
+                    rows,
+                },
+            );
+            Ok(())
+        }
+        width => Err(KernelError::invalid(format!(
+            "compact decimal cannot widen into {width} bytes"
+        ))),
+    }
+}
+
+/// Scatters rows `first..first + rows.len()` of `vectors` into `fields` of `rows`, handling
+/// dense fixed-width columns (via SIMD [`scatter_raw_columns`]), scalar columns (via direct
+/// broadcast), and compact 64-bit decimal columns (via widening into 16/32-byte slots).
+///
+/// # Safety
+/// `fields.len() == vectors.len()`. Every row address in `rows` has writable storage for every
+/// field in `fields`, non-overlapping with `vectors`.
+pub(crate) unsafe fn scatter_arg_columns(
+    tier: Tier,
+    fields: &[Field],
+    vectors: &[&Vector],
+    first: usize,
+    max_end: usize,
+    rows: &[u64],
+) -> KernelResult<()> {
+    if fields.len() != vectors.len() {
+        return Err(KernelError::invalid(
+            "scatter_arg_columns field and vector counts differ",
+        ));
+    }
+    let total = rows.len();
+    if total == 0 || fields.is_empty() {
+        return Ok(());
+    }
+    for start in (0..fields.len()).step_by(MAX_STACK_COLUMNS) {
+        let end = (start + MAX_STACK_COLUMNS).min(fields.len());
+        let f_slice = &fields[start..end];
+        let v_slice = &vectors[start..end];
+        let mut src_ptrs = [std::ptr::null::<u8>(); MAX_STACK_COLUMNS];
+        let mut dense_mask = 0u64;
+        for (col_idx, (&field, &vector)) in f_slice.iter().zip(v_slice).enumerate() {
+            if vector.is_compact() {
+                // SAFETY: forwarded to the caller.
+                unsafe { scatter_compact_decimal(tier, field, vector, first, rows) }?;
+                continue;
+            }
+            if vector.is_scalar() {
+                // SAFETY: forwarded to the caller.
+                unsafe { scatter_broadcast_field(tier, field, vector, rows) }?;
+                continue;
+            }
+            let ptr = with_value!(field.width, T => {
+                let vals: &[T] = vector.values()?;
+                let sub = vals
+                    .get(first..first + total)
+                    .ok_or_else(|| KernelError::invalid("arg column slice out of bounds"))?;
+                Ok::<*const u8, KernelError>(sub.as_ptr().cast::<u8>())
+            })?;
+            src_ptrs[col_idx] = ptr;
+            dense_mask |= 1u64 << col_idx;
+        }
+        if dense_mask != 0 {
+            // SAFETY: every active bit in `dense_mask` initialized `src_ptrs[i]` with `total`
+            // readable aligned elements; inactive slots hold null pointers and are never read.
+            unsafe {
+                scatter_raw_columns(
+                    tier,
+                    f_slice,
+                    &src_ptrs[..f_slice.len()],
+                    dense_mask,
+                    max_end,
+                    rows,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fused 4-way unrolled scatter for `KeyForm::Word64` + 0 arg columns (8-byte arg row).
+///
+/// # Safety
+/// Every address in `rows` has 8 writable bytes and `words.len() >= rows.len()`.
+pub(crate) unsafe fn scatter_word64_0(tier: Tier, words: &[u64], rows: &[u64]) {
+    struct Task<'a> {
+        words: &'a [u64],
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let n = self.words.len().min(self.rows.len());
+            let (w_chunks, w_rem) = self.words[..n].as_chunks::<4>();
+            let (r_chunks, r_rem) = self.rows[..n].as_chunks::<4>();
+            for (&[w0, w1, w2, w3], &[r0, r1, r2, r3]) in w_chunks.iter().zip(r_chunks) {
+                // SAFETY: forwarded from caller.
+                unsafe {
+                    (r0 as *mut u64).write_unaligned(w0);
+                    (r1 as *mut u64).write_unaligned(w1);
+                    (r2 as *mut u64).write_unaligned(w2);
+                    (r3 as *mut u64).write_unaligned(w3);
+                }
+            }
+            for (&w, &r) in w_rem.iter().zip(r_rem) {
+                // SAFETY: forwarded from caller.
+                unsafe { (r as *mut u64).write_unaligned(w) };
+            }
+        }
+    }
+
+    dispatch(tier, Task { words, rows });
+}
+
+/// Fused 4-way unrolled scatter for `KeyForm::Word64` + 1 dense 8-byte arg column (16-byte arg row).
+///
+/// # Safety
+/// Every address in `rows` has 16 writable bytes and `words.len(), v0.len() >= rows.len()`.
+pub(crate) unsafe fn scatter_word64_1x8(tier: Tier, words: &[u64], v0: &[u64], rows: &[u64]) {
+    struct Task<'a> {
+        words: &'a [u64],
+        v0: &'a [u64],
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let n = self.words.len().min(self.v0.len()).min(self.rows.len());
+            let (w_chunks, w_rem) = self.words[..n].as_chunks::<4>();
+            let (v_chunks, v_rem) = self.v0[..n].as_chunks::<4>();
+            let (r_chunks, r_rem) = self.rows[..n].as_chunks::<4>();
+            for ((&[w0, w1, w2, w3], &[a0, a1, a2, a3]), &[r0, r1, r2, r3]) in
+                w_chunks.iter().zip(v_chunks).zip(r_chunks)
+            {
+                // SAFETY: forwarded from caller.
+                unsafe {
+                    (r0 as *mut [u64; 2]).write_unaligned([w0, a0]);
+                    (r1 as *mut [u64; 2]).write_unaligned([w1, a1]);
+                    (r2 as *mut [u64; 2]).write_unaligned([w2, a2]);
+                    (r3 as *mut [u64; 2]).write_unaligned([w3, a3]);
+                }
+            }
+            for ((&w, &a), &r) in w_rem.iter().zip(v_rem).zip(r_rem) {
+                // SAFETY: forwarded from caller.
+                unsafe { (r as *mut [u64; 2]).write_unaligned([w, a]) };
+            }
+        }
+    }
+
+    dispatch(tier, Task { words, v0, rows });
+}
+
+/// Fused 4-way unrolled scatter for `KeyForm::Word64` + 2 dense 8-byte arg columns (24-byte arg row).
+///
+/// # Safety
+/// Every address in `rows` has 24 writable bytes and `words.len(), v0.len(), v1.len() >= rows.len()`.
+pub(crate) unsafe fn scatter_word64_2x8(
+    tier: Tier,
+    words: &[u64],
+    v0: &[u64],
+    v1: &[u64],
+    rows: &[u64],
+) {
+    struct Task<'a> {
+        words: &'a [u64],
+        v0: &'a [u64],
+        v1: &'a [u64],
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let n = self
+                .words
+                .len()
+                .min(self.v0.len())
+                .min(self.v1.len())
+                .min(self.rows.len());
+            let (w_chunks, w_rem) = self.words[..n].as_chunks::<4>();
+            let (a_chunks, a_rem) = self.v0[..n].as_chunks::<4>();
+            let (b_chunks, b_rem) = self.v1[..n].as_chunks::<4>();
+            let (r_chunks, r_rem) = self.rows[..n].as_chunks::<4>();
+            for (((&[w0, w1, w2, w3], &[a0, a1, a2, a3]), &[b0, b1, b2, b3]), &[r0, r1, r2, r3]) in
+                w_chunks.iter().zip(a_chunks).zip(b_chunks).zip(r_chunks)
+            {
+                // SAFETY: forwarded from caller.
+                unsafe {
+                    (r0 as *mut [u64; 3]).write_unaligned([w0, a0, b0]);
+                    (r1 as *mut [u64; 3]).write_unaligned([w1, a1, b1]);
+                    (r2 as *mut [u64; 3]).write_unaligned([w2, a2, b2]);
+                    (r3 as *mut [u64; 3]).write_unaligned([w3, a3, b3]);
+                }
+            }
+            for (((&w, &a), &b), &r) in w_rem.iter().zip(a_rem).zip(b_rem).zip(r_rem) {
+                // SAFETY: forwarded from caller.
+                unsafe { (r as *mut [u64; 3]).write_unaligned([w, a, b]) };
+            }
+        }
+    }
+
+    dispatch(tier, Task { words, v0, v1, rows });
 }
 
 /// The error of a value of a row.
@@ -1741,6 +2310,213 @@ mod tests {
         assert!(prepare_dense_ptr(&mut oom_vec, 8, 1024).is_err());
         drop(oom_vec);
         drop(alloc);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn gather_columns_stride_and_scatter_arg_columns_across_tiers() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut rng = StdRng::seed_from_u64(0x5D_A290);
+
+        // 1. Test `scatter_word64_{0, 1x8, 2x8}` and `gather_columns_stride` (including SIMD
+        //    stride=16 2-way deinterleave at boundary counts 0, 1, 7, 8, 9, 15, 16, 17, 255, 256, 513).
+        for count in [0usize, 1, 7, 8, 9, 15, 16, 17, 255, 256, 513] {
+            let words: Vec<u64> = (0..count).map(|_| rng.random()).collect();
+            let v0: Vec<u64> = (0..count).map(|_| rng.random()).collect();
+            let v1: Vec<u64> = (0..count).map(|_| rng.random()).collect();
+
+            for &isa in Isa::ALL {
+                if !isa.is_supported() {
+                    continue;
+                }
+                let tier = Tier::new(isa).unwrap();
+
+                // stride = 8 (`scatter_word64_0`)
+                let mut buf8 = vec![0u8; count.max(1) * 8];
+                let rows8: Vec<u64> = (0..count)
+                    .map(|i| buf8.as_mut_ptr() as u64 + (i * 8) as u64)
+                    .collect();
+                unsafe { scatter_word64_0(tier, &words, &rows8) };
+                for i in 0..count {
+                    let got = unsafe { (rows8[i] as *const u64).read_unaligned() };
+                    assert_eq!(got, words[i]);
+                }
+
+                // stride = 16 (`scatter_word64_1x8` + `gather_columns_stride` SIMD deinterleave)
+                let mut buf16 = vec![0xAAu8; count.max(1) * 16];
+                let rows16: Vec<u64> = (0..count)
+                    .map(|i| buf16.as_mut_ptr() as u64 + (i * 16) as u64)
+                    .collect();
+                unsafe { scatter_word64_1x8(tier, &words, &v0, &rows16) };
+                let f16 = [Field { ty: SqlType::LONG, width: 8, offset: 8 }];
+                let mut out16 = OwnedVector::new(8, alloc.clone());
+                let p16 = [prepare_dense_ptr(&mut out16, 8, count).unwrap()];
+                unsafe {
+                    gather_columns_stride(tier, &f16, buf16.as_ptr() as u64, 16, count, &p16)
+                }
+                .unwrap();
+                assert_eq!(out16.values::<u64>().unwrap(), v0.as_slice());
+
+                // stride = 24 (`scatter_word64_2x8` + `gather_columns_stride`)
+                let mut buf24 = vec![0xBBu8; count.max(1) * 24];
+                let rows24: Vec<u64> = (0..count)
+                    .map(|i| buf24.as_mut_ptr() as u64 + (i * 24) as u64)
+                    .collect();
+                unsafe { scatter_word64_2x8(tier, &words, &v0, &v1, &rows24) };
+                let f24 = [
+                    Field { ty: SqlType::LONG, width: 8, offset: 8 },
+                    Field { ty: SqlType::LONG, width: 8, offset: 16 },
+                ];
+                let mut o0 = OwnedVector::new(8, alloc.clone());
+                let mut o1 = OwnedVector::new(8, alloc.clone());
+                let p24 = [
+                    prepare_dense_ptr(&mut o0, 8, count).unwrap(),
+                    prepare_dense_ptr(&mut o1, 8, count).unwrap(),
+                ];
+                unsafe {
+                    gather_columns_stride(tier, &f24, buf24.as_ptr() as u64, 24, count, &p24)
+                }
+                .unwrap();
+                assert_eq!(o0.values::<u64>().unwrap(), v0.as_slice());
+                assert_eq!(o1.values::<u64>().unwrap(), v1.as_slice());
+            }
+        }
+
+        // 2. Test `scatter_arg_columns` with scalar broadcast, compact DECIMAL128/256 widening,
+        //    and > 64 columns (70 columns across all widths) + `gather_columns_stride`!
+        let count = 300usize;
+        let dec128 = SqlType::decimal(30, 2);
+        let dec256 = SqlType::decimal(50, 2);
+        let mut fields = Vec::new();
+        let mut off = 8usize;
+        // 4 adjacent 8B cols (4x8 transpose), plus scalar, compact128, compact256, and 64 more cols.
+        let mut src_vecs: Vec<OwnedVector> = Vec::new();
+        for _ in 0..4 {
+            let mut v = OwnedVector::new(8, alloc.clone());
+            for x in v.dense::<u64>(count).unwrap() {
+                *x = rng.random();
+            }
+            fields.push(Field { ty: SqlType::LONG, width: 8, offset: off });
+            off += 8;
+            src_vecs.push(v);
+        }
+        // Scalar 4B INT
+        let mut sc_vec = OwnedVector::new(4, alloc.clone());
+        sc_vec.set_scalar(0x1234_5678u32).unwrap();
+        fields.push(Field { ty: SqlType::INT, width: 4, offset: off });
+        off += 8;
+        src_vecs.push(sc_vec);
+
+        // Compact DECIMAL128 dense
+        let c128_vals = [i64::MIN, -42, 0, 42, 1 << 50, -(1 << 50)];
+        let c128_buf: Vec<i64> = (0..count).map(|i| c128_vals[i % c128_vals.len()]).collect();
+        let mut c128 = OwnedVector::compactable(16, alloc.clone());
+        unsafe {
+            c128.with_room(1)
+                .unwrap()
+                .borrow_compact(c128_buf.as_ptr().cast::<u8>(), count, false);
+        }
+        fields.push(Field { ty: dec128, width: 16, offset: off });
+        off += 16;
+        src_vecs.push(c128);
+
+        // Compact DECIMAL256 scalar
+        let c256_val = -987_654_321i64;
+        let mut c256 = OwnedVector::compactable(32, alloc.clone());
+        unsafe {
+            c256.with_room(1)
+                .unwrap()
+                .borrow_compact((&raw const c256_val).cast::<u8>(), 1, true);
+        }
+        fields.push(Field { ty: dec256, width: 32, offset: off });
+        off += 32;
+        src_vecs.push(c256);
+
+        // 64 more 1-byte columns so total fields = 71 > MAX_STACK_COLUMNS (64).
+        for _ in 0..64 {
+            let mut v = OwnedVector::new(1, alloc.clone());
+            for x in v.dense::<u8>(count).unwrap() {
+                *x = rng.random();
+            }
+            fields.push(Field { ty: SqlType::BYTE, width: 1, offset: off });
+            off += 1;
+            src_vecs.push(v);
+        }
+        let stride = off.next_multiple_of(8);
+        let mut row_mem = vec![0u8; count * stride];
+        let base = row_mem.as_mut_ptr() as u64;
+        let rows: Vec<u64> = (0..count).map(|i| base + (i * stride) as u64).collect();
+        let vec_refs: Vec<&Vector> = src_vecs.iter().map(|v| &**v).collect();
+
+        for &isa in Isa::ALL {
+            if !isa.is_supported() {
+                continue;
+            }
+            let tier = Tier::new(isa).unwrap();
+            row_mem.fill(0xCD);
+            unsafe { scatter_arg_columns(tier, &fields, &vec_refs, 0, stride, &rows) }.unwrap();
+
+            let mut out_vecs: Vec<OwnedVector> = fields
+                .iter()
+                .map(|f| OwnedVector::new(f.width, alloc.clone()))
+                .collect();
+            let out_ptrs: Vec<*mut u8> = fields
+                .iter()
+                .zip(out_vecs.iter_mut())
+                .map(|(f, v)| prepare_dense_ptr(v, f.width, count).unwrap())
+                .collect();
+            unsafe { gather_columns_stride(tier, &fields, base, stride, count, &out_ptrs) }
+                .unwrap();
+
+            for i in 0..4 {
+                assert_eq!(out_vecs[i].bytes(), src_vecs[i].bytes());
+            }
+            assert!(out_vecs[4]
+                .values::<u32>()
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0x1234_5678));
+            let got128 = out_vecs[5].values::<[u64; 2]>().unwrap();
+            for (r, &got) in got128.iter().enumerate() {
+                let v = c128_vals[r % c128_vals.len()];
+                let exp = if v == i64::MIN {
+                    [i64::MIN as u64, 0]
+                } else {
+                    [(v >> 63) as u64, v as u64]
+                };
+                assert_eq!(got, exp);
+            }
+            let got256 = out_vecs[6].values::<[u64; 4]>().unwrap();
+            let exp256 = [u64::MAX, u64::MAX, u64::MAX, (-987_654_321i64) as u64];
+            assert!(got256.iter().all(|&w| w == exp256));
+            for i in 7..fields.len() {
+                assert_eq!(out_vecs[i].bytes(), src_vecs[i].bytes());
+            }
+        }
+        // Empty scalar compact decimal vectors must return Err instead of leaving slots uninit.
+        for (width, ty) in [
+            (16usize, SqlType::decimal(30, 2)),
+            (32usize, SqlType::decimal(50, 2)),
+        ] {
+            let mut empty_compact = OwnedVector::new(width, alloc.clone());
+            unsafe {
+                empty_compact
+                    .with_room(1)
+                    .unwrap()
+                    .borrow_compact(std::ptr::null(), 0, true);
+            }
+            let f = [Field { ty, width, offset: 0 }];
+            let vr = [empty_compact.vector_mut() as &Vector];
+            let err = unsafe { scatter_arg_columns(Tier::detect(), &f, &vr, 0, width, &rows) }
+                .expect_err("empty scalar compact decimal must fail");
+            assert!(
+                err.message().contains("empty scalar vector"),
+                "unexpected error: {}",
+                err.message()
+            );
+        }
+        drop((src_vecs, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

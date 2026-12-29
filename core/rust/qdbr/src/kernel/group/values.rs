@@ -262,6 +262,31 @@ impl Values {
         Ok(())
     }
 
+    /// Whether no input column of the current batch has failed cells.
+    pub fn is_intact(&self) -> bool {
+        self.is_intact
+    }
+
+    /// Reads every deduplicated input column of `spec` for the current batch.
+    ///
+    /// # Safety
+    /// As for [`Values::begin`].
+    pub unsafe fn read_all(&mut self, spec: &GroupSpec, input: &GroupInput) -> KernelResult<()> {
+        for index in 0..self.columns.len() {
+            // SAFETY: forwarded to the caller.
+            unsafe { self.read(spec, input, index) }?;
+        }
+        Ok(())
+    }
+
+    /// Returns the loaded vector of input column `index`, if already read for the current batch.
+    pub fn vector(&self, index: usize) -> Option<&Vector> {
+        self.columns
+            .get(index)
+            .filter(|column| column.is_read)
+            .map(|column| column.reader.vector())
+    }
+
     /// The errors of the cells of the batch.
     pub fn errors(&self) -> impl Iterator<Item = &CellError> {
         let columns = self.columns.iter().filter(|column| column.is_read);

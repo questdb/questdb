@@ -24,6 +24,7 @@
 
 //! GROUP BY against groups in a `HashMap`.
 
+mod arg_row;
 #[cfg(feature = "jni-exports")]
 mod bucket;
 mod calls;
