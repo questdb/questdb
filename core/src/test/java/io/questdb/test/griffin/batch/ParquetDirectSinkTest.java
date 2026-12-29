@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
@@ -65,6 +66,7 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -83,8 +85,11 @@ import org.junit.Test;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * End-to-end integration tests for {@link ParquetPartitionSink}:
@@ -100,6 +105,8 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
     public void resetDirectSinkFlags() {
         ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(null);
         TableWriter.setAfterDirectParquetCommitBeforePostDepViewCheckHookForTesting(null);
+        TableWriter.setBeforeDirectParquetCommitTxWriterHookForTesting(null);
+        CairoEngine.setAfterCreateLiveViewBaseReadBeforeRegisterHookForTesting(null);
         ParquetPartitionSink.setEnabledForTesting(true);
         ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
     }
@@ -2030,6 +2037,83 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 Assert.assertNotNull(postRaceLv);
                 Assert.assertTrue("live view racing post-commit window must be invalidated", postRaceLv.isInvalid());
                 Assert.assertEquals("direct parquet partition commit", postRaceLv.getInvalidationReason().toString());
+
+                // 5. CRITICAL-1 Dekker interleaving: createLiveView() opens baseReader AFTER pre-commit
+                //    recordPartitionAttach() and BEFORE commitTxWriter() (observing size == 0), then
+                //    waits until commitTxWriter() + recordPartitionAttachCommitted() + empty postDepViews
+                //    all finish before calling dependentViewGraph.addLiveView(). createLiveView()'s own
+                //    post-addLiveView Dekker check on partitionAttachCommittedVersion must invalidate it!
+                execute("CREATE TABLE lv_dekker_base (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                final CountDownLatch writerAtPreCommit = new CountDownLatch(1);
+                final CountDownLatch lvBaseReadDone = new CountDownLatch(1);
+                final CountDownLatch writerFullyDone = new CountDownLatch(1);
+                final AtomicReference<Throwable> lvThreadError = new AtomicReference<>();
+
+                TableWriter.setBeforeDirectParquetCommitTxWriterHookForTesting(() -> {
+                    writerAtPreCommit.countDown();
+                    try {
+                        if (!lvBaseReadDone.await(30, TimeUnit.SECONDS)) {
+                            throw new AssertionError("timed out waiting for createLiveView baseReader check");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
+                });
+                CairoEngine.setAfterCreateLiveViewBaseReadBeforeRegisterHookForTesting(() -> {
+                    lvBaseReadDone.countDown();
+                    try {
+                        if (!writerFullyDone.await(30, TimeUnit.SECONDS)) {
+                            throw new AssertionError("timed out waiting for direct commit to finish");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
+                    }
+                });
+
+                final Thread lvCreateThread = new Thread(() -> {
+                    try (SqlExecutionContextImpl lvCtx = new SqlExecutionContextImpl(engine, 1)) {
+                        lvCtx.with(AllowAllSecurityContext.INSTANCE);
+                        if (!writerAtPreCommit.await(30, TimeUnit.SECONDS)) {
+                            throw new AssertionError("timed out waiting for writer pre-commit hook");
+                        }
+                        engine.execute("""
+                                CREATE LIVE VIEW lv_dekker FLUSH EVERY 100ms START FROM BEGINNING AS
+                                SELECT ts, sym, id, sum(id) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS s
+                                FROM lv_dekker_base""", lvCtx);
+                    } catch (Throwable t) {
+                        lvThreadError.set(t);
+                        lvBaseReadDone.countDown();
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                }, "lv-dekker-race-thread");
+
+                lvCreateThread.start();
+                try {
+                    executeWithEngine(QueryEngine.BATCH, "INSERT INTO lv_dekker_base SELECT * FROM lv_src");
+                } finally {
+                    writerFullyDone.countDown();
+                    TableWriter.setBeforeDirectParquetCommitTxWriterHookForTesting(null);
+                    CairoEngine.setAfterCreateLiveViewBaseReadBeforeRegisterHookForTesting(null);
+                    lvCreateThread.join(30_000L);
+                }
+                Assert.assertFalse("createLiveView thread must have exited", lvCreateThread.isAlive());
+                if (lvThreadError.get() != null) {
+                    throw new AssertionError("createLiveView thread failed", lvThreadError.get());
+                }
+                assertZeroWalTransactions("lv_dekker_base");
+                assertAllPartitionsParquet("lv_dekker_base", 2);
+                assertQuery("SELECT count() FROM lv_dekker_base").noLeakCheck().noRandomAccess().expectSize().returns("count\n48\n");
+
+                final LiveViewInstance dekkerLv = engine.getLiveViewRegistry().getViewInstance("lv_dekker");
+                Assert.assertNotNull("lv_dekker must be registered", dekkerLv);
+                Assert.assertTrue(
+                        "createLiveView Dekker check must invalidate view that missed commitTxWriter() and postDepViews",
+                        dekkerLv.isInvalid()
+                );
+                Assert.assertEquals("direct parquet partition commit", dekkerLv.getInvalidationReason().toString());
             }
             assertNoStagingDirsUnderDbRoot();
         });
@@ -2335,25 +2419,68 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             drainWalQueue();
             assertQuery("SELECT id, sym FROM uncom_pq").noLeakCheck().expectSize().returns("id\tsym\n777\tpre_row\n");
 
-            // 2. HIGH-3: Exercise TableWriter's actual post-commit postDepViews window for CREATE MATERIALIZED VIEW.
-            //    MV must stay VALID (never marked invalid!) and materialize 100% of the 48 rows!
+            // 2. HIGH-3 & MEDIUM-1: Exercise the exact post-commit race where a concurrent thread creates
+            //    a materialized view AND completes its initial empty build (refresh_base_table_txn == 0,
+            //    count == 0) AFTER isEligibleForDirectParquetCommit() passed and BEFORE commitTxWriter()
+            //    publishes _txn. Without postDepViews' enqueueAddRefreshRange(), the MV stays stuck at
+            //    0 rows forever because base seqTxn remains 0; with it, the MV stays VALID and converges to 48!
             execute("CREATE TABLE mv_post_base (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
-            final AtomicBoolean mvPostFired = new AtomicBoolean(false);
-            TableWriter.setAfterDirectParquetCommitBeforePostDepViewCheckHookForTesting(() -> {
-                if (mvPostFired.compareAndSet(false, true)) {
+            final AtomicBoolean mvPreCommitFired = new AtomicBoolean(false);
+            final AtomicReference<Throwable> mvThreadErr = new AtomicReference<>();
+            TableWriter.setBeforeDirectParquetCommitTxWriterHookForTesting(() -> {
+                if (mvPreCommitFired.compareAndSet(false, true)) {
+                    // Run on a separate thread (matching a real concurrent client + MV/WAL worker)
+                    // so this thread's sequencer write-lock ownership assertion is not tripped by
+                    // ApplyWal2TableJob acquiring mv_post_race's TableWriter.
+                    final Thread mvWorker = new Thread(() -> {
+                        try (SqlExecutionContextImpl mvCtx = new SqlExecutionContextImpl(engine, 1)) {
+                            mvCtx.with(AllowAllSecurityContext.INSTANCE);
+                            engine.execute(
+                                    "CREATE MATERIALIZED VIEW mv_post_race AS (SELECT ts, count() AS cnt FROM mv_post_base SAMPLE BY 1d) PARTITION BY DAY",
+                                    mvCtx
+                            );
+                            drainMatViewQueue(engine);
+                            drainWalQueue();
+                            drainMatViewQueue(engine);
+                            drainWalQueue();
+                            TestUtils.assertEquals(
+                                    "count\n0\n",
+                                    dumpQuery(engine, mvCtx, "SELECT count() FROM mv_post_race")
+                            );
+                            TestUtils.assertEquals(
+                                    "view_status\trefresh_base_table_txn\nvalid\t0\n",
+                                    dumpQuery(
+                                            engine,
+                                            mvCtx,
+                                            "SELECT view_status, refresh_base_table_txn FROM materialized_views() WHERE view_name = 'mv_post_race'"
+                                    )
+                            );
+                        } catch (Throwable t) {
+                            mvThreadErr.set(t);
+                        } finally {
+                            Path.clearThreadLocals();
+                            Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
+                        }
+                    }, "mv-pre-commit-race-thread");
+                    mvWorker.start();
                     try {
-                        execute("CREATE MATERIALIZED VIEW mv_post_race AS (SELECT ts, count() AS cnt FROM mv_post_base SAMPLE BY 1d) PARTITION BY DAY");
-                    } catch (SqlException e) {
+                        mvWorker.join(30_000L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         throw new RuntimeException(e);
+                    }
+                    Assert.assertFalse("concurrent MV setup thread must finish", mvWorker.isAlive());
+                    if (mvThreadErr.get() != null) {
+                        throw new AssertionError("concurrent MV setup thread failed", mvThreadErr.get());
                     }
                 }
             });
             try {
                 executeWithEngine(QueryEngine.BATCH, "INSERT INTO mv_post_base SELECT * FROM mv_post_src");
             } finally {
-                TableWriter.setAfterDirectParquetCommitBeforePostDepViewCheckHookForTesting(null);
+                TableWriter.setBeforeDirectParquetCommitTxWriterHookForTesting(null);
             }
-            Assert.assertTrue("post-commit MV race hook must have fired", mvPostFired.get());
+            Assert.assertTrue("pre-commitTxWriter MV race hook must have fired", mvPreCommitFired.get());
             assertZeroWalTransactions("mv_post_base");
             assertAllPartitionsParquet("mv_post_base", 2);
 

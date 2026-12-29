@@ -313,6 +313,7 @@ public class CairoEngine implements Closeable, WriterSource {
     // a single static volatile read with no side effect when no test installed a hook.
     @TestOnly
     private static volatile Runnable roleSwitchMintObserver;
+    private static volatile @Nullable Runnable afterCreateLiveViewBaseReadBeforeRegisterHook;
     protected final CairoConfiguration configuration;
     private final AtomicLong asyncCommandCorrelationId = new AtomicLong();
     private final BackupSeqPartLock backupSeqPartLock = new BackupSeqPartLock();
@@ -609,6 +610,11 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public static void setRoleSwitchMintObserver(Runnable observer) {
         roleSwitchMintObserver = observer;
+    }
+
+    @TestOnly
+    public static void setAfterCreateLiveViewBaseReadBeforeRegisterHookForTesting(@Nullable Runnable hook) {
+        afterCreateLiveViewBaseReadBeforeRegisterHook = hook;
     }
 
     /**
@@ -1953,7 +1959,7 @@ public class CairoEngine implements Closeable, WriterSource {
         // base table's own applied seqTxn - the same value the tracker initialises
         // from - so the head is a real coordinate either way.
         final SeqTxnTracker baseTxnTracker = tableSequencerAPI.getTxnTracker(baseTableToken);
-        final long attachVersionBefore = baseTxnTracker.getPartitionAttachTruncateVersion();
+        final long attachCommittedBefore = baseTxnTracker.getPartitionAttachCommittedVersion();
         long baseHeadSeqTxn = baseTxnTracker.getWriterTxn();
         boolean hasBaseRowsAtZeroSeqTxn = false;
         if (baseHeadSeqTxn <= 0) {
@@ -1964,6 +1970,10 @@ public class CairoEngine implements Closeable, WriterSource {
                         : Math.max(baseHeadSeqTxn, readerSeqTxn);
                 hasBaseRowsAtZeroSeqTxn = baseHeadSeqTxn == 0 && baseReader.size() > 0;
             }
+        }
+        final Runnable afterBaseReadHook = afterCreateLiveViewBaseReadBeforeRegisterHook;
+        if (afterBaseReadHook != null) {
+            afterBaseReadHook.run();
         }
         final long subscribeFromSeqTxn = baseHeadSeqTxn + 1;
         // The seed exists to cover the base's pre-CREATE history. A base at seqTxn 0 with no rows
@@ -2107,6 +2117,9 @@ public class CairoEngine implements Closeable, WriterSource {
                         seedTargetSeqTxn,
                         blockFileWriter
                 );
+                // Close _lv.s before publishing the instance to liveViewRegistry or calling
+                // invalidateLiveView() so Windows never opens a concurrent RW mapping on _lv.s.
+                blockFileWriter.close();
 
                 // _lv is written by TableUtils.createTable, before _txn - see the note there.
                 instance = new LiveViewInstance(
@@ -2125,10 +2138,10 @@ public class CairoEngine implements Closeable, WriterSource {
                 liveViewRegistry.registerView(instance);
                 dependentViewGraph.addLiveView(liveViewToken, definition.getBaseTableName());
                 liveViewStateStore.registerBaseTable(definition.getBaseTableName());
-                if (!hasBaseHistory && baseTxnTracker.getPartitionAttachTruncateVersion() != attachVersionBefore) {
+                if (!hasBaseHistory && baseTxnTracker.getPartitionAttachCommittedVersion() != attachCommittedBefore) {
                     // Dekker re-check against a concurrent direct-to-Parquet commit or partition
-                    // attach that published rows after our initial baseHeadSeqTxn check and before
-                    // dependentViewGraph.addLiveView().
+                    // attach whose commitTxWriter() + recordPartitionAttachCommitted() completed
+                    // after our initial baseReader check and before dependentViewGraph.addLiveView().
                     invalidateLiveView(instance, "direct parquet partition commit");
                 }
 

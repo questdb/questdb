@@ -307,6 +307,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private static final double WAL_BLOCK_COPY_RATIO_REWRITE = 1.0;
     private static final AtomicLong WRITER_ID_GENERATOR = new AtomicLong();
     private static volatile @Nullable Runnable afterDirectParquetCommitBeforePostDepViewCheckHook;
+    private static volatile @Nullable Runnable beforeDirectParquetCommitTxWriterHook;
     final ObjList<MemoryMA> columns;
     private final FragileCode RECOVER_FROM_COLUMN_OPEN_FAILURE = this::recoverOpenColumnFailure;
     private final FragileCode RECOVER_FROM_META_RENAME_FAILURE = this::recoverFromMetaRenameFailure;
@@ -1837,6 +1838,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 commitTxWriter();
             } finally {
                 if (txWriter.getCommittedTxn() != committedTxnBefore) {
+                    if (tableToken.isWal()) {
+                        engine.getTableSequencerAPI().getTxnTracker(tableToken).recordPartitionAttachCommitted();
+                    }
                     recordCommittedChangedPartitionTimestamps(timestamp, timestamp);
                 }
             }
@@ -2514,6 +2518,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         afterDirectParquetCommitBeforePostDepViewCheckHook = hook;
     }
 
+    @TestOnly
+    public static void setBeforeDirectParquetCommitTxWriterHookForTesting(@Nullable Runnable hook) {
+        beforeDirectParquetCommitTxWriterHook = hook;
+    }
+
     /**
      * Checks whether this writer satisfies every precondition for bypassing WAL and committing
      * newly built Parquet partitions directly.
@@ -2796,7 +2805,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final SeqTxnTracker adaptiveTracker = (enrolledAdaptive && defersPartitionMoves())
                 ? engine.getTableSequencerAPI().getTxnTracker(tableToken)
                 : null;
-        final boolean wasCompletionRequired = adaptiveTracker != null && adaptiveTracker.isDurableEpochCompletionRequired();
+        final boolean isCompletionRequiredBefore = adaptiveTracker != null && adaptiveTracker.isDurableEpochCompletionRequired();
         if (adaptiveTracker != null) {
             adaptiveTracker.setDurableEpochCompletionRequired(true);
         }
@@ -2921,10 +2930,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             columnVersionWriter.commit();
             txWriter.setColumnVersion(columnVersionWriter.getVersion());
+            final Runnable beforeCommitHook = beforeDirectParquetCommitTxWriterHook;
+            if (beforeCommitHook != null) {
+                beforeCommitHook.run();
+            }
             try {
                 commitTxWriter();
             } finally {
                 if (txWriter.getCommittedTxn() != committedTxnBefore) {
+                    if (tableToken.isWal()) {
+                        engine.getTableSequencerAPI().getTxnTracker(tableToken).recordPartitionAttachCommitted();
+                    }
                     recordCommittedChangedPartitionTimestamps(changedMinPartTs, changedMaxPartTs);
                 }
             }
@@ -2941,7 +2957,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 columnVersionWriter.readUnsafe();
                 rollbackColumnVersionToTxn();
                 rollbackSymbolTables(true);
-                if (adaptiveTracker != null && !wasCompletionRequired) {
+                if (adaptiveTracker != null && !isCompletionRequiredBefore) {
                     adaptiveTracker.setDurableEpochCompletionRequired(false);
                 }
             }

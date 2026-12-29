@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.batch;
 
-import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
