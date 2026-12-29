@@ -702,28 +702,9 @@ pub unsafe fn select(
         let is_narrowing = conjunct.traits.is_narrowing || batch.is_fallible(instr);
         if !matches!(kept, Kept::All) && is_narrowing {
             let left = kept.rows(&merged, memory)?;
-            let before = sel;
-            sel = evaluator.narrow(before, rows, left)?;
+            sel = evaluator.narrow(sel, rows, left)?;
             kept = Kept::All;
-            if evaluator.sel(sel, rows)?.is_empty() {
-                // SAFETY: forwarded to the caller.
-                return unsafe {
-                    exit_empty(
-                        adaptive,
-                        &mut sample,
-                        timed,
-                        place,
-                        before,
-                        rows,
-                        conjuncts,
-                        merged_leaders,
-                        merged_followers,
-                        evaluator,
-                        batch,
-                        memory,
-                    )
-                };
-            }
+            debug_assert!(!evaluator.sel(sel, rows)?.is_empty());
             sel = evaluator.compact_selection(sel)?;
         }
         let kept_count: Option<usize> = if merged_leaders & bit != 0 {
@@ -1122,7 +1103,6 @@ unsafe fn exit_empty(
     batch: &Batch,
     memory: &mut Memory,
 ) -> KernelResult<usize> {
-    rows::capture_empty(rows);
     if let Some(sample) = sample.take() {
         adaptive.record(sample.rows, sample.kept, sample.nanos);
     } else {
@@ -1157,6 +1137,7 @@ unsafe fn exit_empty(
             adaptive.record(sample.rows, sample.kept, sample.nanos);
         }
     }
+    rows::capture_empty(rows);
     Ok(0)
 }
 

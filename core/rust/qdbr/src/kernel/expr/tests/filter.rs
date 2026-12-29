@@ -2111,9 +2111,10 @@ fn light_conjuncts_short_circuit_empty_narrow_sparse_and_reorder() {
     let tas = TestAllocatorState::new();
     let alloc = tas.allocator();
 
-    // 1. Direct unit check of `rows::and_count` across scalar/dense combinations and tail lengths.
+    // 1. Direct unit check of `rows::and_count` across all scalar/dense combinations,
+    //    non-0/1 bytes (Java BOOLEAN `byte == 1`), tail lengths, and >255*64 (16,320) chunk flush.
     for tier in tiers() {
-        for &n in &[0usize, 1, 7, 63, 64, 65, 130, 2048] {
+        for &n in &[0usize, 1, 7, 63, 64, 65, 130, 2048, 20_000] {
             let mut l_vec = OwnedVector::new(1, alloc.clone());
             let mut r_vec = OwnedVector::new(1, alloc.clone());
             let mut o_vec = OwnedVector::new(1, alloc.clone());
@@ -2121,8 +2122,27 @@ fn light_conjuncts_short_circuit_empty_narrow_sparse_and_reorder() {
             let r = r_vec.with_room(n).unwrap();
             let o = o_vec.with_room(n).unwrap();
 
-            let l_vals: Vec<u8> = (0..n).map(|i| u8::from(i % 3 != 0)).collect();
-            let r_vals: Vec<u8> = (0..n).map(|i| u8::from(i % 5 != 0)).collect();
+            let l_vals: Vec<u8> = (0..n)
+                .map(|i| match i % 5 {
+                    0 => 0,
+                    1 | 2 => 1,
+                    3 => 2,
+                    _ => 0xA5,
+                })
+                .collect();
+            let r_vals: Vec<u8> = (0..n)
+                .map(|i| match i % 7 {
+                    0 => 0,
+                    1 | 3 | 5 => 1,
+                    2 => 2,
+                    4 => 0xA5,
+                    _ => 255,
+                })
+                .collect();
+            let l_norm: Vec<u8> = l_vals.iter().map(|&v| u8::from(v == 1)).collect();
+            let r_norm: Vec<u8> = r_vals.iter().map(|&v| u8::from(v == 1)).collect();
+            let l_true = l_norm.iter().filter(|&&v| v == 1).count();
+            let r_true = r_norm.iter().filter(|&&v| v == 1).count();
             let expected: Vec<u8> = l_vals
                 .iter()
                 .zip(&r_vals)
@@ -2137,22 +2157,43 @@ fn light_conjuncts_short_circuit_empty_narrow_sparse_and_reorder() {
             assert_eq!(count, expected_count, "dense&dense n={n} tier={tier:?}");
             assert_eq!(o.values::<u8>().unwrap(), expected.as_slice());
 
-            // scalar(true) & dense
+            // scalar(1) & dense (must normalize non-0/1 bytes in right)
             l.set_scalar(1u8).unwrap();
-            let c_st = rows::and_count(tier, n, l, r, o).unwrap();
-            assert_eq!(c_st, r_vals.iter().filter(|&&v| v == 1).count());
+            assert_eq!(rows::and_count(tier, n, l, r, o).unwrap(), r_true);
+            assert_eq!(o.values::<u8>().unwrap(), r_norm.as_slice());
 
-            // dense & scalar(false)
+            // scalar(0) & dense and scalar(2) & dense
+            for bad in [0u8, 2u8, 0xA5] {
+                l.set_scalar(bad).unwrap();
+                assert_eq!(rows::and_count(tier, n, l, r, o).unwrap(), 0);
+                assert!(o.is_scalar());
+                assert_eq!(o.first::<u8>().unwrap(), 0);
+            }
+
+            // dense & scalar(1) (must normalize non-0/1 bytes in left)
             l.dense::<u8>(n).unwrap().copy_from_slice(&l_vals);
-            r.set_scalar(0u8).unwrap();
-            let c_sf = rows::and_count(tier, n, l, r, o).unwrap();
-            assert_eq!(c_sf, 0);
-            assert!(o.is_scalar());
-
-            // scalar(true) & scalar(true)
-            l.set_scalar(1u8).unwrap();
             r.set_scalar(1u8).unwrap();
-            assert_eq!(rows::and_count(tier, n, l, r, o).unwrap(), n);
+            assert_eq!(rows::and_count(tier, n, l, r, o).unwrap(), l_true);
+            assert_eq!(o.values::<u8>().unwrap(), l_norm.as_slice());
+
+            // dense & scalar(0) and dense & scalar(0xA5)
+            for bad in [0u8, 2u8, 0xA5] {
+                r.set_scalar(bad).unwrap();
+                assert_eq!(rows::and_count(tier, n, l, r, o).unwrap(), 0);
+                assert!(o.is_scalar());
+                assert_eq!(o.first::<u8>().unwrap(), 0);
+            }
+
+            // scalar & scalar combinations (including non-0/1)
+            for (lv, rv) in [(1u8, 1u8), (1, 0), (0, 1), (0, 0), (2, 1), (1, 0xA5)] {
+                l.set_scalar(lv).unwrap();
+                r.set_scalar(rv).unwrap();
+                let exp_bit = u8::from(lv == 1 && rv == 1);
+                let exp_cnt = if exp_bit == 1 { n } else { 0 };
+                assert_eq!(rows::and_count(tier, n, l, r, o).unwrap(), exp_cnt);
+                assert!(o.is_scalar());
+                assert_eq!(o.first::<u8>().unwrap(), exp_bit);
+            }
         }
     }
 
@@ -2317,6 +2358,146 @@ fn light_conjuncts_short_circuit_empty_narrow_sparse_and_reorder() {
             let n = unsafe { s.filter(&cols, N, usize::MAX, 0, None, &mut target) }.unwrap();
             target.truncate(n);
             assert_eq!(target, oracle, "adaptive batch={batch} tier={tier:?}");
+        }
+    }
+
+    // 3. FilterMaskCapture consistency across an empty-chunk early exit followed by a dense
+    //    non-empty chunk (both 64-row-aligned slices of a 2,048-row batch).
+    {
+        let mut wm = Writer::default();
+        let m0 = {
+            let a = wm.column(0, SqlType::INT);
+            let b = wm.constant(SqlType::INT, &62i32.to_le_bytes());
+            wm.call("EQ_INT", SqlType::BOOLEAN, &[a, b])
+        };
+        let m1 = {
+            let a = wm.column(1, SqlType::INT);
+            let b = wm.constant(SqlType::INT, &0i32.to_le_bytes());
+            wm.call("EQ_INT", SqlType::BOOLEAN, &[a, b])
+        };
+        let root = wm.call("AND", SqlType::BOOLEAN, &[m0, m1]);
+        wm.root(root);
+
+        let chunk = 512usize;
+        // Chunk 0: 0 matches -> triggers empty early exit + capture_empty(512).
+        let c0_empty = vec![0i32; chunk];
+        let c1_empty = vec![0i32; chunk];
+        // Chunk 1: 50% match -> stays dense Sel::All and writes exact bitmask words.
+        let c0_dense: Vec<i32> = (0..chunk)
+            .map(|i| if i % 2 == 0 { 62 } else { 0 })
+            .collect();
+        let c1_dense: Vec<i32> = (0..chunk).map(|i| if i % 4 == 0 { 0 } else { 1 }).collect();
+        let oracle_chunk1: Vec<u32> = (0..chunk)
+            .filter(|&i| c0_dense[i] == 62 && c1_dense[i] == 0)
+            .map(|i| i as u32)
+            .collect();
+
+        for tier in tiers() {
+            let mut s = state_on(&wm, tier, &tas);
+            s.open().unwrap();
+            let mut capture = rows::FilterMaskCapture::new();
+            let mut target = vec![u32::MAX; chunk];
+            {
+                let _guard = unsafe { rows::enter_capture_mask(&mut capture) };
+                let cols0 = [
+                    fixed(SqlType::INT, &c0_empty),
+                    fixed(SqlType::INT, &c1_empty),
+                ];
+                let n0 =
+                    unsafe { s.filter(&cols0, chunk, usize::MAX, 0, None, &mut target) }.unwrap();
+                assert_eq!(n0, 0);
+
+                let cols1 = [
+                    fixed(SqlType::INT, &c0_dense),
+                    fixed(SqlType::INT, &c1_dense),
+                ];
+                let n1 =
+                    unsafe { s.filter(&cols1, chunk, usize::MAX, 0, None, &mut target) }.unwrap();
+                assert_eq!(n1, oracle_chunk1.len());
+                assert_eq!(&target[..n1], oracle_chunk1.as_slice());
+            }
+            assert!(capture.is_valid, "capture must stay valid, tier={tier:?}");
+            assert_eq!(capture.total_rows, 2 * chunk);
+            assert_eq!(capture.kept_rows, oracle_chunk1.len());
+            // First 8 words (512 rows) must all be zero.
+            assert!(capture.words[..8].iter().all(|&w| w == 0));
+            // Next 8 words must have bits set exactly at `oracle_chunk1`.
+            let mut decoded = Vec::new();
+            for (wi, &word) in capture.words[8..16].iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    decoded.push((wi * 64 + b) as u32);
+                    bits &= bits - 1;
+                }
+            }
+            assert_eq!(
+                decoded, oracle_chunk1,
+                "captured mask mismatch, tier={tier:?}"
+            );
+        }
+    }
+
+    // 4. `batch.has_input_errors()` with sparse light conjuncts (<= 1/16 survivors triggering
+    //    sparse narrowing) followed by a fallible conjunct must preserve written-order errors.
+    {
+        let mut we = Writer::default();
+        // Light conjunct 0: col0 == 62 (sparse: 20 of 512 rows <= 512/16 = 32 -> narrows to Sel::Rows)
+        let e0 = {
+            let a = we.column(0, SqlType::INT);
+            let b = we.constant(SqlType::INT, &62i32.to_le_bytes());
+            we.call("EQ_INT", SqlType::BOOLEAN, &[a, b])
+        };
+        // Light conjunct 1: col1 == 1 (col1 has input cell errors!)
+        let e1 = {
+            let a = we.column(1, SqlType::INT);
+            let b = we.constant(SqlType::INT, &1i32.to_le_bytes());
+            we.call("EQ_INT", SqlType::BOOLEAN, &[a, b])
+        };
+        // Fallible conjunct 2: CHAR col2 cast to BOOLEAN (fails on '?')
+        let e2 = {
+            let a = we.column(2, SqlType::CHAR);
+            we.call("CAST", SqlType::BOOLEAN, &[a])
+        };
+        let a0 = we.call("AND", SqlType::BOOLEAN, &[e0, e1]);
+        let root = we.call("AND", SqlType::BOOLEAN, &[a0, e2]);
+        we.root(root);
+
+        let rows_n = 512usize;
+        // Rows passing col0 == 62: 10, 40, 80, 120, 160 (5 of 512 -> sparse narrow!).
+        let mut col0 = vec![0i32; rows_n];
+        for &r in &[10usize, 40, 80, 120, 160] {
+            col0[r] = 62;
+        }
+        let col1 = vec![1i32; rows_n];
+        let mut col2 = vec![b'T' as u16; rows_n];
+        col2[40] = b'?' as u16; // fallible conjunct 2 fails on row 40
+                                // Input cell errors on col1 at row 5 (dropped by col0==62 -> MUST be suppressed) and
+                                // row 80 (passes col0==62, AFTER row 40's conjunct-2 failure -> row 40 wins!).
+                                // Also test a second case where col1's error is at row 20 (skipped) and row 40 (before e2!).
+        let mut errors_after = cell_errors(&[5, 80]);
+        for (err, ch) in errors_after.iter_mut().zip(['x', 'y']) {
+            err.kind = ErrorKind::InconvertibleChar as u16;
+            err.a = ch as i64;
+        }
+        let mut cols = [
+            fixed(SqlType::INT, &col0),
+            fixed(SqlType::INT, &col1),
+            fixed(SqlType::CHAR, &col2),
+        ];
+        cols[1].errors = errors_after.as_ptr() as u64;
+        cols[1].error_count = errors_after.len() as u64;
+
+        for tier in tiers() {
+            let mut s = state_on(&we, tier, &tas);
+            s.open().unwrap();
+            let mut target = vec![u32::MAX; rows_n];
+            let n = unsafe { s.filter(&cols, rows_n, usize::MAX, 0, None, &mut target) }.unwrap();
+            target.truncate(n);
+            // Row 10 passes all 3; row 40 fails on e2 (before row 80's col1 error); row 5 suppressed.
+            assert_eq!(target, vec![10], "input-errors+sparse tier={tier:?}");
+            assert_eq!(s.errors().len(), 1, "input-errors+sparse tier={tier:?}");
+            assert_eq!(s.errors()[0].row, 40, "earliest failing row must be 40");
         }
     }
 }

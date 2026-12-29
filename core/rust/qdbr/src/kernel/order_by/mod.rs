@@ -95,6 +95,7 @@ use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::symbols::{Symbols, SymbolsDesc};
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::held::TypedColumn;
+use crate::kernel::lists::Excess;
 use crate::kernel::order_by::rows::{Places, Shape, StoredRows};
 use crate::kernel::per_driver::PerDriver;
 use crate::kernel::progress::Progress;
@@ -415,13 +416,22 @@ impl OrderBy {
     }
 
     /// Drops all driver slots except driver `0` after [`OrderBy::trim_idle`] when idle memory
-    /// exceeds the kept-object budget.
-    pub fn trim_extra_drivers(&mut self) {
-        if self.step != Step::Trimmed {
+    /// exceeds the kept-object budget, charging `excess` for each dropped driver slot.
+    pub fn trim_extra_drivers(&mut self, excess: &mut Excess) {
+        if self.step != Step::Trimmed || !excess.has_more() {
+            return;
+        }
+        let extra = self
+            .drivers
+            .iter_mut()
+            .filter(|&(driver, _)| driver != 0)
+            .count();
+        if extra == 0 {
             return;
         }
         self.sort.retain_drivers(&|driver| driver == 0);
         self.drivers.retain_by_index(|driver| driver == 0);
+        excess.takes(extra.saturating_mul(size_of::<Driver>()));
     }
 
     /// Takes a batch of the morsel `morsel`, whose batches come one after the other in their

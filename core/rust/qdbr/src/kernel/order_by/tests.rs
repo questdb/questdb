@@ -2440,3 +2440,80 @@ fn locator_with_told_keys_handles_empty_and_single_row() {
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }
+
+#[test]
+fn trim_extra_drivers_drops_non_zero_drivers_and_allows_renew() {
+    use crate::kernel::lists::Excess;
+
+    let mut rng = StdRng::seed_from_u64(0x637_0005);
+    let shape = Shape {
+        drivers: 4,
+        morsel_rows: 256,
+        batch_rows: 128,
+        has_threads: false,
+    };
+    let rows: Vec<Row> = (0..1_024i64)
+        .map(|i| {
+            vec![
+                long((i * 37) % 1_000),
+                Some(format!("payload_{i:04}_{}", "x".repeat(64)).into_bytes()),
+            ]
+        })
+        .collect();
+    let relation = Relation::new(vec![SqlType::LONG, SqlType::VARCHAR], rows, 1, &mut rng);
+    let mut query = Query::new(relation, vec![(0, ASC)], vec![0, 1]);
+    query.limit = Limit { rows: 10, is_first: true, is_presorted: false };
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let mut order_by = query.run(shape, &alloc, &mut rng).unwrap();
+    let expected = query.output(&query.model());
+    assert_eq!(query.read(&order_by, &alloc, &mut rng).unwrap(), expected);
+
+    // Before trim_idle (Step::Done), trim_extra_drivers must be a no-op.
+    let rss_done = tas.rss_mem_used();
+    let mut probe = Excess::new(usize::MAX);
+    order_by.trim_extra_drivers(&mut probe);
+    assert_eq!(tas.rss_mem_used(), rss_done);
+
+    // After trim_idle (Step::Trimmed), Excess(0) must keep all active drivers warm.
+    order_by.trim_idle().unwrap();
+    let rss_trimmed = tas.rss_mem_used();
+    let mut zero = Excess::new(0);
+    order_by.trim_extra_drivers(&mut zero);
+    assert_eq!(tas.rss_mem_used(), rss_trimmed);
+
+    // Excess > 0 drops drivers 1..N, reduces RSS, and charges excess.
+    let mut trim_one = Excess::new(1);
+    order_by.trim_extra_drivers(&mut trim_one);
+    let rss_after = tas.rss_mem_used();
+    assert!(
+        rss_after < rss_trimmed,
+        "expected trim_extra_drivers to free extra driver memory ({rss_after} < {rss_trimmed})"
+    );
+    assert!(
+        !trim_one.has_more(),
+        "expected trim_extra_drivers to charge excess for dropped drivers"
+    );
+
+    // Renewing and re-running with all 4 drivers produces exact results and frees cleanly.
+    query
+        .with_spec(shape.drivers, |spec| unsafe { order_by.renew(spec) })
+        .unwrap();
+    for (driver, start) in (0..shape.drivers).map(|d| (d, d * shape.morsel_rows)) {
+        query
+            .push(
+                &order_by,
+                driver,
+                driver as u64,
+                start..start + shape.morsel_rows,
+                &mut rng,
+            )
+            .unwrap();
+    }
+    query.complete(&mut order_by, shape).unwrap();
+    assert_eq!(query.read(&order_by, &alloc, &mut rng).unwrap(), expected);
+
+    drop(order_by);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

@@ -36,9 +36,10 @@
 //! - *What may move.* Two neighbours change places only when neither can fail
 //!   and neither draws a value of its own for each row: no other order lets
 //!   a row fail that did not, spares one that did, or draws other numbers.
-//! - *What evaluates neighbouring rows.* Two conjuncts that evaluate the same rows
-//!   take the same time in both orders. The one that keeps less goes first, so
-//!   that it comes next to a conjunct that evaluates only what is left.
+//! - *What evaluates neighbouring rows.* Light conjuncts still gain from
+//!   running more-selective predicates first: an empty chunk stops before
+//!   reading later columns, and a sparse survivor set switches later conjuncts
+//!   to row-indexed evaluation.
 //! - *What a wrong guess costs.* A pair changes places only when the times
 //!   measured promise a gain, so conjuncts in their best order stay there. A
 //!   guess can be wrong where few rows reached a conjunct. The first batch timed

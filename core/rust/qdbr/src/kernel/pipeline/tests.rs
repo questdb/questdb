@@ -2146,7 +2146,7 @@ fn stage_few_preserves_group_lasting_for_input_columns_only() {
     let mut rng = StdRng::seed_from_u64(0x637_0001);
 
     // 1. Highly selective Filter (~2% pass -> guaranteed Active::Few accumulation) -> Project
-    //    (pass-through VARCHAR col0 + computed VARCHAR `concat(col0, '_x')` col1) -> GroupPush.
+    //    (pass-through VARCHAR col0 + computed VARCHAR `TRIM(col0)` col1) -> GroupPush.
     //    Pass `lasting = [1, 1]` (deliberately flagging computed col1 too) to verify that
     //    `Pipeline` preserves `lasting[0] = 1` for the pass-through input column while clearing
     //    `lasting[1] = 0` for the StageFew-materialized computed column so multi-batch reuse

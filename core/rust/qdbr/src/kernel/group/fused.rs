@@ -958,7 +958,7 @@ impl TopNWorker {
 
     fn renew(&mut self, excess: &mut Excess) {
         if let Some(local) = self.local_order.as_mut() {
-            if excess.has_more() || local.trim_idle().is_err() {
+            if local.trim_idle().is_err() || excess.takes(size_of::<OrderBy>()) {
                 self.local_order = None;
             }
         }
@@ -976,13 +976,13 @@ impl TopNWorker {
         }
         if let Some(full) = self.full.as_mut() {
             full.renew(excess);
-            if excess.has_more() {
+            if excess.takes(size_of::<ChunkReader>()) {
                 self.full = None;
             }
         }
         if let Some(keys) = self.keys.as_mut() {
             keys.renew(excess);
-            if excess.has_more() {
+            if excess.takes(size_of::<ChunkReader>()) {
                 self.keys = None;
             }
         }
@@ -1373,7 +1373,7 @@ impl FusedTopN {
             }
         }
         if excess.has_more() {
-            self.order_by.trim_extra_drivers();
+            self.order_by.trim_extra_drivers(excess);
         }
         self.rows = 0;
         self.finish_stage = TopNFinishStage::FinishWorkers;
@@ -1809,12 +1809,12 @@ impl FusedTopN {
         }
         if self.finish_stage == TopNFinishStage::FinishWorkers {
             let has_query_limit = self.workers.allocator().query_limit().is_some();
-            for (idx, worker) in self.workers.iter_mut().enumerate() {
+            for worker in self.workers.iter_mut() {
                 if let Ok(slot) = worker.get_mut() {
-                    if !has_query_limit || idx == 0 {
-                        slot.clear_chunks();
-                    } else {
+                    if has_query_limit {
                         slot.drop_all();
+                    } else {
+                        slot.clear_chunks();
                     }
                 }
             }
@@ -4199,5 +4199,226 @@ mod tests {
 
         drop((grouping, inner_spec));
         assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn fused_topn_two_stage_local_order_renewal_and_query_limit_drop() {
+        // Group by VARCHAR key (col 0), aggregate COUNT(*) (col 1), ORDER BY count DESC LIMIT 5
+        // while keeping VARCHAR col 0 as an extra non-key payload -> `can_two_stage == true` and
+        // `has_costly_extra == true`, exercising `TopNWorker.local_order` retention and drop paths.
+        let run_case = |with_limit: bool| {
+            let tas = if with_limit {
+                let t = TestAllocatorState::new().with_memory_tracker();
+                t.set_tracker_limit(64 << 20);
+                t
+            } else {
+                TestAllocatorState::new()
+            };
+            let alloc = tas.allocator();
+            let mut rng = StdRng::seed_from_u64(0x637_0004);
+            let inner_spec = Arc::try_new_in(
+                GroupSpec::new(
+                    &[(0, SqlType::VARCHAR)],
+                    &[
+                        AggregateCall {
+                            function: Function::CountStar,
+                            args: &[],
+                            result: SqlType::LONG,
+                            params: &[],
+                            condition: None,
+                            position: 0,
+                        },
+                        AggregateCall {
+                            function: Function::Sum,
+                            args: &[(1, SqlType::LONG)],
+                            result: SqlType::LONG,
+                            params: &[],
+                            condition: None,
+                            position: 0,
+                        },
+                    ],
+                    &alloc,
+                )
+                .unwrap(),
+                alloc.clone(),
+            )
+            .unwrap();
+
+            // Sort ONLY by COUNT(*) DESC (col 1); VARCHAR col 0 and SUM col 2 are extra payload
+            // columns (`extra_cols == 2`), activating two-stage pruning (`should_two_stage == true`).
+            let sort_keys = [KeyDesc {
+                column: 1,
+                ty: SqlType::LONG.code(),
+                flags: key_flags::DESC | key_flags::HAS_NULL_ORDER,
+                symbol_count: 0,
+            }];
+            let dicts = [0u64; 1];
+            let out_cols = [
+                TypedColumn { column: 0, ty: SqlType::VARCHAR.code() },
+                TypedColumn { column: 1, ty: SqlType::LONG.code() },
+                TypedColumn { column: 2, ty: SqlType::LONG.code() },
+            ];
+            let make_spec = |limit_rows: u64| order_by::Spec {
+                keys: &sort_keys,
+                dictionaries: &dicts,
+                columns: &out_cols,
+                locator: None,
+                has_ids: false,
+                tie_mask: 0,
+                is_reversed: false,
+                limit: Limit {
+                    rows: limit_rows,
+                    is_first: true,
+                    is_presorted: false,
+                },
+                skip_first: 0,
+                skip_last: 0,
+                drivers: 4,
+                expected_rows: 0,
+            };
+
+            let mut grouping = unsafe {
+                Grouping::new_topn(
+                    Arc::clone(&inner_spec),
+                    &make_spec(5),
+                    &[0, 0, 0],
+                    4,
+                    0,
+                    0,
+                    &alloc,
+                )
+            }
+            .unwrap();
+            grouping.partitioning.bits = 2;
+
+            let push_and_check =
+                |grouping: &Grouping, mult: usize, expected_limit: usize, rng: &mut StdRng| {
+                    let half_groups = 9_000usize;
+                    for half in 0..2 {
+                        let mut rows = Vec::with_capacity(half_groups + 64);
+                        for local in 0..half_groups {
+                            let g = half * half_groups + local;
+                            let reps = if g == 42 { 25 * mult } else { mult };
+                            let key = format!("https://questdb.io/two_stage/{g:05}/payload");
+                            for _ in 0..reps {
+                                rows.push(vec![
+                                    Some(key.as_bytes().to_vec()),
+                                    fixtures::long(g as i64),
+                                ]);
+                            }
+                        }
+                        let rel =
+                            Relation::new(vec![SqlType::VARCHAR, SqlType::LONG], rows, 1, rng);
+                        let batch = rel.batch(&rel.rows, rng);
+                        let mut driver = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
+                        let input = GroupInput {
+                            columns: &batch.descs,
+                            rows: rel.rows.len(),
+                            tokens: Tokens::From((half * 100_000) as u64),
+                            lasting: &[0, 0],
+                        };
+                        unsafe { driver.push(grouping, &input) }.unwrap();
+                        grouping.finish(&mut driver).unwrap();
+                    }
+                    run_rounds(grouping, &inner_spec, &alloc, 4);
+                    assert_eq!(grouping.topn_rows().unwrap(), expected_limit);
+                    let mut out = RowBatch::new(&alloc);
+                    grouping.topn_read(0, expected_limit, &mut out).unwrap();
+                    let decoded = fixtures::read(out.columns(), out.rows());
+                    assert_eq!(decoded[0][1], fixtures::long((25 * mult) as i64));
+                    assert_eq!(decoded[0][2], fixtures::long((42 * 25 * mult) as i64));
+                };
+
+            push_and_check(&grouping, 1, 5, &mut rng);
+            {
+                let consumer = grouping.consumer.get_mut().unwrap();
+                let FusedConsumer::TopN(topn) = consumer else {
+                    panic!("expected TopN");
+                };
+                assert!(topn.can_two_stage, "test requires two-stage TopN");
+                let local_count = topn
+                    .workers
+                    .iter()
+                    .filter(|w| w.lock().unwrap().local_order.is_some())
+                    .count();
+                if with_limit {
+                    assert_eq!(
+                        local_count, 0,
+                        "query-limited finish_step must drop all workers including worker[0].local_order"
+                    );
+                    for (idx, w) in topn.workers.iter().enumerate() {
+                        let s = w.lock().unwrap();
+                        assert!(
+                            s.full.is_none()
+                                && s.keys.is_none()
+                                && s.local_order.is_none()
+                                && s.locators.is_none(),
+                            "worker {idx} retained state under query_limit"
+                        );
+                    }
+                } else {
+                    assert!(
+                        local_count >= 2,
+                        "expected >=2 workers to retain trimmed local_order, got {local_count}"
+                    );
+                }
+            }
+
+            if !with_limit {
+                // Zero-excess park + renew keeps `local_order` warm across consecutive runs.
+                let mut zero = Excess::new(0);
+                grouping.renew(4, &mut zero);
+                unsafe { grouping.renew_topn(4, &mut zero, &make_spec(3), &[0, 0, 0]) }.unwrap();
+                grouping.partitioning.bits = 2;
+                {
+                    let FusedConsumer::TopN(topn) = grouping.consumer.get_mut().unwrap() else {
+                        panic!("expected TopN");
+                    };
+                    let warm_local = topn
+                        .workers
+                        .iter()
+                        .filter(|w| w.lock().unwrap().local_order.is_some())
+                        .count();
+                    assert!(
+                        warm_local >= 2,
+                        "expected trimmed local_order to survive zero-excess renew, got {warm_local}"
+                    );
+                }
+                push_and_check(&grouping, 2, 3, &mut rng);
+
+                // Tiny 1-byte excess drops only enough to satisfy Excess::takes, leaving earlier workers warm.
+                let mut tiny = Excess::new(1);
+                grouping.renew(4, &mut tiny);
+                assert!(
+                    !tiny.has_more(),
+                    "1-byte excess should be satisfied by dropping one box"
+                );
+
+                // Unbounded excess drops all worker boxes and trims extra order_by drivers cleanly.
+                let mut all = Excess::new(usize::MAX);
+                grouping.renew(4, &mut all);
+                {
+                    let FusedConsumer::TopN(topn) = grouping.consumer.get_mut().unwrap() else {
+                        panic!("expected TopN");
+                    };
+                    for (idx, w) in topn.workers.iter().enumerate() {
+                        let s = w.lock().unwrap();
+                        assert!(
+                            s.full.is_none()
+                                && s.keys.is_none()
+                                && s.local_order.is_none()
+                                && s.locators.is_none(),
+                            "worker {idx} not dropped under Excess(usize::MAX)"
+                        );
+                    }
+                }
+            }
+
+            drop((grouping, inner_spec));
+            assert_eq!(tas.rss_mem_used(), 0);
+        };
+
+        run_case(false);
+        run_case(true);
     }
 }
