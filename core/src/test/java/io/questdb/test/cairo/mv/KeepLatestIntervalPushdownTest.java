@@ -1358,12 +1358,16 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                             """,
                     // Empty inner self-comparison on Live View LATEST ON
                     "SELECT sym, price FROM lv WHERE ts != ts LATEST ON ts PARTITION BY sym",
+                    "SELECT sym, price FROM lv WHERE ts > ts LATEST ON ts PARTITION BY sym",
+                    // Contradictory inner timestamp equality intervals on Live View LATEST ON
+                    "SELECT sym, price FROM lv WHERE ts = '2026-01-05' AND ts = '2026-01-01' LATEST ON ts PARTITION BY sym",
                     // Constant-false inner filter on Live View LATEST ON
                     "SELECT sym, price FROM lv WHERE false LATEST ON ts PARTITION BY sym",
                     // Contradictory inner key filter on Live View LATEST ON
                     "SELECT sym, price FROM lv WHERE sym = 's1' AND sym = 's2' LATEST ON ts PARTITION BY sym",
                     // Plain Live View scan with intrinsic-false interval
-                    "SELECT sym, price FROM lv WHERE ts != ts"
+                    "SELECT sym, price FROM lv WHERE ts != ts",
+                    "SELECT sym, price FROM lv WHERE ts = '2026-01-05' AND ts = '2026-01-01'"
             };
 
             final AtomicBoolean slotPinned = new AtomicBoolean();

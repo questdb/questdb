@@ -24,10 +24,15 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.ParanoiaState;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.FullPartitionFrameCursorFactory;
+import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
@@ -35,16 +40,25 @@ import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.security.DenyAllSecurityContext;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.lv.LiveViewPageFrameCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
@@ -65,6 +79,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.Closeable;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
@@ -5336,6 +5351,177 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
                 Assert.assertEquals(5, xs.get(2)); // slot overlap
                 Assert.assertEquals("only the two slot rows served from the tier", 2, cursor.inMemRowsServed());
                 Assert.assertEquals("both slot rows are flushed overlap, not lead", 0, cursor.leadRowsServed());
+            }
+        });
+    }
+
+    @Test
+    public void testEmptyBaseScanNotWrappedAndDirectWrapperDelegatesIsEmpty() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertTrue("PLAN_PARANOIA_MODE must be active", ParanoiaState.PLAN_PARANOIA_MODE);
+            buildMixedFlushedPlusLead();
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            Assert.assertNotNull(instance);
+            final LiveViewInMemoryTier tier = instance.getInMemoryTier();
+            Assert.assertNotNull(tier);
+            Assert.assertTrue("tier must hold rows", tier.getSlot(tier.getPublishedIdx()).rowCount() > 0);
+            Assert.assertTrue("live view must have unflushed lead rows", instance.getLeadRowCount() > 0);
+
+            final String[] bareEmptySqls = {
+                    "SELECT * FROM lv WHERE ts = '2026-01-05' AND ts = '2026-01-01'",
+                    "SELECT * FROM lv WHERE ts = '2026-01-05' AND ts = '2026-01-01' AND x > 0",
+                    "SELECT * FROM lv WHERE ts = '2026-01-05' AND ts = '2026-01-01' LATEST ON ts PARTITION BY g",
+                    "SELECT * FROM lv WHERE ts > ts LATEST ON ts PARTITION BY g",
+                    "SELECT * FROM lv WHERE ts > ts",
+                    "SELECT * FROM lv WHERE false"
+            };
+            final String emptyHeader = "ts\tx\tg\trn\n";
+            final String expectedAllRows = """
+                    ts\tx\tg\trn
+                    2026-05-12T00:00:01.000000Z\t1\taa\t1
+                    2026-05-12T00:00:02.000000Z\t2\tbb\t2
+                    2026-05-12T00:00:03.000000Z\t3\taa\t3
+                    2026-05-12T00:00:04.000000Z\t4\tcc\t4
+                    2026-05-12T00:00:05.000000Z\t5\tbb\t5
+                    """;
+            final AtomicBoolean slotPinned = new AtomicBoolean();
+
+            try {
+                for (boolean isLegacyPlanner : new boolean[]{false, true}) {
+                    setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, isLegacyPlanner ? "true" : "false");
+                    for (String sql : bareEmptySqls) {
+                        slotPinned.set(false);
+                        LiveViewRecordCursorFactory.setOnSlotPinnedHook(() -> slotPinned.set(true));
+                        try {
+                            assertQuery(sql)
+                                    .noLeakCheck()
+                                    .timestamp("ts")
+                                    .withPlanContaining("Empty table")
+                                    .withPlanNotContaining("LiveView")
+                                    .returns(emptyHeader);
+
+                            try (RecordCursorFactory factory = select(sql)) {
+                                final RecordCursorFactory compiled = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+                                Assert.assertTrue("empty live-view query must report isEmpty(): " + sql, compiled.isEmpty());
+                                for (RecordCursorFactory f = compiled; f != null; f = f.getBaseFactory()) {
+                                    Assert.assertFalse("empty scan must not be wrapped in LiveViewRecordCursorFactory: " + sql,
+                                            f instanceof LiveViewRecordCursorFactory);
+                                }
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    Assert.assertFalse(cursor.hasNext());
+                                    Assert.assertFalse("empty scan must not pin tier: " + sql, slotPinned.get());
+                                    Assert.assertFalse("empty scan must not hold tier pin: " + sql, isPublishedSlotReaderPinned(tier));
+                                }
+                            }
+                        } finally {
+                            LiveViewRecordCursorFactory.setOnSlotPinnedHook(null);
+                        }
+                        Assert.assertFalse("tier must remain unpinned after cursor close", isPublishedSlotReaderPinned(tier));
+                    }
+
+                    // Empty live-view scans composed under outer operators also succeed without tier pinning.
+                    assertQuery("SELECT g, count(*) FROM lv WHERE ts = '2026-01-05' AND ts = '2026-01-01' GROUP BY g")
+                            .noLeakCheck()
+                            .withPlanContaining("Empty table")
+                            .withPlanNotContaining("LiveView")
+                            .returns("g\tcount\n");
+                    assertQuery("SELECT * FROM lv WHERE ts = '2026-01-05' AND ts = '2026-01-01' ORDER BY ts DESC LIMIT 5")
+                            .noLeakCheck()
+                            .timestampDesc("ts")
+                            .withPlanContaining("Empty table")
+                            .withPlanNotContaining("LiveView")
+                            .returns(emptyHeader);
+                    Assert.assertFalse("tier must remain unpinned", isPublishedSlotReaderPinned(tier));
+
+                    // Contrast: non-empty live-view scans wrap in LiveViewRecordCursorFactory, report
+                    // isEmpty() == false, and route unflushed in-memory lead rows under both planners.
+                    assertQuery("SELECT * FROM lv")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .withPlanContaining("LiveView")
+                            .returns(expectedAllRows);
+                    try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+                        final LiveViewRecordCursorFactory lvf = unwrapLvFactory(factory);
+                        Assert.assertFalse("non-empty LiveViewRecordCursorFactory must report isEmpty() == false", lvf.isEmpty());
+                        try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) lvf.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.isRoutingEligible());
+                            int count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(5, count);
+                            Assert.assertEquals(2, cursor.leadRowsServed());
+                        }
+                    }
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+            }
+
+            // Direct wrapper contract: a LiveViewRecordCursorFactory constructed over an empty base
+            // delegates isEmpty(), reports inMemory: false, and short-circuits cursor opens without
+            // pinning the tier while still delegating base.getCursor() checks (authorization and
+            // circuit breaker).
+            final GenericRecordMetadata emptyMeta = new GenericRecordMetadata()
+                    .add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP))
+                    .add(new TableColumnMetadata("x", ColumnType.INT));
+            emptyMeta.setTimestampIndex(0);
+            final TableToken lvToken = instance.getLiveViewToken();
+            final ObjList<PartitionFrameCursorFactory> frames = new ObjList<>(1);
+            try (TableReader reader = engine.getReader(lvToken)) {
+                frames.add(new FullPartitionFrameCursorFactory(
+                        lvToken,
+                        reader.getMetadataVersion(),
+                        TableDescriptor.of(reader.getMetadata()),
+                        ORDER_ASC,
+                        null,
+                        false
+                ));
+            }
+            final EmptyTableRecordCursorFactory emptyBase = new EmptyTableRecordCursorFactory(emptyMeta, frames);
+            try (LiveViewRecordCursorFactory wrapper = new LiveViewRecordCursorFactory(engine, lvToken, emptyBase)) {
+                Assert.assertTrue("wrapper over empty base must report isEmpty()", wrapper.isEmpty());
+                final TextPlanSink planSink = new TextPlanSink();
+                planSink.of(wrapper, sqlExecutionContext);
+                TestUtils.assertContains(planSink.getSink().toString(), "inMemory: false");
+
+                slotPinned.set(false);
+                LiveViewRecordCursorFactory.setOnSlotPinnedHook(() -> slotPinned.set(true));
+                try {
+                    try (RecordCursor cursor = wrapper.getCursor(sqlExecutionContext)) {
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertFalse("empty wrapper getCursor must not pin tier", slotPinned.get());
+                        Assert.assertFalse("empty wrapper must not hold tier pin", isPublishedSlotReaderPinned(tier));
+                    }
+                    Assert.assertNull(wrapper.getPageFrameCursor(sqlExecutionContext, ORDER_ASC));
+                    Assert.assertNull(wrapper.getTimeFrameCursor(sqlExecutionContext));
+                    Assert.assertFalse("empty wrapper frame/time-frame opens must not pin tier", slotPinned.get());
+
+                    final SqlExecutionContextImpl deniedCtx = new SqlExecutionContextImpl(engine, 1);
+                    deniedCtx.with(DenyAllSecurityContext.INSTANCE);
+                    try (RecordCursor ignored = wrapper.getCursor(deniedCtx)) {
+                        Assert.fail("expected permission denied from base.getCursor()");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "permission denied");
+                    }
+                    Assert.assertFalse("denied empty wrapper getCursor must not pin tier", slotPinned.get());
+                    Assert.assertFalse("denied empty wrapper must not hold tier pin", isPublishedSlotReaderPinned(tier));
+
+                    final AtomicBooleanCircuitBreaker cancelledBreaker = new AtomicBooleanCircuitBreaker(engine);
+                    cancelledBreaker.cancel();
+                    final SqlExecutionContextImpl cancelledCtx = new SqlExecutionContextImpl(engine, 1);
+                    cancelledCtx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cancelledBreaker);
+                    try (RecordCursor ignored = wrapper.getCursor(cancelledCtx)) {
+                        Assert.fail("expected query cancelled from base.getCursor()");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected cancelled error, got: " + e.getFlyweightMessage(), e.isCancellation());
+                    }
+                    Assert.assertFalse("cancelled empty wrapper getCursor must not pin tier", slotPinned.get());
+                    Assert.assertFalse("cancelled empty wrapper must not hold tier pin", isPublishedSlotReaderPinned(tier));
+                } finally {
+                    LiveViewRecordCursorFactory.setOnSlotPinnedHook(null);
+                }
             }
         });
     }
