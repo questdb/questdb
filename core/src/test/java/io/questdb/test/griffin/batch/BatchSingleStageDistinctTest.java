@@ -298,6 +298,96 @@ public class BatchSingleStageDistinctTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
+    @Test
+    public void testSameRowCellErrorTieBreakingNonStaticSymbolAndTimestampNano() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 4_096);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            engine.getBatchTestHooks().setSmallDataShared(true);
+            try {
+                // Verify non-static computed SYMBOL stays on 2-stage fallback while TIMESTAMP_NS runs single-stage.
+                engine.execute("""
+                        CREATE TABLE ns_sym AS (
+                            SELECT
+                                (x % 32)::INT AS k,
+                                concat('v_', x % 500)::VARCHAR AS vc,
+                                CASE WHEN x % 17 = 0 THEN NULL::TIMESTAMP_NS ELSE (x * 1_000_000L)::TIMESTAMP_NS END AS ts_ns,
+                                timestamp_sequence('2024-04-01T00:00:00.000000Z', 1_000L) AS ts
+                            FROM long_sequence(80_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """, context);
+
+                final String nonStaticSymPlan = explainBatch(compiler, context, "SELECT k, COUNT(DISTINCT vc::SYMBOL) FROM ns_sym GROUP BY k");
+                Assert.assertFalse(nonStaticSymPlan, nonStaticSymPlan.contains("distinct_arg"));
+                assertBatchMatchesLegacy(compiler, context, "SELECT k, COUNT(DISTINCT vc::SYMBOL) FROM ns_sym GROUP BY k ORDER BY k");
+
+                final String tsNanoPlan = explainBatch(compiler, context, "SELECT k, COUNT(DISTINCT ts_ns) FROM ns_sym GROUP BY k");
+                TestUtils.assertContains(tsNanoPlan, "count_distinct(ts_ns)");
+                Assert.assertFalse(tsNanoPlan, tsNanoPlan.contains("distinct_arg"));
+                assertBatchMatchesLegacy(compiler, context, "SELECT k, COUNT(DISTINCT ts_ns) FROM ns_sym GROUP BY k ORDER BY k");
+
+                // Same-row CellError tie-breaking across the 256 KiB partitioned-distinct switch threshold
+                // (serial 1 worker so row order across batches is deterministic).
+                engine.execute("""
+                        CREATE TABLE ce_t AS (
+                            SELECT
+                                (x % 32)::INT AS k,
+                                CASE WHEN x = 80_000 THEN 'bad_a' ELSE (x % 70_000)::STRING END AS sa,
+                                CASE WHEN x = 80_000 THEN 'bad_b' ELSE ((x + 7) % 70_000)::STRING END AS sb,
+                                (x % 10)::LONG AS v,
+                                timestamp_sequence('2024-05-01T00:00:00.000000Z', 1_000L) AS ts
+                            FROM long_sequence(85_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """, context);
+
+                try (SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(engine, 0)
+                        .with(context.getSecurityContext())) {
+                    // Empty FILTER selection on COUNT(DISTINCT) skips decoding distinct input and avoids spurious error.
+                    assertBatchMatchesLegacy(compiler, serialCtx, """
+                            SELECT k, SUM(v), COUNT(DISTINCT sb::LONG) FILTER (WHERE k < 0)
+                            FROM ce_t
+                            GROUP BY k
+                            ORDER BY k
+                            """);
+
+                    // Same row fails in both SUM and COUNT(DISTINCT): earlier aggregate expression wins in both orders.
+                    final String[] errQueries = {
+                            "SELECT k, SUM(sa::LONG), COUNT(DISTINCT sb::LONG) FROM ce_t GROUP BY k",
+                            "SELECT k, COUNT(DISTINCT sa::LONG), SUM(sb::LONG) FROM ce_t GROUP BY k"
+                    };
+                    for (String sql : errQueries) {
+                        final String expectedMsg = runExpectingError(compiler, serialCtx, QueryEngine.LEGACY, sql);
+                        final String actualMsg = runExpectingError(compiler, serialCtx, QueryEngine.BATCH, sql);
+                        Assert.assertEquals(sql, expectedMsg, actualMsg);
+                        assertZeroTrackedMemory(serialCtx);
+                    }
+                }
+            } finally {
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    private static String runExpectingError(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            QueryEngine engine,
+            String sql
+    ) {
+        context.setQueryEngine(engine);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                while (cursor.hasNext()) {
+                    // drain until error
+                }
+            }
+            Assert.fail("expected error for: " + sql);
+            return "";
+        } catch (Throwable e) {
+            return e.getMessage();
+        }
+    }
+
     private static void assertZeroTrackedMemory(SqlExecutionContext context) {
         final MemoryTracker tracker = context.getMemoryTracker();
         if (tracker != null) {

@@ -58,8 +58,8 @@ use crate::kernel::group::fused::{
 };
 use crate::kernel::group::inputs::{GroupInput, Inputs, Target};
 use crate::kernel::group::part_distinct::{
-    self, ActiveDistinctTask, DirectDistinctMerge, DistinctStepOutcome, KeySource, L1PairFilter,
-    PartDistinctScratch, PartDistinctSource,
+    self, ActiveDistinctTask, DirectDistinctMerge, DistinctMergeTarget, DistinctStepOutcome,
+    KeySource, L1PairFilter, PartDistinctScratch, PartDistinctSource, SpreadDistinctMerge,
 };
 use crate::kernel::group::spec::{GroupSpec, PartDistinctSpec};
 use crate::kernel::group::table::{
@@ -271,7 +271,7 @@ struct Spilled {
     arg_rows: Option<Spread>,
     /// Radix-partitioned `(group_key, distinct_val)` pairs when single-stage partitioned distinct
     /// activated on this driver.
-    part_distinct: Option<PartDistinctSource>,
+    part_distinct: Option<Box<PartDistinctSource, QdbAllocator>>,
 }
 
 impl Spilled {
@@ -398,14 +398,14 @@ impl Source {
         self.collected
             .spilled
             .as_deref()
-            .and_then(|spilled| spilled.part_distinct.as_ref())
+            .and_then(|spilled| spilled.part_distinct.as_deref())
     }
 
     fn part_distinct_mut(&mut self) -> Option<&mut PartDistinctSource> {
         self.collected
             .spilled
             .as_deref_mut()
-            .and_then(|spilled| spilled.part_distinct.as_mut())
+            .and_then(|spilled| spilled.part_distinct.as_deref_mut())
     }
 
     /// Transitions this source into partitioned distinct mode, draining all existing `Set<S>`
@@ -437,7 +437,8 @@ impl Source {
             unsafe { part_distinct::drain_run_sets(pd, table.run(), &mut target) }?;
         }
         part_distinct::clear_distinct_heap(&mut self.collected.heaps, pd);
-        self.collected.spilled_mut()?.part_distinct = Some(target);
+        self.collected.spilled_mut()?.part_distinct =
+            Some(Box::try_new_in(target, allocator.clone())?);
         Ok(())
     }
 
@@ -1623,6 +1624,9 @@ impl GroupDriver {
                 }?;
                 (err, false, true)
             };
+            if inputs.condition_sel(pd.condition_index, rows).is_empty() {
+                return Ok(sibling_err.map(|(err, _)| err));
+            }
             unsafe { inputs.load_input(spec, pd.input_index, input) }?;
             let sel = inputs.condition_sel(pd.condition_index, rows);
             let distinct_err = if !inputs.is_intact() {
@@ -1639,7 +1643,7 @@ impl GroupDriver {
             let Some(pd_source) = collected
                 .spilled
                 .as_deref_mut()
-                .and_then(|s| s.part_distinct.as_mut())
+                .and_then(|s| s.part_distinct.as_deref_mut())
             else {
                 return Err(KernelError::invalid("missing partitioned distinct source"));
             };
@@ -2371,8 +2375,7 @@ enum Done {
     MergedMany(AcVec<Merged>),
     /// The number of merged groups in one partition consumed directly (count-only, Top-N, outer agg).
     Consumed(usize),
-    MergedDistinctDirect,
-    MergedDistinctSpread(Option<Spread>),
+    MergedDistinct,
     MergedStates,
     FusedFinal,
 }
@@ -2384,6 +2387,7 @@ enum Step {
     MergeTables,
     MergeDistinctDirect,
     MergeDistinctToSpread,
+    CollectDistinctSpread,
     MergeMorsels,
     Spread,
     Merge,
@@ -2427,8 +2431,8 @@ struct Merge {
     spread: Partitioning,
     /// Distinct-pair partitioning when single-stage partitioned distinct activated on any driver.
     distinct_part: Option<Partitioning>,
-    /// Shared direct-merge lookup and per-worker counts for `Step::MergeDistinctDirect` (`bits == 0`).
-    distinct_direct: Option<Box<DirectDistinctMerge, QdbAllocator>>,
+    /// Shared distinct merge target (`Direct` when `bits == 0`, `Spread` when `bits > 0`).
+    distinct_target: Option<DistinctMergeTarget>,
     drivers: usize,
     consumer_kind: ConsumerKind,
     tables_merge: Option<TablesMerge>,
@@ -3117,7 +3121,7 @@ impl Merge {
                 round: StepRound::new(&allocator),
                 spread: Partitioning { bits: 0, ..partitioning },
                 distinct_part: None,
-                distinct_direct: None,
+                distinct_target: None,
                 drivers,
                 consumer_kind,
                 tables_merge: None,
@@ -3213,7 +3217,7 @@ impl Merge {
                 Partitioning { bits, ..partitioning }
             },
             distinct_part,
-            distinct_direct: None,
+            distinct_target: None,
             drivers,
             consumer_kind,
             tables_merge: None,
@@ -3246,7 +3250,7 @@ impl Merge {
             step,
             round,
             distinct_part,
-            distinct_direct,
+            distinct_target,
             drivers,
             consumer_kind,
             tables_merge,
@@ -3277,12 +3281,7 @@ impl Merge {
                 Done::Consumed(count) => {
                     result.group_count += count;
                 }
-                Done::MergedDistinctDirect => {}
-                Done::MergedDistinctSpread(Some(spread)) => {
-                    result.distinct_state_spreads.push(spread)?;
-                }
-                Done::MergedDistinctSpread(None) => {}
-                Done::MergedStates | Done::FusedFinal => {}
+                Done::MergedDistinct | Done::MergedStates | Done::FusedFinal => {}
             }
             Ok(())
         })?;
@@ -3315,8 +3314,10 @@ impl Merge {
                                 let direct = unsafe {
                                     DirectDistinctMerge::new(whole, pd, *drivers, &allocator)
                                 }?;
-                                *distinct_direct = Some(Box::try_new_in(direct, allocator)?);
-                                result.plan_distinct(pd, dist_part, None, round)?;
+                                *distinct_target = Some(DistinctMergeTarget::Direct(
+                                    Box::try_new_in(direct, allocator)?,
+                                ));
+                                result.plan_distinct(pd, dist_part, round)?;
                                 Step::MergeDistinctDirect
                             } else {
                                 Step::MergeStates
@@ -3330,8 +3331,8 @@ impl Merge {
                     }
                 }
                 Step::MergeDistinctDirect => {
-                    if let (Some(pd), Some(mut direct)) =
-                        (spec.part_distinct, distinct_direct.take())
+                    if let (Some(pd), Some(DistinctMergeTarget::Direct(mut direct))) =
+                        (spec.part_distinct, distinct_target.take())
                     {
                         // SAFETY: all distinct tasks finished; `result.whole` states are exclusively owned.
                         unsafe { direct.fold_into_whole(result.whole, pd) }?;
@@ -3340,7 +3341,31 @@ impl Merge {
                 }
                 Step::MergeDistinctToSpread => {
                     if let (Some(pd), Some(dist_part)) = (spec.part_distinct, *distinct_part) {
-                        result.plan_distinct(pd, dist_part, Some(result.partitioning), round)?;
+                        result.plan_distinct(pd, dist_part, round)?;
+                        if round.tasks() > 0 {
+                            let allocator = result.partitions.allocator().clone();
+                            let spread_merge = SpreadDistinctMerge::new(
+                                result.partitioning,
+                                *drivers,
+                                &allocator,
+                            )?;
+                            *distinct_target = Some(DistinctMergeTarget::Spread(Box::try_new_in(
+                                spread_merge,
+                                allocator,
+                            )?));
+                            Step::CollectDistinctSpread
+                        } else {
+                            Step::Spread
+                        }
+                    } else {
+                        Step::Spread
+                    }
+                }
+                Step::CollectDistinctSpread => {
+                    if let Some(DistinctMergeTarget::Spread(mut spread_merge)) =
+                        distinct_target.take()
+                    {
+                        spread_merge.drain_spreads(&mut result.distinct_state_spreads)?;
                     }
                     Step::Spread
                 }
@@ -3502,12 +3527,16 @@ impl Merge {
                 let dist_part = self
                     .distinct_part
                     .ok_or_else(|| KernelError::invalid("missing distinct partitioning"))?;
+                let target = self
+                    .distinct_target
+                    .as_ref()
+                    .ok_or_else(|| KernelError::invalid("missing distinct merge target"))?;
                 match part_distinct::step_distinct_task(
                     &mut active,
                     spec,
                     pd,
                     dist_part,
-                    self.distinct_direct.as_deref(),
+                    target,
                     &mut driver.distinct_scratch,
                     worker_id,
                     tier,
@@ -3516,12 +3545,7 @@ impl Merge {
                     DistinctStepOutcome::NotDone => {
                         Ok(StepOutcome::NotDone(Task::MergeDistinct(active)))
                     }
-                    DistinctStepOutcome::DoneDirect => {
-                        Ok(StepOutcome::Done(Done::MergedDistinctDirect))
-                    }
-                    DistinctStepOutcome::DoneSpread(spread) => {
-                        Ok(StepOutcome::Done(Done::MergedDistinctSpread(spread)))
-                    }
+                    DistinctStepOutcome::Done => Ok(StepOutcome::Done(Done::MergedDistinct)),
                 }
             }
             Task::Merge { mut tables, mut buffers, mut arg_buffers } => {
@@ -4496,7 +4520,6 @@ impl Grouped {
         &mut self,
         pd: PartDistinctSpec,
         distinct_part: Partitioning,
-        group_part: Option<Partitioning>,
         round: &mut StepRound<Task, Done>,
     ) -> KernelResult<()> {
         let allocator = self.partitions.allocator().clone();
@@ -4509,7 +4532,7 @@ impl Grouped {
             }
             if !buffers.is_empty() {
                 let active = Box::try_new_in(
-                    ActiveDistinctTask::new(buffers, group_part, &allocator),
+                    ActiveDistinctTask::new(buffers, &allocator),
                     allocator.clone(),
                 )?;
                 round.push(Task::MergeDistinct(active))?;
@@ -4644,32 +4667,34 @@ pub(super) fn monotonic_index_span(indices: &[u32]) -> Option<usize> {
     Some(est.min(usize::MAX as u128) as usize)
 }
 
-/// Finds the first failed cell in `errors` whose row is active in `sel`.
+/// Finds the earliest failed cell in `errors` whose row is active in `sel`.
 fn first_distinct_error(
     errors: &[CellError],
     sel: crate::kernel::expr::vector::Sel<'_>,
 ) -> Option<CellError> {
     match sel {
-        crate::kernel::expr::vector::Sel::All(_) => errors.first().copied(),
+        crate::kernel::expr::vector::Sel::All(_) => errors.iter().min_by_key(|e| e.row).copied(),
         crate::kernel::expr::vector::Sel::Rows(rows) => errors
             .iter()
-            .find(|err| rows.binary_search(&err.row).is_ok())
+            .filter(|err| rows.binary_search(&err.row).is_ok())
+            .min_by_key(|e| e.row)
             .copied(),
     }
 }
 
-/// Picks the earliest `CellError` between sibling aggregates and the partitioned distinct column.
+/// Picks the earliest `CellError` between sibling aggregates and the partitioned distinct column,
+/// breaking same-row ties by aggregate index just like [`Inputs::add`].
 fn earliest_cell_error(
-    sibling: Option<CellError>,
+    sibling: Option<(CellError, u32)>,
     distinct: Option<CellError>,
-    _distinct_agg_index: usize,
+    distinct_agg_index: usize,
 ) -> Option<CellError> {
-    match (sibling, distinct) {
-        (Some(a), Some(b)) => Some(if a.row <= b.row { a } else { b }),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    let distinct = distinct.map(|err| (err, distinct_agg_index as u32));
+    [sibling, distinct]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(err, idx)| (err.row, *idx))
+        .map(|(err, _)| err)
 }
 
 #[cold]

@@ -519,10 +519,12 @@ impl Inputs {
         heaps: &mut [Heap],
     ) -> KernelResult<Option<CellError>> {
         // SAFETY: forwarded to the caller.
-        unsafe { self.add_skipping(spec, input, target, heaps, None) }
+        Ok(unsafe { self.add_skipping(spec, input, target, heaps, None) }?.map(|(error, _)| error))
     }
 
-    /// Like [`Inputs::add`], skipping `skip_agg` (an aggregation handled by partitioned distinct).
+    /// Like [`Inputs::add`], skipping `skip_agg` (an aggregation handled by partitioned distinct),
+    /// and returning the winning `(CellError, agg_index)` so callers can tie-break same-row errors
+    /// identically to [`Inputs::add`].
     ///
     /// # Safety
     /// As for [`Inputs::add`].
@@ -533,7 +535,7 @@ impl Inputs {
         target: Target,
         heaps: &mut [Heap],
         skip_agg: Option<usize>,
-    ) -> KernelResult<Option<CellError>> {
+    ) -> KernelResult<Option<(CellError, u32)>> {
         let Self { values, kept, calls, route, .. } = self;
         // the condition whose rows have the route, none for all rows, and the aggregates it is for:
         // others have a condition that all rows meet
@@ -724,7 +726,7 @@ impl Inputs {
             }
             pos += 1;
         }
-        Ok(first.map(|(error, _)| error))
+        Ok(first)
     }
 
     /// Adds the rows `rows` of the batch, which has no failed cell, to the group at `group`.

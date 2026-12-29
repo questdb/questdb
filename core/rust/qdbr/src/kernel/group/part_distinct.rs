@@ -320,15 +320,19 @@ impl L1PairFilter {
         free_val: u64,
         allocator: &QdbAllocator,
     ) -> KernelResult<Box<Self, QdbAllocator>> {
-        let mut filter = Box::try_new_in(
-            Self {
-                keys: [0; L1_FILTER_SLOTS],
-                vals: [free_val; L1_FILTER_SLOTS],
-            },
-            allocator.clone(),
-        )?;
-        filter.reset(free_val);
-        Ok(filter)
+        let mut uninit = Box::<Self, _>::try_new_uninit_in(allocator.clone())?;
+        let ptr = uninit.as_mut_ptr();
+        // SAFETY: `ptr` points to valid, aligned storage for `Self`; initializing every element
+        // of `keys` and `vals` leaves `Self` completely initialized.
+        unsafe {
+            let keys = (&raw mut (*ptr).keys).cast::<u64>();
+            let vals = (&raw mut (*ptr).vals).cast::<u64>();
+            for i in 0..L1_FILTER_SLOTS {
+                keys.add(i).write(0);
+                vals.add(i).write(free_val);
+            }
+            Ok(uninit.assume_init())
+        }
     }
 
     pub fn reset(&mut self, free_val: u64) {
@@ -627,9 +631,9 @@ fn pack_u32_nonnull(
     if all_valid {
         let (dst8, _) = out_vals.as_chunks_mut::<8>();
         for (idx, chunk) in sixteens.iter().enumerate() {
-            let (lo, hi) = chunk.split_at(8);
-            dst8[idx * 2] = Simd::<u32, 8>::from_slice(lo).cast::<u64>().to_array();
-            dst8[idx * 2 + 1] = Simd::<u32, 8>::from_slice(hi).cast::<u64>().to_array();
+            let (halves, _) = chunk.as_chunks::<8>();
+            dst8[idx * 2] = Simd::from_array(halves[0]).cast::<u64>().to_array();
+            dst8[idx * 2 + 1] = Simd::from_array(halves[1]).cast::<u64>().to_array();
         }
         for (i, &v) in tail.iter().enumerate() {
             out_vals[tail_base + i] = v as u64;
@@ -667,12 +671,9 @@ fn encode_short_chunk(slice: &[i16], out_vals: &mut [u64; CHUNK]) {
         let v = Simd::from_array(*chunk).cast::<i32>();
         let zz = ((v << Simd::splat(1)) ^ (v >> Simd::splat(31))).cast::<u32>();
         let arr = zz.to_array();
-        dst8[idx * 2] = Simd::<u32, 8>::from_slice(&arr[..8])
-            .cast::<u64>()
-            .to_array();
-        dst8[idx * 2 + 1] = Simd::<u32, 8>::from_slice(&arr[8..])
-            .cast::<u64>()
-            .to_array();
+        let (halves, _) = arr.as_chunks::<8>();
+        dst8[idx * 2] = Simd::from_array(halves[0]).cast::<u64>().to_array();
+        dst8[idx * 2 + 1] = Simd::from_array(halves[1]).cast::<u64>().to_array();
     }
     let base = sixteens.len() * 16;
     for (i, &v) in tail.iter().enumerate() {
@@ -1655,6 +1656,9 @@ impl KeyCountMap {
         if self.buckets.len() < cap {
             self.buckets.clear();
             self.buckets.resize(cap, empty)?;
+        } else if self.buckets.len() > cap.saturating_mul(4) && self.buckets.len() > 4_096 {
+            self.buckets = AcVec::new_in(self.buckets.allocator().clone());
+            self.buckets.resize(cap, empty)?;
         } else {
             self.buckets.fill(empty);
         }
@@ -1819,17 +1823,25 @@ pub(super) struct PartDistinctScratch {
 }
 
 impl Renew for PartDistinctScratch {
-    fn renew(&mut self, _excess: &mut Excess) {
-        self.dedup = match &self.dedup {
-            DedupSet::Packed64(s) => DedupSet::Packed64(DedupSetPacked64::new(
-                s.free_entry >> 32,
-                s.buckets.allocator(),
-            )),
-            DedupSet::Pair64(s) => {
-                DedupSet::Pair64(DedupSet64::new(s.free_val, s.buckets.allocator()))
+    fn renew(&mut self, excess: &mut Excess) {
+        match &mut self.dedup {
+            DedupSet::Packed64(s) => {
+                s.len = 0;
+                if excess.takes(s.buckets.capacity() * size_of::<BucketPacked64>()) {
+                    s.buckets = AcVec::new_in(s.buckets.allocator().clone());
+                }
             }
-        };
-        self.key_counts = KeyCountMap::new(self.key_counts.buckets.allocator());
+            DedupSet::Pair64(s) => {
+                s.len = 0;
+                if excess.takes(s.buckets.capacity() * size_of::<Bucket64>()) {
+                    s.buckets = AcVec::new_in(s.buckets.allocator().clone());
+                }
+            }
+        }
+        self.key_counts.len = 0;
+        if excess.takes(self.key_counts.buckets.capacity() * size_of::<BucketKV64>()) {
+            self.key_counts.buckets = AcVec::new_in(self.key_counts.buckets.allocator().clone());
+        }
     }
 }
 
@@ -2057,6 +2069,48 @@ fn resplit_buffers_simd(
     Ok(())
 }
 
+/// Shared per-worker output spreads across the parallel `Step::MergeDistinctToSpread` round
+/// when `bits > 0`. Sharing at most `workers` spreads avoids 256x256 slab amplification and
+/// bounds the number of distinct-count buffers merged per group partition.
+pub(super) struct SpreadDistinctMerge {
+    group_part: Partitioning,
+    worker_spreads: AcVec<std::sync::Mutex<Option<Spread>>>,
+}
+
+impl SpreadDistinctMerge {
+    pub fn new(
+        group_part: Partitioning,
+        workers: usize,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
+        let worker_count = workers.max(1);
+        let mut worker_spreads = AcVec::with_capacity_in(worker_count, allocator.clone())?;
+        for _ in 0..worker_count {
+            worker_spreads.push(std::sync::Mutex::new(None))?;
+        }
+        Ok(Self { group_part, worker_spreads })
+    }
+
+    /// Moves every non-empty worker [`Spread`] into `into` after all parallel distinct tasks end.
+    pub fn drain_spreads(&mut self, into: &mut AcVec<Spread>) -> KernelResult<()> {
+        for slot in self.worker_spreads.iter_mut() {
+            let spread = slot
+                .get_mut()
+                .map_err(|_| KernelError::invalid("distinct worker spreads poisoned"))?;
+            if let Some(spread) = spread.take().filter(|s| s.rows() > 0) {
+                into.push(spread)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared output target for a parallel distinct-partition merge round (`bits == 0` vs `bits > 0`).
+pub(super) enum DistinctMergeTarget {
+    Direct(Box<DirectDistinctMerge, QdbAllocator>),
+    Spread(Box<SpreadDistinctMerge, QdbAllocator>),
+}
+
 /// Resumable state for one parallel distinct-partition merge task (`Direct` or `ToSpread`).
 pub(super) struct ActiveDistinctTask {
     buffers: AcVec<RowBuffer>,
@@ -2066,8 +2120,6 @@ pub(super) struct ActiveDistinctTask {
     initialized: bool,
     dedup: Option<DedupSet>,
     key_counts: Option<KeyCountMap>,
-    out_spread: Option<Spread>,
-    group_part: Option<Partitioning>,
 }
 
 // SAFETY: `ActiveDistinctTask` owns all its buffers and scratch exclusively; `runs` is cleared
@@ -2075,11 +2127,7 @@ pub(super) struct ActiveDistinctTask {
 unsafe impl Send for ActiveDistinctTask {}
 
 impl ActiveDistinctTask {
-    pub fn new(
-        buffers: AcVec<RowBuffer>,
-        group_part: Option<Partitioning>,
-        allocator: &QdbAllocator,
-    ) -> Self {
+    pub fn new(buffers: AcVec<RowBuffer>, allocator: &QdbAllocator) -> Self {
         Self {
             buffers,
             sub: None,
@@ -2088,8 +2136,6 @@ impl ActiveDistinctTask {
             initialized: false,
             dedup: None,
             key_counts: None,
-            out_spread: None,
-            group_part,
         }
     }
 }
@@ -2097,8 +2143,7 @@ impl ActiveDistinctTask {
 /// Outcome of one bounded cooperative step of [`step_distinct_task`].
 pub(super) enum DistinctStepOutcome {
     NotDone,
-    DoneDirect,
-    DoneSpread(Option<Spread>),
+    Done,
 }
 
 /// Advances one distinct-partition merge task by up to [`MERGE_DISTINCT_STEP_ROWS`] rows,
@@ -2109,12 +2154,16 @@ pub(super) fn step_distinct_task(
     spec: &GroupSpec,
     pd: PartDistinctSpec,
     distinct_part: Partitioning,
-    direct: Option<&DirectDistinctMerge>,
+    target: &DistinctMergeTarget,
     scratch: &mut Option<Box<PartDistinctScratch, QdbAllocator>>,
     worker_id: usize,
     tier: Tier,
     allocator: &QdbAllocator,
 ) -> KernelResult<DistinctStepOutcome> {
+    let direct = match target {
+        DistinctMergeTarget::Direct(d) => Some(d.as_ref()),
+        DistinctMergeTarget::Spread(_) => None,
+    };
     struct StepTask<'a> {
         task: &'a mut ActiveDistinctTask,
         pd: PartDistinctSpec,
@@ -2204,9 +2253,6 @@ pub(super) fn step_distinct_task(
                 } else {
                     dedup.reset(total_rows.min(65_536))?;
                 }
-                if let Some(group_part) = task.group_part {
-                    task.out_spread = Some(Spread::of_partitions(group_part, allocator)?);
-                }
                 task.dedup = Some(dedup);
                 task.key_counts = key_counts.take();
                 task.initialized = true;
@@ -2226,7 +2272,7 @@ pub(super) fn step_distinct_task(
                     if sub_rows == 0 {
                         continue;
                     }
-                    dedup.reset(sub_rows)?;
+                    dedup.reset(sub_rows.min(65_536))?;
                     if let Some(direct) = direct {
                         let slot = worker_id % direct.worker_counts.len();
                         let mut guard = direct.worker_counts[slot]
@@ -2333,19 +2379,20 @@ pub(super) fn step_distinct_task(
     if !is_done {
         return Ok(DistinctStepOutcome::NotDone);
     }
-    let outcome = if direct.is_some() {
-        DistinctStepOutcome::DoneDirect
-    } else {
-        let group_part = task
-            .group_part
-            .ok_or_else(|| KernelError::invalid("missing group partitioning"))?;
-        let mut out_spread = task.out_spread.take();
-        if let (Some(kc), Some(spread)) = (task.key_counts.as_ref(), out_spread.as_mut()) {
-            kc.flush_to_group_spread(spec, pd, group_part, spread)?;
+    if let DistinctMergeTarget::Spread(spread_merge) = target {
+        if let Some(kc) = task.key_counts.as_ref().filter(|kc| kc.len > 0) {
+            let slot = worker_id % spread_merge.worker_spreads.len();
+            let mut guard = spread_merge.worker_spreads[slot]
+                .lock()
+                .map_err(|_| KernelError::invalid("distinct worker spreads poisoned"))?;
+            let spread = match guard.as_mut() {
+                Some(s) => s,
+                None => guard.insert(Spread::of_partitions(spread_merge.group_part, allocator)?),
+            };
+            kc.flush_to_group_spread(spec, pd, spread_merge.group_part, spread)?;
         }
-        DistinctStepOutcome::DoneSpread(out_spread.filter(|s| s.rows() > 0))
-    };
-    let target = match scratch.as_mut() {
+    }
+    let target_scratch = match scratch.as_mut() {
         Some(s) => s,
         None => scratch.insert(Box::try_new_in(
             PartDistinctScratch::new(pd, allocator),
@@ -2353,12 +2400,12 @@ pub(super) fn step_distinct_task(
         )?),
     };
     if let Some(dedup) = task.dedup.take() {
-        target.dedup = dedup;
+        target_scratch.dedup = dedup;
     }
     if let Some(kc) = task.key_counts.take() {
-        target.key_counts = kc;
+        target_scratch.key_counts = kc;
     }
-    Ok(outcome)
+    Ok(DistinctStepOutcome::Done)
 }
 
 #[cfg(test)]
@@ -3000,5 +3047,286 @@ mod tests {
             }
             assert_eq!(tas.rss_mem_used(), 0, "leaked memory at limit {limit}");
         }
+    }
+
+    #[test]
+    fn part_distinct_spread_merge_tight_memory_and_mixed_driver_oom() {
+        use crate::kernel::agg::create::Function;
+        use crate::kernel::expr::input::{layout, ColumnDesc};
+        use crate::kernel::expr::types::SqlType;
+        use crate::kernel::group::{AggregateCall, GroupDriver, GroupInput, GroupSpec, Grouping};
+        use crate::kernel::tokens::Tokens;
+        use crate::kernel::BATCH_ROWS;
+        use std::sync::Arc;
+
+        // 4 drivers (3 cross 256 KiB, 1 stays below threshold) with 70K distinct INT keys so
+        // `bits > 0` (`Step::MergeDistinctToSpread`). Shared per-worker spreads must succeed
+        // comfortably under a 28 MiB limit (well below the old 256x256 slab amplification) and
+        // clean up with 0 leaked bytes across tight OOM limits.
+        let run_case = |limit: usize| -> (KernelResult<(usize, usize)>, usize) {
+            let tas = TestAllocatorState::new().with_memory_tracker();
+            tas.set_tracker_limit(limit);
+            let alloc = tas.allocator();
+            let outcome: KernelResult<(usize, usize)> = (|| {
+                let calls = [
+                    AggregateCall {
+                        function: Function::CountDistinct,
+                        args: &[(1, SqlType::LONG)],
+                        result: SqlType::LONG,
+                        params: &[],
+                        condition: None,
+                        position: 0,
+                    },
+                    AggregateCall {
+                        function: Function::CountStar,
+                        args: &[],
+                        result: SqlType::LONG,
+                        params: &[],
+                        condition: None,
+                        position: 0,
+                    },
+                ];
+                let spec = Arc::try_new_in(
+                    GroupSpec::new(&[(0, SqlType::INT)], &calls, &alloc)?,
+                    alloc.clone(),
+                )?;
+                let grouping = Grouping::new(Arc::clone(&spec), 4, 0, 0, &alloc)?;
+                let mut drivers: Vec<GroupDriver> = Vec::with_capacity(4);
+                for _ in 0..4 {
+                    drivers.push(GroupDriver::new(Arc::clone(&spec), &alloc)?);
+                }
+                let rows_per_driver = [55_000usize, 55_000, 55_000, 200];
+                let mut ks = vec![0i32; BATCH_ROWS];
+                let mut ds = vec![0i64; BATCH_ROWS];
+                for (d, &total) in rows_per_driver.iter().enumerate() {
+                    let mut pushed = 0usize;
+                    while pushed < total {
+                        let len = BATCH_ROWS.min(total - pushed);
+                        for i in 0..len {
+                            let x = (d * 60_000 + pushed + i) as i64;
+                            ks[i] = (x % 70_000) as i32;
+                            ds[i] = (x * 1_103_515_245 + 12_345) % 90_000;
+                        }
+                        let cols = [
+                            ColumnDesc {
+                                layout: layout::FIXED,
+                                ty: SqlType::INT.code(),
+                                data: ks.as_ptr() as u64,
+                                data_size: (len * 4) as u64,
+                                identity_step: 1,
+                                ..ColumnDesc::default()
+                            },
+                            ColumnDesc {
+                                layout: layout::FIXED,
+                                ty: SqlType::LONG.code(),
+                                data: ds.as_ptr() as u64,
+                                data_size: (len * 8) as u64,
+                                identity_step: 1,
+                                ..ColumnDesc::default()
+                            },
+                        ];
+                        let input = GroupInput {
+                            columns: &cols,
+                            rows: len,
+                            tokens: Tokens::From(0),
+                            lasting: &[],
+                        };
+                        unsafe { drivers[d].push(&grouping, &input) }?;
+                        pushed += len;
+                    }
+                    grouping.finish(&mut drivers[d])?;
+                }
+                loop {
+                    let tasks = grouping.next_round()?;
+                    if tasks == 0 {
+                        break;
+                    }
+                    for task in 0..tasks {
+                        grouping.merge_worker(&mut drivers[task % 4], task, task % 4)?;
+                    }
+                }
+                Ok((grouping.parts()?, grouping.count()?))
+            })();
+            let leaked = tas.rss_mem_used();
+            (outcome, leaked)
+        };
+
+        // Must succeed well under 28 MiB on `bits > 0` with 4 drivers and 70K groups.
+        let (ok_res, ok_leaked) = run_case(28 << 20);
+        let (parts, count) = ok_res.expect("bits > 0 shared worker_spreads must fit in 28 MiB");
+        assert!(parts > 1, "expected partitioned bits > 0 merge");
+        assert_eq!(count, 70_000);
+        assert_eq!(ok_leaked, 0);
+
+        // Tight limits across activation and spread merge must cleanly report OOM with 0 leaks.
+        for limit in [2 << 20, 4 << 20, 8 << 20, 12 << 20] {
+            let (res, leaked) = run_case(limit);
+            if let Err(err) = res {
+                assert!(
+                    err.is_out_of_memory(),
+                    "unexpected error at {limit}: {}",
+                    err.message()
+                );
+            }
+            assert_eq!(leaked, 0, "leaked memory at limit {limit}");
+        }
+    }
+
+    #[test]
+    fn part_distinct_same_row_cell_error_tie_breaks_by_agg_index() {
+        use crate::kernel::agg::create::Function;
+        use crate::kernel::expr::errors::CellError;
+        use crate::kernel::expr::input::{layout, ColumnDesc};
+        use crate::kernel::expr::types::SqlType;
+        use crate::kernel::group::{AggregateCall, GroupDriver, GroupInput, GroupSpec, Grouping};
+        use crate::kernel::progress::Progress;
+        use crate::kernel::tokens::Tokens;
+        use crate::kernel::BATCH_ROWS;
+        use std::sync::Arc;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        {
+            // Verify both aggregate orderings:
+            // (distinct_first = false): agg 0 = Sum(col 2), agg 1 = CountDistinct(col 1) -> col 2 wins.
+            // (distinct_first = true):  agg 0 = CountDistinct(col 1), agg 1 = Sum(col 2) -> col 1 wins.
+            for distinct_first in [false, true] {
+                let sum_call = AggregateCall {
+                    function: Function::Sum,
+                    args: &[(2, SqlType::LONG)],
+                    result: SqlType::LONG,
+                    params: &[],
+                    condition: None,
+                    position: 10,
+                };
+                let dist_call = AggregateCall {
+                    function: Function::CountDistinct,
+                    args: &[(1, SqlType::LONG)],
+                    result: SqlType::LONG,
+                    params: &[],
+                    condition: None,
+                    position: 20,
+                };
+                let calls = if distinct_first {
+                    [dist_call, sum_call]
+                } else {
+                    [sum_call, dist_call]
+                };
+                let spec = Arc::try_new_in(
+                    GroupSpec::new(&[(0, SqlType::INT)], &calls, &alloc).unwrap(),
+                    alloc.clone(),
+                )
+                .unwrap();
+                assert!(spec.part_distinct.is_some());
+                let grouping = Grouping::new(Arc::clone(&spec), 1, 0, 0, &alloc).unwrap();
+                let mut driver = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+
+                // Push > 40K unique pairs so this driver crosses SWITCH_HEAP_BYTES (256 KiB).
+                let mut ks = vec![0i32; BATCH_ROWS];
+                let mut ds = vec![0i64; BATCH_ROWS];
+                let mut vs = vec![0i64; BATCH_ROWS];
+                for start in (0..50_000usize).step_by(BATCH_ROWS) {
+                    let len = BATCH_ROWS.min(50_000 - start);
+                    for i in 0..len {
+                        let x = (start + i) as i64;
+                        ks[i] = (x % 32) as i32;
+                        ds[i] = x;
+                        vs[i] = 1;
+                    }
+                    let cols = [
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::INT.code(),
+                            data: ks.as_ptr() as u64,
+                            data_size: (len * 4) as u64,
+                            identity_step: 1,
+                            ..ColumnDesc::default()
+                        },
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::LONG.code(),
+                            data: ds.as_ptr() as u64,
+                            data_size: (len * 8) as u64,
+                            identity_step: 1,
+                            ..ColumnDesc::default()
+                        },
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::LONG.code(),
+                            data: vs.as_ptr() as u64,
+                            data_size: (len * 8) as u64,
+                            identity_step: 1,
+                            ..ColumnDesc::default()
+                        },
+                    ];
+                    let input = GroupInput {
+                        columns: &cols,
+                        rows: len,
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    };
+                    assert_eq!(
+                        unsafe { driver.push(&grouping, &input) }.unwrap(),
+                        Progress::NeedsInput
+                    );
+                }
+
+                // Now push one batch with out-of-order errors where row 5 fails in BOTH columns.
+                let err_dist_late = CellError { row: 11, position: 111, ..CellError::default() };
+                let err_dist_same = CellError { row: 5, position: 201, ..CellError::default() };
+                let err_sum_same = CellError { row: 5, position: 302, ..CellError::default() };
+                let dist_errs = [err_dist_late, err_dist_same];
+                let sum_errs = [err_sum_same];
+                let len = 16usize;
+                let cols = [
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::INT.code(),
+                        data: ks.as_ptr() as u64,
+                        data_size: (len * 4) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: ds.as_ptr() as u64,
+                        data_size: (len * 8) as u64,
+                        identity_step: 1,
+                        errors: dist_errs.as_ptr() as u64,
+                        error_count: dist_errs.len() as u64,
+                        ..ColumnDesc::default()
+                    },
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: vs.as_ptr() as u64,
+                        data_size: (len * 8) as u64,
+                        identity_step: 1,
+                        errors: sum_errs.as_ptr() as u64,
+                        error_count: sum_errs.len() as u64,
+                        ..ColumnDesc::default()
+                    },
+                ];
+                let input = GroupInput {
+                    columns: &cols,
+                    rows: len,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                assert_eq!(
+                    unsafe { driver.push(&grouping, &input) }.unwrap(),
+                    Progress::Failed
+                );
+                let failure = driver.failure().expect("expected CellError");
+                assert_eq!(failure.row, 5);
+                let expected_pos = if distinct_first { 201 } else { 302 };
+                assert_eq!(
+                    failure.position, expected_pos,
+                    "same-row tie-break mismatch for distinct_first={distinct_first}"
+                );
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }
