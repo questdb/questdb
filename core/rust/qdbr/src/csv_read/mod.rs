@@ -1104,6 +1104,28 @@ mod tests {
             assert_eq!(got, expected_last);
         }
 
+        // R2-H1 & R2-M1: Truncated 256 KiB sample boundaries on valid multi-line / CRLF quoted TSVs.
+        for truncated_sample in [
+            // Truncated mid-quoted-field after embedded `\n` on a later row (R2-H1).
+            b"1\t\"hello\nworld\"\n2\t\"line1\nstraddling_sample_boundary".as_slice(),
+            // Truncated right after closing `"` at exact sample end (R2-M1).
+            b"1\t\"hello\"\n2\t\"cut_after_quote\"".as_slice(),
+            // Truncated between `"\r` and `\n` at exact sample end (R2-M1).
+            b"1\t\"hello\"\r\n2\t\"cut_after_cr\"\r".as_slice(),
+        ] {
+            let s = crate::csv_read::sniffer::sniff_sample_with_eof(
+                truncated_sample,
+                SniffOptions { delimiter: Some(b'\t'), has_header: Some(false) },
+                false,
+            )
+            .unwrap();
+            assert!(
+                s.has_quotes,
+                "expected has_quotes=true for truncated quoted TSV {truncated_sample:?}"
+            );
+            assert_eq!(s.column_names.len(), 2);
+        }
+
         // L4: Sniffer rejects > 65,536 columns cleanly.
         let mut wide_commas = vec![b','; 70_000];
         wide_commas.push(b'\n');

@@ -557,7 +557,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                     continue;
                 }
                 if (after == (byte) '\n'
-                        || (after == (byte) '\r' && pos + 1 < end && Unsafe.getByte(bufAddr + pos + 1) == (byte) '\n')) {
+                        || (after == (byte) '\r' && (pos + 1 == end || Unsafe.getByte(bufAddr + pos + 1) == (byte) '\n'))) {
                     return true;
                 }
                 // Closing '"' followed by non-delimiter/non-EOL text (e.g. `"Breaking News" at 10`).

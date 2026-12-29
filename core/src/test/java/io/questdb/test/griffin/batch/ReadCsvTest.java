@@ -988,6 +988,40 @@ public class ReadCsvTest extends AbstractCairoTest {
                     "id\tlen\n1\t300015\n2\t5\n"
             );
 
+            // R2-H1: >275 KiB valid multi-line quoted TSV truncated mid-quoted-field (after embedded `\n`) at 256 KiB.
+            final StringBuilder mlTsv256k = new StringBuilder(290_000);
+            int mlRowCount = 0;
+            // Emit valid quoted rows (each ~2.6 KiB, ~100 rows) until just before the 256 KiB sample cut (262,144 B).
+            final String pad2k = "p".repeat(2500);
+            while (mlTsv256k.length() < 260_000) {
+                mlTsv256k.append(mlRowCount++).append("\t\"row_").append(mlRowCount)
+                        .append("\nembedded_line_").append(pad2k).append("\"\n");
+            }
+            // This row's embedded `\n` sits BEFORE byte 262,144 while its closing `"` sits AFTER byte 262,144.
+            mlTsv256k.append(mlRowCount++).append("\t\"straddle_before_256k\n")
+                    .append("s".repeat(16_000)).append("\"\n");
+            mlTsv256k.append(mlRowCount++).append("\t\"after_256k\nwith\ttab\"\n");
+            writeCsv("multiline_quoted_256k_boundary.tsv", mlTsv256k.toString());
+            final long expectedSum = (long) mlRowCount * (mlRowCount - 1) / 2;
+            assertAllModesExact(
+                    "SELECT count() c, sum(f0) s FROM read_csv('multiline_quoted_256k_boundary.tsv', '\\t', false)",
+                    "c\ts\n" + mlRowCount + "\t" + expectedSum + "\n"
+            );
+
+            // R2-M1: Quoted TSV whose first row's closing `"\r` sits at exact byte 262,143 (with `\n` at byte 262,144).
+            final StringBuilder crlfCutTsv = new StringBuilder(262_200);
+            crlfCutTsv.append("1\t\"");
+            final int payloadLen = 262_144 - 3 - 2; // bytes 0..2 = `1\t"`, byte 262142 = `"`, byte 262143 = `\r`, byte 262144 = `\n`
+            for (int i = 0; i < payloadLen; i++) {
+                crlfCutTsv.append('r');
+            }
+            crlfCutTsv.append("\"\r\n2\t\"short\trow\"\r\n");
+            writeCsv("huge_quoted_tsv_crlf_256k_cut.tsv", crlfCutTsv.toString());
+            assertAllModesExact(
+                    "SELECT id, length(txt) len FROM read_csv('huge_quoted_tsv_crlf_256k_cut.tsv', '\\t', false, 'id INT, txt VARCHAR') ORDER BY id",
+                    "id\tlen\n1\t" + payloadLen + "\n2\t9\n"
+            );
+
             final StringBuilder hugeTsv = new StringBuilder(310_000);
             hugeTsv.append("1\t5\"_pipe_");
             for (int i = 0; i < 300_000; i++) {

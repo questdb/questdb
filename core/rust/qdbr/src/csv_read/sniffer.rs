@@ -246,10 +246,18 @@ fn parse_sample_rows(
                     }
                     break;
                 }
+                if closed
+                    && !is_full_file
+                    && (pos == len || (pos + 1 == len && sample[pos] == b'\r'))
+                {
+                    // Sample boundary landed right after a closing `"` or between `"\r` and `\n`.
+                    return Ok(SampleParseResult { rows, saw_quoted_field, saw_unquoted_quote });
+                }
                 if !closed {
-                    // For TSV, if an unclosed leading `"` spans a newline (or reaches full-file EOF),
-                    // rewind and treat it as a literal unquoted field instead of swallowing the sample.
+                    // For TSV that has not yet seen valid RFC-4180 quotes, an unclosed leading `"`
+                    // spanning a newline (or reaching full-file EOF) is treated as literal text.
                     let tsv_literal = delimiter == b'\t'
+                        && !saw_quoted_field
                         && (is_full_file || sample[field_start..].contains(&b'\n'));
                     if !tsv_literal {
                         // Truncated quoted field at end of non-full sample window.
