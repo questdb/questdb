@@ -896,10 +896,11 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
 
     @Test
     public void testL3RegressionsTemporalNarrowingWidenedNullsAndNegZeroBloom() throws Exception {
-        // Direct contract checks for C1 (strictly lossless temporal widenings) and C2 (matching nullability).
-        Assert.assertTrue(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.DATE, ColumnType.TIMESTAMP_MICRO));
-        Assert.assertTrue(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.DATE, ColumnType.TIMESTAMP_NANO));
-        Assert.assertTrue(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO));
+        // Direct contract checks for C1/R1 (no temporal ALTER COLUMN conversions, including wrapping widenings)
+        // and C2 (matching nullability).
+        Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.DATE, ColumnType.TIMESTAMP_MICRO));
+        Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.DATE, ColumnType.TIMESTAMP_NANO));
+        Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO));
         Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.TIMESTAMP_NANO, ColumnType.TIMESTAMP_MICRO));
         Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.TIMESTAMP_NANO, ColumnType.DATE));
         Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.TIMESTAMP_MICRO, ColumnType.DATE));
@@ -966,8 +967,46 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
             assertBatchMatchesLegacyBothParallelism(narrowUsSql, stripRfHint(narrowUsSql), compiler, context);
             Assert.assertFalse(rows(narrowUsSql, QueryEngine.BATCH, compiler, context).contains("\n0\t"));
 
-            // C2: Widening SHORT/BYTE -> LONG/INT on a Parquet partition with all-null column-top rows
-            //     must preserve NULL in NULL-equal (INTERSECT / IS NOT DISTINCT FROM) joins.
+            // R1: Widening ALTER COLUMN (TIMESTAMP -> TIMESTAMP_NS) wraps values past 2262 via wrapping_mul
+            //     on decode ('2500-01-01'::TIMESTAMP -> -1_721_518_473_709_551_616), so RF stats pruning must
+            //     NEVER skip the RG/page using non-wrapping arithmetic.
+            engine.execute(
+                    """
+                            CREATE TABLE l3_wrap_fact (
+                                id LONG,
+                                t_us TIMESTAMP,
+                                pad VARCHAR,
+                                ts TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
+                    context
+            );
+            engine.execute(
+                    """
+                            INSERT INTO l3_wrap_fact
+                            SELECT
+                                x,
+                                ('2500-01-01'::TIMESTAMP + ((x - 1) / 2_000) * 1_000_000L),
+                                rpad('w_' || x, 64, '.'),
+                                timestamp_sequence('2024-07-05', 1_000_000L)
+                            FROM long_sequence(4_000)""",
+                    context
+            );
+            engine.execute(
+                    "INSERT INTO l3_wrap_fact (id, ts) VALUES (999_999, '2024-07-06T00:00:00.000000Z')",
+                    context
+            );
+            engine.execute("ALTER TABLE l3_wrap_fact CONVERT PARTITION TO PARQUET LIST '2024-07-05'", context);
+            engine.execute("ALTER TABLE l3_wrap_fact ALTER COLUMN t_us TYPE TIMESTAMP_NS", context);
+            engine.execute("CREATE TABLE l3_wrap_dim AS (SELECT t_us tns FROM l3_wrap_fact WHERE id = 1)", context);
+
+            final String wrapNsSql = "SELECT /*+ leading(f d) runtime_filter */ count() c, sum(f.id) s"
+                    + " FROM l3_wrap_fact f JOIN l3_wrap_dim d ON f.t_us = d.tns";
+            assertBatchMatchesLegacyBothParallelism(wrapNsSql, stripRfHint(wrapNsSql), compiler, context);
+            Assert.assertFalse(rows(wrapNsSql, QueryEngine.BATCH, compiler, context).contains("\n0\t"));
+
+            // C2/R3: Widening SHORT/BYTE -> LONG/INT on a Parquet partition where RG 0 has parquetColIdx >= 0,
+            //        parquetColType = SHORT/BYTE, and 100% def_level == 0 column-top NULLs (is_all_null == true)
+            //        must preserve NULL in NULL-equal (INTERSECT / IS NOT DISTINCT FROM) joins.
             engine.execute(
                     """
                             CREATE TABLE l3_wide_null (
@@ -983,25 +1022,19 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                             FROM long_sequence(2_000)""",
                     context
             );
+            engine.execute("ALTER TABLE l3_wide_null ADD COLUMN sh SHORT", context);
+            engine.execute("ALTER TABLE l3_wide_null ADD COLUMN by BYTE", context);
+            // Row 2,001 stays in native partition '2024-07-10', placing non-null sh/by in RG 1 while RG 0
+            // (rows 0..1,999) writes 2,000 def_level == 0 column-top NULLs into Parquet with SHORT/BYTE types.
             engine.execute(
-                    "INSERT INTO l3_wide_null VALUES (2_001, '2024-07-11T00:00:00.000000Z')",
+                    "INSERT INTO l3_wide_null VALUES (2_001, '2024-07-10T23:00:00.000000Z', 5::SHORT, 5::BYTE)",
+                    context
+            );
+            engine.execute(
+                    "INSERT INTO l3_wide_null VALUES (9_999, '2024-07-11T00:00:00.000000Z', 7::SHORT, 7::BYTE)",
                     context
             );
             engine.execute("ALTER TABLE l3_wide_null CONVERT PARTITION TO PARQUET LIST '2024-07-10'", context);
-            engine.execute("ALTER TABLE l3_wide_null ADD COLUMN sh SHORT", context);
-            engine.execute("ALTER TABLE l3_wide_null ADD COLUMN by BYTE", context);
-            engine.execute(
-                    """
-                            INSERT INTO l3_wide_null
-                            SELECT 3_000 + x, timestamp_sequence('2024-07-12', 1_000_000L), 5::SHORT, 5::BYTE
-                            FROM long_sequence(2_000)""",
-                    context
-            );
-            engine.execute(
-                    "INSERT INTO l3_wide_null VALUES (9_999, '2024-07-13T00:00:00.000000Z', 7::SHORT, 7::BYTE)",
-                    context
-            );
-            engine.execute("ALTER TABLE l3_wide_null CONVERT PARTITION TO PARQUET LIST '2024-07-12'", context);
             engine.execute("ALTER TABLE l3_wide_null ALTER COLUMN sh TYPE LONG", context);
             engine.execute("ALTER TABLE l3_wide_null ALTER COLUMN by TYPE INT", context);
 
@@ -1011,10 +1044,18 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
             final String wideShortIntersect = "SELECT /*+ runtime_filter */ sh FROM l3_wide_null"
                     + " INTERSECT SELECT sh FROM l3_wide_null_dim";
             assertBatchMatchesLegacy(wideShortIntersect, stripRfHint(wideShortIntersect), compiler, context);
+            Assert.assertTrue(
+                    "expected NULL row in widened SHORT -> LONG INTERSECT",
+                    rows(wideShortIntersect, QueryEngine.BATCH, compiler, context).contains("null")
+            );
 
             final String wideByteIntersect = "SELECT /*+ runtime_filter */ by FROM l3_wide_null"
                     + " INTERSECT SELECT by FROM l3_wide_null_dim";
             assertBatchMatchesLegacy(wideByteIntersect, stripRfHint(wideByteIntersect), compiler, context);
+            Assert.assertTrue(
+                    "expected NULL row in widened BYTE -> INT INTERSECT",
+                    rows(wideByteIntersect, QueryEngine.BATCH, compiler, context).contains("null")
+            );
 
             // C3: Float/Double Bloom filter containing ONLY -0.0 inside [-1.0, 1.0] RGs must NOT be skipped
             //     when build side contains +0.0!
@@ -1098,13 +1139,26 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
         final AtomicLong trackedFd = new AtomicLong(-1);
 
         final FilesFacade spyFf = new TestFilesFacadeImpl() {
-            @Override
-            public long openRO(LPSZ name) {
-                final long fd = super.openRO(name);
+            private long trackOpen(LPSZ name, long fd) {
                 if (fd >= 0 && Utf8s.endsWithAscii(name, bloomFileName)) {
                     trackedFd.set(fd);
                 }
                 return fd;
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                return trackOpen(name, super.openRO(name));
+            }
+
+            @Override
+            public long openRODirect(LPSZ name) {
+                return trackOpen(name, super.openRODirect(name));
+            }
+
+            @Override
+            public long openRONoCache(LPSZ path) {
+                return trackOpen(path, super.openRONoCache(path));
             }
 
             @Override
@@ -1114,7 +1168,10 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                     for (int i = 0, n = bloomRanges.size(); i < n; i += 2) {
                         final long bLo = bloomRanges.getQuick(i);
                         final long bHi = bloomRanges.getQuick(i + 1);
-                        if (offset < bHi && end > bLo) {
+                        // parquet2 writes each column's Bloom filter immediately at end_of_pages (bLo).
+                        // A preceding data-page read aligned up to 8 B / 4 KiB can touch [bLo, bLo + alignment),
+                        // whereas loadRgBloomBuffers() reads the full Bloom range [bLo, bHi) (>= 4 KiB).
+                        if (offset <= bLo && end >= bHi) {
                             bloomRangeReadHits.incrementAndGet();
                             break;
                         }
@@ -1236,13 +1293,17 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                                 dec.of(addr, fSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                                 Assert.assertTrue("exported file must contain Bloom filters", dec.hasBloomFilters());
                                 bCols.add(1);
-                                final long tailStart = Math.max(0L, fSize - 65_536L);
+                                final long tailStart = Math.max(0L, fSize - 65_536L) & -Files.DIRECT_IO_ALIGNMENT;
                                 for (int rg = 0, rgCount = dec.metadata().getRowGroupCount(); rg < rgCount; rg++) {
                                     final int planned = dec.planRgBloomRanges(rg, bCols, fSize, 0, outRanges);
                                     for (int r = 0; r < planned; r++) {
                                         final long rLo = outRanges.get(2L * r);
                                         final long rHi = outRanges.get(2L * r + 1);
                                         if (rHi <= tailStart) {
+                                            Assert.assertTrue(
+                                                    "expected Bloom range >= DIRECT_IO_ALIGNMENT",
+                                                    (rHi - rLo) >= Files.DIRECT_IO_ALIGNMENT
+                                            );
                                             bloomRanges.add(rLo);
                                             bloomRanges.add(rHi);
                                         }
@@ -1255,10 +1316,13 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                         }
                         Assert.assertTrue("expected non-empty Bloom byte ranges", bloomRanges.size() > 0);
 
-                        // H2: Static range filter (WHERE k_bloom > 10) must NOT submit any Bloom filter preads in io/direct_io!
+                        // H2/R2: Static range filter (WHERE k_bloom > 10) must NOT submit any Bloom filter preads
+                        //        in io/direct_io, while a positive control (WHERE k_bloom = 999_999L) MUST hit
+                        //        tracked Bloom ranges, proving spyFf intercepts openRONoCache/openRODirect & reads.
                         if (!"mmap".equals(readMode)) {
                             final String rangeSql = "SELECT count() c, sum(id) s FROM read_parquet('" + bloomFileName + "') WHERE k_bloom > 10";
                             final String expectedRange = sortedRows(rangeSql, QueryEngine.LEGACY, compiler, context);
+                            trackedFd.set(-1);
                             bloomRangeReadHits.set(0);
                             isTrackingBloomReads.set(true);
                             try {
@@ -1275,10 +1339,43 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                             } finally {
                                 isTrackingBloomReads.set(false);
                             }
+                            Assert.assertTrue(
+                                    "spyFf must capture Parquet fd in " + readMode + " (direct=" + isDirect + ")",
+                                    trackedFd.get() >= 0
+                            );
                             Assert.assertEquals(
-                                    "non-OP_EQ static range filter must not read Bloom filter ranges in " + readMode,
+                                    "non-OP_EQ static range filter must not read Bloom filter ranges in " + readMode + " (direct=" + isDirect + ")",
                                     0L,
                                     bloomRangeReadHits.get()
+                            );
+
+                            // Positive control: OP_EQ static filter inside [0, 1_000_000] triggers async Bloom preads.
+                            final String eqSql = "SELECT count() c, sum(id) s FROM read_parquet('" + bloomFileName + "') WHERE k_bloom = 999_999L";
+                            final String expectedEq = sortedRows(eqSql, QueryEngine.LEGACY, compiler, context);
+                            trackedFd.set(-1);
+                            bloomRangeReadHits.set(0);
+                            isTrackingBloomReads.set(true);
+                            try {
+                                final QueryEngine prev = context.getQueryEngine();
+                                context.setQueryEngine(QueryEngine.BATCH);
+                                try (
+                                        RecordCursorFactory factory = compiler.compile(eqSql, context).getRecordCursorFactory();
+                                        RecordCursor cursor = factory.getCursor(context)
+                                ) {
+                                    TestUtils.assertEquals(eqSql, expectedEq, sortedRows(cursor, factory));
+                                } finally {
+                                    context.setQueryEngine(prev);
+                                }
+                            } finally {
+                                isTrackingBloomReads.set(false);
+                            }
+                            Assert.assertTrue(
+                                    "spyFf must capture Parquet fd on positive control in " + readMode + " (direct=" + isDirect + ")",
+                                    trackedFd.get() >= 0
+                            );
+                            Assert.assertTrue(
+                                    "OP_EQ static filter must read Bloom filter ranges in " + readMode + " (direct=" + isDirect + ")",
+                                    bloomRangeReadHits.get() > 0
                             );
                         }
 

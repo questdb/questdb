@@ -203,15 +203,14 @@ public final class ParquetFilterState implements QuietCloseable {
             return true;
         }
         return switch (p) {
-            // Only strictly lossless widenings with matching SQL NULL semantics:
+            // Only strictly non-wrapping widenings with matching SQL NULL semantics:
             // - BYTE -> SHORT: both non-nullable (def_level=0 decodes to 0)
             // - INT -> LONG: both nullable via sentinel (def_level=0 decodes to SQL NULL)
-            // - DATE -> TIMESTAMP_MICRO | TIMESTAMP_NANO and TIMESTAMP_MICRO -> TIMESTAMP_NANO: lossless scaling
             // - SYMBOL/VARCHAR/STRING: UTF-8 text family with matching nullability
+            // Temporal ALTER COLUMN widenings (DATE/TIMESTAMP_MICRO -> TIMESTAMP_NANO) use wrapping_mul
+            // on decode (e.g. '2500-01-01'::TIMESTAMP), so they must not use non-wrapping Parquet stats.
             case ColumnType.BYTE -> t == ColumnType.SHORT;
             case ColumnType.INT -> t == ColumnType.LONG;
-            case ColumnType.DATE -> t == ColumnType.TIMESTAMP_MICRO || t == ColumnType.TIMESTAMP_NANO;
-            case ColumnType.TIMESTAMP_MICRO -> t == ColumnType.TIMESTAMP_NANO;
             case ColumnType.SYMBOL, ColumnType.VARCHAR, ColumnType.STRING ->
                     t == ColumnType.SYMBOL || t == ColumnType.VARCHAR || t == ColumnType.STRING;
             default -> false;
