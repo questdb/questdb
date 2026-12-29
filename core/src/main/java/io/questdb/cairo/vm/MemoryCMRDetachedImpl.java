@@ -46,6 +46,16 @@ public class MemoryCMRDetachedImpl extends MemoryCMRImpl {
         of(ff, name, 0, size, memoryTag, 0, madviseOpts, keepFdOpen);
     }
 
+    /**
+     * Closes the descriptor before the mapping. When the file is already deleted, releasing the last of the two frees
+     * its disk space, and {@link io.questdb.std.FdCache} would do that under its global lock.
+     */
+    @Override
+    public void close() {
+        closeFd();
+        super.close();
+    }
+
     @Override
     public void extend(long newSize) {
         throw new IllegalStateException("not supported");
@@ -102,9 +112,13 @@ public class MemoryCMRDetachedImpl extends MemoryCMRImpl {
     }
 
     private void closeFd() {
-        if (ff != null && ff.close(fd)) {
-            LOG.debug().$("closing [fd=").$(fd).I$();
+        if (fd != -1) {
+            // FdCache forgets the descriptor even when the OS fails to close it, so never close it twice.
+            final long fdToClose = fd;
             fd = -1;
+            if (ff.close(fdToClose)) {
+                LOG.debug().$("closed [fd=").$(fdToClose).I$();
+            }
         }
     }
 }

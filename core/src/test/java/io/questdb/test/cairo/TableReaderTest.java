@@ -2723,32 +2723,17 @@ public class TableReaderTest extends AbstractCairoTest {
             final int partitionCount = 2;
             final int readerCount = 8;
             final ObjList<TableReader> readers = new ObjList<>();
-            final CyclicBarrier startBarrier = new CyclicBarrier(readerCount);
-            final SOCountDownLatch stopLatch = new SOCountDownLatch(readerCount);
-            final ConcurrentLinkedQueue<Throwable> errors = new ConcurrentLinkedQueue<>();
             try {
                 for (int i = 0; i < readerCount; i++) {
                     readers.add(getReader("x"));
                 }
-                for (int i = 0; i < readerCount; i++) {
-                    final TableReader reader = readers.getQuick(i);
-                    final int partitionIndex = i % partitionCount;
-                    new Thread(() -> {
-                        try {
-                            startBarrier.await();
-                            reader.openPartition(partitionIndex);
-                        } catch (Throwable e) {
-                            errors.add(e);
-                        } finally {
-                            Path.clearThreadLocals();
-                            stopLatch.countDown();
-                        }
-                    }).start();
-                }
-                stopLatch.await();
-                if (!errors.isEmpty()) {
-                    throw new AssertionError("reader failed to open its partition", errors.peek());
-                }
+                TestUtils.runConcurrently(readerCount, i -> {
+                    try {
+                        readers.getQuick(i).openPartition(i % partitionCount);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
 
                 for (int i = partitionCount; i < readerCount; i++) {
                     final int partitionIndex = i % partitionCount;

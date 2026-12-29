@@ -310,8 +310,8 @@ public class TimestampFinderTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_O3_REWRITE_UNUSED_RATIO, "1.0");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x AS (SELECT timestamp_sequence(0, 1000) ts FROM long_sequence(8)) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO x VALUES (172800000000::timestamp)");
-            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < 86400000000::timestamp");
+            execute("INSERT INTO x VALUES (172_800_000_000::timestamp)");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < 86_400_000_000::timestamp");
             drainWalQueue();
             try (
                     TableReader reader = newOffPoolReader(configuration, "x");
