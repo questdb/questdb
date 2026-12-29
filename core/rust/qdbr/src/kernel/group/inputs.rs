@@ -466,6 +466,13 @@ impl Inputs {
         })
     }
 
+    /// Whether every `FILTER` condition of the current batch kept at least one row (trivially true
+    /// when there are no conditions). When a condition kept 0 rows, its filtered argument columns
+    /// were not validated or loaded by [`Inputs::read`] and must not be read by [`Self::load_all_inputs`].
+    pub fn has_all_conditions_active(&self) -> bool {
+        self.kept.iter().all(|kept| kept.count > 0)
+    }
+
     /// Ensures every deduplicated input column of `spec` is loaded for the current batch.
     ///
     /// # Safety

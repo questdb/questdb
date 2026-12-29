@@ -46,10 +46,13 @@ use crate::kernel::order_by::{self, OrderBy};
 use crate::kernel::progress::Progress;
 use crate::kernel::rounds::lock;
 use crate::kernel::row_store::RowBatch;
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::sort::driver::Limit;
-use crate::kernel::sort::keys::KeyDesc;
+use crate::kernel::sort::keys::{flags as key_flags, KeyDesc};
 use crate::kernel::tokens::Tokens;
 use crate::kernel::BATCH_ROWS;
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::i64x8;
 use std::sync::{Arc, Mutex};
 
 const EMPTY_COLUMN_DESC: ColumnDesc = ColumnDesc {
@@ -136,6 +139,7 @@ pub(super) struct ConsumeCursor {
     keys: Option<Box<ChunkReader, QdbAllocator>>,
     local_order: Option<Box<OrderBy, QdbAllocator>>,
     locators: Option<AcVec<u64>>,
+    direct_heap: Option<Box<DirectI64Heap, QdbAllocator>>,
 }
 
 // SAFETY: `ConsumeCursor` exclusively owns its staging buffers; raw pointers inside `ChunkReader`
@@ -151,6 +155,7 @@ impl ConsumeCursor {
             keys: None,
             local_order: None,
             locators: None,
+            direct_heap: None,
         }
     }
 }
@@ -571,11 +576,345 @@ enum TopNFinishStage {
     Done,
 }
 
+/// Direct SIMD Top-K scanner descriptor for single-key `ORDER BY COUNT(...) [ASC|DESC] LIMIT K`.
+#[derive(Copy, Clone, Debug)]
+struct DirectCountTopK {
+    state_offset: u64,
+    is_desc: bool,
+}
+
+/// Tag stored in [`DirectI64Heap`] entries that were already materialized and pushed in an earlier
+/// slice, so only winners from the current slice are materialized.
+const DIRECT_HEAP_PUSHED: u64 = u64::MAX;
+
+/// Persistent per-worker bounded `i64` heap that filters non-NULL count states across slices before
+/// materializing surviving rows into [`OrderBy`].
+///
+/// For `is_desc == true`, this is a min-heap whose root is the smallest of the top `K` counts seen
+/// so far; for `is_desc == false`, this is a max-heap whose root is the largest of the bottom `K`.
+struct DirectI64Heap {
+    entries: AcVec<(i64, u64)>,
+    limit: usize,
+    is_desc: bool,
+}
+
+impl DirectI64Heap {
+    fn new(limit: usize, is_desc: bool, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let mut entries = AcVec::with_capacity_in(limit, allocator.clone())?;
+        entries.clear();
+        Ok(Self { entries, limit, is_desc })
+    }
+
+    fn reset(&mut self, limit: usize, is_desc: bool) -> KernelResult<()> {
+        self.entries.clear();
+        self.limit = limit;
+        self.is_desc = is_desc;
+        if self.entries.capacity() < limit {
+            self.entries.reserve(limit)?;
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn renew(&mut self, excess: &mut Excess) {
+        self.entries.renew(excess);
+    }
+
+    #[inline(always)]
+    fn is_worse(is_desc: bool, a: i64, b: i64) -> bool {
+        if is_desc {
+            a < b
+        } else {
+            a > b
+        }
+    }
+
+    #[inline(always)]
+    fn sift_down_slice(entries: &mut [(i64, u64)], is_desc: bool, mut idx: usize) {
+        let len = entries.len();
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let best = if right < len && Self::is_worse(is_desc, entries[right].0, entries[left].0)
+            {
+                right
+            } else {
+                left
+            };
+            if Self::is_worse(is_desc, entries[best].0, entries[idx].0) {
+                entries.swap(idx, best);
+                idx = best;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn heapify(&mut self) {
+        let len = self.entries.len();
+        for i in (0..len / 2).rev() {
+            Self::sift_down_slice(&mut self.entries, self.is_desc, i);
+        }
+    }
+
+    /// Scans `run[from..from + groups]` at `state_offset` using SIMD `i64x8` comparisons against
+    /// the heap cutoff, then drains newly surviving group indices into `locators`.
+    ///
+    /// # Safety
+    /// Every group in `run[from..from + groups]` holds a valid `i64` at `state_offset`.
+    unsafe fn scan_and_collect(
+        &mut self,
+        tier: Tier,
+        run: GroupRun,
+        from: usize,
+        groups: usize,
+        state_offset: u64,
+        locators: &mut AcVec<u64>,
+    ) -> KernelResult<()> {
+        locators.clear();
+        if self.limit == 0 || groups == 0 {
+            return Ok(());
+        }
+        let mut i = 0usize;
+        if self.entries.len() < self.limit {
+            let need = (self.limit - self.entries.len()).min(groups);
+            self.entries.reserve(need)?;
+            while i < need {
+                let idx = from + i;
+                // SAFETY: `idx < run.rows` and `state_offset` holds an `i64` count state.
+                let val =
+                    unsafe { ((run.state(idx) + state_offset) as *const i64).read_unaligned() };
+                self.entries.push((val, idx as u64))?;
+                i += 1;
+            }
+            if self.entries.len() == self.limit {
+                self.heapify();
+            }
+        }
+        if i < groups && self.entries.len() == self.limit {
+            let start_addr = run.state(from + i) + state_offset;
+            let remaining = groups - i;
+            let first_group = (from + i) as u64;
+            dispatch(
+                tier,
+                ScanDirectI64TopK {
+                    start_addr,
+                    stride: run.state_stride as u64,
+                    first_group,
+                    remaining,
+                    is_desc: self.is_desc,
+                    entries: &mut self.entries,
+                },
+            );
+        }
+        for entry in self.entries.iter_mut() {
+            if entry.1 != DIRECT_HEAP_PUSHED {
+                locators.push(entry.1)?;
+                entry.1 = DIRECT_HEAP_PUSHED;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ScanDirectI64TopK<'a> {
+    start_addr: u64,
+    stride: u64,
+    first_group: u64,
+    remaining: usize,
+    is_desc: bool,
+    entries: &'a mut [(i64, u64)],
+}
+
+#[inline(always)]
+fn replace_root_desc(entries: &mut [(i64, u64)], val: i64, group: u64) -> i64 {
+    let len = entries.len();
+    // SAFETY: caller ensures `entries.len() == limit >= 1`.
+    unsafe {
+        *entries.get_unchecked_mut(0) = (val, group);
+        let mut idx = 0usize;
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut smallest = left;
+            if right < len && entries.get_unchecked(right).0 < entries.get_unchecked(left).0 {
+                smallest = right;
+            }
+            if entries.get_unchecked(smallest).0 < entries.get_unchecked(idx).0 {
+                entries.swap(idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+        entries.get_unchecked(0).0
+    }
+}
+
+#[inline(always)]
+fn replace_root_asc(entries: &mut [(i64, u64)], val: i64, group: u64) -> i64 {
+    let len = entries.len();
+    // SAFETY: caller ensures `entries.len() == limit >= 1`.
+    unsafe {
+        *entries.get_unchecked_mut(0) = (val, group);
+        let mut idx = 0usize;
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut largest = left;
+            if right < len && entries.get_unchecked(right).0 > entries.get_unchecked(left).0 {
+                largest = right;
+            }
+            if entries.get_unchecked(largest).0 > entries.get_unchecked(idx).0 {
+                entries.swap(idx, largest);
+                idx = largest;
+            } else {
+                break;
+            }
+        }
+        entries.get_unchecked(0).0
+    }
+}
+
+impl SimdTask for ScanDirectI64TopK<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        if self.entries.is_empty() || self.remaining == 0 {
+            return;
+        }
+        let Self {
+            start_addr,
+            stride,
+            first_group,
+            remaining,
+            is_desc,
+            entries,
+        } = self;
+        let mut cutoff = entries[0].0;
+        let mut cutoff_v = i64x8::splat(cutoff);
+        let mut offset = 0usize;
+        if stride == 8 {
+            while offset + 8 <= remaining {
+                let addr = start_addr + (offset as u64) * 8;
+                // SAFETY: `offset + 8 <= remaining` contiguous 8-byte `i64` states.
+                let vals = unsafe { (addr as *const i64x8).read_unaligned() };
+                let mut mask = if is_desc {
+                    vals.simd_gt(cutoff_v).to_bitmask()
+                } else {
+                    vals.simd_lt(cutoff_v).to_bitmask()
+                };
+                if mask != 0 {
+                    let arr = vals.to_array();
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let val = arr[lane];
+                        if is_desc {
+                            if val > cutoff {
+                                cutoff = replace_root_desc(
+                                    entries,
+                                    val,
+                                    first_group + (offset + lane) as u64,
+                                );
+                                cutoff_v = i64x8::splat(cutoff);
+                            }
+                        } else if val < cutoff {
+                            cutoff = replace_root_asc(
+                                entries,
+                                val,
+                                first_group + (offset + lane) as u64,
+                            );
+                            cutoff_v = i64x8::splat(cutoff);
+                        }
+                    }
+                }
+                offset += 8;
+            }
+        } else {
+            while offset + 8 <= remaining {
+                let base = start_addr + (offset as u64) * stride;
+                // SAFETY: `offset + 8 <= remaining` strided `i64` states.
+                let arr = unsafe {
+                    [
+                        (base as *const i64).read_unaligned(),
+                        ((base + stride) as *const i64).read_unaligned(),
+                        ((base + stride * 2) as *const i64).read_unaligned(),
+                        ((base + stride * 3) as *const i64).read_unaligned(),
+                        ((base + stride * 4) as *const i64).read_unaligned(),
+                        ((base + stride * 5) as *const i64).read_unaligned(),
+                        ((base + stride * 6) as *const i64).read_unaligned(),
+                        ((base + stride * 7) as *const i64).read_unaligned(),
+                    ]
+                };
+                let vals = i64x8::from_array(arr);
+                let mut mask = if is_desc {
+                    vals.simd_gt(cutoff_v).to_bitmask()
+                } else {
+                    vals.simd_lt(cutoff_v).to_bitmask()
+                };
+                if mask != 0 {
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let val = arr[lane];
+                        if is_desc {
+                            if val > cutoff {
+                                cutoff = replace_root_desc(
+                                    entries,
+                                    val,
+                                    first_group + (offset + lane) as u64,
+                                );
+                                cutoff_v = i64x8::splat(cutoff);
+                            }
+                        } else if val < cutoff {
+                            cutoff = replace_root_asc(
+                                entries,
+                                val,
+                                first_group + (offset + lane) as u64,
+                            );
+                            cutoff_v = i64x8::splat(cutoff);
+                        }
+                    }
+                }
+                offset += 8;
+            }
+        }
+        while offset < remaining {
+            let addr = start_addr + (offset as u64) * stride;
+            // SAFETY: `offset < remaining` points to a readable `i64` count state.
+            let val = unsafe { (addr as *const i64).read_unaligned() };
+            if is_desc {
+                if val > cutoff {
+                    cutoff = replace_root_desc(entries, val, first_group + offset as u64);
+                }
+            } else if val < cutoff {
+                cutoff = replace_root_asc(entries, val, first_group + offset as u64);
+            }
+            offset += 1;
+        }
+    }
+}
+
 struct TopNWorker {
     full: Option<Box<ChunkReader, QdbAllocator>>,
     keys: Option<Box<ChunkReader, QdbAllocator>>,
     local_order: Option<Box<OrderBy, QdbAllocator>>,
     locators: Option<AcVec<u64>>,
+    direct_heap: Option<Box<DirectI64Heap, QdbAllocator>>,
 }
 
 impl TopNWorker {
@@ -585,6 +924,7 @@ impl TopNWorker {
             keys: None,
             local_order: None,
             locators: None,
+            direct_heap: None,
         }
     }
 
@@ -603,6 +943,9 @@ impl TopNWorker {
         if let Some(locators) = self.locators.as_mut() {
             locators.clear();
         }
+        if let Some(heap) = self.direct_heap.as_mut() {
+            heap.clear();
+        }
     }
 
     fn drop_all(&mut self) {
@@ -610,6 +953,7 @@ impl TopNWorker {
         self.keys = None;
         self.local_order = None;
         self.locators = None;
+        self.direct_heap = None;
     }
 
     fn renew(&mut self, excess: &mut Excess) {
@@ -622,6 +966,12 @@ impl TopNWorker {
             locators.renew(excess);
             if excess.has_more() {
                 self.locators = None;
+            }
+        }
+        if let Some(heap) = self.direct_heap.as_mut() {
+            heap.renew(excess);
+            if excess.has_more() {
+                self.direct_heap = None;
             }
         }
         if let Some(full) = self.full.as_mut() {
@@ -641,6 +991,8 @@ impl TopNWorker {
 
 /// Fused per-partition `Merge -> OrderBy(Top-N) -> Destroy` consumer.
 pub(super) struct FusedTopN {
+    inner_spec: Arc<GroupSpec, QdbAllocator>,
+    tier: Tier,
     plan: ChunkPlan,
     key_plan: ChunkPlan,
     inner_cols: usize,
@@ -652,6 +1004,7 @@ pub(super) struct FusedTopN {
     has_costly_keys: bool,
     has_costly_any: bool,
     can_two_stage: bool,
+    direct_count: Option<DirectCountTopK>,
     order_by: OrderBy,
     chunk_rows: usize,
     key_dictionaries: AcVec<u64>,
@@ -718,6 +1071,32 @@ impl FusedTopN {
             && limit.rows <= TOPN_TWO_STAGE_MAX_LIMIT
             && !limit.is_presorted
             && tie_mask == 0
+    }
+
+    fn compute_direct_count(
+        inner_spec: &GroupSpec,
+        order_spec: &order_by::Spec,
+    ) -> Option<DirectCountTopK> {
+        if order_spec.keys.len() != 1
+            || order_spec.tie_mask != 0
+            || order_spec.limit.rows == 0
+            || order_spec.limit.rows > TOPN_TWO_STAGE_MAX_LIMIT
+            || !order_spec.limit.is_first
+            || order_spec.limit.is_presorted
+            || order_spec.skip_last != 0
+        {
+            return None;
+        }
+        let key = order_spec.keys[0];
+        if key.ty != SqlType::LONG.code() || (key.flags & key_flags::IS_RANKED) != 0 {
+            return None;
+        }
+        let col = usize::try_from(key.column).ok()?;
+        let state_offset = inner_spec.direct_i64_count_offset(col)?;
+        Some(DirectCountTopK {
+            state_offset,
+            is_desc: (key.flags & key_flags::DESC) != 0,
+        })
     }
 
     fn should_two_stage(&self, groups: usize) -> bool {
@@ -849,6 +1228,7 @@ impl FusedTopN {
             order_spec.limit,
             order_spec.tie_mask,
         );
+        let direct_count = Self::compute_direct_count(&inner_spec, order_spec);
         let mut sort_keys = AcVec::with_capacity_in(order_spec.keys.len(), allocator.clone())?;
         sort_keys.extend_from_slice(order_spec.keys)?;
         let adjusted_spec = order_by::Spec {
@@ -884,6 +1264,8 @@ impl FusedTopN {
         }
         Ok(Box::try_new_in(
             Self {
+                inner_spec,
+                tier: Tier::detect(),
                 plan,
                 key_plan,
                 inner_cols,
@@ -895,6 +1277,7 @@ impl FusedTopN {
                 has_costly_keys,
                 has_costly_any,
                 can_two_stage,
+                direct_count,
                 order_by,
                 chunk_rows,
                 key_dictionaries,
@@ -938,6 +1321,7 @@ impl FusedTopN {
             order_spec.limit,
             order_spec.tie_mask,
         );
+        self.direct_count = Self::compute_direct_count(&self.inner_spec, order_spec);
         let adjusted_spec = order_by::Spec {
             keys: order_spec.keys,
             dictionaries: order_spec.dictionaries,
@@ -1008,6 +1392,7 @@ impl FusedTopN {
         }
         if drop_local_order {
             cursor.local_order = None;
+            cursor.direct_heap = None;
         }
         if let Ok(mut worker) = self.workers[slot].lock() {
             if worker.full.is_none() {
@@ -1019,6 +1404,9 @@ impl FusedTopN {
             if !drop_local_order && worker.local_order.is_none() {
                 worker.local_order = cursor.local_order.take();
             }
+            if !drop_local_order && worker.direct_heap.is_none() {
+                worker.direct_heap = cursor.direct_heap.take();
+            }
             if worker.locators.is_none() {
                 worker.locators = cursor.locators.take();
             }
@@ -1027,6 +1415,7 @@ impl FusedTopN {
         cursor.keys = None;
         cursor.local_order = None;
         cursor.locators = None;
+        cursor.direct_heap = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1052,7 +1441,50 @@ impl FusedTopN {
         let is_fresh = cursor.slot.is_none();
         let slot = *cursor.slot.get_or_insert(worker_id % self.workers.len());
         if is_fresh {
-            if self.should_two_stage(groups) {
+            if let Some(direct) = self.direct_count {
+                {
+                    let mut worker = lock(&self.workers[slot])?;
+                    cursor.direct_heap = worker.direct_heap.take();
+                    cursor.locators = worker.locators.take();
+                    cursor.full = worker.full.take();
+                }
+                let limit = self.limit.rows as usize;
+                let heap = match cursor.direct_heap.as_deref_mut() {
+                    Some(heap) => {
+                        if heap.limit != limit || heap.is_desc != direct.is_desc {
+                            heap.reset(limit, direct.is_desc)?;
+                        }
+                        heap
+                    }
+                    None => cursor.direct_heap.insert(Box::try_new_in(
+                        DirectI64Heap::new(limit, direct.is_desc, allocator)?,
+                        allocator.clone(),
+                    )?),
+                };
+                let locators = cursor
+                    .locators
+                    .get_or_insert_with(|| AcVec::new_in(allocator.clone()));
+                // SAFETY: `direct.state_offset` points to a non-NULL `i64` count state in `run`.
+                unsafe {
+                    heap.scan_and_collect(
+                        self.tier,
+                        run,
+                        from,
+                        groups,
+                        direct.state_offset,
+                        locators,
+                    )?;
+                }
+                let kept = locators.len();
+                if kept == 0 {
+                    self.return_scratch(slot, cursor, false);
+                    return Ok(ConsumeStep::Done);
+                }
+                if let Some(full_reader) = cursor.full.as_mut() {
+                    full_reader.reset_chunk();
+                }
+                cursor.stage = ConsumeStage::TwoStagePayload { kept, offset: 0, in_chunk: false };
+            } else if self.should_two_stage(groups) {
                 {
                     let mut worker = lock(&self.workers[slot])?;
                     cursor.keys = worker.keys.take();

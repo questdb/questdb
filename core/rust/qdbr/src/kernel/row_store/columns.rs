@@ -1572,6 +1572,44 @@ pub(crate) unsafe fn scatter_arg_columns(
     Ok(())
 }
 
+/// Fused 4-way unrolled scatter for `KeyForm::Word32` + 0 arg columns (writes low 4 bytes of each
+/// key word into its row).
+///
+/// # Safety
+/// Every address in `rows` has at least 4 writable bytes and `words.len() >= rows.len()`.
+pub(crate) unsafe fn scatter_word32_0(tier: Tier, words: &[u64], rows: &[u64]) {
+    struct Task<'a> {
+        words: &'a [u64],
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let n = self.words.len().min(self.rows.len());
+            let (w_chunks, w_rem) = self.words[..n].as_chunks::<4>();
+            let (r_chunks, r_rem) = self.rows[..n].as_chunks::<4>();
+            for (&[w0, w1, w2, w3], &[r0, r1, r2, r3]) in w_chunks.iter().zip(r_chunks) {
+                // SAFETY: forwarded from caller.
+                unsafe {
+                    (r0 as *mut u32).write_unaligned(w0 as u32);
+                    (r1 as *mut u32).write_unaligned(w1 as u32);
+                    (r2 as *mut u32).write_unaligned(w2 as u32);
+                    (r3 as *mut u32).write_unaligned(w3 as u32);
+                }
+            }
+            for (&w, &r) in w_rem.iter().zip(r_rem) {
+                // SAFETY: forwarded from caller.
+                unsafe { (r as *mut u32).write_unaligned(w as u32) };
+            }
+        }
+    }
+
+    dispatch(tier, Task { words, rows });
+}
+
 /// Fused 4-way unrolled scatter for `KeyForm::Word64` + 0 arg columns (8-byte arg row).
 ///
 /// # Safety
@@ -1607,6 +1645,475 @@ pub(crate) unsafe fn scatter_word64_0(tier: Tier, words: &[u64], rows: &[u64]) {
     }
 
     dispatch(tier, Task { words, rows });
+}
+
+/// Packed fixed-width source column slice feeding an 8-byte payload word (`shift` in `0..64`).
+#[derive(Copy, Clone)]
+pub(crate) struct PackedArg {
+    pub ptr: *const u8,
+    pub width: u8,
+    pub shift: u8,
+}
+
+#[inline(always)]
+unsafe fn load_packed_arg<const W: usize>(ptr: *const u8, idx: usize) -> u64 {
+    // SAFETY: caller guarantees `idx < rows.len()` within `ptr` of element width `W`.
+    unsafe {
+        match W {
+            1 => *ptr.add(idx) as u64,
+            2 => (ptr as *const u16).add(idx).read_unaligned() as u64,
+            4 => (ptr as *const u32).add(idx).read_unaligned() as u64,
+            8 => (ptr as *const u64).add(idx).read_unaligned(),
+            _ => 0,
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn load_packed_any(arg: PackedArg, idx: usize) -> u64 {
+    // SAFETY: forwarded to caller.
+    let v = unsafe {
+        match arg.width {
+            1 => load_packed_arg::<1>(arg.ptr, idx),
+            2 => load_packed_arg::<2>(arg.ptr, idx),
+            4 => load_packed_arg::<4>(arg.ptr, idx),
+            8 => load_packed_arg::<8>(arg.ptr, idx),
+            _ => 0,
+        }
+    };
+    v << arg.shift
+}
+
+/// Fused single-pass scatter for `KeyForm::Word64` + 1..=4 dense fixed-width arg columns packed
+/// into bytes `8..16` (16-byte arg row, one `[u64; 2]` store per row).
+///
+/// # Safety
+/// Every address in `rows` has 16 writable bytes, `words.len() >= rows.len()`, `args` has
+/// `1..=4` entries, and each `args[k].ptr` has at least `rows.len() * args[k].width` readable
+/// bytes disjoint from `rows`.
+pub(crate) unsafe fn scatter_word64_packed8(
+    tier: Tier,
+    words: &[u64],
+    args: &[PackedArg],
+    rows: &[u64],
+) {
+    struct Task<'a> {
+        words: &'a [u64],
+        args: &'a [PackedArg],
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            #[inline(always)]
+            unsafe fn run1<const W0: usize>(words: &[u64], p0: *const u8, s0: u8, rows: &[u64]) {
+                let n = words.len().min(rows.len());
+                let mut i = 0;
+                while i + 4 <= n {
+                    // SAFETY: `i + 4 <= n`.
+                    unsafe {
+                        let v0 = load_packed_arg::<W0>(p0, i) << s0;
+                        let v1 = load_packed_arg::<W0>(p0, i + 1) << s0;
+                        let v2 = load_packed_arg::<W0>(p0, i + 2) << s0;
+                        let v3 = load_packed_arg::<W0>(p0, i + 3) << s0;
+                        (*rows.get_unchecked(i) as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(i), v0]);
+                        (*rows.get_unchecked(i + 1) as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(i + 1), v1]);
+                        (*rows.get_unchecked(i + 2) as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(i + 2), v2]);
+                        (*rows.get_unchecked(i + 3) as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(i + 3), v3]);
+                    }
+                    i += 4;
+                }
+                while i < n {
+                    // SAFETY: `i < n`.
+                    unsafe {
+                        let v = load_packed_arg::<W0>(p0, i) << s0;
+                        (*rows.get_unchecked(i) as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(i), v]);
+                    }
+                    i += 1;
+                }
+            }
+
+            #[inline(always)]
+            unsafe fn run2<const W0: usize, const W1: usize>(
+                words: &[u64],
+                p0: *const u8,
+                s0: u8,
+                p1: *const u8,
+                s1: u8,
+                rows: &[u64],
+            ) {
+                let n = words.len().min(rows.len());
+                let mut i = 0;
+                while i + 4 <= n {
+                    // SAFETY: `i + 4 <= n`.
+                    unsafe {
+                        let v0 = (load_packed_arg::<W0>(p0, i) << s0)
+                            | (load_packed_arg::<W1>(p1, i) << s1);
+                        let v1 = (load_packed_arg::<W0>(p0, i + 1) << s0)
+                            | (load_packed_arg::<W1>(p1, i + 1) << s1);
+                        let v2 = (load_packed_arg::<W0>(p0, i + 2) << s0)
+                            | (load_packed_arg::<W1>(p1, i + 2) << s1);
+                        let v3 = (load_packed_arg::<W0>(p0, i + 3) << s0)
+                            | (load_packed_arg::<W1>(p1, i + 3) << s1);
+                        (*rows.get_unchecked(i) as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(i), v0]);
+                        (*rows.get_unchecked(i + 1) as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(i + 1), v1]);
+                        (*rows.get_unchecked(i + 2) as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(i + 2), v2]);
+                        (*rows.get_unchecked(i + 3) as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(i + 3), v3]);
+                    }
+                    i += 4;
+                }
+                while i < n {
+                    // SAFETY: `i < n`.
+                    unsafe {
+                        let v = (load_packed_arg::<W0>(p0, i) << s0)
+                            | (load_packed_arg::<W1>(p1, i) << s1);
+                        (*rows.get_unchecked(i) as *mut [u64; 2])
+                            .write_unaligned([*words.get_unchecked(i), v]);
+                    }
+                    i += 1;
+                }
+            }
+
+            let Self { words, args, rows } = self;
+            // SAFETY: forwarded from caller.
+            unsafe {
+                match args {
+                    [a0] => match a0.width {
+                        1 => run1::<1>(words, a0.ptr, a0.shift, rows),
+                        2 => run1::<2>(words, a0.ptr, a0.shift, rows),
+                        4 => run1::<4>(words, a0.ptr, a0.shift, rows),
+                        _ => run1::<8>(words, a0.ptr, a0.shift, rows),
+                    },
+                    [a0, a1] => match (a0.width, a1.width) {
+                        (2, 1) => run2::<2, 1>(words, a0.ptr, a0.shift, a1.ptr, a1.shift, rows),
+                        (4, 4) => run2::<4, 4>(words, a0.ptr, a0.shift, a1.ptr, a1.shift, rows),
+                        (4, 2) => run2::<4, 2>(words, a0.ptr, a0.shift, a1.ptr, a1.shift, rows),
+                        (4, 1) => run2::<4, 1>(words, a0.ptr, a0.shift, a1.ptr, a1.shift, rows),
+                        (2, 2) => run2::<2, 2>(words, a0.ptr, a0.shift, a1.ptr, a1.shift, rows),
+                        (1, 1) => run2::<1, 1>(words, a0.ptr, a0.shift, a1.ptr, a1.shift, rows),
+                        _ => {
+                            let n = words.len().min(rows.len());
+                            for i in 0..n {
+                                let p = load_packed_any(*a0, i) | load_packed_any(*a1, i);
+                                (*rows.get_unchecked(i) as *mut [u64; 2])
+                                    .write_unaligned([*words.get_unchecked(i), p]);
+                            }
+                        }
+                    },
+                    _ => {
+                        let n = words.len().min(rows.len());
+                        for i in 0..n {
+                            let mut p = 0u64;
+                            for &a in args {
+                                p |= load_packed_any(a, i);
+                            }
+                            (*rows.get_unchecked(i) as *mut [u64; 2])
+                                .write_unaligned([*words.get_unchecked(i), p]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    dispatch(tier, Task { words, args, rows });
+}
+
+/// Fused single-pass scatter for `KeyForm::Hash` pair keys (`[hash: 8B, pair: 16B]`) with 0 arg
+/// columns, writing all 24 bytes in one store per row.
+///
+/// # Safety
+/// Every address in `rows` has at least 24 writable bytes and `hashes.len(), pairs.len() >= rows.len()`.
+pub(crate) unsafe fn scatter_pair_0(tier: Tier, hashes: &[u64], pairs: &[[u64; 2]], rows: &[u64]) {
+    struct Task<'a> {
+        hashes: &'a [u64],
+        pairs: &'a [[u64; 2]],
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let n = self.hashes.len().min(self.pairs.len()).min(self.rows.len());
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n`.
+                unsafe {
+                    let h0 = *self.hashes.get_unchecked(i);
+                    let h1 = *self.hashes.get_unchecked(i + 1);
+                    let h2 = *self.hashes.get_unchecked(i + 2);
+                    let h3 = *self.hashes.get_unchecked(i + 3);
+                    let p0 = *self.pairs.get_unchecked(i);
+                    let p1 = *self.pairs.get_unchecked(i + 1);
+                    let p2 = *self.pairs.get_unchecked(i + 2);
+                    let p3 = *self.pairs.get_unchecked(i + 3);
+                    (*self.rows.get_unchecked(i) as *mut [u64; 3])
+                        .write_unaligned([h0, p0[0], p0[1]]);
+                    (*self.rows.get_unchecked(i + 1) as *mut [u64; 3])
+                        .write_unaligned([h1, p1[0], p1[1]]);
+                    (*self.rows.get_unchecked(i + 2) as *mut [u64; 3])
+                        .write_unaligned([h2, p2[0], p2[1]]);
+                    (*self.rows.get_unchecked(i + 3) as *mut [u64; 3])
+                        .write_unaligned([h3, p3[0], p3[1]]);
+                }
+                i += 4;
+            }
+            while i < n {
+                // SAFETY: `i < n`.
+                unsafe {
+                    let h = *self.hashes.get_unchecked(i);
+                    let p = *self.pairs.get_unchecked(i);
+                    (*self.rows.get_unchecked(i) as *mut [u64; 3]).write_unaligned([h, p[0], p[1]]);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    dispatch(tier, Task { hashes, pairs, rows });
+}
+
+/// Fused single-pass scatter for `KeyForm::Hash` pair keys (`[hash: 8B, pair: 16B]`) + 1..=4 dense
+/// fixed-width arg columns packed into bytes `24..32` (32-byte arg row, one `[u64; 4]` store per
+/// row — exact ClickBench Q33 shape).
+///
+/// # Safety
+/// Every address in `rows` has 32 writable bytes, `hashes.len(), pairs.len() >= rows.len()`,
+/// `args` has `1..=4` entries, and each `args[k].ptr` has at least `rows.len() * args[k].width`
+/// readable bytes disjoint from `rows`.
+pub(crate) unsafe fn scatter_pair_packed8(
+    tier: Tier,
+    hashes: &[u64],
+    pairs: &[[u64; 2]],
+    args: &[PackedArg],
+    rows: &[u64],
+) {
+    struct Task<'a> {
+        hashes: &'a [u64],
+        pairs: &'a [[u64; 2]],
+        args: &'a [PackedArg],
+        rows: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            #[inline(always)]
+            unsafe fn run1<const W0: usize>(
+                hashes: &[u64],
+                pairs: &[[u64; 2]],
+                p0: *const u8,
+                s0: u8,
+                rows: &[u64],
+            ) {
+                let n = hashes.len().min(pairs.len()).min(rows.len());
+                let mut i = 0;
+                while i + 4 <= n {
+                    // SAFETY: `i + 4 <= n`.
+                    unsafe {
+                        let v0 = load_packed_arg::<W0>(p0, i) << s0;
+                        let v1 = load_packed_arg::<W0>(p0, i + 1) << s0;
+                        let v2 = load_packed_arg::<W0>(p0, i + 2) << s0;
+                        let v3 = load_packed_arg::<W0>(p0, i + 3) << s0;
+                        let k0 = *pairs.get_unchecked(i);
+                        let k1 = *pairs.get_unchecked(i + 1);
+                        let k2 = *pairs.get_unchecked(i + 2);
+                        let k3 = *pairs.get_unchecked(i + 3);
+                        (*rows.get_unchecked(i) as *mut [u64; 4]).write_unaligned([
+                            *hashes.get_unchecked(i),
+                            k0[0],
+                            k0[1],
+                            v0,
+                        ]);
+                        (*rows.get_unchecked(i + 1) as *mut [u64; 4]).write_unaligned([
+                            *hashes.get_unchecked(i + 1),
+                            k1[0],
+                            k1[1],
+                            v1,
+                        ]);
+                        (*rows.get_unchecked(i + 2) as *mut [u64; 4]).write_unaligned([
+                            *hashes.get_unchecked(i + 2),
+                            k2[0],
+                            k2[1],
+                            v2,
+                        ]);
+                        (*rows.get_unchecked(i + 3) as *mut [u64; 4]).write_unaligned([
+                            *hashes.get_unchecked(i + 3),
+                            k3[0],
+                            k3[1],
+                            v3,
+                        ]);
+                    }
+                    i += 4;
+                }
+                while i < n {
+                    // SAFETY: `i < n`.
+                    unsafe {
+                        let v = load_packed_arg::<W0>(p0, i) << s0;
+                        let k = *pairs.get_unchecked(i);
+                        (*rows.get_unchecked(i) as *mut [u64; 4]).write_unaligned([
+                            *hashes.get_unchecked(i),
+                            k[0],
+                            k[1],
+                            v,
+                        ]);
+                    }
+                    i += 1;
+                }
+            }
+
+            #[inline(always)]
+            unsafe fn run2<const W0: usize, const W1: usize>(
+                hashes: &[u64],
+                pairs: &[[u64; 2]],
+                p0: *const u8,
+                s0: u8,
+                p1: *const u8,
+                s1: u8,
+                rows: &[u64],
+            ) {
+                let n = hashes.len().min(pairs.len()).min(rows.len());
+                let mut i = 0;
+                while i + 4 <= n {
+                    // SAFETY: `i + 4 <= n`.
+                    unsafe {
+                        let v0 = (load_packed_arg::<W0>(p0, i) << s0)
+                            | (load_packed_arg::<W1>(p1, i) << s1);
+                        let v1 = (load_packed_arg::<W0>(p0, i + 1) << s0)
+                            | (load_packed_arg::<W1>(p1, i + 1) << s1);
+                        let v2 = (load_packed_arg::<W0>(p0, i + 2) << s0)
+                            | (load_packed_arg::<W1>(p1, i + 2) << s1);
+                        let v3 = (load_packed_arg::<W0>(p0, i + 3) << s0)
+                            | (load_packed_arg::<W1>(p1, i + 3) << s1);
+                        let k0 = *pairs.get_unchecked(i);
+                        let k1 = *pairs.get_unchecked(i + 1);
+                        let k2 = *pairs.get_unchecked(i + 2);
+                        let k3 = *pairs.get_unchecked(i + 3);
+                        (*rows.get_unchecked(i) as *mut [u64; 4]).write_unaligned([
+                            *hashes.get_unchecked(i),
+                            k0[0],
+                            k0[1],
+                            v0,
+                        ]);
+                        (*rows.get_unchecked(i + 1) as *mut [u64; 4]).write_unaligned([
+                            *hashes.get_unchecked(i + 1),
+                            k1[0],
+                            k1[1],
+                            v1,
+                        ]);
+                        (*rows.get_unchecked(i + 2) as *mut [u64; 4]).write_unaligned([
+                            *hashes.get_unchecked(i + 2),
+                            k2[0],
+                            k2[1],
+                            v2,
+                        ]);
+                        (*rows.get_unchecked(i + 3) as *mut [u64; 4]).write_unaligned([
+                            *hashes.get_unchecked(i + 3),
+                            k3[0],
+                            k3[1],
+                            v3,
+                        ]);
+                    }
+                    i += 4;
+                }
+                while i < n {
+                    // SAFETY: `i < n`.
+                    unsafe {
+                        let v = (load_packed_arg::<W0>(p0, i) << s0)
+                            | (load_packed_arg::<W1>(p1, i) << s1);
+                        let k = *pairs.get_unchecked(i);
+                        (*rows.get_unchecked(i) as *mut [u64; 4]).write_unaligned([
+                            *hashes.get_unchecked(i),
+                            k[0],
+                            k[1],
+                            v,
+                        ]);
+                    }
+                    i += 1;
+                }
+            }
+
+            let Self { hashes, pairs, args, rows } = self;
+            // SAFETY: forwarded from caller.
+            unsafe {
+                match args {
+                    [a0] => match a0.width {
+                        1 => run1::<1>(hashes, pairs, a0.ptr, a0.shift, rows),
+                        2 => run1::<2>(hashes, pairs, a0.ptr, a0.shift, rows),
+                        4 => run1::<4>(hashes, pairs, a0.ptr, a0.shift, rows),
+                        _ => run1::<8>(hashes, pairs, a0.ptr, a0.shift, rows),
+                    },
+                    [a0, a1] => match (a0.width, a1.width) {
+                        (2, 1) => {
+                            run2::<2, 1>(hashes, pairs, a0.ptr, a0.shift, a1.ptr, a1.shift, rows)
+                        }
+                        (4, 4) => {
+                            run2::<4, 4>(hashes, pairs, a0.ptr, a0.shift, a1.ptr, a1.shift, rows)
+                        }
+                        (4, 2) => {
+                            run2::<4, 2>(hashes, pairs, a0.ptr, a0.shift, a1.ptr, a1.shift, rows)
+                        }
+                        (4, 1) => {
+                            run2::<4, 1>(hashes, pairs, a0.ptr, a0.shift, a1.ptr, a1.shift, rows)
+                        }
+                        (2, 2) => {
+                            run2::<2, 2>(hashes, pairs, a0.ptr, a0.shift, a1.ptr, a1.shift, rows)
+                        }
+                        (1, 1) => {
+                            run2::<1, 1>(hashes, pairs, a0.ptr, a0.shift, a1.ptr, a1.shift, rows)
+                        }
+                        _ => {
+                            let n = hashes.len().min(pairs.len()).min(rows.len());
+                            for i in 0..n {
+                                let v = load_packed_any(*a0, i) | load_packed_any(*a1, i);
+                                let k = *pairs.get_unchecked(i);
+                                (*rows.get_unchecked(i) as *mut [u64; 4]).write_unaligned([
+                                    *hashes.get_unchecked(i),
+                                    k[0],
+                                    k[1],
+                                    v,
+                                ]);
+                            }
+                        }
+                    },
+                    _ => {
+                        let n = hashes.len().min(pairs.len()).min(rows.len());
+                        for i in 0..n {
+                            let mut v = 0u64;
+                            for &a in args {
+                                v |= load_packed_any(a, i);
+                            }
+                            let k = *pairs.get_unchecked(i);
+                            (*rows.get_unchecked(i) as *mut [u64; 4]).write_unaligned([
+                                *hashes.get_unchecked(i),
+                                k[0],
+                                k[1],
+                                v,
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    dispatch(tier, Task { hashes, pairs, args, rows });
 }
 
 /// Fused 4-way unrolled scatter for `KeyForm::Word64` + 1 dense 8-byte arg column (16-byte arg row).

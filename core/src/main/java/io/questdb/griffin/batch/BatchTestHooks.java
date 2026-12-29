@@ -77,6 +77,7 @@ public final class BatchTestHooks {
 
     private volatile @Nullable CompileObserver compileObserver;
     private volatile @Nullable IntConsumer gatherWaitObserver;
+    private volatile @Nullable LongConsumer groupBypassObserver;
     private volatile boolean isDictionaryFilterDeclined;
     private volatile boolean isGroupMergeFusionDeclined;
     private volatile boolean isGroupPushFusionDeclined;
@@ -745,6 +746,10 @@ public final class BatchTestHooks {
         return compileObserver;
     }
 
+    public @Nullable LongConsumer getGroupBypassObserver() {
+        return groupBypassObserver;
+    }
+
     public @Nullable MergeObserver getMergeObserver() {
         return mergeObserver;
     }
@@ -1006,6 +1011,11 @@ public final class BatchTestHooks {
         runtimeFilterSampleBatches = sampleBatches;
         runtimeFilterSampleRows = sampleRows;
         runtimeFilterAdaptiveBypassObserver = bypassObserver;
+    }
+
+    @TestOnly
+    public void setGroupBypassObserver(@Nullable LongConsumer observer) {
+        groupBypassObserver = observer;
     }
 
     /**

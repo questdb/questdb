@@ -264,13 +264,19 @@ impl Spread {
         if hashes.len() < targets.len() {
             return Err(KernelError::invalid("fewer hashes than rows to place"));
         }
+        if !targets.is_empty() && stride == 0 {
+            return Err(KernelError::invalid("row buffer stride must not be zero"));
+        }
         let mut placed = 0usize;
+        let shift = u64::BITS - partitioning.prior_bits - partitioning.bits;
+        let mask = partitioning.count() - 1;
         let result = (|| -> KernelResult<()> {
             let parts = self.parts_of(partitioning)?;
             for (target, &hash) in targets.iter_mut().zip(hashes) {
-                // SAFETY: a hash has one of the partitions.
-                let part = unsafe { parts.get_unchecked_mut(partitioning.of(hash)) };
-                *target = part.add(stride)? as u64;
+                let idx = hash.wrapping_shr(shift) as usize & mask;
+                // SAFETY: `idx < partitioning.count() == parts.len()`.
+                let part = unsafe { parts.get_unchecked_mut(idx) };
+                *target = part.add_nonzero(stride)? as u64;
                 placed += 1;
             }
             Ok(())

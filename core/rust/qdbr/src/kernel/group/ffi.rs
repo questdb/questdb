@@ -733,6 +733,16 @@ pub extern "C" fn qdb_group_count(grouping: *const Held<Grouping>) -> i64 {
     call(CONTEXT, run)
 }
 
+/// Total rows across finished drivers that bypassed local pre-aggregation in `Pass::Skip`.
+#[no_mangle]
+pub extern "C" fn qdb_group_bypassed_rows(grouping: *const Held<Grouping>) -> i64 {
+    // SAFETY: Java passes a live grouping.
+    read(CONTEXT, || {
+        let rows = unsafe { live(grouping, "grouping") }?.value.bypassed_rows();
+        Ok(i64::try_from(rows).unwrap_or(i64::MAX))
+    })
+}
+
 /// The number of parts of the result, once it is ready.
 #[no_mangle]
 pub extern "C" fn qdb_group_parts(grouping: *const Held<Grouping>) -> i64 {

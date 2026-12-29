@@ -86,7 +86,8 @@ mod writer;
 
 pub use batch::{ColumnBuffer, FilterMask, Mapping, RowBatch, RowBatchDesc};
 pub use block::{
-    address_rows, copy_row, copy_rows, fill_rows, Block, RowArray, RowBuffer, RowList, RowRun,
+    address_rows, copy_row, copy_rows, copy_stride_to_targets, fill_rows, Block, RowArray,
+    RowBuffer, RowList, RowRun,
 };
 pub use columns::{keep_error, scatter_columns, ColumnReader, Failed, FailedCells, NULL_FLAG};
 pub use fetch::{RowFetch, Texts};
@@ -97,8 +98,9 @@ pub use writer::{column_of, Kept, RowWriter};
 
 pub(crate) use batch::compose;
 pub(crate) use columns::{
-    gather_columns_stride, prepare_dense_ptr, scatter, scatter_arg_columns, scatter_word64_0,
-    scatter_word64_1x8, scatter_word64_2x8, with_value, MAX_STACK_COLUMNS,
+    gather_columns_stride, prepare_dense_ptr, scatter, scatter_arg_columns, scatter_pair_0,
+    scatter_pair_packed8, scatter_word32_0, scatter_word64_0, scatter_word64_1x8,
+    scatter_word64_2x8, scatter_word64_packed8, with_value, PackedArg, MAX_STACK_COLUMNS,
 };
 #[cfg(test)]
 pub(crate) use layout::inline_text_bytes;

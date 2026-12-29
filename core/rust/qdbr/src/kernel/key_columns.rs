@@ -1146,14 +1146,20 @@ impl Keys for KeyReader {
 /// The keys of rows of a table, whose texts last.
 pub struct StoredKeys {
     words: KeyWords,
-    /// The address of each row. This list is as long as the largest batch yet.
+    /// The address of each row when non-contiguous (`contig_stride == 0`).
     rows: AcVec<u64>,
+    /// Contiguous base address and byte stride when populated by [`StoredKeys::read`] or
+    /// [`StoredKeys::read_stride_pairs`] (avoids materializing `self.rows` on hot merge loops).
+    contig_start: u64,
+    contig_stride: usize,
 }
 
 impl Renew for StoredKeys {
     fn renew(&mut self, excess: &mut Excess) {
         self.words.renew(excess);
         self.rows.renew(excess);
+        self.contig_start = 0;
+        self.contig_stride = 0;
     }
 }
 
@@ -1162,6 +1168,8 @@ impl StoredKeys {
         Self {
             words: KeyWords::new(form, allocator),
             rows: AcVec::new_in(allocator.clone()),
+            contig_start: 0,
+            contig_stride: 0,
         }
     }
 
@@ -1170,8 +1178,144 @@ impl StoredKeys {
     /// # Safety
     /// The rows lie `stride` bytes apart and start with a key.
     pub unsafe fn read(&mut self, start: u64, stride: usize, rows: usize) -> KernelResult<()> {
-        // SAFETY: forwarded to the caller.
-        unsafe { self.read_rows((0..rows).map(|at| start + (at * stride) as u64)) }
+        self.contig_start = start;
+        self.contig_stride = stride;
+        let form = self.words.form;
+        let words = self.words.begin(rows)?;
+        // SAFETY: `start` holds `rows` readable rows `stride` bytes apart starting with their word.
+        unsafe {
+            match form {
+                KeyForm::Word32 => {
+                    let mut i = 0;
+                    let mut p = start;
+                    let s = stride as u64;
+                    while i + 4 <= rows {
+                        *words.get_unchecked_mut(i) =
+                            (p as *const i32).read_unaligned() as i64 as u64;
+                        *words.get_unchecked_mut(i + 1) =
+                            ((p + s) as *const i32).read_unaligned() as i64 as u64;
+                        *words.get_unchecked_mut(i + 2) =
+                            ((p + 2 * s) as *const i32).read_unaligned() as i64 as u64;
+                        *words.get_unchecked_mut(i + 3) =
+                            ((p + 3 * s) as *const i32).read_unaligned() as i64 as u64;
+                        p += 4 * s;
+                        i += 4;
+                    }
+                    while i < rows {
+                        *words.get_unchecked_mut(i) =
+                            (p as *const i32).read_unaligned() as i64 as u64;
+                        p += s;
+                        i += 1;
+                    }
+                }
+                KeyForm::Word64 | KeyForm::Hash if stride == size_of::<u64>() => {
+                    std::ptr::copy_nonoverlapping(start as *const u64, words.as_mut_ptr(), rows);
+                }
+                KeyForm::Word64 | KeyForm::Hash => {
+                    let mut i = 0;
+                    let mut p = start;
+                    let s = stride as u64;
+                    while i + 4 <= rows {
+                        *words.get_unchecked_mut(i) = (p as *const u64).read_unaligned();
+                        *words.get_unchecked_mut(i + 1) = ((p + s) as *const u64).read_unaligned();
+                        *words.get_unchecked_mut(i + 2) =
+                            ((p + 2 * s) as *const u64).read_unaligned();
+                        *words.get_unchecked_mut(i + 3) =
+                            ((p + 3 * s) as *const u64).read_unaligned();
+                        p += 4 * s;
+                        i += 4;
+                    }
+                    while i < rows {
+                        *words.get_unchecked_mut(i) = (p as *const u64).read_unaligned();
+                        p += s;
+                        i += 1;
+                    }
+                }
+            }
+        }
+        self.words.end();
+        Ok(())
+    }
+
+    /// Single-pass SIMD-dispatched read of both 8-byte hash words (`offset 0`) and 16-byte pair
+    /// keys (`offset 8`) from `rows` contiguous rows of `stride` bytes (`stride >= 24`),
+    /// eliminating the second pass of [`StoredKeys::read_pairs`].
+    ///
+    /// # Safety
+    /// `start` holds `rows` readable rows `stride` bytes apart starting with `[hash: u64, pair: [u64; 2]]`.
+    pub unsafe fn read_stride_pairs(
+        &mut self,
+        start: u64,
+        stride: usize,
+        rows: usize,
+        tier: Tier,
+    ) -> KernelResult<()> {
+        struct Task<'a> {
+            start: u64,
+            stride: usize,
+            words: &'a mut [u64],
+            pairs: &'a mut [[u64; 2]],
+        }
+
+        impl SimdTask for Task<'_> {
+            type Output = ();
+
+            #[inline(always)]
+            fn run<S: Simd>(self, _simd: S) {
+                let Self { start, stride, words, pairs } = self;
+                let n = words.len().min(pairs.len());
+                let s = stride as u64;
+                let mut i = 0;
+                let mut p = start;
+                while i + 4 <= n {
+                    // SAFETY: `i + 4 <= n`, each row has 24 readable bytes (`[hash, p0, p1]`).
+                    unsafe {
+                        let [h0, a0, b0] = (p as *const [u64; 3]).read_unaligned();
+                        let [h1, a1, b1] = ((p + s) as *const [u64; 3]).read_unaligned();
+                        let [h2, a2, b2] = ((p + 2 * s) as *const [u64; 3]).read_unaligned();
+                        let [h3, a3, b3] = ((p + 3 * s) as *const [u64; 3]).read_unaligned();
+                        *words.get_unchecked_mut(i) = h0;
+                        *words.get_unchecked_mut(i + 1) = h1;
+                        *words.get_unchecked_mut(i + 2) = h2;
+                        *words.get_unchecked_mut(i + 3) = h3;
+                        *pairs.get_unchecked_mut(i) = [a0, b0];
+                        *pairs.get_unchecked_mut(i + 1) = [a1, b1];
+                        *pairs.get_unchecked_mut(i + 2) = [a2, b2];
+                        *pairs.get_unchecked_mut(i + 3) = [a3, b3];
+                    }
+                    p += 4 * s;
+                    i += 4;
+                }
+                while i < n {
+                    // SAFETY: `i < n`.
+                    unsafe {
+                        let [h, a, b] = (p as *const [u64; 3]).read_unaligned();
+                        *words.get_unchecked_mut(i) = h;
+                        *pairs.get_unchecked_mut(i) = [a, b];
+                    }
+                    p += s;
+                    i += 1;
+                }
+            }
+        }
+
+        debug_assert_eq!(self.words.form, KeyForm::Hash);
+        debug_assert!(stride >= 24);
+        self.contig_start = start;
+        self.contig_stride = stride;
+        let _ = self.words.begin(rows)?;
+        let padded = rows.next_multiple_of(CHUNK);
+        let pairs = room_for(padded, &mut self.words.pairs)?;
+        // SAFETY: `self.words.words` has room for `rows` words (allocated by `begin`).
+        let words =
+            unsafe { slice::from_raw_parts_mut(self.words.words.as_mut_ptr() as *mut u64, rows) };
+        dispatch(
+            tier,
+            Task { start, stride, words, pairs: &mut pairs[..rows] },
+        );
+        self.words.has_pairs = true;
+        self.words.end();
+        Ok(())
     }
 
     /// Reads the keys of `rows`, at most [`BATCH_ROWS`].
@@ -1182,6 +1326,8 @@ impl StoredKeys {
         &mut self,
         rows: impl ExactSizeIterator<Item = u64> + Clone,
     ) -> KernelResult<()> {
+        self.contig_start = 0;
+        self.contig_stride = 0;
         let addresses = room_for(rows.len(), &mut self.rows)?;
         for (address, row) in addresses.iter_mut().zip(rows.clone()) {
             *address = row;
@@ -1199,6 +1345,8 @@ impl StoredKeys {
     /// # Safety
     /// Each row starts with a key.
     pub unsafe fn read_at(&mut self, rows: impl Iterator<Item = u64>) -> KernelResult<()> {
+        self.contig_start = 0;
+        self.contig_stride = 0;
         self.rows.clear();
         let hint = rows.size_hint().1.map_or(crate::kernel::BATCH_ROWS, |hi| {
             hi.min(crate::kernel::BATCH_ROWS)
@@ -1219,8 +1367,13 @@ impl StoredKeys {
         Ok(())
     }
 
+    #[inline(always)]
     fn row(&self, at: u32) -> u64 {
-        self.rows.get(at as usize).copied().unwrap_or(0)
+        if self.contig_stride != 0 {
+            self.contig_start + (at as usize * self.contig_stride) as u64
+        } else {
+            self.rows.get(at as usize).copied().unwrap_or(0)
+        }
     }
 }
 
@@ -1241,10 +1394,23 @@ impl DerefMut for StoredKeys {
 impl Keys for StoredKeys {
     fn read_pairs(&mut self, _layout: &RowLayout, _tier: Tier) -> KernelResult<()> {
         let words = &mut self.words;
+        if words.has_pairs {
+            return Ok(());
+        }
         let pairs = room_for(words.rows.next_multiple_of(CHUNK), &mut words.pairs)?;
-        for (pair, &row) in pairs.iter_mut().zip(self.rows.iter().take(words.rows)) {
-            // SAFETY: the rows start with a key, see `read`.
-            *pair = unsafe { read_pair(row) };
+        if self.contig_stride != 0 {
+            let stride = self.contig_stride as u64;
+            let mut addr = self.contig_start;
+            for pair in pairs.iter_mut().take(words.rows) {
+                // SAFETY: the rows start with a key, see `read`.
+                *pair = unsafe { read_pair(addr) };
+                addr += stride;
+            }
+        } else {
+            for (pair, &row) in pairs.iter_mut().zip(self.rows.iter().take(words.rows)) {
+                // SAFETY: the rows start with a key, see `read`.
+                *pair = unsafe { read_pair(row) };
+            }
         }
         words.has_pairs = true;
         Ok(())
@@ -1291,8 +1457,7 @@ impl Keys for StoredKeys {
         }
         for field in layout.fields() {
             let offset = field.offset;
-            // SAFETY: the batch has the rows `at` (caller), which are those of `self.rows`.
-            let own = |&at: &u32| unsafe { value_of(&self.rows, at) } as usize + offset;
+            let own = |&at: &u32| self.row(at) as usize + offset;
             macro_rules! compare {
                 ($type:ty) => {{
                     let values = at

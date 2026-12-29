@@ -684,7 +684,16 @@ impl Groups {
             let added = (|| -> KernelResult<()> {
                 // SAFETY: the rows start with a key, whose texts last (caller).
                 unsafe {
-                    work.keys.read(run.key(from), run.key_stride, rows)?;
+                    if self.map.is_pair_index() && run.key_stride >= 24 {
+                        work.keys.read_stride_pairs(
+                            run.key(from),
+                            run.key_stride,
+                            rows,
+                            self.tier,
+                        )?;
+                    } else {
+                        work.keys.read(run.key(from), run.key_stride, rows)?;
+                    }
                     self.map.number(&mut work.keys, numbers)?;
                 }
                 if keeps_texts {
@@ -748,7 +757,16 @@ impl Groups {
                 let added = (|| -> KernelResult<()> {
                     // SAFETY: the rows start with a key, whose texts last (caller).
                     unsafe {
-                        work.keys.read(run.key(st.from), run.key_stride, rows)?;
+                        if self.map.is_pair_index() && run.key_stride >= 24 {
+                            work.keys.read_stride_pairs(
+                                run.key(st.from),
+                                run.key_stride,
+                                rows,
+                                self.tier,
+                            )?;
+                        } else {
+                            work.keys.read(run.key(st.from), run.key_stride, rows)?;
+                        }
                         self.map.number(&mut work.keys, numbers)?;
                     }
                     if keeps_texts {
@@ -867,16 +885,26 @@ impl Groups {
             return Ok(());
         }
         let numbers = room_for(rows, &mut work.numbers)?;
+        let prev_len = self.states.len();
         let added = (|| -> KernelResult<()> {
             // SAFETY: forwarded to the caller.
             unsafe {
-                work.keys.read(start, arg_row.row_size, rows)?;
+                if self.map.is_pair_index() && arg_row.row_size >= 24 {
+                    work.keys
+                        .read_stride_pairs(start, arg_row.row_size, rows, self.tier)?;
+                } else {
+                    work.keys.read(start, arg_row.row_size, rows)?;
+                }
                 self.map.number(&mut work.keys, numbers)?;
             }
             if keeps_texts {
                 self.map.keep_added()?;
             }
-            add_empty(&mut self.states, spec, self.map.added().len())
+            if spec.is_sole_count_star && self.map.added().len() == rows {
+                self.states.extend(rows)
+            } else {
+                add_empty(&mut self.states, spec, self.map.added().len())
+            }
         })();
         if let Err(error) = added {
             // Keep `map.len() == states.len()` on OOM so later drops/inspections never diverge.
@@ -888,6 +916,30 @@ impl Groups {
             return Err(error);
         }
         let all_new = self.map.added().len() == rows;
+        if spec.is_sole_count_star {
+            debug_assert_eq!(self.states.stride(), size_of::<i64>());
+            let base = self.states.row(0) as *mut i64;
+            if all_new {
+                // SAFETY: `self.states.extend(rows)` just appended `rows` contiguous `i64` counts
+                // at `prev_len..prev_len + rows`, each with count 1.
+                unsafe {
+                    fill_i64_ones(
+                        self.tier,
+                        std::slice::from_raw_parts_mut(base.add(prev_len), rows),
+                    );
+                }
+            } else {
+                // SAFETY: every number in `numbers` is `< self.states.len()` and `stride == 8`.
+                unsafe {
+                    inc_count_star_by_numbers(
+                        self.tier,
+                        std::slice::from_raw_parts_mut(base, self.states.len()),
+                        numbers,
+                    );
+                }
+            }
+            return Ok(());
+        }
         let addresses = room_for(rows, &mut work.addresses)?;
         self.states.address_all(self.tier, numbers, addresses);
 
@@ -1201,7 +1253,12 @@ impl Groups {
                             let numbers = room_for(take, &mut work.numbers)?;
                             // SAFETY: forwarded to the caller.
                             unsafe {
-                                work.keys.read(start, stride, take)?;
+                                if self.map.is_pair_index() && stride >= 24 {
+                                    work.keys
+                                        .read_stride_pairs(start, stride, take, self.tier)?;
+                                } else {
+                                    work.keys.read(start, stride, take)?;
+                                }
                                 self.map.number(&mut work.keys, numbers)?;
                             }
                             if let Some(&first) = numbers.first() {
@@ -1338,6 +1395,63 @@ pub(crate) fn add_empty(states: &mut RowArray, spec: &GroupSpec, count: usize) -
         }
     }
     Ok(())
+}
+
+/// Writes `1i64` to every element of `counts` via the active SIMD tier (for all-new sole
+/// `COUNT(*)` argument chunks).
+fn fill_i64_ones(tier: Tier, counts: &mut [i64]) {
+    struct Task<'a>(&'a mut [i64]);
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            self.0.fill(1);
+        }
+    }
+
+    dispatch(tier, Task(counts));
+}
+
+/// Increments `counts[num] += 1` for every `num` in `numbers` via the active SIMD tier (sole
+/// `COUNT(*)` direct update, skipping `address_all` and virtual `aggregate.update`).
+///
+/// # Safety
+/// Every element of `numbers` is `< counts.len()`.
+unsafe fn inc_count_star_by_numbers(tier: Tier, counts: &mut [i64], numbers: &[u32]) {
+    struct Task<'a> {
+        counts: &'a mut [i64],
+        numbers: &'a [u32],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            let Self { counts, numbers } = self;
+            let ptr = counts.as_mut_ptr();
+            let (chunks, rem) = numbers.as_chunks::<4>();
+            for &[n0, n1, n2, n3] in chunks {
+                // SAFETY: caller guarantees every `n < counts.len()`.
+                unsafe {
+                    *ptr.add(n0 as usize) += 1;
+                    *ptr.add(n1 as usize) += 1;
+                    *ptr.add(n2 as usize) += 1;
+                    *ptr.add(n3 as usize) += 1;
+                }
+            }
+            for &n in rem {
+                // SAFETY: caller guarantees `n < counts.len()`.
+                unsafe {
+                    *ptr.add(n as usize) += 1;
+                }
+            }
+        }
+    }
+
+    dispatch(tier, Task { counts, numbers });
 }
 
 /// Writes the addresses of rows that lie `stride` bytes apart, from `start` on.

@@ -3507,3 +3507,775 @@ fn arg_row_direct_plus_skip_and_three_source_resplit() {
 
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// Proves adaptive pre-aggregation bypass:
+/// 1) Low-cardinality keys stay in the local hash table (`bypassed_rows == 0`).
+/// 2) High-cardinality keys (>= 80% new, including 15% hot repeats) trigger `Pass::Skip`
+///    and stay in bypass across multiple `skipped_rows` windows without rebuilding local tables.
+/// 3) Distribution shift from unique prefix to repeating suffix recaptures via re-armed `Sample`.
+#[test]
+fn adaptive_bypass_low_vs_high_card_and_distribution_shift() {
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    {
+        let key_cols = [(0u32, SqlType::LONG)];
+        let val_arg = [(1u32, SqlType::LONG)];
+        let calls = [
+            call(Function::CountStar, &[], SqlType::LONG, None, 0),
+            call(Function::Sum, &val_arg, SqlType::LONG, None, 1),
+        ];
+        let spec = shared_spec(GroupSpec::new(&key_cols, &calls, alloc).unwrap(), alloc);
+
+        // 1. Low-cardinality (128 distinct keys across 16,384 rows, 2 drivers): zero bypass.
+        {
+            let rows = 16_384usize;
+            let keys: Vec<i64> = (0..rows).map(|r| (r % 128) as i64 * 17).collect();
+            let vals: Vec<i64> = (0..rows).map(|r| (r % 11) as i64 - 3).collect();
+            let mut oracle: HashMap<i64, (i64, i64)> = HashMap::new();
+            for i in 0..rows {
+                let e = oracle.entry(keys[i]).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += vals[i];
+            }
+            let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, alloc).unwrap();
+            grouping.limits = Limits {
+                run_groups: 64,
+                watched_groups: 256,
+                max_groups: 256,
+                watched_rows: 256,
+                skipped_rows: 2_048,
+                compacted_rows: 1 << 20,
+            };
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), alloc).unwrap();
+            let mut d1 = GroupDriver::new(Arc::clone(&spec), alloc).unwrap();
+            for (d, driver) in [&mut d0, &mut d1].into_iter().enumerate() {
+                let lo = d * (rows / 2);
+                let hi = (d + 1) * (rows / 2);
+                for start in (lo..hi).step_by(512) {
+                    let len = 512.min(hi - start);
+                    let cols = [
+                        fixed_col(&keys[start..start + len], SqlType::LONG),
+                        fixed_col(&vals[start..start + len], SqlType::LONG),
+                    ];
+                    unsafe {
+                        driver.push(
+                            &grouping,
+                            &GroupInput {
+                                columns: &cols,
+                                rows: len,
+                                tokens: Tokens::From(start as u64),
+                                lasting: &[],
+                            },
+                        )
+                    }
+                    .unwrap();
+                }
+                assert!(!driver.is_skipping(), "low-card driver must not enter skip");
+                assert_eq!(
+                    driver.bypassed_rows(),
+                    0,
+                    "low-card driver must bypass 0 rows"
+                );
+            }
+            let out = finish_and_read_all(&grouping, &spec, &mut [d0, d1], alloc);
+            assert_eq!(grouping.bypassed_rows(), 0);
+            assert_eq!(out.len(), oracle.len());
+            for row in out {
+                let k = i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let c = i64::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+                let s = i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+                assert_eq!(oracle[&k], (c, s));
+            }
+        }
+
+        // 2. 85% unique + 15% hot keys (above 80% threshold, below old 90% threshold) across
+        //    multiple `skipped_rows` windows: triggers bypass and stays in `Pass::Skip`.
+        {
+            let rows = 24_576usize;
+            let mut keys = Vec::with_capacity(rows);
+            let mut vals = Vec::with_capacity(rows);
+            let mut next_u = 10_000i64;
+            for r in 0..rows {
+                let k = if r % 20 < 3 {
+                    // 15% hot keys (0..16)
+                    (r % 16) as i64
+                } else {
+                    next_u += 1;
+                    next_u
+                };
+                keys.push(k);
+                vals.push((r % 7) as i64 + 1);
+            }
+            let mut oracle: HashMap<i64, (i64, i64)> = HashMap::new();
+            for i in 0..rows {
+                let e = oracle.entry(keys[i]).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += vals[i];
+            }
+            let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, alloc).unwrap();
+            grouping.limits = Limits {
+                run_groups: 64,
+                watched_groups: 128,
+                max_groups: 128,
+                watched_rows: 256,
+                skipped_rows: 2_048,
+                compacted_rows: 1 << 20,
+            };
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), alloc).unwrap();
+            let mut d1 = GroupDriver::new(Arc::clone(&spec), alloc).unwrap();
+            for (d, driver) in [&mut d0, &mut d1].into_iter().enumerate() {
+                let lo = d * (rows / 2);
+                let hi = (d + 1) * (rows / 2);
+                let mut skip_exits = 0usize;
+                let mut was_skipping = false;
+                for start in (lo..hi).step_by(512) {
+                    let len = 512.min(hi - start);
+                    let cols = [
+                        fixed_col(&keys[start..start + len], SqlType::LONG),
+                        fixed_col(&vals[start..start + len], SqlType::LONG),
+                    ];
+                    unsafe {
+                        driver.push(
+                            &grouping,
+                            &GroupInput {
+                                columns: &cols,
+                                rows: len,
+                                tokens: Tokens::From(start as u64),
+                                lasting: &[],
+                            },
+                        )
+                    }
+                    .unwrap();
+                    if was_skipping && !driver.is_skipping() {
+                        skip_exits += 1;
+                    }
+                    was_skipping = driver.is_skipping();
+                }
+                assert!(
+                    driver.is_skipping(),
+                    "85%-new stream must stay in Pass::Skip"
+                );
+                assert_eq!(
+                    skip_exits, 0,
+                    "re-armed Sample must keep high-card stream in Pass::Skip across windows"
+                );
+                assert!(
+                    driver.bypassed_rows() > 8_000,
+                    "expected >8000 bypassed rows, got {}",
+                    driver.bypassed_rows()
+                );
+            }
+            let out = finish_and_read_all(&grouping, &spec, &mut [d0, d1], alloc);
+            assert!(grouping.bypassed_rows() > 16_000);
+            assert_eq!(out.len(), oracle.len());
+            for row in out {
+                let k = i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let c = i64::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+                let s = i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+                assert_eq!(oracle[&k], (c, s));
+            }
+        }
+
+        // 3. Distribution shift: unique prefix triggers bypass, repeating suffix recaptures via Sample.
+        {
+            let prefix = 6_144usize;
+            let suffix = 12_288usize;
+            let rows = prefix + suffix;
+            let mut keys = Vec::with_capacity(rows);
+            let mut vals = Vec::with_capacity(rows);
+            for r in 0..prefix {
+                keys.push(100_000 + r as i64);
+                vals.push(1);
+            }
+            for r in 0..suffix {
+                keys.push((r % 32) as i64);
+                vals.push(2);
+            }
+            let mut oracle: HashMap<i64, (i64, i64)> = HashMap::new();
+            for i in 0..rows {
+                let e = oracle.entry(keys[i]).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += vals[i];
+            }
+            let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, alloc).unwrap();
+            grouping.limits = Limits {
+                run_groups: 64,
+                watched_groups: 128,
+                max_groups: 128,
+                watched_rows: 256,
+                skipped_rows: 1_024,
+                compacted_rows: 1 << 20,
+            };
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), alloc).unwrap();
+            let mut saw_skip = false;
+            for start in (0..rows).step_by(256) {
+                let len = 256.min(rows - start);
+                let cols = [
+                    fixed_col(&keys[start..start + len], SqlType::LONG),
+                    fixed_col(&vals[start..start + len], SqlType::LONG),
+                ];
+                unsafe {
+                    d0.push(
+                        &grouping,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: len,
+                            tokens: Tokens::From(start as u64),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+                if start < prefix && d0.is_skipping() {
+                    saw_skip = true;
+                }
+            }
+            assert!(saw_skip, "unique prefix must trigger Pass::Skip");
+            assert!(
+                !d0.is_skipping(),
+                "repeating suffix must recapture out of Pass::Skip via re-armed Sample"
+            );
+            assert!(d0.bypassed_rows() > 0 && d0.bypassed_rows() < rows);
+            let out = finish_and_read_all(&grouping, &spec, &mut [d0], alloc);
+            assert_eq!(out.len(), oracle.len());
+            for row in out {
+                let k = i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let c = i64::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+                let s = i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+                assert_eq!(oracle[&k], (c, s));
+            }
+        }
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Verifies ClickBench Q33 (`Pair` 32B packed8 arg rows), Q31 (`Word64` 16B packed8 arg rows),
+/// Q36 (`Word32` 8B sole `COUNT(*)`), and Q05 (`Word64` 0-agg `add_keys_only`) sizing and exact
+/// oracle parity across NULL keys, collisions, and `Pass::Skip`.
+#[test]
+fn clickbench_fixed_width_fast_paths_sizing_and_parity() {
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    {
+        // Q33 shape: (LONG, IPv4) -> Pair key + COUNT(*), SUM(SHORT), AVG(SHORT) => 32B arg row!
+        let q33_keys = [(0u32, SqlType::LONG), (1u32, SqlType::IPV4)];
+        let q33_a_ref = [(2u32, SqlType::SHORT)];
+        let q33_a_short = [(3u32, SqlType::SHORT)];
+        let q33_calls = [
+            call(Function::CountStar, &[], SqlType::LONG, None, 0),
+            call(Function::Sum, &q33_a_ref, SqlType::LONG, None, 1),
+            call(Function::Avg, &q33_a_short, SqlType::DOUBLE, None, 2),
+        ];
+        let q33_spec = shared_spec(GroupSpec::new(&q33_keys, &q33_calls, alloc).unwrap(), alloc);
+        assert_eq!(q33_spec.arg_row_size(), Some(32));
+        assert!(q33_spec.row_size() >= 64);
+
+        let rows = 8_192usize;
+        let mut watch_id = Vec::with_capacity(rows);
+        let mut client_ip = Vec::with_capacity(rows);
+        let mut is_refresh = Vec::with_capacity(rows);
+        let mut res_width = Vec::with_capacity(rows);
+        // Include NULL LONG (i64::MIN), NULL IPv4 (0), unique pairs, and repeated pairs.
+        let mut oracle_q33: HashMap<(i64, i32), (i64, i64, i64)> = HashMap::new();
+        for r in 0..rows {
+            let (w, ip) = match r % 19 {
+                0 => (i64::MIN, 0i32),
+                1 => (i64::MIN, (r / 19 % 50 + 1) as i32),
+                2 => ((r / 19 % 50) as i64, 0i32),
+                _ => {
+                    let g = if r < 6_000 {
+                        r as i64
+                    } else {
+                        (r - 6_000) as i64
+                    };
+                    (mix(g as u64) as i64, ((g * 31 + 7) as i32).max(1))
+                }
+            };
+            let b = (r % 5) as i16;
+            let s = ((r % 300) as i16) - 100;
+            watch_id.push(w);
+            client_ip.push(ip);
+            is_refresh.push(b);
+            res_width.push(s);
+            let e = oracle_q33.entry((w, ip)).or_insert((0, 0, 0));
+            e.0 += 1;
+            e.1 += b as i64;
+            e.2 += s as i64;
+        }
+        let mut grouping = Grouping::new(Arc::clone(&q33_spec), 2, 0, 0, alloc).unwrap();
+        grouping.limits = aggressive_skip_limits(1 << 20);
+        let mut d0 = GroupDriver::new(Arc::clone(&q33_spec), alloc).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&q33_spec), alloc).unwrap();
+        for (d, driver) in [&mut d0, &mut d1].into_iter().enumerate() {
+            let lo = d * (rows / 2);
+            let hi = (d + 1) * (rows / 2);
+            for start in (lo..hi).step_by(512) {
+                let len = 512.min(hi - start);
+                let cols = [
+                    fixed_col(&watch_id[start..start + len], SqlType::LONG),
+                    fixed_col(&client_ip[start..start + len], SqlType::IPV4),
+                    fixed_col(&is_refresh[start..start + len], SqlType::SHORT),
+                    fixed_col(&res_width[start..start + len], SqlType::SHORT),
+                ];
+                unsafe {
+                    driver.push(
+                        &grouping,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: len,
+                            tokens: Tokens::From(start as u64),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+            }
+        }
+        let out = finish_and_read_all(&grouping, &q33_spec, &mut [d0, d1], alloc);
+        assert!(grouping.bypassed_rows() > 4_000);
+        assert_eq!(out.len(), oracle_q33.len());
+        for row in out {
+            let w = row[0].as_ref().map_or(i64::MIN, |b| {
+                i64::from_le_bytes(b.as_slice().try_into().unwrap())
+            });
+            let ip = row[1].as_ref().map_or(0i32, |b| {
+                i32::from_le_bytes(b.as_slice().try_into().unwrap())
+            });
+            let c = i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+            let sb = i64::from_le_bytes(row[3].as_ref().unwrap().as_slice().try_into().unwrap());
+            let avg = f64::from_le_bytes(row[4].as_ref().unwrap().as_slice().try_into().unwrap());
+            let (ec, esb, ess) = oracle_q33[&(w, ip)];
+            assert_eq!((c, sb), (ec, esb));
+            assert!((avg - (ess as f64 / ec as f64)).abs() < 1e-9);
+        }
+
+        // Q31 shape: (SHORT, IPv4) -> Word64 key + COUNT(*), SUM(BYTE), AVG(SHORT) => 16B arg row!
+        let q31_keys = [(0u32, SqlType::SHORT), (1u32, SqlType::IPV4)];
+        let q31_spec = shared_spec(GroupSpec::new(&q31_keys, &q33_calls, alloc).unwrap(), alloc);
+        assert_eq!(q31_spec.arg_row_size(), Some(16));
+        let engine_id: Vec<i16> = (0..rows).map(|r| (r % 257) as i16).collect();
+        let mut oracle_q31: HashMap<(i16, i32), (i64, i64, i64)> = HashMap::new();
+        for r in 0..rows {
+            let e = oracle_q31
+                .entry((engine_id[r], client_ip[r]))
+                .or_insert((0, 0, 0));
+            e.0 += 1;
+            e.1 += is_refresh[r] as i64;
+            e.2 += res_width[r] as i64;
+        }
+        let mut grouping = Grouping::new(Arc::clone(&q31_spec), 2, 0, 0, alloc).unwrap();
+        grouping.limits = aggressive_skip_limits(1 << 20);
+        let mut d0 = GroupDriver::new(Arc::clone(&q31_spec), alloc).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&q31_spec), alloc).unwrap();
+        for (d, driver) in [&mut d0, &mut d1].into_iter().enumerate() {
+            let lo = d * (rows / 2);
+            let hi = (d + 1) * (rows / 2);
+            for start in (lo..hi).step_by(512) {
+                let len = 512.min(hi - start);
+                let cols = [
+                    fixed_col(&engine_id[start..start + len], SqlType::SHORT),
+                    fixed_col(&client_ip[start..start + len], SqlType::IPV4),
+                    fixed_col(&is_refresh[start..start + len], SqlType::SHORT),
+                    fixed_col(&res_width[start..start + len], SqlType::SHORT),
+                ];
+                unsafe {
+                    driver.push(
+                        &grouping,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: len,
+                            tokens: Tokens::From(start as u64),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+            }
+        }
+        let out = finish_and_read_all(&grouping, &q31_spec, &mut [d0, d1], alloc);
+        assert!(grouping.bypassed_rows() > 4_000);
+        assert_eq!(out.len(), oracle_q31.len());
+        for row in out {
+            let se = i16::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+            let ip = row[1].as_ref().map_or(0i32, |b| {
+                i32::from_le_bytes(b.as_slice().try_into().unwrap())
+            });
+            let c = i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+            let sb = i64::from_le_bytes(row[3].as_ref().unwrap().as_slice().try_into().unwrap());
+            let avg = f64::from_le_bytes(row[4].as_ref().unwrap().as_slice().try_into().unwrap());
+            let (ec, esb, ess) = oracle_q31[&(se, ip)];
+            assert_eq!((c, sb), (ec, esb));
+            assert!((avg - (ess as f64 / ec as f64)).abs() < 1e-9);
+        }
+
+        // Q36 shape: IPv4 -> Word32 key + sole COUNT(*) => 8B arg row + is_sole_count_star fast merge!
+        let q36_keys = [(0u32, SqlType::IPV4)];
+        let q36_calls = [call(Function::CountStar, &[], SqlType::LONG, None, 0)];
+        let q36_spec = shared_spec(GroupSpec::new(&q36_keys, &q36_calls, alloc).unwrap(), alloc);
+        assert_eq!(q36_spec.arg_row_size(), Some(8));
+        let mut oracle_q36: HashMap<i32, i64> = HashMap::new();
+        for &ip in &client_ip {
+            *oracle_q36.entry(ip).or_insert(0) += 1;
+        }
+        let mut grouping = Grouping::new(Arc::clone(&q36_spec), 2, 0, 0, alloc).unwrap();
+        grouping.limits = aggressive_skip_limits(1 << 20);
+        let mut d0 = GroupDriver::new(Arc::clone(&q36_spec), alloc).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&q36_spec), alloc).unwrap();
+        for (d, driver) in [&mut d0, &mut d1].into_iter().enumerate() {
+            let lo = d * (rows / 2);
+            let hi = (d + 1) * (rows / 2);
+            for start in (lo..hi).step_by(512) {
+                let len = 512.min(hi - start);
+                let cols = [fixed_col(&client_ip[start..start + len], SqlType::IPV4)];
+                unsafe {
+                    driver.push(
+                        &grouping,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: len,
+                            tokens: Tokens::From(start as u64),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+            }
+        }
+        let out = finish_and_read_all(&grouping, &q36_spec, &mut [d0, d1], alloc);
+        assert!(grouping.bypassed_rows() > 4_000);
+        assert_eq!(out.len(), oracle_q36.len());
+        for row in out {
+            let ip = row[0].as_ref().map_or(0i32, |b| {
+                i32::from_le_bytes(b.as_slice().try_into().unwrap())
+            });
+            let c = i64::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+            assert_eq!(c, oracle_q36[&ip]);
+        }
+
+        // Q05 shape: LONG key + 0 aggs (count_only) => exercises `Apart::add_keys_only`!
+        let q05_keys = [(0u32, SqlType::LONG)];
+        let q05_spec = shared_spec(GroupSpec::new(&q05_keys, &[], alloc).unwrap(), alloc);
+        assert_eq!(q05_spec.arg_row_size(), None);
+        let mut oracle_q05: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for &w in &watch_id {
+            oracle_q05.insert(w);
+        }
+        let mut grouping = Grouping::new_count_only(Arc::clone(&q05_spec), 2, 0, 0, alloc).unwrap();
+        grouping.limits = aggressive_skip_limits(1 << 20);
+        let mut d0 = GroupDriver::new(Arc::clone(&q05_spec), alloc).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&q05_spec), alloc).unwrap();
+        for (d, driver) in [&mut d0, &mut d1].into_iter().enumerate() {
+            let lo = d * (rows / 2);
+            let hi = (d + 1) * (rows / 2);
+            for start in (lo..hi).step_by(512) {
+                let len = 512.min(hi - start);
+                let cols = [fixed_col(&watch_id[start..start + len], SqlType::LONG)];
+                unsafe {
+                    driver.push(
+                        &grouping,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: len,
+                            tokens: Tokens::From(start as u64),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+            }
+        }
+        grouping.finish(&mut d0).unwrap();
+        grouping.finish(&mut d1).unwrap();
+        loop {
+            let tasks = grouping.next_round().unwrap();
+            if tasks == 0 {
+                break;
+            }
+            for task in 0..tasks {
+                grouping.merge(&mut d0, task).unwrap();
+            }
+        }
+        assert!(grouping.bypassed_rows() > 4_000);
+        assert_eq!(grouping.count().unwrap(), oracle_q05.len());
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Verifies `FusedTopN` direct SIMD `i64x8` count scanner across:
+/// - `state_stride == 8` (sole `COUNT(*)`) and `state_stride > 8` (`Pair` + 3 aggs)
+/// - `DESC` and `ASC`, `LIMIT 1`, `LIMIT 10`, `OFFSET + LIMIT`, ties, and `renew_topn` switching order.
+#[test]
+fn fused_topn_direct_i64_count_scan_parity_and_renew() {
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    {
+        // Case A: Q33 shape (Pair key, state_stride > 8, COUNT(*) at col 2) + renew DESC -> ASC.
+        let q33_keys = [(0u32, SqlType::LONG), (1u32, SqlType::IPV4)];
+        let q33_a_ref = [(2u32, SqlType::SHORT)];
+        let q33_a_short = [(3u32, SqlType::SHORT)];
+        let q33_calls = [
+            call(Function::CountStar, &[], SqlType::LONG, None, 0),
+            call(Function::Sum, &q33_a_ref, SqlType::LONG, None, 1),
+            call(Function::Avg, &q33_a_short, SqlType::DOUBLE, None, 2),
+        ];
+        let spec = shared_spec(GroupSpec::new(&q33_keys, &q33_calls, alloc).unwrap(), alloc);
+
+        // Build ~4,000 groups with distinct top-15 and bottom-15 counts plus many middle ties.
+        let mut w_col = Vec::new();
+        let mut ip_col = Vec::new();
+        let mut b_col = Vec::new();
+        let mut s_col = Vec::new();
+        let mut oracle: HashMap<(i64, i32), (i64, i64, i64)> = HashMap::new();
+        let mut push_group = |w: i64, ip: i32, copies: usize| {
+            for c in 0..copies {
+                let b = ((c % 3) + 1) as i16;
+                let s = ((c % 20) + 10) as i16;
+                w_col.push(w);
+                ip_col.push(ip);
+                b_col.push(b);
+                s_col.push(s);
+                let e = oracle.entry((w, ip)).or_insert((0, 0, 0));
+                e.0 += 1;
+                e.1 += b as i64;
+                e.2 += s as i64;
+            }
+        };
+        for g in 0..4_000i64 {
+            let copies = if g < 15 {
+                // Distinct high counts: 40..54
+                (40 + g) as usize
+            } else if g < 30 {
+                // Distinct low counts: 1..15 (except avoid tie with 3..5 middle)
+                if g == 15 {
+                    1
+                } else if g == 16 {
+                    2
+                } else {
+                    3
+                }
+            } else {
+                // Middle ties: count = 5..8
+                (5 + (g % 4)) as usize
+            };
+            push_group(mix(g as u64) as i64, (g as i32) + 1, copies);
+        }
+
+        let out_cols = [
+            TypedColumn { column: 0, ty: SqlType::LONG.code() },
+            TypedColumn { column: 1, ty: SqlType::IPV4.code() },
+            TypedColumn { column: 2, ty: SqlType::LONG.code() },
+            TypedColumn { column: 3, ty: SqlType::LONG.code() },
+            TypedColumn { column: 4, ty: SqlType::DOUBLE.code() },
+        ];
+        let desc_key = [KeyDesc {
+            column: 2,
+            ty: SqlType::LONG.code(),
+            flags: key_flags::DESC,
+            symbol_count: 0,
+        }];
+        let desc_spec = order_by::Spec {
+            keys: &desc_key,
+            dictionaries: &[],
+            columns: &out_cols,
+            locator: None,
+            has_ids: false,
+            tie_mask: 0,
+            is_reversed: false,
+            limit: Limit { rows: 12, is_first: true, is_presorted: false },
+            skip_first: 2,
+            skip_last: 0,
+            drivers: 2,
+            expected_rows: 4_000,
+        };
+        let mut grouping =
+            unsafe { Grouping::new_topn(Arc::clone(&spec), &desc_spec, &[], 2, 0, 0, alloc) }
+                .unwrap();
+        grouping.limits = aggressive_skip_limits(1 << 20);
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), alloc).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&spec), alloc).unwrap();
+
+        let run_exec = |grouping: &Grouping, d0: &mut GroupDriver, d1: &mut GroupDriver| {
+            let n = w_col.len();
+            let mid = n / 2;
+            for (lo, hi, driver) in [(0, mid, &mut *d0), (mid, n, &mut *d1)] {
+                for start in (lo..hi).step_by(512) {
+                    let len = 512.min(hi - start);
+                    let cols = [
+                        fixed_col(&w_col[start..start + len], SqlType::LONG),
+                        fixed_col(&ip_col[start..start + len], SqlType::IPV4),
+                        fixed_col(&b_col[start..start + len], SqlType::SHORT),
+                        fixed_col(&s_col[start..start + len], SqlType::SHORT),
+                    ];
+                    unsafe {
+                        driver.push(
+                            grouping,
+                            &GroupInput {
+                                columns: &cols,
+                                rows: len,
+                                tokens: Tokens::From(start as u64),
+                                lasting: &[],
+                            },
+                        )
+                    }
+                    .unwrap();
+                }
+            }
+            grouping.finish(d0).unwrap();
+            grouping.finish(d1).unwrap();
+            loop {
+                match grouping.next_round_step().unwrap() {
+                    RoundStep::NotDone => {}
+                    RoundStep::Tasks(0) => break,
+                    RoundStep::Tasks(tasks) => {
+                        for task in 0..tasks {
+                            let worker = task % 2;
+                            let drv = if worker == 0 { &mut *d0 } else { &mut *d1 };
+                            assert!(grouping.merge_worker(drv, task, worker).unwrap());
+                        }
+                    }
+                    RoundStep::CellFailed => panic!("unexpected cell failure"),
+                }
+            }
+            let got_rows = grouping.topn_rows().unwrap();
+            let mut batch = RowBatch::new(alloc);
+            grouping.topn_read(0, got_rows, &mut batch).unwrap();
+            read(batch.columns(), batch.rows())
+        };
+
+        // Run 1: DESC LIMIT 12 OFFSET 2 => counts 52, 51, ..., 43.
+        let got_desc = run_exec(&grouping, &mut d0, &mut d1);
+        assert_eq!(got_desc.len(), 10);
+        let mut expected_counts: Vec<i64> = oracle.values().map(|v| v.0).collect();
+        expected_counts.sort_unstable_by(|a, b| b.cmp(a));
+        for (i, row) in got_desc.iter().enumerate() {
+            let w = i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+            let ip = i32::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+            let c = i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+            let sb = i64::from_le_bytes(row[3].as_ref().unwrap().as_slice().try_into().unwrap());
+            let avg = f64::from_le_bytes(row[4].as_ref().unwrap().as_slice().try_into().unwrap());
+            assert_eq!(c, expected_counts[i + 2]);
+            let (ec, esb, ess) = oracle[&(w, ip)];
+            assert_eq!((c, sb), (ec, esb));
+            assert!((avg - (ess as f64 / ec as f64)).abs() < 1e-9);
+        }
+
+        // Run 2: renew_topn to ASC LIMIT 2 => counts 1, 2.
+        let asc_key = [KeyDesc {
+            column: 2,
+            ty: SqlType::LONG.code(),
+            flags: 0,
+            symbol_count: 0,
+        }];
+        let asc_spec = order_by::Spec {
+            keys: &asc_key,
+            limit: Limit { rows: 2, is_first: true, is_presorted: false },
+            skip_first: 0,
+            ..desc_spec
+        };
+        let mut excess = Excess::new(0);
+        unsafe { grouping.renew_topn(2, &mut excess, &asc_spec, &[]) }.unwrap();
+        d0.renew(&mut grouping, &mut excess);
+        d1.renew(&mut grouping, &mut excess);
+        grouping.limits = aggressive_skip_limits(1 << 20);
+        let got_asc = run_exec(&grouping, &mut d0, &mut d1);
+        assert_eq!(got_asc.len(), 2);
+        let c0 = i64::from_le_bytes(
+            got_asc[0][2]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        );
+        let c1 = i64::from_le_bytes(
+            got_asc[1][2]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!((c0, c1), (1, 2));
+
+        // Case B: Q16 shape (Word64, state_stride == 8, sole COUNT(*)) with `LIMIT 10 DESC`.
+        let q16_keys = [(0u32, SqlType::LONG)];
+        let q16_calls = [call(Function::CountStar, &[], SqlType::LONG, None, 0)];
+        let q16_spec = shared_spec(GroupSpec::new(&q16_keys, &q16_calls, alloc).unwrap(), alloc);
+        let q16_out = [
+            TypedColumn { column: 0, ty: SqlType::LONG.code() },
+            TypedColumn { column: 1, ty: SqlType::LONG.code() },
+        ];
+        let q16_key = [KeyDesc {
+            column: 1,
+            ty: SqlType::LONG.code(),
+            flags: key_flags::DESC,
+            symbol_count: 0,
+        }];
+        let q16_order = order_by::Spec {
+            keys: &q16_key,
+            dictionaries: &[],
+            columns: &q16_out,
+            locator: None,
+            has_ids: false,
+            tie_mask: 0,
+            is_reversed: false,
+            limit: Limit { rows: 10, is_first: true, is_presorted: false },
+            skip_first: 0,
+            skip_last: 0,
+            drivers: 2,
+            expected_rows: 4_000,
+        };
+        let mut q16_grouping =
+            unsafe { Grouping::new_topn(Arc::clone(&q16_spec), &q16_order, &[], 2, 0, 0, alloc) }
+                .unwrap();
+        q16_grouping.limits = aggressive_skip_limits(1 << 20);
+        let mut qd0 = GroupDriver::new(Arc::clone(&q16_spec), alloc).unwrap();
+        let mut qd1 = GroupDriver::new(Arc::clone(&q16_spec), alloc).unwrap();
+        let n = w_col.len();
+        let mid = n / 2;
+        for (lo, hi, driver) in [(0, mid, &mut qd0), (mid, n, &mut qd1)] {
+            for start in (lo..hi).step_by(512) {
+                let len = 512.min(hi - start);
+                let cols = [fixed_col(&w_col[start..start + len], SqlType::LONG)];
+                unsafe {
+                    driver.push(
+                        &q16_grouping,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: len,
+                            tokens: Tokens::From(start as u64),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+            }
+        }
+        q16_grouping.finish(&mut qd0).unwrap();
+        q16_grouping.finish(&mut qd1).unwrap();
+        loop {
+            match q16_grouping.next_round_step().unwrap() {
+                RoundStep::NotDone => {}
+                RoundStep::Tasks(0) => break,
+                RoundStep::Tasks(tasks) => {
+                    for task in 0..tasks {
+                        let worker = task % 2;
+                        let drv = if worker == 0 { &mut qd0 } else { &mut qd1 };
+                        assert!(q16_grouping.merge_worker(drv, task, worker).unwrap());
+                    }
+                }
+                RoundStep::CellFailed => panic!("unexpected cell failure"),
+            }
+        }
+        let q16_rows = q16_grouping.topn_rows().unwrap();
+        assert_eq!(q16_rows, 10);
+        let mut batch = RowBatch::new(alloc);
+        q16_grouping.topn_read(0, q16_rows, &mut batch).unwrap();
+        let got_q16 = read(batch.columns(), batch.rows());
+        for (i, row) in got_q16.iter().enumerate() {
+            let c = i64::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+            assert_eq!(c, expected_counts[i]);
+        }
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}

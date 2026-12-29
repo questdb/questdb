@@ -32,7 +32,7 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::input::is_lent_for;
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::group::inputs::GroupInput;
-use crate::kernel::key_columns::KeyForm;
+use crate::kernel::key_columns::{is_pair, KeyForm};
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::row_store::{ColumnReader, Field, NULL_FLAG};
 use crate::kernel::simd::Tier;
@@ -76,6 +76,8 @@ pub(super) struct Aggregation {
     pub has_variable_value: bool,
     /// Whether this aggregation is an exact `COUNT(DISTINCT)` (`Function::CountDistinct`).
     pub is_count_distinct: bool,
+    /// Whether this aggregation is `COUNT(*)` or `COUNT(expr)` (non-NULL `i64` state at `offset`).
+    pub is_non_null_count: bool,
     /// Whether this aggregation supports cooperative bounded `merge_step` (e.g., `mode()`).
     pub is_stepped_merge: bool,
     /// The condition, by its place in [`GroupSpec::conditions`].
@@ -260,14 +262,23 @@ impl ArgRowSpec {
             width: 0,
             offset: 0,
         })?;
-        let mut end = spec.key_size();
+        // Pair keys (`[hash: 8B, pair: 16B]`) have `RowLayout::stride() == 32` only because of
+        // power-of-2 padding: bytes `24..32` are unused by `KeyMap` and `GroupColumns`, so pack
+        // compact arg fields starting at offset `24` while keeping `row_size >= spec.key_size()`
+        // (sound even if `KeyMap` degrades to `Held::Tag` and copies `layout.stride()` bytes).
+        let is_pair_padded = spec
+            .keys
+            .as_ref()
+            .is_some_and(|key| spec.form() == KeyForm::Hash && is_pair(&key.layout))
+            && spec.key_size() == 32;
+        let mut end = if is_pair_padded { 24 } else { spec.key_size() };
         for &(width, is_cond, idx, ty) in order.iter() {
             end = end.next_multiple_of(width.min(8));
             let slot = if is_cond { input_count + idx } else { idx };
             fields[slot] = Field { ty, width, offset: end };
             end += width;
         }
-        let row_size = end.next_multiple_of(8);
+        let row_size = end.next_multiple_of(8).max(spec.key_size());
         if row_size >= spec.row_size() {
             return Ok(None);
         }
@@ -409,6 +420,8 @@ pub struct GroupSpec {
     pub(super) has_growing_aggs: bool,
     /// Whether any aggregate OTHER than [`GroupSpec::part_distinct`] allocates per-group heap state.
     pub(super) has_other_growing_aggs: bool,
+    /// Whether this spec has a sole unfiltered `COUNT(*)` aggregation (`state_size == 8`).
+    pub(super) is_sole_count_star: bool,
 }
 
 impl GroupSpec {
@@ -455,6 +468,7 @@ impl GroupSpec {
             has_text_limits: false,
             has_growing_aggs: false,
             has_other_growing_aggs: false,
+            is_sole_count_star: false,
         };
         let has_own = own.is_some();
         if let Some(aggregate) = own {
@@ -468,6 +482,7 @@ impl GroupSpec {
                 end: None,
                 has_variable_value: false,
                 is_count_distinct: false,
+                is_non_null_count: false,
                 is_stepped_merge: false,
                 condition: None,
                 offset: 0,
@@ -479,6 +494,11 @@ impl GroupSpec {
             is_arg_row_eligible &= ArgRowSpec::is_eligible_function(call.function);
             spec.add(call, calls, allocator)?;
         }
+        spec.is_sole_count_star = !has_own
+            && spec.aggregations.len() == 1
+            && spec.conditions.is_empty()
+            && spec.inputs.is_empty()
+            && calls.iter().all(|c| c.function == Function::CountStar);
         for (index, input) in spec.inputs.iter_mut().enumerate() {
             if input.is_null_only || !matches!(input.ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
                 continue;
@@ -611,6 +631,7 @@ impl GroupSpec {
             end: kernel.end(),
             has_variable_value: call.args.first().is_some_and(|(_, ty)| ty.is_variable()),
             is_count_distinct: states == Function::CountDistinct,
+            is_non_null_count: matches!(states, Function::CountStar | Function::Count),
             is_stepped_merge: grows && states == Function::Mode,
             condition,
             offset: offset as u64,
@@ -680,5 +701,20 @@ impl GroupSpec {
             return false;
         };
         aggregation.aggregate.grows() || results.ty.is_variable()
+    }
+
+    /// If output column `inner_col` reads a non-NULL `i64` count state (`COUNT(*)` or `COUNT(x)`)
+    /// directly from group state memory without a separate `Finish` transform, returns its byte
+    /// offset inside the group's state row.
+    pub(super) fn direct_i64_count_offset(&self, inner_col: usize) -> Option<u64> {
+        let key_cols = self.keys.as_ref().map_or(0, |key| key.fields.len());
+        let res_idx = inner_col.checked_sub(key_cols)?;
+        let results = self.results.get(res_idx)?;
+        if results.finish.is_some() || results.ty != SqlType::LONG {
+            return None;
+        }
+        let aggregation = self.aggregations.get(results.aggregation as usize)?;
+        (aggregation.is_non_null_count && aggregation.aggregate.state_size() == size_of::<i64>())
+            .then_some(aggregation.offset)
     }
 }

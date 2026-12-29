@@ -914,6 +914,12 @@ impl KeyMap {
         matches!(self.index, Index::Array(_))
     }
 
+    /// Whether the map currently stores 16-byte key pairs directly in its hash lines.
+    #[inline(always)]
+    pub fn is_pair_index(&self) -> bool {
+        self.kind == IndexKind::Pair
+    }
+
     /// Whether the map uses an integer array or has observed an integer range that will switch to
     /// an array once `estimated_keys` keys are present.
     pub fn is_array_candidate(&self, estimated_keys: usize) -> bool {

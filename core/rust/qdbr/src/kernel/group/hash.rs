@@ -74,7 +74,7 @@ use crate::kernel::order_by;
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::progress::Progress;
 use crate::kernel::rounds::{lock, Next, Rounds};
-use crate::kernel::row_store::{copy_row, RowArray, RowBatch, RowBuffer, RowRun};
+use crate::kernel::row_store::{copy_stride_to_targets, RowArray, RowBatch, RowBuffer, RowRun};
 use crate::kernel::simd::{Tier, CHUNK};
 use crate::kernel::BATCH_ROWS;
 use std::cell::UnsafeCell;
@@ -210,7 +210,7 @@ const RESPLIT_MAX_GROUPS: usize = 65_536;
 const RESPLIT_SAMPLE_ROWS: usize = 4_096;
 const RESPLIT_MIN_SAMPLE_RUNS: usize = 1_024;
 const RESPLIT_MIN_BITS: u32 = 3;
-const RESPLIT_MAX_BITS: u32 = 4;
+const RESPLIT_MAX_BITS: u32 = 5;
 
 /// Default total memory budget across all drivers' hash tables when no query memory limit is set.
 const DEFAULT_DRIVERS_TABLE_BUDGET: usize = 256 << 20;
@@ -504,6 +504,8 @@ pub struct GroupDriver {
     compact_at: usize,
     /// Total rows pushed to this driver in the current execution.
     seen_rows: usize,
+    /// Rows routed directly to partition buffers while in `Pass::Skip` (local table bypassed).
+    bypassed_rows: usize,
     /// Estimated pre-filter scanned rows across pushed batches when `expected_rows` is filtered.
     scanned_rows: usize,
     /// Distinct-group estimate recorded at the previous dynamic-growth checkpoint above `cap`.
@@ -924,6 +926,7 @@ impl GroupDriver {
             apart: Apart::new(tier, allocator),
             compact_at: 0,
             seen_rows: 0,
+            bypassed_rows: 0,
             scanned_rows: 0,
             prev_est_groups: 0,
             compact_state: None,
@@ -958,6 +961,7 @@ impl GroupDriver {
         self.apart.renew(excess);
         self.compact_at = 0;
         self.seen_rows = 0;
+        self.bypassed_rows = 0;
         self.scanned_rows = 0;
         self.prev_est_groups = 0;
         self.compact_state = None;
@@ -1250,6 +1254,12 @@ impl GroupDriver {
     /// Whether the next batch goes to the partitions without a search for its groups.
     pub(super) fn is_skipping(&self) -> bool {
         matches!(self.pass, Pass::Skip { .. })
+    }
+
+    /// Total rows that bypassed this driver's local hash table while in `Pass::Skip`.
+    #[cfg(test)]
+    pub(super) fn bypassed_rows(&self) -> usize {
+        self.bypassed_rows
     }
 
     /// The rows that the driver merged itself, each as often as it did.
@@ -1666,7 +1676,7 @@ impl GroupDriver {
         let partitioning = grouping.partitioning;
         let texts = groups.texts();
         if let Some(arg_row) = spec.arg_row.as_ref() {
-            if inputs.is_intact() {
+            if inputs.is_intact() && inputs.has_all_conditions_active() {
                 keys.fill_words(rows, SymbolKeys::Own, *tier)?;
                 if apart.should_use_arg_rows(spec, arg_row, keys, rows) {
                     let spilled = collected.spilled_mut()?;
@@ -1698,6 +1708,24 @@ impl GroupDriver {
                 return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
             }
         }
+        if spec.aggregations.is_empty() && inputs.is_intact() {
+            keys.fill_words(rows, SymbolKeys::Own, *tier)?;
+            let spilled = collected.spilled_mut()?;
+            let partitions = match &mut spilled.rows {
+                Some(partitions) => partitions,
+                none => none.insert(Spread::of_partitions(partitioning, allocator)?),
+            };
+            if !apart.is_run_heavy(keys, rows) {
+                // SAFETY: `keys` words are filled and `spec.state_size == 0`.
+                unsafe {
+                    apart.add_keys_only(spec, partitioning, keys, rows, partitions, texts)?;
+                }
+                return Ok(None);
+            }
+            let target =
+                unsafe { apart.add_filled(spec, partitioning, keys, rows, partitions, texts) }?;
+            return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
+        }
         let spilled = collected.spilled_mut()?;
         let partitions = match &mut spilled.rows {
             Some(partitions) => partitions,
@@ -1710,6 +1738,9 @@ impl GroupDriver {
     /// Decides what to do with the next batch after one of `rows` rows.
     fn adapt(&mut self, spec: &GroupSpec, grouping: &Grouping, rows: usize) -> KernelResult<()> {
         self.seen_rows = self.seen_rows.saturating_add(rows);
+        if matches!(self.pass, Pass::Skip { .. }) {
+            self.bypassed_rows = self.bypassed_rows.saturating_add(rows);
+        }
         let query_limit = self.allocator().query_limit();
         let Source { groups, collected, .. } = &mut **self.source.as_mut().ok_or_else(ended)?;
         let Some(groups) = groups else {
@@ -1788,7 +1819,7 @@ impl GroupDriver {
                 let (new_runs, old_runs) = count_runs(groups.numbers(rows), known as u32);
                 let (rows, runs, old) = (seen + rows, runs + new_runs, old + old_runs);
                 let added = groups.len() - known;
-                let are_new = added * 10 >= runs * 9;
+                let are_new = added * 5 >= runs * 4;
                 let grace_cap = cap.saturating_mul(2);
                 if rows < limits.watched_rows {
                     Pass::Watch { known, rows, runs, old }
@@ -1882,10 +1913,10 @@ impl GroupDriver {
                             groups,
                         )?;
                         if are_new {
-                            if query_limit.is_some() {
-                                // Release the now-empty table's index, key, and state buffers while
-                                // spilling under a query memory limit so drivers do not hold dead
-                                // tables alongside spilled partition buffers.
+                            if is_shared || query_limit.is_some() {
+                                // Release the now-empty table's index, key, and state buffers when
+                                // entering bypass so drivers do not retain idle local hash tables
+                                // alongside partitioned spill buffers.
                                 groups.free_table();
                             }
                             if (is_shared || expected_rows > 0) && sample_limit > 0 {
@@ -1907,9 +1938,17 @@ impl GroupDriver {
             Pass::Skip { rows: left, limit } if left > rows => {
                 Pass::Skip { rows: left - rows, limit }
             }
-            Pass::Skip { .. } => {
-                self.apart.sample.end();
-                Pass::Group { limit: LATER * limits.run_groups }
+            Pass::Skip { limit, .. } => {
+                if (is_shared || expected_rows > 0) && limit > 0 {
+                    // Re-arm the L1-resident hash sample instead of unconditionally rebuilding a
+                    // large local hash table: high-cardinality inputs stay in bypass with minimal
+                    // overhead while distribution shifts to repeating keys recapture into `Pass::Group`.
+                    self.apart.sample.begin(limit)?;
+                    Pass::Skip { rows: limits.skipped_rows, limit }
+                } else {
+                    self.apart.sample.end();
+                    Pass::Group { limit: LATER * limits.run_groups }
+                }
             }
         };
         Ok(())
@@ -2413,6 +2452,8 @@ pub struct Grouping {
     is_expected_rows_filtered: AtomicBool,
     /// Known upper bound on distinct group keys (e.g., static SYMBOL dictionary count + 1), or 0.
     key_cardinality_bound: AtomicU64,
+    /// Total rows across finished drivers that bypassed local pre-aggregation in `Pass::Skip`.
+    bypassed_rows: AtomicU64,
     pub(super) limits: Limits,
     pub(super) consumer: RwLock<FusedConsumer>,
     /// First `CellError` recorded by a fused consumer worker (write-once per execution).
@@ -2607,6 +2648,7 @@ impl Grouping {
             expected_rows: AtomicU64::new(0),
             is_expected_rows_filtered: AtomicBool::new(false),
             key_cardinality_bound: AtomicU64::new(0),
+            bypassed_rows: AtomicU64::new(0),
             limits,
             consumer: RwLock::new(consumer),
             fused_failure: Mutex::new(CellErrors::new(allocator.clone())),
@@ -2702,6 +2744,11 @@ impl Grouping {
         self.key_cardinality_bound.load(Ordering::Relaxed)
     }
 
+    /// Total rows across finished drivers that bypassed local pre-aggregation via `Pass::Skip`.
+    pub fn bypassed_rows(&self) -> u64 {
+        self.bypassed_rows.load(Ordering::Relaxed)
+    }
+
     /// Makes the grouping as it was when it was new, for the next execution, which has at most
     /// `drivers` drivers. They [follow](GroupDriver::renew).
     pub fn renew(&mut self, drivers: usize, excess: &mut Excess) {
@@ -2772,6 +2819,7 @@ impl Grouping {
         self.is_expected_rows_filtered
             .store(false, Ordering::Relaxed);
         self.key_cardinality_bound.store(0, Ordering::Relaxed);
+        self.bypassed_rows.store(0, Ordering::Relaxed);
         let empty = AcVec::new_in(self.spare.allocator().clone());
         let mut sources = std::mem::replace(&mut self.spare, empty);
         sources.clear();
@@ -2821,9 +2869,13 @@ impl Grouping {
     /// Takes the groups of a driver whose input ended, and returns their number, in which a
     /// key counts as often as the driver gave up its table. Drivers may finish at once.
     pub fn finish(&self, driver: &mut GroupDriver) -> KernelResult<usize> {
+        let bypassed = driver.bypassed_rows as u64;
         let Some(source) = driver.finish()? else {
             return Ok(0);
         };
+        if bypassed > 0 {
+            self.bypassed_rows.fetch_add(bypassed, Ordering::Relaxed);
+        }
         let groups = source.groups();
         self.rounds.add(source)?;
         Ok(groups)
@@ -3603,15 +3655,9 @@ impl Merge {
                                     };
                                     let targets = targets.get_mut(..len).unwrap_or_default();
                                     sub_spread.place(sub, &hashes, row_size, targets)?;
-                                    for (i, &target) in targets.iter().enumerate() {
-                                        // SAFETY: distinct buffers, `row_size` bytes per row.
-                                        unsafe {
-                                            copy_row(
-                                                start + (i * row_size) as u64,
-                                                target,
-                                                row_size,
-                                            )
-                                        };
+                                    // SAFETY: distinct buffers, `row_size` bytes per row.
+                                    unsafe {
+                                        copy_stride_to_targets(tier, start, row_size, targets);
                                     }
                                 }
                             }
@@ -3638,15 +3684,9 @@ impl Merge {
                                     };
                                     let targets = targets.get_mut(..len).unwrap_or_default();
                                     sub_arg_spread.place(sub, &hashes, arg_row_size, targets)?;
-                                    for (i, &target) in targets.iter().enumerate() {
-                                        // SAFETY: distinct buffers, `arg_row_size` bytes per row.
-                                        unsafe {
-                                            copy_row(
-                                                start + (i * arg_row_size) as u64,
-                                                target,
-                                                arg_row_size,
-                                            )
-                                        };
+                                    // SAFETY: distinct buffers, `arg_row_size` bytes per row.
+                                    unsafe {
+                                        copy_stride_to_targets(tier, start, arg_row_size, targets);
                                     }
                                 }
                             }

@@ -79,6 +79,7 @@ public final class NativeGroups {
     public static final int ROUND_NOT_DONE = -1;
     private static final MethodHandle BEGIN = NativeCalls.bind("qdb_group_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BEGIN_PART = NativeCalls.bindGetter("qdb_group_reader_begin", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle BYPASSED_ROWS = NativeCalls.bindGetter("qdb_group_bypassed_rows", JAVA_LONG);
     private static final MethodHandle COUNT = NativeCalls.bindGetter("qdb_group_count", JAVA_LONG);
     private static final MethodHandle CREATE = NativeCalls.bind("qdb_group_create", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle CREATE_COUNT_ONLY = NativeCalls.bind("qdb_group_create_count_only", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
@@ -142,6 +143,17 @@ public final class NativeGroups {
     public static void beginPart(long reader, long part) {
         try {
             NativeCalls.check((long) BEGIN_PART.invokeExact(reader, part));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Total rows across finished drivers that bypassed local pre-aggregation via adaptive skip.
+     */
+    public static long bypassedRows(long grouping) {
+        try {
+            return NativeCalls.check((long) BYPASSED_ROWS.invokeExact(grouping));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

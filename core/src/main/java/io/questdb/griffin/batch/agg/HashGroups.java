@@ -55,6 +55,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import java.util.function.LongConsumer;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -93,6 +94,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
     private @Nullable SqlExecutionCircuitBreaker circuitBreaker;
     private int driverCount;
     private @Nullable SqlExecutionContext executionContext;
+    private @Nullable LongConsumer groupBypassObserver;
     // total distinct groups across active sets when spec.isCountOnly() is true
     private long groupCount;
     // whether any combine round produced multiple parallel merge tasks in the open execution
@@ -211,9 +213,13 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             // the groups are complete
             partCount = 0;
             groupCount = 0;
+            long bypassedRows = 0;
             for (int i = setLo; i < setHi; i++) {
                 final KeyedGroups set = sets.getQuick(i);
                 set.firstPart = partCount;
+                if (groupBypassObserver != null) {
+                    bypassedRows += NativeGroups.bypassedRows(set.address);
+                }
                 if (fusedConsumer != null) {
                     groupCount += NativeGroups.count(set.address);
                     fusedConsumer.onComplete(set.address);
@@ -222,6 +228,9 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
                 } else {
                     partCount += NativeGroups.partCount(set.address);
                 }
+            }
+            if (groupBypassObserver != null) {
+                groupBypassObserver.accept(bypassedRows);
             }
             isComplete = true;
             // extra drivers never push or merge again in this execution; release them early when partitioned or unkept,
@@ -560,7 +569,9 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
         analysis = PlanAnalysis.of(context);
         executionContext = context;
         circuitBreaker = context.getCircuitBreaker();
-        nativeStepObserver = context.getCairoEngine().getBatchTestHooks().getNativeStepObserver();
+        final var hooks = context.getCairoEngine().getBatchTestHooks();
+        groupBypassObserver = hooks.getGroupBypassObserver();
+        nativeStepObserver = hooks.getNativeStepObserver();
         tracker = context.getMemoryTracker();
         this.retainsPages = retainsPages;
         for (int i = 0, n = sets.size(); i < n; i++) {
@@ -648,6 +659,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
     @Nullable Throwable release(@Nullable Throwable failure) {
         final SqlExecutionContext context = executionContext;
         executionContext = null;
+        groupBypassObserver = null;
         circuitBreaker = null;
         nativeStepObserver = null;
         if (isComplete && partCount > 1) {

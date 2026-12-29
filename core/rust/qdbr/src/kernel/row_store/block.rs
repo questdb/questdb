@@ -674,6 +674,19 @@ impl RowBuffer {
         Ok(())
     }
 
+    /// Room for one more row of `stride` bytes (`stride > 0`), skipping the per-row zero-stride
+    /// check when the caller already validated `stride > 0`.
+    #[inline(always)]
+    pub fn add_nonzero(&mut self, stride: usize) -> KernelResult<*mut u8> {
+        debug_assert!(stride > 0);
+        if self.next == self.end {
+            self.grow(stride, 1)?;
+        }
+        let row = self.next;
+        self.next = row.wrapping_add(stride);
+        Ok(row)
+    }
+
     /// Room for one more row of `stride` bytes, which the caller writes before the
     /// rows are read. `stride` is that of every row of the buffer.
     #[inline(always)]
@@ -681,12 +694,7 @@ impl RowBuffer {
         if stride == 0 {
             return Err(KernelError::invalid("row buffer stride must not be zero"));
         }
-        if self.next == self.end {
-            self.grow(stride, 1)?;
-        }
-        let row = self.next;
-        self.next = row.wrapping_add(stride);
-        Ok(row)
+        self.add_nonzero(stride)
     }
 
     /// Room for a row for each of `rows`, as [`RowBuffer::add`] makes it, whose addresses it
@@ -1022,6 +1030,71 @@ impl<I: Iterator<Item = (u64, u64)>> SimdTask for CopyRowsTask<I> {
                 }
             }
         }
+    }
+}
+
+/// Copies `targets.len()` contiguous rows of `stride` bytes starting at `start` to `targets[i]`,
+/// dispatching through `tier` so AVX2/AVX-512/NEON vector moves run with zero per-row stride
+/// branch.
+///
+/// # Safety
+/// `start` has `targets.len()` readable rows of `stride` bytes, each `targets[i]` has `stride`
+/// writable bytes disjoint from `start..start + targets.len() * stride` and from each other.
+pub unsafe fn copy_stride_to_targets(tier: Tier, start: u64, stride: usize, targets: &[u64]) {
+    struct Task<'a> {
+        start: u64,
+        stride: usize,
+        targets: &'a [u64],
+    }
+
+    impl SimdTask for Task<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<S: Simd>(self, _simd: S) {
+            #[inline(always)]
+            unsafe fn each<const SIZE: usize>(mut from: u64, targets: &[u64]) {
+                for &to in targets {
+                    // SAFETY: forwarded from `copy_stride_to_targets`.
+                    unsafe { copy_fixed::<SIZE>(from, to) };
+                    from += SIZE as u64;
+                }
+            }
+            let Self { start, stride, targets } = self;
+            // SAFETY: forwarded from `copy_stride_to_targets`, in every arm.
+            unsafe {
+                match stride {
+                    0 => {}
+                    8 => each::<8>(start, targets),
+                    16 => each::<16>(start, targets),
+                    24 => each::<24>(start, targets),
+                    32 => each::<32>(start, targets),
+                    40 => each::<40>(start, targets),
+                    48 => each::<48>(start, targets),
+                    56 => each::<56>(start, targets),
+                    64 => each::<64>(start, targets),
+                    72 => each::<72>(start, targets),
+                    80 => each::<80>(start, targets),
+                    88 => each::<88>(start, targets),
+                    96 => each::<96>(start, targets),
+                    104 => each::<104>(start, targets),
+                    112 => each::<112>(start, targets),
+                    120 => each::<120>(start, targets),
+                    128 => each::<128>(start, targets),
+                    _ => {
+                        let mut from = start;
+                        for &to in targets {
+                            copy_row(from, to, stride);
+                            from += stride as u64;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !targets.is_empty() && stride > 0 {
+        dispatch(tier, Task { start, stride, targets });
     }
 }
 
