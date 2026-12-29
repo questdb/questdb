@@ -32,6 +32,7 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.OperationCodes;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cutlass.http.processors.JsonQueryProcessor;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
 import io.questdb.griffin.CompiledQuery;
@@ -44,7 +45,9 @@ import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.OperationDispatcher;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.mp.SCSequence;
+import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
@@ -57,6 +60,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Lock;
 
 /**
  * The write-fence matrix: every declared CompiledQuery statement type, crossed against every
@@ -692,6 +696,84 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
                 );
             }
         }
+    }
+
+    @Test
+    public void testAcquireWriteFenceIgnoresOtherEngineRoleSwitchLock() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicBoolean readOnlyA = new AtomicBoolean(false);
+            AtomicBoolean readOnlyB = new AtomicBoolean(true);
+            try (
+                    CairoEngine engineA = flipReadOnlyEngine(readOnlyA);
+                    CairoEngine engineB = flipReadOnlyEngine(readOnlyB)
+            ) {
+                Lock lockA = engineA.getRoleSwitchReadLock();
+                lockA.lock();
+                try {
+                    try {
+                        Lock lockB = engineB.acquireWriteFence();
+                        lockB.unlock();
+                        Assert.fail("holding engineA's role-switch read lock must not bypass engineB's read-only fence");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), CairoException.READ_ONLY_ACCESS_MESSAGE);
+                    }
+                } finally {
+                    lockA.unlock();
+                }
+
+                // Re-entering the same engine's write fence while holding its own read lock still succeeds.
+                lockA.lock();
+                try {
+                    Lock nested = engineA.acquireWriteFence();
+                    nested.unlock();
+                } finally {
+                    lockA.unlock();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDropLiveViewRefusesOnReadOnlyBeforeMutatingState() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicBoolean readOnly = new AtomicBoolean(false);
+            try (CairoEngine flipEngine = flipReadOnlyEngine(readOnly)) {
+                SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(flipEngine);
+                flipEngine.execute(
+                        "CREATE TABLE lv_base (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                        ctx
+                );
+                flipEngine.execute(
+                        "CREATE LIVE VIEW lv_ro FLUSH EVERY 1s START FROM BEGINNING AS ("
+                                + "SELECT ts, v, count(*) OVER (PARTITION BY v ORDER BY ts ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) AS rn FROM lv_base)",
+                        ctx
+                );
+                final TableToken lvToken = flipEngine.getTableTokenIfExists("lv_ro");
+                Assert.assertNotNull(lvToken);
+                Assert.assertTrue(lvToken.isLiveView());
+
+                readOnly.set(true);
+                try {
+                    flipEngine.dropLiveView("lv_ro", ctx.getSecurityContext());
+                    Assert.fail("dropLiveView on a read-only engine must refuse before mutating disk or registry");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), CairoException.READ_ONLY_ACCESS_MESSAGE);
+                }
+
+                try (Path sentinelPath = new Path()) {
+                    sentinelPath.of(flipEngine.getConfiguration().getDbRoot())
+                            .concat(lvToken)
+                            .concat("_lv.drop");
+                    Assert.assertFalse(
+                            "_lv.drop sentinel must not be stamped on a refused read-only drop",
+                            FilesFacadeImpl.INSTANCE.exists(sentinelPath.$())
+                    );
+                }
+                LiveViewInstance instance = flipEngine.getLiveViewRegistry().getViewInstance("lv_ro");
+                Assert.assertNotNull("live view must remain registered after refused read-only drop", instance);
+                Assert.assertFalse("live view must not be marked dropped after refused read-only drop", instance.isDropped());
+            }
+        });
     }
 
     /**

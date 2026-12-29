@@ -1593,11 +1593,14 @@ public class CairoEngine implements Closeable, WriterSource {
      * @throws CairoException a read-only refusal when the node is, or just became, read-only
      */
     public Lock acquireWriteFence() {
-        // A caller that holds the lock was admitted with its whole statement, also when a managed demote has closed
-        // writes since.
-        if (SuspensionScope.hasAnyRoleSwitchLock()) {
-            roleSwitchReadLock.lock();
-            return roleSwitchReadLock;
+        // A caller that already holds this engine's read lock was admitted with its whole statement,
+        // also when a managed demote has closed writes since. Check this engine's own lock so a lock
+        // held on another engine in a multi-engine JVM (or a write lock) cannot bypass this engine's
+        // read-only / admission fence.
+        final Lock lock = getRoleSwitchReadLock();
+        if (SuspensionScope.hasRoleSwitchReadLock(SuspensionScope.scope(), lock)) {
+            lock.lock();
+            return lock;
         }
         return MatViewCommitFence.acquire(this);
     }
@@ -2325,104 +2328,109 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public void dropLiveView(CharSequence name, SecurityContext securityContext) {
         throwIfDurabilityFailed();
-        // Stamp the _lv.drop sentinel before tearing anything down. A crash
-        // between any of the steps below leaves a queryable-but-no-longer-
-        // registered LV directory; the sentinel lets the startup loader tell
-        // that case apart from a healthy LV and finish the drop on the next
-        // start (see buildViewGraphs LV branch). The sentinel write runs first
-        // so the signal is on disk before any in-memory state or on-disk file
-        // mutates - ordering that holds across a process crash, but not across
-        // a power loss, since nothing fsyncs the parent directory entry (see
-        // TableUtils.writeLiveViewDropSentinel).
-        final TableToken token = tableNameRegistry.getTableToken(name);
-        if (token != null && !token.isLiveView()) {
-            // dropLiveView only authorizes and only unwinds live-view state when the
-            // token isLiveView(). A non-LV token would skip authorizeLiveViewDrop and
-            // fall straight through to the generic, authorization-free teardown below,
-            // deleting an ordinary table/view/mat view. Reject it here, before any
-            // sentinel, registry or filesystem mutation, so this method can never
-            // destroy a non-live-view object. SQL callers already guard the kind, but
-            // the public engine API must be self-protecting.
-            throw CairoException.nonCritical().put("live view name expected [name=").put(name).put(']');
-        }
-        if (token != null && token.isLiveView()) {
-            // Defense-in-depth authorize mirroring createLiveView: the compiler path
-            // already authorizes, but a future direct caller cannot bypass the ACL.
-            // Runs before the sentinel so a denied drop mutates nothing.
-            securityContext.authorizeLiveViewDrop(token);
-            TableUtils.writeLiveViewDropSentinel(configuration, token);
-        }
-        // Look the instance up WITHOUT unregistering it yet. Marking dropped and fencing the
-        // refresh worker must happen while the view is still registry-visible: a concurrent
-        // DatabaseCheckpointAgent freeze looks the instance up by name (getViewInstance) and only
-        // calls startCheckpoint() when it finds one. If removeView ran first, that lookup could
-        // return null in the window before the fence completes, so the agent would skip the freeze
-        // and copy _lv.s + the table data while an in-flight refresh turn is still mutating them.
-        // Fencing before unregistering guarantees that a checkpoint which no longer finds the view
-        // is looking at an already-quiesced refresh worker.
-        LiveViewInstance instance = liveViewRegistry.getViewInstance(name);
-        if (instance != null) {
-            // Settle the checkpoint/drop handshake, then fence the refresh worker, both
-            // before the table teardown below.
-            //
-            // markDroppedAndAwaitCheckpoint marks the view dropped and waits out any
-            // in-progress DatabaseCheckpointAgent freeze under the instance monitor. It
-            // interlocks with startCheckpoint(): a freeze already in flight makes this park
-            // until endCheckpoint, so the snapshot copy of _lv / _lv.s / _meta / partition
-            // data can never race the file teardown; a freeze that has not started yet
-            // instead observes dropped and skips this view. Without it, fenceRefresh() only
-            // quiesces the refresh worker and the drop would delete files mid-copy.
-            //
-            // fenceRefresh (spin-acquire+release the latch) then waits out any in-flight
-            // refresh turn so the drop does not race it (LV-WAL commit / _lv.s rewrite ->
-            // transient errors, orphans) and the worker's next isDropped() recheck sees the
-            // drop.
-            instance.markDroppedAndAwaitCheckpoint();
-            instance.fenceRefresh();
-        }
-        if (instance != null) {
-            liveViewCheckpointPurgeState.reset(instance.getLifecycleIdentity());
-        }
-        if (instance != null) {
-            instance.clearCheckpointTimelineOwnership();
-        }
-        // Role-agnostic, like every other write to _checkpoints/: the timeline this drop
-        // retires is one THIS node sealed over its own durable output, so whichever role
-        // the node holds when the drop lands is the role that owns the files.
-        if (token != null) {
-            try (Path checkpointsDir = new Path()) {
-                checkpointsDir.of(configuration.getDbRoot())
-                        .concat(token)
-                        .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
-                if (!LiveViewCheckpointLifecycle.retireTimeline(
-                        configuration,
-                        checkpointsDir,
-                        null,
-                        true
-                )) {
-                    LiveViewEvent.DROPPED_VIEW_TIMELINE_RETIRE_FAILED.error(LOG).$("could not retire dropped live view checkpoint timeline [view=").$(token).I$();
+        final Lock writeFence = acquireWriteFence();
+        try {
+            // Stamp the _lv.drop sentinel before tearing anything down. A crash
+            // between any of the steps below leaves a queryable-but-no-longer-
+            // registered LV directory; the sentinel lets the startup loader tell
+            // that case apart from a healthy LV and finish the drop on the next
+            // start (see buildViewGraphs LV branch). The sentinel write runs first
+            // so the signal is on disk before any in-memory state or on-disk file
+            // mutates - ordering that holds across a process crash, but not across
+            // a power loss, since nothing fsyncs the parent directory entry (see
+            // TableUtils.writeLiveViewDropSentinel).
+            final TableToken token = tableNameRegistry.getTableToken(name);
+            if (token != null && !token.isLiveView()) {
+                // dropLiveView only authorizes and only unwinds live-view state when the
+                // token isLiveView(). A non-LV token would skip authorizeLiveViewDrop and
+                // fall straight through to the generic, authorization-free teardown below,
+                // deleting an ordinary table/view/mat view. Reject it here, before any
+                // sentinel, registry or filesystem mutation, so this method can never
+                // destroy a non-live-view object. SQL callers already guard the kind, but
+                // the public engine API must be self-protecting.
+                throw CairoException.nonCritical().put("live view name expected [name=").put(name).put(']');
+            }
+            if (token != null && token.isLiveView()) {
+                // Defense-in-depth authorize mirroring createLiveView: the compiler path
+                // already authorizes, but a future direct caller cannot bypass the ACL.
+                // Runs before the sentinel so a denied drop mutates nothing.
+                securityContext.authorizeLiveViewDrop(token);
+                TableUtils.writeLiveViewDropSentinel(configuration, token);
+            }
+            // Look the instance up WITHOUT unregistering it yet. Marking dropped and fencing the
+            // refresh worker must happen while the view is still registry-visible: a concurrent
+            // DatabaseCheckpointAgent freeze looks the instance up by name (getViewInstance) and only
+            // calls startCheckpoint() when it finds one. If removeView ran first, that lookup could
+            // return null in the window before the fence completes, so the agent would skip the freeze
+            // and copy _lv.s + the table data while an in-flight refresh turn is still mutating them.
+            // Fencing before unregistering guarantees that a checkpoint which no longer finds the view
+            // is looking at an already-quiesced refresh worker.
+            LiveViewInstance instance = liveViewRegistry.getViewInstance(name);
+            if (instance != null) {
+                // Settle the checkpoint/drop handshake, then fence the refresh worker, both
+                // before the table teardown below.
+                //
+                // markDroppedAndAwaitCheckpoint marks the view dropped and waits out any
+                // in-progress DatabaseCheckpointAgent freeze under the instance monitor. It
+                // interlocks with startCheckpoint(): a freeze already in flight makes this park
+                // until endCheckpoint, so the snapshot copy of _lv / _lv.s / _meta / partition
+                // data can never race the file teardown; a freeze that has not started yet
+                // instead observes dropped and skips this view. Without it, fenceRefresh() only
+                // quiesces the refresh worker and the drop would delete files mid-copy.
+                //
+                // fenceRefresh (spin-acquire+release the latch) then waits out any in-flight
+                // refresh turn so the drop does not race it (LV-WAL commit / _lv.s rewrite ->
+                // transient errors, orphans) and the worker's next isDropped() recheck sees the
+                // drop.
+                instance.markDroppedAndAwaitCheckpoint();
+                instance.fenceRefresh();
+            }
+            if (instance != null) {
+                liveViewCheckpointPurgeState.reset(instance.getLifecycleIdentity());
+            }
+            if (instance != null) {
+                instance.clearCheckpointTimelineOwnership();
+            }
+            // Role-agnostic, like every other write to _checkpoints/: the timeline this drop
+            // retires is one THIS node sealed over its own durable output, so whichever role
+            // the node holds when the drop lands is the role that owns the files.
+            if (token != null) {
+                try (Path checkpointsDir = new Path()) {
+                    checkpointsDir.of(configuration.getDbRoot())
+                            .concat(token)
+                            .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+                    if (!LiveViewCheckpointLifecycle.retireTimeline(
+                            configuration,
+                            checkpointsDir,
+                            null,
+                            true
+                    )) {
+                        LiveViewEvent.DROPPED_VIEW_TIMELINE_RETIRE_FAILED.error(LOG).$("could not retire dropped live view checkpoint timeline [view=").$(token).I$();
+                    }
                 }
             }
-        }
-        // Now unregister: the instance is quiesced (or was never present), so a checkpoint that
-        // observes it gone races nothing.
-        liveViewRegistry.removeView(name);
-        if (instance != null) {
-            // A definition-less load-failure stub was never added to the dependents
-            // graph (its base table could not be resolved), so skip that cleanup for it.
-            if (!instance.isStub()) {
-                // Drop the LV from the dependents graph too so a multi-LV chain's
-                // snapshot ordering does not still see the dropped view.
-                dependentViewGraph.removeLiveView(instance.getLiveViewToken(), instance.getDefinition().getBaseTableName());
+            // Now unregister: the instance is quiesced (or was never present), so a checkpoint that
+            // observes it gone races nothing.
+            liveViewRegistry.removeView(name);
+            if (instance != null) {
+                // A definition-less load-failure stub was never added to the dependents
+                // graph (its base table could not be resolved), so skip that cleanup for it.
+                if (!instance.isStub()) {
+                    // Drop the LV from the dependents graph too so a multi-LV chain's
+                    // snapshot ordering does not still see the dropped view.
+                    dependentViewGraph.removeLiveView(instance.getLiveViewToken(), instance.getDefinition().getBaseTableName());
+                }
+                // Immediate free; bails if a reader holds the lock, leaving the free to
+                // the refresh finally hook or cursor close.
+                instance.tryCloseIfDropped();
             }
-            // Immediate free; bails if a reader holds the lock, leaving the free to
-            // the refresh finally hook or cursor close.
-            instance.tryCloseIfDropped();
-        }
-        if (token != null) {
-            try (Path path = new Path()) {
-                dropTableOrViewOrMatView(path, token);
+            if (token != null) {
+                try (Path path = new Path()) {
+                    dropTableOrViewOrMatView(path, token);
+                }
             }
+        } finally {
+            writeFence.unlock();
         }
     }
 

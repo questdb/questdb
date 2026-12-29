@@ -30,7 +30,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.SecurityContext;
-import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.InsertOperation;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.OperationFuture;
@@ -66,14 +65,11 @@ import io.questdb.cutlass.qwp.websocket.WebSocketFrameParser;
 import io.questdb.cutlass.qwp.websocket.WebSocketFrameWriter;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlTimeoutException;
-import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
-import io.questdb.griffin.engine.ops.CreateMatViewOperation;
-import io.questdb.griffin.engine.ops.CreateTableOperation;
-import io.questdb.griffin.engine.ops.CreateViewOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -1237,6 +1233,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             long requestId
     ) throws Exception {
         final short type = cq.getType();
+        // Match HTTP /exec and PGWire: refuse every state-mutating statement (including CREATE ... IF NOT EXISTS
+        // and non-export-temp DROP) when the engine is read-only, closing any compiled operation before throwing.
+        if (engine.isReadOnlyMode()
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(type, cq.getOperation(), engine.getConfiguration())) {
+            cq.closeAllButSelect();
+            Misc.free(cq.getOperation());
+            throw CairoException.readOnlyAccess();
+        }
         // rows_affected is an unsigned varint on the wire: a statement without a
         // row count (DDL, parse-time-executed) reports 0, never a negative sentinel.
         long rowsAffected = 0;
@@ -1269,10 +1273,6 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case CompiledQuery.CREATE_LIVE_VIEW:
             case CompiledQuery.CREATE_VIEW: {
                 try (Operation op = cq.getOperation()) {
-                    if (engine.isReadOnlyMode() && isCreateNoOp(op)) {
-                        // Not run: if a DROP is applied meanwhile, the statement would create the object on the replica.
-                        break;
-                    }
                     final OperationFuture fut;
                     final Lock lock = engine.acquireWriteFence();
                     try {
@@ -1286,20 +1286,33 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 }
                 break;
             }
-            case CompiledQuery.CREATE_TABLE_AS_SELECT:
+            case CompiledQuery.CREATE_TABLE_AS_SELECT: {
                 // No fence around the statement, or a demote would wait for the whole copy. The create of the table and
                 // each commit into a WAL table take their own.
-                if (engine.isReadOnlyMode() && !isCreateNoOp(cq.getOperation())) {
-                    Misc.free(cq.getOperation());
-                    throw CairoException.readOnlyAccess();
-                }
-                // fall through
-            case CompiledQuery.DROP: {
                 try (
                         Operation op = cq.getOperation();
                         OperationFuture fut = op.execute(sqlCtx, state.getEventSubSequence())
                 ) {
                     awaitOperation(fut);
+                }
+                break;
+            }
+            case CompiledQuery.DROP: {
+                try (Operation op = cq.getOperation()) {
+                    final OperationFuture fut;
+                    if (ReadOnlyStatementGate.isRefusedOnReadOnly(type, op, engine.getConfiguration())) {
+                        final Lock lock = engine.acquireWriteFence();
+                        try {
+                            fut = op.execute(sqlCtx, state.getEventSubSequence());
+                        } finally {
+                            lock.unlock();
+                        }
+                    } else {
+                        fut = op.execute(sqlCtx, state.getEventSubSequence());
+                    }
+                    try (fut) {
+                        awaitOperation(fut);
+                    }
                 }
                 break;
             }
@@ -1325,27 +1338,6 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             }
         }
         sendExecDone(context, state, requestId, type, rowsAffected);
-    }
-
-    private boolean hasObject(CharSequence name, TableToken.Type type) {
-        final TableToken token = engine.getTableTokenIfExists(name);
-        return token != null && token.getType() == type;
-    }
-
-    /**
-     * Whether a CREATE ... IF NOT EXISTS finds an object of its kind, so that it succeeds and changes nothing, on a
-     * replica too.
-     */
-    private boolean isCreateNoOp(Operation op) {
-        return switch (op) {
-            case CreateLiveViewOperation lv ->
-                    lv.isIgnoreIfExists() && hasObject(lv.getViewName(), TableToken.Type.LIVE_VIEW);
-            case CreateMatViewOperation mv ->
-                    mv.ignoreIfExists() && hasObject(mv.getTableName(), TableToken.Type.MAT_VIEW);
-            case CreateTableOperation t -> t.ignoreIfExists() && hasObject(t.getTableName(), TableToken.Type.TABLE);
-            case CreateViewOperation v -> v.ignoreIfExists() && hasObject(v.getTableName(), TableToken.Type.VIEW);
-            default -> false;
-        };
     }
 
     private void finalizeHandshake(HttpConnectionContext context, QwpEgressProcessorState state) {

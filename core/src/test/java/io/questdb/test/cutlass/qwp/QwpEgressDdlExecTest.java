@@ -26,12 +26,15 @@ package io.questdb.test.cutlass.qwp;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.Os;
 import io.questdb.std.str.Path;
 import io.questdb.test.TestServerMain;
@@ -652,6 +655,80 @@ public class QwpEgressDdlExecTest extends AbstractQwpBootstrapTest {
                 // The stale plan took the writer once and the recompiled plan took it once more.
                 Assert.assertEquals(2, writerGetCount.get());
                 serverMain.assertSql("SELECT k, w FROM upd", expected);
+            }
+        });
+    }
+
+    @Test
+    public void testReadOnlyInstanceRefusesCreateIfNotExistsAndDrop() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain writable = startFragmented()) {
+                writable.execute("CREATE TABLE ro_base (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                writable.execute("INSERT INTO ro_base VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+                writable.execute("CREATE TABLE ro_plain (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                writable.execute("CREATE VIEW ro_view AS (SELECT ts, v FROM ro_base)");
+                writable.execute("CREATE MATERIALIZED VIEW ro_mv AS (SELECT ts, sum(v) s FROM ro_base SAMPLE BY 1d)");
+                final String lvBody = " FLUSH EVERY 1s START FROM BEGINNING AS ("
+                        + "SELECT ts, v, count(*) OVER (PARTITION BY v ORDER BY ts ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) AS rn FROM ro_base)";
+                writable.execute("CREATE LIVE VIEW ro_lv" + lvBody);
+                writable.awaitTable("ro_base");
+            }
+
+            try (final TestServerMain readOnly = startFragmented(
+                    PropertyKey.READ_ONLY_INSTANCE.getEnvVarName(), "true"
+            )) {
+                try (QwpQueryClient client = QwpQueryClient.fromConfig(
+                        "ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+                    for (String sql : new String[]{
+                            "CREATE TABLE IF NOT EXISTS ro_base (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                            "CREATE TABLE IF NOT EXISTS ro_base AS (SELECT * FROM ro_base) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                            "CREATE VIEW IF NOT EXISTS ro_view AS (SELECT ts, v FROM ro_base)",
+                            "CREATE MATERIALIZED VIEW IF NOT EXISTS ro_mv AS (SELECT ts, sum(v) s FROM ro_base SAMPLE BY 1d)",
+                            "CREATE LIVE VIEW IF NOT EXISTS ro_lv FLUSH EVERY 1s START FROM BEGINNING AS ("
+                                    + "SELECT ts, v, count(*) OVER (PARTITION BY v ORDER BY ts ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) AS rn FROM ro_base)",
+                            "DROP TABLE ro_plain",
+                            "DROP TABLE ro_base",
+                            "DROP LIVE VIEW ro_lv"
+                    }) {
+                        final AtomicReference<String> errorRef = new AtomicReference<>();
+                        final AtomicInteger execDoneCount = new AtomicInteger();
+                        client.execute(sql, new QwpColumnBatchHandler() {
+                            @Override
+                            public void onBatch(QwpColumnBatch batch) {
+                            }
+
+                            @Override
+                            public void onEnd(long totalRows) {
+                            }
+
+                            @Override
+                            public void onError(byte status, String message) {
+                                errorRef.set(message);
+                            }
+
+                            @Override
+                            public void onExecDone(short opType, long rowsAffected) {
+                                execDoneCount.incrementAndGet();
+                            }
+                        });
+                        Assert.assertEquals("read-only node must not EXEC_DONE: " + sql, 0, execDoneCount.get());
+                        Assert.assertNotNull("read-only node must error on: " + sql, errorRef.get());
+                        TestUtils.assertContains(errorRef.get(), CairoException.READ_ONLY_ACCESS_MESSAGE);
+                    }
+                }
+
+                // Neither the non-WAL table nor the live view may be dropped or have _lv.drop stamped.
+                Assert.assertNotNull(readOnly.getEngine().getTableTokenIfExists("ro_plain"));
+                final TableToken lvToken = readOnly.getEngine().getTableTokenIfExists("ro_lv");
+                Assert.assertNotNull(lvToken);
+                Assert.assertNotNull(readOnly.getEngine().getLiveViewRegistry().getViewInstance("ro_lv"));
+                try (Path sentinel = new Path()) {
+                    sentinel.of(readOnly.getEngine().getConfiguration().getDbRoot())
+                            .concat(lvToken)
+                            .concat("_lv.drop");
+                    Assert.assertFalse(FilesFacadeImpl.INSTANCE.exists(sentinel.$()));
+                }
             }
         });
     }

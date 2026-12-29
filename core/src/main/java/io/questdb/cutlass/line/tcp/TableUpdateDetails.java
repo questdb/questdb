@@ -332,7 +332,8 @@ public class TableUpdateDetails implements Closeable {
      * failure like {@code commit(false)}.
      */
     public void commitUnderRoleSwitchFence() throws CommitFailedException {
-        assert SuspensionScope.hasAnyRoleSwitchLock() : "the caller must hold the role-switch read lock";
+        assert SuspensionScope.hasRoleSwitchReadLock(SuspensionScope.scope(), engine.getRoleSwitchReadLock())
+                : "the caller must hold this engine's role-switch read lock";
         assert writerAPI.getUncommittedRowCount() > 0 : "a fenced commit has no rows to commit";
         if (!isCommitAdmitted()) {
             throw CairoException.readOnlyAccess();
