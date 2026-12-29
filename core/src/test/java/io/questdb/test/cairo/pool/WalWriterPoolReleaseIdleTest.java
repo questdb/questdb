@@ -234,6 +234,7 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                 }
                 if (!async && failWalRollbackError.get() && isCalledFrom("WalWriter.rollback0")
                         && failWalRollbackError.compareAndSet(true, false)) {
+                    isTrackingPostPoisonTruncate.set(true);
                     throw new CairoError("injected wal rollback0 Error");
                 }
                 if (!async
@@ -631,6 +632,8 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             final TableToken walExpelToken = engine.verifyTableName("t_wal_expel");
             final String pageCrossingStr = "y".repeat((int) configuration.getDataAppendPageSize() + 1024);
             final int[] expelWalId = {-1};
+            postPoisonTruncatedPaths.clear();
+            isTrackingPostPoisonTruncate.set(false);
             try {
                 try (WalWriter writer = engine.getWalWriter(walExpelToken)) {
                     expelWalId[0] = writer.getWalId();
@@ -649,8 +652,13 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             } finally {
                 failWalRollbackError.set(false);
                 failWalCloseNonFatal.set(false);
+                isTrackingPostPoisonTruncate.set(false);
                 engine.resetDurabilityFailure();
             }
+            Assert.assertTrue(
+                    "distressed WalWriter.doClose must not truncate files: " + postPoisonTruncatedPaths,
+                    postPoisonTruncatedPaths.isEmpty()
+            );
             Assert.assertTrue(expelWalId[0] > 0);
             Assert.assertFalse("expelled WalWriter WAL lock must be released", walLocker.isWalLocked(walExpelToken, expelWalId[0]));
             engine.releaseAllWalWriters();

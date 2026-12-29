@@ -1412,8 +1412,11 @@ public class CairoEngineTest extends AbstractCairoTest {
         final AtomicBoolean failCompositeCacheSourceClose = new AtomicBoolean();
         final AtomicBoolean failCompositeCacheTargetError = new AtomicBoolean();
         final AtomicBoolean failCompositeCacheDestroyDataSync = new AtomicBoolean();
+        final AtomicBoolean failCompositeCacheEvictSlot0DataSync = new AtomicBoolean();
         final AtomicBoolean failCompositeIndexedColIndex = new AtomicBoolean();
         final AtomicBoolean failResetReservationAbandonError = new AtomicBoolean();
+        final AtomicBoolean failResetReservationCol1Trim = new AtomicBoolean();
+        final AtomicBoolean failReleaseKeptColumnsColV = new AtomicBoolean();
         final AtomicBoolean failAdvanceEpochError = new AtomicBoolean();
         final AtomicBoolean trackPostPoisonTruncate = new AtomicBoolean();
         final AtomicReference<String> firstClosedTableDir = new AtomicReference<>();
@@ -1510,8 +1513,18 @@ public class CairoEngineTest extends AbstractCairoTest {
                         trackPostPoisonTruncate.set(true);
                         throw CairoException.critical(0).put("injected indexed frame column indexWriter failure");
                     }
+                    if (failReleaseKeptColumnsColV.get() && path.endsWith("v.d")
+                            && isCalledFrom("releaseKeptColumns")
+                            && failReleaseKeptColumnsColV.compareAndSet(true, false)) {
+                        trackPostPoisonTruncate.set(true);
+                        throw new CairoError("injected releaseKeptColumns v.d close Error");
+                    }
                 }
                 if (isCalledFrom("closeDetachedFrames")) {
+                    if (failCompositeCacheEvictSlot0DataSync.compareAndSet(true, false)) {
+                        trackPostPoisonTruncate.set(true);
+                        throw CairoException.dataSyncFailure(this, 5, "msync", "injected composite cache slot-0 data-sync EIO");
+                    }
                     if (failCompositeCacheSourceClose.compareAndSet(true, false)) {
                         throw CairoException.critical(0).put("injected composite cache source close failure");
                     }
@@ -1590,6 +1603,12 @@ public class CairoEngineTest extends AbstractCairoTest {
                 final String path = openFds.get(fd);
                 if (path != null) {
                     currentClosingTableDir.set(tableDirOf(path));
+                    if (failResetReservationCol1Trim.get() && path.endsWith("v.d")
+                            && isCalledFrom("resetReservation")
+                            && failResetReservationCol1Trim.compareAndSet(true, false)) {
+                        trackPostPoisonTruncate.set(true);
+                        throw new CairoError("injected resetReservation col-1 v.d trim Error");
+                    }
                     if (trackPostPoisonTruncate.get()) {
                         postPoisonTruncatedPaths.add(path);
                     }
@@ -2062,6 +2081,108 @@ public class CairoEngineTest extends AbstractCairoTest {
                         failResetReservationAbandonError.set(false);
                     }
                 }
+
+                // Case 8c: FrameImpl.releaseKeptColumns() when a kept column throws after resetReservation(true)
+                // succeeded must switch remaining keptCoveringIndexWriters to abandon() (no .pk/.pc0/.pci truncate).
+                for (int batch = 3; batch < 6; batch++) {
+                    execute("INSERT INTO tw_cfc_cover VALUES ('cov" + batch + "', " + batch + ", '2024-01-01T00:00:0" + batch + ".000000Z')");
+                    drainWalQueue();
+                }
+                engine.releaseAllWalWriters();
+                try (TableWriter checkWriter = engine.getWriter(cfcCoverToken, "verify-cfc-cover-release-kept")) {
+                    Assert.assertEquals(1, checkWriter.getCompositeFrameCache().getReusableCount(checkWriter.getTxn()));
+                }
+                postPoisonTruncatedPaths.clear();
+                trackPostPoisonTruncate.set(false);
+                failReleaseKeptColumnsColV.set(true);
+                try {
+                    engine.releaseAllWriters();
+                    Assert.fail("expected CairoError from FrameImpl.releaseKeptColumns() v.d close");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected releaseKeptColumns v.d close Error");
+                    Assert.assertFalse("releaseKeptColumns v.d close fault must have fired", failReleaseKeptColumnsColV.get());
+                } finally {
+                    failReleaseKeptColumnsColV.set(false);
+                    trackPostPoisonTruncate.set(false);
+                }
+                for (String truncated : postPoisonTruncatedPaths) {
+                    Assert.assertFalse(
+                            "keptCoveringIndexWriters must abandon without truncating after column close failed: " + truncated,
+                            truncated.endsWith(".pk") || truncated.contains(".pc") || truncated.endsWith(".pci")
+                    );
+                }
+
+                // Case 8d: FrameImpl.resetReservation(true) when column 1 (v.d) fails after column 0 (SYMBOL INDEX s)
+                // succeeded must run the backward pass on column 0 so column 0's indexWriter abandons without
+                // truncating s.k / s.v when releaseKeptColumns() closes column 0 first.
+                execute("CREATE TABLE tw_cfc_backpass (s SYMBOL INDEX, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken cfcBackpassToken = engine.verifyTableName("tw_cfc_backpass");
+                final String largeVarchar = "v".repeat((int) Files.PAGE_SIZE / 2);
+                for (int batch = 0; batch < 3; batch++) {
+                    execute("INSERT INTO tw_cfc_backpass VALUES "
+                            + "('bp" + batch + "a', '" + largeVarchar + "', '2024-01-01T00:00:0" + (batch * 2) + ".000000Z'), "
+                            + "('bp" + batch + "b', '" + largeVarchar + "', '2024-01-01T00:00:0" + (batch * 2 + 1) + ".000000Z')");
+                    drainWalQueue();
+                }
+                engine.releaseAllWalWriters();
+                try (TableWriter checkWriter = engine.getWriter(cfcBackpassToken, "verify-cfc-backpass")) {
+                    Assert.assertEquals(1, checkWriter.getCompositeFrameCache().getReusableCount(checkWriter.getTxn()));
+                }
+                postPoisonTruncatedPaths.clear();
+                trackPostPoisonTruncate.set(false);
+                failResetReservationCol1Trim.set(true);
+                try {
+                    engine.releaseAllWriters();
+                    Assert.fail("expected CairoError from FrameImpl.resetReservation(true) col-1 trim");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected resetReservation col-1 v.d trim Error");
+                    Assert.assertFalse("resetReservation col-1 trim fault must have fired", failResetReservationCol1Trim.get());
+                } finally {
+                    failResetReservationCol1Trim.set(false);
+                    trackPostPoisonTruncate.set(false);
+                }
+                for (String truncated : postPoisonTruncatedPaths) {
+                    Assert.assertFalse(
+                            "earlier indexed column 0 must not truncate .k/.v after later column failed in resetReservation: " + truncated,
+                            truncated.endsWith(".k") || truncated.endsWith(".v")
+                    );
+                }
+
+                // Case 8e: CompositeFrameCache.evictAll(true) with 2 cached partitions: a fatal data-sync failure on
+                // slot 0 must immediately poison engine so slot 1 skips trimUnused() during the same evictAll() pass.
+                execute("CREATE TABLE tw_cfc_two_slots (v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken cfcTwoSlotsToken = engine.verifyTableName("tw_cfc_two_slots");
+                for (int batch = 0; batch < 3; batch++) {
+                    execute("INSERT INTO tw_cfc_two_slots VALUES "
+                            + "('" + largeVarchar + "', '2024-01-01T00:00:0" + (batch * 2) + ".000000Z'), "
+                            + "('" + largeVarchar + "', '2024-01-01T00:00:0" + (batch * 2 + 1) + ".000000Z'), "
+                            + "('" + largeVarchar + "', '2024-01-02T00:00:0" + (batch * 2) + ".000000Z'), "
+                            + "('" + largeVarchar + "', '2024-01-02T00:00:0" + (batch * 2 + 1) + ".000000Z')");
+                    drainWalQueue();
+                }
+                engine.releaseAllWalWriters();
+                try (TableWriter checkWriter = engine.getWriter(cfcTwoSlotsToken, "verify-cfc-two-slots")) {
+                    Assert.assertEquals(2, checkWriter.getCompositeFrameCache().getReusableCount(checkWriter.getTxn()));
+                }
+                postPoisonTruncatedPaths.clear();
+                trackPostPoisonTruncate.set(false);
+                failCompositeCacheEvictSlot0DataSync.set(true);
+                try {
+                    engine.releaseAllWriters();
+                    Assert.fail("expected CairoError from two-slot CompositeFrameCache.evictAll(true)");
+                } catch (CairoError expected) {
+                    Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                    Assert.assertTrue(engine.isDurabilityFailed());
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected composite cache slot-0 data-sync EIO");
+                } finally {
+                    failCompositeCacheEvictSlot0DataSync.set(false);
+                    trackPostPoisonTruncate.set(false);
+                    engine.resetDurabilityFailure();
+                }
+                Assert.assertTrue(
+                        "slot 1 must skip trimUnused() after slot 0 poisoned engine in evictAll(true): " + postPoisonTruncatedPaths,
+                        postPoisonTruncatedPaths.isEmpty()
+                );
             } finally {
                 node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
                 node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "0");
