@@ -2430,6 +2430,41 @@ public class CheckpointTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCheckpointRestoreRemovesNonAttachedPartitionVersions() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "id1");
+            execute("create table test (ts timestamp, x long) timestamp(ts) partition by day wal");
+            execute("insert into test values ('2023-09-20T12:00:00.000000Z', 1), ('2023-09-21T12:00:00.000000Z', 2)");
+            drainWalQueue();
+            final File tableDir = new File(configuration.getDbRoot(), engine.verifyTableName("test").getDirName());
+
+            execute("checkpoint create");
+            try {
+                // A dropped day, an earlier version of an attached one, and a version created after the checkpoint.
+                final File[] versions = {
+                        new File(tableDir, "2023-09-19.0"),
+                        new File(tableDir, "2023-09-20.0"),
+                        new File(tableDir, "2023-09-21.99")
+                };
+                for (File version : versions) {
+                    Assert.assertTrue(version.mkdir());
+                }
+
+                engine.clear();
+                setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "id2");
+                engine.checkpointRecover();
+
+                for (File version : versions) {
+                    Assert.assertFalse(version.getName(), version.exists());
+                }
+                assertQuery("select x from test").expectSize().returns("x\n1\n2\n");
+            } finally {
+                engine.checkpointRelease();
+            }
+        });
+    }
+
+    @Test
     public void testCheckpointRecoverClearsStaleAdaptiveEpochAnchor() throws Exception {
         // Pinned rather than skipped, so it runs under every sweep: only a writer on an adaptive instance enrols
         // the restored table.
