@@ -701,6 +701,18 @@ public interface CairoConfiguration {
 
     long getMatViewRowsPerQueryEstimate();
 
+    /**
+     * @return the maximum native memory in bytes a single translated SYMBOL column in a
+     * materialized view may allocate for its key translation cache. {@code 0} disables caching.
+     */
+    long getMatViewSymbolTranslationCacheColumnMaxSize();
+
+    /**
+     * @return the shared global native memory limit in bytes across all materialized view
+     * symbol translation caches. {@code 0} disables caching.
+     */
+    long getMatViewSymbolTranslationCacheMaxSize();
+
     int getMaxCrashFiles();
 
     int getMaxFileNameLength();

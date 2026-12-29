@@ -325,6 +325,7 @@ public class CairoEngine implements Closeable, WriterSource {
     // with the version it last reconciled its adaptive durable-epoch anchor against, so it re-checks the anchor
     // after any role change, including a demote and promote that both land between two of its apply batches.
     private final AtomicLong localDurabilityPolicyVersion = new AtomicLong();
+    private final NativeMemoryBudget matViewSymbolTranslationCacheBudget;
     private final Queue<MatViewTimerTask> matViewTimerQueue;
     private final MessageBusImpl messageBus;
     private final Metrics metrics;
@@ -497,6 +498,7 @@ public class CairoEngine implements Closeable, WriterSource {
             // The adaptive durable-epoch pin outlives any pooled scoreboard instance: see restoreEpochPin().
             this.scoreboardPool = new TxnScoreboardPoolV2(configuration, this::restoreEpochPin);
             this.symbolMapCachePool = new SymbolMapCachePool(new NativeMemoryBudget(configuration.getSymbolCacheMaxSize()));
+            this.matViewSymbolTranslationCacheBudget = new NativeMemoryBudget(configuration.getMatViewSymbolTranslationCacheMaxSize());
             this.readerPool = new ReaderPool(configuration, scoreboardPool, symbolMapCachePool, messageBus, partitionOverwriteControl);
             this.sequencerMetadataPool = new SequencerMetadataPool(configuration, this);
             this.tableMetadataPool = new TableMetadataPool(configuration);
@@ -2649,6 +2651,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public @NotNull MatViewStateStore getMatViewStateStore() {
         return matViewStateStore;
+    }
+
+    public NativeMemoryBudget getMatViewSymbolTranslationCacheBudget() {
+        return matViewSymbolTranslationCacheBudget;
     }
 
     public Queue<MatViewTimerTask> getMatViewTimerQueue() {

@@ -117,7 +117,12 @@ public class MatViewStateStoreImpl implements MatViewStateStore {
     @Override
     public MatViewState addViewState(MatViewDefinition viewDefinition) {
         final TableToken viewToken = viewDefinition.getMatViewToken();
-        final MatViewState state = new MatViewState(viewDefinition, telemetryFacade);
+        final MatViewState state = new MatViewState(
+                viewDefinition,
+                telemetryFacade,
+                engine.getMatViewSymbolTranslationCacheBudget(),
+                engine.getConfiguration().getMatViewSymbolTranslationCacheColumnMaxSize()
+        );
 
         final MatViewState prevState = stateByTableDirName.putIfAbsent(viewToken.getDirName(), state);
         // WAL table directories are unique, so we don't expect previous value

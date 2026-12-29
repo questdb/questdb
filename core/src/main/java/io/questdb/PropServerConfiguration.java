@@ -445,6 +445,8 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int matViewRowExpiryCleanupMaxCachedPartitions;
     private final double matViewRowExpiryCleanupMinExpiredFraction;
     private final long matViewRowsPerQueryEstimate;
+    private final long matViewSymbolTranslationCacheColumnMaxSize;
+    private final long matViewSymbolTranslationCacheMaxSize;
     private final int maxFileNameLength;
     private final long maxHttpQueryResponseRowLimit;
     private final double maxRequiredDelimiterStdDev;
@@ -2023,6 +2025,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.matViewRefreshMaxClusters = getInt(properties, env, PropertyKey.CAIRO_MAT_VIEW_REFRESH_MAX_CLUSTERS, 32);
             this.queryMemoryLimitBytes = getLongSize(properties, env, PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             this.matViewRefreshMemoryLimitBytes = getLongSize(properties, env, PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 0);
+            this.matViewSymbolTranslationCacheMaxSize = getLongSize(properties, env, PropertyKey.CAIRO_MAT_VIEW_SYMBOL_TRANSLATION_CACHE_MAX_SIZE, 256L * Numbers.SIZE_1MB, 0);
+            this.matViewSymbolTranslationCacheColumnMaxSize = getLongSize(properties, env, PropertyKey.CAIRO_MAT_VIEW_SYMBOL_TRANSLATION_CACHE_COLUMN_MAX_SIZE, 64L * Numbers.SIZE_1MB, 0);
             this.walApplyMemoryLimitBytes = getLongSize(properties, env, PropertyKey.CAIRO_WAL_APPLY_MEMORY_LIMIT_BYTES, 0);
             this.liveViewRefreshMemoryLimitBytes = getLongSize(properties, env, PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 0);
             this.sqlCompileViewModelPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_SQL_COMPILE_VIEW_MODEL_POOL_CAPACITY, 8);
@@ -5375,6 +5379,16 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public long getMatViewRowsPerQueryEstimate() {
             return matViewRowsPerQueryEstimate;
+        }
+
+        @Override
+        public long getMatViewSymbolTranslationCacheColumnMaxSize() {
+            return matViewSymbolTranslationCacheColumnMaxSize;
+        }
+
+        @Override
+        public long getMatViewSymbolTranslationCacheMaxSize() {
+            return matViewSymbolTranslationCacheMaxSize;
         }
 
         @Override
