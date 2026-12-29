@@ -973,9 +973,10 @@ fn compare_compressed_sample(
                     Err(_) => return false,
                 },
             };
-            let bound = zstd::zstd_safe::compress_bound(plain_bytes.len());
-            if state.scratch.len() < bound {
-                state.scratch.resize(bound, 0);
+            let bound = zstd::zstd_safe::compress_bound(plain_bytes.len().max(split_bytes.len()));
+            if state.scratch.capacity() < bound {
+                state.scratch.clear();
+                state.scratch.reserve(bound);
             }
             let Ok(plain_compressed) = state
                 .compressor
