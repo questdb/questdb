@@ -330,7 +330,13 @@ when it is missing.
   the type they revert.
   - Good: `chore(build): speed up builds by recompiling only changed files`
   - Avoid: `chore(build): add incremental compilation to core`
-- PR bodies are short: bullets for the problem or feature, then the approach:
+- PR bodies are short: the tandem link if there is one, bullets for the problem
+  or feature, then the approach:
+  - A tandem change is a pair of PRs, one here and one in
+    `questdb/questdb-enterprise`, on branches of the same name. The first line
+    of each body links the other PR by number, followed by a blank line:
+    - Here: `Tandem: questdb/questdb-enterprise#NNN`
+    - In `questdb/questdb-enterprise`: `Tandem: questdb/questdb#NNN`
   - One bullet per net effect, at most 15 words. State what users gain or no
     longer suffer (for a technical type, developers), not what changed in the
     code. Put `Fixes #NNN` on the bullet for that issue.
@@ -350,7 +356,6 @@ when it is missing.
     bugs the PR ships with are the exception (below).
   - A change made for speed, or one on a data path, adds its JMH results as a
     table: case, before, after, with the slower cases included.
-  - Link tandem PRs on one line, by PR number.
   - Leave out what goes stale as the branch moves: commit hashes, a tandem
     PR's head and submodule pointers included, and counts of tests, files,
     lines or commits. The review records the revisions it reviewed.
