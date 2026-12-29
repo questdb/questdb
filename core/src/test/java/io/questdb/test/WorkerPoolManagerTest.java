@@ -611,6 +611,26 @@ public class WorkerPoolManagerTest {
     }
 
     @Test
+    public void testHaltPromotesErrorOverEarlierFreeOnExitFailure() {
+        final AtomicInteger closeOrder = new AtomicInteger();
+        final RuntimeException firstFailure = new RuntimeException("first non-error");
+        final Error laterError = new AssertionError("later fatal error");
+        final WorkerPool pool = new TestWorkerPool(workerPoolConfiguration("pool", 1));
+        pool.freeOnExit(new ThrowingCloseJob(firstFailure));
+        pool.freeOnExit(new ThrowingCloseJob(laterError));
+        pool.freeOnExit(new OrderedCloseJob(closeOrder, 0));
+        try {
+            pool.halt();
+            Assert.fail();
+        } catch (Error e) {
+            Assert.assertSame(laterError, e);
+            Assert.assertArrayEquals(new Throwable[]{firstFailure}, e.getSuppressed());
+        }
+        Assert.assertEquals(1, closeOrder.get());
+        Assert.assertTrue(pool.haltWithin(TimeUnit.SECONDS.toNanos(30)));
+    }
+
+    @Test
     public void testLineTcpPoolsHaltProducerBeforeWriter() {
         assertLineTcpHaltOrder(0, 0);
         assertLineTcpHaltOrder(0, 1);
@@ -1225,15 +1245,18 @@ public class WorkerPoolManagerTest {
     }
 
     private static final class ThrowingCloseJob implements Job, Closeable {
-        private final RuntimeException failure;
+        private final Throwable failure;
 
-        private ThrowingCloseJob(RuntimeException failure) {
+        private ThrowingCloseJob(Throwable failure) {
             this.failure = failure;
         }
 
         @Override
         public void close() {
-            throw failure;
+            if (failure instanceof Error err) {
+                throw err;
+            }
+            throw (RuntimeException) failure;
         }
 
         @Override

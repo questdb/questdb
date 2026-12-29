@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.pool;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EntryUnavailableException;
@@ -355,6 +356,140 @@ public class ReaderPoolTest extends AbstractCairoTest {
                 Assert.assertEquals(48, borrowed.size());
             }
             Assert.assertEquals(0, pool.getBusyCount());
+        }, new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getInactiveReaderMaxOpenPartitions() {
+                return 1;
+            }
+        });
+    }
+
+    @Test
+    public void testCloseIsolatesMetadataFailureAndPromotesError() throws Exception {
+        execute("CREATE TABLE fp_iso (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO fp_iso VALUES ('a', 1, '2024-01-01T00:00:00.000000Z'), ('b', 2, '2024-01-02T00:00:00.000000Z')");
+        final TableToken tableToken = engine.verifyTableName("fp_iso");
+        final AtomicBoolean isMetaMunmapFailing = new AtomicBoolean();
+        final AtomicBoolean isGoPassiveMunmapFailing = new AtomicBoolean();
+        final AtomicBoolean isMetaMunmapErrorFailing = new AtomicBoolean();
+        final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<Long, String> mappedAddrs = new ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                openFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                final String path = openFds.get(fd);
+                if (addr != -1 && path != null) {
+                    mappedAddrs.put(addr, path);
+                }
+                return addr;
+            }
+
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                final String path = mappedAddrs.get(address);
+                if (isMetaMunmapFailing.get() && path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isCalledFrom("TableReaderMetadata.close")
+                        && isMetaMunmapFailing.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected reader metadata munmap failure");
+                }
+                if (isGoPassiveMunmapFailing.get() && isCalledFrom("TableReader.goPassive")
+                        && isGoPassiveMunmapFailing.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected goPassive non-error failure");
+                }
+                if (isMetaMunmapErrorFailing.get() && path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isCalledFrom("TableReaderMetadata.close")
+                        && isMetaMunmapErrorFailing.compareAndSet(true, false)) {
+                    throw new CairoError("injected closeWithoutGoPassive metadata Error");
+                }
+                mappedAddrs.remove(address);
+                super.munmap(address, size, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+        };
+
+        assertWithPool(pool -> {
+            // Case 1: TableReader.close0() when metadata.close() throws on munmap must still close txFile,
+            // columns, symbolMapReaders, txnScoreboard, path, and columnVersionReader immediately, while keeping
+            // isOpen() == true so retry finishes metadata and tempMem8b without double-closing txnScoreboard.
+            final ReaderPool.R reader = pool.get(tableToken);
+            reader.openPartition(0);
+            reader.openPartition(1);
+            reader.getSymbolMapReader(0).valueOf(0);
+            isMetaMunmapFailing.set(true);
+            try {
+                reader.closeAndExpel();
+                Assert.fail("expected CairoException from TableReaderMetadata.close()");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected reader metadata munmap failure");
+                Assert.assertFalse("metadata munmap fault must have fired", isMetaMunmapFailing.get());
+            } finally {
+                isMetaMunmapFailing.set(false);
+            }
+            Assert.assertTrue("reader must remain open for retry while metadata is still mapped", reader.isOpen());
+            Assert.assertFalse("reader must no longer hold active txn", reader.isActive());
+            Assert.assertEquals(0, pool.getBusyCount());
+            // All non-metadata fds (txFile, columns, _cv, symbol map) must already be closed.
+            for (String openPath : openFds.values()) {
+                Assert.assertTrue(
+                        "only _meta fd may remain open after metadata close failure, found: " + openPath,
+                        openPath.endsWith(TableUtils.META_FILE_NAME)
+                );
+            }
+            // Retry finishes metadata and tempMem8b without double-decrementing txnScoreboard.
+            reader.close();
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertTrue("all fds must be closed after retry: " + openFds.values(), openFds.isEmpty());
+
+            // Case 2: ReaderPool.R.close() where goPassive() throws non-Error CairoException and
+            // closeWithoutGoPassive() throws CairoError must promote CairoError with goPassive()'s exception
+            // suppressed, expel the reader, and allow retry close to release remaining resources cleanly.
+            final ReaderPool.R reader2 = pool.get(tableToken);
+            reader2.openPartition(0);
+            reader2.openPartition(1);
+            isGoPassiveMunmapFailing.set(true);
+            isMetaMunmapErrorFailing.set(true);
+            try {
+                reader2.close();
+                Assert.fail("expected CairoError promoted from ReaderPool.R.close()");
+            } catch (CairoError expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected closeWithoutGoPassive metadata Error");
+                Assert.assertEquals("goPassive failure must be suppressed under Error", 1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected goPassive non-error failure");
+                Assert.assertFalse("goPassive fault must have fired", isGoPassiveMunmapFailing.get());
+                Assert.assertFalse("metadata Error fault must have fired", isMetaMunmapErrorFailing.get());
+            } finally {
+                isGoPassiveMunmapFailing.set(false);
+                isMetaMunmapErrorFailing.set(false);
+            }
+            Assert.assertEquals(0, pool.getBusyCount());
+            reader2.close();
+            Assert.assertFalse(reader2.isOpen());
+            Assert.assertTrue("all fds must be closed after Case 2 retry: " + openFds.values(), openFds.isEmpty());
+
+            // Verify scoreboard and pool remain healthy for subsequent readers.
+            try (ReaderPool.R fresh = pool.get(tableToken)) {
+                Assert.assertEquals(2, fresh.size());
+            }
         }, new DefaultTestCairoConfiguration(root) {
             @Override
             public @NotNull FilesFacade getFilesFacade() {
@@ -2167,6 +2302,19 @@ public class ReaderPoolTest extends AbstractCairoTest {
             pool.unlock(tableToken);
             Assert.assertEquals(1, counter.get());
         });
+    }
+
+    private static boolean isCalledFrom(String classAndMethod) {
+        final int dotIdx = classAndMethod.indexOf('.');
+        final String classSuffix = dotIdx > 0 ? "." + classAndMethod.substring(0, dotIdx) : null;
+        final String methodName = dotIdx > 0 ? classAndMethod.substring(dotIdx + 1) : classAndMethod;
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if (methodName.equals(frame.getMethodName())
+                    && (classSuffix == null || frame.getClassName().endsWith(classSuffix))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Locks the entry of the table on another thread, and unlocks it there when locked: the thread that locks must

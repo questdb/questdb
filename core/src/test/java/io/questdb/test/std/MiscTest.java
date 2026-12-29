@@ -199,6 +199,27 @@ public class MiscTest {
     }
 
     @Test
+    public void testFreeIfCloseableBestEffortPreferringErrorPromotesError() {
+        Assert.assertNull(Misc.freeIfCloseableBestEffortPreferringError(null, null));
+        Assert.assertNull(Misc.freeIfCloseableBestEffortPreferringError(null, "not-closeable"));
+
+        final RuntimeException first = new RuntimeException("first");
+        Assert.assertSame(first, Misc.freeIfCloseableBestEffortPreferringError(first, "not-closeable"));
+
+        final Error errorFailure = new AssertionError("error");
+        final TestCloseable errorThrowing = new TestCloseable(null, errorFailure);
+        Assert.assertSame(errorFailure, Misc.freeIfCloseableBestEffortPreferringError(first, errorThrowing));
+        Assert.assertEquals(1, errorThrowing.closeCount);
+        Assert.assertArrayEquals(new Throwable[]{first}, errorFailure.getSuppressed());
+
+        final RuntimeException later = new RuntimeException("later");
+        final TestCloseable laterThrowing = new TestCloseable(null, later);
+        Assert.assertSame(errorFailure, Misc.freeIfCloseableBestEffortPreferringError(errorFailure, laterThrowing));
+        Assert.assertEquals(1, laterThrowing.closeCount);
+        Assert.assertArrayEquals(new Throwable[]{first, later}, errorFailure.getSuppressed());
+    }
+
+    @Test
     public void testFreeObjListBestEffortNullsSlotsAndContinuesAfterFailures() {
         Assert.assertNull(Misc.freeObjListBestEffort(null, null));
         final RuntimeException existingPrimary = new RuntimeException("existing");
@@ -235,6 +256,39 @@ public class MiscTest {
         Assert.assertEquals(1, second.closeCount);
         Assert.assertEquals(1, third.closeCount);
         Assert.assertEquals(1, last.closeCount);
+    }
+
+    @Test
+    public void testFreeObjListIfCloseableBestEffortPreferringErrorPromotesError() {
+        Assert.assertNull(Misc.freeObjListIfCloseableBestEffortPreferringError(null, null));
+        final RuntimeException existingPrimary = new RuntimeException("existing");
+        Assert.assertSame(existingPrimary, Misc.freeObjListIfCloseableBestEffortPreferringError(existingPrimary, null));
+
+        final ObjList<Object> items = new ObjList<>();
+        final RuntimeException firstFailure = new RuntimeException("first");
+        final Error secondFailure = new AssertionError("second");
+        final RuntimeException thirdFailure = new RuntimeException("third");
+        final TestCloseable first = new TestCloseable(() -> Assert.assertNull(items.getQuick(2)), firstFailure);
+        final TestCloseable second = new TestCloseable(() -> Assert.assertNull(items.getQuick(3)), secondFailure);
+        final TestCloseable third = new TestCloseable(() -> Assert.assertNull(items.getQuick(4)), thirdFailure);
+        final TestCloseable last = new TestCloseable(() -> Assert.assertNull(items.getQuick(5)), null);
+        items.add(null);
+        items.add("not-closeable");
+        items.add(first);
+        items.add(second);
+        items.add(third);
+        items.add(last);
+
+        final Throwable result = Misc.freeObjListIfCloseableBestEffortPreferringError(null, items);
+        Assert.assertSame(secondFailure, result);
+        Assert.assertArrayEquals(new Throwable[]{firstFailure, thirdFailure}, secondFailure.getSuppressed());
+        Assert.assertEquals(1, first.closeCount);
+        Assert.assertEquals(1, second.closeCount);
+        Assert.assertEquals(1, third.closeCount);
+        Assert.assertEquals(1, last.closeCount);
+        for (int i = 0, n = items.size(); i < n; i++) {
+            Assert.assertNull(items.getQuick(i));
+        }
     }
 
     @Test

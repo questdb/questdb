@@ -29,20 +29,25 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.QdbrWalLocker;
 import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalListener;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.WalWriterMetadata;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -715,6 +720,124 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                 }
             } finally {
                 engine.setWalListener(prevListener);
+            }
+        });
+    }
+
+    @Test
+    public void testWalWriterMetadataCloseDoesNotDoubleCloseOrTruncateAliasedMemory() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean isMetaCloseFailing = new AtomicBoolean();
+        final AtomicBoolean isMetaMunmapFailing = new AtomicBoolean();
+        final AtomicInteger invalidFdCloses = new AtomicInteger();
+        final AtomicInteger metaMunmapCalls = new AtomicInteger();
+        final AtomicInteger metaTruncates = new AtomicInteger();
+        final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                if (fd == -1 && isCalledFrom("WalWriterMetadata.clear")) {
+                    invalidFdCloses.incrementAndGet();
+                }
+                final String path = openFds.remove(fd);
+                final boolean isClosed = super.close(fd);
+                if (path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isMetaCloseFailing.get() && isCalledFrom("WalWriterMetadata.clear")
+                        && isMetaCloseFailing.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected wal writer metadata close failure");
+                }
+                return isClosed;
+            }
+
+            @Override
+            public boolean closeRemove(long fd, LPSZ path) {
+                openFds.remove(fd);
+                return super.closeRemove(fd, path);
+            }
+
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                if (isCalledFrom("WalWriterMetadata.clear")) {
+                    metaMunmapCalls.incrementAndGet();
+                    if (isMetaMunmapFailing.get() && isMetaMunmapFailing.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected wal writer metadata munmap failure");
+                    }
+                }
+                super.munmap(address, size, memoryTag);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+
+            @Override
+            public boolean truncate(long fd, long size) {
+                final String path = openFds.get(fd);
+                if (path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isCalledFrom("WalWriterMetadata.clear")) {
+                    metaTruncates.incrementAndGet();
+                }
+                return super.truncate(fd, size);
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t_meta_alias (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t_meta_alias");
+
+            // Case 1: ff.close(_meta) throws during WalWriter.doClose().
+            // Aliased roMetaMem must NOT be re-closed (no ff.close(-1)).
+            try (WalWriter writer = engine.getWalWriter(token)) {
+                appendRow(writer, TS_1, 1);
+            }
+            invalidFdCloses.set(0);
+            metaTruncates.set(0);
+            isMetaCloseFailing.set(true);
+            try {
+                engine.releaseAllWalWriters();
+                Assert.fail("expected CairoException from WalWriterMetadata.clear() close");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected wal writer metadata close failure");
+                Assert.assertFalse("WalWriterMetadata close fault must have fired", isMetaCloseFailing.get());
+            } finally {
+                isMetaCloseFailing.set(false);
+            }
+            Assert.assertEquals("aliased roMetaMem must not be re-closed with fd=-1", 0, invalidFdCloses.get());
+
+            // Case 2: ff.munmap(_meta) throws during non-truncating WalWriterMetadata.close(false, ...).
+            // Aliased roMetaMem must NOT re-enter truncating MemoryCMARWImpl.close(true) (no second munmap or truncate).
+            final WalWriterMetadata walMeta = new WalWriterMetadata(ff);
+            try (Path metaDir = new Path()) {
+                metaDir.of(configuration.getDbRoot()).concat("wal_meta_alias_dir");
+                Assert.assertEquals(0, ff.mkdirs(metaDir.slash(), configuration.getMkDirMode()));
+                final int plen = metaDir.size();
+                walMeta.of(token, token.getTableId(), 1, -1, 0, 0, null);
+                walMeta.addColumn("x", ColumnType.INT, false, false, 0);
+                walMeta.addColumn("ts", ColumnType.TIMESTAMP, false, false, 0);
+                walMeta.switchTo(metaDir, plen, false);
+                invalidFdCloses.set(0);
+                metaMunmapCalls.set(0);
+                metaTruncates.set(0);
+                isMetaMunmapFailing.set(true);
+                try {
+                    walMeta.close(false, Vm.TRUNCATE_TO_POINTER);
+                    Assert.fail("expected CairoException from WalWriterMetadata.clear() munmap");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected wal writer metadata munmap failure");
+                    Assert.assertFalse("WalWriterMetadata munmap fault must have fired", isMetaMunmapFailing.get());
+                } finally {
+                    isMetaMunmapFailing.set(false);
+                }
+                Assert.assertEquals("aliased roMetaMem must not run a second munmap", 1, metaMunmapCalls.get());
+                Assert.assertEquals("aliased roMetaMem must not truncate _meta during non-truncating close", 0, metaTruncates.get());
+                Assert.assertEquals("aliased roMetaMem must not issue ff.close(-1)", 0, invalidFdCloses.get());
+            } finally {
+                walMeta.close(false, Vm.TRUNCATE_TO_POINTER);
             }
         });
     }

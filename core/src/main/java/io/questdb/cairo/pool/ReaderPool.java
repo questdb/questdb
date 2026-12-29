@@ -236,17 +236,18 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
                     try {
                         goPassive();
                     } catch (Throwable th) {
+                        Throwable failure = th;
                         try {
                             closeWithoutGoPassive();
                         } catch (Throwable closeFailure) {
-                            Misc.foldCleanupFailure(th, closeFailure);
+                            failure = Misc.foldCleanupFailurePreferringError(failure, closeFailure);
                         } finally {
                             if (pool != null) {
                                 pool.expelFromPool(this);
                             }
                             goodbye();
                         }
-                        throw th;
+                        CairoException.rethrowCleanupFailure(failure);
                     }
                     if (pool == null || entry == null || !pool.returnToPool(this)) {
                         closeWithoutGoPassive();
