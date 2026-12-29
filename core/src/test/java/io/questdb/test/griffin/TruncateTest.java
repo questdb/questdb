@@ -825,6 +825,28 @@ public class TruncateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTruncateLockedReaderReportsTablePosition() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE b (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO a VALUES (1, 0)");
+            execute("INSERT INTO b VALUES (2, 0)");
+
+            final String sql = "TRUNCATE TABLE IF EXISTS missing, a, b KEEP SYMBOL MAPS";
+            try (TableReader ignored = getReader("b")) {
+                assertExceptionNoLeakCheck(
+                        sql,
+                        sql.indexOf(", b") + 2,
+                        "there is an active query against 'b'. Try again."
+                );
+            }
+
+            assertQuery("SELECT x FROM a").noLeakCheck().expectSize().returns("x\n");
+            assertQuery("SELECT x FROM b").noLeakCheck().expectSize().returns("x\n2\n");
+        });
+    }
+
+    @Test
     public void testTruncateOpenReader() throws Exception {
         assertMemoryLeak(() -> {
             createX(1_000_000);

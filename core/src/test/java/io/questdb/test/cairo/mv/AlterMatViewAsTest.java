@@ -3897,37 +3897,6 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPassthroughTimestampCheckOrder() throws Exception {
-        // The rule comes after the designated timestamp check, so a SQL without the view's designated timestamp keeps
-        // that error, and before the column checks, so a shifted timestamp fails on the rule first. An aggregating view
-        // buckets the base's designated timestamp, which the passthrough rule does not apply to.
-        assertMemoryLeak(() -> {
-            createPassthroughBase();
-            execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h) PARTITION BY DAY");
-            drainWalAndMatViewQueues();
-            final String noDesignated = "materialized view query must produce the view's designated timestamp as its designated timestamp [column=ts, type=TIMESTAMP]";
-            final String head = "ALTER MATERIALIZED VIEW pv AS (";
-            final String[][] notDesignated = {
-                    {"SELECT ts2 AS ts, sym, price FROM base", "ts2"},
-                    {"SELECT null::TIMESTAMP AS ts, sym, price FROM base", "::"},
-                    {"SELECT ts::TIMESTAMP_NS AS ts, sym, price FROM base", "::"},
-                    {"SELECT ts AS ts0, sym, price FROM base", "SELECT"}
-            };
-            for (String[] shape : notDesignated) {
-                assertAlterRefused("pv", head + shape[0] + ')', head.length() + shape[0].indexOf(shape[1]), noDesignated);
-            }
-            assertPassthroughAlterRefused("pv", "SELECT dateadd('m', 15, ts) AS ts, sym, price AS px FROM base", "dateadd");
-
-            execute("ALTER MATERIALIZED VIEW price_1h AS (SELECT timestamp_floor('1h', ts) AS ts, sym, last(price) AS price FROM base ORDER BY ts)");
-            drainWalQueue();
-            execute("INSERT INTO base VALUES ('2024-01-01T12:10:00.000000Z', '2024-01-01T12:30:00.000000Z', 'c', 3.0)");
-            drainWalAndMatViewQueues();
-            assertViewStatus("price_1h", "valid", "");
-            assertQuery("price_1h").timestamp("ts").noLeakCheck().expectSize().returns(PASSTHROUGH_VIEW_ROWS + "2024-01-01T12:00:00.000000Z\tc\t3.0\n");
-        });
-    }
-
-    @Test
     public void testPassthroughBaseReplacedDuringCompile() throws Exception {
         // When a drop and recreate replaces the base table of a passthrough view during compilation,
         // compileInner() retries the statement instead of failing with a passthrough base-table mismatch.
@@ -3961,6 +3930,105 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                     ts\tsym\tprice
                     2024-01-03T00:10:00.000000Z\td\t21.0
                     """);
+        });
+    }
+
+    @Test
+    public void testPassthroughBaseReplacedOverRegularViewDuringCompile() throws Exception {
+        // When a passthrough ALTER MATERIALIZED VIEW ... AS reads through a regular view that temporarily
+        // binds to another live table while the resolved base table is replaced, isBaseTableScan() detects
+        // the stale baseTableToken via checkLiveToken(engine, baseTableToken) before rejecting the query as
+        // non-passthrough, so compileInner() retries once the view points back to the recreated base table.
+        assertMemoryLeak(() -> {
+            createBase("base");
+            createBase("other");
+            execute("CREATE VIEW v AS (SELECT ts, sym, price FROM base)");
+            execute("CREATE MATERIALIZED VIEW pv AS (SELECT ts, sym, price FROM base) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            final String viewSql = "SELECT ts, sym, price FROM v";
+            final AtomicInteger compileCount = new AtomicInteger();
+            try (
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public void setMatViewCompile(boolean isMatViewCompile) {
+                            super.setMatViewCompile(isMatViewCompile);
+                            if (!isMatViewCompile && compileCount.get() == 1) {
+                                try {
+                                    execute("ALTER VIEW v AS (SELECT ts, sym, price FROM base)");
+                                } catch (Exception e) {
+                                    throw new AssertionError(e);
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void setViewSqlCompile(boolean isViewSqlCompile) {
+                            super.setViewSqlCompile(isViewSqlCompile);
+                            if (isViewSqlCompile && compileCount.getAndIncrement() == 0) {
+                                try {
+                                    execute("ALTER VIEW v AS (SELECT ts, sym, price FROM other)");
+                                    execute("DROP TABLE base");
+                                    createBase("base");
+                                } catch (Exception e) {
+                                    throw new AssertionError(e);
+                                }
+                            }
+                        }
+                    };
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                context.with(sqlExecutionContext.getSecurityContext());
+                compiler.compile("ALTER MATERIALIZED VIEW pv AS (" + viewSql + ")", context);
+            }
+
+            Assert.assertEquals(2, compileCount.get());
+            drainWalAndMatViewQueues();
+            final MatViewDefinition def = engine.getDependentViewGraph().getViewDefinition(engine.verifyTableName("pv"));
+            Assert.assertEquals("base", def.getBaseTableName());
+            Assert.assertEquals(viewSql, def.getMatViewSql());
+
+            execute("INSERT INTO base VALUES ('a', 5.0, 1.0, '2024-01-01T00:10:00.000000Z')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW pv RESUME SKIP BACKLOG");
+            execute("REFRESH MATERIALIZED VIEW pv FULL");
+            drainWalAndMatViewQueues();
+            assertViewStatus("pv", "valid", "");
+            assertQuery("pv").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    ts\tsym\tprice
+                    2024-01-01T00:10:00.000000Z\ta\t5.0
+                    """);
+        });
+    }
+
+    @Test
+    public void testPassthroughTimestampCheckOrder() throws Exception {
+        // The rule comes after the designated timestamp check, so a SQL without the view's designated timestamp keeps
+        // that error, and before the column checks, so a shifted timestamp fails on the rule first. An aggregating view
+        // buckets the base's designated timestamp, which the passthrough rule does not apply to.
+        assertMemoryLeak(() -> {
+            createPassthroughBase();
+            execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            final String noDesignated = "materialized view query must produce the view's designated timestamp as its designated timestamp [column=ts, type=TIMESTAMP]";
+            final String head = "ALTER MATERIALIZED VIEW pv AS (";
+            final String[][] notDesignated = {
+                    {"SELECT ts2 AS ts, sym, price FROM base", "ts2"},
+                    {"SELECT null::TIMESTAMP AS ts, sym, price FROM base", "::"},
+                    {"SELECT ts::TIMESTAMP_NS AS ts, sym, price FROM base", "::"},
+                    {"SELECT ts AS ts0, sym, price FROM base", "SELECT"}
+            };
+            for (String[] shape : notDesignated) {
+                assertAlterRefused("pv", head + shape[0] + ')', head.length() + shape[0].indexOf(shape[1]), noDesignated);
+            }
+            assertPassthroughAlterRefused("pv", "SELECT dateadd('m', 15, ts) AS ts, sym, price AS px FROM base", "dateadd");
+
+            execute("ALTER MATERIALIZED VIEW price_1h AS (SELECT timestamp_floor('1h', ts) AS ts, sym, last(price) AS price FROM base ORDER BY ts)");
+            drainWalQueue();
+            execute("INSERT INTO base VALUES ('2024-01-01T12:10:00.000000Z', '2024-01-01T12:30:00.000000Z', 'c', 3.0)");
+            drainWalAndMatViewQueues();
+            assertViewStatus("price_1h", "valid", "");
+            assertQuery("price_1h").timestamp("ts").noLeakCheck().expectSize().returns(PASSTHROUGH_VIEW_ROWS + "2024-01-01T12:00:00.000000Z\tc\t3.0\n");
         });
     }
 

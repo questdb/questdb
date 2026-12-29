@@ -49,6 +49,8 @@ import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.ExpiryPolicyVersionChangedException;
+import io.questdb.griffin.ExpiryReadPolicy;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -4021,6 +4023,70 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             x\ts\tts
                             1\ta\t1970-01-01T00:00:00.000000Z
                             """);
+        });
+    }
+
+    @Test
+    public void testCompileRejectExpiryOnEntryRetryPolicy() throws Exception {
+        // When a caller enters compile() in REJECT row-expiry mode, compileInner() still retries a regular
+        // TableReferenceOutOfDateException (such as a table replace), but lets ExpiryPolicyVersionChangedException
+        // escape on the first attempt so the caller can re-read the policy.
+        assertMemoryLeak(() -> {
+            final String createSql = "CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL";
+            execute(createSql);
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, count() AS cnt FROM t SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            // Case 1: regular TableReferenceOutOfDateException still retries even under REJECT on entry.
+            final AtomicInteger replaceAccesses = new AtomicInteger();
+            try (
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public TableRecordMetadata getMetadataForWrite(TableToken tableToken, long desiredVersion) {
+                            if (Chars.equals(tableToken.getTableName(), "t") && replaceAccesses.getAndIncrement() == 0) {
+                                replaceTable(createSql);
+                            }
+                            return super.getMetadataForWrite(tableToken, desiredVersion);
+                        }
+                    };
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                context.with(sqlExecutionContext.getSecurityContext());
+                context.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, "probe_mv");
+                final CompiledQuery cq = compiler.compile("ALTER TABLE t ADD COLUMN y INT", context);
+                freeCompiled(cq);
+            }
+            Assert.assertEquals(2, replaceAccesses.get());
+
+            // Case 2: ExpiryPolicyVersionChangedException escapes without retry under REJECT on entry.
+            final TableToken mvToken = engine.verifyTableName("mv");
+            final AtomicInteger expiryCompiles = new AtomicInteger();
+            final long errorsBefore = engine.getMetrics().healthMetrics().queryErrorCounter();
+            engine.getMetadataCache().markExpiryPolicyPossible(mvToken.getTableId());
+            try (
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public TableToken getTableTokenIfExists(CharSequence tableName) {
+                            if (Chars.equals(tableName, "mv")) {
+                                expiryCompiles.incrementAndGet();
+                            }
+                            return super.getTableTokenIfExists(tableName);
+                        }
+                    };
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                context.with(sqlExecutionContext.getSecurityContext());
+                context.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, "probe_mv");
+                try {
+                    freeCompiled(compiler.compile("SELECT * FROM mv", context));
+                    Assert.fail("expected ExpiryPolicyVersionChangedException");
+                } catch (ExpiryPolicyVersionChangedException expected) {
+                    Assert.assertEquals(1, expiryCompiles.get());
+                    Assert.assertEquals(errorsBefore + 1, engine.getMetrics().healthMetrics().queryErrorCounter());
+                }
+            } finally {
+                engine.getMetadataCache().cancelExpiryPolicyUpdate(mvToken.getTableId());
+            }
         });
     }
 

@@ -1364,12 +1364,13 @@ public class CreateMatViewTest extends AbstractCairoTest {
     @Test
     public void testCreateMatViewJoinDroppedOrRenamedToBaseAfterBind() throws Exception {
         // When a joined table is dropped or renamed over the base table between bind and plan validation,
-        // isBaseTableScan() detects the stale token (both via checkLiveToken() when current == null and via the
-        // same-directory check when a table is renamed to the base name) and retries instead of throwing an NPE.
+        // SamplingGrid.readTimestampFloorAlignment() calls isBaseTableScan(), which detects the stale token
+        // before validateStride() rejects the 1500n stride on the microsecond base table and before
+        // PlanTables.refresh() runs, retrying so the second bind reports the missing table.
         assertMemoryLeak(() -> {
             final String createViewSql = "CREATE MATERIALIZED VIEW mv_join_stale WITH BASE " + TABLE1
-                    + " AS (SELECT d.name, t.ts, avg(t.v) AS avg_v FROM " + TABLE1
-                    + " t JOIN dim d ON (k) SAMPLE BY 1h) PARTITION BY DAY";
+                    + " AS (SELECT timestamp_floor('1500n', d.ts) AS ts, avg(t.v) AS avg_v FROM " + TABLE1
+                    + " t JOIN dim d ON (k) GROUP BY ts) PARTITION BY DAY";
             for (int mode = 0; mode < 2; mode++) {
                 final boolean isRenameToBase = mode == 1;
                 createTable(TABLE1);
@@ -1873,6 +1874,84 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .fails(64, "base table has to be WAL enabled");
             assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughOverViewTargetChangedAfterBind() throws Exception {
+        // When a passthrough CREATE MATERIALIZED VIEW reads through a regular view whose bound target table is
+        // dropped, renamed to the base name, or mid-rename (aliased to the base name under the same directory)
+        // between bind and plan validation, isPassthroughQuery() -> isBaseTableScan() detects the stale token
+        // before rejecting the query as non-passthrough and retries.
+        assertMemoryLeak(() -> {
+            final String createViewSql = "CREATE MATERIALIZED VIEW mv_pass_view WITH BASE " + TABLE1
+                    + " AS (SELECT ts, k, v FROM v) PARTITION BY DAY";
+            for (int mode = 0; mode < 3; mode++) {
+                final int currentMode = mode;
+                createTable(TABLE1);
+                execute("CREATE TABLE dim (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken dimToken = engine.verifyTableName("dim");
+                execute("CREATE VIEW v AS (SELECT ts, k, v FROM " + TABLE1 + ")");
+
+                final AtomicInteger bindCount = new AtomicInteger();
+                final TableToken[] aliasToken = new TableToken[1];
+                try (
+                        SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                            @Override
+                            public void setMatViewCompile(boolean isMatViewCompile) {
+                                super.setMatViewCompile(isMatViewCompile);
+                                if (isMatViewCompile && currentMode == 2 && bindCount.get() == 1 && aliasToken[0] != null) {
+                                    engine.getTableNameRegistry().removeAlias(aliasToken[0]);
+                                    aliasToken[0] = null;
+                                    try {
+                                        execute("RENAME TABLE dim TO " + TABLE1);
+                                    } catch (Exception e) {
+                                        throw new AssertionError(e);
+                                    }
+                                }
+                                if (!isMatViewCompile && bindCount.getAndIncrement() == 0) {
+                                    try {
+                                        if (currentMode == 0) {
+                                            execute("DROP TABLE dim");
+                                        } else if (currentMode == 1) {
+                                            execute("DROP TABLE " + TABLE1);
+                                            execute("RENAME TABLE dim TO " + TABLE1);
+                                        } else {
+                                            execute("DROP TABLE " + TABLE1);
+                                            aliasToken[0] = engine.getTableNameRegistry().addTableAlias(TABLE1, dimToken);
+                                            Assert.assertNotNull(aliasToken[0]);
+                                        }
+                                    } catch (Exception e) {
+                                        throw new AssertionError(e);
+                                    }
+                                }
+                            }
+                        };
+                        SqlCompiler compiler = engine.getSqlCompiler()
+                ) {
+                    context.with(sqlExecutionContext.getSecurityContext());
+                    try (Operation op = compiler.compile(createViewSql, context).getOperation()) {
+                        execute("ALTER VIEW v AS (SELECT ts, k, v FROM dim)");
+                        try (OperationFuture future = op.execute(context, null)) {
+                            future.await();
+                            Assert.fail("expected SqlException for mode " + currentMode);
+                        } catch (SqlException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "table does not exist [table=dim]");
+                        }
+                    }
+                } finally {
+                    if (aliasToken[0] != null) {
+                        engine.getTableNameRegistry().removeAlias(aliasToken[0]);
+                        aliasToken[0] = null;
+                    }
+                }
+                Assert.assertEquals("mode=" + currentMode, 2, bindCount.get());
+                assertNull(getMatViewDefinition("mv_pass_view"));
+                execute("DROP VIEW IF EXISTS v");
+                execute("DROP TABLE IF EXISTS " + TABLE1);
+                execute("DROP TABLE IF EXISTS dim");
+                drainWalQueue();
+            }
         });
     }
 
