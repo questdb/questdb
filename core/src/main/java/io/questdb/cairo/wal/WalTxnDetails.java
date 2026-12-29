@@ -622,8 +622,9 @@ public class WalTxnDetails implements QuietCloseable {
             // versions wrote record 0 here.
             long minTimestamp = committedRowsCount > 0 ? sortedBySegmentTxnSlice.getMinTimestamp(i) : Long.MAX_VALUE;
             long maxTimestamp = committedRowsCount > 0 ? sortedBySegmentTxnSlice.getMaxTimestamp(i) : Long.MIN_VALUE;
-            allInOrder = allInOrder && minTimestamp >= copyTasks.getMaxTimestamp() && sortedBySegmentTxnSlice.isTxnDataInOrder(i);
-            copyTasks.addTxn(roLo, relativeSeqTxn, committedRowsCount, copyTaskCount, minTimestamp, maxTimestamp);
+            boolean isTxnDataInOrder = sortedBySegmentTxnSlice.isTxnDataInOrder(i);
+            allInOrder = allInOrder && minTimestamp >= copyTasks.getMaxTimestamp() && isTxnDataInOrder;
+            copyTasks.addTxn(roLo, relativeSeqTxn, committedRowsCount, copyTaskCount, minTimestamp, maxTimestamp, isTxnDataInOrder);
 
             if (prevRoHi != -1 && prevRoHi != roLo) {
                 // In theory it's possible but in practice it should not happen
