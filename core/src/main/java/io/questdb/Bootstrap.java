@@ -213,6 +213,7 @@ public class Bootstrap {
             }
 
             Files.FS_CACHE_ENABLED = config.getCairoConfiguration().getFileDescriptorCacheEnabled();
+            Files.isMmapGrowthEnabled = config.getCairoConfiguration().isMmapGrowthEnabled();
             Files.RMDIR_MAX_DEPTH = config.getCairoConfiguration().getRmdirMaxDepth();
             LogLevel.init(config.getCairoConfiguration());
             if (LogLevel.TIMESTAMP_TIMEZONE != null) {

@@ -35,7 +35,17 @@ import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
 public class FilesFacadeImpl implements FilesFacade {
-    public static final FilesFacade INSTANCE = new FilesFacadeImpl();
+    public static final FilesFacade INSTANCE = new FilesFacadeImpl() {
+        @Override
+        public long mapReadOnly(long fd, long address, long previousSize, long size, int flags, int tag, MmapCache.Mapping mapping) {
+            return Files.mapReadOnly(fd, address, previousSize, size, flags, tag, mapping);
+        }
+
+        @Override
+        public long openRO(LPSZ name, MmapCache.Mapping mapping) {
+            return Files.openRO(name, mapping);
+        }
+    };
     public static final int _16M = 16 * 1024 * 1024;
     private final static Log LOG = LogFactory.getLog(FilesFacadeImpl.class);
     private static final long ZFS_MAGIC_NUMBER = 0x2fc12fc1;

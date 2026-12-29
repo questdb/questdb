@@ -23,10 +23,13 @@
 
 package io.questdb.test.cairo.idx;
 
+import io.questdb.cairo.IndexFrameCursor;
 import io.questdb.cairo.idx.BitmapIndexFwdReader;
 import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.BitmapIndexWriter;
+import io.questdb.cairo.idx.IndexFrame;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
@@ -41,6 +44,79 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class BitmapIndexLongSeekTest extends AbstractCairoTest {
+    @Test
+    public void testActiveCursorsKeepTheirOwnPosition() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                final int plen = path.size();
+                BitmapIndexTest.create(configuration, path, "shared", 32);
+                try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "shared", COLUMN_NAME_TXN_NONE)) {
+                    for (int i = 0; i < 8192; i++) {
+                        writer.add((i & 1) == 0 ? 1 : 3, i);
+                    }
+                }
+                try (BitmapIndexFwdReader reader = new BitmapIndexFwdReader(configuration, path.trimTo(plen), "shared", COLUMN_NAME_TXN_NONE, -1, 0)) {
+                    BitmapIndexFwdReader.isBlockHopCounterEnabled = true;
+                    BitmapIndexFwdReader.resetTestCounters();
+                    try (
+                            RowCursor even = reader.getCursor(1, 8126, 8132);
+                            RowCursor odd = reader.getCursor(3, 8185, 8191);
+                            RowCursor empty = reader.getCursor(2, 8185, 8191)
+                    ) {
+                        assertFalse(empty.hasNext());
+                        for (int i = 0; i < 4; i++) {
+                            assertTrue(even.hasNext());
+                            assertEquals(2 * i, even.next());
+                            assertTrue(odd.hasNext());
+                            assertEquals(2 * i, odd.next());
+                        }
+                        assertFalse(even.hasNext());
+                        assertFalse(odd.hasNext());
+                        // One forward hop per key. Only the even lookup crosses back one block.
+                        assertEquals(4, BitmapIndexFwdReader.testRangeCountBlockHops.get());
+                    } finally {
+                        BitmapIndexFwdReader.isBlockHopCounterEnabled = false;
+                        BitmapIndexFwdReader.resetTestCounters();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFrameSeekAndNullPrefix() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    Path path = new Path().of(configuration.getDbRoot());
+                    DirectLongList rows = new DirectLongList(2, MemoryTag.NATIVE_LONG_LIST)
+            ) {
+                final int plen = path.size();
+                BitmapIndexTest.create(configuration, path, "frames", 32);
+                try (BitmapIndexFwdReader reader = new BitmapIndexFwdReader(configuration, path.trimTo(plen), "frames", COLUMN_NAME_TXN_NONE, -1, 3)) {
+                    final IndexFrameCursor nulls = reader.getFrameCursor(0, 1, 10, null, rows);
+                    assertEquals(2, nulls.nextIndexFrame().getSize());
+                    assertEquals(1, rows.get(0));
+                    assertEquals(2, rows.get(1));
+                    assertEquals(IndexFrame.NULL_INSTANCE, nulls.nextIndexFrame());
+                }
+                try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "frames", COLUMN_NAME_TXN_NONE)) {
+                    for (int i = 3; i < 131; i++) {
+                        writer.add(1, i);
+                    }
+                }
+                try (BitmapIndexFwdReader reader = new BitmapIndexFwdReader(configuration, path.trimTo(plen), "frames", COLUMN_NAME_TXN_NONE, -1, 3)) {
+                    final IndexFrameCursor cursor = reader.getFrameCursor(1, 128, 130);
+                    final IndexFrame frame = cursor.nextIndexFrame();
+                    assertEquals(3, frame.getSize());
+                    for (int i = 0; i < 3; i++) {
+                        assertEquals(128 + i, Unsafe.getLong(frame.getAddress() + i * Long.BYTES));
+                    }
+                    assertEquals(IndexFrame.NULL_INSTANCE, cursor.nextIndexFrame());
+                }
+            }
+        });
+    }
+
     @Test
     public void testGlobalFrontRangeKeepsForwardSeek() throws Exception {
         assertMemoryLeak(() -> {

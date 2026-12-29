@@ -945,19 +945,18 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
             return;
         }
 
-        // Grow both mappings. A kept-open column serves one piece after another, and a later piece - or the next
-        // commit's plan, while the frame is cached - can reach higher than the first did. The files only grow at their
-        // tails and every caller takes the addresses afresh after this call, so each mapping is remapped bigger.
+        // A later piece or commit can reach higher. Reserve on the first growth of each vector
+        // independently. An auxiliary vector can grow without adding any data bytes.
         auxMapAddr = auxMapAddr == 0
                 ? TableUtils.mapRO(ff, auxFd, newAuxMemSize, 0, MEMORY_TAG)
-                : TableUtils.mremap(ff, auxFd, auxMapAddr, auxMapSize, newAuxMemSize, Files.MAP_RO, MEMORY_TAG);
+                : TableUtils.mremap(ff, auxFd, auxMapAddr, auxMapSize, newAuxMemSize, Files.MAP_RO_GROW, MEMORY_TAG);
         auxMapSize = newAuxMemSize;
 
         final long newDataMemSize = columnTypeDriver.getDataVectorSize(auxMapAddr, 0, mapHi - columnTop - 1);
         if (newDataMemSize > dataMapSize) {
             dataMapAddr = dataMapAddr == 0
                     ? TableUtils.mapRO(ff, dataFd, newDataMemSize, 0, MEMORY_TAG)
-                    : TableUtils.mremap(ff, dataFd, dataMapAddr, dataMapSize, newDataMemSize, Files.MAP_RO, MEMORY_TAG);
+                    : TableUtils.mremap(ff, dataFd, dataMapAddr, dataMapSize, newDataMemSize, Files.MAP_RO_GROW, MEMORY_TAG);
             dataMapSize = newDataMemSize;
         }
     }

@@ -64,6 +64,10 @@ public final class Files {
     // device honours in full.
     public static final long MADV_WILLNEED_REQUEST_SIZE = 128 * 1024;
     public static final int MAP_RO = 1;
+    // The cache consumes these hints. Both modes map read-only at the OS.
+    // Columns can earn a reserve on growth. Active files get one immediately.
+    public static final int MAP_RO_COLUMN = MAP_RO | 8;
+    public static final int MAP_RO_GROW = MAP_RO | 4;
     public static final int MAP_RW = 2;
     public static final int NFS_MAGIC = 0x6969;
     public static final long PAGE_SIZE;
@@ -99,6 +103,7 @@ public final class Files {
     private static final MmapCache mmapCache = MmapCache.INSTANCE;
     public static boolean ASYNC_MUNMAP_ENABLED = false;
     public static boolean FS_CACHE_ENABLED = true;
+    public static boolean isMmapGrowthEnabled = true;
 
     // Maximum recursion depth when deleting the database directory.
     // Recursion starts at depth 0 for the root directory (e.g., "db").
@@ -376,6 +381,12 @@ public final class Files {
         }
         // current directory
         return 0L;
+    }
+
+    /** Allows a test to hold the descriptor cache monitor during reader growth. */
+    @TestOnly
+    public static Object getFdCacheLock() {
+        return fdCache;
     }
 
     public static long getFdReuseCount() {
@@ -1098,6 +1109,18 @@ public final class Files {
         return false;
     }
 
+    static long mapReadOnly(long fd, long address, long previousSize, long size, int flags, int tag, MmapCache.Mapping mapping) {
+        final int osFd = fdCache.toOsFd(fd);
+        long key = mapping.fileKey(fd);
+        if (key == 0) {
+            key = fdCache.toMmapCacheKey(fd);
+            mapping.of(fd, key);
+        }
+        return previousSize == 0
+                ? mmapCache.cacheMmap(osFd, key, size, 0, flags, tag, mapping)
+                : mmapCache.mremap(osFd, key, address, previousSize, size, 0, flags, tag, mapping);
+    }
+
     static native long mmap0(int fd, long len, long offset, int flags, long baseAddress);
 
     /**
@@ -1110,6 +1133,11 @@ public final class Files {
     static native int munmap0(long address, long len);
 
     native static int openRO(long lpszName);
+
+    static long openRO(LPSZ path, MmapCache.Mapping mapping) {
+        mapping.of(-1, 0);
+        return FS_CACHE_ENABLED ? fdCache.openROCached(path, mapping) : openRONoCache(path);
+    }
 
     native static boolean remove(long lpsz);
 

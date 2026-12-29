@@ -28,19 +28,22 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.vm.Vm;
-import io.questdb.cairo.vm.api.MemoryMR;
+import io.questdb.cairo.vm.MemoryCMRImpl;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public abstract class AbstractBitmapIndexReader implements IndexReader {
     public static final String INDEX_CORRUPT = "cursor could not consistently read index header [corrupt?]";
@@ -50,14 +53,15 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     // a 30-45 ns lookup over a cached symbol table.
     protected static final long DEADLINE_UNARMED = Long.MIN_VALUE;
     protected static final Log LOG = LogFactory.getLog(BitmapIndexBwdReader.class);
-    protected final MemoryMR keyMem;
-    protected final MemoryMR valueMem;
+    private static final int ERRNO_ENOMEM = 12;
     protected int blockCapacity;
     protected int blockValueCountMod;
     protected MillisecondClock clock;
     protected long columnTop;
     protected int keyCount;
+    protected MemoryCMRImpl keyMem;
     protected long spinLockTimeoutMs;
+    protected MemoryCMRImpl valueMem;
     private long columnTxn;
     private int keyCountIncludingNulls;
     private long keyFileSequence = -1;
@@ -65,24 +69,25 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     // isOperatingThread(). Mirrors AbstractPostingIndexReader's gate.
     private long operatingThreadId = -1L;
     private long partitionTxn;
+    private Reload pendingReload;
     private long valueMemSize = -1;
 
     protected AbstractBitmapIndexReader() {
-        this.keyMem = Vm.getCMRInstance();
-        this.valueMem = Vm.getCMRInstance();
+        this.keyMem = new MemoryCMRImpl();
+        this.valueMem = new MemoryCMRImpl();
     }
 
     protected AbstractBitmapIndexReader(@NotNull CairoConfiguration configuration) {
-        this.keyMem = Vm.getCMRInstance(configuration);
-        this.valueMem = Vm.getCMRInstance(configuration);
+        this.keyMem = new MemoryCMRImpl(configuration);
+        this.valueMem = new MemoryCMRImpl(configuration);
     }
 
     @Override
     public void close() {
         // Do not add isOpen() condition here.
         // Failures in opening should have memories closed as well.
-        Misc.free(keyMem);
-        Misc.free(valueMem);
+        closeMemories(keyMem, valueMem);
+        pendingReload = null;
     }
 
     public long getColumnTop() {
@@ -95,7 +100,7 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     }
 
     public long getKeyBaseAddress() {
-        return keyMem.addressOf(0);
+        return isOpen() ? keyMem.addressOf(0) : 0;
     }
 
     @Override
@@ -104,7 +109,7 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     }
 
     public long getKeyMemorySize() {
-        return keyMem.size();
+        return isOpen() ? keyMem.size() : 0;
     }
 
     @Override
@@ -120,6 +125,10 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     }
 
     public long getValueBaseAddress() {
+        if (!isOpen()) {
+            return 0;
+        }
+        mapValuesForRawAccess();
         return valueMem.addressOf(0);
     }
 
@@ -128,12 +137,33 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     }
 
     public long getValueMemorySize() {
+        if (!isOpen()) {
+            return 0;
+        }
+        mapValuesForRawAccess();
         return valueMem.size();
     }
 
     @Override
+    public long getValueMemorySizeToTouch() {
+        final long size = getValueMemorySize();
+        if (size == 0) {
+            return 0;
+        }
+        // A legacy writer may have left only the first value in the final
+        // block on disk. Native lookups still need the full block extent.
+        final FilesFacade ff = valueMem.getFilesFacade();
+        final long fd = valueMem.getFd();
+        final long length = ff.length(fd);
+        if (length < 0) {
+            throw CairoException.critical(ff.errno()).put("could not get bitmap index value file length [fd=").put(fd).put(']');
+        }
+        return Math.min(size, length);
+    }
+
+    @Override
     public boolean isOpen() {
-        return keyMem.getFd() != -1;
+        return pendingReload == null && keyMem.getFd() != -1;
     }
 
     @Override
@@ -148,80 +178,35 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
             ColumnVersionReader columnVersionReader,
             long partitionTimestamp
     ) {
-        // Refreshing the file this reader has open: the writer grows .v to cover a size before it publishes it
-        // (BitmapIndexWriter.allocateValueBlockAndStore() and rollbackValues(), the two places that publish a
-        // larger size), so only a first open can meet a torn file, as in reloadConditionally().
-        final boolean isRefresh = isOpen() && columnNameTxn == this.columnTxn && partitionTxn == this.partitionTxn;
-        this.columnTop = columnTop;
-        this.columnTxn = columnNameTxn;
-        this.partitionTxn = partitionTxn;
-        final int plen = path.size();
-        this.spinLockTimeoutMs = configuration.getSpinLockTimeout();
+        of(configuration, path, columnName, columnNameTxn, partitionTxn, columnTop, false);
+    }
 
-        try {
-            FilesFacade ff = configuration.getFilesFacade();
-            LPSZ name = BitmapIndexUtils.keyFileName(path, columnName, columnNameTxn);
-            keyMem.of(
-                    ff,
-                    name,
-                    ff.getMapPageSize(),
-                    BitmapIndexUtils.getKeyEntryOffset(0),
-                    MemoryTag.MMAP_INDEX_READER,
-                    CairoConfiguration.O_NONE,
-                    -1
-            );
-            this.clock = configuration.getMillisecondClock();
+    public final void of(
+            CairoConfiguration configuration,
+            Path path,
+            CharSequence columnName,
+            long columnNameTxn,
+            long partitionTxn,
+            long columnTop,
+            boolean isGrowthExpected
+    ) {
+        open(configuration, path, columnName, columnNameTxn, partitionTxn, columnTop, isGrowthExpected, pendingReload);
+    }
 
-            // verify header signature
-            if (keyMem.getByte(BitmapIndexUtils.KEY_RESERVED_OFFSET_SIGNATURE) != BitmapIndexUtils.SIGNATURE) {
-                LOG.error().$("unknown format [corrupt] ").$(path).$();
-                throw CairoException.critical(0).put("Unknown format: ").put(path);
-            }
-
-            readIndexMetadataAtomically();
-
-            if (valueMemSize > 0 && !isRefresh) {
-                LPSZ vName = BitmapIndexUtils.valueFileName(path.trimTo(plen), columnName, columnNameTxn);
-                final long vActual = ff.length(vName);
-                final long vMinLength = BitmapIndexUtils.getMinValueFileLength(valueMemSize, blockValueCountMod);
-                if (vMinLength > vActual) {
-                    throw CairoException.critical(0)
-                            .put("bitmap index value file too short [valueMemSize=").put(valueMemSize)
-                            .put(", minLength=").put(vMinLength)
-                            .put(", actual=").put(vActual).put(", path=").put(vName).put(']');
-                }
-            }
-
-            this.valueMem.of(
-                    configuration.getFilesFacade(),
-                    BitmapIndexUtils.valueFileName(path.trimTo(plen), columnName, columnNameTxn),
-                    valueMemSize,
-                    valueMemSize,
-                    MemoryTag.MMAP_INDEX_READER
-            );
-        } catch (Throwable e) {
-            close();
-            throw e;
-        } finally {
-            path.trimTo(plen);
-        }
+    // The dictionary lives outside the partitions and refreshes immediately.
+    public final void ofSymbolMap(CairoConfiguration configuration, Path path, CharSequence columnName, long columnNameTxn, @Nullable Reload reload) {
+        open(configuration, path, columnName, columnNameTxn, -1, 0, true, reload);
     }
 
     /**
-     * Reloads index by extending value memory. There are several assumptions here:
-     * - index reader is open and memory objects are not null
-     * - memory object can be read
-     * - key file sequence value and "value memory size" are both updated
-     * - we can resize key memory using only keyCount
-     * - we can resize value memory using the "value memory size" we read from the key header
+     * Refresh the published key count and value file size. The ordinary forward reader can
+     * map values on demand. In particular, appending to one symbol need not remap the
+     * value file for every reader looking up an unrelated symbol.
      */
+    @Override
     public void reloadConditionally() {
-        long seq = keyMem.getLong(BitmapIndexUtils.KEY_RESERVED_OFFSET_SEQUENCE_CHECK);
-        if (seq != keyFileSequence) {
-            readIndexMetadataAtomically();
-            // extend memory objects
-            this.keyMem.extend(BitmapIndexUtils.getKeyEntryOffset(keyCount));
-            this.valueMem.extend(valueMemSize);
+        if (keyMem.getLong(BitmapIndexUtils.KEY_RESERVED_OFFSET_SEQUENCE_CHECK) != keyFileSequence) {
+            readIndexMetadataAtomically(true);
         }
     }
 
@@ -252,13 +237,125 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
         }
 
         if (keyCount > this.keyCount) {
+            keyMem.extend(BitmapIndexUtils.getKeyEntryOffset(keyCount));
             this.keyCount = keyCount;
             this.keyCountIncludingNulls = columnTop > 0 ? keyCount + 1 : keyCount;
-            keyMem.extend(BitmapIndexUtils.getKeyEntryOffset(keyCount));
         }
     }
 
-    private void readIndexMetadataAtomically() {
+    private static void closeMemories(MemoryCMRImpl keys, MemoryCMRImpl values) {
+        Throwable failure = Misc.freeBestEffort(null, keys);
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, values));
+    }
+
+    private void extendFiles() {
+        keyMem.extend(BitmapIndexUtils.getKeyEntryOffset(keyCount));
+        valueMem.extend(valueMemSize);
+    }
+
+    private void mapValuesForRawAccess() {
+        // A raw address and its length must cover the same complete published range,
+        // whichever of the two getters the caller invokes first.
+        if (isValueMappingLazy()) {
+            valueMem.extend(valueMemSize);
+        }
+    }
+
+    private void open(
+            CairoConfiguration configuration,
+            Path path,
+            CharSequence columnName,
+            long columnNameTxn,
+            long partitionTxn,
+            long columnTop,
+            boolean isGrowthExpected,
+            @Nullable Reload reload
+    ) {
+        // The writer extends .v before publishing its size. Only a refresh
+        // of the same column and partition versions can skip the length check.
+        final boolean isRefresh = isOpen() && columnNameTxn == this.columnTxn && partitionTxn == this.partitionTxn;
+        this.columnTop = columnTop;
+        this.columnTxn = columnNameTxn;
+        this.partitionTxn = partitionTxn;
+        final int plen = path.size();
+        this.spinLockTimeoutMs = configuration.getSpinLockTimeout();
+
+        try {
+            openFiles(configuration, path, plen, columnName, isRefresh, isGrowthExpected, reload);
+            // Drop old references first so a sole owner can resize in place.
+            try {
+                extendFiles();
+            } catch (CairoException e) {
+                // The opposite direction may still pin the mapping. Release
+                // unused readers and retry once if a second copy won't fit.
+                if (reload == null || e.getErrno() != ERRNO_ENOMEM || !reload.closeUnused()) {
+                    throw e;
+                }
+                extendFiles();
+            }
+        } catch (Throwable e) {
+            Misc.free(this, e);
+            throw e;
+        } finally {
+            path.trimTo(plen);
+        }
+    }
+
+    private void openFiles(
+            CairoConfiguration configuration,
+            Path path,
+            int plen,
+            CharSequence columnName,
+            boolean isRefresh,
+            boolean isGrowthExpected,
+            @Nullable Reload reload
+    ) {
+        try (PreviousMappings previous = takePreviousMappings(reload)) {
+            FilesFacade ff = configuration.getFilesFacade();
+            LPSZ name = BitmapIndexUtils.keyFileName(path, columnName, columnTxn);
+            keyMem.ofColumn(
+                    ff,
+                    name,
+                    BitmapIndexUtils.getKeyEntryOffset(0),
+                    MemoryTag.MMAP_INDEX_READER,
+                    -1,
+                    isGrowthExpected
+            );
+            this.clock = configuration.getMillisecondClock();
+
+            if (keyMem.getByte(BitmapIndexUtils.KEY_RESERVED_OFFSET_SIGNATURE) != BitmapIndexUtils.SIGNATURE) {
+                LOG.error().$("unknown format [corrupt] ").$(path).$();
+                throw CairoException.critical(0).put("Unknown format: ").put(path);
+            }
+
+            readIndexMetadataAtomically(false);
+
+            if (valueMemSize > 0 && !isRefresh) {
+                LPSZ vName = BitmapIndexUtils.valueFileName(path.trimTo(plen), columnName, columnTxn);
+                final long vActual = ff.length(vName);
+                final long vMinLength = BitmapIndexUtils.getMinValueFileLength(valueMemSize, blockValueCountMod);
+                if (vMinLength > vActual) {
+                    throw CairoException.critical(0)
+                            .put("bitmap index value file too short [valueMemSize=").put(valueMemSize)
+                            .put(", minLength=").put(vMinLength)
+                            .put(", actual=").put(vActual).put(", path=").put(vName).put(']');
+                }
+            }
+
+            // A one-page prefix can reuse the cached view without requesting a second full mapping.
+            final long initialSize = previous == null ? valueMemSize : Math.min(Math.min(valueMemSize, previous.values.size()), Files.PAGE_SIZE);
+            valueMem.ofColumn(
+                    ff,
+                    BitmapIndexUtils.valueFileName(path.trimTo(plen), columnName, columnTxn),
+                    initialSize,
+                    MemoryTag.MMAP_INDEX_READER,
+                    -1,
+                    isGrowthExpected
+            );
+        }
+    }
+
+    private void readIndexMetadataAtomically(boolean isReload) {
         // Triple check atomic read. We read the first and last sequences. If they match - there is a chance at stable
         // read. Confirm the start sequence hasn't changed after values read. If it has changed - retry the whole thing.
         long deadline = DEADLINE_UNARMED;
@@ -276,13 +373,21 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
 
                 Unsafe.loadFence();
                 if (keyMem.getLong(BitmapIndexUtils.KEY_RESERVED_OFFSET_SEQUENCE) == seq) {
+                    if (isReload) {
+                        // Only publish after successful growth so reloadConditionally()
+                        // can retry this sequence. A full open grows both files after
+                        // releasing the previous mappings and closes on failure.
+                        keyMem.extend(BitmapIndexUtils.getKeyEntryOffset(keyCount));
+                        if (!isValueMappingLazy()) {
+                            valueMem.extend(valueMemSize);
+                        }
+                    }
                     this.keyFileSequence = seq;
                     this.valueMemSize = valueMemSize;
                     this.keyCount = keyCount;
                     this.blockValueCountMod = blockValueCountMod;
                     this.blockCapacity = (blockValueCountMod + 1) * 8 + BitmapIndexUtils.VALUE_BLOCK_FILE_RESERVED;
                     this.keyCountIncludingNulls = columnTop > 0 ? keyCount + 1 : keyCount;
-                    keyMem.extend(BitmapIndexUtils.getKeyEntryOffset(keyCount));
                     break;
                 }
             }
@@ -295,6 +400,29 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
             }
 
             Os.pause();
+        }
+    }
+
+    private PreviousMappings takePreviousMappings(@Nullable Reload reload) {
+        if (reload == null) {
+            return null;
+        }
+        // Swap both memory objects so each mapping has one owner even if the second open fails.
+        final PreviousMappings previous = reload.previous;
+        pendingReload = null;
+        final MemoryCMRImpl keys = keyMem;
+        final MemoryCMRImpl values = valueMem;
+        keyMem = previous.keys;
+        valueMem = previous.values;
+        previous.keys = keys;
+        previous.values = values;
+        return previous;
+    }
+
+    protected final void extendValueMemory(long requiredSize) {
+        // Grow once per published batch. A key can already reference a newer block.
+        if (requiredSize > valueMem.size()) {
+            valueMem.extend(Math.max(requiredSize, valueMemSize));
         }
     }
 
@@ -318,7 +446,56 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
         return operatingThreadId == Thread.currentThread().threadId();
     }
 
+    protected boolean isValueMappingLazy() {
+        return false;
+    }
+
     protected void stampOperatingThread() {
         operatingThreadId = Thread.currentThread().threadId();
+    }
+
+    /**
+     * One TableReader refreshes its indexes serially. One spare pair suffices across
+     * columns, partitions and directions. The list references only readers already
+     * open at the start of this refresh and never acquires an extra file descriptor.
+     */
+    public static final class Reload {
+        private final ObjList<AbstractBitmapIndexReader> pending = new ObjList<>();
+        private final PreviousMappings previous = new PreviousMappings();
+
+        public boolean closeUnused() {
+            // A failed unmap leaves the memory open. Keep the pending list until
+            // cleanup succeeds so a later close can finish either side of the swap.
+            Throwable failure = null;
+            boolean hasReleased = false;
+            if (previous.keys.getFd() != -1 || previous.values.getFd() != -1) {
+                failure = Misc.freeBestEffort(null, previous);
+            }
+            for (int i = 0, n = pending.size(); i < n; i++) {
+                final AbstractBitmapIndexReader reader = pending.getQuick(i);
+                if (reader.pendingReload != null) {
+                    failure = Misc.freeBestEffort(failure, reader);
+                    hasReleased = true;
+                }
+            }
+            CairoException.rethrowCleanupFailure(failure);
+            pending.clear();
+            return hasReleased;
+        }
+
+        public void deferClose(AbstractBitmapIndexReader reader) {
+            pending.add(reader);
+            reader.pendingReload = this;
+        }
+    }
+
+    private static final class PreviousMappings implements QuietCloseable {
+        private MemoryCMRImpl keys = new MemoryCMRImpl();
+        private MemoryCMRImpl values = new MemoryCMRImpl();
+
+        @Override
+        public void close() {
+            closeMemories(keys, values);
+        }
     }
 }

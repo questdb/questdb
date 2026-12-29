@@ -51,6 +51,10 @@ public class FdCache {
     private final ObjStack<FdCacheRecord> recordPool = new ObjStack<>();
     private long fdReuseCount = 0;
 
+    public static boolean isUncached(long fd) {
+        return (Numbers.decodeLowInt(fd) & NON_CACHED_MASK) != 0;
+    }
+
     /**
      * Closes file descriptor, decrements reference count, and removes from cache if last reference.
      */
@@ -62,8 +66,7 @@ public class FdCache {
             throw new IllegalStateException("fd " + fd + " is already closed!");
         }
 
-        if ((Numbers.decodeLowInt(fd) & NON_CACHED_MASK) != 0) {
-            // NON_CACHED. Simply close the underlying fd.
+        if (isUncached(fd)) {
             int osFd = Numbers.decodeHighInt(fd);
             int res = Files.close0(osFd);
             if (res != 0) {
@@ -191,7 +194,11 @@ public class FdCache {
     /**
      * Opens file in read-only mode with caching support.
      */
-    public synchronized long openROCached(LPSZ lpsz) {
+    public long openROCached(LPSZ lpsz) {
+        return openROCached(lpsz, null);
+    }
+
+    synchronized long openROCached(LPSZ lpsz, @Nullable MmapCache.Mapping mapping) {
         final FdCacheRecord holder = getFdCacheRecord(lpsz);
         if (holder == null) {
             // Failed to open
@@ -210,6 +217,9 @@ public class FdCache {
 
         openFdMapByFd.putAt(keyIndex, uniqROFd, holder);
 
+        if (mapping != null) {
+            mapping.of(uniqROFd, holder.mmapCacheKey);
+        }
         return uniqROFd;
     }
 
@@ -285,12 +295,14 @@ public class FdCache {
     /**
      * Retrieves memory map cache key for given file descriptor.
      */
-    public synchronized long toMmapCacheKey(long fd) {
-        var cacheRecord = openFdMapByFd.get(fd);
-        if (cacheRecord == null) {
+    public long toMmapCacheKey(long fd) {
+        if (isUncached(fd)) {
             return 0;
         }
-        return cacheRecord.mmapCacheKey;
+        synchronized (this) {
+            final FdCacheRecord record = openFdMapByFd.get(fd);
+            return record == null ? 0 : record.mmapCacheKey;
+        }
     }
 
     /**

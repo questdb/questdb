@@ -72,6 +72,9 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
     // whole budget the call was given. Same single-owner discipline as the seeker instance itself.
     private int lastRangeCountBlockHops;
 
+    BitmapIndexFwdReader() {
+    }
+
     public BitmapIndexFwdReader(
             CairoConfiguration configuration,
             Path path,
@@ -256,7 +259,7 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
             nc.nullPos = minValue;
             final long hi = maxValue == Long.MAX_VALUE ? Long.MAX_VALUE : maxValue + 1;
             nc.nullCount = Math.min(columnTop, hi);
-            nc.of(key, minValue, maxValue, keyCount);
+            nc.of(key, minValue, maxValue);
             return nc;
         }
 
@@ -268,7 +271,7 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
             } else {
                 c = new Cursor();
             }
-            c.of(key, minValue, maxValue, keyCount);
+            c.of(key, minValue, maxValue);
             return c;
         }
 
@@ -308,7 +311,7 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
                 nc.nullPos = minRowId;
                 nc.nullCount = columnTop;
                 nc.frameRows = frameRows;
-                nc.of(key, minRowId, maxRowId, keyCount);
+                nc.of(key, minRowId, maxRowId);
                 return nc;
             }
         }
@@ -321,7 +324,7 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
             } else {
                 c = new Cursor();
             }
-            c.of(key, minRowId, maxRowId, keyCount);
+            c.of(key, minRowId, maxRowId);
             return c;
         }
 
@@ -509,8 +512,8 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
     }
 
     // The value count of the key, with the offsets of its first and last value blocks in the entry fields, or 0
-    // when the key lies past the key count. Same seqlock protocol as Cursor.of(): read the value count first and
-    // last and retry while the two disagree, so the block offsets read in between belong to one consistent entry.
+    // when the key lies past the key count. Read the count on both sides of the offsets
+    // to check that the writer published all three values together.
     private long readKeyEntry(int key) {
         if (key >= keyCount) {
             updateKeyCount();
@@ -544,9 +547,16 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
             }
         }
         if (valueCount > 0) {
-            valueMem.extend(entryLastValueBlockOffset + blockCapacity);
+            extendValueMemory(entryLastValueBlockOffset + blockCapacity);
         }
         return valueCount;
+    }
+
+    @Override
+    protected boolean isValueMappingLazy() {
+        // Cursor.of() and readKeyEntry() extend through the selected key's last block
+        // before following any block links. Concurrent readers cannot do this.
+        return true;
     }
 
     private static final class AllMatchFrameCursor implements IndexFrameCursor {
@@ -654,75 +664,30 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
             this.valueBlockOffset = offset;
         }
 
-        void of(int key, long minValue, long maxValue, long keyCount) {
-            if (keyCount == 0) {
-                valueCount = 0;
-            } else {
-                assert key > -1 : "key must be positive integer: " + key;
-                long offset = BitmapIndexUtils.getKeyEntryOffset(key);
-                keyMem.extend(offset + BitmapIndexUtils.KEY_ENTRY_SIZE);
-                // Read value count and last block offset atomically. In that we must orderly read value count first and
-                // value count check last. If they match - everything we read between those holds true. We must retry
-                // should these values do not match.
-                long valueCount;
-                long valueBlockOffset;
-                long lastValueBlockOffset;
-                long deadline = DEADLINE_UNARMED;
-                while (true) {
-                    valueCount = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_VALUE_COUNT);
+        void of(int key, long minValue, long maxValue) {
+            assert key >= 0 : "invalid key: " + key;
+            this.minValue = minValue;
+            this.maxValue = maxValue;
+            valueCount = keyCount == 0 ? 0 : readKeyEntry(key);
+            if (valueCount == 0) {
+                position = 0;
+                return;
+            }
 
-                    Unsafe.loadFence();
-                    if (keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_COUNT_CHECK) == valueCount) {
-                        valueBlockOffset = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_FIRST_VALUE_BLOCK_OFFSET);
-                        lastValueBlockOffset = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_LAST_VALUE_BLOCK_OFFSET);
-
-                        Unsafe.loadFence();
-                        if (keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_VALUE_COUNT) == valueCount) {
-                            break;
-                        }
-                    }
-
-                    if (deadline == DEADLINE_UNARMED) {
-                        deadline = clock.getTicks() + spinLockTimeoutMs;
-                    } else if (clock.getTicks() > deadline) {
-                        LOG.error().$(INDEX_CORRUPT).$(" [timeout=").$(spinLockTimeoutMs).$("ms, key=").$(key).$(", offset=").$(offset).$(']').$();
-                        throw CairoException.critical(0).put(INDEX_CORRUPT);
-                    }
-                }
-
-                valueMem.extend(lastValueBlockOffset + blockCapacity);
-                this.valueCount = valueCount;
-                if (valueCount > 0) {
-                    // Use the partition's maximum row ID to leave front ranges on the forward path
-                    // without touching the last block of every key. Older indexes have no maximum;
-                    // keep the forward path for those. For late ranges, give it one block, then
-                    // search from both ends.
-                    // This reader is single-threaded; the separate concurrent reader uses its own cursor.
-                    if (valueCount > blockValueCountMod + 1 && minValue > 0) {
-                        final long indexMaxValue = getMaxValue();
-                        if (indexMaxValue > 0 && minValue > indexMaxValue / 2) {
-                            if (BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER, 1) == BitmapIndexUtils.BLOCK_HOP_BUDGET_EXHAUSTED) {
-                                countBlockHops(1);
-                                entryFirstValueBlockOffset = valueBlockOffset;
-                                entryLastValueBlockOffset = lastValueBlockOffset;
-                                if (locateValues(valueCount, minValue, Long.MAX_VALUE, 0, IndexReader.DIR_FORWARD) > 0) {
-                                    seekValue(rangeLo, rangeLoBlock);
-                                } else {
-                                    seekValue(valueCount, valueBlockOffset);
-                                }
-                            }
-                        } else {
-                            BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER);
-                        }
-                    } else {
-                        BitmapIndexUtils.seekValueBlockLTR(valueCount, valueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER);
-                    }
+            // Late ranges can skip a long prefix of obsolete rows. Try one forward hop
+            // before touching the tail. Older indexes have no recorded maximum.
+            final long maxRow = valueCount > blockValueCountMod + 1 && minValue > 0 ? getMaxValue() : -1;
+            final int limit = maxRow > 0 && minValue > maxRow / 2 ? 1 : BitmapIndexUtils.UNBOUNDED_BLOCK_HOPS;
+            final int hops = BitmapIndexUtils.seekValueBlockLTR(
+                    valueCount, entryFirstValueBlockOffset, valueMem, minValue, blockValueCountMod, SEEKER, limit
+            );
+            if (hops == BitmapIndexUtils.BLOCK_HOP_BUDGET_EXHAUSTED) {
+                countBlockHops(limit);
+                if (locateValues(valueCount, minValue, Long.MAX_VALUE, 0, DIR_FORWARD) > 0) {
+                    seekValue(rangeLo, rangeLoBlock);
                 } else {
-                    seekValue(valueCount, valueBlockOffset);
+                    position = valueCount;
                 }
-
-                this.minValue = minValue;
-                this.maxValue = maxValue;
             }
         }
     }

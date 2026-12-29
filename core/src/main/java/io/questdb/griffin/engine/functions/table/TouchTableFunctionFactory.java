@@ -280,7 +280,7 @@ public class TouchTableFunctionFactory implements FunctionFactory {
                             indexKeyPages += touchMemory(pageSize, keyBaseAddress, keyMemorySize);
 
                             final long valueBaseAddress = indexReader.getValueBaseAddress();
-                            final long valueMemorySize = indexReader.getValueMemorySize();
+                            final long valueMemorySize = indexReader.getValueMemorySizeToTouch();
                             indexValuePages += touchMemory(pageSize, valueBaseAddress, valueMemorySize);
                         }
                     }

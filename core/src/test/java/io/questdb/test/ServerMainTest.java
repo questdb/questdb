@@ -31,7 +31,9 @@ import io.questdb.PropertyKey;
 import io.questdb.ServerMain;
 import io.questdb.WorkerPoolManager;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.pool.RecentWriteTracker;
 import io.questdb.cairo.security.AllowAllSecurityContext;
@@ -581,6 +583,35 @@ public class ServerMainTest extends AbstractBootstrapTest {
                     stmt.execute("CREATE LIVE VIEW live_pg FLUSH EVERY 1s START FROM NOW" + viewSelect);
                 }
                 Assert.assertTrue(serverMain.getEngine().getLiveViewRegistry().hasView("live_pg"));
+            }
+        });
+    }
+
+    @Test
+    public void testMmapGrowthDisabled() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertTrue(new DefaultCairoConfiguration(root).isMmapGrowthEnabled());
+            final boolean isGrowthEnabled = Files.isMmapGrowthEnabled;
+            final boolean isCacheEnabled = Files.FS_CACHE_ENABLED;
+            try {
+                final Bootstrap bootstrap = new Bootstrap(
+                        new DefaultBootstrapConfiguration() {
+                            @Override
+                            public Map<String, String> getEnv() {
+                                return Map.of("QDB_CAIRO_FILE_MMAP_GROWTH_ENABLED", "false");
+                            }
+                        },
+                        getServerMainArgs()
+                );
+                try (ServerMain server = new ServerMain(bootstrap)) {
+                    final CairoConfiguration config = server.getConfiguration().getCairoConfiguration();
+                    Assert.assertFalse(new CairoConfigurationWrapper(config).isMmapGrowthEnabled());
+                    Assert.assertFalse(Files.isMmapGrowthEnabled);
+                    Assert.assertTrue(Files.FS_CACHE_ENABLED);
+                }
+            } finally {
+                Files.isMmapGrowthEnabled = isGrowthEnabled;
+                Files.FS_CACHE_ENABLED = isCacheEnabled;
             }
         });
     }
@@ -1547,6 +1578,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "cairo.sql.column.alias.expression.enabled\tQDB_CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                             "cairo.sql.column.alias.generated.max.size\tQDB_CAIRO_SQL_COLUMN_ALIAS_GENERATED_MAX_SIZE\t64\tdefault\tfalse\tfalse\n" +
                                             "cairo.file.descriptor.cache.enabled\tQDB_CAIRO_FILE_DESCRIPTOR_CACHE_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                            "cairo.file.mmap.growth.enabled\tQDB_CAIRO_FILE_MMAP_GROWTH_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                             "cairo.sql.jit.max.in.list.size.threshold\tQDB_CAIRO_SQL_JIT_MAX_IN_LIST_SIZE_THRESHOLD\t10\tdefault\tfalse\ttrue\n" +
                                             "cairo.auto.scale.symbol.capacity\tQDB_CAIRO_AUTO_SCALE_SYMBOL_CAPACITY\ttrue\tdefault\tfalse\tfalse\n" +
                                             "cairo.auto.scale.symbol.capacity.threshold\tQDB_CAIRO_AUTO_SCALE_SYMBOL_CAPACITY_THRESHOLD\t0.8\tdefault\tfalse\tfalse\n" +

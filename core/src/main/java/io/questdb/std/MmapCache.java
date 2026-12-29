@@ -30,6 +30,8 @@ import io.questdb.log.LogFactory;
 import io.questdb.mp.MCSequence;
 import io.questdb.mp.MPSequence;
 import io.questdb.mp.RingQueue;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Thread-safe cache for memory-mapped file regions with reference counting.
@@ -47,9 +49,13 @@ import io.questdb.mp.RingQueue;
 public final class MmapCache {
     public static final MmapCache INSTANCE = new MmapCache();
 
+    private static final int EFAULT_LINUX = 14;
     private static final Log LOG = LogFactory.getLog(MmapCache.class);
     private static final int MAX_RECORD_POOL_CAPACITY = 16 * 1024;
+    private static final long MIN_GROWTH = 512L * 1024;
     private static final int MUNMAP_QUEUE_CAPACITY = 8 * 1024;
+    private final LinuxMmap linux;
+    private final int maxRecordPoolCapacity;
     private final LongObjHashMap<MmapCacheRecord> mmapAddrCache = new LongObjHashMap<>();
     private final LongObjHashMap<MmapCacheRecord> mmapFileCache = new LongObjHashMap<>();
     private final MCSequence munmapConsumerSequence;
@@ -59,17 +65,27 @@ public final class MmapCache {
     private long mmapReuseCount = 0;
 
     private MmapCache() {
-        munmapTaskRingQueue = new RingQueue<>(MunmapTask::new, MUNMAP_QUEUE_CAPACITY);
+        this(new LinuxMmap(), MAX_RECORD_POOL_CAPACITY, MUNMAP_QUEUE_CAPACITY);
+    }
+
+    private MmapCache(LinuxMmap linux, int maxRecordPoolCapacity, int queueCapacity) {
+        this.linux = linux.isSupported() ? linux : null;
+        this.maxRecordPoolCapacity = maxRecordPoolCapacity;
+        munmapTaskRingQueue = new RingQueue<>(MunmapTask::new, queueCapacity);
         munmapProducesSequence = new MPSequence(munmapTaskRingQueue.getCycle());
         munmapConsumerSequence = new MCSequence(munmapTaskRingQueue.getCycle());
         munmapProducesSequence.then(munmapConsumerSequence).then(munmapProducesSequence);
     }
 
+    @TestOnly
+    public static MmapCache forTesting(LinuxMmap linux, int capacity) {
+        return new MmapCache(linux, capacity, capacity);
+    }
+
     /**
-     * Process accumulated unmap requests.
-     * This method is not thread safe! It's meant to be called from a synchronized job - one per Server.
+     * Drain accumulated requests. Each consumer claims its own queue slots.
      *
-     * @return true if at least one mapping was unmapped, false otherwise.
+     * @return true if it processed at least one request, including stale hints.
      */
     public boolean asyncMunmap() {
         boolean useful = false;
@@ -98,6 +114,10 @@ public final class MmapCache {
      * @param flags        memory mapping flags, e.g., Files.MAP_RO for read-only
      */
     public long cacheMmap(int fd, long mmapCacheKey, long len, long offset, int flags, int memoryTag) {
+        return cacheMmap(fd, mmapCacheKey, len, offset, flags, memoryTag, null);
+    }
+
+    long cacheMmap(int fd, long mmapCacheKey, long len, long offset, int flags, int memoryTag, @Nullable Mapping mapping) {
         if (len < 1) {
             throw CairoException.critical(0)
                     .put("could not mmap file, invalid len [len=").put(len)
@@ -107,13 +127,39 @@ public final class MmapCache {
                     .put(']');
         }
         if (offset != 0 || mmapCacheKey == 0 || !Files.FS_CACHE_ENABLED || flags == Files.MAP_RW) {
-            return mmap0(fd, len, offset, flags, memoryTag);
+            return mmap0(fd, len, offset, nativeFlags(flags), memoryTag);
         }
 
-        if (Files.ASYNC_MUNMAP_ENABLED) {
-            return cacheMmapOptimistic(fd, mmapCacheKey, len, memoryTag);
-        } else {
-            return cacheMmapPessimistic(fd, mmapCacheKey, len, memoryTag);
+        synchronized (this) {
+            final int index = mmapFileCache.keyIndex(mmapCacheKey);
+            final long cached = tryReuse(index, len, mapping);
+            if (cached != 0) {
+                return cached;
+            }
+            if (index < 0) {
+                flags = growthFlags(flags, mmapCacheKey, mmapFileCache.valueAt(index), len);
+            }
+            if (!Files.ASYNC_MUNMAP_ENABLED) {
+                return mapAndCache(fd, mmapCacheKey, index, len, flags, memoryTag, false, mapping);
+            }
+        }
+        // Async mode makes the potentially slow mmap outside the monitor.
+        return mapAndCache(fd, mmapCacheKey, 0, len, flags, memoryTag, true, mapping);
+    }
+
+    /**
+     * A caller holding a reference can remember this capacity until it resizes
+     * or releases that reference. A shared mapping cannot shrink or move.
+     * This is a virtual extent, never an indication of readable file contents.
+     * Returns zero for mappings that bypass this cache and on other platforms.
+     */
+    public long getMappingCapacity(long address) {
+        if (linux == null) {
+            return 0;
+        }
+        synchronized (this) {
+            final MmapCacheRecord record = mmapAddrCache.get(address);
+            return record == null ? 0 : record.capacity;
         }
     }
 
@@ -122,6 +168,10 @@ public final class MmapCache {
      */
     public long getReuseCount() {
         return mmapReuseCount;
+    }
+
+    public boolean isGrowthEnabled() {
+        return linux != null && Files.isMmapGrowthEnabled;
     }
 
     /**
@@ -136,6 +186,10 @@ public final class MmapCache {
      * Resizes existing memory mapping, reusing or creating new mapping as needed.
      */
     public long mremap(int fd, long mmapCacheKey, long address, long previousSize, long newSize, long offset, int flags, int memoryTag) {
+        return mremap(fd, mmapCacheKey, address, previousSize, newSize, offset, flags, memoryTag, null);
+    }
+
+    long mremap(int fd, long mmapCacheKey, long address, long previousSize, long newSize, long offset, int flags, int memoryTag, @Nullable Mapping mapping) {
         if (newSize < 1) {
             throw CairoException.critical(0)
                     .put("could not remap file, invalid newSize [previousSize=").put(previousSize)
@@ -146,104 +200,80 @@ public final class MmapCache {
                     .put(']');
         }
         if (offset != 0 || mmapCacheKey == 0 || !Files.FS_CACHE_ENABLED || flags == Files.MAP_RW) {
-            return mremap0(fd, address, previousSize, newSize, offset, flags, memoryTag, memoryTag);
+            return mremap0(fd, address, previousSize, newSize, offset, nativeFlags(flags), memoryTag, memoryTag);
         }
         if (previousSize == 0) {
             // If previous size is 0, we cannot remap, just mmap a new region
-            return cacheMmap(fd, mmapCacheKey, newSize, offset, flags, memoryTag);
+            return cacheMmap(fd, mmapCacheKey, newSize, offset, flags, memoryTag, mapping);
         }
 
-        long unmapPtr = 0, unmapLen = 0;
-        int unmapTag = 0;
-        long newAddress = 0;
-
+        long newAddress;
+        final long discardLen;
+        final long unmapLen;
+        final int unmapTag;
         synchronized (this) {
-
-            int addrMapIndex = mmapAddrCache.keyIndex(address);
-            assert addrMapIndex < 0 : "old address is not found in mmap cache";
-
-            MmapCacheRecord record = mmapAddrCache.valueAt(addrMapIndex);
-
-            int fdIndex = Integer.MAX_VALUE;
-            if (newSize >= previousSize) {
-                if (record.length >= newSize) {
-                    // Address is already long enough, just return it
-                    return address;
-                }
-
-                // Check if someone else remapped this to a larger size
-                fdIndex = mmapFileCache.keyIndex(mmapCacheKey);
-                if (fdIndex < 0) {
-                    MmapCacheRecord updatedCacheRecord = mmapFileCache.valueAt(fdIndex);
-                    if (updatedCacheRecord.length >= newSize) {
-                        // Cache for the FD is updated by someone else
-                        // The fd cache record is already long enough, just return the address
-                        updatedCacheRecord.count++;
-                        newAddress = updatedCacheRecord.address;
-                        // We should not store zero addresses in the cache. We do not cache if someone maps 0 length,
-                        // and we do not allow to remap to 0 length.
-                        assert newAddress != 0;
-                        mmapReuseCount++;
-
-                        record.count--;
-                        if (record.count == 0) {
-                            // The old cache record is not used anymore. The file cache points at the longer
-                            // record, so no lookup can revive this one: retire it right away.
-                            unmapPtr = record.address;
-                            unmapLen = record.length;
-                            unmapTag = record.memoryTag;
-                            retire(record, addrMapIndex);
-                        }
-                    }
-                }
+            final int addrIndex = mmapAddrCache.keyIndex(address);
+            assert addrIndex < 0 : "old address is not found in mmap cache";
+            final MmapCacheRecord record = mmapAddrCache.valueAt(addrIndex);
+            record.highWater = Math.max(record.highWater, previousSize);
+            final boolean isGrowth = newSize >= previousSize;
+            if (record.capacity >= newSize && (isGrowth || record.count > 1)) {
+                return record.acquired(mapping);
+            }
+            if (record.count > 1 && tryGrowWithinPage(record, newSize)) {
+                return record.acquired(mapping);
             }
 
+            final int fileIndex = mmapFileCache.keyIndex(mmapCacheKey);
+            final boolean isCurrent = fileIndex < 0 && mmapFileCache.valueAt(fileIndex) == record;
+            // Another owner may already have published a longer view. Prefer
+            // that view to extending a superseded generation of the same file.
+            newAddress = isGrowth && !isCurrent ? tryReuse(fileIndex, newSize, mapping) : 0;
             if (newAddress == 0) {
-                // We need to extend the mmap
+                flags = growthFlags(flags, mmapCacheKey, record, newSize);
                 if (record.count == 1) {
-                    // No one else uses the record, we can use mremap.
-                    // it mremap0() throws then we change nothing
-                    newAddress = mremap0(fd, record.address, record.length, newSize, offset, Files.MAP_RO, record.memoryTag, memoryTag);
-                    if (newAddress != FilesFacade.MAP_FAILED) {
-                        record.address = newAddress;
-                        record.length = newSize;
-                        record.memoryTag = memoryTag;
-                        mmapAddrCache.removeAt(addrMapIndex);
-                        mmapAddrCache.put(newAddress, record);
-                    }
-                } else {
-                    // Someone else is using the record, we need to create a new one
-                    assert record.count > 1 : "invalid reference count in mmap cache";
-                    // if mmap0() throws then we change nothing
-                    newAddress = mmap0(fd, newSize, 0, Files.MAP_RO, memoryTag);
-
-                    // yay, mmap0() did not throw! it could still return -1 though
-                    if (newAddress != FilesFacade.MAP_FAILED) {
-                        // we decrease reference count of the old record iff mmap0() succeeded.
-                        // Q: Why we don't decrease the reference count even in the presence of failures?
-                        // A: Because the semantic of mremap() failure is that the old mapping is still valid
-                        //    and callers are still expected to eventually close the old mapping
-                        record.count--;
-                        // Cache the new mmap record
-                        MmapCacheRecord newRecord = createMmapCacheRecord(fd, mmapCacheKey, newSize, newAddress, memoryTag);
-                        if (fdIndex != Integer.MAX_VALUE) {
-                            mmapFileCache.putAt(fdIndex, mmapCacheKey, newRecord);
-                        } else {
-                            mmapFileCache.put(mmapCacheKey, newRecord);
+                    // Only the last owner can move or shrink this mapping.
+                    final long resized = resize(fd, record, newSize, flags, memoryTag);
+                    if (resized != FilesFacade.MAP_FAILED) {
+                        if (resized != address) {
+                            record.address = resized;
+                            mmapAddrCache.removeAt(addrIndex);
+                            mmapAddrCache.put(resized, record);
                         }
-                        mmapAddrCache.put(newAddress, newRecord);
+                        // A temporary view may have displaced this one. If it has
+                        // gone or is now too short, share the newly grown view.
+                        // A reopened descriptor must retain its own cache key.
+                        if (isGrowth && !isCurrent && record.fileCacheKey == mmapCacheKey) {
+                            mmapFileCache.putAt(fileIndex, mmapCacheKey, record);
+                        }
+                        return record.acquired(mapping);
+                    }
+                    // Advice on a prefix can split a grown mapping. Linux rejects a
+                    // resize across that boundary with EFAULT, even with MAYMOVE.
+                    // Leave the entire old view usable until a new mapping succeeds.
+                    if (linux == null || Os.errno() != EFAULT_LINUX) {
+                        return resized;
                     }
                 }
+
+                newAddress = mapAndCache(fd, mmapCacheKey, fileIndex, newSize, flags, memoryTag, false, mapping);
+                if (newAddress == FilesFacade.MAP_FAILED) {
+                    return newAddress;
+                }
             }
-        }
 
-        // unmap is usually a slow OS call, to not block everyone, move it out of the synchronized section
-        if (unmapPtr != 0) {
-            // Unmap the old address if it was not used anymore
-            unmap0(unmapPtr, unmapLen, unmapTag);
+            // A superseded mapping cannot be revived. Retire the last
+            // reference here, then do the expensive unmap outside the lock.
+            if (--record.count > 0) {
+                return newAddress;
+            }
+            unmapLen = record.capacity;
+            discardLen = record.highWater;
+            unmapTag = record.memoryTag;
+            // Inserting the replacement may have resized the address map.
+            retire(record, mmapAddrCache.keyIndex(address));
         }
-
-        // Return the new address
+        unmapAfterSwitch(address, unmapLen, unmapTag, discardLen);
         return newAddress;
     }
 
@@ -257,11 +287,12 @@ public final class MmapCache {
         }
 
         if (!Files.FS_CACHE_ENABLED) {
-            unmap0(address, len, memoryTag);
+            unmap0(address, len, memoryTag, 0);
             return;
         }
 
-        long unmapPtr = address, unmapLen = len;
+        long discardLen = 0;
+        long unmapLen = len;
         int unmapTag = memoryTag;
 
         synchronized (this) {
@@ -269,6 +300,7 @@ public final class MmapCache {
             if (addrMapIndex < 0) {
                 var record = mmapAddrCache.valueAt(addrMapIndex);
                 assert record.count > 0 : "unmap of a released mapping [address=" + address + ']';
+                record.highWater = Math.max(record.highWater, len);
                 record.count--;
 
                 if (record.count != 0) {
@@ -278,12 +310,12 @@ public final class MmapCache {
                 // The last usage of the mapping is released. If it is still the file's current mapping, keep it
                 // cached for revival and leave the unmap to the async consumer. A superseded mapping cannot be
                 // revived, and a full queue cannot take the hint: retire those right away.
-                if (Files.ASYNC_MUNMAP_ENABLED && isCurrentFileMapping(record) && publishEvictionHint(record)) {
+                if (Files.ASYNC_MUNMAP_ENABLED && isCurrentFileMapping(record) && publishMunmap(record, 0, 0, 0, 0)) {
                     return;
                 }
 
-                unmapPtr = record.address;
-                unmapLen = record.length;
+                unmapLen = record.capacity;
+                discardLen = record.highWater;
                 unmapTag = record.memoryTag;
                 retire(record, addrMapIndex);
             }
@@ -292,7 +324,18 @@ public final class MmapCache {
 
         // Unmap after exiting the lock. With async munmap enabled, this offloads the unmap to the consumer,
         // unless the queue is full.
-        unmap0(unmapPtr, unmapLen, unmapTag);
+        unmap0(address, unmapLen, unmapTag, discardLen);
+    }
+
+    private static native boolean canReserve0(int fd, long mapped, long capacity);
+
+    private static int growthFlags(int flags, long key, MmapCacheRecord previous, long length) {
+        // A reader opening the body after the header has not observed a late append.
+        if (flags == Files.MAP_RO_COLUMN && previous.fileCacheKey == key && previous.capacity > Files.PAGE_SIZE
+                && length > Files.ceilPageSize(previous.capacity)) {
+            return Files.MAP_RO_GROW;
+        }
+        return flags;
     }
 
     private static long mmap0(int fd, long len, long offset, int flags, int memoryTag) {
@@ -310,19 +353,133 @@ public final class MmapCache {
         if (!Os.isLinux() || Files.ceilPageSize(previousSize) != Files.ceilPageSize(newSize)) {
             address = Files.mremap0(fd, address, previousSize, newSize, offset, flags);
         }
-        if (address != -1) {
-            if (oldMemoryTag == memoryTag) {
-                Unsafe.recordMemAlloc(newSize - previousSize, memoryTag);
-            } else {
-                Unsafe.recordMemAlloc(newSize, memoryTag);
-                Unsafe.recordMemAlloc(-previousSize, oldMemoryTag);
-            }
+        if (address != FilesFacade.MAP_FAILED) {
+            recordResize(previousSize, newSize, oldMemoryTag, memoryTag);
         }
         return address;
     }
 
-    private static void munmapOrLog(long address, long len, int memoryTag) {
-        int result = Files.munmap0(address, len);
+    private static int nativeFlags(int flags) {
+        return flags & (Files.MAP_RO | Files.MAP_RW);
+    }
+
+    private static long pageTableSpan() {
+        // One page of 64-bit page table entries on Linux x86-64 and AArch64.
+        return Files.PAGE_SIZE * (Files.PAGE_SIZE / Long.BYTES);
+    }
+
+    private static void recordResize(long previousSize, long newSize, int oldTag, int newTag) {
+        if (oldTag != newTag) {
+            Unsafe.recordMemAlloc(newSize, newTag);
+            Unsafe.recordMemAlloc(-previousSize, oldTag);
+        } else if (previousSize != newSize) {
+            Unsafe.recordMemAlloc(newSize - previousSize, newTag);
+        }
+    }
+
+    private MmapCacheRecord cache(long key, int index, long capacity, int tag, long address) {
+        final MmapCacheRecord record = cacheByAddress(key, capacity, tag, address);
+        mmapFileCache.putAt(index, key, record);
+        return record;
+    }
+
+    private MmapCacheRecord cacheByAddress(long key, long capacity, int tag, long address) {
+        MmapCacheRecord record = recordPool.pop();
+        if (record == null) {
+            record = new MmapCacheRecord();
+        }
+        record.fileCacheKey = key;
+        record.address = address;
+        record.count = 1;
+        record.capacity = capacity;
+        record.highWater = 0;
+        record.memoryTag = tag;
+        mmapAddrCache.put(address, record);
+        return record;
+    }
+
+    // Buffered Linux mappings can span EOF. Each reader still needs its own
+    // published length before it can read any of the extra space.
+    private long capacityFor(int fd, long length, int flags, int tag) {
+        if (flags != Files.MAP_RO_GROW || !isGrowthEnabled() || tag >= MemoryTag.NATIVE_PATH
+                || length <= Files.PAGE_SIZE || length > (Long.MAX_VALUE / 2 & -Files.PAGE_SIZE)) {
+            return length;
+        }
+        final long rounded = Files.ceilPageSize(length);
+        final long capacity = rounded + Math.max(rounded, MIN_GROWTH);
+        return linux.canReserve(fd, capacity) ? capacity : length;
+    }
+
+    private void consumeMunmapTask(MunmapTask task) {
+        final MmapCacheRecord record = task.record;
+        if (record == null) {
+            munmapOrLog(task.address, task.size, task.memoryTag, task.discardLen);
+            return;
+        }
+        task.record = null;
+
+        long address, discardLen, len;
+        int memoryTag;
+        synchronized (this) {
+            if (record.address == 0 || record.count != 0) {
+                // Already retired, or revived since the hint was queued. A revived mapping gets a new hint
+                // when its last user releases it again.
+                return;
+            }
+            // Snapshot under the lock: once retired, the record can be pooled and reused by another thread.
+            address = record.address;
+            len = record.capacity;
+            discardLen = record.highWater;
+            memoryTag = record.memoryTag;
+            int addrMapIndex = mmapAddrCache.keyIndex(address);
+            assert addrMapIndex < 0 && mmapAddrCache.valueAt(addrMapIndex) == record : "mapped record is not in mmap address cache";
+            retire(record, addrMapIndex);
+        }
+        munmapOrLog(address, len, memoryTag, discardLen);
+    }
+
+    /**
+     * Must be called under the lock.
+     */
+    private boolean isCurrentFileMapping(MmapCacheRecord record) {
+        int fdIndex = mmapFileCache.keyIndex(record.fileCacheKey);
+        return fdIndex < 0 && mmapFileCache.valueAt(fdIndex) == record;
+    }
+
+    // The sync caller holds the monitor and supplies a valid insertion index.
+    // An async miss must check the cache again after mapping, under the monitor.
+    private long mapAndCache(int fd, long key, int index, long length, int flags, int tag, boolean isAsync, @Nullable Mapping mapping) {
+        long capacity = capacityFor(fd, length, flags, tag);
+        long address = linux == null ? Files.mmap0(fd, capacity, 0, Files.MAP_RO, 0) : linux.map(fd, capacity);
+        if (address == FilesFacade.MAP_FAILED) {
+            if (capacity == length) {
+                return address;
+            }
+            capacity = length;
+            address = linux.map(fd, length);
+            if (address == FilesFacade.MAP_FAILED) {
+                return address;
+            }
+        }
+        Unsafe.recordMemAlloc(capacity, tag);
+        if (!isAsync) {
+            return cache(key, index, capacity, tag, address).acquired(mapping);
+        }
+        final long cached;
+        synchronized (this) {
+            final int currentIndex = mmapFileCache.keyIndex(key);
+            cached = tryReuse(currentIndex, length, mapping);
+            if (cached == 0) {
+                return cache(key, currentIndex, capacity, tag, address).acquired(mapping);
+            }
+        }
+        // No one read the redundant mapping. Do not spend an advice call on it.
+        unmapAfterSwitch(address, capacity, tag, 0);
+        return cached;
+    }
+
+    private void munmapOrLog(long address, long len, int memoryTag, long discardLen) {
+        final int result = unmapFile(address, len, discardLen);
         if (result != -1) {
             Unsafe.recordMemAlloc(-len, memoryTag);
         } else {
@@ -335,165 +492,11 @@ public final class MmapCache {
         }
     }
 
-    private long cacheMmapOptimistic(int fd, long mmapCacheKey, long len, int memoryTag) {
-        // Fast path: check cache under lock
-        synchronized (this) {
-            int fdMapIndex = mmapFileCache.keyIndex(mmapCacheKey);
-            if (fdMapIndex < 0) {
-                MmapCacheRecord record = mmapFileCache.valueAt(fdMapIndex);
-                if (record.length >= len) {
-                    // a zero reference count is a released mapping awaiting eviction: this revives it
-                    assert record.count >= 0 : "found a record with negative reference count in mmap cache [fd=" + fd + "]";
-                    record.count++;
-                    mmapReuseCount++;
-                    return record.address;
-                }
-            }
-        }
-        // Cache miss, need to create new mapping. Perform actual mmap outside the lock.
-        long address = mmap0(fd, len, 0, Files.MAP_RO, memoryTag);
-        if (address == FilesFacade.MAP_FAILED) {
-            return address;
-        }
-
-        // We'll need these if we make a redundant mapping and need to unmap it:
-        long redundantAddress;
-        long redundantLen;
-        int redundantTag;
-        long returnAddress;
-
-        // Re-acquire lock and update cache
-        synchronized (this) {
-            // Re-check: someone else might have added a mapping while we were mapping
-            int fdMapIndex = mmapFileCache.keyIndex(mmapCacheKey);
-            if (fdMapIndex >= 0) {
-                // We're alone -- use our mapping and return right away
-                MmapCacheRecord record = createMmapCacheRecord(fd, mmapCacheKey, len, address, memoryTag);
-                mmapFileCache.putAt(fdMapIndex, mmapCacheKey, record);
-                mmapAddrCache.put(address, record);
-                return address;
-            }
-
-            // Race condition -- both we and another thread created a mapping. Decide which one
-            // to keep. We can't keep the existing one if it's too small.
-            MmapCacheRecord existingRecord = mmapFileCache.valueAt(fdMapIndex);
-            if (existingRecord.length < len) {
-                // Existing mapping is too small - replace it with ours.
-                // There are two caches: file cache and address cache. We'll put the entry
-                // with our larger mapping into the file cache, so it gets used from now on.
-                // However, some threads may already have grabbed the smaller mapping, and
-                // are using it. Once all its users are done with it and unmap it, that will
-                // remove it from the address cache. Therefore, we add our address to the
-                // address cache, and leave the other one there as well.
-                MmapCacheRecord record = createMmapCacheRecord(fd, mmapCacheKey, len, address, memoryTag);
-                mmapFileCache.putAt(fdMapIndex, mmapCacheKey, record);
-                mmapAddrCache.put(address, record);
-                return address;
-            }
-
-            // Existing mapping is fine - use it, discard ours
-            existingRecord.count++;
-            mmapReuseCount++;
-            redundantAddress = address;
-            redundantLen = len;
-            redundantTag = memoryTag;
-            returnAddress = existingRecord.address;
-        }
-
-        // We lost the race, clean up redundant mapping outside the lock
-        try {
-            // This submits an async unmap operation, and only in an extreme (unmap queue full) case
-            // will do it sync with the potential to throw CairoException
-            unmap0(redundantAddress, redundantLen, redundantTag);
-        } catch (CairoException e) {
-            LOG.critical().$("failed to unmap redundant mapping after losing race [message=").$(e.getMessage()).I$();
-        }
-        return returnAddress;
-    }
-
-    private long cacheMmapPessimistic(int fd, long mmapCacheKey, long len, int memoryTag) {
-        synchronized (this) {
-            int fdMapIndex = mmapFileCache.keyIndex(mmapCacheKey);
-            if (fdMapIndex < 0) {
-                MmapCacheRecord record = mmapFileCache.valueAt(fdMapIndex);
-                if (record.length >= len) {
-                    // a zero reference count is a released mapping awaiting eviction: this revives it
-                    assert record.count >= 0 : "found a record with negative reference count in mmap cache [fd=" + fd + "]";
-                    record.count++;
-                    mmapReuseCount++;
-                    return record.address;
-                }
-            }
-
-            // Cache RO maps only.
-            long address = mmap0(fd, len, 0, Files.MAP_RO, memoryTag);
-
-            if (address == FilesFacade.MAP_FAILED) {
-                return address;
-            }
-            // Cache the mmap record
-            MmapCacheRecord record = createMmapCacheRecord(fd, mmapCacheKey, len, address, memoryTag);
-            mmapFileCache.putAt(fdMapIndex, mmapCacheKey, record);
-
-            // Point the returned address to the correct offset
-            mmapAddrCache.put(address, record);
-
-            return address;
-        }
-
-    }
-
-    private void consumeMunmapTask(MunmapTask task) {
-        final MmapCacheRecord record = task.record;
-        if (record == null) {
-            munmapOrLog(task.address, task.size, task.memoryTag);
-            return;
-        }
-        task.record = null;
-
-        long address, len;
-        int memoryTag;
-        synchronized (this) {
-            if (record.address == 0 || record.count != 0) {
-                // Already retired, or revived since the hint was queued. A revived mapping gets a new hint
-                // when its last user releases it again.
-                return;
-            }
-            // Snapshot under the lock: once retired, the record can be pooled and reused by another thread.
-            address = record.address;
-            len = record.length;
-            memoryTag = record.memoryTag;
-            int addrMapIndex = mmapAddrCache.keyIndex(address);
-            assert addrMapIndex < 0 && mmapAddrCache.valueAt(addrMapIndex) == record : "mapped record is not in mmap address cache";
-            retire(record, addrMapIndex);
-        }
-        munmapOrLog(address, len, memoryTag);
-    }
-
-    private MmapCacheRecord createMmapCacheRecord(int fd, long fileCacheKey, long len, long address, int memoryTag) {
-        MmapCacheRecord rec = recordPool.pop();
-        if (rec != null) {
-            rec.of(fd, fileCacheKey, len, address, 1, memoryTag);
-            return rec;
-        }
-        return new MmapCacheRecord(fd, fileCacheKey, len, address, 1, memoryTag);
-    }
-
     /**
-     * Must be called under the lock.
+     * Publish a hint under the monitor while the record is still current, or
+     * the details of an already retired mapping after releasing the monitor.
      */
-    private boolean isCurrentFileMapping(MmapCacheRecord record) {
-        int fdIndex = mmapFileCache.keyIndex(record.fileCacheKey);
-        return fdIndex < 0 && mmapFileCache.valueAt(fdIndex) == record;
-    }
-
-    /**
-     * Queues a hint to evict the released, still cached record. Must be called under the lock, so that the record
-     * cannot be revived and released again before the hint is in the queue.
-     *
-     * @return false if the queue is full
-     */
-    private boolean publishEvictionHint(MmapCacheRecord record) {
+    private boolean publishMunmap(@Nullable MmapCacheRecord record, long address, long len, int memoryTag, long discardLen) {
         long seq;
         while ((seq = munmapProducesSequence.next()) == -2) {
             Os.pause();
@@ -501,13 +504,34 @@ public final class MmapCache {
         if (seq < 0) {
             return false;
         }
-        MunmapTask task = munmapTaskRingQueue.get(seq);
+        final MunmapTask task = munmapTaskRingQueue.get(seq);
         task.record = record;
-        task.address = 0;
-        task.size = 0;
-        task.memoryTag = 0;
+        task.address = address;
+        task.size = len;
+        task.memoryTag = memoryTag;
+        task.discardLen = discardLen;
         munmapProducesSequence.done(seq);
         return true;
+    }
+
+    private long resize(int fd, MmapCacheRecord record, long length, int flags, int tag) {
+        final long capacity = length > record.capacity ? capacityFor(fd, length, flags, tag) : length;
+        if (capacity > length) {
+            final long resized = linux.remap(fd, record.address, record.capacity, capacity);
+            if (resized != FilesFacade.MAP_FAILED) {
+                recordResize(record.capacity, capacity, record.memoryTag, tag);
+                record.capacity = capacity;
+                record.memoryTag = tag;
+                return resized;
+            }
+        }
+        // A failed reservation leaves the old view valid for an exact-length retry.
+        final long resized = mremap0(fd, record.address, record.capacity, length, 0, Files.MAP_RO, record.memoryTag, tag);
+        if (resized != FilesFacade.MAP_FAILED) {
+            record.capacity = length;
+            record.memoryTag = tag;
+        }
+        return resized;
     }
 
     /**
@@ -522,70 +546,161 @@ public final class MmapCache {
             mmapFileCache.removeAt(fdIndex);
         }
         record.address = 0;
-        if (recordPool.size() < MAX_RECORD_POOL_CAPACITY) {
+        if (recordPool.size() < maxRecordPoolCapacity) {
             recordPool.push(record);
         }
     }
 
-    private void unmap0(long address, long len, int memoryTag) {
-        if (Files.ASYNC_MUNMAP_ENABLED) {
-            // sequence returning -2 -> we lost a CAS race. we do a cheap retry
-            // sequence returning -1 -> the queue is full. then it's cheaper to do the munmap ourserlves
-            long seq;
-            while ((seq = munmapProducesSequence.next()) == -2) {
-                Os.pause();
-            }
+    private boolean tryGrowWithinPage(MmapCacheRecord record, long length) {
+        if (linux == null || length > Files.ceilPageSize(record.capacity)) {
+            return false;
+        }
+        // Same-page growth needs no syscall. The original owner keeps the charge.
+        Unsafe.recordMemAlloc(length - record.capacity, record.memoryTag);
+        record.capacity = length;
+        return true;
+    }
 
-            if (seq > -1) {
-                MunmapTask task = munmapTaskRingQueue.get(seq);
-                task.record = null;
-                task.address = address;
-                task.size = len;
-                task.memoryTag = memoryTag;
-                munmapProducesSequence.done(seq);
-                return;
-            } else {
-                LOG.info().$("async munmap queue is full").$();
+    private long tryReuse(int index, long length, @Nullable Mapping mapping) {
+        if (index < 0) {
+            final MmapCacheRecord record = mmapFileCache.valueAt(index);
+            if (record.capacity >= length || tryGrowWithinPage(record, length)) {
+                // A zero count means the last user has queued a hint. Revive the mapping.
+                assert record.count >= 0;
+                record.count++;
+                mmapReuseCount++;
+                return record.acquired(mapping);
             }
         }
-        int result = Files.munmap0(address, len);
+        return 0;
+    }
+
+    private void unmap0(long address, long len, int memoryTag, long discardLen) {
+        if (Files.ASYNC_MUNMAP_ENABLED) {
+            if (publishMunmap(null, address, len, memoryTag, discardLen)) {
+                return;
+            }
+            LOG.info().$("async munmap queue is full").$();
+        }
+        final int result = unmapFile(address, len, discardLen);
         if (result != -1) {
             Unsafe.recordMemAlloc(-len, memoryTag);
         } else {
-            throw CairoException.critical(Os.errno())
+            final int errno = Os.errno();
+            if (discardLen > 0) {
+                // A failed synchronous unmap leaves the last owner responsible
+                // for retrying. It may know only a shorter prefix and a different
+                // tag. Restore the full extent by address, without letting a new
+                // lookup revive it or displacing a newer mapping of the file.
+                synchronized (this) {
+                    cacheByAddress(0, len, memoryTag, address).highWater = discardLen;
+                }
+            }
+            throw CairoException.critical(errno)
                     .put("munmap failed [address=").put(address)
                     .put(", len=").put(len)
                     .put(", memoryTag=").put(memoryTag).put(']');
         }
     }
 
-    /**
-     * Cache record holding memory mapping details and reference count.
-     */
-    private static class MmapCacheRecord {
-        long address;
-        int count;
-        int fd;
-        long fileCacheKey;
-        long length;
-        int memoryTag;
+    private void unmapAfterSwitch(long address, long len, int memoryTag, long discardLen) {
+        // The caller already owns a reference to the winning mapping. Reporting
+        // a remap failure here would leave it pointing at a retired address.
+        if (!Files.ASYNC_MUNMAP_ENABLED || !publishMunmap(null, address, len, memoryTag, discardLen)) {
+            munmapOrLog(address, len, memoryTag, discardLen);
+        }
+    }
 
-        public MmapCacheRecord(int fd, long fileCacheKey, long length, long address, int count, int memoryTag) {
-            this.fd = fd;
-            this.fileCacheKey = fileCacheKey;
-            this.length = length;
-            this.address = address;
-            this.count = count;
-            this.memoryTag = memoryTag;
+    private int unmapFile(long address, long len, long discardLen) {
+        if (linux == null) {
+            return Files.munmap0(address, len);
+        }
+        // Only the last owner of a cached read-only mapping can drop its
+        // page table entries before munmap takes the process-wide mmap_lock.
+        final long used = Math.min(discardLen, len);
+        if (used >= pageTableSpan()) {
+            // Let Linux combine TLB flushes across the used range. Even if
+            // the advice fails, munmap must release the entire reservation.
+            linux.discardRange(address, used);
+        }
+        return linux.unmap(address, len);
+    }
+
+    /**
+     * Linux operations on cached file mappings. Tests override them on an
+     * isolated cache to inject system call failures without affecting the JVM.
+     */
+    public static class LinuxMmap {
+        protected boolean canReserve(int fd, long capacity) {
+            // Count all tracked mappings, including earlier generations still
+            // in use or queued for retirement. Concurrent misses can race, so
+            // this is an admission estimate. Always retry at the exact size.
+            return canReserve0(fd, Unsafe.getNonRssMemUsed(), capacity);
         }
 
-        public void of(int fd, long fileCacheKey, long len, long address, int count, int memoryTag) {
+        protected int discardRange(long address, long length) {
+            return Files.madvise0(address, length, Files.POSIX_MADV_DONTNEED);
+        }
+
+        protected boolean isSupported() {
+            return Os.isLinux();
+        }
+
+        protected long map(int fd, long length) {
+            return Files.mmap0(fd, length, 0, Files.MAP_RO, 0);
+        }
+
+        protected long remap(int fd, long address, long previousSize, long newSize) {
+            return Files.mremap0(fd, address, previousSize, newSize, 0, Files.MAP_RO);
+        }
+
+        protected int unmap(long address, long length) {
+            return Files.munmap0(address, length);
+        }
+    }
+
+    /** Temporary result. Each reader copies the file key at open and capacity at map time. */
+    public static final class Mapping {
+        private long capacity;
+        private long fd;
+        private long fileKey;
+
+        public long capacity() {
+            return capacity;
+        }
+
+        public long fileKey(long fd) {
+            return this.fd == fd ? fileKey : 0;
+        }
+
+        public void of(long fd, long fileKey) {
+            capacity = 0;
             this.fd = fd;
-            this.fileCacheKey = fileCacheKey;
-            this.length = len;
-            this.address = address;
-            this.count = count;
-            this.memoryTag = memoryTag;
+            this.fileKey = fileKey;
+        }
+
+        void capture(long address) {
+            if (address != FilesFacade.MAP_FAILED) {
+                capacity = INSTANCE.getMappingCapacity(address);
+            }
+        }
+    }
+
+    private static class MmapCacheRecord {
+        private long address;
+        private long capacity;
+        private int count;
+        private long fileCacheKey;
+        // Readers grow locally and report their view on resize or release.
+        // Use the largest reported prefix only for discard, never to grant access.
+        private long highWater;
+        private int memoryTag;
+
+        private long acquired(@Nullable Mapping mapping) {
+            if (mapping != null) {
+                mapping.capacity = capacity;
+            }
+            return address;
         }
     }
 
@@ -595,6 +710,7 @@ public final class MmapCache {
      */
     private static class MunmapTask {
         private long address;
+        private long discardLen;
         private int memoryTag;
         private MmapCacheRecord record;
         private long size;

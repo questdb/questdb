@@ -25,6 +25,7 @@
 package io.questdb.cairo;
 
 import io.questdb.MessageBus;
+import io.questdb.cairo.idx.AbstractBitmapIndexReader;
 import io.questdb.cairo.idx.IndexBwdNullReader;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexFwdNullReader;
@@ -103,15 +104,17 @@ public class TableReader implements Closeable, SymbolTableSource {
     private final Path path;
     private final int rootLen;
     private final SymbolMapCachePool symbolMapCachePool;
-    private final ObjList<SymbolMapReader> symbolMapReaders = new ObjList<>();
+    private final ObjList<SymbolMapReaderImpl> symbolMapReaders = new ObjList<>();
     private final int timestampType;
     private final TxReader txFile;
     private final TxnScoreboard txnScoreboard;
+    private AbstractBitmapIndexReader.Reload bitmapReload;
     private int columnCount;
     private int columnCountShl;
     private LongList columnTops;
     private ObjList<MemoryCMR> columns;
     private boolean hasActiveColumns;
+    private boolean hasIncompleteSymbolMaps;
     private boolean hasParquetPartitions;
     private ObjList<IndexReader> indexes;
     // Lets a resolved count open a partition without opening its projected columns.
@@ -517,16 +520,15 @@ public class TableReader implements Closeable, SymbolTableSource {
             ) {
                 int plen = path.size();
                 try {
-                    indexReader.of(
-                            configuration,
+                    reopenIndex(
+                            indexReader,
                             pathGenNativePartition(partitionIndex, partitionTxn),
                             metadata.getColumnName(columnIndex),
                             columnNameTxn,
                             partitionTxn,
                             getColumnTop(columnBase, columnIndex),
-                            metadata,
-                            columnVersionReader,
-                            partitionTimestamp
+                            partitionTimestamp,
+                            isGrowthExpected(partitionIndex, partitionTimestamp, getPartitionFormat(partitionIndex))
                     );
                 } finally {
                     path.trimTo(plen);
@@ -858,6 +860,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     public void goActiveAtTxn(TableReader srcReader) {
         assert srcReader.isOpen() && srcReader.isActive();
         assert tableToken.equals(srcReader.getTableToken());
+        closeUnusedBitmaps();
         destroyPartitionFrameStates();
 
         // We may need to downgrade from newer txn to an older one.
@@ -906,6 +909,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     public void goPassive() {
+        closeUnusedBitmaps();
         if (partitionFrameStateFactory != null) {
             partitionFrameStateFactory.releaseQueryMemory();
         }
@@ -1088,9 +1092,12 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     public boolean reload() {
         final boolean wasActive = txnAcquired;
-        if (acquireTxn()) {
+        if (!hasIncompleteSymbolMaps && acquireTxn()) {
             return false;
         }
+        // Release the previous snapshot's unused indexes before changing the pin.
+        // If a close fails, a retry must still see that the new txn needs reconciliation.
+        closeUnusedBitmaps();
         if (wasActive && partitionOverwriteControl != null) {
             // readTxnSlow() releases the old txn in the scoreboard; drop the old partition sizes first,
             // or the control flags a writer that legitimately appends once the scoreboard allows it
@@ -1555,6 +1562,12 @@ public class TableReader implements Closeable, SymbolTableSource {
         return mappedRowCount(txPartitionIndex, newSize);
     }
 
+    private void closeUnusedBitmaps() {
+        if (bitmapReload != null) {
+            bitmapReload.closeUnused();
+        }
+    }
+
     private void copyColumns(
             int fromBase,
             int fromColumnIndex,
@@ -1634,7 +1647,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                         metadata,
                         columnVersionReader,
                         partitionTimestamp,
-                        txn
+                        txn,
+                        isGrowthExpected(partitionIndex, partitionTimestamp, getPartitionFormat(partitionIndex))
                 );
                 if (direction == IndexReader.DIR_BACKWARD) {
                     indexes.setQuick(globalIndex, reader);
@@ -1775,6 +1789,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     private void freeIndexCache() {
+        closeUnusedBitmaps();
         Misc.freeObjList(indexes);
     }
 
@@ -1797,6 +1812,13 @@ public class TableReader implements Closeable, SymbolTableSource {
         if (tempMem8b != 0) {
             tempMem8b = Unsafe.free(tempMem8b, Long.BYTES, MemoryTag.NATIVE_TABLE_READER);
         }
+    }
+
+    private AbstractBitmapIndexReader.Reload getBitmapReload() {
+        if (bitmapReload == null) {
+            bitmapReload = new AbstractBitmapIndexReader.Reload();
+        }
+        return bitmapReload;
     }
 
     private int getColumnIndexByWriterIndex(int writerIndex) {
@@ -2015,6 +2037,14 @@ public class TableReader implements Closeable, SymbolTableSource {
         return openPartitionInfo;
     }
 
+    private void invalidateIndexReader(IndexReader reader, boolean isColumnVersionChanged) {
+        if (reader instanceof AbstractBitmapIndexReader bitmap && bitmap.isOpen() && !isColumnVersionChanged && Files.FS_CACHE_ENABLED) {
+            getBitmapReload().deferClose(bitmap);
+        } else {
+            Misc.free(reader);
+        }
+    }
+
     private void insertPartition(int partitionIndex, long timestamp) {
         final int columnBase = getColumnBase(partitionIndex);
         final int columnSlotSize = getColumnBase(1);
@@ -2132,13 +2162,23 @@ public class TableReader implements Closeable, SymbolTableSource {
         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 1);
     }
 
+    // A metadata reload can run before the reader reconciles partition slots.
+    // Check the timestamp in the transaction as well as the slot.
+    private boolean isGrowthExpected(int partitionIndex, long partitionTimestamp, byte format) {
+        return format == PartitionFormat.NATIVE
+                && partitionIndex == txFile.getPartitionCount() - 1
+                && partitionTimestamp == txFile.getPartitionTimestampByIndex(partitionIndex)
+                && !txFile.isPartitionReadOnly(partitionIndex);
+    }
+
     @NotNull
     private MemoryCMRDetachedImpl openOrCreateColumnMemory(
             Path path,
             ObjList<MemoryCMR> columns,
             int primaryIndex,
             @Nullable MemoryCMR mem,
-            long columnSize
+            long columnSize,
+            boolean isGrowthExpected
     ) {
         // Sequential scan profiles hint the kernel to read ahead and to
         // release page cache after reading, avoiding memory pressure during
@@ -2148,14 +2188,11 @@ public class TableReader implements Closeable, SymbolTableSource {
         // The fd stays open for as long as the mapping stays open (see the caller), so a later,
         // non-overlapping reader that maps the same file can still find it in the FdCache/MmapCache
         // and share the mapping instead of creating its own independent one.
-        MemoryCMRDetachedImpl memory;
-        if (mem != null && mem != NullMemoryCMR.INSTANCE) {
-            memory = (MemoryCMRDetachedImpl) mem;
-            memory.of(ff, path.$(), columnSize, columnSize, MemoryTag.MMAP_TABLE_READER, 0, madviseOpts, true);
-        } else {
-            memory = new MemoryCMRDetachedImpl(ff, path.$(), columnSize, MemoryTag.MMAP_TABLE_READER, true, madviseOpts);
-            columns.setQuick(primaryIndex, memory);
-        }
+        final MemoryCMRDetachedImpl memory = mem != null && mem != NullMemoryCMR.INSTANCE
+                ? (MemoryCMRDetachedImpl) mem
+                : new MemoryCMRDetachedImpl();
+        memory.ofColumn(ff, path.$(), columnSize, MemoryTag.MMAP_TABLE_READER, madviseOpts, isGrowthExpected);
+        columns.setQuick(primaryIndex, memory);
         return memory;
     }
 
@@ -2520,9 +2557,15 @@ public class TableReader implements Closeable, SymbolTableSource {
                 }
                 reloadSymbolMapCounts();
             }
-            return;
+        } else {
+            reconcileOpenPartitions0(truncateHappened, txFile.getColumnVersion() != prevColumnVersion);
         }
-        reconcileOpenPartitions0(truncateHappened, txFile.getColumnVersion() != prevColumnVersion);
+        if (hasIncompleteSymbolMaps) {
+            // A previous attempt can have advanced the txn and counts but failed
+            // before all maps opened. Recover using the final column layout, even
+            // when the transaction and partition list have not changed since then.
+            reloadAllSymbols();
+        }
     }
 
     private void reconcileOpenPartitions0(boolean forceTruncate, boolean isColumnVersionChanged) {
@@ -2643,17 +2686,17 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     private void reloadAllSymbols() {
+        hasIncompleteSymbolMaps = true;
         path.trimTo(rootLen);
         for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
             if (ColumnType.isSymbol(metadata.getColumnType(columnIndex))) {
-                if (symbolMapReaders.getQuick(columnIndex) instanceof SymbolMapReaderImpl symbolMapReader) {
-                    final int writerColumnIndex = metadata.getWriterIndex(columnIndex);
-                    final long symbolTableNameTxn = columnVersionReader.getSymbolTableNameTxn(writerColumnIndex);
-                    int symbolCount = txFile.getSymbolValueCount(metadata.getDenseSymbolIndex(columnIndex));
-                    symbolMapReader.of(configuration, path, metadata.getColumnName(columnIndex), symbolTableNameTxn, symbolCount, symbolMapCachePool, txFile.getTruncateVersion());
-                }
+                final int writerColumnIndex = metadata.getWriterIndex(columnIndex);
+                final long symbolTableNameTxn = columnVersionReader.getSymbolTableNameTxn(writerColumnIndex);
+                final int symbolCount = txFile.getSymbolValueCount(metadata.getDenseSymbolIndex(columnIndex));
+                symbolMapReaders.getQuick(columnIndex).of(configuration, path, metadata.getColumnName(columnIndex), symbolTableNameTxn, symbolCount, symbolMapCachePool, txFile.getTruncateVersion());
             }
         }
+        hasIncompleteSymbolMaps = false;
     }
 
     private void reloadAtTxn(TableReader srcReader, boolean reshuffle) {
@@ -2711,6 +2754,7 @@ public class TableReader implements Closeable, SymbolTableSource {
             final long colTopPartTs = columnVersionReader.getColumnTopPartitionTimestamp(writerIndex);
             final boolean isColTopPartTsOk = colTopPartTs <= partitionTimestamp;
             if (columnRowCount > 0 && (hasVersionRecord || isColTopPartTsOk)) {
+                final boolean isGrowthExpected = isGrowthExpected(partitionIndex, partitionTimestamp, partitionFormat);
                 if (partitionFormat == PartitionFormat.NATIVE) {
                     final int columnType = metadata.getColumnType(columnIndex);
 
@@ -2729,7 +2773,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                         MemoryCMR auxMem = columns.getQuick(secondaryIndex);
                         // Keep aux files fds open, they are read every time TableReader partition is reopened
                         // to find out what memory to map of the data file.
-                        auxMem = openOrCreateColumnMemory(path, columns, secondaryIndex, auxMem, auxSize);
+                        auxMem = openOrCreateColumnMemory(path, columns, secondaryIndex, auxMem, auxSize, isGrowthExpected);
                         long dataSize = columnTypeDriver.getDataVectorSizeAt(auxMem.addressOf(0), columnRowCount - 1);
                         if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= TableUtils.MAX_VAR_COLUMN_DATA_SIZE) {
                             LOG.critical().$("Invalid var len column size [column=").$safe(name)
@@ -2741,7 +2785,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                                     .put(']');
                         }
                         TableUtils.dFile(path.trimTo(plen), name, columnTxn);
-                        openOrCreateColumnMemory(path, columns, primaryIndex, dataMem, dataSize);
+                        openOrCreateColumnMemory(path, columns, primaryIndex, dataMem, dataSize, isGrowthExpected);
                     } else {
                         TableUtils.dFile(path.trimTo(plen), name, columnTxn);
                         openOrCreateColumnMemory(
@@ -2749,7 +2793,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                                 columns,
                                 primaryIndex,
                                 dataMem,
-                                columnRowCount << ColumnType.pow2SizeOf(columnType)
+                                columnRowCount << ColumnType.pow2SizeOf(columnType),
+                                isGrowthExpected
                         );
                         Misc.free(columns.getAndSetQuick(secondaryIndex, null));
                     }
@@ -2769,7 +2814,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                     final IndexReader indexReader = getReusableIndexReader(indexReaders, primaryIndex, columnIndex, false);
                     // A closed reader is only kept for reuse: getIndexReader() opens it when a query needs the index.
                     if (indexReader != null && indexReader.isOpen()) {
-                        indexReader.of(configuration, path.trimTo(plen), name, columnTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp);
+                        reopenIndex(indexReader, path.trimTo(plen), name, columnTxn, partitionTxn, columnTop, partitionTimestamp, isGrowthExpected);
                     }
                 } else {
                     Misc.free(indexReaders.getAndSetQuick(primaryIndex, null));
@@ -2845,7 +2890,10 @@ public class TableReader implements Closeable, SymbolTableSource {
                     ))) {
                 return false;
             }
-            closeIndexReader(columnBase, i);
+            // Even unchanged row counts can hide a rewrite. Invalidate both directions,
+            // but let a lookup acquire the same cached files before the last reference drops.
+            invalidateIndexReader(indexes.getQuick(index), isColumnVersionChanged);
+            invalidateIndexReader(indexes.getQuick(index + 1), isColumnVersionChanged);
         }
         return true;
     }
@@ -2928,34 +2976,56 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     private void reloadSymbolMapCounts() {
+        if (hasIncompleteSymbolMaps) {
+            // Partial updates require a full reopen at the end of reconciliation.
+            return;
+        }
+        hasIncompleteSymbolMaps = true;
         for (int i = 0; i < columnCount; i++) {
             if (!ColumnType.isSymbol(metadata.getColumnType(i))) {
                 continue;
             }
-            symbolMapReaders.getQuick(i).updateSymbolCount(txFile.getSymbolValueCount(metadata.getDenseSymbolIndex(i)));
+            symbolMapReaders.getQuick(i).updateSymbolCount(
+                    txFile.getSymbolValueCount(metadata.getDenseSymbolIndex(i)),
+                    Files.FS_CACHE_ENABLED ? getBitmapReload() : null
+            );
         }
+        hasIncompleteSymbolMaps = false;
     }
 
-    private void renewSymbolMapReader(SymbolMapReader reader, int columnIndex) {
+    private void renewSymbolMapReader(@Nullable SymbolMapReaderImpl reader, int columnIndex) {
         if (ColumnType.isSymbol(metadata.getColumnType(columnIndex))) {
             final int writerColumnIndex = metadata.getWriterIndex(columnIndex);
             final long symbolTableNameTxn = columnVersionReader.getSymbolTableNameTxn(writerColumnIndex);
             String columnName = metadata.getColumnName(columnIndex);
-            if (!(reader instanceof SymbolMapReaderImpl symbolMapReader)) {
+            if (reader == null) {
                 reader = new SymbolMapReaderImpl(configuration, path.trimTo(rootLen), columnName, symbolTableNameTxn, 0, symbolMapCachePool, txFile.getTruncateVersion());
-            } else {
-                // Fully reopen the symbol map reader only when necessary
-                if (symbolMapReader.needsReopen(symbolTableNameTxn, txFile.getTruncateVersion())) {
-                    symbolMapReader.of(configuration, path.trimTo(rootLen), columnName, symbolTableNameTxn, 0, symbolMapCachePool, txFile.getTruncateVersion());
-                }
+            } else if (!hasIncompleteSymbolMaps && reader.needsReopen(symbolTableNameTxn, txFile.getTruncateVersion())) {
+                // needsReopen reads the offset file. After a failed reopen that file
+                // can be closed, and reconciliation will reopen every dictionary.
+                reader.of(configuration, path.trimTo(rootLen), columnName, symbolTableNameTxn, 0, symbolMapCachePool, txFile.getTruncateVersion());
             }
         } else {
-            if (reader instanceof SymbolMapReaderImpl) {
-                ((SymbolMapReaderImpl) reader).close();
-                reader = null;
-            }
+            reader = Misc.free(reader);
         }
         symbolMapReaders.setQuick(columnIndex, reader);
+    }
+
+    private void reopenIndex(
+            IndexReader reader,
+            Path path,
+            CharSequence name,
+            long columnTxn,
+            long partitionTxn,
+            long columnTop,
+            long partitionTimestamp,
+            boolean isGrowthExpected
+    ) {
+        if (reader instanceof AbstractBitmapIndexReader bitmap) {
+            bitmap.of(configuration, path, name, columnTxn, partitionTxn, columnTop, isGrowthExpected);
+        } else {
+            reader.of(configuration, path, name, columnTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp);
+        }
     }
 
     private void resetAllColumnsOpenFlag() {
@@ -3073,7 +3143,7 @@ public class TableReader implements Closeable, SymbolTableSource {
 
             final int replaceWith = transitionIndex.getCopyFromIndex(i);
             if (replaceWith > -1) {
-                SymbolMapReader rdr = symbolMapReaders.getQuick(replaceWith);
+                SymbolMapReaderImpl rdr = symbolMapReaders.getQuick(replaceWith);
                 renewSymbolMapReader(rdr, i);
             } else if (replaceWith != Integer.MIN_VALUE) {
                 // new instance

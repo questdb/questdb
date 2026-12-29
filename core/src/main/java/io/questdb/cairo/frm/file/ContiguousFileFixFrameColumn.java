@@ -731,12 +731,11 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             return;
         }
 
-        // Grow. A kept-open column serves one piece after another, and a later piece - or the next commit's plan,
-        // while the frame is cached - can reach higher than the first did. The file only grows at its tail and every
-        // caller takes the address afresh after this call, so the one mapping is remapped bigger.
+        // A later piece or commit can reach higher. Reserve only once that happens, so the next
+        // planner can share this source even when it asks for the new tail before the frame does.
         mapAddr = mapAddr == 0
                 ? TableUtils.mapRO(ff, fd, newMemSize, MEMORY_TAG)
-                : TableUtils.mremap(ff, fd, mapAddr, mapSize, newMemSize, Files.MAP_RO, MEMORY_TAG);
+                : TableUtils.mremap(ff, fd, mapAddr, mapSize, newMemSize, Files.MAP_RO_GROW, MEMORY_TAG);
         mapSize = newMemSize;
     }
 
