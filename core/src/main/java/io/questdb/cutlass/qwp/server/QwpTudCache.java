@@ -126,6 +126,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                         reportFailure = StagedTableWriterBatch.chainThrowable(reportFailure, th);
                     }
                 } else if (primaryFailure != null) {
+                    recordStagedAcceptanceIfAny(tud, false);
                     recordFailedSchemaFeedback(tud);
                 }
             }
@@ -363,6 +364,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * caller stops the batch commit there and refuses the rest of the batch.
      */
     public void commitBatch(WalTableUpdateDetails tud, CommittedTxnConsumer consumer) throws Throwable {
+        resetCommittedInLastBatch();
         try {
             tud.commitUnderRoleSwitchFence();
         } catch (CommitFailedException e) {
@@ -538,6 +540,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             }
 
             if (tud.isDropped()) {
+                recordStagedAcceptanceIfAny(tud, stagedCommitted);
                 tableUpdateDetails.removeAtQuick(keyIndex, i);
                 onEntryRemoved(tud);
                 // See commitAll: a mid-group forced commit that discards a
@@ -1234,6 +1237,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             }
 
             if (tud.isDropped()) {
+                recordStagedAcceptanceIfAny(tud, stagedCommitted);
                 tableUpdateDetails.removeAtQuick(keyIndex, i);
                 onEntryRemoved(tud);
                 // The free below rolls back this dropped table's buffered rows.
@@ -1342,6 +1346,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             }
             final int keyIndex = tableUpdateDetails.keyIndex(tableName);
             if (keyIndex < 0 && tableUpdateDetails.valueAt(keyIndex) == tud) {
+                recordStagedAcceptanceIfAny(tud, false);
                 tableUpdateDetails.removeAt(keyIndex);
                 onEntryRemoved(tud);
                 cleanupFailure = Misc.freeBestEffort(cleanupFailure, tud);
@@ -1573,12 +1578,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 hasCommittedMatViewRows = true;
             }
         }
-        if (tud.getWriter() instanceof StagedTableWriter staged) {
+        if (tud.getWriter() instanceof StagedTableWriter) {
             stagedWriterCount--;
             assert stagedWriterCount >= 0;
-            if (staged.hasAcceptedStagedCommit()) {
-                latchCommittedNonDedup(tud);
-            }
         }
         cachedTableCount = tableUpdateDetails.size();
         if (tud == lastCachedTud) {

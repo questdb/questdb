@@ -61,6 +61,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 
 /**
  * Pins the read-only REFUSAL-SHAPE contract on the QWP ingress path. A
@@ -1176,6 +1177,354 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
                 assertRowCount(fakeEngine, "staged_0", 1L);
                 assertRowCount(fakeEngine, "staged_1", 0L);
                 assertRowCount(fakeEngine, "staged_2", 0L);
+            } finally {
+                fakeEngine.close();
+            }
+        });
+    }
+
+    @Test
+    public void testCommitBatchResetsCommittedNonDedupLatch() throws Exception {
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+            final AtomicBoolean acceptedStaged = new AtomicBoolean(false);
+            final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                @Override
+                public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                    final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                    if (tableToken.getTableName().startsWith("staged_latch_")) {
+                        return new StagedDelegateWriter(delegate, acceptedStaged, new AtomicReference<>());
+                    }
+                    return delegate;
+                }
+            };
+            try {
+                fakeEngine.execute("CREATE TABLE staged_latch_1 (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE staged_latch_2 (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE wal_ok (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE wal_drop (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                try (QwpTudCache cache = new QwpTudCache(
+                        fakeEngine,
+                        true,
+                        true,
+                        new DefaultColumnTypes(lineConfig),
+                        PartitionBy.DAY
+                )) {
+                    // 1. Latch committedTablesInLastBatch via a commit-pass eviction of an accepted staged writer.
+                    final WalTableUpdateDetails staged1 = appendOneRow(cache, "staged_latch_1", 1L);
+                    acceptedStaged.set(true);
+                    staged1.setIsDropped();
+                    assertCommitAllThrowsDropped(cache, "staged_latch_1", "seed-latch-1");
+                    Assert.assertTrue("precondition: commit-pass eviction latched non-dedup table", cache.hasCommittedNonDedupInLastBatch());
+
+                    // 2. Clean commitBatch() must reset committedTablesInLastBatch so no stale latch leaks.
+                    final WalTableUpdateDetails walOk = appendOneRow(cache, "wal_ok", 10L);
+                    final Lock roleReadLock = fakeEngine.getRoleSwitchReadLock();
+                    roleReadLock.lock();
+                    try {
+                        cache.commitBatch(walOk, null);
+                    } catch (Throwable th) {
+                        throw new AssertionError("clean commitBatch must succeed", th);
+                    } finally {
+                        roleReadLock.unlock();
+                    }
+                    Assert.assertFalse("commitBatch clean success must reset non-dedup latch", cache.hasCommittedNonDedupInLastBatch());
+
+                    // 3. Re-seed latch, then verify a failing commitBatch() also resets stale latch before throwing.
+                    final WalTableUpdateDetails staged2 = appendOneRow(cache, "staged_latch_2", 2L);
+                    staged2.setIsDropped();
+                    assertCommitAllThrowsDropped(cache, "staged_latch_2", "seed-latch-2");
+                    Assert.assertTrue("precondition: second commit-pass eviction latched non-dedup table", cache.hasCommittedNonDedupInLastBatch());
+
+                    final WalTableUpdateDetails walDrop = appendOneRow(cache, "wal_drop", 20L);
+                    fakeEngine.execute("DROP TABLE wal_drop");
+                    roleReadLock.lock();
+                    try {
+                        cache.commitBatch(walDrop, null);
+                        Assert.fail("expected dropped-table exception from commitBatch");
+                    } catch (CairoException ce) {
+                        TestUtils.assertContains(ce.getFlyweightMessage(), "dropped table discarded buffered rows, cannot acknowledge: wal_drop");
+                    } catch (Throwable th) {
+                        throw new AssertionError("unexpected throwable from commitBatch", th);
+                    } finally {
+                        roleReadLock.unlock();
+                    }
+                    Assert.assertFalse("failing commitBatch must not carry stale non-dedup latch", cache.hasCommittedNonDedupInLastBatch());
+                }
+
+                drainWalApply(fakeEngine);
+                assertRowCount(fakeEngine, "wal_ok", 1L);
+            } finally {
+                fakeEngine.close();
+            }
+        });
+    }
+
+    @Test
+    public void testCommitPassEvictionStillLatchesCommittedNonDedup() throws Exception {
+        // Evicting a dropped StagedTableWriter with hasAcceptedStagedCommit()==true inside a commit pass
+        // (single-pass commitAll, multi-table commitAll via evictDroppedStagedTuds, and
+        // commitIfMaxUncommittedRowsReached) must still latch hasCommittedNonDedupInLastBatch()==true.
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+            final AtomicBoolean acceptedStaged = new AtomicBoolean(true);
+            final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                @Override
+                public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                    final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                    if (tableToken.getTableName().startsWith("staged_")) {
+                        return new StagedDelegateWriter(delegate, acceptedStaged, new AtomicReference<>());
+                    }
+                    return delegate;
+                }
+            };
+            try {
+                fakeEngine.execute("CREATE TABLE staged_single (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE staged_multi (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE staged_cap (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE wal_sibling (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                // 1. commitAll() single-pass eviction
+                try (QwpTudCache cache = new QwpTudCache(
+                        fakeEngine,
+                        true,
+                        true,
+                        new DefaultColumnTypes(lineConfig),
+                        PartitionBy.DAY
+                )) {
+                    final WalTableUpdateDetails tud = appendOneRow(cache, "staged_single", 1L);
+                    tud.setIsDropped();
+                    assertCommitAllThrowsDropped(cache, "staged_single", "single-pass");
+                    Assert.assertNull(cache.getCachedTableUpdateDetails(new Utf8String("staged_single")));
+                    Assert.assertTrue(
+                            "single-pass commitAll eviction must latch accepted staged writer",
+                            cache.hasCommittedNonDedupInLastBatch()
+                    );
+                }
+
+                // 2. commitAll() multi-table eviction via evictDroppedStagedTuds()
+                try (QwpTudCache cache = new QwpTudCache(
+                        fakeEngine,
+                        true,
+                        true,
+                        new DefaultColumnTypes(lineConfig),
+                        PartitionBy.DAY
+                )) {
+                    final WalTableUpdateDetails stagedTud = appendOneRow(cache, "staged_multi", 2L);
+                    appendOneRow(cache, "wal_sibling", 3L);
+                    stagedTud.setIsDropped();
+                    assertCommitAllThrowsDropped(cache, "staged_multi", "multi-table");
+                    Assert.assertNull(cache.getCachedTableUpdateDetails(new Utf8String("staged_multi")));
+                    Assert.assertTrue(
+                            "multi-table commitAll eviction must latch accepted staged writer",
+                            cache.hasCommittedNonDedupInLastBatch()
+                    );
+                }
+
+                // 3. commitIfMaxUncommittedRowsReached() eviction
+                try (QwpTudCache cache = new QwpTudCache(
+                        fakeEngine,
+                        true,
+                        true,
+                        new DefaultColumnTypes(lineConfig),
+                        PartitionBy.DAY
+                )) {
+                    final WalTableUpdateDetails tud = appendOneRow(cache, "staged_cap", 4L);
+                    tud.setIsDropped();
+                    try {
+                        cache.commitIfMaxUncommittedRowsReached(null);
+                        Assert.fail("expected dropped-table exception from commitIfMaxUncommittedRowsReached");
+                    } catch (CairoException ce) {
+                        TestUtils.assertContains(ce.getFlyweightMessage(), "dropped table discarded buffered rows, cannot acknowledge: staged_cap");
+                    } catch (Throwable th) {
+                        throw new AssertionError("unexpected throwable from commitIfMaxUncommittedRowsReached", th);
+                    }
+                    Assert.assertNull(cache.getCachedTableUpdateDetails(new Utf8String("staged_cap")));
+                    Assert.assertTrue(
+                            "commitIfMaxUncommittedRowsReached eviction must latch accepted staged writer",
+                            cache.hasCommittedNonDedupInLastBatch()
+                    );
+                }
+            } finally {
+                fakeEngine.close();
+            }
+        });
+    }
+
+    @Test
+    public void testNonCommitEvictionDoesNotLatchCommittedNonDedup() throws Exception {
+        // Removing a cached StagedTableWriter with hasAcceptedStagedCommit()==true outside a commit
+        // pass -- via evictStaleTud() or getTableUpdateDetails()'s distressed-writer eviction --
+        // must not poison hasCommittedNonDedupInLastBatch().
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+            final AtomicBoolean acceptedStaged = new AtomicBoolean(false);
+            final AtomicBoolean writerDistressed = new AtomicBoolean(false);
+            final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                @Override
+                public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                    final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                    if ("staged_stale".equals(tableToken.getTableName())) {
+                        return new StagedDelegateWriter(delegate, acceptedStaged, new AtomicReference<>());
+                    }
+                    if ("staged_distressed".equals(tableToken.getTableName())) {
+                        return new StagedDelegateWriter(delegate, acceptedStaged, new AtomicReference<>()) {
+                            @Override
+                            public boolean isDistressed() {
+                                return writerDistressed.get();
+                            }
+                        };
+                    }
+                    return delegate;
+                }
+            };
+            try {
+                fakeEngine.execute("CREATE TABLE staged_stale (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE staged_distressed (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                // 1. evictStaleTud() after DROP TABLE + getTableUpdateDetails()
+                try (QwpTudCache cache = new QwpTudCache(
+                        fakeEngine,
+                        false,
+                        false,
+                        new DefaultColumnTypes(lineConfig),
+                        PartitionBy.DAY
+                )) {
+                    final WalTableUpdateDetails tud = cache.getTableUpdateDetails(
+                            AllowAllSecurityContext.INSTANCE,
+                            new Utf8String("staged_stale"),
+                            null,
+                            null,
+                            16
+                    );
+                    Assert.assertNotNull(tud);
+                    acceptedStaged.set(true);
+                    fakeEngine.execute("DROP TABLE staged_stale");
+
+                    Assert.assertNull(
+                            "dropped table lookup with autoCreate=false must evict stale TUD and return null",
+                            cache.getTableUpdateDetails(
+                                    AllowAllSecurityContext.INSTANCE,
+                                    new Utf8String("staged_stale"),
+                                    null,
+                                    null,
+                                    16
+                            )
+                    );
+                    Assert.assertNull(cache.getCachedTableUpdateDetails(new Utf8String("staged_stale")));
+                    Assert.assertFalse(
+                            "evictStaleTud outside commit pass must not poison hasCommittedNonDedupInLastBatch",
+                            cache.hasCommittedNonDedupInLastBatch()
+                    );
+                }
+
+                // 2. getTableUpdateDetails() distressed-writer eviction
+                acceptedStaged.set(false);
+                writerDistressed.set(false);
+                try (QwpTudCache cache = new QwpTudCache(
+                        fakeEngine,
+                        false,
+                        false,
+                        new DefaultColumnTypes(lineConfig),
+                        PartitionBy.DAY
+                )) {
+                    final WalTableUpdateDetails tud = cache.getTableUpdateDetails(
+                            AllowAllSecurityContext.INSTANCE,
+                            new Utf8String("staged_distressed"),
+                            null,
+                            null,
+                            16
+                    );
+                    Assert.assertNotNull(tud);
+                    acceptedStaged.set(true);
+                    writerDistressed.set(true);
+
+                    try {
+                        cache.getTableUpdateDetails(
+                                AllowAllSecurityContext.INSTANCE,
+                                new Utf8String("staged_distressed"),
+                                null,
+                                null,
+                                16
+                        );
+                        Assert.fail("expected distressed-writer CairoException");
+                    } catch (CairoException ce) {
+                        TestUtils.assertContains(ce.getFlyweightMessage(), "table writer is distressed");
+                    }
+                    Assert.assertNull(cache.getCachedTableUpdateDetails(new Utf8String("staged_distressed")));
+                    Assert.assertFalse(
+                            "distressed lookup eviction outside commit pass must not poison hasCommittedNonDedupInLastBatch",
+                            cache.hasCommittedNonDedupInLastBatch()
+                    );
+                }
+            } finally {
+                fakeEngine.close();
+            }
+        });
+    }
+
+    @Test
+    public void testReleaseIdleWritersDoesNotLatchCommittedNonDedup() throws Exception {
+        // releaseIdleWriters() evicts idle writers outside any commit pass; an idle StagedTableWriter
+        // reporting hasAcceptedStagedCommit()==true must not poison hasCommittedNonDedupInLastBatch().
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+            final AtomicBoolean acceptedStaged = new AtomicBoolean(false);
+            final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                @Override
+                public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                    final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                    if ("staged_idle".equals(tableToken.getTableName())) {
+                        return new StagedDelegateWriter(delegate, acceptedStaged, new AtomicReference<>());
+                    }
+                    return delegate;
+                }
+            };
+            try {
+                fakeEngine.execute("CREATE TABLE staged_idle (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                fakeEngine.execute("CREATE TABLE wal_active (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                try (QwpTudCache cache = new QwpTudCache(
+                        fakeEngine,
+                        true,
+                        true,
+                        new DefaultColumnTypes(lineConfig),
+                        PartitionBy.DAY
+                )) {
+                    appendOneRow(cache, "staged_idle", 1L);
+                    try {
+                        cache.commitAll();
+                    } catch (Throwable th) {
+                        throw new AssertionError("initial commit must succeed", th);
+                    }
+                    Assert.assertTrue(cache.getCachedTableUpdateDetails(new Utf8String("staged_idle")).isFirstRow());
+                    appendOneRow(cache, "wal_active", 2L);
+
+                    acceptedStaged.set(true);
+                    cache.releaseIdleWriters();
+
+                    Assert.assertNull(
+                            "idle staged writer must be released",
+                            cache.getCachedTableUpdateDetails(new Utf8String("staged_idle"))
+                    );
+                    Assert.assertNotNull(
+                            "active WAL writer with buffered rows must stay cached",
+                            cache.getCachedTableUpdateDetails(new Utf8String("wal_active"))
+                    );
+                    Assert.assertFalse(
+                            "releaseIdleWriters outside commit pass must not poison hasCommittedNonDedupInLastBatch",
+                            cache.hasCommittedNonDedupInLastBatch()
+                    );
+                }
             } finally {
                 fakeEngine.close();
             }
