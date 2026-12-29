@@ -1386,6 +1386,426 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonLowerBoundConjunctsSkippedAndNotCarriedIntoPushdown() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+            final String tsType = timestampType.getTypeName();
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            final String identityUnit = timestampType == TestTimestampType.NANO ? "nanosecond" : "microsecond";
+            final String sameTypeNow = timestampType == TestTimestampType.NANO ? "now_ns()" : "now()";
+            final String crossTypeNow = timestampType == TestTimestampType.NANO ? "now()" : "now_ns()";
+            execute("CREATE TABLE t (ts " + tsType + ", other_ts " + tsType
+                    + ", k VARCHAR, v INT, flag BOOLEAN) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM t) EXPIRE ROWS KEEP LATEST PARTITION BY k");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-01T10:00:00.000000Z', '2026-01-05T10:00:00.000000Z', 'k1', 1, true),
+                    ('2026-01-02T10:00:00.000000Z', '2026-01-01T10:00:00.000000Z', 'k2', 2, false),
+                    ('2026-01-05T14:30:00.000000Z', '2026-01-05T14:30:00.000000Z', 'k3', 3, true)
+                    """);
+            drainWalAndMatViewQueues();
+
+            // 1. AccessPathPlanning skips large NOT IN lists alone and across a non-pushable column projection,
+            //    and drops NOT IN before outerLatestByLowerBound so the scan interval starts at :lo itself
+            //    instead of bumping past the excluded point.
+            final StringBuilder notInList = new StringBuilder();
+            notInList.append("'2026-01-02T10:00:00.000000Z'");
+            for (int i = 1; i < 200; i++) {
+                notInList.append(", '2025-01-01T00:00:00.").append(String.format("%06d", i)).append("Z'");
+            }
+            assertQuery("SELECT k FROM mv WHERE ts NOT IN (" + notInList + ")")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk3\n");
+            assertQuery("SELECT k FROM (SELECT ts::" + tsType + " AS t_cast, ts AS t_alias, k FROM t LATEST ON ts PARTITION BY k) "
+                    + "WHERE t_alias NOT IN (" + notInList + ") AND t_cast < '2026-01-06' AND systimestamp() >= 0")
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("k\nk1\nk3\n");
+
+            bindVariableService.clear();
+            bindVariableService.setTimestamp("lo", MicrosTimestampDriver.floor("2026-01-02T10:00:00.000000Z"));
+            final String expectedLoInterval = "intervals: [(\"2026-01-02T10:00:00" + tsSuffix + "\",\"MAX\")]";
+
+            assertQuery("SELECT k FROM mv WHERE ts >= :lo AND ts NOT IN (" + notInList + ")")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\nk3\n");
+
+            // 2. AccessPathPlanning omits dynamic upper bounds (<, <=, reversed >, >=), !=, <>, NOT BETWEEN,
+            //    and same-type negated runtime comparisons from outerLatestByLowerBound when combined with ts >= :lo.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp("lo", MicrosTimestampDriver.floor("2026-01-02T10:00:00.000000Z"));
+            bindVariableService.setTimestamp("hi", MicrosTimestampDriver.floor("2026-01-01T10:00:00.000000Z"));
+            assertQuery("SELECT k FROM mv WHERE ts >= :lo AND ts < :hi")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE ts >= :lo AND ts <= :hi")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE ts >= :lo AND :hi > ts")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE ts >= :lo AND :hi >= ts")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE ts >= :lo AND ts != :lo")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE ts >= :lo AND ts <> :lo")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\nk3\n");
+            bindVariableService.setTimestamp("hi", MicrosTimestampDriver.floor("2026-01-04T00:00:00.000000Z"));
+            assertQuery("SELECT k FROM mv WHERE ts >= :lo AND ts NOT BETWEEN :lo AND :hi")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE ts >= :lo AND NOT (ts < now())")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE ts >= :lo AND NOT (date_trunc('" + identityUnit + "', ts) < " + sameTypeNow + ")")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\n");
+
+            // 3. Reversed operand order: AccessPathPlanning pushes down static and dynamic lower bounds
+            //    and keeps static and dynamic upper bounds on a full scan.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp("lo", MicrosTimestampDriver.floor("2026-01-02T10:00:00.000000Z"));
+            assertQuery("SELECT k FROM mv WHERE '2026-01-02T10:00:00.000000Z' <= ts")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk2\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE '2026-01-02T10:00:00.000000Z' < ts")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE '2026-01-02T10:00:00.000000Z' = ts")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk2\n");
+            assertQuery("SELECT k FROM mv WHERE :lo <= ts")
+                    .withPlanContaining("Interval backward scan on: mv", expectedLoInterval)
+                    .returns("k\nk2\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE dateadd('h', -1, now()) <= ts")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE '2026-01-05' > ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\n");
+            assertQuery("SELECT k FROM mv WHERE '2026-01-05' >= ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\n");
+            assertQuery("SELECT k FROM mv WHERE now() > ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE now() >= ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\nk3\n");
+
+            // 4. NOT over ordering and non-ordering predicates: static lower complements push down, static upper
+            //    complements stay full scan alone (and fold contradictions with a lower bound), direct and same-type
+            //    identity dynamic NOT (<) stay full scan, cross-type identity and monotonic dynamic NOT (<) push down,
+            //    and non-ordering NOT predicates stay full scan.
+            assertQuery("SELECT k FROM mv WHERE NOT (ts < '2026-01-05')")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE NOT (ts <= '2026-01-02T10:00:00.000000Z')")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE NOT ('2026-01-05' > ts)")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE NOT ('2026-01-02T10:00:00.000000Z' >= ts)")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE NOT (ts > '2026-01-03')")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\n");
+            assertQuery("SELECT k FROM mv WHERE NOT (ts >= '2026-01-03')")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\n");
+            assertQuery("SELECT k FROM mv WHERE NOT ('2026-01-03' < ts)")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\n");
+            assertQuery("SELECT k FROM mv WHERE ts >= '2026-01-05' AND NOT (ts >= '2026-01-02')")
+                    .withPlanContaining("Empty table")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE NOT (ts < now())")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE NOT (ts > now())")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE NOT (date_trunc('" + identityUnit + "', ts) < " + sameTypeNow + ")")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE NOT (date_trunc('" + identityUnit + "', ts) < " + crossTypeNow + ")")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\n");
+            if (timestampType == TestTimestampType.MICRO) {
+                bindVariableService.clear();
+                bindVariableService.setLong("lo_long", MicrosTimestampDriver.floor("2026-01-05T00:00:00.000000Z"));
+                assertQuery("SELECT k FROM mv WHERE NOT (date_trunc('microsecond', ts) < :lo_long)")
+                        .withPlanContaining("Interval backward scan on: mv")
+                        .returns("k\nk3\n");
+            }
+            bindVariableService.clear();
+            assertQuery("SELECT k FROM mv WHERE NOT (dateadd('h', 1, ts) < now())")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE NOT (now() > dateadd('h', 1, ts))")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE NOT (dateadd('h', 1, ts) > now())")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\n");
+            // SqlUtil.optimiseBooleanNot rewrites NOT (ts = ...) to ts != ... before binding.
+            assertQuery("SELECT k FROM mv WHERE NOT (ts = '2026-01-02T10:00:00.000000Z')")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk3\n");
+            assertQuery("SELECT ts, k FROM mv WHERE NOT (k LIKE 'k2%')")
+                    .timestamp("ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("ts\tk\n"
+                            + "2026-01-01T10:00:00" + tsSuffix + "\tk1\n"
+                            + "2026-01-05T14:30:00" + tsSuffix + "\tk3\n");
+            assertQuery("SELECT ts, k FROM mv WHERE NOT flag")
+                    .timestamp("ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("ts\tk\n2026-01-02T10:00:00" + tsSuffix + "\tk2\n");
+
+            // 5. Monotonic and projected-offset edge cases: negative-shift static upper bound stays full scan,
+            //    monotonic functions over non-designated columns/runtime calls/binds stay full scan, order-identity
+            //    date_trunc and zero-stride dateadd push down, reversed monotonic pushes down, two-sided comparison
+            //    stays full scan, and projected timestamp-offset OR unions and self-inequalities retain pushdown.
+            assertQuery("SELECT k FROM mv WHERE dateadd('h', -1, ts) < '2026-01-05'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\n");
+            assertQuery("SELECT ts, k FROM mv WHERE dateadd('h', 1, other_ts) >= '2026-01-05'")
+                    .timestamp("ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("ts\tk\n"
+                            + "2026-01-01T10:00:00" + tsSuffix + "\tk1\n"
+                            + "2026-01-05T14:30:00" + tsSuffix + "\tk3\n");
+            assertQuery("SELECT ts, k FROM mv WHERE dateadd('h', 1, now()) >= '2026-01-05'")
+                    .expectSize()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("ts\tk\n"
+                            + "2026-01-01T10:00:00" + tsSuffix + "\tk1\n"
+                            + "2026-01-02T10:00:00" + tsSuffix + "\tk2\n"
+                            + "2026-01-05T14:30:00" + tsSuffix + "\tk3\n");
+            bindVariableService.clear();
+            bindVariableService.setTimestamp("lo", MicrosTimestampDriver.floor("2026-01-05T00:00:00.000000Z"));
+            assertQuery("SELECT ts, k FROM mv WHERE dateadd('h', 1, :lo) >= other_ts")
+                    .timestamp("ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("ts\tk\n2026-01-02T10:00:00" + tsSuffix + "\tk2\n");
+            assertQuery("SELECT k FROM mv WHERE date_trunc('" + identityUnit + "', ts) >= '2026-01-05'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE dateadd('h', 0, ts) >= '2026-01-05'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE now() <= dateadd('h', 1, ts)")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE now() > dateadd('h', 1, ts)")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\n");
+            assertQuery("SELECT k FROM mv WHERE dateadd('h', 1, ts) >= ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\nk3\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('h', 1, ts) AS shifted, k FROM mv) "
+                    + "WHERE shifted = '2026-01-02T11:00:00.000000Z' OR shifted = '2026-01-05T15:30:00.000000Z'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk2\nk3\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('h', 1, ts) AS shifted, k FROM mv) "
+                    + "WHERE shifted IN ('2026-01-02T11:00:00.000000Z') OR shifted = '2026-01-05T15:30:00.000000Z'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk2\nk3\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('h', 1, ts) AS shifted, k FROM mv) WHERE shifted != shifted")
+                    .withPlanContaining("Empty table")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('M', 2147483647, ts) AS shifted, k FROM mv) WHERE shifted != shifted")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('h', 1, ts) AS shifted, k FROM mv) WHERE shifted < shifted")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('h', 1, ts) AS shifted, t_alias, k FROM (SELECT ts, ts AS t_alias, k FROM mv)) WHERE t_alias < shifted")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\nk3\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('h', 1, ts) AS shifted, t_alias, k FROM (SELECT ts, ts AS t_alias, k FROM mv)) WHERE shifted < t_alias")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('h', 1, ts) AS shifted, k FROM mv) WHERE shifted > 1.5")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\nk3\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('h', 1, ts) AS shifted, k FROM mv) WHERE 1.5 < shifted")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\nk3\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('h', 1, ts) AS shifted, k FROM mv) WHERE shifted >= '2026-01-05' AND shifted < 1.5")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE dateadd('h', 1, ts) IN '2026-01-05'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM (SELECT dateadd('h', 1, ts) AS shifted, k FROM mv) WHERE shifted IN '2026-01-05'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE date_trunc('" + identityUnit + "', ts) IN '2026-01-05'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk3\n");
+
+            // 6. Self-comparisons, boolean constants/columns, casts, OR unions, NULL IN elements, and safety guards.
+            assertQuery("SELECT k FROM mv WHERE ts != ts")
+                    .withPlanContaining("Empty table")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE ts <> ts")
+                    .withPlanContaining("Empty table")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE ts <= ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE other_ts < ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk2\n");
+            assertQuery("SELECT k FROM mv WHERE v < ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\nk3\n");
+            assertQuery("SELECT ts, k FROM mv WHERE false")
+                    .timestamp("ts")
+                    .withPlanContaining("Empty table")
+                    .returns("ts\tk\n");
+            // Folded subquery inside a view keeps ConstantExpression(true) past SqlBinder.bindWhere.
+            execute("CREATE VIEW v_true_const AS (SELECT * FROM mv WHERE true OR (SELECT count() FROM t) > 0)");
+            drainViewQueue();
+            assertQuery("SELECT k FROM v_true_const")
+                    // Outer assertMemoryLeak() still checks leaks; inner leak check resets ViewGraph needed for CREATE VIEW.
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk2\nk3\n");
+            // Decorrelation rewrites the correlated LATERAL predicate before AccessPathPlanning, so mv stays a full scan.
+            assertQuery("""
+                    SELECT o.k, l.mk FROM t o
+                    CROSS JOIN LATERAL (
+                        SELECT k AS mk FROM mv WHERE ts >= o.ts ORDER BY k LIMIT 1
+                    ) l
+                    ORDER BY o.k
+                    """)
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("""
+                            k\tmk
+                            k1\tk1
+                            k2\tk2
+                            k3\tk3
+                            """);
+            assertQuery("SELECT ts, k FROM mv WHERE flag")
+                    .timestamp("ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("ts\tk\n"
+                            + "2026-01-01T10:00:00" + tsSuffix + "\tk1\n"
+                            + "2026-01-05T14:30:00" + tsSuffix + "\tk3\n");
+            assertQuery("SELECT k FROM mv WHERE ts::" + tsType + " >= '2026-01-05'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM (SELECT ts::" + tsType + " AS t_cast, k FROM mv) WHERE t_cast >= '2026-01-05'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE ts >= systimestamp()")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE ts >= '2026-01-05' AND ts < 1.5")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM mv WHERE ts IN (NULL, '2026-01-05T14:30:00.000000Z')")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE ts < '2026-01-02' OR ts >= '2026-01-05'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE ts NOT IN ('2026-01-02T10:00:00.000000Z') OR ts = '2026-01-05T14:30:00.000000Z'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE flag OR ts = '2026-01-05T14:30:00.000000Z'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE ts = '2026-01-05T14:30:00.000000Z' OR flag")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk1\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE ts = '2026-01-05T14:30:00.000000Z' OR other_ts = '2026-01-01T10:00:00.000000Z'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk2\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE ts = '2026-01-05T14:30:00.000000Z' OR '2026-01-01T10:00:00.000000Z' = other_ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk2\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE ts IN ('2026-01-02T10:00:00.000000Z') OR ts = '2026-01-05T14:30:00.000000Z'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk2\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE other_ts IN ('2026-01-01T10:00:00.000000Z') OR ts = '2026-01-05T14:30:00.000000Z'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk2\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE dateadd('h', 1, ts) IN ('2026-01-02T11:00:00.000000Z') OR ts = '2026-01-05T14:30:00.000000Z'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk2\nk3\n");
+            assertQuery("SELECT k FROM mv WHERE '2026-01-02T10:00:00.000000Z' = ts OR '2026-01-05T14:30:00.000000Z' = ts")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("k\nk2\nk3\n");
+            bindVariableService.clear();
+            bindVariableService.setChar("c", '1');
+            assertQuery("SELECT k FROM mv WHERE v > 100 AND (ts = :c::" + tsType + " OR ts = '2026-01-05T14:30:00.000000Z')")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\n");
+            assertQuery("SELECT ts, k FROM mv WHERE v BETWEEN 1 AND 2")
+                    .timestamp("ts")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("ts\tk\n"
+                            + "2026-01-01T10:00:00" + tsSuffix + "\tk1\n"
+                            + "2026-01-02T10:00:00" + tsSuffix + "\tk2\n");
+            bindVariableService.clear();
+            bindVariableService.setStr("s", "2026-01-05T14:30:00.000000Z");
+            assertQuery("SELECT k FROM mv WHERE ts = :s")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("k\nk3\n");
+
+            // 7. Stacked unmerged filters and non-pushable column projections: AccessPathPlanning resolves
+            //    timestamp aliases across ProjectPlan and FilterPlan, combines unmerged filters into Empty table,
+            //    and skips filters that do not sit over a LatestByPlan.
+            assertQuery("SELECT k FROM ("
+                    + "SELECT ts::" + tsType + " AS t_cast, ts AS t_alias, k FROM ("
+                    + "SELECT * FROM mv WHERE ts >= '2026-01-05' AND systimestamp() >= 0"
+                    + ")"
+                    + ") WHERE t_alias < '2026-01-02' AND t_cast < '2026-01-06' AND systimestamp() >= 0")
+                    .withPlanContaining("Empty table")
+                    .returns("k\n");
+            assertQuery("""
+                    SELECT k FROM (
+                        SELECT * FROM mv WHERE ts >= '2026-01-05' AND systimestamp() >= 0
+                    ) WHERE ts < '2026-01-02' AND systimestamp() >= 0
+                    """)
+                    .withPlanContaining("Empty table")
+                    .returns("k\n");
+            assertQuery("""
+                    SELECT k FROM (
+                        SELECT * FROM mv WHERE ts < '2026-01-02' AND systimestamp() >= 0
+                    ) WHERE ts >= '2026-01-05' AND systimestamp() >= 0
+                    """)
+                    .withPlanContaining("Empty table")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM ("
+                    + "SELECT ts::" + tsType + " AS t_cast, ts AS t1, ts AS t2, k FROM t LATEST ON ts PARTITION BY k"
+                    + ") WHERE t1 < t2 AND t_cast < '2026-01-06' AND systimestamp() >= 0")
+                    .withPlanContaining("Empty table")
+                    .returns("k\n");
+            assertQuery("SELECT k FROM ("
+                    + "SELECT ts::" + tsType + " AS t_cast, k FROM (SELECT * FROM t LIMIT 2)"
+                    + ") WHERE t_cast >= '2026-01-02'")
+                    .returns("k\nk2\n");
+            assertQuery("""
+                    SELECT k FROM (
+                        SELECT * FROM (SELECT v + 1 AS v1, k FROM t) WHERE v1 > 1 AND systimestamp() >= 0
+                    ) WHERE v1 < 4 AND systimestamp() >= 0
+                    """)
+                    .returns("k\nk1\nk2\n");
+        });
+    }
+
+    @Test
     public void testNonPartitionedTable() throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
