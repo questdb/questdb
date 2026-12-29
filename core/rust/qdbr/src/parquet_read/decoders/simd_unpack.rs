@@ -494,7 +494,7 @@ pub(crate) trait PackConsumer {
         max_idx: u32,
     ) -> ParquetResult<()>;
 
-    /// Consumes a partial pack of `len` (`1..64`) narrow indices in `indices[..len]`.
+    /// Consumes a pack of `len` (`1..=64`, up to `NARROW_STEP`) narrow indices in `indices[..len]`.
     fn consume_u8_tail<const CHECK_BOUNDS: bool>(
         &mut self,
         indices: &[u8; NARROW_STEP],
@@ -513,7 +513,7 @@ pub(crate) trait PackConsumer {
         max_idx: u32,
     ) -> ParquetResult<()>;
 
-    /// Consumes a partial pack of `len` (`1..32`) 16-bit indices in `indices[..len]`.
+    /// Consumes a pack of `len` (`1..=32`, up to `WIDE_STEP`) 16-bit indices in `indices[..len]`.
     fn consume_u16_tail<const CHECK_BOUNDS: bool>(
         &mut self,
         indices: &[u16; WIDE_STEP],
@@ -528,7 +528,7 @@ pub(crate) trait PackConsumer {
         max_idx: u32,
     ) -> ParquetResult<()>;
 
-    /// Consumes a partial pack of `len` (`1..32`) wide indices in `indices[..len]`.
+    /// Consumes a pack of `len` (`1..=32`, up to `WIDE_STEP`) wide indices in `indices[..len]`.
     fn consume_u32_tail<const CHECK_BOUNDS: bool>(
         &mut self,
         indices: &[u32; WIDE_STEP],
