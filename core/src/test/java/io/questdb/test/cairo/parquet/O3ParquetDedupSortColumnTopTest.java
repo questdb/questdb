@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.parquet;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.O3ParquetCounters;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -145,13 +146,9 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             // 1. Bounded 5-row equal-timestamp run (00:10: k=0, 5, 10, 8, 1) bracketed by earlier
             //    (00:00) and later (00:20) prefix timestamps with isCopyMaterializing=true and
-            //    non-identical UPSERT at 01:00: disorderRow=4 (8 < 10), so recordFirstMergeSortRowLimit
-            //    walks runLo back to 1 (stopping at ts 00:00 != 00:10) and runHi forward to 5
-            //    (stopping at ts 00:20 != 00:10). Sorting [1..5] leaves row 1 (k=0) in place
-            //    (advancing firstMoved from 1 to 2) and moves k=1 (with real c_zero=0) into row 2:
-            //    if either runLo-- or runHi++ were skipped, row 2 (k=5) would not move in the probe
-            //    sort and c_zero (top=3) would turn k=1's real 0 into NULL. Column d (top=2) stays
-            //    NULL because rows 0..1 never move.
+            //    non-identical UPSERT at 01:00: prepareFirstMergeForKeySortClamp() sorts the merge
+            //    index once (reused by the merge loop), leaves rows 0..1 in place (d top=2 kept),
+            //    and clamps columnTopRowLimit to 2 so c_zero (top=3) preserves k=1's real 0.
             final String t1 = "t_four_row_run";
             execute("CREATE TABLE " + t1 + " (ts TIMESTAMP, k INT, x BYTE) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
             execute("""
@@ -177,8 +174,10 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
 
             execute("ALTER TABLE " + t1 + " ALTER COLUMN x TYPE INT");
             execute("ALTER TABLE " + t1 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            long sortsBefore = O3ParquetCounters.getDedupKeySortCount();
             execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T01:00:00.000000Z', 20, 8, 20::BYTE, 99::BYTE, 9::BYTE)");
             drainWalQueue();
+            Assert.assertEquals("expected exactly one key sort reused by merge loop", sortsBefore + 1, O3ParquetCounters.getDedupKeySortCount());
 
             execute("ALTER TABLE " + t1 + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
             drainWalQueue();
@@ -204,11 +203,9 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                             20\t20\t99\t9
                             """);
 
-            // 2. Identical UPSERT replay on an unsorted RG with no later action (mayFirstMergeLaterBeMerged
-            //    returns false), plus a 1-row prefix non-identical UPSERT with isCopyMaterializing=true
-            //    (prefixLen < 2), plus a 3-RG replay with COPY_ROW_GROUP_SLICE in the middle and a
-            //    trailing COPY_O3 past partitionMax (break on next.o3Lo > o3HiUpToPartitionMax),
-            //    plus an in-gap COPY_O3 between RG 0 and RG 1 (next.type == ActionType.MERGE false).
+            // 2. Identical UPSERT replays on unsorted RGs (single-RG, multi-RG with no-sentinel
+            //    NULLs, and replay + trailing COPY_O3) must perform zero dedup key sorts; then a
+            //    non-identical UPSERT with isCopyMaterializing=true sorts once and keeps c top=1.
             node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
             final String t2 = "t_noop_and_short_prefix";
             execute("CREATE TABLE " + t2 + " (ts TIMESTAMP, k INT, x BYTE) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -234,23 +231,32 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
             drainWalQueue();
             execute("ALTER TABLE " + t2 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
 
-            // Single-RG identical replay -> mayFirstMergeLaterBeMerged returns false (no-op).
+            // Single-RG and multi-RG identical no-op replays must run zero key sorts.
+            sortsBefore = O3ParquetCounters.getDedupKeySortCount();
             execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T00:20:00.000000Z', 20, 4::BYTE, 30::BYTE)");
             drainWalQueue();
+            execute("""
+                    INSERT INTO t_noop_and_short_prefix VALUES
+                    ('2024-01-01T00:20:00.000000Z', 20, 4::BYTE, 30::BYTE),
+                    ('2024-01-01T01:00:00.000000Z', 30, 5::BYTE, 40::BYTE)
+                    """);
+            drainWalQueue();
+            Assert.assertEquals("identical no-op UPSERT replays must perform zero key sorts", sortsBefore, O3ParquetCounters.getDedupKeySortCount());
 
-            // RG 0 identical, RG 1 COPY_ROW_GROUP_SLICE, RG 2 untouched, trailing COPY_O3 at 03:00
-            // (next.o3Lo > o3HiUpToPartitionMax break in mayFirstMergeLaterBeMerged).
+            // RG 0 identical + trailing COPY_O3 at 03:00 (promoted to SKIP append -> zero sorts).
             execute("""
                     INSERT INTO t_noop_and_short_prefix VALUES
                     ('2024-01-01T00:20:00.000000Z', 20, 4::BYTE, 30::BYTE),
                     ('2024-01-01T03:00:00.000000Z', 50, 13::BYTE, 60::BYTE)
                     """);
             drainWalQueue();
+            Assert.assertEquals("identical replay + append must perform zero key sorts", sortsBefore, O3ParquetCounters.getDedupKeySortCount());
 
-            // Non-identical UPSERT at 00:10 with isCopyMaterializing=true -> prefixLen == 1 (< 2).
+            // Non-identical UPSERT at 00:10 with isCopyMaterializing=true -> 1-row prefix stays ordered.
             execute("ALTER TABLE " + t2 + " ALTER COLUMN x TYPE INT");
             execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T00:10:00.000000Z', 10, 2, 99::BYTE)");
             drainWalQueue();
+            Assert.assertEquals("expected exactly one key sort on RG 0 merge", sortsBefore + 1, O3ParquetCounters.getDedupKeySortCount());
 
             execute("ALTER TABLE " + t2 + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
             drainWalQueue();
@@ -266,8 +272,7 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                             """);
 
             // 3. Identical unsorted RG 0 (no no-sentinel NULLs) followed by an in-gap COPY_O3
-            //    action between RG 0 and RG 1 (o3Lo <= o3HiUpToPartitionMax): exercises
-            //    next.type == ActionType.MERGE false in mayFirstMergeLaterBeMerged().
+            //    action between RG 0 and RG 1: RG 0 stays unchanged with zero key sorts.
             final String t3 = "t_gap_copy_o3";
             execute("CREATE TABLE " + t3 + " (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("""
@@ -285,12 +290,14 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
             execute("ALTER TABLE " + t3 + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
             drainWalQueue();
             execute("ALTER TABLE " + t3 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            sortsBefore = O3ParquetCounters.getDedupKeySortCount();
             execute("""
                     INSERT INTO t_gap_copy_o3 VALUES
                     ('2024-01-01T00:10:00.000000Z', 20, 3),
                     ('2024-01-01T01:00:00.000000Z', 25, 99)
                     """);
             drainWalQueue();
+            Assert.assertEquals("unchanged RG 0 + gap COPY_O3 must perform zero key sorts", sortsBefore, O3ParquetCounters.getDedupKeySortCount());
             assertQuery("SELECT k, v FROM " + t3 + " WHERE ts <= '2024-01-01T01:00:00.000000Z'")
                     .noLeakCheck()
                     .returns("""

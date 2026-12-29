@@ -2786,7 +2786,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             actionsBuf,
                             actionCount,
                             o3HiUpToPartitionMax,
-                            columnTopRowLimit,
                             hasTypeConvertedColumns || forceFullReencode,
                             rowGroupSize,
                             parquetColumns,
@@ -2812,9 +2811,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                     getActionRowOffset(actionsBuf, rowGroupBounds, ctx.getPreparedMergeActionIndex()),
                                     ctx
                             );
-                        }
-                        if (ctx.getFirstMergeActionIndex() >= 0 && !ctx.isUnchangedMergeAction(ctx.getFirstMergeActionIndex())) {
-                            columnTopRowLimit = Math.min(columnTopRowLimit, ctx.getFirstMergeSortRowLimit());
                         }
                         // Every DROP and every MERGE but the ones the identity check leaves as stored. The partition
                         // updater settles the kept-top MERGE only once the output opens, so the projection does not
@@ -2855,10 +2851,30 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             // the identity check stopped from the start, in the buffers of what the check kept
                             ctx.mergeKeptTopMergeAction();
                             ctx.freeRowGroupMerge();
-                            if (ctx.getFirstMergeSortRowLimit() < columnTopRowLimit) {
-                                columnTopRowLimit = ctx.getFirstMergeSortRowLimit();
-                                partitionUpdater.setColumnTopRowLimit(columnTopRowLimit);
-                            }
+                        }
+                        if (isCommitDedup) {
+                            columnTopRowLimit = prepareFirstMergeForKeySortClamp(
+                                    actionsBuf,
+                                    actionCount,
+                                    rowGroupBounds,
+                                    columnTopRowLimit,
+                                    parquetColumns,
+                                    oooColumns,
+                                    sortedTimestampsAddr,
+                                    tableWriter,
+                                    partitionDecoder,
+                                    timestampIndex,
+                                    partitionTimestamp,
+                                    tableWriterMetadata,
+                                    dedupColSinkAddr,
+                                    tableToParquetIdx,
+                                    nullBufs,
+                                    srcPtrs,
+                                    replaceLo,
+                                    replaceHi,
+                                    partitionUpdater,
+                                    ctx
+                            );
                         }
                     }
                     for (int i = 0; i < actionCount; i++) {
@@ -4713,19 +4729,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             // timestamps to find the exact row), or when every stored row of the MERGE lies in the
             // prefix and an unsorted dedup merge will sort equal-timestamp runs by key (which can
             // reorder rows below the prefix limit and must run before openParquetOutput()).
-            final DedupColumnCommitAddresses dedupCommitAddresses = tableWriter.getDedupCommitAddresses();
             final boolean isDedupKeySortPrefix = !isEndInsideGroup
                     && prefixRowCount > actionRowLo
                     && isCommitDedup
-                    && dedupCommitAddresses != null
-                    && dedupCommitAddresses.getColumnCount() > 0
-                    && tableWriter.getCommitDedupSortVersion() != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET
-                    && getStoredOrderDedupSortVersion(
-                    tableWriter,
-                    partitionDecoder.metadata(),
-                    action.rowGroupIndex,
-                    action.rowGroupIndexHi
-            ) == ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+                    && isUnsortedDedupMerge(tableWriter, partitionDecoder.metadata(), action);
             if (isEndInsideGroup || isDedupKeySortPrefix) {
                 long actionRowCount = 0;
                 for (int g = action.rowGroupIndex; g <= action.rowGroupIndexHi; g++) {
@@ -5605,6 +5612,25 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         return !isKeyColumnsOnly || columnIndex == timestampIndex || tableWriterMetadata.isDedupKey(columnIndex);
     }
 
+    // Whether a dedup MERGE action with non-timestamp keys will run Vect.dedupMergeIndexSortKeys(..., true)
+    // because its stored row groups do not claim the commit's dedup sort version.
+    private static boolean isUnsortedDedupMerge(
+            TableWriter tableWriter,
+            ParquetMetaFileReader parquetMeta,
+            O3ParquetMergeStrategy.MergeAction action
+    ) {
+        final DedupColumnCommitAddresses dedupCommitAddresses = tableWriter.getDedupCommitAddresses();
+        return dedupCommitAddresses != null
+                && dedupCommitAddresses.getColumnCount() > 0
+                && tableWriter.getCommitDedupSortVersion() != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET
+                && getStoredOrderDedupSortVersion(
+                tableWriter,
+                parquetMeta,
+                action.rowGroupIndex,
+                action.rowGroupIndexHi
+        ) == ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+    }
+
     /**
      * Whether every O3 row at or below the partition max of an UPSERT commit replaces a row of the parquet
      * partition with identical values, as native's {@link TableWriter#checkDedupCommitIdenticalToPartition}
@@ -5653,7 +5679,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             ObjList<O3ParquetMergeStrategy.MergeAction> actions,
             int actionCount,
             long o3HiUpToPartitionMax,
-            long columnTopRowLimit,
             boolean isCopyMaterializing,
             int maxRowGroupSize,
             DirectIntList parquetColumns,
@@ -5793,8 +5818,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         if (!isMergedBefore && !isCopyMaterializing) {
                             ctx.keepRowGroupMerge(i, duplicateCount, false);
                             isMergeKept = true;
-                        } else if (isFirstMerge && ctx.isMergeKeySortPending()) {
-                            recordFirstMergeSortRowLimit(tableWriter, decoder.metadata(), action, i, rgSize, columnTopRowLimit, dedupColSinkAddr, ctx);
                         }
                         ctx.setUnchangedMergeActions(unchangedActionLo, i);
                         ctx.setKeptTopMergeAction(keptTopMergeAction);
@@ -5834,22 +5857,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     }
                     ctx.setUnchangedMergeActions(0, i);
                     return true;
-                }
-                if (isFirstMerge
-                        && ctx.isMergeKeySortPending()
-                        && mayFirstMergeLaterBeMerged(
-                        actions,
-                        i,
-                        actionCount,
-                        o3HiUpToPartitionMax,
-                        decoder.metadata(),
-                        tableWriterMetadata,
-                        tableToParquetIdx
-                )) {
-                    // Action i is identical and not kept in ctx, and a later action may force the merge loop
-                    // to merge action i. Find the first moved row within [0, columnTopRowLimit) before freeing
-                    // the index so processParquetPartition() can clamp columnTopRowLimit before writing.
-                    recordFirstMergeSortRowLimit(tableWriter, decoder.metadata(), action, i, rgSize, columnTopRowLimit, dedupColSinkAddr, ctx);
                 }
             } finally {
                 if (!isMergeKept) {
@@ -6048,45 +6055,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             // The path is the caller's, which may map the keys again.
             tableRootPath.trimTo(tableRootPathLen);
         }
-    }
-
-    // Whether a later action up to o3HiUpToPartitionMax can make isUpsertIdenticalUpToPartitionMax()
-    // return false AND force the first identical MERGE action to be merged in the merge loop:
-    // requires at least one later MERGE or COPY_O3 action up to o3HiUpToPartitionMax (otherwise the
-    // check returns true as a no-op) and at least one MERGE action at or after firstMergeActionIndex
-    // up to o3HiUpToPartitionMax holding a no-sentinel NULL (otherwise action stays unchanged).
-    private static boolean mayFirstMergeLaterBeMerged(
-            ObjList<O3ParquetMergeStrategy.MergeAction> actions,
-            int firstMergeActionIndex,
-            int actionCount,
-            long o3HiUpToPartitionMax,
-            ParquetMetaFileReader parquetMeta,
-            TableRecordMetadata tableWriterMetadata,
-            IntList tableToParquetIdx
-    ) {
-        boolean hasLaterAction = false;
-        boolean hasAnyNoSentinelNull = false;
-        for (int j = firstMergeActionIndex; j < actionCount; j++) {
-            final O3ParquetMergeStrategy.MergeAction next = actions.getQuick(j);
-            if (next.type == O3ParquetMergeStrategy.ActionType.COPY_ROW_GROUP_SLICE) {
-                continue;
-            }
-            if (next.o3Lo > o3HiUpToPartitionMax) {
-                break;
-            }
-            if (j > firstMergeActionIndex) {
-                hasLaterAction = true;
-            }
-            if (next.type == O3ParquetMergeStrategy.ActionType.MERGE
-                    && !hasAnyNoSentinelNull
-                    && hasNoSentinelNull(parquetMeta, tableWriterMetadata, tableToParquetIdx, next.rowGroupIndex, next.rowGroupIndexHi)) {
-                hasAnyNoSentinelNull = true;
-            }
-            if (hasLaterAction && hasAnyNoSentinelNull) {
-                return true;
-            }
-        }
-        return false;
     }
 
     // Decodes the listed columns of the row group, or of the run of row groups that a coalesced merge
@@ -7255,6 +7223,99 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         }
     }
 
+    /**
+     * Prepares the first stage (designated timestamp and dedup key columns) of the first MERGE
+     * action before the merge loop when that action starts below {@code columnTopRowLimit}, will
+     * be merged (not unchanged), is not already kept in {@code ctx}, and will sort equal-timestamp
+     * runs by dedup key. Keeping the prepared first stage in {@code ctx} clamps
+     * {@code columnTopRowLimit} before any leading {@code COPY_ROW_GROUP_SLICE} is copied and lets
+     * the merge loop reuse the sorted merge index with zero duplicate sorting or decoding.
+     */
+    private static long prepareFirstMergeForKeySortClamp(
+            ObjList<O3ParquetMergeStrategy.MergeAction> actions,
+            int actionCount,
+            LongList rowGroupBounds,
+            long columnTopRowLimit,
+            DirectIntList parquetColumns,
+            ReadOnlyObjList<? extends MemoryCR> oooColumns,
+            long sortedTimestampsAddr,
+            TableWriter tableWriter,
+            ParquetPartitionDecoder partitionDecoder,
+            int timestampIndex,
+            long partitionTimestamp,
+            TableRecordMetadata tableWriterMetadata,
+            long dedupColSinkAddr,
+            IntList tableToParquetIdx,
+            LongList nullBufs,
+            LongList srcPtrs,
+            long replaceLo,
+            long replaceHi,
+            PartitionUpdater partitionUpdater,
+            O3ParquetMergeContext ctx
+    ) {
+        int firstMergeAction = 0;
+        long firstMergeRowOffset = 0;
+        while (firstMergeAction < actionCount
+                && actions.getQuick(firstMergeAction).type == O3ParquetMergeStrategy.ActionType.COPY_ROW_GROUP_SLICE) {
+            firstMergeRowOffset += O3ParquetMergeStrategy.getRowGroupRowCount(
+                    rowGroupBounds,
+                    actions.getQuick(firstMergeAction).rowGroupIndex
+            );
+            firstMergeAction++;
+        }
+        if (firstMergeAction >= actionCount
+                || firstMergeRowOffset >= columnTopRowLimit
+                || ctx.isUnchangedMergeAction(firstMergeAction)
+                || ctx.getPreparedMergeActionIndex() == firstMergeAction) {
+            return columnTopRowLimit;
+        }
+        final O3ParquetMergeStrategy.MergeAction action = actions.getQuick(firstMergeAction);
+        if (action.type != O3ParquetMergeStrategy.ActionType.MERGE
+                || !isUnsortedDedupMerge(tableWriter, partitionDecoder.metadata(), action)) {
+            return columnTopRowLimit;
+        }
+        assert ctx.getPreparedMergeActionIndex() == -1;
+        long rgRowCount = 0;
+        for (int g = action.rowGroupIndex; g <= action.rowGroupIndexHi; g++) {
+            rgRowCount += partitionDecoder.metadata().getRowGroupSize(g);
+        }
+        assert rgRowCount <= Integer.MAX_VALUE;
+        final long duplicateCount = mergeRowGroupPrepare(
+                parquetColumns,
+                oooColumns,
+                sortedTimestampsAddr,
+                tableWriter,
+                partitionDecoder,
+                (int) rgRowCount,
+                action.rowGroupIndex,
+                action.rowGroupIndexHi,
+                timestampIndex,
+                partitionTimestamp,
+                action.o3Lo,
+                action.o3Hi,
+                tableWriterMetadata,
+                dedupColSinkAddr,
+                tableToParquetIdx,
+                nullBufs,
+                srcPtrs,
+                true,
+                false,
+                replaceLo,
+                replaceHi,
+                ctx
+        );
+        sortPendingMergeKeys(tableWriter, dedupColSinkAddr, ctx);
+        ctx.keepRowGroupMerge(firstMergeAction, duplicateCount, true);
+        if (ctx.isMergeKeyReordered()) {
+            final long clamped = clampColumnTopRowLimitForKeySort(columnTopRowLimit, firstMergeRowOffset, ctx);
+            if (clamped < columnTopRowLimit) {
+                partitionUpdater.setColumnTopRowLimit(clamped);
+                return clamped;
+            }
+        }
+        return columnTopRowLimit;
+    }
+
     private static void publishOpenColumnTaskContended(
             long cursor,
             int openColumnMode,
@@ -8041,60 +8102,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         return wantMax
                 ? partitionDecoder.rowGroupMaxTimestamp(rowGroupIndex, timestampParquetIdx)
                 : partitionDecoder.rowGroupMinTimestamp(rowGroupIndex, timestampParquetIdx);
-    }
-
-    private static void recordFirstMergeSortRowLimit(
-            TableWriter tableWriter,
-            ParquetMetaFileReader parquetMeta,
-            O3ParquetMergeStrategy.MergeAction action,
-            int actionIndex,
-            int rgSize,
-            long columnTopRowLimit,
-            long dedupColSinkAddr,
-            O3ParquetMergeContext ctx
-    ) {
-        long actionRowLo = 0;
-        for (int rg = 0; rg < action.rowGroupIndex; rg++) {
-            actionRowLo += parquetMeta.getRowGroupSize(rg);
-        }
-        if (actionRowLo >= columnTopRowLimit) {
-            return;
-        }
-        final long prefixLen = Math.min(rgSize, columnTopRowLimit - actionRowLo);
-        if (prefixLen < 2) {
-            return;
-        }
-        assert prefixLen <= ctx.getMergeRowCount();
-        final long tsAddr = ctx.getMergeTimestampDataAddr();
-        final int keyCount = tableWriter.getDedupCommitAddresses().getColumnCount();
-        final long dedupBuffsAddr = DedupColumnCommitAddresses.getAddress(dedupColSinkAddr);
-        final long disorderRow = Vect.dedupColumnFindKeyDisorder(tsAddr, 0, prefixLen - 1, keyCount, dedupBuffsAddr);
-        if (disorderRow < 0) {
-            return;
-        }
-        // Only the single equal-timestamp run containing disorderRow can hold the first moved row:
-        // every earlier run in [0, runLo) is already in key order, and rows past runHi cannot lower
-        // the limit further. Because every prefix row has ts <= lastPrefixTimestamp < o3Lo, runHi
-        // is the true end of disorderTs's run in the full merge index.
-        final long disorderTs = Unsafe.getLong(tsAddr + disorderRow * Long.BYTES);
-        long runLo = disorderRow - 1;
-        while (runLo > 0 && Unsafe.getLong(tsAddr + (runLo - 1) * Long.BYTES) == disorderTs) {
-            runLo--;
-        }
-        long runHi = disorderRow;
-        while (runHi + 1 < prefixLen && Unsafe.getLong(tsAddr + (runHi + 1) * Long.BYTES) == disorderTs) {
-            runHi++;
-        }
-        final long mergeIndexAddr = ctx.getMergeIndexAddr();
-        final long runAddr = mergeIndexAddr + runLo * TIMESTAMP_MERGE_ENTRY_BYTES;
-        Vect.dedupMergeIndexSortKeys(runAddr, runHi - runLo + 1, keyCount, dedupBuffsAddr, true);
-        long firstMoved = runLo;
-        while (firstMoved <= runHi
-                && Unsafe.getLong(mergeIndexAddr + firstMoved * TIMESTAMP_MERGE_ENTRY_BYTES + Long.BYTES) == (firstMoved | (1L << 63))) {
-            firstMoved++;
-        }
-        assert firstMoved <= runHi : "disordered equal-timestamp run must move at least one row";
-        ctx.setFirstMergeSortRowLimit(actionIndex, actionRowLo + firstMoved);
     }
 
     // Releases what getDedupRowsWithAdditionalKeys() acquired into the dedup sink, once the merge succeeded: per key
