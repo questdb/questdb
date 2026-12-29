@@ -1160,6 +1160,108 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
+    @Test
+    public void testServerCallsAndCustomClockDoNotCrashAuxOnlyFilter() throws Exception {
+        final AtomicBoolean isTracking = new AtomicBoolean();
+        final AtomicInteger titleDataOpens = new AtomicInteger();
+        final AtomicInteger titleAuxOpens = new AtomicInteger();
+        final FilesFacade ff = trackingFilesFacade("server_aux", "title", isTracking, titleDataOpens, titleAuxOpens);
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            engine.execute(
+                    """
+                    CREATE TABLE server_aux (
+                        ts TIMESTAMP,
+                        title VARCHAR,
+                        url VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """,
+                    context
+            );
+            // Include > 9-byte out-of-line VARCHAR rows so Java ServerColumns reading an aux-only
+            // (dataAddr=0, dataLim=0) window would immediately throw "varchar is outside of file boundary".
+            engine.execute(
+                    """
+                    INSERT INTO server_aux
+                    SELECT
+                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 2_000) * 86_400_000_000L + ((x - 1) % 2_000) * 1_000_000L)::TIMESTAMP,
+                        CASE (x % 6)::INT
+                            WHEN 0 THEN 'abc'
+                            WHEN 1 THEN NULL
+                            WHEN 2 THEN ''
+                            WHEN 3 THEN 'ééééé_out_of_line_utf8'
+                            ELSE concat('out_of_line_title_value_', lpad(x::VARCHAR, 48, 't'))
+                        END,
+                        concat('https://example.org/page/', lpad(x::VARCHAR, 128, 'u'))
+                    FROM long_sequence(4_000)
+                    """,
+                    context
+            );
+
+            // 1. Server function call (`txid_current()`) routes the filter predicate to ServerColumns:
+            //    both Phase-1 late-filter (`SELECT title, url`) and whole-scan (`SELECT count()`)
+            //    must open title.d and match Legacy exactly.
+            titleDataOpens.set(0);
+            assertMatchesLegacy(
+                    engine,
+                    compiler,
+                    context,
+                    "SELECT title, url FROM server_aux WHERE title = 'abc' AND txid_current() >= 0 ORDER BY url LIMIT 20",
+                    isTracking
+            );
+            Assert.assertTrue("expected title.d opened when predicate calls txid_current()", titleDataOpens.get() > 0);
+
+            titleDataOpens.set(0);
+            assertMatchesLegacy(
+                    engine,
+                    compiler,
+                    context,
+                    "SELECT count() FROM server_aux WHERE title = 'abc' AND txid_current() >= 0",
+                    isTracking
+            );
+            Assert.assertTrue("expected title.d opened for whole-scan txid_current() predicate", titleDataOpens.get() > 0);
+
+            // 2. Volatile clock (`systimestamp()`) under a custom MicrosecondClock routes to ServerColumns:
+            //    verify isSystemClock() is false so ServerColumns runs, and title.d is opened with zero leaks.
+            final long[] clockTicks = {1_704_067_200_000_000L};
+            testMicrosClock = () -> clockTicks[0] += 10L;
+            try {
+                Assert.assertFalse("expected custom MicrosecondClock in test context", context.isSystemClock());
+
+                titleDataOpens.set(0);
+                assertMatchesLegacy(
+                        engine,
+                        compiler,
+                        context,
+                        "SELECT title, url FROM server_aux WHERE title = 'abc' AND systimestamp() > 0 ORDER BY url LIMIT 20",
+                        isTracking
+                );
+                Assert.assertTrue("expected title.d opened when predicate calls systimestamp()", titleDataOpens.get() > 0);
+
+                titleDataOpens.set(0);
+                assertMatchesLegacy(
+                        engine,
+                        compiler,
+                        context,
+                        "SELECT count() FROM server_aux WHERE title = 'abc' AND systimestamp() > 0",
+                        isTracking
+                );
+                Assert.assertTrue("expected title.d opened for whole-scan systimestamp() predicate", titleDataOpens.get() > 0);
+
+                titleDataOpens.set(0);
+                assertMatchesLegacy(
+                        engine,
+                        compiler,
+                        context,
+                        "SELECT title, url FROM server_aux WHERE title = 'abc' AND sysdate() > 0 ORDER BY url LIMIT 20",
+                        isTracking
+                );
+                Assert.assertTrue("expected title.d opened when predicate calls sysdate()", titleDataOpens.get() > 0);
+            } finally {
+                testMicrosClock = defaultMicrosecondClock;
+            }
+        }, configuration, LOG));
+    }
+
     private static PlanAnalysis assertMatchesLegacy(
             CairoEngine engine,
             SqlCompiler compiler,

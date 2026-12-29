@@ -1032,7 +1032,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
                 bytes += columnBytes;
                 if (isVariableWidth(i) && !window.isAuxOnly(i)) {
                     columnRowBytes.setQuick(i, Math.max(1, (columnBytes + rows - 1) / rows));
-                } else if (storage.isLate && window.isAuxOnly(i) && payloadColumns.contains(i)) {
+                } else if (storage.isLate && window.isAuxOnly(i) && !window.isAbsent(i) && payloadColumns.contains(i)) {
                     final long auxBytes = ColumnType.getDriver(metadata.getColumnType(i)).auxRowsToBytes(1);
                     bytes += rows * Math.max(0, estimatedRowBytes(i) - auxBytes);
                 }

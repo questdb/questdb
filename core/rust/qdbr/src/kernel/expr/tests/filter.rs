@@ -30,6 +30,7 @@ use super::symbols::Dictionary;
 use super::*;
 use crate::kernel::expr::filter::{Candidates, Outcome};
 use crate::kernel::expr::random::Rnd;
+use crate::kernel::expr::state::{Filtered, Known};
 
 const ROWS: usize = 300;
 const SHARES: [usize; 3] = [0, 3_000, usize::MAX];
@@ -2510,10 +2511,9 @@ fn direct_pred_fixed_widths_varchar_null_modes_and_fallbacks() {
 
     let tas = TestAllocatorState::new();
 
-    // 1. Every same-width direct equality/inequality (BYTE, SHORT, CHAR, INT, IPV4, LONG, DATE,
-    //    TIMESTAMP_MICRO) + ranges (BYTE = INT, SHORT <> INT, INT > c, LONG BETWEEN) + VARCHAR
-    //    IS [NOT] NULL across boundary batch sizes (0..=2048), dense/sparse/empty/all-pass,
-    //    CountOnly, FilterMaskCapture, non-zero `first`, and `Candidates`.
+    // 1. Every same-width direct equality/inequality (BYTE, SHORT, CHAR, INT, IPV4, LONG,
+    //    TIMESTAMP_MICRO) + VARCHAR IS NOT NULL across boundary batch sizes (0..=2048),
+    //    dense/sparse/empty/all-pass, CountOnly, FilterMaskCapture, and non-zero `first`.
     for &n in &[
         0usize, 1, 2, 7, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 257, 2048,
     ] {
@@ -2688,6 +2688,47 @@ fn direct_pred_fixed_widths_varchar_null_modes_and_fallbacks() {
                     assert_eq!(cnt, oracle.len(), "count-only n={n} tier={tier:?}");
                 }
             }
+            if n == 65 || n == 131 {
+                let first = 17u32;
+                let mut capture = rows::FilterMaskCapture::new();
+                let mut cap_target = vec![u32::MAX; n];
+                let done = {
+                    let _guard = unsafe { rows::enter_capture_mask(&mut capture) };
+                    unsafe {
+                        s.filter_next::<false>(
+                            &cols,
+                            n,
+                            usize::MAX,
+                            Known { proven: 0, candidates: None, first },
+                            Filtered::default(),
+                            &mut cap_target,
+                        )
+                    }
+                    .unwrap()
+                };
+                assert_eq!(done.tested, n);
+                let shifted: Vec<u32> = oracle.iter().map(|&r| r + first).collect();
+                assert_eq!(
+                    &cap_target[..done.passed],
+                    shifted.as_slice(),
+                    "capture target n={n} tier={tier:?}"
+                );
+                assert!(capture.is_valid, "capture valid n={n} tier={tier:?}");
+                assert_eq!(capture.total_rows, n, "capture rows n={n} tier={tier:?}");
+                assert_eq!(
+                    capture.kept_rows,
+                    oracle.len(),
+                    "capture kept n={n} tier={tier:?}"
+                );
+                for row in 0..n {
+                    let bit = (capture.words[row / 64] >> (row % 64)) & 1 != 0;
+                    assert_eq!(
+                        bit,
+                        oracle.contains(&(row as u32)),
+                        "capture bit row={row} n={n} tier={tier:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -2808,7 +2849,7 @@ fn direct_pred_fixed_widths_varchar_null_modes_and_fallbacks() {
     }
 
     // 3. Direct dense mask followed by non-direct conjunct (`flush_mask` dense AND sparse branches)
-    //    plus degenerate `Always(true)` and `Always(false)` range bounds on BYTE.
+    //    plus degenerate `Always(true)` range bound on BYTE.
     {
         let mut w = Writer::default();
         // BYTE < 1000 -> DirectIntTest::Always(true)
@@ -2870,6 +2911,362 @@ fn direct_pred_fixed_widths_varchar_null_modes_and_fallbacks() {
                     oracle.as_slice(),
                     "flush_mask sparse={sparse} {tier:?}"
                 );
+            }
+        }
+    }
+
+    // 4. Degenerate `DirectIntTest::Always(false)` (BYTE > 1000) in normal, CountOnly, and
+    //    FilterMaskCapture modes across non-64-multiple batch sizes.
+    {
+        let mut w = Writer::default();
+        let a = w.constant(T::INT, &1000i32.to_le_bytes());
+        let b = w.column(0, T::BYTE);
+        let root = w.call("LT_INT", T::BOOLEAN, &[a, b]);
+        w.root(root);
+
+        for &n in &[65usize, 131] {
+            let bytes: Vec<i8> = (0..n).map(|i| (i % 127) as i8).collect();
+            let cols = [fixed(T::BYTE, &bytes)];
+            for tier in tiers() {
+                let mut s = state_on(&w, tier, &tas);
+                s.open().unwrap();
+                let mut target = vec![u32::MAX; n];
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                assert_eq!(count, 0, "always(false) normal n={n} {tier:?}");
+
+                {
+                    let _guard = rows::enter_count_only();
+                    let cnt =
+                        unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                    assert_eq!(cnt, 0, "always(false) count-only n={n} {tier:?}");
+                }
+
+                let mut capture = rows::FilterMaskCapture::new();
+                let done = {
+                    let _guard = unsafe { rows::enter_capture_mask(&mut capture) };
+                    unsafe {
+                        s.filter_next::<false>(
+                            &cols,
+                            n,
+                            usize::MAX,
+                            Known { proven: 0, candidates: None, first: 17 },
+                            Filtered::default(),
+                            &mut target,
+                        )
+                    }
+                    .unwrap()
+                };
+                assert_eq!(done.tested, n);
+                assert_eq!(done.passed, 0, "always(false) capture n={n} {tier:?}");
+                assert!(capture.is_valid);
+                assert_eq!(capture.total_rows, n);
+                assert_eq!(capture.kept_rows, 0);
+                assert!(capture.words[..n.div_ceil(64)]
+                    .iter()
+                    .all(|&word| word == 0));
+            }
+        }
+    }
+
+    // 5. Dense `Candidates` (>= rows / 4, hitting `mask_words` init in `filter.rs`) combined with
+    //    direct predicates, non-64-multiple `n` (65, 131), forward and backward candidate bit
+    //    orders, non-zero `first = 17`, and `FilterMaskCapture`.
+    {
+        let mut w = Writer::default();
+        let p0 = {
+            let a = w.column(0, T::INT);
+            let b = w.constant(T::INT, &0i32.to_le_bytes());
+            w.call_flags("EQ_INT", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let p1 = {
+            let a = w.column(1, T::BYTE);
+            let b = w.constant(T::BYTE, &1i8.to_le_bytes());
+            w.call("EQ_BYTE", T::BOOLEAN, &[a, b])
+        };
+        let root = w.call("AND", T::BOOLEAN, &[p0, p1]);
+        w.root(root);
+
+        for &n in &[65usize, 131] {
+            let ints: Vec<i32> = (0..n)
+                .map(|i| if i % 5 == 0 { 0 } else { i as i32 })
+                .collect();
+            let bytes: Vec<i8> = (0..n).map(|i| if i % 3 == 0 { 0 } else { 1 }).collect();
+            let cols = [fixed(T::INT, &ints), fixed(T::BYTE, &bytes)];
+            let is_cand = |row: usize| !row.is_multiple_of(3); // ~67% >= rows / 4
+            let oracle: Vec<u32> = (0..n)
+                .filter(|&row| is_cand(row) && ints[row] != 0 && bytes[row] == 1)
+                .map(|row| row as u32)
+                .collect();
+            let first = 17u32;
+            let shifted: Vec<u32> = oracle.iter().map(|&r| r + first).collect();
+
+            for (cand_first, is_backward) in [(7usize, false), (n + 11, true)] {
+                let mut words = vec![u64::MAX; (cand_first + n).div_ceil(64)];
+                for row in (0..n).filter(|&row| !is_cand(row)) {
+                    let bit = if is_backward {
+                        cand_first - row
+                    } else {
+                        cand_first + row
+                    };
+                    words[bit / 64] &= !(1u64 << (bit % 64));
+                }
+                for tier in tiers() {
+                    let mut s = state_on(&w, tier, &tas);
+                    s.open().unwrap();
+                    let candidates = Candidates::new(&words, cand_first, is_backward);
+                    let mut capture = rows::FilterMaskCapture::new();
+                    let mut target = vec![u32::MAX; n];
+                    let done = {
+                        let _guard = unsafe { rows::enter_capture_mask(&mut capture) };
+                        unsafe {
+                            s.filter_next::<false>(
+                                &cols,
+                                n,
+                                usize::MAX,
+                                Known { proven: 0, candidates: Some(candidates), first },
+                                Filtered::default(),
+                                &mut target,
+                            )
+                        }
+                        .unwrap()
+                    };
+                    assert_eq!(done.tested, n);
+                    assert_eq!(
+                        &target[..done.passed],
+                        shifted.as_slice(),
+                        "dense candidates n={n} bwd={is_backward} {tier:?}"
+                    );
+                    assert!(capture.is_valid);
+                    assert_eq!(capture.total_rows, n);
+                    assert_eq!(capture.kept_rows, oracle.len());
+                    for row in 0..n {
+                        let bit = (capture.words[row / 64] >> (row % 64)) & 1 != 0;
+                        assert_eq!(
+                            bit,
+                            oracle.contains(&(row as u32)),
+                            "dense candidates capture row={row} n={n} bwd={is_backward} {tier:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. `DirectPred::SameEq` with runtime NULL bind variable on INT, LONG, IPV4, and CHAR for both
+    //    `=` and `<>` (and verifying mutation from non-NULL to NULL across executions).
+    {
+        let n = 131usize;
+        let ints: Vec<i32> = (0..n)
+            .map(|i| if i % 4 == 0 { INT_NULL } else { i as i32 - 50 })
+            .collect();
+        let longs: Vec<i64> = (0..n)
+            .map(|i| if i % 5 == 0 { LONG_NULL } else { i as i64 - 50 })
+            .collect();
+        let ipv4s: Vec<i32> = (0..n)
+            .map(|i| {
+                if i % 3 == 0 {
+                    0
+                } else {
+                    (i as i32) | (1 << 30)
+                }
+            })
+            .collect();
+        let chars: Vec<u16> = (0..n)
+            .map(|i| {
+                if i % 6 == 0 {
+                    0
+                } else {
+                    b'A' as u16 + (i % 26) as u16
+                }
+            })
+            .collect();
+        let cols = [
+            fixed(T::INT, &ints),
+            fixed(T::LONG, &longs),
+            fixed(T::IPV4, &ipv4s),
+            fixed(T::CHAR, &chars),
+        ];
+
+        for is_negated in [false, true] {
+            let fl = if is_negated { flags::NEGATED } else { 0 };
+            let cases: [(&str, u32, T, Vec<u32>); 4] = [
+                (
+                    "EQ_INT",
+                    0,
+                    T::INT,
+                    (0..n)
+                        .filter(|&i| (ints[i] == INT_NULL) != is_negated)
+                        .map(|i| i as u32)
+                        .collect(),
+                ),
+                (
+                    "EQ_LONG",
+                    1,
+                    T::LONG,
+                    (0..n)
+                        .filter(|&i| (longs[i] == LONG_NULL) != is_negated)
+                        .map(|i| i as u32)
+                        .collect(),
+                ),
+                (
+                    "EQ_IPV4",
+                    2,
+                    T::IPV4,
+                    (0..n)
+                        .filter(|&i| (ipv4s[i] == 0) != is_negated)
+                        .map(|i| i as u32)
+                        .collect(),
+                ),
+                (
+                    "EQ_CHAR",
+                    3,
+                    T::CHAR,
+                    (0..n)
+                        .filter(|&i| (chars[i] == 0) != is_negated)
+                        .map(|i| i as u32)
+                        .collect(),
+                ),
+            ];
+            for (op, col_idx, ty, oracle) in cases {
+                let mut w = Writer::default();
+                let a = w.column(col_idx, ty);
+                let b = w.bind(0, ty);
+                let root = w.call_flags(op, fl, T::BOOLEAN, &[a, b]);
+                w.root(root);
+
+                for tier in tiers() {
+                    let mut st = SlottedState::new(state_on(&w, tier, &tas));
+                    st.bind_value(0, None);
+                    let mut target = vec![u32::MAX; n];
+                    let count =
+                        unsafe { st.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                    assert_eq!(
+                        &target[..count],
+                        oracle.as_slice(),
+                        "null bind {op} neg={is_negated} {tier:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 7. `DirectIntTest::Range` on IPV4 crossing `0x7FFF_FFFF` (`i32::MAX`), exercising unsigned
+    //    range wrap-around for both single-bound and merged two-bound filters, dense and sparse.
+    {
+        let n = 131usize;
+        let special: [u32; 11] = [
+            0, // IPV4_NULL
+            1,
+            0x7FFF_FFEF,
+            0x7FFF_FFF0,
+            0x7FFF_FFF1,
+            0x7FFF_FFFF, // i32::MAX
+            0x8000_0000, // i32::MIN as u32
+            0x8000_0001,
+            0x8000_000F,
+            0x8000_0010,
+            0xFFFF_FFFF,
+        ];
+        let ipv4_u32: Vec<u32> = (0..n).map(|i| special[i % special.len()]).collect();
+        let ipv4_i32: Vec<i32> = ipv4_u32.iter().map(|&v| v as i32).collect();
+        // Selective leading column (~15% pass) to also exercise the sparse direct path.
+        let gate: Vec<i32> = (0..n).map(|i| if i % 7 == 0 { 1 } else { 0 }).collect();
+        let cols = [fixed(T::IPV4, &ipv4_i32), fixed(T::INT, &gate)];
+
+        let lo_bound = 0x7FFF_FFF0u32 as i32;
+        let hi_bound = 0x8000_0010u32 as i32;
+        let mid_bound = 0x7FFF_FFFFu32 as i32;
+
+        // 7a. Merged unsigned range crossing 0x7FFF_FFFF: col >= 0x7FFF_FFF0 AND col <= 0x8000_0010
+        let mut w_cross = Writer::default();
+        let ge = {
+            let a = w_cross.column(0, T::IPV4);
+            let b = w_cross.constant(T::IPV4, &lo_bound.to_le_bytes());
+            w_cross.call_flags("LT_IPV4", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let le = {
+            let a = w_cross.constant(T::IPV4, &hi_bound.to_le_bytes());
+            let b = w_cross.column(0, T::IPV4);
+            w_cross.call_flags("LT_IPV4", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let root_cross = w_cross.call("AND", T::BOOLEAN, &[ge, le]);
+        w_cross.root(root_cross);
+        let oracle_cross: Vec<u32> = (0..n)
+            .filter(|&i| {
+                ipv4_u32[i] != 0 && ipv4_u32[i] >= 0x7FFF_FFF0 && ipv4_u32[i] <= 0x8000_0010
+            })
+            .map(|i| i as u32)
+            .collect();
+
+        // 7b. Sparse variant: gate == 1 AND col >= 0x7FFF_FFF0 AND col <= 0x8000_0010
+        let mut w_sparse = Writer::default();
+        let p_gate = {
+            let a = w_sparse.column(1, T::INT);
+            let b = w_sparse.constant(T::INT, &1i32.to_le_bytes());
+            w_sparse.call("EQ_INT", T::BOOLEAN, &[a, b])
+        };
+        let ge_s = {
+            let a = w_sparse.column(0, T::IPV4);
+            let b = w_sparse.constant(T::IPV4, &lo_bound.to_le_bytes());
+            w_sparse.call_flags("LT_IPV4", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let le_s = {
+            let a = w_sparse.constant(T::IPV4, &hi_bound.to_le_bytes());
+            let b = w_sparse.column(0, T::IPV4);
+            w_sparse.call_flags("LT_IPV4", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let r_s = w_sparse.call("AND", T::BOOLEAN, &[ge_s, le_s]);
+        let root_sparse = w_sparse.call("AND", T::BOOLEAN, &[p_gate, r_s]);
+        w_sparse.root(root_sparse);
+        let oracle_sparse: Vec<u32> = (0..n)
+            .filter(|&i| {
+                gate[i] == 1
+                    && ipv4_u32[i] != 0
+                    && ipv4_u32[i] >= 0x7FFF_FFF0
+                    && ipv4_u32[i] <= 0x8000_0010
+            })
+            .map(|i| i as u32)
+            .collect();
+
+        // 7c. Single-bound upper at i32::MAX (col <= 0x7FFF_FFFF) & lower crossing (col >= 0x7FFF_FFF0)
+        let mut w_le_max = Writer::default();
+        {
+            let a = w_le_max.constant(T::IPV4, &mid_bound.to_le_bytes());
+            let b = w_le_max.column(0, T::IPV4);
+            let root = w_le_max.call_flags("LT_IPV4", flags::NEGATED, T::BOOLEAN, &[a, b]);
+            w_le_max.root(root);
+        }
+        let oracle_le_max: Vec<u32> = (0..n)
+            .filter(|&i| ipv4_u32[i] != 0 && ipv4_u32[i] <= 0x7FFF_FFFF)
+            .map(|i| i as u32)
+            .collect();
+
+        let mut w_ge_lo = Writer::default();
+        {
+            let a = w_ge_lo.column(0, T::IPV4);
+            let b = w_ge_lo.constant(T::IPV4, &lo_bound.to_le_bytes());
+            let root = w_ge_lo.call_flags("LT_IPV4", flags::NEGATED, T::BOOLEAN, &[a, b]);
+            w_ge_lo.root(root);
+        }
+        let oracle_ge_lo: Vec<u32> = (0..n)
+            .filter(|&i| ipv4_u32[i] != 0 && ipv4_u32[i] >= 0x7FFF_FFF0)
+            .map(|i| i as u32)
+            .collect();
+
+        for (label, writer, oracle) in [
+            ("ipv4_cross_dense", &w_cross, &oracle_cross),
+            ("ipv4_cross_sparse", &w_sparse, &oracle_sparse),
+            ("ipv4_le_i32_max", &w_le_max, &oracle_le_max),
+            ("ipv4_ge_crossing", &w_ge_lo, &oracle_ge_lo),
+        ] {
+            for tier in tiers() {
+                let mut s = state_on(writer, tier, &tas);
+                s.open().unwrap();
+                let mut target = vec![u32::MAX; n];
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                assert_eq!(&target[..count], oracle.as_slice(), "{label} {tier:?}");
             }
         }
     }

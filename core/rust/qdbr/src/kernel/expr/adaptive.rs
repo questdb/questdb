@@ -450,6 +450,9 @@ impl Adaptive {
 /// dropped row when both orders stay dense).
 #[inline]
 fn should_swap_light(kept_in: f64, w1: f64, s1: f64, w2: f64, s2: f64) -> bool {
+    if !s1.is_finite() || !s2.is_finite() {
+        return false;
+    }
     const CACHE_LINE_BYTES: f64 = 64.0;
     let before = (kept_in * CACHE_LINE_BYTES).min(w1) + (kept_in * s1 * CACHE_LINE_BYTES).min(w2);
     let after = (kept_in * CACHE_LINE_BYTES).min(w2) + (kept_in * s2 * CACHE_LINE_BYTES).min(w1);

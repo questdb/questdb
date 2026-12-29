@@ -37,6 +37,7 @@ import io.questdb.griffin.batch.PhysicalFunctionSource;
 import io.questdb.griffin.batch.PhysicalRecordSource;
 import io.questdb.griffin.batch.PhysicalSeriesInput;
 import io.questdb.griffin.batch.agg.GroupSpec;
+import io.questdb.griffin.batch.expr.NativeExecutionLowering;
 import io.questdb.griffin.batch.expr.NativeExpressionLowering;
 import io.questdb.griffin.batch.expr.PhysicalFilter;
 import io.questdb.griffin.batch.join.FrameTable;
@@ -672,24 +673,24 @@ final class BatchSegmentPlanner {
         }
         final ObjList<BoundExpression> fixed = new ObjList<>(count);
         final ObjList<BoundExpression> variable = new ObjList<>(count);
-        boolean seenVariable = false;
-        boolean needsReorder = false;
+        boolean hasSeenVariable = false;
+        boolean isVarReordered = false;
         for (int i = 0; i < count; i++) {
             final BoundExpression conjunct = conjuncts.getQuick(i);
             final boolean isVar = referencesVarSizeColumn(conjunct, output);
             if (isVar) {
-                seenVariable = true;
+                hasSeenVariable = true;
                 variable.add(conjunct);
             } else {
-                if (seenVariable) {
-                    needsReorder = true;
+                if (hasSeenVariable) {
+                    isVarReordered = true;
                 }
                 fixed.add(conjunct);
             }
         }
         // Case 1: fixed-width conjuncts before variable-size conjuncts.
         if (fixed.size() > 0 && variable.size() > 0) {
-            return tryBuildSplit(scan, conjuncts, fixed, variable, needsReorder, output, fullFilterColumns, rewriter);
+            return tryBuildSplit(scan, conjuncts, fixed, variable, isVarReordered, output, fullFilterColumns, rewriter);
         }
         // Cases 2 & 3: all conjuncts touch variable-size columns.
         if (fixed.size() == 0) {
@@ -697,35 +698,35 @@ final class BatchSegmentPlanner {
             final IntHashSet needsData = varcharColMap != null ? new IntHashSet() : null;
             final ObjList<BoundExpression> posEarly = new ObjList<>(count);
             final ObjList<BoundExpression> negLate = new ObjList<>(count);
-            boolean seenNegLate = false;
-            boolean negNeedsReorder = false;
+            boolean hasSeenNegLate = false;
+            boolean isNegReordered = false;
             final ObjList<BoundExpression> auxEarly = new ObjList<>(count);
             final ObjList<BoundExpression> dataLate = new ObjList<>(count);
-            boolean seenDataLate = false;
-            boolean auxNeedsReorder = false;
+            boolean hasSeenDataLate = false;
+            boolean isAuxReordered = false;
             boolean hasPositiveDataVar = false;
             for (int i = 0; i < count; i++) {
                 final BoundExpression conjunct = conjuncts.getQuick(i);
                 final boolean isAuxOnly = isAuxOnlyVarConjunct(conjunct, output, varcharColMap, needsData);
                 if (isAuxOnly) {
-                    if (seenDataLate) {
-                        auxNeedsReorder = true;
+                    if (hasSeenDataLate) {
+                        isAuxReordered = true;
                     }
                     auxEarly.add(conjunct);
-                    if (seenNegLate) {
-                        negNeedsReorder = true;
+                    if (hasSeenNegLate) {
+                        isNegReordered = true;
                     }
                     posEarly.add(conjunct);
                 } else {
-                    seenDataLate = true;
+                    hasSeenDataLate = true;
                     dataLate.add(conjunct);
                     if (isNegatedPredicate(conjunct)) {
-                        seenNegLate = true;
+                        hasSeenNegLate = true;
                         negLate.add(conjunct);
                     } else {
                         hasPositiveDataVar = true;
-                        if (seenNegLate) {
-                            negNeedsReorder = true;
+                        if (hasSeenNegLate) {
+                            isNegReordered = true;
                         }
                         posEarly.add(conjunct);
                     }
@@ -733,7 +734,7 @@ final class BatchSegmentPlanner {
             }
             if (hasPositiveDataVar && negLate.size() > 0) {
                 final PlanRules.SplitPredicate negSplit = tryBuildSplit(
-                        scan, conjuncts, posEarly, negLate, negNeedsReorder, output, fullFilterColumns, rewriter
+                        scan, conjuncts, posEarly, negLate, isNegReordered, output, fullFilterColumns, rewriter
                 );
                 if (negSplit != null) {
                     return negSplit;
@@ -741,7 +742,7 @@ final class BatchSegmentPlanner {
             }
             if (auxEarly.size() > 0 && dataLate.size() > 0) {
                 return tryBuildSplit(
-                        scan, conjuncts, auxEarly, dataLate, auxNeedsReorder, output, fullFilterColumns, rewriter
+                        scan, conjuncts, auxEarly, dataLate, isAuxReordered, output, fullFilterColumns, rewriter
                 );
             }
             return null;
@@ -752,24 +753,24 @@ final class BatchSegmentPlanner {
         }
         final ObjList<BoundExpression> wideEq = new ObjList<>(count);
         final ObjList<BoundExpression> otherFixed = new ObjList<>(count);
-        boolean seenOther = false;
-        boolean fixedNeedsReorder = false;
+        boolean hasSeenOther = false;
+        boolean isFixedReordered = false;
         for (int i = 0; i < count; i++) {
             final BoundExpression conjunct = conjuncts.getQuick(i);
             if (isWideFixedPointEquality(conjunct, output)) {
-                if (seenOther) {
-                    fixedNeedsReorder = true;
+                if (hasSeenOther) {
+                    isFixedReordered = true;
                 }
                 wideEq.add(conjunct);
             } else {
-                seenOther = true;
+                hasSeenOther = true;
                 otherFixed.add(conjunct);
             }
         }
         if (wideEq.size() == 0 || otherFixed.size() == 0) {
             return null;
         }
-        if (fixedNeedsReorder && !areAllPureAndInfallible(scan, conjuncts)) {
+        if (isFixedReordered && !isAllPureAndInfallible(scan, conjuncts)) {
             return null;
         }
         final BoundExpression earlyPredicate = combineConjuncts(wideEq, rewriter);
@@ -798,7 +799,7 @@ final class BatchSegmentPlanner {
             ObjList<BoundExpression> allConjuncts,
             ObjList<BoundExpression> early,
             ObjList<BoundExpression> late,
-            boolean needsReorder,
+            boolean isReordered,
             OutputSchema output,
             @Nullable IntHashSet fullFilterColumns,
             io.questdb.griffin.plan.logical.BoundExpressionRewriter rewriter
@@ -806,7 +807,7 @@ final class BatchSegmentPlanner {
         if (early.size() == 0 || late.size() == 0) {
             return null;
         }
-        if (needsReorder && !areAllPureAndInfallible(scan, allConjuncts)) {
+        if (isReordered && !isAllPureAndInfallible(scan, allConjuncts)) {
             return null;
         }
         final BoundExpression earlyPredicate = combineConjuncts(early, rewriter);
@@ -817,7 +818,7 @@ final class BatchSegmentPlanner {
         return new PlanRules.SplitPredicate(earlyPredicate, combineConjuncts(late, rewriter));
     }
 
-    private static boolean areAllPureAndInfallible(ScanPlan scan, ObjList<BoundExpression> conjuncts) {
+    private static boolean isAllPureAndInfallible(ScanPlan scan, ObjList<BoundExpression> conjuncts) {
         for (int i = 0, n = conjuncts.size(); i < n; i++) {
             final BoundExpression conjunct = conjuncts.getQuick(i);
             if (conjunct.isVolatile()
@@ -828,6 +829,26 @@ final class BatchSegmentPlanner {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether {@code expression} calls a server function or volatile clock function ({@code systimestamp()},
+     * {@code systimestamp_ns()}, {@code sysdate()}) that can route evaluation to Java {@code ServerColumns},
+     * where {@code VarcharTypeDriver.getSplitValue()} requires full {@code .d} data for out-of-line rows.
+     */
+    private static boolean hasServerOrVolatileClockCall(BoundExpression expression) {
+        return NativeExecutionLowering.callsServer(expression)
+                || !expression.walk(node -> {
+                    if (node instanceof FunctionExpression call) {
+                        final ScalarLowering.Operation op = call.getOverload().getScalarLowering();
+                        if (op == ScalarLowering.Operation.SYSTIMESTAMP
+                                || op == ScalarLowering.Operation.SYSTIMESTAMP_NS
+                                || op == ScalarLowering.Operation.SYSDATE) {
+                            return TreeWalk.STOP;
+                        }
+                    }
+                    return TreeWalk.CONTINUE;
+                });
     }
 
     private static @Nullable IntIntHashMap buildVarcharColumnMap(OutputSchema output) {
@@ -849,7 +870,10 @@ final class BatchSegmentPlanner {
             @Nullable IntIntHashMap varcharColMap,
             @Nullable IntHashSet needsData
     ) {
-        if (varcharColMap == null || needsData == null || SqlExecutionRequirements.isObserved(conjunct)) {
+        if (varcharColMap == null
+                || needsData == null
+                || SqlExecutionRequirements.isObserved(conjunct)
+                || hasServerOrVolatileClockCall(conjunct)) {
             return false;
         }
         final boolean[] hasNonVarcharVarSize = new boolean[1];
@@ -933,7 +957,8 @@ final class BatchSegmentPlanner {
     ) {
         if (PhysicalFilter.isByRow(predicate)
                 || LogicalPlans.hasSubquery(predicate)
-                || SqlExecutionRequirements.isObserved(predicate)) {
+                || SqlExecutionRequirements.isObserved(predicate)
+                || hasServerOrVolatileClockCall(predicate)) {
             return null;
         }
         IntIntHashMap columnIdToScanCol = null;
@@ -1041,7 +1066,9 @@ final class BatchSegmentPlanner {
             markReferencedVarcharCols(candidatePredicate, columnIdToScanCol, needsData);
         }
         if (driverResidual != null) {
-            if (PhysicalFilter.isByRow(driverResidual) || LogicalPlans.hasSubquery(driverResidual)) {
+            if (PhysicalFilter.isByRow(driverResidual)
+                    || LogicalPlans.hasSubquery(driverResidual)
+                    || hasServerOrVolatileClockCall(driverResidual)) {
                 markReferencedVarcharCols(driverResidual, columnIdToScanCol, needsData);
             } else {
                 checkAuxOnlyExpression(driverResidual, columnIdToScanCol, needsData);
@@ -1059,7 +1086,8 @@ final class BatchSegmentPlanner {
                 if (idx <= consumerTop
                         || isGate(filter.getAlgorithm())
                         || PhysicalFilter.isByRow(pred)
-                        || LogicalPlans.hasSubquery(pred)) {
+                        || LogicalPlans.hasSubquery(pred)
+                        || hasServerOrVolatileClockCall(pred)) {
                     markReferencedVarcharCols(pred, columnIdToScanCol, needsData);
                 } else {
                     checkAuxOnlyExpression(pred, columnIdToScanCol, needsData);
@@ -1083,6 +1111,10 @@ final class BatchSegmentPlanner {
                 }
                 final OutputSchema projOut = project.getOutput();
                 final ObjList<BoundExpression> exprs = project.getExpressions();
+                boolean hasServerCall = false;
+                for (int j = 0, m = exprs.size(); j < m && !hasServerCall; j++) {
+                    hasServerCall = hasServerOrVolatileClockCall(exprs.getQuick(j));
+                }
                 for (int j = 0, m = exprs.size(); j < m; j++) {
                     final BoundExpression expr = exprs.getQuick(j);
                     if (expr instanceof ColumnExpression colExpr && !colExpr.isCast()) {
@@ -1091,7 +1123,9 @@ final class BatchSegmentPlanner {
                             nextMap.put(projOut.getColumnId(j), scanCol);
                             nextLive.add(scanCol);
                         }
-                    } else if (LogicalPlans.hasSubquery(expr)) {
+                    } else if (LogicalPlans.hasSubquery(expr)
+                            || hasServerOrVolatileClockCall(expr)
+                            || (hasServerCall && (expr.getFunctionFlags() & BoundExpression.RANDOM) != 0)) {
                         markReferencedVarcharCols(expr, columnIdToScanCol, needsData);
                     } else {
                         checkAuxOnlyExpression(expr, columnIdToScanCol, needsData);
@@ -1144,21 +1178,29 @@ final class BatchSegmentPlanner {
             IntHashSet needsData
     ) {
         // InputProjection.isByRow() switches the entire projection to Java PreEvaluation if any sibling expression
-        // is observed; pre-scan all grouping keys, aggregate arguments, and FILTER clauses first.
+        // is observed; NativeBindings also routes server-calling and sibling RANDOM expressions to ServerColumns.
         boolean isObserved = false;
+        boolean hasServerCall = false;
         final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
-        for (int i = 0, n = keys.size(); i < n && !isObserved; i++) {
-            if (SqlExecutionRequirements.isObserved(keys.getQuick(i))) {
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final BoundExpression key = keys.getQuick(i);
+            if (!isObserved && SqlExecutionRequirements.isObserved(key)) {
                 isObserved = true;
+            }
+            if (!hasServerCall && hasServerOrVolatileClockCall(key)) {
+                hasServerCall = true;
             }
         }
         final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
-        for (int i = 0, n = aggregates.size(); i < n && !isObserved; i++) {
+        for (int i = 0, n = aggregates.size(); i < n; i++) {
             final FunctionExpression agg = aggregates.getQuick(i);
             for (int a = 0, m = agg.getArgumentCount(); a < m; a++) {
-                if (SqlExecutionRequirements.isObserved(agg.argumentAt(a))) {
+                final BoundExpression arg = agg.argumentAt(a);
+                if (!isObserved && SqlExecutionRequirements.isObserved(arg)) {
                     isObserved = true;
-                    break;
+                }
+                if (!hasServerCall && hasServerOrVolatileClockCall(arg)) {
+                    hasServerCall = true;
                 }
             }
         }
@@ -1166,7 +1208,9 @@ final class BatchSegmentPlanner {
             final BoundExpression key = keys.getQuick(i);
             if (isObserved
                     || key instanceof ColumnExpression
-                    || LogicalPlans.hasSubquery(key)) {
+                    || LogicalPlans.hasSubquery(key)
+                    || hasServerOrVolatileClockCall(key)
+                    || (hasServerCall && (key.getFunctionFlags() & BoundExpression.RANDOM) != 0)) {
                 markReferencedVarcharCols(key, columnIdToScanCol, needsData);
             } else {
                 checkAuxOnlyExpression(key, columnIdToScanCol, needsData);
@@ -1182,7 +1226,11 @@ final class BatchSegmentPlanner {
             }
             for (int f = baseArgCount, total = agg.getArgumentCount(); f < total; f++) {
                 final BoundExpression filterExpr = agg.argumentAt(f);
-                if (isObserved || PhysicalFilter.isByRow(filterExpr) || LogicalPlans.hasSubquery(filterExpr)) {
+                if (isObserved
+                        || PhysicalFilter.isByRow(filterExpr)
+                        || LogicalPlans.hasSubquery(filterExpr)
+                        || hasServerOrVolatileClockCall(filterExpr)
+                        || (hasServerCall && (filterExpr.getFunctionFlags() & BoundExpression.RANDOM) != 0)) {
                     markReferencedVarcharCols(filterExpr, columnIdToScanCol, needsData);
                 } else {
                     checkAuxOnlyExpression(filterExpr, columnIdToScanCol, needsData);
@@ -1200,7 +1248,9 @@ final class BatchSegmentPlanner {
                 final BoundExpression arg = agg.argumentAt(a);
                 if (isObserved
                         || arg instanceof ColumnExpression
-                        || LogicalPlans.hasSubquery(arg)) {
+                        || LogicalPlans.hasSubquery(arg)
+                        || hasServerOrVolatileClockCall(arg)
+                        || (hasServerCall && (arg.getFunctionFlags() & BoundExpression.RANDOM) != 0)) {
                     markReferencedVarcharCols(arg, columnIdToScanCol, needsData);
                 } else {
                     checkAuxOnlyExpression(arg, columnIdToScanCol, needsData);
