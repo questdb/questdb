@@ -40,6 +40,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
+import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
@@ -51,7 +52,9 @@ import org.junit.Test;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileTime;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 import static io.questdb.cairo.TableUtils.PARQUET_PARTITION_NAME;
@@ -300,6 +303,180 @@ public class ParquetFileTest extends AbstractCairoTest {
                     } finally {
                         p2.release();
                     }
+                    ioReader.clear();
+                } finally {
+                    tr.releaseFrameCursor();
+                    Misc.free(snapshot);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testParquetMetaCacheHitEvictionTtlAndInPlacePmInvalidation() throws Exception {
+        if (Os.isWindows()) {
+            return;
+        }
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE pq_meta_unit AS (
+                        SELECT x,
+                               ('v_' || x)::VARCHAR v,
+                               ('2024-01-01'::TIMESTAMP + ((x - 1) / 300) * 86_400_000_000L + ((x - 1) % 300) * 1_000_000L)::TIMESTAMP ts
+                        FROM long_sequence(900)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+            execute("ALTER TABLE pq_meta_unit CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02', '2024-01-03'");
+
+            final String tableDirName = engine.verifyTableName("pq_meta_unit").getDirName();
+            final java.nio.file.Path tableDir = java.nio.file.Path.of(root, tableDirName);
+            final java.nio.file.Path firstPm;
+            try (Stream<java.nio.file.Path> walk = Files.walk(tableDir)) {
+                firstPm = walk
+                        .filter(p -> p.getFileName().toString().equals(TableUtils.PARQUET_METADATA_FILE_NAME))
+                        .sorted()
+                        .findFirst()
+                        .orElseThrow();
+            }
+
+            final IntList cols = new IntList();
+            cols.add(0);
+            cols.add(1);
+            cols.add(2);
+
+            final AtomicLong nowUs = new AtomicLong(1_000_000L);
+            final MicrosecondClock clock = nowUs::get;
+            final long singleMetaBytes;
+
+            // 1. Warm sync hit, _pm mtime invalidation, evictTable, and TTL releaseInactive
+            try (IoFdCache fdCache = new IoFdCache(16, IoFdCache.DEFAULT_MAX_PARQUET_META_BYTES, clock, 60_000L);
+                 TableReader metaReader = getReader("pq_meta_unit");
+                 FullPartitionFrameCursorFactory frames = new FullPartitionFrameCursorFactory(
+                         metaReader.getTableToken(),
+                         metaReader.getMetadataVersion(),
+                         TestUtils.tableDescriptor(metaReader.getMetadata()),
+                         PartitionFrameCursorFactory.ORDER_ASC,
+                         null,
+                         false
+                 );
+                 IoTableReader ioReader = new IoTableReader(configuration)) {
+                final AbstractPartitionFrameCursorFactory.Snapshot snapshot = new AbstractPartitionFrameCursorFactory.Snapshot();
+                frames.setSnapshotColumns(cols, true);
+                frames.setSnapshot(snapshot);
+                final TableReader tr = frames.openReader(sqlExecutionContext, cols);
+                try {
+                    ioReader.setFdCache(fdCache);
+                    ioReader.of(tr, cols, false, false, null);
+
+                    // Cold open of partition 0 populates both FD cache and CachedParquetMeta.
+                    final IoPartition p0Cold = ioReader.acquirePartition(0);
+                    p0Cold.checkFiles();
+                    Assert.assertEquals(300L, p0Cold.getParquetFile().getMetadata().getPartitionRowCount());
+                    p0Cold.release();
+                    Assert.assertEquals(1, fdCache.getParquetMetaSize());
+                    Assert.assertEquals(1, fdCache.getParquetMetaMisses());
+                    Assert.assertEquals(0, fdCache.getParquetMetaHits());
+                    singleMetaBytes = fdCache.getParquetMetaBytes();
+                    Assert.assertTrue("cached _pm bytes must be positive", singleMetaBytes > 0);
+
+                    // Warm open of partition 0 must hit both FD and _pm cache synchronously (pendingOpen == null).
+                    final IoPartition p0Warm = ioReader.acquirePartition(0);
+                    Assert.assertNull("warm Parquet hit must complete synchronously with no async FileTask", p0Warm.getPendingOpen());
+                    p0Warm.checkFiles();
+                    Assert.assertEquals(300L, p0Warm.getParquetFile().getMetadata().getPartitionRowCount());
+                    p0Warm.release();
+                    Assert.assertEquals(1, fdCache.getParquetMetaHits());
+                    Assert.assertEquals(1, fdCache.getParquetMetaMisses());
+
+                    // Mutating _pm mtime in place must invalidate the cached metadata entry cleanly.
+                    final FileTime prevTime = Files.getLastModifiedTime(firstPm);
+                    Files.setLastModifiedTime(firstPm, FileTime.fromMillis(prevTime.toMillis() + 5_000L));
+                    final IoPartition p0Reopen = ioReader.acquirePartition(0);
+                    p0Reopen.checkFiles();
+                    Assert.assertEquals(300L, p0Reopen.getParquetFile().getMetadata().getPartitionRowCount());
+                    p0Reopen.release();
+                    Assert.assertEquals("mtime change must trigger metadata cache miss", 2, fdCache.getParquetMetaMisses());
+                    Assert.assertEquals(1, fdCache.getParquetMetaHits());
+
+                    // Next open hits the refreshed metadata entry synchronously again.
+                    final IoPartition p0Warm2 = ioReader.acquirePartition(0);
+                    Assert.assertNull(p0Warm2.getPendingOpen());
+                    p0Warm2.checkFiles();
+                    p0Warm2.release();
+                    Assert.assertEquals(2, fdCache.getParquetMetaHits());
+
+                    // Promote a non-head entry via LRU hit (moveMetaToHead) and verify subsequent sync hit succeeds.
+                    final IoPartition p1Cold = ioReader.acquirePartition(1);
+                    p1Cold.checkFiles();
+                    p1Cold.release();
+                    Assert.assertEquals(2, fdCache.getParquetMetaSize());
+                    final IoPartition p0Promoted = ioReader.acquirePartition(0);
+                    Assert.assertNull(p0Promoted.getPendingOpen());
+                    p0Promoted.checkFiles();
+                    p0Promoted.release();
+                    Assert.assertEquals(3, fdCache.getParquetMetaHits());
+
+                    // TTL sweep expires idle FD + Parquet meta once clock advances past 60s TTL.
+                    nowUs.addAndGet(30_000_000L);
+                    Assert.assertFalse(fdCache.releaseInactive());
+                    Assert.assertEquals(2, fdCache.getParquetMetaSize());
+                    nowUs.addAndGet(31_000_000L);
+                    Assert.assertTrue(fdCache.releaseInactive());
+                    Assert.assertEquals(0, fdCache.getParquetMetaSize());
+                    Assert.assertEquals(0L, fdCache.getParquetMetaBytes());
+                    Assert.assertEquals(0, fdCache.getSize());
+
+                    // Re-populate and verify evictTable drops both FDs and Parquet metadata.
+                    final IoPartition p1 = ioReader.acquirePartition(1);
+                    p1.checkFiles();
+                    p1.release();
+                    Assert.assertEquals(1, fdCache.getParquetMetaSize());
+                    Assert.assertTrue(fdCache.evictTable(tableDirName) > 0);
+                    Assert.assertEquals(0, fdCache.getParquetMetaSize());
+                    Assert.assertEquals(0L, fdCache.getParquetMetaBytes());
+                    Assert.assertEquals(0, fdCache.getSize());
+
+                    ioReader.clear();
+                } finally {
+                    tr.releaseFrameCursor();
+                    Misc.free(snapshot);
+                }
+            }
+
+            // 2. Bounded byte budget (fits exactly 1 entry) forces LRU eviction while an active reader still holds
+            //    a reference to the evicted partition 0 metadata: native buffer remains valid until release!
+            try (IoFdCache lruCache = new IoFdCache(16, singleMetaBytes, clock, 60_000L);
+                 TableReader metaReader = getReader("pq_meta_unit");
+                 FullPartitionFrameCursorFactory frames = new FullPartitionFrameCursorFactory(
+                         metaReader.getTableToken(),
+                         metaReader.getMetadataVersion(),
+                         TestUtils.tableDescriptor(metaReader.getMetadata()),
+                         PartitionFrameCursorFactory.ORDER_ASC,
+                         null,
+                         false
+                 );
+                 IoTableReader ioReader = new IoTableReader(configuration)) {
+                final AbstractPartitionFrameCursorFactory.Snapshot snapshot = new AbstractPartitionFrameCursorFactory.Snapshot();
+                frames.setSnapshotColumns(cols, true);
+                frames.setSnapshot(snapshot);
+                final TableReader tr = frames.openReader(sqlExecutionContext, cols);
+                try {
+                    ioReader.setFdCache(lruCache);
+                    ioReader.of(tr, cols, false, false, null);
+
+                    // Hold partition 0 open while opening partition 1; byte cap evicts partition 0 from cache
+                    // while partition 0's active reference keeps its native buffer valid until release.
+                    final IoPartition held0 = ioReader.acquirePartition(0);
+                    held0.checkFiles();
+                    Assert.assertEquals(1, lruCache.getParquetMetaSize());
+                    final IoPartition held1 = ioReader.acquirePartition(1);
+                    held1.checkFiles();
+                    Assert.assertEquals(1, lruCache.getParquetMetaSize());
+                    Assert.assertTrue(lruCache.getParquetMetaBytes() <= singleMetaBytes);
+                    // Evicted partition 0 must still be readable via its retained reference!
+                    Assert.assertEquals(300L, held0.getParquetFile().getMetadata().getPartitionRowCount());
+                    Assert.assertEquals(300L, held1.getParquetFile().getMetadata().getPartitionRowCount());
+                    held1.release();
+                    held0.release();
                     ioReader.clear();
                 } finally {
                     tr.releaseFrameCursor();

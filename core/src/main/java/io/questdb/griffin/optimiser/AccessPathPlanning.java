@@ -43,9 +43,11 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
@@ -55,18 +57,24 @@ import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortKeys;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.StorageOrderProof;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
+import io.questdb.griffin.plan.logical.WindowPlan;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
@@ -119,9 +127,38 @@ final class AccessPathPlanning implements Mutable {
     };
     private final IntervalAnalysis intervals;
     private final SymbolKeyExtractor keys;
+    private final IntHashSet nonFusedReadIds = new IntHashSet();
+    private final ObjList<LogicalPlan> nonFusedVisited = new ObjList<>();
     private final OperatorPlanning operatorPlanning;
+    private final IntHashSet prunedTimestampIds = new IntHashSet();
     private final ObjList<Subquery> subqueries = new ObjList<>();
     private final IntList tableColumnIndexes;
+    private final ExpressionVisitor nonFusedExprVisitor = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            nonFusedReadIds.add(column.getColumnId());
+        } else if (expression instanceof OuterColumnExpression outer) {
+            nonFusedReadIds.add(outer.getColumnId());
+        } else if (expression instanceof CursorExpression cursor && cursor.getPlan() != null) {
+            collectNonFusedReads(cursor.getPlan());
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final PlanExpressionVisitor nonFusedPlanVisitor = new PlanExpressionVisitor() {
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            nonFusedReadIds.add(columnId);
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            expression.walk(nonFusedExprVisitor);
+            return expression;
+        }
+    };
+    private int searchedColumnId = -1;
+    private final ExpressionVisitor columnFinder = expression -> expression instanceof ColumnExpression col
+            && col.getColumnId() == searchedColumnId ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final ConjunctTest unfoldedConjuncts = this::isUnfoldedConjunct;
     private IntList countKeyCounts;
     private IntList countKeyIds;
@@ -183,6 +220,9 @@ final class AccessPathPlanning implements Mutable {
         countKeyIds = null;
         foundWithin = null;
         withinOutput = null;
+        nonFusedReadIds.clear();
+        nonFusedVisited.clear();
+        prunedTimestampIds.clear();
     }
 
     private static int keyPosition(BoundExpression expression, IntList keyIds) {
@@ -666,12 +706,11 @@ final class AccessPathPlanning implements Mutable {
             return false;
         }
         final OutputSchema output = scan.getOutput();
-        final int timestampIndex = output.getColumnIndexById(scan.getNativeTimestampColumnId());
         if (predicate != null) {
-            if (timestampIndex < 0) {
+            if (scan.getNativeTimestampColumnId() < 0) {
                 return false;
             }
-            intervals.analyse(predicate, scan.getNativeTimestampColumnId(), output.getColumnType(timestampIndex),
+            intervals.analyse(predicate, scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(),
                     context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter());
             if (intervals.getResidual() != null) {
                 return false;
@@ -702,6 +741,7 @@ final class AccessPathPlanning implements Mutable {
         table = null;
         try {
             planTableScan(scan, predicate, latest, step, isTimestampRequired);
+            tryPruneDeadTimestamp(scan, isTimestampRequired);
             ParquetPushdownPlanning.plan(scan, context.isParquetRowGroupPruningEnabled());
         } finally {
             table = null;
@@ -781,9 +821,8 @@ final class AccessPathPlanning implements Mutable {
             if (latest != null && configuration.useWithinLatestByOptimisation()) {
                 within = collectWithin(predicate, output);
             }
-            final int timestampIndex = output.getColumnIndexById(scan.getNativeTimestampColumnId());
-            if (timestampIndex >= 0) {
-                intervals.analyse(predicate, scan.getNativeTimestampColumnId(), output.getColumnType(timestampIndex),
+            if (scan.getNativeTimestampColumnId() >= 0) {
+                intervals.analyse(predicate, scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(),
                         !isSequencedUpdate && context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter());
                 residual = intervals.getResidual();
                 intervalPredicate = predicate;
@@ -977,6 +1016,9 @@ final class AccessPathPlanning implements Mutable {
             // A client-side WAL UPDATE does not fuse its predicate, yet raises the bound errors WAL application raises.
             case FilterPlan filter when filter.getChild() instanceof ScanPlan scan -> {
                 planScan(scan, filter.getPredicate(), null, operatorPlanning.requiresInputTimestamp(filter, 0, isTimestampRequired));
+                if (prunedTimestampIds.size() > 0) {
+                    removePrunedFromSchema(filter.getOutput());
+                }
                 planSubqueries(scan);
             }
             case LatestByPlan latest -> walkLatestBy(latest, isTimestampRequired);
@@ -994,8 +1036,193 @@ final class AccessPathPlanning implements Mutable {
                 }
             }
         }
+        if (prunedTimestampIds.size() > 0) {
+            propagatePrunedTimestamps(plan);
+        }
         planSubqueries(plan);
         operatorPlanning.planOperators(plan, isTimestampRequired);
+    }
+
+    private void addAllSchemaColumnIds(OutputSchema schema) {
+        for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
+            nonFusedReadIds.add(schema.getColumnId(i));
+        }
+    }
+
+    private void collectNonFusedReads(LogicalPlan root) {
+        if (nonFusedVisited.indexOf(root) >= 0) {
+            return;
+        }
+        addAllSchemaColumnIds(root.getOutput());
+        collectNonFusedReadsNode(root);
+    }
+
+    private void collectNonFusedReadsNode(LogicalPlan plan) {
+        if (nonFusedVisited.indexOf(plan) >= 0) {
+            return;
+        }
+        nonFusedVisited.add(plan);
+        if (plan.isSharedProducer()) {
+            addAllSchemaColumnIds(plan.getOutput());
+        }
+        switch (plan) {
+            case FilterPlan filter when PlanToFactoryRules.isFusedFilter(filter) && filter.getChild() instanceof ScanPlan -> {
+                // Fused scan filter predicates are inspected post-interval-absorption via scanReadsColumn().
+                if (filter.getLimitCount() != null) {
+                    filter.getLimitCount().walk(nonFusedExprVisitor);
+                }
+                if (filter.getPredicate() != null) {
+                    // Still descend into subqueries referenced by interval/filter bounds so outer refs are recorded.
+                    filter.getPredicate().walk(expr -> {
+                        if (expr instanceof CursorExpression cursor && cursor.getPlan() != null) {
+                            collectNonFusedReads(cursor.getPlan());
+                        } else if (expr instanceof OuterColumnExpression outer) {
+                            nonFusedReadIds.add(outer.getColumnId());
+                        }
+                        return TreeWalk.CONTINUE;
+                    });
+                }
+            }
+            case ScanPlan scan -> {
+                final IntList orderIds = scan.getRequestedOrder().getColumnIds();
+                for (int i = 0, n = orderIds.size(); i < n; i++) {
+                    nonFusedReadIds.add(orderIds.getQuick(i));
+                }
+            }
+            case DistinctPlan distinct -> {
+                addAllSchemaColumnIds(distinct.getChild().getOutput());
+                distinct.visitReads(nonFusedPlanVisitor);
+            }
+            case SetOperationPlan operation -> {
+                addAllSchemaColumnIds(operation.getLeft().getOutput());
+                addAllSchemaColumnIds(operation.getRight().getOutput());
+                operation.visitReads(nonFusedPlanVisitor);
+            }
+            case GuardedReadPlan guarded -> {
+                addAllSchemaColumnIds(guarded.getFiltered().getOutput());
+                addAllSchemaColumnIds(guarded.getOpen().getOutput());
+                guarded.visitReads(nonFusedPlanVisitor);
+            }
+            case SharedReadPlan read -> {
+                addAllSchemaColumnIds(read.getOutput());
+                nonFusedReadIds.addAll(read.getTargetColumnIds());
+            }
+            case SourceReadPlan read -> nonFusedReadIds.addAll(read.getTargetColumnIds());
+            case DomainReadPlan read -> {
+                addAllSchemaColumnIds(read.getProducer().getOutput());
+                collectNonFusedReadsNode(read.getProducer());
+            }
+            default -> plan.visitReads(nonFusedPlanVisitor);
+        }
+        for (int i = 0, n = plan.inputCount(); i < n; i++) {
+            collectNonFusedReadsNode(plan.inputAt(i));
+        }
+    }
+
+    private boolean expressionReadsColumn(@Nullable BoundExpression expr, int columnId) {
+        if (expr == null) {
+            return false;
+        }
+        searchedColumnId = columnId;
+        return !expr.walk(columnFinder);
+    }
+
+    private void propagatePrunedTimestamps(LogicalPlan plan) {
+        switch (plan) {
+            case ForwardingPlan forwarding -> removePrunedFromSchema(forwarding.getOutput());
+            case JoinPlan join -> {
+                boolean isRemoved = false;
+                final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                for (int i = 0, n = ordered.size(); i < n; i++) {
+                    isRemoved |= removePrunedFromSchema(ordered.getQuick(i).getOutput());
+                }
+                isRemoved |= removePrunedFromSchema(join.getOutput());
+                if (isRemoved) {
+                    LogicalPlans.deriveJoinTimestamps(join);
+                }
+            }
+            case WindowPlan window -> removePrunedFromSchema(window.getOutput());
+            case WindowJoinPlan windowJoin -> removePrunedFromSchema(windowJoin.getOutput());
+            default -> {
+            }
+        }
+    }
+
+    private boolean removePrunedFromSchema(OutputSchema schema) {
+        boolean isRemoved = false;
+        for (int i = schema.getColumnCount() - 1; i >= 0; i--) {
+            if (prunedTimestampIds.contains(schema.getColumnId(i))) {
+                schema.remove(i);
+                isRemoved = true;
+            }
+        }
+        return isRemoved;
+    }
+
+    private boolean scanReadsColumn(ScanPlan scan, int columnId) {
+        if (scan.getIndexColumnId() == columnId) {
+            return true;
+        }
+        final IntList orderIds = scan.getRequestedOrder().getColumnIds();
+        if (orderIds.indexOf(columnId, 0, orderIds.size()) >= 0) {
+            return true;
+        }
+        if (expressionReadsColumn(scan.getResidual(), columnId)
+                || expressionReadsColumn(scan.getFrameResidual(), columnId)
+                || expressionReadsColumn(scan.getWithin(), columnId)
+                || expressionReadsColumn(scan.getKeyPattern(), columnId)
+                || expressionReadsColumn(scan.getKeySubquery(), columnId)) {
+            return true;
+        }
+        final ObjList<BoundExpression> indexKeys = scan.getIndexKeys();
+        for (int i = 0, n = indexKeys.size(); i < n; i++) {
+            if (expressionReadsColumn(indexKeys.getQuick(i), columnId)) {
+                return true;
+            }
+        }
+        final ObjList<BoundExpression> excludedKeys = scan.getExcludedKeys();
+        for (int i = 0, n = excludedKeys.size(); i < n; i++) {
+            if (expressionReadsColumn(excludedKeys.getQuick(i), columnId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Prunes the designated timestamp column from {@code scan} when interval extraction fully absorbed
+     * its predicate into partition/interval bounds and no residual, index, order, or downstream consumer
+     * reads the column.
+     */
+    private void tryPruneDeadTimestamp(ScanPlan scan, boolean isTimestampRequired) {
+        if (isTimestampRequired
+                || scan.isUpdate()
+                || scan.isSequencedUpdate()
+                || scan.isSharedProducer()
+                || scan.getTableToken().isLiveView()
+                || scan.getIntervalScan() == ScanPlan.IntervalScan.NONE) {
+            return;
+        }
+        final ScanPlan.AccessPath accessPath = scan.getAccessPath();
+        if (accessPath == null
+                || accessPath == ScanPlan.AccessPath.EMPTY
+                || accessPath == ScanPlan.AccessPath.UPDATE_STUB
+                || accessPath == ScanPlan.AccessPath.POSTING_DISTINCT) {
+            return;
+        }
+        final int tsId = scan.getNativeTimestampColumnId();
+        if (tsId < 0 || nonFusedReadIds.contains(tsId)) {
+            return;
+        }
+        final OutputSchema output = scan.getOutput();
+        final int tsIdx = output.getColumnIndexById(tsId);
+        if (tsIdx < 0 || scanReadsColumn(scan, tsId)) {
+            return;
+        }
+        scan.setNativeTimestampColumnName(output.getColumnName(tsIdx));
+        output.remove(tsIdx);
+        scan.getSourceColumnIndexes().removeIndex(tsIdx);
+        prunedTimestampIds.add(tsId);
     }
 
     private void walkAggregate(AggregatePlan aggregate, boolean isTimestampRequired) throws SqlException {
@@ -1123,6 +1350,9 @@ final class AccessPathPlanning implements Mutable {
         subqueries.clear();
         cursors.clear();
         walkedProducers.clear();
+        nonFusedReadIds.clear();
+        nonFusedVisited.clear();
+        prunedTimestampIds.clear();
         captureLevel = -1;
         horizonSlaveScan = null;
         isCapturing = false;
@@ -1131,6 +1361,7 @@ final class AccessPathPlanning implements Mutable {
         this.depth = depth;
         operatorPlanning.clear();
         try {
+            collectNonFusedReads(root);
             operatorPlanning.countSharedConsumers(root);
             walk(root, isTimestampRequired);
             operatorPlanning.readUpdateOrder(root);

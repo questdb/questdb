@@ -27,6 +27,7 @@ package io.questdb.cairo.read;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TableUtils;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
@@ -57,6 +58,7 @@ public final class ParquetFile {
     private final FilesFacade ff;
     private final ParquetMetaFileReader metadata = new ParquetMetaFileReader();
     private @Nullable IoFdCache.CachedFd cachedFd;
+    private @Nullable IoFdCache.CachedParquetMeta cachedMeta;
     private long cachedTailAddr;
     private long cachedTailLen;
     private long cachedTailOffset;
@@ -64,6 +66,7 @@ public final class ParquetFile {
     private long cachedTailRawSize;
     private long fd = -1;
     private boolean isDirect;
+    private @Nullable IoFdCache metaOwnerCache;
     private long metadataAddress;
     private long metadataSize;
     private long openId;
@@ -79,8 +82,15 @@ public final class ParquetFile {
         // the native reader of the metadata reads the memory
         metadata.clear();
         freeCachedTail();
-        if (metadataAddress != 0) {
+        final IoFdCache.CachedParquetMeta releasedMeta = cachedMeta;
+        cachedMeta = null;
+        metaOwnerCache = null;
+        if (releasedMeta != null) {
+            releasedMeta.release();
+            metadataSize = 0;
+        } else if (metadataAddress != 0) {
             metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            metadataSize = 0;
         }
         final IoFdCache.CachedFd releasedCachedFd = cachedFd;
         cachedFd = null;
@@ -130,6 +140,13 @@ public final class ParquetFile {
     ) {
         if (metadata.hasAttemptedPageIndex()) {
             return metadata.getPageIndexPtr();
+        }
+        final IoFdCache.CachedParquetMeta sharedMeta = cachedMeta;
+        if (sharedMeta != null) {
+            sharedMeta.copyPageIndexInto(metadata);
+            if (metadata.hasAttemptedPageIndex()) {
+                return metadata.getPageIndexPtr();
+            }
         }
         if (fd < 0 || !metadata.isOpen()) {
             return 0;
@@ -206,19 +223,32 @@ public final class ParquetFile {
             if (ptr != 0) {
                 metadata.attachPageIndex(ptr);
                 if (includeIndexTail && readStart < footerOffset) {
-                    freeCachedTail();
                     if (task != null) {
                         task.detachTailBuffer();
                     }
-                    cachedTailRaw = raw;
-                    cachedTailRawSize = rawSize;
-                    cachedTailAddr = bufAddr;
-                    cachedTailOffset = alignedLo;
-                    cachedTailLen = Math.min(bytesRead, fileSize - alignedLo);
-                    cached = true;
+                    final long tailLen = Math.min(bytesRead, fileSize - alignedLo);
+                    if (sharedMeta != null && sharedMeta.publishPageIndexAndTail(metadata, raw, rawSize, bufAddr, alignedLo, tailLen, metaOwnerCache)) {
+                        cached = true;
+                    } else {
+                        freeCachedTail();
+                        cachedTailRaw = raw;
+                        cachedTailRawSize = rawSize;
+                        cachedTailAddr = bufAddr;
+                        cachedTailOffset = alignedLo;
+                        cachedTailLen = tailLen;
+                        cached = true;
+                        if (sharedMeta != null) {
+                            sharedMeta.publishPageIndex(metadata);
+                        }
+                    }
+                } else if (sharedMeta != null) {
+                    sharedMeta.publishPageIndex(metadata);
                 }
             } else {
                 metadata.markPageIndexAttempted();
+                if (sharedMeta != null) {
+                    sharedMeta.publishPageIndex(metadata);
+                }
             }
             return metadata.getPageIndexPtr();
         } catch (Throwable th) {
@@ -308,9 +338,17 @@ public final class ParquetFile {
         }
         // Fast path: serve all planned index ranges directly from the cached single-read file tail
         // with zero additional syscalls and zero overlapping block reads across row groups.
-        final long tailAddr = cachedTailAddr;
-        final long tailOff = cachedTailOffset;
-        final long tailLen = cachedTailLen;
+        long tailAddr = cachedTailAddr;
+        long tailOff = cachedTailOffset;
+        long tailLen = cachedTailLen;
+        if (tailAddr == 0 && cachedMeta != null) {
+            final long sharedAddr = cachedMeta.getCachedTailAddr();
+            if (sharedAddr != 0) {
+                tailAddr = sharedAddr;
+                tailOff = cachedMeta.getCachedTailOffset();
+                tailLen = cachedMeta.getCachedTailLen();
+            }
+        }
         if (tailAddr != 0 && tailLen > 0) {
             final long tailHi = tailOff + tailLen;
             boolean allCovered = true;
@@ -434,6 +472,75 @@ public final class ParquetFile {
         }
     }
 
+    /**
+     * Synchronous fast path for {@code IoRowGroups}: when {@code FilePageIndex} is already attached
+     * on {@link #metadata} and either all {@code OffsetIndex}es are already loaded or the cached tail
+     * buffer covers every planned index range, populates {@code outBufMeta} / loads offset indexes in
+     * memory without submitting an async {@link PageIndexTask}. Returns {@code -1} when disk I/O is
+     * required, {@code 0} when satisfied with no prune buffers retained, or {@code 1} when
+     * {@code outBufMeta} holds the tail buffer for immediate in-memory {@code pruneIoRowGroupPages}.
+     */
+    public int tryLoadRgIndexBuffersSync(
+            int rowGroup,
+            @Nullable DirectLongList filterStubs,
+            @Nullable DirectIntList offsetCols,
+            long gapBytes,
+            boolean isKeepingBuffersForPrune,
+            DirectLongList tmpPlannedRanges,
+            DirectLongList outBufMeta
+    ) {
+        outBufMeta.clear();
+        if (metadata.getPageIndexPtr() == 0) {
+            return -1;
+        }
+        final long fileSize = metadata.getParquetFileSize();
+        final DirectLongList activeFilters = filterStubs != null && filterStubs.size() > 0 ? filterStubs : null;
+        final int plannedCount = metadata.planRgIndexRanges(
+                rowGroup,
+                activeFilters,
+                offsetCols,
+                fileSize,
+                gapBytes,
+                tmpPlannedRanges
+        );
+        if (plannedCount == 0) {
+            return 0;
+        }
+        long tailAddr = cachedTailAddr;
+        long tailOff = cachedTailOffset;
+        long tailLen = cachedTailLen;
+        if (tailAddr == 0 && cachedMeta != null) {
+            final long sharedAddr = cachedMeta.getCachedTailAddr();
+            if (sharedAddr != 0) {
+                tailAddr = sharedAddr;
+                tailOff = cachedMeta.getCachedTailOffset();
+                tailLen = cachedMeta.getCachedTailLen();
+            }
+        }
+        if (tailAddr == 0 || tailLen <= 0) {
+            return -1;
+        }
+        final long tailHi = tailOff + tailLen;
+        for (int i = 0; i < plannedCount; i++) {
+            final long lo = tmpPlannedRanges.get(2L * i);
+            final long hi = tmpPlannedRanges.get(2L * i + 1);
+            if (lo < tailOff || hi > tailHi) {
+                return -1;
+            }
+        }
+        outBufMeta.add(tailOff);
+        outBufMeta.add(tailAddr);
+        outBufMeta.add(tailLen);
+        if (offsetCols != null && offsetCols.size() > 0) {
+            metadata.loadRgOffsetIndexes(rowGroup, fileSize, outBufMeta, 1, offsetCols);
+        }
+        if (isKeepingBuffersForPrune && activeFilters != null) {
+            return 1;
+        }
+        outBufMeta.clear();
+        return 0;
+    }
+
     private void freeCachedTail() {
         if (cachedTailRaw != 0) {
             cachedTailRaw = Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
@@ -550,6 +657,56 @@ public final class ParquetFile {
         open(path, committedSize, isDirect, metadataSlot, null, null, 0);
     }
 
+    /**
+     * Attempts to attach both the {@code data.parquet} descriptor and resolved {@code _pm} metadata
+     * (including any cached {@code FilePageIndex}) synchronously from {@link IoFdCache} without
+     * submitting a {@link FileTask}. Returns {@code false} with nothing left attached on any miss
+     * or validation failure so the async fallback opens and validates normally.
+     */
+    boolean tryOpenFromCache(
+            Path path,
+            long committedSize,
+            boolean isDirect,
+            int metadataSlot,
+            IoFdCache fdCache,
+            long statBuf
+    ) {
+        if (statBuf == 0 || !fdCache.isEnabledAndNonEmpty(ff)) {
+            return false;
+        }
+        final int partitionPathLen = path.size();
+        final LPSZ dataFile = path.concat(TableUtils.PARQUET_PARTITION_NAME).$();
+        final IoFdCache.CachedFd fdHit = fdCache.tryAcquire(ff, dataFile, isDirect, statBuf);
+        if (fdHit == null) {
+            return false;
+        }
+        final long actualSize = IoFdCache.statSizeFromBuf(statBuf);
+        final long dataDev = Unsafe.getLong(statBuf);
+        final long dataIno = Unsafe.getLong(statBuf + Long.BYTES);
+        final CharSequence metadataFile = metadataSlot == 0
+                ? TableUtils.PARQUET_METADATA_FILE_NAME
+                : TableUtils.PARQUET_METADATA_B_FILE_NAME;
+        final LPSZ metaFile = path.trimTo(partitionPathLen).concat(metadataFile).$();
+        final IoFdCache.CachedParquetMeta metaHit;
+        try {
+            metaHit = fdCache.tryAcquireParquetMeta(ff, metaFile, committedSize, dataDev, dataIno, statBuf);
+        } catch (Throwable th) {
+            CairoException.rethrowCleanupFailure(fdHit.release(th));
+            return false;
+        }
+        if (metaHit == null) {
+            CairoException.rethrowCleanupFailure(fdHit.release(null));
+            return false;
+        }
+        if (actualSize < 0 || metaHit.getParquetFileSize() > actualSize) {
+            metaHit.release();
+            CairoException.rethrowCleanupFailure(fdHit.release(null));
+            return false;
+        }
+        attachCached(fdHit, metaHit, fdCache, isDirect);
+        return true;
+    }
+
     void open(
             Path path,
             long committedSize,
@@ -563,35 +720,13 @@ public final class ParquetFile {
         final CharSequence metadataFile = metadataSlot == 0
                 ? TableUtils.PARQUET_METADATA_FILE_NAME
                 : TableUtils.PARQUET_METADATA_B_FILE_NAME;
+        if (fdCache != null && fdCache.isEnabled(ff)) {
+            openWithCache(path, partitionPathLen, metadataFile, committedSize, isDirect, fdCache, tableDirName, statBuf);
+            return;
+        }
         readMetadata(path.concat(metadataFile).$(), committedSize);
         final LPSZ file = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
         final long size = metadata.getParquetFileSize();
-        if (fdCache != null && fdCache.isEnabled(ff)) {
-            final IoFdCache.CachedFd hit = fdCache.tryAcquire(ff, file, isDirect, statBuf);
-            if (hit != null) {
-                final long actualSize;
-                try {
-                    actualSize = ff.length(hit.getFd());
-                } catch (Throwable th) {
-                    CairoException.rethrowCleanupFailure(hit.release(th));
-                    return;
-                }
-                if (actualSize < 0) {
-                    final CairoException err = CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(file).put(']');
-                    CairoException.rethrowCleanupFailure(hit.release(err));
-                }
-                if (size > actualSize) {
-                    final CairoException err = CairoException.critical(0).put("parquet partition file too short [expected=").put(size)
-                            .put(", actual=").put(actualSize).put(", path=").put(file).put(']');
-                    CairoException.rethrowCleanupFailure(hit.release(err));
-                }
-                cachedFd = hit;
-                fd = hit.getFd();
-                this.isDirect = isDirect;
-                this.openId = NEXT_OPEN_ID.incrementAndGet();
-                return;
-            }
-        }
         final long actualSize = ff.length(file);
         if (actualSize < 0) {
             throw CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(file).put(']');
@@ -600,14 +735,281 @@ public final class ParquetFile {
             throw CairoException.critical(0).put("parquet partition file too short [expected=").put(size)
                     .put(", actual=").put(actualSize).put(", path=").put(file).put(']');
         }
-        if (fdCache != null && fdCache.isEnabled(ff)) {
-            cachedFd = fdCache.openOrAcquire(ff, file, isDirect, tableDirName, statBuf);
-            fd = cachedFd.getFd();
-        } else {
-            fd = IoTableReader.open(ff, file, isDirect);
-        }
+        fd = IoTableReader.open(ff, file, isDirect);
         this.isDirect = isDirect;
         this.openId = NEXT_OPEN_ID.incrementAndGet();
+    }
+
+    private void attachCached(
+            IoFdCache.CachedFd fdHit,
+            IoFdCache.CachedParquetMeta metaHit,
+            IoFdCache fdCache,
+            boolean isDirect
+    ) {
+        metadata.of(metaHit.getPrototype());
+        cachedMeta = metaHit;
+        metaOwnerCache = fdCache;
+        metadataAddress = 0;
+        metadataSize = metaHit.getMetadataSize();
+        cachedFd = fdHit;
+        fd = fdHit.getFd();
+        this.isDirect = isDirect;
+        this.openId = NEXT_OPEN_ID.incrementAndGet();
+    }
+
+    private void openWithCache(
+            Path path,
+            int partitionPathLen,
+            CharSequence metadataFile,
+            long committedSize,
+            boolean isDirect,
+            IoFdCache fdCache,
+            @Nullable String tableDirName,
+            long statBuf
+    ) {
+        final LPSZ dataFile = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
+        IoFdCache.CachedFd fdHit = fdCache.tryAcquire(ff, dataFile, isDirect, statBuf);
+        if (fdHit != null) {
+            final long actualSize;
+            final long dataDev;
+            final long dataIno;
+            final boolean hasDataIdentity;
+            if (statBuf != 0) {
+                actualSize = IoFdCache.statSizeFromBuf(statBuf);
+                dataDev = Unsafe.getLong(statBuf);
+                dataIno = Unsafe.getLong(statBuf + Long.BYTES);
+                hasDataIdentity = true;
+            } else {
+                try {
+                    actualSize = ff.length(fdHit.getFd());
+                } catch (Throwable th) {
+                    CairoException.rethrowCleanupFailure(fdHit.release(th));
+                    return;
+                }
+                hasDataIdentity = fdHit.hasIdentity();
+                dataDev = fdHit.getDev();
+                dataIno = fdHit.getIno();
+            }
+            IoFdCache.CachedParquetMeta meta = null;
+            try {
+                final LPSZ metaFile = path.trimTo(partitionPathLen).concat(metadataFile).$();
+                if (hasDataIdentity) {
+                    meta = fdCache.tryAcquireParquetMeta(ff, metaFile, committedSize, dataDev, dataIno, statBuf);
+                }
+                if (meta == null) {
+                    meta = readMetadataCached(metaFile, committedSize, statBuf);
+                    final boolean hasMetaIdentity = statBuf != 0 && Unsafe.getLong(statBuf + 2L * Long.BYTES) >= 0;
+                    final long metaDev = hasMetaIdentity ? Unsafe.getLong(statBuf) : 0;
+                    final long metaIno = hasMetaIdentity ? Unsafe.getLong(statBuf + Long.BYTES) : 0;
+                    final long metaFileSize = hasMetaIdentity ? Unsafe.getLong(statBuf + 2L * Long.BYTES) : 0;
+                    final long metaMtimeSec = hasMetaIdentity ? Unsafe.getLong(statBuf + 3L * Long.BYTES) : 0;
+                    final long metaMtimeNsec = hasMetaIdentity ? Unsafe.getLong(statBuf + 4L * Long.BYTES) : 0;
+                    if (actualSize < 0) {
+                        final LPSZ dataPath = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
+                        throw CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(dataPath).put(']');
+                    }
+                    final long expectedSize = meta.getParquetFileSize();
+                    if (expectedSize > actualSize) {
+                        final LPSZ dataPath = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
+                        throw CairoException.critical(0).put("parquet partition file too short [expected=").put(expectedSize)
+                                .put(", actual=").put(actualSize).put(", path=").put(dataPath).put(']');
+                    }
+                    if (hasDataIdentity && hasMetaIdentity) {
+                        fdCache.putParquetMeta(
+                                metaFile,
+                                tableDirName,
+                                committedSize,
+                                dataDev,
+                                dataIno,
+                                metaDev,
+                                metaIno,
+                                metaFileSize,
+                                metaMtimeSec,
+                                metaMtimeNsec,
+                                meta
+                        );
+                    }
+                } else {
+                    if (actualSize < 0) {
+                        final LPSZ dataPath = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
+                        throw CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(dataPath).put(']');
+                    }
+                    final long expectedSize = meta.getParquetFileSize();
+                    if (expectedSize > actualSize) {
+                        final LPSZ dataPath = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
+                        throw CairoException.critical(0).put("parquet partition file too short [expected=").put(expectedSize)
+                                .put(", actual=").put(actualSize).put(", path=").put(dataPath).put(']');
+                    }
+                }
+                attachCached(fdHit, meta, fdCache, isDirect);
+                fdHit = null;
+                meta = null;
+                return;
+            } catch (Throwable th) {
+                if (meta != null) {
+                    meta.release();
+                }
+                if (fdHit != null) {
+                    CairoException.rethrowCleanupFailure(fdHit.release(th));
+                    return;
+                }
+                throw th;
+            }
+        }
+
+        // Cold FD miss: read _pm once, verify data.parquet length, open/cache FD, and publish _pm metadata.
+        IoFdCache.CachedParquetMeta freshMeta = null;
+        IoFdCache.CachedFd openedFd = null;
+        try {
+            final LPSZ metaFile = path.trimTo(partitionPathLen).concat(metadataFile).$();
+            freshMeta = readMetadataCached(metaFile, committedSize, statBuf);
+            final boolean hasMetaIdentity = statBuf != 0 && Unsafe.getLong(statBuf + 2L * Long.BYTES) >= 0;
+            final long metaDev = hasMetaIdentity ? Unsafe.getLong(statBuf) : 0;
+            final long metaIno = hasMetaIdentity ? Unsafe.getLong(statBuf + Long.BYTES) : 0;
+            final long metaFileSize = hasMetaIdentity ? Unsafe.getLong(statBuf + 2L * Long.BYTES) : 0;
+            final long metaMtimeSec = hasMetaIdentity ? Unsafe.getLong(statBuf + 3L * Long.BYTES) : 0;
+            final long metaMtimeNsec = hasMetaIdentity ? Unsafe.getLong(statBuf + 4L * Long.BYTES) : 0;
+
+            final LPSZ dataPath = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
+            final long actualSize = ff.length(dataPath);
+            if (actualSize < 0) {
+                throw CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(dataPath).put(']');
+            }
+            final long expectedSize = freshMeta.getParquetFileSize();
+            if (expectedSize > actualSize) {
+                throw CairoException.critical(0).put("parquet partition file too short [expected=").put(expectedSize)
+                        .put(", actual=").put(actualSize).put(", path=").put(dataPath).put(']');
+            }
+            openedFd = fdCache.openOrAcquire(ff, dataPath, isDirect, tableDirName, statBuf);
+            if (openedFd.hasIdentity() && hasMetaIdentity) {
+                final LPSZ putMetaPath = path.trimTo(partitionPathLen).concat(metadataFile).$();
+                fdCache.putParquetMeta(
+                        putMetaPath,
+                        tableDirName,
+                        committedSize,
+                        openedFd.getDev(),
+                        openedFd.getIno(),
+                        metaDev,
+                        metaIno,
+                        metaFileSize,
+                        metaMtimeSec,
+                        metaMtimeNsec,
+                        freshMeta
+                );
+            }
+            attachCached(openedFd, freshMeta, fdCache, isDirect);
+            openedFd = null;
+            freshMeta = null;
+        } catch (Throwable th) {
+            if (freshMeta != null) {
+                freshMeta.release();
+            }
+            if (openedFd != null) {
+                CairoException.rethrowCleanupFailure(openedFd.release(th));
+                return;
+            }
+            throw th;
+        }
+    }
+
+    private IoFdCache.CachedParquetMeta readMetadataCached(LPSZ file, long committedSize, long metaIdentityBuf) {
+        if (metaIdentityBuf != 0) {
+            // Sentinel negative size until fstat succeeds.
+            Unsafe.putLong(metaIdentityBuf + 2L * Long.BYTES, -1L);
+        }
+        final long metadataFd = IoTableReader.open(ff, file, false);
+        long bufAddr = 0;
+        long bufSize = 0;
+        final long size;
+        try {
+            final long fileLen = ff.length(metadataFd);
+            if (fileLen < 0) {
+                throw CairoException.critical(ff.errno()).put("could not stat _pm file [path=").put(file).put(']');
+            }
+            if (fileLen < ParquetMetaFileReader.HEADER_FIXED_SIZE) {
+                throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(fileLen).put(']');
+            }
+            if (fileLen <= SMALL_METADATA_BYTES) {
+                bufSize = fileLen;
+                bufAddr = Unsafe.malloc(fileLen, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                final long bytes = ff.read(metadataFd, bufAddr, fileLen, 0);
+                if (bytes != fileLen) {
+                    throw CairoException.critical(bytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
+                            .put(", size=").put(fileLen)
+                            .put(", read=").put(bytes)
+                            .put(']');
+                }
+                size = Unsafe.getLong(bufAddr + ParquetMetaFileReader.HEADER_PARQUET_META_FILE_SIZE_OFF);
+                if (size < ParquetMetaFileReader.HEADER_FIXED_SIZE) {
+                    throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
+                }
+                if (size > fileLen) {
+                    final long actualLen = ff.length(metadataFd);
+                    if (actualLen < 0) {
+                        throw CairoException.critical(ff.errno()).put("could not stat _pm file [path=").put(file).put(']');
+                    }
+                    if (size > actualLen) {
+                        throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
+                    }
+                    bufAddr = Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    bufSize = 0;
+                    bufSize = size;
+                    bufAddr = Unsafe.malloc(size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    final long fullBytes = ff.read(metadataFd, bufAddr, size, 0);
+                    if (fullBytes != size) {
+                        throw CairoException.critical(fullBytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
+                                .put(", size=").put(size)
+                                .put(", read=").put(fullBytes)
+                                .put(']');
+                    }
+                }
+            } else {
+                size = ff.readNonNegativeLong(metadataFd, ParquetMetaFileReader.HEADER_PARQUET_META_FILE_SIZE_OFF);
+                if (size < ParquetMetaFileReader.HEADER_FIXED_SIZE) {
+                    throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
+                }
+                if (size > fileLen) {
+                    final long actualLen = ff.length(metadataFd);
+                    if (actualLen < 0) {
+                        throw CairoException.critical(ff.errno()).put("could not stat _pm file [path=").put(file).put(']');
+                    }
+                    if (size > actualLen) {
+                        throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
+                    }
+                }
+                bufSize = size;
+                bufAddr = Unsafe.malloc(size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                final long bytes = ff.read(metadataFd, bufAddr, size, 0);
+                if (bytes != size) {
+                    throw CairoException.critical(bytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
+                            .put(", size=").put(size)
+                            .put(", read=").put(bytes)
+                            .put(']');
+                }
+            }
+            if (metaIdentityBuf != 0 && ParquetFooterCache.fstatFileIdentity(Files.toOsFd(metadataFd), metaIdentityBuf) != 0) {
+                Unsafe.putLong(metaIdentityBuf + 2L * Long.BYTES, -1L);
+            }
+        } catch (Throwable th) {
+            if (bufAddr != 0) {
+                Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            }
+            throw th;
+        } finally {
+            ff.close(metadataFd);
+        }
+        final ParquetMetaFileReader proto = new ParquetMetaFileReader();
+        try {
+            proto.of(bufAddr, size);
+            if (!proto.resolveFooter(committedSize)) {
+                throw CairoException.critical(0).put("invalid _pm file: failed to resolve footer [path=").put(file).put(']');
+            }
+            return new IoFdCache.CachedParquetMeta(proto, bufAddr, bufSize);
+        } catch (Throwable th) {
+            proto.clear();
+            Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            throw th;
+        }
     }
 
     /**

@@ -89,7 +89,7 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                             + " AND ts < '2020-01-02T00:00:00.000000Z'",
                     "Interval forward scan",
                     false,
-                    "SelectedRecord > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                    "PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                     "id\n"
             );
         });
@@ -801,14 +801,14 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                 assertResidual(
                         "SELECT id FROM lp_interval WHERE (" + predicate + ") AND id IN(1,2,4)",
                         "filter: id in [1,2,4]",
-                        "SelectedRecord > Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                        "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                         "id\n2\n4\n"
                 );
                 assertInterval(
                         "SELECT id FROM lp_interval WHERE ts=null OR ts=" + second,
                         "Interval forward scan",
                         false,
-                        "SelectedRecord > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                        "PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                         "id\n4\n"
                 );
                 execute("DROP TABLE lp_interval");
@@ -1073,14 +1073,14 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                         "SELECT id FROM lp_interval WHERE ts!=CAST(null AS " + type + ')',
                         "Interval forward scan",
                         false,
-                        "SelectedRecord > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                        "PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                         "id\n1\n2\n3\n4\n5\n"
                 );
                 assertInterval(
                         "SELECT id FROM lp_interval WHERE ts!=" + point + " AND id<5",
                         "Interval forward scan",
                         true,
-                        "SelectedRecord > Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                        "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                         "id\n1\n2\n4\n"
                 );
                 execute("DROP TABLE lp_interval");

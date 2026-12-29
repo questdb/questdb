@@ -1492,20 +1492,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         return intervals != null;
     }
 
-    int countNonEmptyPartitionsUpTo(int limit) {
-        if (reader == null) {
-            return 0;
-        }
-        int count = 0;
-        for (int p = 0, n = ioReader.getPartitionCount(); p < n; p++) {
-            if (reader.getPartitionRowCountFromMetadata(p) > 0) {
-                count++;
-                if (count >= limit) {
-                    return count;
-                }
-            }
-        }
-        return count;
+    @Nullable LongList getIntervals() {
+        return intervals;
     }
 
     @Override

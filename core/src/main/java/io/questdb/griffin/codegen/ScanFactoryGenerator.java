@@ -409,10 +409,10 @@ public final class ScanFactoryGenerator {
         final RecordCursorFactory factory;
         try {
             IntervalExtractor scanIntervals = null;
-            if (predicate != null && scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId()) >= 0
+            if (predicate != null && scan.getNativeTimestampColumnId() >= 0
                     && isIntervalExtractionRequired(scan)) {
-                frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), scan.hasParquetPartitions(),
-                        intervalBounds, expressionRewriter, scan.getDepth(), executionContext);
+                frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(), scan.getOutput(),
+                        scan.hasParquetPartitions(), intervalBounds, expressionRewriter, scan.getDepth(), executionContext);
                 scanIntervals = frame.intervals;
             }
             factory = builder.build(scanIntervals);

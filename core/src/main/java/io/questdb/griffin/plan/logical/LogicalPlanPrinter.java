@@ -959,6 +959,7 @@ public final class LogicalPlanPrinter {
                     }
                     // a step reads columns that no output has after it
                     register(input.getInput().getOutput(), input.getBindingAlias());
+                    registerPrunedNativeTimestamp(input.getInput(), input.getBindingAlias());
                 }
                 if (input.getUnnest() != null) {
                     register(input.getUnnest().getOutput());
@@ -985,11 +986,26 @@ public final class LogicalPlanPrinter {
                 registerNames(steps.getQuick(i).getSlave());
             }
         }
+        if (plan instanceof ScanPlan scan && scan.getNativeTimestampColumnId() >= 0 && scan.getNativeTimestampColumnName() != null
+                && columnNames.get(scan.getNativeTimestampColumnId()) == null) {
+            columnNames.put(scan.getNativeTimestampColumnId(), scan.getNativeTimestampColumnName());
+        }
         final OutputSchema output = plan.getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             if (columnNames.get(output.getColumnId(i)) == null) {
                 columnNames.put(output.getColumnId(i), output.getColumnName(i));
             }
+        }
+    }
+
+    private void registerPrunedNativeTimestamp(LogicalPlan plan, @Nullable CharSequence qualifier) {
+        LogicalPlan current = plan;
+        while (current instanceof ForwardingPlan forwarding) {
+            current = forwarding.getChild();
+        }
+        if (current instanceof ScanPlan scan && scan.getNativeTimestampColumnId() >= 0 && scan.getNativeTimestampColumnName() != null) {
+            columnNames.put(scan.getNativeTimestampColumnId(), scan.getNativeTimestampColumnName());
+            columnQualifiers.put(scan.getNativeTimestampColumnId(), qualifier);
         }
     }
 

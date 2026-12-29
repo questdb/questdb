@@ -733,8 +733,8 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                 if (isBatchEngine && reenterPartitionFrameState == 0) {
                     final long rgLocalLo = partitionLo - rowGroupStartRow;
                     final long rgLocalHi = Math.min(partitionHi, rowGroupEndRow) - rowGroupStartRow;
-                    if (filterState.prepareMmapBatchSlices(reenterParquetDecoder, metadata, reader, i, rgLocalLo, rgLocalHi,
-                            reenterPageFrameRowLimit, parquetPageIndexMinSliceRows, sharedQueryWorkerCount, hasIntervalFilter(), false, false)) {
+                    if (filterState.prepareMmapBatchSlices(reenterParquetDecoder, metadata, reader, reenterPartitionIndex, i, rgLocalLo, rgLocalHi,
+                            reenterPageFrameRowLimit, parquetPageIndexMinSliceRows, sharedQueryWorkerCount, getIntervals(), hasIntervalFilter(), false, false)) {
                         pendingSliceRg = i;
                         pendingSliceRgStart = rowGroupStartRow;
                         pendingSliceRgEnd = rowGroupEndRow;

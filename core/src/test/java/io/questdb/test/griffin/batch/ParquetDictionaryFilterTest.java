@@ -247,12 +247,14 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x LONG, v INT, s SYMBOL, c VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t SELECT x, (x % 10)::INT, 's' || (x % 3), 'c' || (x % 4), timestamp_sequence('1970-01-01', 1_000_000) FROM long_sequence(100)");
-            // those that read one column, whose dictionary holds its values
+            // Fixed-width conjuncts split into Stage 1 ahead of variable-size VARCHAR c LIKE '%1' so Stage 1
+            // filters on fixed columns before decoding VARCHAR; standalone VARCHAR LIKE still dictionary-filters.
             final String sql = "SELECT x, v, s, c FROM %s WHERE v = 3 AND x + v > 4 AND c LIKE '%%1' AND s = 's1' AND (x < 50 OR x > 60)";
-            final String shown = "dictionary filter: v = 3 AND c LIKE '%1' AND (x < 50 OR x > 60)";
+            final String shown = "dictionary filter: v = 3 AND (x < 50 OR x > 60)";
             assertNoDictionaryFilter(String.format(sql, "t"));
             convert("t");
             assertDictionaryFilter(String.format(sql, "t"), shown);
+            assertDictionaryFilter("SELECT x, c FROM t WHERE c LIKE '%1'", "dictionary filter: c LIKE '%1'");
             assertDictionaryFilter("SELECT count() FROM t WHERE v = 3", "dictionary filter: v = 3");
             assertDictionaryFilter("SELECT count() FROM t JOIN (SELECT 3 w) u ON t.v = u.w WHERE t.x < 50", "dictionary filter: t.x < 50");
             assertNoDictionaryFilter("SELECT count() FROM t WHERE s = 's1'");

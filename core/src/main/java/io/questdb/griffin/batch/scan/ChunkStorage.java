@@ -64,6 +64,8 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
     private final IntHashSet requestedColumns = new IntHashSet();
     private final ChunkScanHost scan;
     private @Nullable ParquetDecoder activeDecoder;
+    // file column added solely for boundary-RG timestamp search (absent from resolver projection)
+    private int extraOnlyFileColumn = -1;
     private @Nullable ParquetFileDecoder fileDecoder;
     private boolean hasPrefetch;
     private int heldScanGeneration;
@@ -192,10 +194,13 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
         partitionDecoder.ofExtents(metadata, metadata.getParquetFileSize(), window.getExtentsAddress(), partition.getPartitionIndex(),
                 MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
         fileColumns.clear();
-        if (extraFileColumn >= 0) {
-            fileColumns.add(extraFileColumn);
-        }
         resolver.listFileColumns(partitionDecoder, columns, fileColumns);
+        if (extraFileColumn >= 0 && !fileColumns.contains(extraFileColumn)) {
+            extraOnlyFileColumn = extraFileColumn;
+            fileColumns.add(extraFileColumn);
+        } else {
+            extraOnlyFileColumn = -1;
+        }
         window.open(partition, rowGroup, fileColumns);
     }
 
@@ -217,10 +222,13 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
         window.of(scan.getGapBytes(), scan.getQueue(), tracker, listener);
         fileDecoder.ofExtents(sourceDecoder, window.getExtentsAddress(), file.getOpenId());
         fileColumns.clear();
-        if (extraFileColumn >= 0) {
-            fileColumns.add(extraFileColumn);
-        }
         resolver.listFileColumns(fileDecoder, columns, fileColumns);
+        if (extraFileColumn >= 0 && !fileColumns.contains(extraFileColumn)) {
+            extraOnlyFileColumn = extraFileColumn;
+            fileColumns.add(extraFileColumn);
+        } else {
+            extraOnlyFileColumn = -1;
+        }
         window.open(file, rowGroup, fileColumns);
     }
 
@@ -230,6 +238,7 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
             heldScanBytes.set(0L);
         }
         rowGroupRows = rowCount;
+        extraOnlyFileColumn = -1;
         hasPrefetch = false;
         requestedColumns.clear();
         colRangeMin.setPos(columnCount);
@@ -258,6 +267,9 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
         final int rangeLen = colRangeMin.size();
         for (int i = 0, n = fileColumns.size(); i < n; i++) {
             final int col = fileColumns.get(i);
+            if (col == extraOnlyFileColumn) {
+                continue;
+            }
             if (col >= 0 && col < rangeLen
                     && colRangeMin.getQuick(col) == 0
                     && colRangeMax.getQuick(col) >= rowGroupRows) {
@@ -270,14 +282,27 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
         if (!window.listFullyReadColumns(fullRangeColumns, target)) {
             return false;
         }
-        return target.size() == fileColumns.size();
+        final int expectedCount = extraOnlyFileColumn >= 0 ? fileColumns.size() - 1 : fileColumns.size();
+        return target.size() == expectedCount;
     }
 
     /**
      * Starts async reads of the full chunks of {@code columns}, or every file column in this storage when null.
      */
     void readAhead(@Nullable IntHashSet columns) {
-        final IntHashSet cols = columns != null ? columns : fileColumns;
+        final IntHashSet cols;
+        if (columns == null) {
+            cols = fileColumns;
+        } else {
+            fullRangeColumns.clear();
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                final int col = columns.get(i);
+                if (fileColumns.contains(col)) {
+                    fullRangeColumns.add(col);
+                }
+            }
+            cols = fullRangeColumns;
+        }
         if (cols.size() > 0) {
             hasPrefetch = true;
             window.readColumns(cols);

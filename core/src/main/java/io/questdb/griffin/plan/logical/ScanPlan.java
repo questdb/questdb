@@ -107,6 +107,7 @@ public final class ScanPlan extends LeafPlan {
     private long metadataVersion = -1;
     private long minRowCount;
     private int nativeTimestampColumnId = -1;
+    private CharSequence nativeTimestampColumnName;
     private int nativeTimestampSourceIndex = -1;
     private int nativeTimestampType = ColumnType.UNDEFINED;
     private long nativeTimestampUpperBound = Long.MAX_VALUE;
@@ -124,6 +125,7 @@ public final class ScanPlan extends LeafPlan {
     void ownNames() {
         super.ownNames();
         bindingAlias = Chars.toString(bindingAlias);
+        nativeTimestampColumnName = Chars.toString(nativeTimestampColumnName);
         qbName = Chars.toString(qbName);
         OutputSchema.ownNames(referencedColumnNames);
         orderAuthorizedColumns();
@@ -160,6 +162,7 @@ public final class ScanPlan extends LeafPlan {
         qbName = null;
         metadataVersion = -1;
         nativeTimestampColumnId = -1;
+        nativeTimestampColumnName = null;
         nativeTimestampSourceIndex = -1;
         nativeTimestampType = ColumnType.UNDEFINED;
         nativeTimestampUpperBound = Long.MAX_VALUE;
@@ -479,6 +482,17 @@ public final class ScanPlan extends LeafPlan {
 
     public int getNativeTimestampColumnId() {
         return nativeTimestampColumnId;
+    }
+
+    /**
+     * The column name of the native timestamp when pruned from the scan output after interval absorption, or null.
+     */
+    public @Nullable CharSequence getNativeTimestampColumnName() {
+        return nativeTimestampColumnName;
+    }
+
+    public void setNativeTimestampColumnName(@Nullable CharSequence nativeTimestampColumnName) {
+        this.nativeTimestampColumnName = nativeTimestampColumnName;
     }
 
     /**

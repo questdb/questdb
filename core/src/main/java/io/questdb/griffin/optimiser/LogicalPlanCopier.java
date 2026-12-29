@@ -436,6 +436,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         }
         clone.setRandomAccess(scan.isRandomAccess());
         clone.setNativeTimestamp(scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(), scan.getNativeTimestampSourceIndex());
+        clone.setNativeTimestampColumnName(scan.getNativeTimestampColumnName());
         clone.setNativeTimestampUpperBound(scan.getNativeTimestampUpperBound());
         clone.getStorageOrder().copyFrom(scan.getStorageOrder());
         clone.setViewRead(scan.getViewRead());

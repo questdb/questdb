@@ -130,7 +130,13 @@ public final class IntervalExtractor implements Mutable {
     public BoundExpression extract(BoundExpression predicate, int timestampColumnId, OutputSchema input, boolean hasParquetPartitions,
                                    IntervalBoundSource bounds, BoundExpressionRewriter rewriter, int depth,
                                    SqlExecutionContext executionContext) throws SqlException {
-        final int timestampType = input.getColumnType(input.getColumnIndexById(timestampColumnId));
+        return extract(predicate, timestampColumnId, input.getColumnType(input.getColumnIndexById(timestampColumnId)),
+                input, hasParquetPartitions, bounds, rewriter, depth, executionContext);
+    }
+
+    public BoundExpression extract(BoundExpression predicate, int timestampColumnId, int timestampType, OutputSchema input,
+                                   boolean hasParquetPartitions, IntervalBoundSource bounds, BoundExpressionRewriter rewriter,
+                                   int depth, SqlExecutionContext executionContext) throws SqlException {
         final BoundExpression residual = extract(predicate, timestampColumnId, timestampType, hasParquetPartitions,
                 depth < MAX_SPECULATIVE_SCALAR_BOUND_DEPTH, bounds, input, rewriter, executionContext);
         if (ParanoiaState.PLAN_PARANOIA_MODE) {
@@ -931,7 +937,7 @@ public final class IntervalExtractor implements Mutable {
         if (searched == null || searched.size() != 2 || searched.getQuick(0) == Numbers.LONG_NULL) {
             return predicate;
         }
-        final Function head = bounds.instantiate(predicate.argumentAt(0), input, executionContext);
+        final Function head = bounds.instantiate(predicate.argumentAt(0), monotonicInput(input, timestampColumnId), executionContext);
         Throwable failure = null;
         try {
             if (bounds.monotonicColumnId(predicate.argumentAt(0), head) != timestampColumnId) {
@@ -984,7 +990,7 @@ public final class IntervalExtractor implements Mutable {
                 || hi != null && (ColumnType.isTimestamp(hi.getDataType()) || hi instanceof CursorExpression))) {
             return predicate;
         }
-        Function head = bounds.instantiate(operand, input, executionContext);
+        Function head = bounds.instantiate(operand, monotonicInput(input, timestampColumnId), executionContext);
         Function loFunction = null;
         Function hiFunction = null;
         Throwable failure = null;
@@ -1341,6 +1347,22 @@ public final class IntervalExtractor implements Mutable {
     private BoundExpression keepNarrowing(BoundExpression predicate) {
         isNarrowing = true;
         return predicate;
+    }
+
+    /**
+     * Returns an input schema that includes {@code timestampColumnId} so monotonic operands can instantiate
+     * even after {@link io.questdb.griffin.optimiser.AccessPathPlanning} pruned the unused designated timestamp
+     * from the scan's output. Allocates a fresh schema on that cold path so {@link IntervalModelTemplate} can
+     * safely retain it across cached executions.
+     */
+    private @Nullable OutputSchema monotonicInput(@Nullable OutputSchema input, int timestampColumnId) {
+        if (input == null || input.getColumnIndexById(timestampColumnId) >= 0) {
+            return input;
+        }
+        final OutputSchema augmented = new OutputSchema();
+        augmented.addColumnsFrom(input);
+        augmented.add(timestampColumnId, "ts", timestampType, false);
+        return augmented;
     }
 
     /**

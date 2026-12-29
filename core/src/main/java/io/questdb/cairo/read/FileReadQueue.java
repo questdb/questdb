@@ -161,7 +161,7 @@ public final class FileReadQueue implements QuietCloseable {
         return pool.getTaskReleaseObserver();
     }
 
-    boolean hasReleaseObservers() {
+    public boolean hasReleaseObservers() {
         return pool.hasReleaseObservers();
     }
 

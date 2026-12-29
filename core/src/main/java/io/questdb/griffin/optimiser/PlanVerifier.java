@@ -245,6 +245,8 @@ public final class PlanVerifier {
     private final ObjList<LogicalPlan> visited;
     private int aliasCount;
     private OutputSchema aliasScope;
+    private int allowedNativeTimestampColumnId = -1;
+    private int allowedNativeTimestampType = ColumnType.UNDEFINED;
     private BoundExpression expectedConjunct;
     private final ExpressionVisitor conjunctMatch = conjunct -> conjunct == expectedConjunct ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private BoundExpression expressionRoot;
@@ -495,7 +497,11 @@ public final class PlanVerifier {
                 readColumn(output, indexColumnId);
             }
             predicate(output, scan.getResidual());
-            predicate(output, scan.getIntervalPredicate());
+            if (scan.getIntervalScan() != ScanPlan.IntervalScan.NONE && scan.getNativeTimestampColumnId() >= 0) {
+                predicateAllowingNativeTimestamp(output, scan.getIntervalPredicate(), scan.getNativeTimestampColumnId(), scan.getNativeTimestampType());
+            } else {
+                predicate(output, scan.getIntervalPredicate());
+            }
             predicate(output, scan.getFrameResidual());
             for (int i = 0, n = scan.getIndexKeys().size(); i < n; i++) {
                 expression(output, scan.getIndexKeys().getQuick(i));
@@ -541,6 +547,8 @@ public final class PlanVerifier {
         final int type;
         if (index >= 0) {
             type = expressionScope.getColumnType(index);
+        } else if (columnId == allowedNativeTimestampColumnId) {
+            type = allowedNativeTimestampType;
         } else {
             index = aliasScope == null ? -1 : aliasScope.getColumnIndexById(columnId);
             if (index < 0 || index >= aliasCount) {
@@ -550,6 +558,19 @@ public final class PlanVerifier {
         }
         if (!isCast && type != dataType) {
             fail(COLUMN_TYPE, columnId);
+        }
+    }
+
+    private void predicateAllowingNativeTimestamp(OutputSchema scope, @Nullable BoundExpression predicate, int nativeTsId, int nativeTsType) {
+        final int prevId = allowedNativeTimestampColumnId;
+        final int prevType = allowedNativeTimestampType;
+        allowedNativeTimestampColumnId = nativeTsId;
+        allowedNativeTimestampType = nativeTsType;
+        try {
+            predicate(scope, predicate);
+        } finally {
+            allowedNativeTimestampColumnId = prevId;
+            allowedNativeTimestampType = prevType;
         }
     }
 
@@ -1248,7 +1269,13 @@ public final class PlanVerifier {
                 if (filter.getPredicate() == null) {
                     fail(EXPRESSION_NULL);
                 }
-                predicate(filter.getChild().getOutput(), filter.getPredicate());
+                if (stage.isRewritten() && PlanToFactoryRules.isFusedFilter(filter) && filter.getChild() instanceof ScanPlan scan
+                        && scan.getNativeTimestampColumnId() >= 0 && scan.getNativeTimestampColumnName() != null) {
+                    predicateAllowingNativeTimestamp(filter.getChild().getOutput(), filter.getPredicate(),
+                            scan.getNativeTimestampColumnId(), scan.getNativeTimestampType());
+                } else {
+                    predicate(filter.getChild().getOutput(), filter.getPredicate());
+                }
                 if (filter.getLimitCount() != null) {
                     site = "filter LIMIT";
                     noColumnReads(filter.getLimitCount());

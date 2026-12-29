@@ -273,7 +273,8 @@ public final class BatchPlanGenerator {
         Throwable failure = null;
         try {
             if (predicate != null) {
-                intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), scan.hasParquetPartitions(), intervalBounds, expressionRewriter, scan.getDepth(), context);
+                intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(), scan.getOutput(),
+                        scan.hasParquetPartitions(), intervalBounds, expressionRewriter, scan.getDepth(), context);
             }
             if (context.isOverriddenIntrinsics(scan.getTableToken())) {
                 intervals.override(scan.getTableToken(), context);

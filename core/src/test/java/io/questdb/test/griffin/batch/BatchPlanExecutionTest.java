@@ -2945,13 +2945,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     "SELECT id, k FROM ti WHERE k IN (SELECT k FROM ti WHERE id = 3) AND id < 60",
                     // small indexed table: index read whose keys a sub-query reads (2 generations, 11 descriptors)
                     "SELECT id, k FROM tsm WHERE k IN (SELECT k FROM tsm WHERE id = 3) AND id < 60",
-                    // the pipeline, the segment, its input, the scan, the projection; the sub-query's pipeline, segment,
-                    // input, scan, filter and projection
+                    // the pipeline, the segment, its input, and the scan (dead ts pruned, so no outer projection);
+                    // the sub-query's pipeline, segment, input, scan, filter and projection
                     "SELECT id, v FROM t WHERE ts < (SELECT ts FROM t WHERE id = 12)",
                     // the pipeline and the source
                     "SELECT * FROM generate_series(1, 9, 2)"
             };
-            final String[] compiled = {instantiations(1, 14), instantiations(2, 11), instantiations(2, 11), instantiations(1, 2)};
+            final String[] compiled = {instantiations(1, 14), instantiations(2, 11), instantiations(2, 10), instantiations(1, 2)};
             try (SqlExecutionContextImpl left = newPlanSplitContext(); InstantiationCounts counts = new InstantiationCounts(engine)) {
                 for (int i = 0; i < queries.length; i++) {
                     final StringSink expected = new StringSink();

@@ -516,6 +516,10 @@ public final class IoPartition implements ChunkSource {
         getParquetFile().open(path, parquetFileSize, isDirect, parquetMetadataSlot, fdCache, dirName, statBuf);
     }
 
+    boolean tryOpenParquetFileFromCache(Path path, IoFdCache fdCache, long statBuf) {
+        return getParquetFile().tryOpenFromCache(path, parquetFileSize, isDirect, parquetMetadataSlot, fdCache, statBuf);
+    }
+
     @Override
     public synchronized void releaseForReads() {
         assert readReferences > 0;

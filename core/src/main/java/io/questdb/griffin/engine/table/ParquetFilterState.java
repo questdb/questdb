@@ -26,8 +26,10 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ParquetMetaFileReader;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -66,6 +68,10 @@ public final class ParquetFilterState implements QuietCloseable {
     private int lastDynamicCountedRowGroup = -1;
     private int lastSkippedPartition = -1;
     private int lastSkippedRowGroup = -1;
+    private boolean isSlicingAllowedCached;
+    private boolean hasSlicingIntervalFilter;
+    private int slicingPartitionIndex = -1;
+    private int slicingWorkerCount = -1;
     private int pendingSliceCursor;
     private @Nullable DirectLongList pendingSlices;
     private @Nullable DirectIntList projectedParquetCols;
@@ -354,6 +360,40 @@ public final class ParquetFilterState implements QuietCloseable {
             boolean isBackward,
             boolean isRowIdOrderSensitive
     ) {
+        return prepareMmapBatchSlices(
+                decoder,
+                metadata,
+                reader,
+                0,
+                rg,
+                rgLocalLo,
+                rgLocalHi,
+                rowLimit,
+                minSlice,
+                workerCount,
+                null,
+                hasIntervalFilter,
+                isBackward,
+                isRowIdOrderSensitive
+        );
+    }
+
+    public boolean prepareMmapBatchSlices(
+            ParquetPartitionDecoder decoder,
+            ParquetMetaFileReader metadata,
+            TableReader reader,
+            int partitionIndex,
+            int rg,
+            long rgLocalLo,
+            long rgLocalHi,
+            long rowLimit,
+            int minSlice,
+            int workerCount,
+            @Nullable LongList intervals,
+            boolean hasIntervalFilter,
+            boolean isBackward,
+            boolean isRowIdOrderSensitive
+    ) {
         clearPendingSlices();
         if (rgLocalLo >= rgLocalHi) {
             return false;
@@ -364,14 +404,34 @@ public final class ParquetFilterState implements QuietCloseable {
         final int pruneCount = isPruneAllowed
                 ? pruneRowGroupPages(decoder, null, rg, null, 0, tmpPruneRanges, false)
                 : -1;
-        final boolean isSlicingAllowed = !(isBackward && isRowIdOrderSensitive)
-                && shouldSliceRowGroup(metadata, reader, hasIntervalFilter, workerCount);
+        final boolean isSlicingAllowed;
+        if (isBackward && isRowIdOrderSensitive) {
+            isSlicingAllowed = false;
+        } else {
+            if (slicingPartitionIndex != partitionIndex
+                    || slicingWorkerCount != workerCount
+                    || hasSlicingIntervalFilter != hasIntervalFilter) {
+                isSlicingAllowedCached = shouldSliceRowGroup(
+                        metadata,
+                        reader,
+                        partitionIndex,
+                        intervals,
+                        hasIntervalFilter,
+                        workerCount
+                );
+                slicingPartitionIndex = partitionIndex;
+                slicingWorkerCount = workerCount;
+                hasSlicingIntervalFilter = hasIntervalFilter;
+            }
+            isSlicingAllowed = isSlicingAllowedCached;
+        }
         return appendPrunedSlices(decoder, null, rg, pruneCount, rgLocalLo, rgLocalHi, rowLimit, minSlice,
                 workerCount * 2L, isSlicingAllowed, isBackward, isRowIdOrderSensitive);
     }
 
     public void prepareMmapSlicing(ParquetPartitionDecoder decoder, TableReaderMetadata tableMeta, IntList columnIndexes) {
         ensureSliceBuffers();
+        slicingPartitionIndex = -1;
         ParquetMetaFileReader.collectProjectedColumns(decoder.metadata(), tableMeta, columnIndexes, projectedParquetCols);
     }
 
@@ -441,6 +501,8 @@ public final class ParquetFilterState implements QuietCloseable {
         lastSkippedRowGroup = -1;
         lastDynamicCountedPartition = -1;
         lastDynamicCountedRowGroup = -1;
+        slicingPartitionIndex = -1;
+        slicingWorkerCount = -1;
         if (isResetSkippedCount) {
             skippedRowGroups = 0;
         }
@@ -526,23 +588,163 @@ public final class ParquetFilterState implements QuietCloseable {
         }
     }
 
-    private static boolean shouldSliceRowGroup(ParquetMetaFileReader metadata, TableReader reader, boolean hasIntervalFilter, int workerCount) {
+    /**
+     * Decides whether intra-row-group page slicing should split row groups for parallel workers.
+     * Sums exact row groups in {@code currentPartitionIndex} and zero-I/O metadata estimates across
+     * other active (or interval-covered) partitions up to {@code workerCount * 2}, disabling slicing
+     * once enough whole row groups exist to saturate the worker pool.
+     */
+    public static boolean shouldSliceRowGroup(
+            ParquetMetaFileReader metadata,
+            @Nullable TableReader reader,
+            int currentPartitionIndex,
+            @Nullable LongList intervals,
+            boolean hasIntervalFilter,
+            int workerCount
+    ) {
         if (workerCount <= 1) {
             return false;
         }
         final int threshold = workerCount * 2;
-        if (metadata.getRowGroupCount() >= threshold) {
-            return false;
-        }
+        final int currentRgCount = metadata.getRowGroupCount();
+        int totalRgs;
         if (!hasIntervalFilter) {
-            int nonEmpty = 0;
-            for (int p = 0, n = reader.getPartitionCount(); p < n; p++) {
-                if (reader.getPartitionRowCountFromMetadata(p) > 0 && ++nonEmpty >= threshold) {
+            if (currentRgCount >= threshold) {
+                return false;
+            }
+            totalRgs = currentRgCount;
+        } else {
+            if (intervals == null) {
+                return currentRgCount < threshold;
+            }
+            if (intervals.size() == 0) {
+                return false;
+            }
+            totalRgs = countOverlappingRowGroups(metadata, intervals, threshold);
+            if (totalRgs >= threshold) {
+                return false;
+            }
+        }
+        if (reader == null || !PartitionBy.isPartitioned(reader.getPartitionedBy())) {
+            return totalRgs < threshold;
+        }
+        final int partitionCount = reader.getPartitionCount();
+        if (partitionCount <= 1) {
+            return totalRgs < threshold;
+        }
+        final long configuredRgSize = Math.max(1L, reader.getConfiguration().getPartitionEncoderParquetRowGroupSize());
+        long maxCurrentRg = 0;
+        for (int rg = 0; rg < currentRgCount; rg++) {
+            final long sz = metadata.getRowGroupSize(rg);
+            if (sz > maxCurrentRg) {
+                maxCurrentRg = sz;
+            }
+        }
+        // When the current partition already split into multiple row groups, its largest row group reflects
+        // the table's actual row-group size better than the current global encoder default.
+        final long estimatedRgSize = currentRgCount >= 2 && maxCurrentRg > 0
+                ? maxCurrentRg
+                : Math.max(configuredRgSize, maxCurrentRg);
+        if (!hasIntervalFilter) {
+            for (int p = 0; p < partitionCount; p++) {
+                if (p == currentPartitionIndex) {
+                    continue;
+                }
+                totalRgs += estimatePartitionRowGroups(reader, p, estimatedRgSize, threshold - totalRgs);
+                if (totalRgs >= threshold) {
                     return false;
+                }
+            }
+            return true;
+        }
+        int lastCountedPartition = -1;
+        final TxReader txFile = reader.getTxFile();
+        for (int i = 0, n = intervals.size(); i < n; i += 2) {
+            final long intervalLo = intervals.getQuick(i);
+            final long intervalHi = intervals.getQuick(i + 1);
+            if (intervalLo > intervalHi) {
+                continue;
+            }
+            int p = reader.getPartitionIndexByTimestamp(intervalLo);
+            if (p < 0) {
+                p = 0;
+            }
+            if (p <= lastCountedPartition) {
+                p = lastCountedPartition + 1;
+            }
+            for (; p < partitionCount; p++) {
+                final long partMin = reader.getPartitionMinTimestampFromMetadata(p);
+                if (partMin > intervalHi) {
+                    break;
+                }
+                if (p == currentPartitionIndex) {
+                    lastCountedPartition = p;
+                    continue;
+                }
+                // Count only interior partitions wholly contained in [intervalLo, intervalHi]
+                // so narrow cross-boundary intervals conservatively retain intra-RG slicing.
+                final long nextLogicalTs = txFile.getNextLogicalPartitionTimestamp(partMin);
+                final long partMaxExclusive = p + 1 < partitionCount
+                        ? Math.min(reader.getPartitionMinTimestampFromMetadata(p + 1), nextLogicalTs)
+                        : nextLogicalTs;
+                if (partMin >= intervalLo && partMaxExclusive - 1 <= intervalHi) {
+                    lastCountedPartition = p;
+                    totalRgs += estimatePartitionRowGroups(reader, p, estimatedRgSize, threshold - totalRgs);
+                    if (totalRgs >= threshold) {
+                        return false;
+                    }
                 }
             }
         }
         return true;
+    }
+
+    private static int countOverlappingRowGroups(ParquetMetaFileReader metadata, LongList intervals, int limit) {
+        final int rgCount = metadata.getRowGroupCount();
+        final int tsCol = metadata.getDesignatedTimestampColumnIndex();
+        int count = 0;
+        for (int rg = 0; rg < rgCount; rg++) {
+            if (tsCol < 0
+                    || !metadata.hasInlinedMinStat(rg, tsCol)
+                    || !metadata.hasInlinedMaxStat(rg, tsCol)
+                    || overlapsIntervals(intervals, metadata.getRowGroupMinTimestamp(rg, tsCol), metadata.getRowGroupMaxTimestamp(rg, tsCol))) {
+                if (++count >= limit) {
+                    return count;
+                }
+            }
+        }
+        return count;
+    }
+
+    private static int estimatePartitionRowGroups(TableReader reader, int partitionIndex, long estimatedRgSize, int limit) {
+        final TxReader txFile = reader.getTxFile();
+        if (txFile.getPartitionHasDelta(partitionIndex)) {
+            return 1;
+        }
+        final long partRows = txFile.getPartitionSize(partitionIndex);
+        if (partRows <= 0) {
+            return 0;
+        }
+        if (!txFile.isPartitionParquet(partitionIndex)) {
+            return 1;
+        }
+        final long rgs = (partRows - 1) / estimatedRgSize + 1;
+        return rgs >= limit ? limit : (int) rgs;
+    }
+
+    private static boolean overlapsIntervals(LongList intervals, long minTs, long maxTs) {
+        final int pairCount = intervals.size() >>> 1;
+        int lo = 0;
+        int hi = pairCount;
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (intervals.getQuick(mid * 2 + 1) < minTs) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo < pairCount && intervals.getQuick(lo * 2) <= maxTs;
     }
 
     private void appendBoundedSlice(long lo, long hi, long rowLimit, boolean isBackward) {

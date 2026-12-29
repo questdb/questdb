@@ -25,6 +25,7 @@
 package io.questdb.cairo.read;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -63,6 +64,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class IoFdCache implements QuietCloseable {
     public static final int DEFAULT_MAX_ENTRIES = 512;
+    public static final long DEFAULT_MAX_PARQUET_META_BYTES = 64L << 20;
     private static final Log LOG = LogFactory.getLog(IoFdCache.class);
     private final Utf8SequenceObjHashMap<Entry> bufferedEntries = new Utf8SequenceObjHashMap<>();
     private final MicrosecondClock clock;
@@ -70,12 +72,20 @@ public final class IoFdCache implements QuietCloseable {
     private final AtomicLong hits = new AtomicLong();
     private final long inactiveTtlUs;
     private final int maxEntries;
+    private final long maxParquetMetaBytes;
     private final AtomicLong misses = new AtomicLong();
+    private final Utf8SequenceObjHashMap<ParquetMetaEntry> parquetMetaEntries = new Utf8SequenceObjHashMap<>();
+    private final AtomicLong parquetMetaHits = new AtomicLong();
+    private final AtomicLong parquetMetaMisses = new AtomicLong();
     private final Object statLock = new Object();
     private volatile int entryCount;
     private @Nullable Entry head;
     private volatile boolean isClosed;
     private boolean isStatClosed;
+    private @Nullable ParquetMetaEntry metaHead;
+    private @Nullable ParquetMetaEntry metaTail;
+    private volatile long parquetMetaBytes;
+    private volatile int parquetMetaCount;
     private long statBuf;
     private @Nullable Entry tail;
 
@@ -88,9 +98,18 @@ public final class IoFdCache implements QuietCloseable {
     }
 
     public IoFdCache(int maxEntries, MicrosecondClock clock, long inactiveTtlMillis) {
+        this(maxEntries, DEFAULT_MAX_PARQUET_META_BYTES, clock, inactiveTtlMillis);
+    }
+
+    public IoFdCache(int maxEntries, long maxParquetMetaBytes, MicrosecondClock clock, long inactiveTtlMillis) {
         this.maxEntries = Math.max(0, maxEntries);
+        this.maxParquetMetaBytes = Math.max(0L, maxParquetMetaBytes);
         this.clock = clock;
         this.inactiveTtlUs = inactiveTtlMillis * 1000L;
+    }
+
+    public static long statSizeFromBuf(long statBuf) {
+        return Unsafe.getLong(statBuf + 2L * Long.BYTES);
     }
 
     /**
@@ -112,10 +131,11 @@ public final class IoFdCache implements QuietCloseable {
      * references until released. Never throws on close errors so callers holding locks cannot leak.
      */
     public int evictTable(@Nullable String tableDirName) {
-        if (tableDirName == null || entryCount == 0) {
+        if (tableDirName == null || (entryCount == 0 && parquetMetaCount == 0)) {
             return 0;
         }
-        ObjList<CachedFd> evicted = null;
+        ObjList<CachedFd> evictedFds = null;
+        ObjList<CachedParquetMeta> evictedMeta = null;
         synchronized (this) {
             Entry cur = head;
             while (cur != null) {
@@ -123,28 +143,48 @@ public final class IoFdCache implements QuietCloseable {
                 if (tableDirName.equals(cur.tableDirName)) {
                     unlink(cur);
                     entriesMap(cur.isDirect).remove(cur.key);
-                    if (evicted == null) {
-                        evicted = new ObjList<>(8);
+                    if (evictedFds == null) {
+                        evictedFds = new ObjList<>(8);
                     }
-                    evicted.add(cur.cachedFd);
+                    evictedFds.add(cur.cachedFd);
                 }
                 cur = next;
             }
-            if (evicted != null) {
+            if (evictedFds != null) {
                 entryCount = bufferedEntries.size() + directEntries.size();
             }
-        }
-        if (evicted == null) {
-            return 0;
+            ParquetMetaEntry metaCur = metaHead;
+            while (metaCur != null) {
+                final ParquetMetaEntry next = metaCur.next;
+                if (tableDirName.equals(metaCur.tableDirName)) {
+                    unlinkMeta(metaCur);
+                    parquetMetaEntries.remove(metaCur.key);
+                    if (evictedMeta == null) {
+                        evictedMeta = new ObjList<>(4);
+                    }
+                    evictedMeta.add(metaCur.cachedMeta);
+                }
+                metaCur = next;
+            }
+            if (evictedMeta != null) {
+                parquetMetaCount = parquetMetaEntries.size();
+            }
         }
         Throwable failure = null;
-        for (int i = 0, n = evicted.size(); i < n; i++) {
-            failure = evicted.getQuick(i).release(failure);
+        if (evictedFds != null) {
+            for (int i = 0, n = evictedFds.size(); i < n; i++) {
+                failure = evictedFds.getQuick(i).release(failure);
+            }
+        }
+        if (evictedMeta != null) {
+            for (int i = 0, n = evictedMeta.size(); i < n; i++) {
+                evictedMeta.getQuick(i).release();
+            }
         }
         if (failure != null) {
             LOG.error().$("failed to close evicted cached fd [tableDir=").$(tableDirName).$(", error=").$(failure).I$();
         }
-        return evicted.size();
+        return (evictedFds != null ? evictedFds.size() : 0) + (evictedMeta != null ? evictedMeta.size() : 0);
     }
 
     public long getHits() {
@@ -157,6 +197,22 @@ public final class IoFdCache implements QuietCloseable {
 
     public long getMisses() {
         return misses.get();
+    }
+
+    public long getParquetMetaBytes() {
+        return parquetMetaBytes;
+    }
+
+    public long getParquetMetaHits() {
+        return parquetMetaHits.get();
+    }
+
+    public long getParquetMetaMisses() {
+        return parquetMetaMisses.get();
+    }
+
+    public int getParquetMetaSize() {
+        return parquetMetaCount;
     }
 
     public int getSize() {
@@ -174,7 +230,7 @@ public final class IoFdCache implements QuietCloseable {
      * Lock-free fast check indicating whether the cache is active and currently holds at least one entry.
      */
     public boolean isEnabledAndNonEmpty(FilesFacade ff) {
-        return entryCount > 0 && isEnabled(ff);
+        return (entryCount > 0 || parquetMetaCount > 0) && isEnabled(ff);
     }
 
     /**
@@ -216,7 +272,8 @@ public final class IoFdCache implements QuietCloseable {
      */
     public boolean releaseInactive() {
         final long deadline = clock.getTicks() - inactiveTtlUs;
-        ObjList<CachedFd> removed = null;
+        ObjList<CachedFd> removedFds = null;
+        ObjList<CachedParquetMeta> removedMeta = null;
         final boolean isNowEmpty;
         synchronized (this) {
             Entry cur = head;
@@ -225,17 +282,33 @@ public final class IoFdCache implements QuietCloseable {
                 if (cur.lastAccessUs < deadline) {
                     unlink(cur);
                     entriesMap(cur.isDirect).remove(cur.key);
-                    if (removed == null) {
-                        removed = new ObjList<>(8);
+                    if (removedFds == null) {
+                        removedFds = new ObjList<>(8);
                     }
-                    removed.add(cur.cachedFd);
+                    removedFds.add(cur.cachedFd);
                 }
                 cur = next;
             }
-            if (removed != null) {
+            if (removedFds != null) {
                 entryCount = bufferedEntries.size() + directEntries.size();
             }
-            isNowEmpty = entryCount == 0;
+            ParquetMetaEntry metaCur = metaHead;
+            while (metaCur != null) {
+                final ParquetMetaEntry next = metaCur.next;
+                if (metaCur.lastAccessUs < deadline) {
+                    unlinkMeta(metaCur);
+                    parquetMetaEntries.remove(metaCur.key);
+                    if (removedMeta == null) {
+                        removedMeta = new ObjList<>(4);
+                    }
+                    removedMeta.add(metaCur.cachedMeta);
+                }
+                metaCur = next;
+            }
+            if (removedMeta != null) {
+                parquetMetaCount = parquetMetaEntries.size();
+            }
+            isNowEmpty = entryCount == 0 && parquetMetaCount == 0;
         }
         if (isNowEmpty) {
             synchronized (statLock) {
@@ -244,15 +317,230 @@ public final class IoFdCache implements QuietCloseable {
                 }
             }
         }
-        if (removed == null) {
+        if (removedFds == null && removedMeta == null) {
             return false;
         }
         Throwable failure = null;
-        for (int i = 0, n = removed.size(); i < n; i++) {
-            failure = removed.getQuick(i).release(failure);
+        if (removedFds != null) {
+            for (int i = 0, n = removedFds.size(); i < n; i++) {
+                failure = removedFds.getQuick(i).release(failure);
+            }
+        }
+        if (removedMeta != null) {
+            for (int i = 0, n = removedMeta.size(); i < n; i++) {
+                removedMeta.getQuick(i).release();
+            }
         }
         CairoException.rethrowCleanupFailure(failure);
         return true;
+    }
+
+    /**
+     * Attempts a validated cache hit for the resolved {@code _pm} metadata (and attached
+     * {@code FilePageIndex}) at {@code metaPath} matching {@code committedSize} and the paired
+     * {@code data.parquet} {@code (dataDev, dataIno)}. Validates {@code _pm}'s full stat identity
+     * {@code (dev, ino, size, mtimeSec, mtimeNsec)} outside the cache lock.
+     */
+    public @Nullable CachedParquetMeta tryAcquireParquetMeta(
+            FilesFacade ff,
+            LPSZ metaPath,
+            long committedSize,
+            long dataDev,
+            long dataIno,
+            long callerStatBuf
+    ) {
+        if (parquetMetaCount == 0 || !isEnabled(ff)) {
+            return null;
+        }
+        final ParquetMetaEntry candidate;
+        final long expectedDev;
+        final long expectedIno;
+        final long expectedSize;
+        final long expectedMtimeSec;
+        final long expectedMtimeNsec;
+        synchronized (this) {
+            if (isClosed) {
+                return null;
+            }
+            candidate = parquetMetaEntries.get(metaPath);
+            if (candidate == null
+                    || candidate.committedSize != committedSize
+                    || candidate.dataDev != dataDev
+                    || candidate.dataIno != dataIno) {
+                return null;
+            }
+            candidate.cachedMeta.retain();
+            candidate.lastAccessUs = clock.getTicks();
+            moveMetaToHead(candidate);
+            expectedDev = candidate.metaDev;
+            expectedIno = candidate.metaIno;
+            expectedSize = candidate.metaFileSize;
+            expectedMtimeSec = candidate.metaMtimeSec;
+            expectedMtimeNsec = candidate.metaMtimeNsec;
+        }
+        final boolean isMatch;
+        try {
+            isMatch = statMatchesMetaIdentity(
+                    metaPath,
+                    callerStatBuf,
+                    expectedDev,
+                    expectedIno,
+                    expectedSize,
+                    expectedMtimeSec,
+                    expectedMtimeNsec
+            );
+        } catch (Throwable th) {
+            candidate.cachedMeta.release();
+            throw th;
+        }
+        if (isMatch) {
+            parquetMetaHits.incrementAndGet();
+            return candidate.cachedMeta;
+        }
+        // Stale _pm entry (unlinked, replaced, or overwritten in place): evict if still mapped.
+        CachedParquetMeta evicted = null;
+        synchronized (this) {
+            if (parquetMetaEntries.get(candidate.key) == candidate) {
+                unlinkMeta(candidate);
+                parquetMetaEntries.remove(candidate.key);
+                parquetMetaCount = parquetMetaEntries.size();
+                evicted = candidate.cachedMeta;
+            }
+        }
+        candidate.cachedMeta.release();
+        if (evicted != null) {
+            evicted.release();
+        }
+        return null;
+    }
+
+    /**
+     * Publishes a freshly read and resolved {@link CachedParquetMeta} into the bounded LRU cache.
+     * Retains one reference for the cache when inserted; the caller keeps its own reference.
+     */
+    void putParquetMeta(
+            LPSZ metaPath,
+            @Nullable String tableDirName,
+            long committedSize,
+            long dataDev,
+            long dataIno,
+            long metaDev,
+            long metaIno,
+            long metaFileSize,
+            long metaMtimeSec,
+            long metaMtimeNsec,
+            CachedParquetMeta fresh
+    ) {
+        parquetMetaMisses.incrementAndGet();
+        final long entryBytes = fresh.getMetadataSize();
+        if (isClosed || maxEntries == 0 || maxParquetMetaBytes == 0 || entryBytes > maxParquetMetaBytes) {
+            return;
+        }
+        CachedParquetMeta replaced = null;
+        ObjList<CachedParquetMeta> evicted = null;
+        final Utf8String key = Utf8String.newInstance(metaPath);
+        final long nowUs = clock.getTicks();
+        synchronized (this) {
+            if (isClosed || maxEntries == 0 || entryBytes > maxParquetMetaBytes) {
+                return;
+            }
+            final ParquetMetaEntry prior = parquetMetaEntries.get(key);
+            final ParquetMetaEntry entry = new ParquetMetaEntry(
+                    key,
+                    tableDirName,
+                    fresh,
+                    committedSize,
+                    dataDev,
+                    dataIno,
+                    metaDev,
+                    metaIno,
+                    metaFileSize,
+                    metaMtimeSec,
+                    metaMtimeNsec,
+                    entryBytes,
+                    nowUs
+            );
+            parquetMetaEntries.put(key, entry);
+            if (prior != null) {
+                unlinkMeta(prior);
+                replaced = prior.cachedMeta;
+            }
+            fresh.retain();
+            fresh.cacheEntry = entry;
+            linkMetaHead(entry);
+            while ((parquetMetaEntries.size() > maxEntries || parquetMetaBytes > maxParquetMetaBytes)
+                    && metaTail != null && metaTail != entry) {
+                final ParquetMetaEntry victim = metaTail;
+                unlinkMeta(victim);
+                parquetMetaEntries.remove(victim.key);
+                if (evicted == null) {
+                    evicted = new ObjList<>(2);
+                }
+                evicted.add(victim.cachedMeta);
+            }
+            parquetMetaCount = parquetMetaEntries.size();
+        }
+        if (replaced != null) {
+            replaced.release();
+        }
+        if (evicted != null) {
+            for (int i = 0, n = evicted.size(); i < n; i++) {
+                evicted.getQuick(i).release();
+            }
+        }
+    }
+
+    boolean tryReserveParquetTailBytes(CachedParquetMeta meta, long tailBytes) {
+        if (tailBytes <= 0 || isClosed || maxParquetMetaBytes == 0 || tailBytes > maxParquetMetaBytes) {
+            return false;
+        }
+        ObjList<CachedParquetMeta> evicted = null;
+        final boolean isReserved;
+        synchronized (this) {
+            final ParquetMetaEntry entry = meta.cacheEntry;
+            if (isClosed || entry == null || !entry.isLinked || entry.accountedBytes + tailBytes > maxParquetMetaBytes) {
+                return false;
+            }
+            while (parquetMetaBytes + tailBytes > maxParquetMetaBytes && metaTail != null && metaTail != entry) {
+                final ParquetMetaEntry victim = metaTail;
+                unlinkMeta(victim);
+                parquetMetaEntries.remove(victim.key);
+                if (evicted == null) {
+                    evicted = new ObjList<>(2);
+                }
+                evicted.add(victim.cachedMeta);
+            }
+            if (parquetMetaBytes + tailBytes <= maxParquetMetaBytes) {
+                entry.accountedBytes += tailBytes;
+                parquetMetaBytes += tailBytes;
+                isReserved = true;
+            } else {
+                isReserved = false;
+            }
+            if (evicted != null) {
+                parquetMetaCount = parquetMetaEntries.size();
+            }
+        }
+        if (evicted != null) {
+            for (int i = 0, n = evicted.size(); i < n; i++) {
+                evicted.getQuick(i).release();
+            }
+        }
+        return isReserved;
+    }
+
+    void unreserveParquetTailBytes(CachedParquetMeta meta, long tailBytes) {
+        if (tailBytes <= 0) {
+            return;
+        }
+        synchronized (this) {
+            final ParquetMetaEntry entry = meta.cacheEntry;
+            if (entry != null && entry.isLinked) {
+                final long delta = Math.min(tailBytes, Math.max(0L, entry.accountedBytes - meta.getMetadataSize()));
+                entry.accountedBytes -= delta;
+                parquetMetaBytes -= delta;
+            }
+        }
     }
 
     /**
@@ -327,16 +615,17 @@ public final class IoFdCache implements QuietCloseable {
     }
 
     private boolean evictAll(boolean isClosing) {
-        ObjList<CachedFd> removed = null;
+        ObjList<CachedFd> removedFds = null;
+        ObjList<CachedParquetMeta> removedMeta = null;
         synchronized (this) {
             if (isClosing) {
                 isClosed = true;
             }
             final int total = bufferedEntries.size() + directEntries.size();
             if (total > 0) {
-                removed = new ObjList<>(total);
+                removedFds = new ObjList<>(total);
                 for (Entry cur = head; cur != null; cur = cur.next) {
-                    removed.add(cur.cachedFd);
+                    removedFds.add(cur.cachedFd);
                     cur.isLinked = false;
                 }
                 bufferedEntries.clear();
@@ -344,6 +633,20 @@ public final class IoFdCache implements QuietCloseable {
                 head = null;
                 tail = null;
                 entryCount = 0;
+            }
+            final int totalMeta = parquetMetaEntries.size();
+            if (totalMeta > 0) {
+                removedMeta = new ObjList<>(totalMeta);
+                for (ParquetMetaEntry cur = metaHead; cur != null; cur = cur.next) {
+                    removedMeta.add(cur.cachedMeta);
+                    cur.isLinked = false;
+                    cur.cachedMeta.cacheEntry = null;
+                }
+                parquetMetaEntries.clear();
+                metaHead = null;
+                metaTail = null;
+                parquetMetaCount = 0;
+                parquetMetaBytes = 0;
             }
         }
         synchronized (statLock) {
@@ -354,15 +657,65 @@ public final class IoFdCache implements QuietCloseable {
                 statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
             }
         }
-        if (removed == null) {
+        if (removedFds == null && removedMeta == null) {
             return false;
         }
         Throwable failure = null;
-        for (int i = 0, n = removed.size(); i < n; i++) {
-            failure = removed.getQuick(i).release(failure);
+        if (removedFds != null) {
+            for (int i = 0, n = removedFds.size(); i < n; i++) {
+                failure = removedFds.getQuick(i).release(failure);
+            }
+        }
+        if (removedMeta != null) {
+            for (int i = 0, n = removedMeta.size(); i < n; i++) {
+                removedMeta.getQuick(i).release();
+            }
         }
         CairoException.rethrowCleanupFailure(failure);
         return true;
+    }
+
+    private void linkMetaHead(ParquetMetaEntry entry) {
+        entry.prev = null;
+        entry.next = metaHead;
+        entry.isLinked = true;
+        entry.cachedMeta.cacheEntry = entry;
+        parquetMetaBytes += entry.accountedBytes;
+        if (metaHead != null) {
+            metaHead.prev = entry;
+        } else {
+            metaTail = entry;
+        }
+        metaHead = entry;
+    }
+
+    private void moveMetaToHead(ParquetMetaEntry entry) {
+        if (entry == metaHead) {
+            return;
+        }
+        unlinkMeta(entry);
+        linkMetaHead(entry);
+    }
+
+    private void unlinkMeta(ParquetMetaEntry entry) {
+        assert entry.isLinked;
+        final ParquetMetaEntry prev = entry.prev;
+        final ParquetMetaEntry next = entry.next;
+        if (prev != null) {
+            prev.next = next;
+        } else {
+            metaHead = next;
+        }
+        if (next != null) {
+            next.prev = prev;
+        } else {
+            metaTail = prev;
+        }
+        entry.prev = null;
+        entry.next = null;
+        entry.isLinked = false;
+        entry.cachedMeta.cacheEntry = null;
+        parquetMetaBytes -= entry.accountedBytes;
     }
 
     private void linkHead(Entry entry) {
@@ -410,6 +763,7 @@ public final class IoFdCache implements QuietCloseable {
                 fdIno = Unsafe.getLong(statBuf + Long.BYTES);
             }
         }
+        fresh.setIdentity(fdDev, fdIno);
 
         CachedFd replaced = null;
         ObjList<CachedFd> evicted = null;
@@ -478,6 +832,43 @@ public final class IoFdCache implements QuietCloseable {
         }
     }
 
+    private boolean statMatchesMetaIdentity(
+            LPSZ path,
+            long callerStatBuf,
+            long expectedDev,
+            long expectedIno,
+            long expectedSize,
+            long expectedMtimeSec,
+            long expectedMtimeNsec
+    ) {
+        if (callerStatBuf != 0) {
+            if (ParquetFooterCache.statFileIdentity(path.ptr(), callerStatBuf) != 0) {
+                return false;
+            }
+            return Unsafe.getLong(callerStatBuf) == expectedDev
+                    && Unsafe.getLong(callerStatBuf + Long.BYTES) == expectedIno
+                    && Unsafe.getLong(callerStatBuf + 2L * Long.BYTES) == expectedSize
+                    && Unsafe.getLong(callerStatBuf + 3L * Long.BYTES) == expectedMtimeSec
+                    && Unsafe.getLong(callerStatBuf + 4L * Long.BYTES) == expectedMtimeNsec;
+        }
+        synchronized (statLock) {
+            if (isStatClosed) {
+                return false;
+            }
+            if (statBuf == 0) {
+                statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+            }
+            if (ParquetFooterCache.statFileIdentity(path.ptr(), statBuf) != 0) {
+                return false;
+            }
+            return Unsafe.getLong(statBuf) == expectedDev
+                    && Unsafe.getLong(statBuf + Long.BYTES) == expectedIno
+                    && Unsafe.getLong(statBuf + 2L * Long.BYTES) == expectedSize
+                    && Unsafe.getLong(statBuf + 3L * Long.BYTES) == expectedMtimeSec
+                    && Unsafe.getLong(statBuf + 4L * Long.BYTES) == expectedMtimeNsec;
+        }
+    }
+
     private void unlink(Entry entry) {
         assert entry.isLinked;
         final Entry prev = entry.prev;
@@ -504,15 +895,36 @@ public final class IoFdCache implements QuietCloseable {
     public static final class CachedFd {
         private final FilesFacade ff;
         private final AtomicInteger refCount = new AtomicInteger(1);
+        private long dev;
         private long fd;
+        private boolean hasIdentity;
+        private long ino;
 
         CachedFd(FilesFacade ff, long fd) {
             this.ff = ff;
             this.fd = fd;
         }
 
+        public long getDev() {
+            return dev;
+        }
+
         public long getFd() {
             return fd;
+        }
+
+        public long getIno() {
+            return ino;
+        }
+
+        public boolean hasIdentity() {
+            return hasIdentity;
+        }
+
+        void setIdentity(long dev, long ino) {
+            this.dev = dev;
+            this.ino = ino;
+            this.hasIdentity = true;
         }
 
         public @Nullable Throwable release(@Nullable Throwable failure) {
@@ -571,6 +983,175 @@ public final class IoFdCache implements QuietCloseable {
             this.cachedFd = cachedFd;
             this.dev = dev;
             this.ino = ino;
+            this.lastAccessUs = lastAccessUs;
+        }
+    }
+
+    /**
+     * Reference-counted immutable Parquet partition metadata ({@code _pm} native buffer,
+     * resolved {@link ParquetMetaFileReader} prototype, lazily attached shared {@code Arc<FilePageIndex>},
+     * and optional single-read file tail buffer) shared across explicit-IO readers.
+     */
+    public static final class CachedParquetMeta {
+        private final long metadataAddress;
+        private final long metadataSize;
+        private final long parquetFileSize;
+        private final ParquetMetaFileReader prototype;
+        private final AtomicInteger refCount = new AtomicInteger(1);
+        private @Nullable ParquetMetaEntry cacheEntry;
+        private volatile long cachedTailAddr;
+        private volatile long cachedTailLen;
+        private volatile long cachedTailOffset;
+        private long cachedTailRaw;
+        private long cachedTailRawSize;
+
+        CachedParquetMeta(ParquetMetaFileReader prototype, long metadataAddress, long metadataSize) {
+            this.prototype = prototype;
+            this.metadataAddress = metadataAddress;
+            this.metadataSize = metadataSize;
+            this.parquetFileSize = prototype.getParquetFileSize();
+        }
+
+        public boolean copyPageIndexInto(ParquetMetaFileReader target) {
+            return target.copyPageIndexFrom(prototype);
+        }
+
+        public long getCachedTailAddr() {
+            return cachedTailAddr;
+        }
+
+        public long getCachedTailLen() {
+            return cachedTailLen;
+        }
+
+        public long getCachedTailOffset() {
+            return cachedTailOffset;
+        }
+
+        public long getMetadataSize() {
+            return metadataSize;
+        }
+
+        public long getParquetFileSize() {
+            return parquetFileSize;
+        }
+
+        public ParquetMetaFileReader getPrototype() {
+            return prototype;
+        }
+
+        public void publishPageIndex(ParquetMetaFileReader source) {
+            synchronized (this) {
+                prototype.copyPageIndexFrom(source);
+            }
+        }
+
+        /**
+         * Publishes {@code source}'s {@code FilePageIndex} and, when within {@code ownerCache}'s
+         * memory budget and no tail buffer is cached yet, takes ownership of the native tail buffer
+         * {@code raw}. Returns {@code true} when ownership of {@code raw} transferred to this entry.
+         */
+        public boolean publishPageIndexAndTail(
+                ParquetMetaFileReader source,
+                long raw,
+                long rawSize,
+                long addr,
+                long offset,
+                long len,
+                @Nullable IoFdCache ownerCache
+        ) {
+            final boolean isReserved = raw != 0
+                    && cachedTailAddr == 0
+                    && ownerCache != null
+                    && ownerCache.tryReserveParquetTailBytes(this, rawSize);
+            boolean isTaken = false;
+            synchronized (this) {
+                prototype.copyPageIndexFrom(source);
+                if (isReserved && cachedTailRaw == 0) {
+                    cachedTailRaw = raw;
+                    cachedTailRawSize = rawSize;
+                    cachedTailOffset = offset;
+                    cachedTailLen = len;
+                    cachedTailAddr = addr;
+                    isTaken = true;
+                }
+            }
+            if (isReserved && !isTaken) {
+                ownerCache.unreserveParquetTailBytes(this, rawSize);
+            }
+            return isTaken;
+        }
+
+        public void release() {
+            final int remaining = refCount.decrementAndGet();
+            assert remaining >= 0 : "CachedParquetMeta released too many times";
+            if (remaining == 0) {
+                prototype.clear();
+                if (cachedTailRaw != 0) {
+                    Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    cachedTailRaw = 0;
+                    cachedTailRawSize = 0;
+                    cachedTailAddr = 0;
+                    cachedTailOffset = 0;
+                    cachedTailLen = 0;
+                }
+                if (metadataAddress != 0) {
+                    Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                }
+            }
+        }
+
+        public void retain() {
+            final int prev = refCount.getAndIncrement();
+            assert prev > 0 : "retained already-closed CachedParquetMeta";
+        }
+    }
+
+    private static final class ParquetMetaEntry {
+        private final CachedParquetMeta cachedMeta;
+        private final long committedSize;
+        private final long dataDev;
+        private final long dataIno;
+        private final Utf8String key;
+        private final long metaDev;
+        private final long metaFileSize;
+        private final long metaIno;
+        private final long metaMtimeNsec;
+        private final long metaMtimeSec;
+        private final @Nullable String tableDirName;
+        private long accountedBytes;
+        private boolean isLinked;
+        private long lastAccessUs;
+        private @Nullable ParquetMetaEntry next;
+        private @Nullable ParquetMetaEntry prev;
+
+        private ParquetMetaEntry(
+                Utf8String key,
+                @Nullable String tableDirName,
+                CachedParquetMeta cachedMeta,
+                long committedSize,
+                long dataDev,
+                long dataIno,
+                long metaDev,
+                long metaIno,
+                long metaFileSize,
+                long metaMtimeSec,
+                long metaMtimeNsec,
+                long accountedBytes,
+                long lastAccessUs
+        ) {
+            this.key = key;
+            this.tableDirName = tableDirName;
+            this.cachedMeta = cachedMeta;
+            this.committedSize = committedSize;
+            this.dataDev = dataDev;
+            this.dataIno = dataIno;
+            this.metaDev = metaDev;
+            this.metaIno = metaIno;
+            this.metaFileSize = metaFileSize;
+            this.metaMtimeSec = metaMtimeSec;
+            this.metaMtimeNsec = metaMtimeNsec;
+            this.accountedBytes = accountedBytes;
             this.lastAccessUs = lastAccessUs;
         }
     }

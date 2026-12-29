@@ -775,8 +775,8 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
             if (isBatchEngine && reenterPartitionFrameState == 0) {
                 final long rgLocalLo = Math.max(partitionLo, targetGroupStart) - targetGroupStart;
                 final long rgLocalHi = partitionHi - targetGroupStart;
-                if (filterState.prepareMmapBatchSlices(reenterParquetDecoder, metadata, reader, targetGroup, rgLocalLo, rgLocalHi,
-                        reenterPageFrameRowLimit, parquetPageIndexMinSliceRows, sharedQueryWorkerCount, hasIntervalFilter(), true, isRowIdOrderSensitive)) {
+                if (filterState.prepareMmapBatchSlices(reenterParquetDecoder, metadata, reader, reenterPartitionIndex, targetGroup, rgLocalLo, rgLocalHi,
+                        reenterPageFrameRowLimit, parquetPageIndexMinSliceRows, sharedQueryWorkerCount, getIntervals(), hasIntervalFilter(), true, isRowIdOrderSensitive)) {
                     pendingSliceRg = targetGroup;
                     pendingSliceRgStart = targetGroupStart;
                     pendingSlicePartitionLo = partitionLo;

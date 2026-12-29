@@ -327,18 +327,27 @@ final class BatchSegmentPlanner {
             final BoundExpression firstPredicate = firstPredicate(scan, driverResidual, consumerTop);
             final boolean isFilterRead = firstPredicate != null && batchRows == BATCH_ROW_COUNT && !isIndexed && !isUpdate;
             final IntHashSet fullFilterColumns = isFilterRead ? lateFilterColumns(firstPredicate, output) : null;
-            final PlanRules.SplitPredicate lateFilterSplit = isFilterRead
-                    && ownedScan.getReadPath().canReadLate()
-                    && !ownedScan.isParquetRead()
-                    && scan != null
-                    && driverResidual != null
-                    && firstPredicate == driverResidual
-                    ? trySplitLateFilter(scan, driverResidual, output, fullFilterColumns, generator.expressionRewriter)
+            final FilterPlan firstChainFilter = scan == null
+                    && consumerTop < state.chain.size() - 1
+                    && state.chain.getLast() instanceof FilterPlan filter
+                    && !isGate(filter.getAlgorithm())
+                    && !PhysicalFilter.isByRow(filter.getPredicate())
+                    ? filter
                     : null;
-            final BoundExpression earlyDriverResidual = lateFilterSplit != null ? lateFilterSplit.parallel() : driverResidual;
-            final BoundExpression lateDriverResidual = lateFilterSplit != null ? lateFilterSplit.serial() : null;
+            final boolean isLateFilterSplitAllowed = isFilterRead
+                    && (ownedScan.getReadPath().canReadLate()
+                            || (ownedScan.isParquetRead() && generator.configuration.isBatchReadLateMaterializationEnabled()));
+            final PlanRules.SplitPredicate lateFilterSplit = isLateFilterSplitAllowed
+                    && ((scan != null && driverResidual != null && firstPredicate == driverResidual)
+                            || (firstChainFilter != null && firstPredicate == firstChainFilter.getPredicate()))
+                    ? trySplitLateFilter(leaf, firstPredicate, output, fullFilterColumns, generator.expressionRewriter)
+                    : null;
+            final BoundExpression earlyDriverResidual = lateFilterSplit != null && scan != null ? lateFilterSplit.parallel() : driverResidual;
+            final BoundExpression lateDriverResidual = lateFilterSplit != null && scan != null ? lateFilterSplit.serial() : null;
+            final BoundExpression earlyChainPredicate = lateFilterSplit != null && firstChainFilter != null ? lateFilterSplit.parallel() : null;
+            final BoundExpression lateChainPredicate = lateFilterSplit != null && firstChainFilter != null ? lateFilterSplit.serial() : null;
             final IntHashSet filterColumns = lateFilterSplit != null
-                    ? lateFilterColumns(earlyDriverResidual, output)
+                    ? lateFilterColumns(lateFilterSplit.parallel(), output)
                     : fullFilterColumns;
             final IntHashSet lateAuxOnlyColumns = isFilterRead
                     && ownedScan.getReadPath().canReadLate()
@@ -349,7 +358,16 @@ final class BatchSegmentPlanner {
                     ? computePredicateAuxOnlyColumns(earlyDriverResidual, output, filterColumns)
                     : null;
             final PhysicalFilter.DriverReads filterReads = isFilterRead
-                    ? filterReads(ownedScan, scan, output, filterColumns, lateAuxOnlyColumns, consumerResidual, base)
+                    ? filterReads(
+                            ownedScan,
+                            scan,
+                            output,
+                            filterColumns,
+                            lateAuxOnlyColumns,
+                            lateFilterSplit != null ? lateFilterSplit.serial() : null,
+                            consumerResidual,
+                            base
+                    )
                     : PhysicalFilter.DriverReads.NONE;
             // Stage-0 DynamicFilterOperator runs BEFORE firstPredicate, so any column read by firstPredicate is also
             // consumed downstream of the runtime filter and must never be skipped when RLE dictionary filtering decides it.
@@ -468,6 +486,8 @@ final class BatchSegmentPlanner {
                     output,
                     hasEarlyLateRf ? driverResidual : earlyDriverResidual,
                     hasEarlyLateRf ? null : lateDriverResidual,
+                    hasEarlyLateRf ? null : earlyChainPredicate,
+                    hasEarlyLateRf ? null : lateChainPredicate,
                     consumerTop,
                     stageFilterReads,
                     isNativeWhereBeforeRf ? lateRf : null
@@ -642,8 +662,8 @@ final class BatchSegmentPlanner {
     }
 
     /**
-     * Splits a native explicit-IO residual conjunction into a narrower Phase-1 late filter and a Phase-2 filter
-     * evaluated after the payload read when doing so strictly reduces the Phase-1 column footprint:
+     * Splits a scan residual or table-function filter conjunction into a narrower Phase-1 late filter and a Phase-2
+     * filter evaluated after the payload read when doing so strictly reduces the Phase-1 column footprint:
      * <ol>
      *   <li>Fixed-width conjuncts ahead of variable-size conjuncts;</li>
      *   <li>When every conjunct references variable-size columns and at least one data-reading conjunct is negated
@@ -657,7 +677,7 @@ final class BatchSegmentPlanner {
      * Preserves evaluation order unless every conjunct is pure and infallible.
      */
     private static @Nullable PlanRules.SplitPredicate trySplitLateFilter(
-            ScanPlan scan,
+            LogicalPlan leaf,
             BoundExpression predicate,
             OutputSchema output,
             @Nullable IntHashSet fullFilterColumns,
@@ -691,7 +711,7 @@ final class BatchSegmentPlanner {
         }
         // Case 1: fixed-width conjuncts before variable-size conjuncts.
         if (fixed.size() > 0 && variable.size() > 0) {
-            return tryBuildSplit(scan, conjuncts, fixed, variable, isVarReordered, output, fullFilterColumns, rewriter);
+            return tryBuildSplit(leaf, conjuncts, fixed, variable, isVarReordered, output, fullFilterColumns, rewriter);
         }
         // Cases 2 & 3: all conjuncts touch variable-size columns.
         if (fixed.size() == 0) {
@@ -735,7 +755,7 @@ final class BatchSegmentPlanner {
             }
             if (hasPositiveDataVar && negLate.size() > 0) {
                 final PlanRules.SplitPredicate negSplit = tryBuildSplit(
-                        scan, conjuncts, posEarly, negLate, isNegReordered, output, fullFilterColumns, rewriter
+                        leaf, conjuncts, posEarly, negLate, isNegReordered, output, fullFilterColumns, rewriter
                 );
                 if (negSplit != null) {
                     return negSplit;
@@ -743,7 +763,7 @@ final class BatchSegmentPlanner {
             }
             if (auxEarly.size() > 0 && dataLate.size() > 0) {
                 return tryBuildSplit(
-                        scan, conjuncts, auxEarly, dataLate, isAuxReordered, output, fullFilterColumns, rewriter
+                        leaf, conjuncts, auxEarly, dataLate, isAuxReordered, output, fullFilterColumns, rewriter
                 );
             }
             return null;
@@ -771,7 +791,7 @@ final class BatchSegmentPlanner {
         if (wideEq.size() == 0 || otherFixed.size() == 0) {
             return null;
         }
-        if (isFixedReordered && !isAllPureAndInfallible(scan, conjuncts)) {
+        if (isFixedReordered && !isAllPureAndInfallible(leaf, conjuncts)) {
             return null;
         }
         final BoundExpression earlyPredicate = combineConjuncts(wideEq, rewriter);
@@ -796,7 +816,7 @@ final class BatchSegmentPlanner {
     }
 
     private static @Nullable PlanRules.SplitPredicate tryBuildSplit(
-            ScanPlan scan,
+            LogicalPlan leaf,
             ObjList<BoundExpression> allConjuncts,
             ObjList<BoundExpression> early,
             ObjList<BoundExpression> late,
@@ -808,7 +828,7 @@ final class BatchSegmentPlanner {
         if (early.size() == 0 || late.size() == 0) {
             return null;
         }
-        if (isReordered && !isAllPureAndInfallible(scan, allConjuncts)) {
+        if (isReordered && !isAllPureAndInfallible(leaf, allConjuncts)) {
             return null;
         }
         final BoundExpression earlyPredicate = combineConjuncts(early, rewriter);
@@ -819,13 +839,13 @@ final class BatchSegmentPlanner {
         return new PlanRules.SplitPredicate(earlyPredicate, combineConjuncts(late, rewriter));
     }
 
-    private static boolean isAllPureAndInfallible(ScanPlan scan, ObjList<BoundExpression> conjuncts) {
+    private static boolean isAllPureAndInfallible(LogicalPlan leaf, ObjList<BoundExpression> conjuncts) {
         for (int i = 0, n = conjuncts.size(); i < n; i++) {
             final BoundExpression conjunct = conjuncts.getQuick(i);
             if (conjunct.isVolatile()
                     || SqlExecutionRequirements.isObserved(conjunct)
                     || LogicalPlans.hasSubquery(conjunct)
-                    || BatchFallibility.canFail(scan, conjunct)) {
+                    || BatchFallibility.canFail(leaf, conjunct)) {
                 return false;
             }
         }
@@ -1528,6 +1548,7 @@ final class BatchSegmentPlanner {
      */
     private PhysicalFilter.DriverReads filterReads(PhysicalTableScan described, @Nullable ScanPlan scan, OutputSchema output,
                                                      @Nullable IntHashSet lateColumns, @Nullable IntHashSet lateAuxOnlyColumns,
+                                                     @Nullable BoundExpression lateSplitResidual,
                                                      @Nullable BoundExpression consumerResidual, int base) {
         if (!described.isParquetRead()) {
             return new PhysicalFilter.DriverReads(lateColumns, lateAuxOnlyColumns, false, null, described.isRowBackward());
@@ -1554,6 +1575,9 @@ final class BatchSegmentPlanner {
                 return expression;
             }
         };
+        if (lateSplitResidual != null) {
+            reads.visitExpression(lateSplitResidual);
+        }
         if (consumerResidual != null) {
             reads.visitExpression(consumerResidual);
         }
@@ -1600,7 +1624,8 @@ final class BatchSegmentPlanner {
      * Returns the metadata of the rows.
      */
     private RecordMetadata addScanStages(DriverRows rows, @Nullable ScanPlan scan, OutputSchema output, @Nullable BoundExpression residual,
-                                         @Nullable BoundExpression lateResidual, int top,
+                                         @Nullable BoundExpression lateResidual, @Nullable BoundExpression earlyChainPredicate,
+                                         @Nullable BoundExpression lateChainPredicate, int top,
                                          PhysicalFilter.DriverReads filterReads, @Nullable PhysicalOperator<?> deferredLateRf) throws SqlException {
         final ObjList<PhysicalOperator<?>> stages = rows.getStages();
         RecordMetadata metadata = rows.metadata();
@@ -1612,7 +1637,8 @@ final class BatchSegmentPlanner {
                     addFilter(lateResidual, null, output, metadata, stages, PhysicalFilter.DriverReads.NONE);
                 }
             }
-            for (int i = state.chain.size() - 1; i > top; i--) {
+            final int firstChainIdx = state.chain.size() - 1;
+            for (int i = firstChainIdx; i > top; i--) {
                 final LogicalPlan stage = state.chain.getQuick(i);
                 if (stage instanceof FilterPlan filter && !isScanResidual(filter, scan)) {
                     if (isGate(filter.getAlgorithm())) {
@@ -1621,6 +1647,14 @@ final class BatchSegmentPlanner {
                             isDeferredRfPending = false;
                         }
                         generator.lowering.explain(filter, null, rows.addGate(filter.getPredicate()));
+                    } else if (i == firstChainIdx && earlyChainPredicate != null && lateChainPredicate != null) {
+                        if (isDeferredRfPending && !isCheapNativeFilter(earlyChainPredicate)) {
+                            stages.add(deferredLateRf);
+                            isDeferredRfPending = false;
+                        }
+                        addFilter(earlyChainPredicate, filter.getAlgorithm(), filter.getChild().getOutput(), metadata, stages, filterReads);
+                        addFilter(lateChainPredicate, null, filter.getChild().getOutput(), metadata, stages, PhysicalFilter.DriverReads.NONE);
+                        generator.lowering.explain(filter, null, stages.getLast());
                     } else {
                         if (isDeferredRfPending && !isCheapNativeFilter(filter.getPredicate())) {
                             stages.add(deferredLateRf);

@@ -563,8 +563,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         FROM long_sequence(100)
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                // Entirely open-ended upper bound on a partition boundary: all 8 covered partitions are interior ->
-                // zero interval-search opens of ts.d beyond the partition column opens (tsOpens == xOpens)
+                // Entirely open-ended upper bound on a partition boundary: AccessPathPlanning absorbs ts < '2024-01-09'
+                // and prunes the unused ts column, so ts.d is neither read as data nor opened for interval search.
                 final String allInteriorSql = "SELECT count(), sum(x) FROM interior WHERE ts < '2024-01-09'";
                 tsOpens.set(0);
                 xOpens.set(0);
@@ -578,11 +578,27 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     sqlExecutionContext.setQueryEngine(previousEngine);
                 }
                 Assert.assertEquals(8, xOpens.get());
-                Assert.assertEquals("all partitions strictly inside interval must skip ts.d search", xOpens.get(), tsOpens.get());
+                Assert.assertEquals("all partitions strictly inside interval with pruned ts must not open ts.d", 0, tsOpens.get());
                 assertMatchesLegacy(compiler, sqlExecutionContext, allInteriorSql);
 
-                // Two boundary partitions (day 2 and day 9) and 6 interior partitions (days 3..8) ->
-                // exactly 2 interval-search opens of ts.d beyond the 8 partition opens
+                // When ts is projected downstream, all 8 interior partitions read ts.d once for data and skip interval search.
+                final String allInteriorWithTsSql = "SELECT count(), sum(x), max(ts) FROM interior WHERE ts < '2024-01-09'";
+                tsOpens.set(0);
+                xOpens.set(0);
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                isCounting.set(true);
+                try {
+                    TestUtils.printSql(compiler, sqlExecutionContext, allInteriorWithTsSql, new StringSink());
+                } finally {
+                    isCounting.set(false);
+                    sqlExecutionContext.setQueryEngine(previousEngine);
+                }
+                Assert.assertEquals(8, xOpens.get());
+                Assert.assertEquals("all partitions strictly inside interval must skip ts.d search", xOpens.get(), tsOpens.get());
+                assertMatchesLegacy(compiler, sqlExecutionContext, allInteriorWithTsSql);
+
+                // Two boundary partitions (day 2 and day 9) and 6 interior partitions (days 3..8) with pruned ts ->
+                // ts.d is opened only for the 2 boundary interval searches (0 times for the 6 interior partitions).
                 final String boundedSql = "SELECT count(), sum(x) FROM interior WHERE ts BETWEEN '2024-01-02T03:00' AND '2024-01-09T05:00'";
                 tsOpens.set(0);
                 xOpens.set(0);
@@ -596,8 +612,24 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     sqlExecutionContext.setQueryEngine(previousEngine2);
                 }
                 Assert.assertEquals(8, xOpens.get());
-                Assert.assertEquals("only the two boundary partitions should search ts.d", xOpens.get() + 2, tsOpens.get());
+                Assert.assertEquals("only the two boundary partitions should search ts.d when ts is pruned", 2, tsOpens.get());
                 assertMatchesLegacy(compiler, sqlExecutionContext, boundedSql);
+
+                // When ts is projected downstream, ts.d is opened once per partition for data plus 2 boundary searches.
+                final String boundedWithTsSql = "SELECT count(), sum(x), max(ts) FROM interior WHERE ts BETWEEN '2024-01-02T03:00' AND '2024-01-09T05:00'";
+                tsOpens.set(0);
+                xOpens.set(0);
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                isCounting.set(true);
+                try {
+                    TestUtils.printSql(compiler, sqlExecutionContext, boundedWithTsSql, new StringSink());
+                } finally {
+                    isCounting.set(false);
+                    sqlExecutionContext.setQueryEngine(previousEngine2);
+                }
+                Assert.assertEquals(8, xOpens.get());
+                Assert.assertEquals("only the two boundary partitions should search ts.d", xOpens.get() + 2, tsOpens.get());
+                assertMatchesLegacy(compiler, sqlExecutionContext, boundedWithTsSql);
 
                 // Verify forward, backward, and mixed Parquet + native partitions match legacy identically
                 execute("ALTER TABLE interior CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-06'");
@@ -5812,12 +5844,12 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                             RecordCursor first = openWithMetrics(batch, sqlExecutionContext, firstMetrics);
                             RecordCursor concurrent = openWithMetrics(batch, sqlExecutionContext, secondMetrics)
                     ) {
-                        // rows 60 to 600, the minutes from the first hour on, whose columns a and ts the scan reads
+                        // rows 60 to 600, the minutes from the first hour on; AccessPathPlanning prunes unused ts so only column a is read
                         assertReadRows(first, 541, 178_530);
                         assertReadRows(concurrent, 541, 178_530);
                     }
-                    Assert.assertEquals(541 * 2 * Long.BYTES, firstMetrics.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
-                    Assert.assertEquals(541 * 2 * Long.BYTES, secondMetrics.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+                    Assert.assertEquals(541 * Long.BYTES, firstMetrics.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+                    Assert.assertEquals(541 * Long.BYTES, secondMetrics.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(previousEngine);

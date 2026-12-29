@@ -500,7 +500,7 @@ public final class IoTableReader implements QuietCloseable {
      * attached to {@code partition} so the async fallback opens only the missing descriptors.
      */
     boolean tryOpenFilesFromCache(IoPartition partition, FileReadQueue queue) {
-        if (partition.isPendingDelta() || partition.isDeltaOnly() || partition.isParquet() || queue.hasReleaseObservers()) {
+        if (partition.isPendingDelta() || partition.isDeltaOnly() || queue.hasReleaseObservers()) {
             return false;
         }
         final IoFdCache cache = partition.getFdCache();
@@ -518,6 +518,9 @@ public final class IoTableReader implements QuietCloseable {
                     partition.getPartitionTimestamp(),
                     partition.getNameTxn()
             );
+            if (partition.isParquet()) {
+                return partition.tryOpenParquetFileFromCache(path, cache, slot.ensureStatBuf());
+            }
             final int partitionPathLen = path.size();
             final long fileRowCount = partition.getFileRowCount();
             final long statBuf = slot.ensureStatBuf();

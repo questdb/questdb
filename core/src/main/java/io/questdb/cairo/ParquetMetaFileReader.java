@@ -698,6 +698,39 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         isPageIndexAttempted = true;
     }
 
+    /**
+     * Retains and copies the attached {@code FilePageIndex} (and attempted flag) from {@code source}
+     * into this reader if this reader does not already hold one. Returns {@code true} when this
+     * reader newly receives a non-zero page index pointer.
+     */
+    public boolean copyPageIndexFrom(ParquetMetaFileReader source) {
+        final long sharedPageIndex;
+        final boolean isAttempted;
+        synchronized (source) {
+            sharedPageIndex = source.pageIndexPtr;
+            isAttempted = source.isPageIndexAttempted;
+            if (sharedPageIndex != 0) {
+                retainPageIndex0(sharedPageIndex);
+            }
+        }
+        if (!isAttempted) {
+            assert sharedPageIndex == 0;
+            return false;
+        }
+        synchronized (this) {
+            if (this.pageIndexPtr != 0) {
+                if (sharedPageIndex != 0) {
+                    releasePageIndex0(sharedPageIndex);
+                }
+                this.isPageIndexAttempted = true;
+                return false;
+            }
+            this.pageIndexPtr = sharedPageIndex;
+            this.isPageIndexAttempted = true;
+            return sharedPageIndex != 0;
+        }
+    }
+
     public long createPageIndexFromFooter(long allocator, long footerPtr, long footerLen) {
         if (!isOpen() || allocator == 0 || footerPtr == 0 || footerLen <= 0) {
             return 0;

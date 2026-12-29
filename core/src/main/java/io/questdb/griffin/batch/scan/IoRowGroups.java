@@ -103,6 +103,8 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
     private int searchHi;
     private int searchLo;
     // where the timestamp of the row group's first row would lie, of which the block holds only its own rows
+    private @Nullable DirectLongList syncBufMeta;
+    private @Nullable DirectLongList syncPlannedRanges;
     private long timestampAddress;
     private long timestampHi;
     private long timestampLo;
@@ -119,6 +121,8 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
     public void close() {
         CairoException.rethrowCleanupFailure(release(null));
         indexTask = Misc.free(indexTask);
+        syncBufMeta = Misc.free(syncBufMeta);
+        syncPlannedRanges = Misc.free(syncPlannedRanges);
         timestamps = Misc.free(timestamps);
     }
 
@@ -294,11 +298,54 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
                 filterState.addPendingSlice(rgLocalLo, rgLocalHi);
                 return true;
             }
+            final DirectLongList taskFilterStubs = filterState.getPageIndexFilterStubs();
+            final boolean isKeptForPrune = hasFilters || hasRfPages;
+            // Synchronous warm fast path: when FilePageIndex is already cached and all required
+            // OffsetIndex/ColumnIndex bytes are resident in memory, avoid submitting an async FileTask.
+            if (metadata.getPageIndexPtr() != 0 && !scan.getQueue().hasReleaseObservers()) {
+                try {
+                    if (syncPlannedRanges == null) {
+                        syncPlannedRanges = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+                    }
+                    if (syncBufMeta == null) {
+                        syncBufMeta = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+                    }
+                    syncPlannedRanges.setMemoryTracker(tracker);
+                    syncBufMeta.setMemoryTracker(tracker);
+                    syncPlannedRanges.reopen();
+                    syncBufMeta.reopen();
+                    final int syncBufs = partition.getParquetFile().tryLoadRgIndexBuffersSync(
+                            rowGroup,
+                            taskFilterStubs,
+                            filterState.getProjectedColumns(),
+                            scan.getIoReader().getGapBytes(),
+                            isKeptForPrune,
+                            syncPlannedRanges,
+                            syncBufMeta
+                    );
+                    if (syncBufs >= 0) {
+                        final int syncPruneCount = syncBufs > 0
+                                ? filterState.pruneIoRowGroupPages(metadata, rowGroup, syncBufMeta, syncBufs)
+                                : -1;
+                        syncBufMeta.clear();
+                        return filterState.buildIoRowGroupSlices(metadata, rowGroup, syncPruneCount, rgLocalLo, rgLocalHi, isSlicingActive,
+                                isBackward, configuration.getParquetPageIndexMinSliceRows(), Math.max(1L, scan.getFrameSplitDrivers() * 2L));
+                    }
+                } catch (CairoException e) {
+                    if (syncBufMeta != null) {
+                        syncBufMeta.clear();
+                    }
+                    if (e.isOutOfMemory()) {
+                        isPageIndexOom = true;
+                        filterState.addPendingSlice(rgLocalLo, rgLocalHi);
+                        return true;
+                    }
+                    throw e;
+                }
+            }
             if (indexTask == null) {
                 indexTask = new ParquetFile.PageIndexTask(scan::wakeReaders);
             }
-            final DirectLongList taskFilterStubs = filterState.getPageIndexFilterStubs();
-            final boolean isKeptForPrune = hasFilters || hasRfPages;
             final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
             try {
                 indexTask.submit(scan.getQueue(), partition, scan.getTableReader().getTableToken().getTableName(),
@@ -438,6 +485,14 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
             failure = timestamps.release(failure);
         }
         failure = filterState.releaseExecution(failure, true);
+        failure = Misc.freeBestEffort(failure, syncBufMeta);
+        failure = Misc.freeBestEffort(failure, syncPlannedRanges);
+        if (syncBufMeta != null) {
+            syncBufMeta.setMemoryTracker(null);
+        }
+        if (syncPlannedRanges != null) {
+            syncPlannedRanges.setMemoryTracker(null);
+        }
         isSlicingActive = false;
         metadata = null;
         partition = null;
@@ -556,11 +611,14 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
         filterState.prepareIoPartition(metadata, scan.getTableReader().getMetadata(), scan.getColumnIndexes());
         rowGroup = isBackward ? metadata.getRowGroupCount() : -1;
         rowGroupLo = rowGroupHi = isBackward ? rows : 0;
-        final int workers = scan.getFrameSplitDrivers();
-        final int threshold = workers * 2;
-        isSlicingActive = workers > 1
-                && metadata.getRowGroupCount() < threshold
-                && (scan.hasIntervals() || scan.countNonEmptyPartitionsUpTo(threshold) < threshold);
+        isSlicingActive = ParquetFilterState.shouldSliceRowGroup(
+                metadata,
+                scan.getTableReader(),
+                partition.getPartitionIndex(),
+                scan.getIntervals(),
+                scan.hasIntervals(),
+                scan.getFrameSplitDrivers()
+        );
         this.metadata = metadata;
     }
 
