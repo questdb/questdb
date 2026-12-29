@@ -86,7 +86,8 @@ public class AdaptiveWindowTest extends AbstractCairoTest {
             final TestWorkerPool pool = new TestWorkerPool("adaptive-crossover", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             TestUtils.execute(pool, (engine, compiler, context) -> {
                 createTable(engine, context, "small_t", 3_000);
-                createTable(engine, context, "medium_t", 35_000);
+                // > TableScan.MORSEL_ROW_LIMIT (122_880) so mmap and explicit I/O both run multiple active drivers while staying below 262_144.
+                createTable(engine, context, "medium_t", 130_000);
                 createTable(engine, context, "large_t", 300_000);
 
                 final String smallSql = "SELECT v, max(v) OVER (ORDER BY ts ROWS 99 PRECEDING) m, "
@@ -199,7 +200,8 @@ public class AdaptiveWindowTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final TestWorkerPool pool = new TestWorkerPool("adaptive-limit", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             TestUtils.execute(pool, (engine, compiler, context) -> {
-                createTable(engine, context, "t", 60_000);
+                // > TableScan.MORSEL_ROW_LIMIT (122_880) so mmap and explicit I/O both run multiple active drivers.
+                createTable(engine, context, "t", 130_000);
                 engine.getBatchTestHooks().setUnpartitionedWindowParallelRows(5_000);
                 try {
                     // Large LIMIT (not isBrief) directly over unpartitioned window stays streamed
@@ -686,7 +688,9 @@ public class AdaptiveWindowTest extends AbstractCairoTest {
                             + "FROM t_sym LIMIT 5_000";
                     assertMatchesLegacy(distinctLimitSql, compiler, context);
                     final String dlAnalyze = explain(compiler, context, "EXPLAIN ANALYZE " + distinctLimitSql);
-                    Assert.assertFalse(dlAnalyze, dlAnalyze.contains(STREAMED_NOTE));
+                    // Explicit I/O gives each Parquet partition its own morsel (2 active drivers -> streamed note),
+                    // whereas mmap keeps the 8_000-row scan on 1 driver; neither mode may switch to parallel stored.
+                    Assert.assertEquals(dlAnalyze, configuration.getBatchReadMode().isExplicit(), dlAnalyze.contains(STREAMED_NOTE));
                     Assert.assertFalse(dlAnalyze, dlAnalyze.contains(PARALLEL_NOTE));
 
                     // [B-L4] Mixed multi-step window (adaptive unpartitioned + streamed partitioned) keeps EXPLAIN ANALYZE note.

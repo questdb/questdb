@@ -39,6 +39,7 @@ import io.questdb.griffin.batch.scan.MorselReader;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SymbolMapReader;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -46,11 +47,12 @@ import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -138,8 +140,7 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
 
     @Override
     public void close() {
-        Throwable failure = release(null);
-        failure = Misc.freeObjListBestEffort(failure, missingSymbolChecks);
+        final Throwable failure = release(null);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, predicate));
     }
 
@@ -385,11 +386,23 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         this.directSymbolColIndex = -1;
         this.directSymbolReader = null;
         this.directSymbolTargetKey = -1;
-        this.isAlwaysEmpty = missingSymbolChecks != null && checkAllMissingSymbols(input, executionContext);
-        if (isAlwaysEmpty) {
-            this.executionContext = executionContext;
-            this.isPredicateOpen = false;
-            return;
+        final boolean isDeferrableNative = !predicate.isWaiting()
+                && predicate instanceof NativePredicate np
+                && np.canDeferOpen();
+        if (missingSymbolChecks != null) {
+            // Initialize deferrable native slot functions once before reading bind values so
+            // shared bind-variable Function instances are never initialized twice.
+            if (isDeferrableNative) {
+                ((NativePredicate) predicate).init(input, executionContext);
+            }
+            this.isAlwaysEmpty = checkAllMissingSymbols(input, executionContext);
+            if (isAlwaysEmpty) {
+                this.executionContext = executionContext;
+                this.isPredicateOpen = false;
+                return;
+            }
+        } else {
+            this.isAlwaysEmpty = false;
         }
         // Only a morsel reader can defer payload reads: a single native frame exposes all its columns, and the preparation
         // that reads the first rows of a scan reads them whole.
@@ -397,10 +410,11 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
             lateRows = configuredLateRows;
             reader.openLateFilter(lateRows, executionContext.getMemoryTracker());
         }
-        if (configuredDictionaries == null && !predicate.isWaiting()
-                && predicate instanceof NativePredicate np
-                && (directSymbolTargetKey >= 0 || np.shouldDeferFilterOpen())) {
-            np.init(input, executionContext);
+        if (configuredDictionaries == null && isDeferrableNative
+                && (directSymbolTargetKey >= 0 || ((NativePredicate) predicate).shouldDeferFilterOpen())) {
+            if (missingSymbolChecks == null) {
+                ((NativePredicate) predicate).init(input, executionContext);
+            }
             this.executionContext = executionContext;
             isPredicateOpen = false;
         } else {
@@ -490,90 +504,182 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         }
     }
 
-    private boolean checkAllMissingSymbols(SymbolTableSource source, SqlExecutionContext context) throws SqlException {
+    private boolean checkAllMissingSymbols(SymbolTableSource source, SqlExecutionContext context) {
         assert missingSymbolChecks != null && missingSymbolSink != null;
-        for (int i = 0, n = missingSymbolChecks.size(); i < n; i++) {
+        final int n = missingSymbolChecks.size();
+        if (isDirectBackwardSymbolEq && n == 1 && missingSymbolChecks.getQuick(0).values.size() == 1) {
+            final MissingSymbolCheck check = missingSymbolChecks.getQuick(0);
+            final SymbolTable table = source.getSymbolTable(check.columnIndex);
+            final SymbolMapReader reader = table != null ? table.getBackingSymbolMapReader() : null;
+            if (reader == null) {
+                return false;
+            }
+            final int key = check.resolveSingleKey(reader, context, missingSymbolSink);
+            if (key == SymbolTable.VALUE_NOT_FOUND) {
+                return true;
+            }
+            if (key >= 0) {
+                directSymbolColIndex = check.columnIndex;
+                directSymbolReader = reader;
+                directSymbolTargetKey = key;
+            }
+            return false;
+        }
+        boolean hasAllMissing = false;
+        for (int i = 0; i < n; i++) {
             final MissingSymbolCheck check = missingSymbolChecks.getQuick(i);
             final SymbolTable table = source.getSymbolTable(check.columnIndex);
             final SymbolMapReader reader = table != null ? table.getBackingSymbolMapReader() : null;
             if (reader == null) {
+                if (check.hasUnboundBind(context)) {
+                    return false;
+                }
                 continue;
             }
-            if (isDirectBackwardSymbolEq && n == 1 && check.values.size() == 1) {
-                final int key = check.resolveSingleKey(reader, source, context, missingSymbolSink);
-                if (key == SymbolTable.VALUE_NOT_FOUND) {
-                    return true;
-                }
-                if (key >= 0) {
-                    directSymbolColIndex = check.columnIndex;
-                    directSymbolReader = reader;
-                    directSymbolTargetKey = key;
-                }
+            final int status = check.checkValues(reader, context, missingSymbolSink);
+            if (status == MissingSymbolCheck.STATUS_UNBOUND) {
                 return false;
             }
-            if (check.areAllValuesMissing(reader, source, context, missingSymbolSink)) {
-                return true;
+            if (status == MissingSymbolCheck.STATUS_ALL_MISSING) {
+                hasAllMissing = true;
             }
         }
-        return false;
+        return hasAllMissing;
     }
 
-    static final class MissingSymbolCheck implements QuietCloseable {
-        final int columnIndex;
-        final ObjList<Function> values;
+    static final class MissingSymbolValue {
+        static final int KEY_UNBOUND = Integer.MIN_VALUE;
+        private final int bindIndex;
+        private final @Nullable String bindName;
+        private final @Nullable String constant;
+        private final boolean isBindVariable;
 
-        MissingSymbolCheck(int columnIndex, ObjList<Function> values) {
+        private MissingSymbolValue(boolean isBindVariable, int bindIndex, @Nullable String bindName, @Nullable String constant) {
+            this.isBindVariable = isBindVariable;
+            this.bindIndex = bindIndex;
+            this.bindName = bindName;
+            this.constant = constant;
+        }
+
+        static MissingSymbolValue constant(@Nullable CharSequence value) {
+            return new MissingSymbolValue(false, -1, null, value != null ? Chars.toString(value) : null);
+        }
+
+        static MissingSymbolValue indexedBind(int bindIndex) {
+            return new MissingSymbolValue(true, bindIndex, null, null);
+        }
+
+        static MissingSymbolValue namedBind(String bindName) {
+            return new MissingSymbolValue(true, -1, bindName, null);
+        }
+
+        boolean isUnbound(SqlExecutionContext context) {
+            if (!isBindVariable) {
+                return false;
+            }
+            final BindVariableService vars = context.getBindVariableService();
+            if (vars == null) {
+                return true;
+            }
+            final Function fn = bindName != null ? vars.getFunction(bindName) : vars.getFunction(bindIndex);
+            return fn == null;
+        }
+
+        int resolveKey(SymbolMapReader reader, SqlExecutionContext context, StringSink sink) {
+            if (!isBindVariable) {
+                return constant == null ? SymbolTable.VALUE_IS_NULL : reader.keyOf(constant);
+            }
+            final BindVariableService vars = context.getBindVariableService();
+            if (vars == null) {
+                return KEY_UNBOUND;
+            }
+            final Function fn = bindName != null ? vars.getFunction(bindName) : vars.getFunction(bindIndex);
+            if (fn == null) {
+                return KEY_UNBOUND;
+            }
+            final int tag = ColumnType.tagOf(fn.getType());
+            return switch (tag) {
+                case ColumnType.NULL -> SymbolTable.VALUE_IS_NULL;
+                case ColumnType.VARCHAR -> {
+                    final Utf8Sequence utf8 = fn.getVarcharA(null);
+                    if (utf8 == null) {
+                        yield SymbolTable.VALUE_IS_NULL;
+                    }
+                    sink.clear();
+                    if (!Utf8s.utf8ToUtf16(utf8, sink)) {
+                        yield SymbolTable.VALUE_IS_NULL;
+                    }
+                    yield reader.keyOf(sink);
+                }
+                case ColumnType.STRING, ColumnType.SYMBOL -> {
+                    final CharSequence cs = fn.getStrA(null);
+                    yield cs == null ? SymbolTable.VALUE_IS_NULL : reader.keyOf(cs);
+                }
+                case ColumnType.CHAR -> {
+                    final char c = fn.getChar(null);
+                    if (c == 0) {
+                        yield SymbolTable.VALUE_IS_NULL;
+                    }
+                    sink.clear();
+                    sink.put(c);
+                    yield reader.keyOf(sink);
+                }
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> {
+                    final long v = switch (tag) {
+                        case ColumnType.BYTE -> fn.getByte(null);
+                        case ColumnType.SHORT -> fn.getShort(null);
+                        case ColumnType.INT -> Numbers.intToLong(fn.getInt(null));
+                        default -> fn.getLong(null);
+                    };
+                    if (v == Numbers.LONG_NULL) {
+                        yield SymbolTable.VALUE_IS_NULL;
+                    }
+                    sink.clear();
+                    sink.put(v);
+                    yield reader.keyOf(sink);
+                }
+                default -> KEY_UNBOUND;
+            };
+        }
+    }
+
+    static final class MissingSymbolCheck {
+        static final int STATUS_ALL_MISSING = 1;
+        static final int STATUS_PRESENT = 0;
+        static final int STATUS_UNBOUND = -1;
+        final int columnIndex;
+        final ObjList<MissingSymbolValue> values;
+
+        MissingSymbolCheck(int columnIndex, ObjList<MissingSymbolValue> values) {
             this.columnIndex = columnIndex;
             this.values = values;
         }
 
-        int resolveSingleKey(SymbolMapReader reader, SymbolTableSource source, SqlExecutionContext context, StringSink sink) throws SqlException {
-            final Function fn = values.getQuick(0);
-            fn.init(source, context);
-            if (ColumnType.tagOf(fn.getType()) == ColumnType.VARCHAR) {
-                final Utf8Sequence utf8 = fn.getVarcharA(null);
-                if (utf8 == null) {
-                    return SymbolTable.VALUE_IS_NULL;
-                }
-                sink.clear();
-                if (!Utf8s.utf8ToUtf16(utf8, sink)) {
-                    return SymbolTable.VALUE_IS_NULL;
-                }
-                return reader.keyOf(sink);
-            }
-            final CharSequence cs = fn.getStrA(null);
-            return cs == null ? SymbolTable.VALUE_IS_NULL : reader.keyOf(cs);
-        }
-
-        boolean areAllValuesMissing(SymbolMapReader reader, SymbolTableSource source, SqlExecutionContext context, StringSink sink) throws SqlException {
+        int checkValues(SymbolMapReader reader, SqlExecutionContext context, StringSink sink) {
+            boolean isAllMissing = values.size() > 0;
             for (int i = 0, n = values.size(); i < n; i++) {
-                final Function fn = values.getQuick(i);
-                fn.init(source, context);
-                if (ColumnType.tagOf(fn.getType()) == ColumnType.VARCHAR) {
-                    final Utf8Sequence utf8 = fn.getVarcharA(null);
-                    if (utf8 == null) {
-                        return false;
-                    }
-                    sink.clear();
-                    if (!Utf8s.utf8ToUtf16(utf8, sink)) {
-                        return false;
-                    }
-                    if (reader.keyOf(sink) != SymbolTable.VALUE_NOT_FOUND) {
-                        return false;
-                    }
-                } else {
-                    final CharSequence cs = fn.getStrA(null);
-                    if (cs == null || reader.keyOf(cs) != SymbolTable.VALUE_NOT_FOUND) {
-                        return false;
-                    }
+                final int key = values.getQuick(i).resolveKey(reader, context, sink);
+                if (key == MissingSymbolValue.KEY_UNBOUND) {
+                    return STATUS_UNBOUND;
+                }
+                if (key != SymbolTable.VALUE_NOT_FOUND) {
+                    isAllMissing = false;
                 }
             }
-            return values.size() > 0;
+            return isAllMissing ? STATUS_ALL_MISSING : STATUS_PRESENT;
         }
 
-        @Override
-        public void close() {
-            Misc.freeObjList(values);
+        boolean hasUnboundBind(SqlExecutionContext context) {
+            for (int i = 0, n = values.size(); i < n; i++) {
+                if (values.getQuick(i).isUnbound(context)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        int resolveSingleKey(SymbolMapReader reader, SqlExecutionContext context, StringSink sink) {
+            return values.getQuick(0).resolveKey(reader, context, sink);
         }
     }
 

@@ -271,16 +271,22 @@ public class BatchSmallDataTest extends AbstractCairoTest {
                     "SELECT a.v, b.w FROM a JOIN b ON a.k = b.k ORDER BY a.v, b.w",
                     "SELECT a.v, b.w FROM a LEFT JOIN b ON a.k = b.k AND b.w > 3 ORDER BY a.v, b.w",
                     "SELECT a.v, b.w FROM a FULL JOIN b ON a.k = b.k AND b.w > 3 ORDER BY a.v, b.w",
-                    "SELECT b.k, sum(a.v) s FROM a JOIN b ON a.k = b.k JOIN b c ON b.k = c.k GROUP BY b.k ORDER BY b.k",
                     "SELECT count(*), sum(a.v + b.w) FROM a CROSS JOIN b",
                     "SELECT count(*), sum(a.v) FROM a JOIN b ON a.v > b.w * 10",
                     "SELECT k, sum(v) s FROM (SELECT k, v FROM a UNION ALL SELECT k, w FROM b) GROUP BY k ORDER BY k",
                     "SELECT a.k, count(*) c FROM a JOIN (SELECT k, max(w) m FROM b GROUP BY k) d ON a.k = d.k GROUP BY a.k ORDER BY a.k",
+            }) {
+                assertLaunches(true, sql, engine, compiler, context, runtime);
+            }
+            // Queries whose work bound exceeds one batch or that open a shared result under explicit I/O stay on the
+            // owner in mapped mode while explicit I/O dispatches them to a worker.
+            for (String sql : new String[]{
+                    "SELECT b.k, sum(a.v) s FROM a JOIN b ON a.k = b.k JOIN b c ON b.k = c.k GROUP BY b.k ORDER BY b.k",
                     // shared rows that their readers take as they come, and some that are stored
                     "SELECT a.k, sum(a.v) s FROM a JOIN b ON a.k = b.k GROUP BY a.k HAVING sum(a.v) > (SELECT sum(a.v) / 9 FROM a JOIN b ON a.k = b.k) ORDER BY a.k",
                     "WITH g AS (SELECT k, sum(v) s FROM a GROUP BY k) SELECT k FROM g WHERE s = (SELECT max(s) FROM g) ORDER BY k",
             }) {
-                assertLaunches(true, sql, engine, compiler, context, runtime);
+                assertLaunches(!isExplicitRead(), sql, engine, compiler, context, runtime);
             }
         });
     }
@@ -558,9 +564,10 @@ public class BatchSmallDataTest extends AbstractCairoTest {
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = compiler.compile("SELECT count(*), sum(v) FROM t WHERE v > 0", context).getRecordCursorFactory()) {
                 assertLaunches(true, "count\tsum\n2048\t2098176\n", factory, context, runtime);
-                // 2_049 rows fits in one 16_384-row morsel, so activeDriverCount == 1 runs on the owner with zero launches
+                // 2_049 rows fits in one 16_384-row mapped morsel (zero launches in mmap), while explicit I/O
+                // dispatches non-small scans (> 1 batch) to a worker.
                 engine.execute("INSERT INTO t VALUES (1, 2_049)", context);
-                assertLaunches(true, "count\tsum\n2049\t2100225\n", factory, context, runtime);
+                assertLaunches(!isExplicitRead(), "count\tsum\n2049\t2100225\n", factory, context, runtime);
                 // Growing past one morsel (16_385 rows) spawns parallel workers
                 engine.execute("INSERT INTO t SELECT ((x + 2_049) % 10)::INT, x + 2_049 FROM long_sequence(14_336)", context);
                 assertLaunches(false, "count\tsum\n16385\t134242305\n", factory, context, runtime);

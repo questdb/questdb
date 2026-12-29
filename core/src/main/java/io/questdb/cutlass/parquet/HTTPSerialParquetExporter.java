@@ -62,6 +62,9 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
     // Borrowed from ExportQueryProcessorState via setup methods; not owned.
     private ParquetExportMode exportMode;
     private RecordCursor fullCursor;
+    // Set once STREAM_SENDING_DATA | STARTED has been logged for the current export so resuming
+    // from QueryPendingException before or between socket writes never emits a duplicate STARTED row.
+    private boolean isStreamStarted;
     // Set while the export waits for a slow client to read. A resumed process() or the
     // release of the connection, in clearExportResources(), ends such an export.
     private boolean isSuspended;
@@ -81,6 +84,7 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
      * Must be called when the connection drops or the state is cleared.
      */
     public void clearExportResources() {
+        isStreamStarted = false;
         final boolean isCutOff = isSuspended;
         isSuspended = false;
         Throwable cleanupFailure = null;
@@ -343,7 +347,8 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
             LOG.debug().$("hybrid stream export progress (resume) [id=").$hexPadded(task.getCopyID())
                     .$(", exported totalRows=").$(exporter.getTotalRows())
                     .$(']').$();
-        } else {
+        } else if (!isStreamStarted) {
+            isStreamStarted = true;
             copyExportContext.updateStatus(CopyExportRequestTask.Phase.STREAM_SENDING_DATA, CopyExportRequestTask.Status.STARTED, null, Numbers.INT_NULL, null, 0, task.getTableName(), task.getCopyID());
         }
 
@@ -381,7 +386,8 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
                     .$(", exported totalRows=").$(exporter.getTotalRows())
                     .$(", partitionIndex=").$(exporter.getCurrentPartitionIndex())
                     .$(']').$();
-        } else {
+        } else if (!isStreamStarted) {
+            isStreamStarted = true;
             copyExportContext.updateStatus(CopyExportRequestTask.Phase.STREAM_SENDING_DATA, CopyExportRequestTask.Status.STARTED, null, Numbers.INT_NULL, null, 0, task.getTableName(), task.getCopyID());
         }
 

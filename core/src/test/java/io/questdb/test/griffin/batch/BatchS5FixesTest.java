@@ -189,7 +189,7 @@ public class BatchS5FixesTest extends AbstractCairoTest {
                         // IN-subquery MUST copy (observer == 0), never pin disk snapshot for in-memory slot frames!
                         for (String sql : new String[]{
                                 "SELECT id, str FROM main_lv WHERE str::SYMBOL IN (SELECT s FROM lv_str) OR id = -1 ORDER BY id",
-                                "SELECT id, sym FROM main_lv WHERE sym IN (SELECT s FROM lv_str) ORDER BY id"
+                                "SELECT id, sym FROM main_lv WHERE sym IN (SELECT s FROM lv_str) OR id = -1 ORDER BY id"
                         }) {
                             zeroCopyFlag.set(-1);
                             assertBatchMatchesLegacy(sql);
@@ -199,7 +199,7 @@ public class BatchS5FixesTest extends AbstractCairoTest {
 
                         // Keep outer cursor open after reading row 0 while refreshing and dropping the live view:
                         // must NOT UAF the LiveViewInMemoryTier slot buffer!
-                        final String sql = "SELECT id, sym FROM main_lv WHERE sym IN (SELECT s FROM lv_str) ORDER BY id";
+                        final String sql = "SELECT id, sym FROM main_lv WHERE sym IN (SELECT s FROM lv_str) OR id = -1 ORDER BY id";
                         final StringSink expected = new StringSink();
                         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                         sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
@@ -303,36 +303,40 @@ public class BatchS5FixesTest extends AbstractCairoTest {
             execute("INSERT INTO big_sym SELECT CASE WHEN x = 1 THEN NULL WHEN x = 3000 THEN 'café' ELSE 's' || (x % 15) END FROM long_sequence(4_500)");
 
             final AtomicInteger zeroCopyFlag = new AtomicInteger(-1);
+            final String previousReadMode = configuration.getBatchReadMode().getName();
+            // Pin mmap read mode because these assertions verify SingleFrame and multi-batch native mmap zero-copy.
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
             engine.getBatchTestHooks().setTextSlotZeroCopyObserver(zeroCopyFlag::set);
             final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();
             try {
                 // 1. Single-frame STRING table -> ZERO-COPY (observer == 1, no ColumnBuffer opened)!
+                //    OR id = -1 keeps unindexed sym IN/NOT IN on InSymbolCursorFunctionFactory instead of Hash Semi/Anti Join.
                 zeroCopyFlag.set(-1);
-                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM small_str) ORDER BY id");
+                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM small_str) OR id = -1 ORDER BY id");
                 Assert.assertEquals("SingleFrame STRING subquery must use zero-copy path", 1, zeroCopyFlag.get());
 
                 // 2. Single-batch STRING with NULL -> ZERO-COPY!
                 zeroCopyFlag.set(-1);
-                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM small_str_null) ORDER BY id");
+                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM small_str_null) OR id = -1 ORDER BY id");
                 Assert.assertEquals("SingleFrame STRING subquery with NULL must use zero-copy path", 1, zeroCopyFlag.get());
 
                 // 3. NOT IN with single-batch STRING + NULL -> ZERO-COPY!
                 zeroCopyFlag.set(-1);
-                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym NOT IN (SELECT s FROM small_str_null) ORDER BY id");
+                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym NOT IN (SELECT s FROM small_str_null) OR id = -1 ORDER BY id");
                 Assert.assertEquals("NOT IN SingleFrame STRING must use zero-copy path", 1, zeroCopyFlag.get());
 
                 // 4. Non-SingleFrame single-batch STRING (ORDER BY + LIMIT, DISTINCT, computed, smallDataShared) -> ZERO-COPY!
                 for (String sql : new String[]{
-                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM small_str ORDER BY s DESC LIMIT 3) ORDER BY id",
-                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT DISTINCT s FROM small_str) ORDER BY id",
-                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT 's' || x FROM long_sequence(10)) ORDER BY id",
-                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT 's4' FROM long_sequence(50)) ORDER BY id",
-                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM absent_str) ORDER BY id",
-                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT NULL FROM long_sequence(5)) ORDER BY id",
-                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM empty_str) ORDER BY id",
-                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM empty_vch) ORDER BY id",
-                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM empty_sym) ORDER BY id",
-                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT NULL FROM long_sequence(0)) ORDER BY id"
+                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM small_str ORDER BY s DESC LIMIT 3) OR id = -1 ORDER BY id",
+                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT DISTINCT s FROM small_str) OR id = -1 ORDER BY id",
+                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT 's' || x FROM long_sequence(10)) OR id = -1 ORDER BY id",
+                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT 's4' FROM long_sequence(50)) OR id = -1 ORDER BY id",
+                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM absent_str) OR id = -1 ORDER BY id",
+                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT NULL FROM long_sequence(5)) OR id = -1 ORDER BY id",
+                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM empty_str) OR id = -1 ORDER BY id",
+                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM empty_vch) OR id = -1 ORDER BY id",
+                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM empty_sym) OR id = -1 ORDER BY id",
+                        "SELECT id, sym FROM main_t WHERE sym IN (SELECT NULL FROM long_sequence(0)) OR id = -1 ORDER BY id"
                 }) {
                     zeroCopyFlag.set(-1);
                     assertBatchMatchesLegacy(sql);
@@ -343,7 +347,7 @@ public class BatchS5FixesTest extends AbstractCairoTest {
                 engine.getBatchTestHooks().setSmallDataShared(true);
                 try {
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM small_str WHERE k > 1) ORDER BY id");
+                    assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM small_str WHERE k > 1) OR id = -1 ORDER BY id");
                     Assert.assertEquals("Filtered non-SingleFrame STRING subquery must use zero-copy path", 1, zeroCopyFlag.get());
 
                     zeroCopyFlag.set(-1);
@@ -374,21 +378,21 @@ public class BatchS5FixesTest extends AbstractCairoTest {
 
                 // 5. Multi-batch (> 2,048 rows) native mmap STRING -> multi-chunk zero-copy (observer == 1), exact LEGACY parity!
                 zeroCopyFlag.set(-1);
-                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_str) ORDER BY id");
+                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_str) OR id = -1 ORDER BY id");
                 Assert.assertEquals("Multi-batch native mmap STRING subquery must use multi-chunk zero-copy path", 1, zeroCopyFlag.get());
 
                 // 6. Multi-batch starting with LAYOUT_ABSENT batch 1 followed by LAYOUT_STRING batch 2!
-                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM absent_str UNION ALL SELECT s FROM small_str) ORDER BY id");
+                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM absent_str UNION ALL SELECT s FROM small_str) OR id = -1 ORDER BY id");
 
                 // 7. Single-batch & multi-batch VARCHAR and SYMBOL subqueries -> exact LEGACY parity!
-                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT 's4'::SYMBOL FROM long_sequence(5)) ORDER BY id");
-                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_vch WHERE s IS NOT NULL LIMIT 10) ORDER BY id");
-                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_vch) ORDER BY id");
-                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_sym LIMIT 10) ORDER BY id");
-                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_sym) ORDER BY id");
+                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT 's4'::SYMBOL FROM long_sequence(5)) OR id = -1 ORDER BY id");
+                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_vch WHERE s IS NOT NULL LIMIT 10) OR id = -1 ORDER BY id");
+                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_vch) OR id = -1 ORDER BY id");
+                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_sym LIMIT 10) OR id = -1 ORDER BY id");
+                assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_sym) OR id = -1 ORDER BY id");
 
                 // 8. Pooled factory reuse across single-batch zero-copy -> multi-batch -> single-batch zero-copy -> empty!
-                final String reuseSql = "SELECT count() FROM main_t WHERE sym IN (SELECT s FROM big_str LIMIT $1)";
+                final String reuseSql = "SELECT count() FROM main_t WHERE sym IN (SELECT s FROM big_str LIMIT $1) OR id = -1";
                 final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 bindVariableService.clear();
@@ -443,10 +447,10 @@ public class BatchS5FixesTest extends AbstractCairoTest {
                 try {
                     // Single-batch zero-copy with suspend/resume.
                     suspends.set(0);
-                    assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM small_str) ORDER BY id");
+                    assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM small_str) OR id = -1 ORDER BY id");
                     // Multi-batch spill with suspend/resume between batch 1 peek and batch 2!
                     suspends.set(0);
-                    assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_str) ORDER BY id");
+                    assertBatchMatchesLegacy("SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_str) OR id = -1 ORDER BY id");
                 } finally {
                     shouldSuspend.set(false);
                     engine.getBatchTestHooks().setPendingInjection(null);
@@ -486,7 +490,7 @@ public class BatchS5FixesTest extends AbstractCairoTest {
                 });
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     abortCtx.setQueryEngine(QueryEngine.BATCH);
-                    final String abortSql = "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_str) ORDER BY id";
+                    final String abortSql = "SELECT id, sym FROM main_t WHERE sym IN (SELECT s FROM big_str) OR id = -1 ORDER BY id";
                     try (RecordCursorFactory pooled = compiler.compile(abortSql, abortCtx).getRecordCursorFactory()) {
                         boolean aborted = false;
                         try (RecordCursor c = pooled.getCursor(abortCtx)) {
@@ -528,7 +532,7 @@ public class BatchS5FixesTest extends AbstractCairoTest {
                 cancelCtx.setQueryEngine(QueryEngine.BATCH);
                 boolean interrupted = false;
                 try (SqlCompiler compiler = engine.getSqlCompiler();
-                     RecordCursorFactory f = compiler.compile("SELECT id FROM main_t WHERE sym IN (SELECT s FROM big_str)", cancelCtx).getRecordCursorFactory();
+                     RecordCursorFactory f = compiler.compile("SELECT id FROM main_t WHERE sym IN (SELECT s FROM big_str) OR id = -1", cancelCtx).getRecordCursorFactory();
                      RecordCursor c = f.getCursor(cancelCtx)) {
                     while (c.hasNext()) {
                         // drain until interrupted
@@ -539,6 +543,7 @@ public class BatchS5FixesTest extends AbstractCairoTest {
                 }
                 Assert.assertTrue("expected CircuitBreaker interruption in multi-batch IN subquery", interrupted);
             } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, previousReadMode);
                 engine.getBatchTestHooks().setTextSlotZeroCopyObserver(null);
                 sqlExecutionContext.setQueryEngine(previousEngine2);
             }
@@ -784,6 +789,10 @@ public class BatchS5FixesTest extends AbstractCairoTest {
                             context
                     );
 
+                    // Pin mmap so explicit I/O read buffers for 5x524 KiB rows do not consume >2.5 MiB of the
+                    // tight 4 MiB MemoryTurns budget meant to serialize UNNEST JSON parsing across 4 workers.
+                    final String previousReadMode = configuration.getBatchReadMode().getName();
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
                     final QueryEngine previousEngine = context.getQueryEngine();
                     context.setQueryEngine(QueryEngine.BATCH);
@@ -816,6 +825,7 @@ public class BatchS5FixesTest extends AbstractCairoTest {
                             }
                         }
                     } finally {
+                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, previousReadMode);
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                         context.setQueryEngine(previousEngine);
                     }

@@ -553,7 +553,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             // and a bound of the scan's intervals; runtime intervals, and table functions
             new PlanSplitShape("SELECT id, v FROM t WHERE v - 95 > (SELECT id % 7 FROM t LIMIT 1)", true, true),
             new PlanSplitShape("SELECT id, v < (SELECT v FROM t LIMIT 3, 4) l FROM t WHERE id < 30", false, 1, true),
-            new PlanSplitShape("SELECT id FROM t WHERE k IN (SELECT k FROM t LIMIT 2) AND id < 40", false, 1, true),
+            new PlanSplitShape("SELECT id FROM t WHERE k IN (SELECT k FROM t LIMIT 2) AND id < 40", false, 0, true),
             new PlanSplitShape("SELECT id, v FROM t WHERE ts < (SELECT ts FROM t LIMIT 5, 6)", false, 1, true),
             new PlanSplitShape("SELECT id, v FROM t WHERE ts < dateadd('y', 100, now()) AND id < 9", false, true),
             new PlanSplitShape("SELECT x, x * 2 y FROM long_sequence(100) WHERE x % 3 = 0", false, true),
@@ -581,6 +581,63 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     // a join whose ON condition waits for WAL, over the tables of createPlanSplitTables and the WAL table waiting
     private static final String PLAN_SPLIT_WAITING_JOIN = "SELECT t.id, u.w FROM t LEFT JOIN u ON t.k = u.k AND (t.id = 1 OR wait_wal_table('waiting')) "
             + "WHERE t.id % 1_000 < $1";
+
+    @Test
+    public void testMissingSymbolCheckPreservesUnboundBindVariableError() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sym_bind (sym1 SYMBOL, sym2 SYMBOL, s VARCHAR)");
+            execute("INSERT INTO sym_bind VALUES ('a', 'b', 'foobar'), ('c', 'd', 'baz')");
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                // Non-deferrable predicates (LIKE) keep isDeferrableNative == false, exercising
+                // BatchFilter.checkAllMissingSymbols() before predicate.open(). When a compiled
+                // factory is executed with a cleared BindVariableService, an unbound bind variable
+                // must still throw SqlException at the exact position even when another conjunct
+                // references a nonexistent symbol.
+                final String[] sqls = {
+                        "SELECT * FROM sym_bind WHERE sym1 = $1 AND sym2 = 'nonexistent' AND s LIKE 'foo%'",
+                        "SELECT * FROM sym_bind WHERE sym2 = 'nonexistent' AND sym1 = $1 AND s LIKE 'foo%'",
+                        "SELECT * FROM sym_bind WHERE sym1 IN ('a', $1) AND sym2 = 'nonexistent' AND s LIKE 'foo%'",
+                        "SELECT * FROM sym_bind WHERE sym1 = :missing_bind AND sym2 = 'nonexistent' AND s LIKE 'foo%'"
+                };
+                final int[] expectedPositions = {36, 61, 43, 0};
+                final String[] expectedMessages = {
+                        "undefined bind variable: 0",
+                        "undefined bind variable: 0",
+                        "undefined bind variable: 0",
+                        "undefined bind variable: :missing_bind"
+                };
+                for (int i = 0; i < sqls.length; i++) {
+                    final String sql = sqls[i];
+                    bindVariableService.clear();
+                    if (i == 3) {
+                        bindVariableService.setStr("missing_bind", "a");
+                    } else {
+                        bindVariableService.setStr(0, "a");
+                    }
+                    try (RecordCursorFactory factory = select(sql)) {
+                        // With all bind variables defined, sym2 = 'nonexistent' yields 0 rows.
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertFalse(sql, cursor.hasNext());
+                        }
+                        // Clearing bind variables before execution must raise SqlException, not 0 rows.
+                        bindVariableService.clear();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            cursor.hasNext();
+                            Assert.fail("expected SqlException for unbound bind variable in: " + sql);
+                        } catch (SqlException e) {
+                            Assert.assertEquals(sql, expectedPositions[i], e.getPosition());
+                            TestUtils.assertContains(e.getFlyweightMessage(), expectedMessages[i]);
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+        });
+    }
 
     @Test
     public void testSymbolSlotInitializesOncePerExecution() throws Exception {
@@ -977,7 +1034,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     "select ts, sum(id) from readings sample by 15s fill(prev) align to first observation",
                     "show columns from readings"
             };
-            try (BatchEngineTest.PlanCapacityWorkers ignored = new BatchEngineTest.PlanCapacityWorkers(2);
+            try (AbstractBatchEngineTest.PlanCapacityWorkers ignored = new AbstractBatchEngineTest.PlanCapacityWorkers(2);
                  SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 2).with(sqlExecutionContext.getSecurityContext());
                  SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 2).with(sqlExecutionContext.getSecurityContext())) {
                 left.setQueryEngine(QueryEngine.BATCH);
@@ -1479,9 +1536,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                 assertPlanSplitRows(plan, context, expected, isOrdered);
                             }
                             Assert.assertEquals(shape.sql, counts(0) + " classes=0 programs=0", counts.take());
-                            // three at once take the plan's execution and build two, of which one stays as the spare
+                            // three at once take the plan's execution and build two, which stay pooled for later rounds
                             for (int round = 0; round < 3; round++) {
-                                final int generated = shape.isDescribed ? 0 : round == 0 ? 2 : 1;
+                                final int generated = shape.isDescribed ? 0 : round == 0 ? 2 : 0;
                                 assertPlanSplitRowsConcurrently(plan, contexts, expected, isOrdered);
                                 TestUtils.assertContains(shape.sql + ", round " + round, counts.take(),
                                         counts(generated * generations) + " classes=0 programs=" + (shape.isDescribed ? "0" : ""));
@@ -2168,8 +2225,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         for (int round = 0; round < 3; round++) {
                             final int created = TestCloseCounterFunctionFactory.created();
                             assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                            // three at once take the plan's execution and the spare, and build the others
-                            final int executions = round == 0 ? 2 : 1;
+                            // three at once take the plan's execution and build two on round 0; the pool keeps all three
+                            final int executions = round == 0 ? 2 : 0;
                             final String executed = counts.take();
                             if (isDescribed) {
                                 Assert.assertEquals("round " + round, instantiations(0, 3 * executions), executed);
@@ -2289,7 +2346,15 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             // the keys of an index read: the scan instantiates the sub-query's descriptors before the filter of its
             // segment and the LIMIT
             createDescribedTables(engine, sqlExecutionContext);
-            assertInstantiationIsInert("SELECT * FROM ti WHERE k IN (SELECT k FROM ti WHERE id = 3) AND id < 60 LIMIT $1", 12, true);
+            // ti has 20,000 rows (> MAX_INDEXED_SYMBOL_SET_ROWS), so k IN lowers to Hash Semi Join (15 descriptors)
+            assertInstantiationIsInert("SELECT * FROM ti WHERE k IN (SELECT k FROM ti WHERE id = 3) AND id < 60 LIMIT $1", 15, true);
+            // small indexed table keeps the index-read symbol-set subquery path (12 descriptors)
+            execute("""
+                    CREATE TABLE tsm AS (
+                        SELECT x id, ('k' || (x % 5))::SYMBOL k, (x % 100)::DOUBLE v, (x * 1_000_000)::TIMESTAMP ts
+                        FROM long_sequence(100)
+                    ), INDEX(k) TIMESTAMP(ts) PARTITION BY HOUR""");
+            assertInstantiationIsInert("SELECT * FROM tsm WHERE k IN (SELECT k FROM tsm WHERE id = 3) AND id < 60 LIMIT $1", 12, true);
         });
     }
 
@@ -2870,17 +2935,23 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createPlanSplitTables(engine, sqlExecutionContext);
             createDescribedTables(engine, sqlExecutionContext);
+            execute("""
+                    CREATE TABLE tsm AS (
+                        SELECT x id, ('k' || (x % 5))::SYMBOL k, (x % 100)::DOUBLE v, (x * 1_000_000)::TIMESTAMP ts
+                        FROM long_sequence(100)
+                    ), INDEX(k) TIMESTAMP(ts) PARTITION BY HOUR""");
             final String[] queries = {
-                    // the pipeline, the segment, its input, the scan, the filter of its drivers; the sub-query's pipeline,
-                    // segment, input, scan, filter and projection
+                    // ti has 20,000 rows (> MAX_INDEXED_SYMBOL_SET_ROWS): Hash Semi Join (1 generation, 14 descriptors)
                     "SELECT id, k FROM ti WHERE k IN (SELECT k FROM ti WHERE id = 3) AND id < 60",
+                    // small indexed table: index read whose keys a sub-query reads (2 generations, 11 descriptors)
+                    "SELECT id, k FROM tsm WHERE k IN (SELECT k FROM tsm WHERE id = 3) AND id < 60",
                     // the pipeline, the segment, its input, the scan, the projection; the sub-query's pipeline, segment,
                     // input, scan, filter and projection
                     "SELECT id, v FROM t WHERE ts < (SELECT ts FROM t WHERE id = 12)",
                     // the pipeline and the source
                     "SELECT * FROM generate_series(1, 9, 2)"
             };
-            final String[] compiled = {instantiations(2, 11), instantiations(2, 11), instantiations(1, 2)};
+            final String[] compiled = {instantiations(1, 14), instantiations(2, 11), instantiations(2, 11), instantiations(1, 2)};
             try (SqlExecutionContextImpl left = newPlanSplitContext(); InstantiationCounts counts = new InstantiationCounts(engine)) {
                 for (int i = 0; i < queries.length; i++) {
                     final StringSink expected = new StringSink();
@@ -3774,14 +3845,14 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             };
             final long[] limits = {640L << 10, 2L << 20, 8L << 20};
             // over explicit reads the limits add what the locators take and the windows of the scan's driver, see
-            // BatchEngineTest.locatorReadLimit: a locator and a copy of id and of a NULL VARCHAR entry of each row the
+            // AbstractBatchEngineTest.locatorReadLimit: a locator and a copy of id and of a NULL VARCHAR entry of each row the
             // sort keeps, all 32_768 of sorted, or the candidates of the LIMIT up to the batch that reaches a compaction
-            // at 12_000, see BatchEngineTest#testWideNativeSortReadsPayloadFromPages; and the window's locators, which
+            // at 12_000, see BatchEngineSortAndLimitTest#testWideNativeSortReadsPayloadFromPages; and the window's locators, which
             // mapped frames keep too
             final long[] readLimits = {
-                    BatchEngineTest.locatorReadLimit(engine, "sorted", limits[0], 32_768, true, 1, new String[]{"payload"}, Integer.BYTES, 16, 0),
-                    BatchEngineTest.locatorReadLimit(engine, "sorted", limits[1], 11_999 + 2_048, true, 2, new String[]{"payload"}, Integer.BYTES, 16, 0),
-                    BatchEngineTest.locatorReadLimit(engine, limits[2], new BatchEngineTest.LocatedRows("wide").skipping("id", "payload").emitting(1, "id", "payload"))
+                    AbstractBatchEngineTest.locatorReadLimit(engine, "sorted", limits[0], 32_768, true, 1, new String[]{"payload"}, Integer.BYTES, 16, 0),
+                    AbstractBatchEngineTest.locatorReadLimit(engine, "sorted", limits[1], 11_999 + 2_048, true, 2, new String[]{"payload"}, Integer.BYTES, 16, 0),
+                    AbstractBatchEngineTest.locatorReadLimit(engine, limits[2], new AbstractBatchEngineTest.LocatedRows("wide").skipping("id", "payload").emitting(1, "id", "payload"))
             };
             // the payload of the rows each operator emits, which the limits leave no room for: 2 KiB a row of sorted, of
             // every row or of the 6_000 of the LIMIT, and at most 1_029 bytes a row of wide
@@ -4896,7 +4967,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     Assert.assertTrue(openWaits.get() > 0);
                     Assert.assertTrue(pipelineWaits.get() > 0);
                     // the LIMIT reads its bound, and so do DISTINCT (which stops at that many groups) and indexed LIMIT (IndexScan.isBrief)
-                    Assert.assertEquals(sql.contains("DISTINCT") || sql.contains("FROM ti WHERE k IN") ? 2 : 1, reads.get());
+                    Assert.assertEquals(sql.contains("DISTINCT") || sql.contains("FROM tsm WHERE k IN") ? 2 : 1, reads.get());
                 } finally {
                     engine.getBatchTestHooks().setPendingInjection(null);
                 }
@@ -5369,10 +5440,10 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             for (int i = 0; i < contexts.size(); i++) {
                 Assert.assertEquals("drivers of context " + i, prepared > 1 ? workerCounts[i] + 1 : prepared, drivers.getQuick(i));
             }
-            // the cursors closed in context order: the plan keeps its own execution and the first one back, of two
+            // the pool retains all three executions across reopens, so none instantiate again
             for (int i = 0; i < contexts.size(); i++) {
                 Assert.assertEquals("reopen " + i, drivers.getQuick(i), readDrivers(batch, contexts.getQuick(i), expected, hasOrder(sql)));
-                assertOpenInstantiates("reopen " + i, counts.take(), i == 2 ? instantiations : null, i);
+                assertOpenInstantiates("reopen " + i, counts.take(), null, i);
             }
             return prepared;
         } finally {

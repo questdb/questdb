@@ -455,6 +455,11 @@ public final class CursorContext implements SqlExecutionContext {
     }
 
     @Override
+    public @Nullable CharSequence getSessionResourceGroup() {
+        return consumer.getSessionResourceGroup();
+    }
+
+    @Override
     public int getSharedQueryWorkerCount() {
         return Math.min(consumer.getSharedQueryWorkerCount(), workerLimit);
     }
@@ -632,6 +637,11 @@ public final class CursorContext implements SqlExecutionContext {
     @Override
     public boolean isPartitionFormatChangeTolerated() {
         return consumer.isPartitionFormatChangeTolerated();
+    }
+
+    @Override
+    public boolean isSessionScoped() {
+        return consumer.isSessionScoped();
     }
 
     @Override
@@ -937,6 +947,11 @@ public final class CursorContext implements SqlExecutionContext {
     @Override
     public void setReaderPoolSupervisor(ResourcePoolSupervisor<TableReader> supervisor) {
         consumer.setReaderPoolSupervisor(supervisor);
+    }
+
+    @Override
+    public void setSessionResourceGroup(@Nullable CharSequence resourceGroup) {
+        consumer.setSessionResourceGroup(resourceGroup);
     }
 
     @Override

@@ -262,7 +262,9 @@ public class BatchGroupMergeTest extends AbstractCairoTest {
                                 Assert.assertTrue(cursor.hasNext());
                                 final long used = context.getMemoryTracker().getUsed();
                                 final long allTexts = (long) groups * textBytes;
-                                Assert.assertEquals(message + ", used " + used, isNative, used < allTexts / 2);
+                                // Only mmap scans of native tables pin pages directly; Parquet and explicit I/O copy key texts.
+                                final boolean hasMappedPages = isNative && !configuration.getBatchReadMode().isExplicit();
+                                Assert.assertEquals(message + ", used " + used, hasMappedPages, used < allTexts / 2);
                                 engine.execute(change, context);
                                 TestUtils.drainWalQueue(engine);
                                 TestUtils.drainPurgeJob(engine);

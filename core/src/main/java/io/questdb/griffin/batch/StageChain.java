@@ -141,6 +141,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     private int tailGroupDriver;
     private int tailGroupMorsel;
     // true when a stage in the trailing native stretch produces a non-shared NativeSymbolTable
+    // or is a writing stage under a query memory limit
     private boolean isTailGroupBlocked;
     // the consumer of the chain keeps its output batches, see BatchPipeline#retainOutput
     private boolean isOutputRetained;
@@ -355,6 +356,8 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 || executionContext.getCairoEngine().getBatchTestHooks().isStageRunDeclined()) {
             return;
         }
+        final MemoryTracker tracker = executionContext.getMemoryTracker();
+        final boolean isMemoryLimited = tracker != null && tracker.hasLimit();
         final int count = operators.size();
         int hi;
         for (int lo = 0; lo < count; lo = hi + 1) {
@@ -362,7 +365,12 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             while (hi < count && operators.getQuick(hi).isNative()) {
                 hi++;
             }
-            final boolean isTailBlocked = hi > lo && hasNonSharedNativeSymbolTable(lo, hi);
+            // Under a query memory limit, fused GroupDriver::push suppresses output.getWrittenBytes()
+            // (setting rowCount to 0), which blinds SlicedInput's byte feedback for writing stages.
+            final boolean isTailBlocked = hi > lo && (
+                    hasNonSharedNativeSymbolTable(lo, hi)
+                            || (isMemoryLimited && hasWritingStage(lo, hi))
+            );
             final boolean isDriverTailGroup = hi == count && tailGroupTarget != null;
             if (isDriverTailGroup && isTailBlocked) {
                 isTailGroupBlocked = true;
@@ -1296,6 +1304,15 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     private boolean hasNonSharedNativeSymbolTable(int lo, int hi) {
         for (int s = lo; s < hi; s++) {
             if (NativeRun.hasNonSharedSymbolTable(operators.getQuick(s))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasWritingStage(int lo, int hi) {
+        for (int s = lo; s < hi; s++) {
+            if (slicedInputs.getQuick(s) != null) {
                 return true;
             }
         }

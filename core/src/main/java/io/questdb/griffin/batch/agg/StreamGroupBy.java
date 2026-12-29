@@ -40,6 +40,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.batch.kernel.NativeRowBatch;
 import io.questdb.griffin.batch.kernel.NativeStreamGroups;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
@@ -106,10 +107,11 @@ final class StreamGroupBy implements BatchOperator {
             groups.open(context);
         }
         isInputPending = isEnded = isLimited = false;
-        hasMemoryLimit = context.getMemoryTracker().hasLimit();
+        final MemoryTracker tracker = context.getMemoryTracker();
+        hasMemoryLimit = tracker != null && tracker.hasLimit();
         groupOutput.open(input);
         // a group goes out in a batch of its own
-        rows.open(context.getMemoryTracker(), false);
+        rows.open(tracker, false);
         handle = groups.openDriver(driver);
         if (key != null) {
             key.attachTo(handle);

@@ -708,6 +708,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             metrics.addMetric(PlanAnalysis.Metric.MORSELS, 1);
         }
         CairoException.rethrowCleanupFailure(leaveMorsel(null));
+        if (!segment.isAlone() && scheduler.isInputEnded(-1)) {
+            finishInput();
+        }
         if (segment.isAlone() && !segment.isLeading()) {
             scheduler.complete();
             return false;

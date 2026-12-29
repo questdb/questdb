@@ -710,15 +710,17 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                                         + " FROM long_sequence(8))",
                                 context
                         );
+                        // Keep projected (v, k) row-group bytes above ParquetFilterState.MIN_MMAP_PAGE_INDEX_RG_BYTES (128 KiB)
+                        // with small 4 KiB data pages so PageIndex pruning is genuinely exercised.
                         engine.execute(
                                 "CREATE TABLE w AS ("
-                                        + "SELECT ((x - 1) / 40 * 100_000 + x)::TIMESTAMP ts,"
+                                        + "SELECT ((x - 1) / 100 * 100_000 + x)::TIMESTAMP ts,"
                                         + " x v,"
-                                        + " ('k' || ((x - 1) / 40 % 97))::SYMBOL k,"
-                                        + " ('k' || ((x - 1) / 40 % 97))::VARCHAR t,"
-                                        + " ((x - 1) / 40 % 97)::INT i,"
-                                        + " ((x - 1) / 40 % 97)::LONG l"
-                                        + " FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY YEAR BYPASS WAL",
+                                        + " ('k' || ((x - 1) / 100 % 97))::SYMBOL k,"
+                                        + " ('k' || ((x - 1) / 100 % 97))::VARCHAR t,"
+                                        + " ((x - 1) / 100 % 97)::INT i,"
+                                        + " ((x - 1) / 100 % 97)::LONG l"
+                                        + " FROM long_sequence(50_000)) TIMESTAMP(ts) PARTITION BY YEAR BYPASS WAL",
                                 context
                         );
                         engine.execute("INSERT INTO w SELECT '2030-01-01'::TIMESTAMP, 0, 'zz', 'zz', 0, 0", context);
@@ -1141,65 +1143,72 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                             + " ON f.k1 = d.k1 AND f.k2 = d.k2 AND f.k3 = d.k3 AND f.k4 = d.k4";
                     final String plainSql = stripRfHint(rfSql);
                     final String expected = rows(plainSql, QueryEngine.LEGACY, compiler, context);
-
-                    // Find tightest single-worker limit where EXPLAIN ANALYZE of the plain join succeeds.
-                    long lo = 32_768L;
-                    long hi = 32_000_000L;
-                    while (hi - lo > 4_096L) {
-                        final long mid = (lo + hi) >>> 1;
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, mid);
-                        final MemoryTracker t = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 501L, MemoryTrackerWorkload.QUERY);
-                        boolean isOk = false;
-                        try {
-                            final SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1);
-                            ctx.with(context.getSecurityContext(), context.getBindVariableService(), null);
-                            ctx.setMemoryTracker(t);
-                            ctx.setQueryEngine(QueryEngine.BATCH);
-                            explain("EXPLAIN ANALYZE " + plainSql, QueryEngine.BATCH, compiler, ctx);
-                            isOk = true;
-                        } catch (CairoException e) {
-                            Assert.assertTrue(e.isOutOfMemory());
-                        } finally {
-                            Assert.assertEquals(0L, t.getUsed());
-                            t.close();
-                        }
-                        if (isOk) {
-                            hi = mid;
-                        } else {
-                            lo = mid;
-                        }
-                    }
-
-                    // Sweep budgets just above the plain join's minimum: RF must degrade cleanly to bypassed: oom
-                    // and return exact rows without leaking memory.
-                    boolean hasBypassedOom = false;
+                    // Pin mmap so explicit I/O read buffers on rf10_probe do not inflate plain min above
+                    // the hash build + optional RF allocation peak this test brackets.
+                    final String previousReadMode = configuration.getBatchReadMode().getName();
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
                     try {
-                        for (long offset = 0L; offset <= 1_048_576L && !hasBypassedOom; offset += 16_384L) {
-                            final long limit = hi + offset;
-                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
-                            final MemoryTracker rfTracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 502L, MemoryTrackerWorkload.QUERY);
+                        // Find tightest single-worker limit where EXPLAIN ANALYZE of the plain join succeeds.
+                        long lo = 32_768L;
+                        long hi = 32_000_000L;
+                        while (hi - lo > 4_096L) {
+                            final long mid = (lo + hi) >>> 1;
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, mid);
+                            final MemoryTracker t = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 501L, MemoryTrackerWorkload.QUERY);
+                            boolean isOk = false;
                             try {
                                 final SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1);
                                 ctx.with(context.getSecurityContext(), context.getBindVariableService(), null);
-                                ctx.setMemoryTracker(rfTracker);
+                                ctx.setMemoryTracker(t);
                                 ctx.setQueryEngine(QueryEngine.BATCH);
-                                final String analyze = explain("EXPLAIN ANALYZE " + rfSql, QueryEngine.BATCH, compiler, ctx);
-                                if (analyze.contains("bypassed: oom")) {
-                                    final String actual = rows(rfSql, QueryEngine.BATCH, compiler, ctx);
-                                    TestUtils.assertEquals(expected, actual);
-                                    hasBypassedOom = true;
-                                }
+                                explain("EXPLAIN ANALYZE " + plainSql, QueryEngine.BATCH, compiler, ctx);
+                                isOk = true;
                             } catch (CairoException e) {
-                                Assert.assertTrue("unexpected non-OOM error at limit=" + limit + ": " + e.getMessage(), e.isOutOfMemory());
+                                Assert.assertTrue(e.isOutOfMemory());
                             } finally {
-                                Assert.assertEquals("RF OOM path leaked memory at limit=" + limit, 0L, rfTracker.getUsed());
-                                rfTracker.close();
+                                Assert.assertEquals(0L, t.getUsed());
+                                t.close();
+                            }
+                            if (isOk) {
+                                hi = mid;
+                            } else {
+                                lo = mid;
                             }
                         }
+
+                        // Sweep budgets just above the plain join's minimum: RF must degrade cleanly to bypassed: oom
+                        // and return exact rows without leaking memory.
+                        boolean hasBypassedOom = false;
+                        try {
+                            for (long offset = 0L; offset <= 1_048_576L && !hasBypassedOom; offset += 16_384L) {
+                                final long limit = hi + offset;
+                                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                                final MemoryTracker rfTracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 502L, MemoryTrackerWorkload.QUERY);
+                                try {
+                                    final SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1);
+                                    ctx.with(context.getSecurityContext(), context.getBindVariableService(), null);
+                                    ctx.setMemoryTracker(rfTracker);
+                                    ctx.setQueryEngine(QueryEngine.BATCH);
+                                    final String analyze = explain("EXPLAIN ANALYZE " + rfSql, QueryEngine.BATCH, compiler, ctx);
+                                    if (analyze.contains("bypassed: oom")) {
+                                        final String actual = rows(rfSql, QueryEngine.BATCH, compiler, ctx);
+                                        TestUtils.assertEquals(expected, actual);
+                                        hasBypassedOom = true;
+                                    }
+                                } catch (CairoException e) {
+                                    Assert.assertTrue("unexpected non-OOM error at limit=" + limit + ": " + e.getMessage(), e.isOutOfMemory());
+                                } finally {
+                                    Assert.assertEquals("RF OOM path leaked memory at limit=" + limit, 0L, rfTracker.getUsed());
+                                    rfTracker.close();
+                                }
+                            }
+                        } finally {
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        }
+                        Assert.assertTrue("expected optional RF to degrade cleanly to bypassed: oom (plain min=" + hi + ")", hasBypassedOom);
                     } finally {
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, previousReadMode);
                     }
-                    Assert.assertTrue("expected optional RF to degrade cleanly to bypassed: oom (plain min=" + hi + ")", hasBypassedOom);
                 },
                 configuration,
                 LOG

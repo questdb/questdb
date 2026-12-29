@@ -44,12 +44,15 @@ import io.questdb.cutlass.parquet.CopyExportRequestTask;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
+import io.questdb.mp.continuation.FiberWaitCoordinator;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
 import io.questdb.std.CharSequenceObjHashMap;
@@ -706,6 +709,78 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             stream_sending_data\tfinished\t
                             success\tfinished\t
                             """);
+                });
+    }
+
+    @Test
+    public void testExportPendingBeforeFirstWriteDoesNotDuplicateStartedLog() throws Exception {
+        // Suspending on QueryPendingException inside drainHybridFrames (e.g. async I/O wait)
+        // before any socket send leaves exporter.onResume() false on resume. HTTPSerialParquetExporter
+        // must still emit exactly one stream_sending_data | started row in sys.copy_export_log.
+        final AtomicInteger pendingCount = new AtomicInteger();
+        new HttpQueryTestBuilder()
+                .withTempFolder(root)
+                .withWorkerCount(1)
+                .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder())
+                .withTelemetry(false)
+                .withCopyExportRoot(root + "/export")
+                .withCopyInputRoot(root + "/export")
+                .run((engine, sqlExecutionContext) -> {
+                    engine.execute("""
+                            CREATE TABLE pend AS (
+                                SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(5_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""", sqlExecutionContext);
+                    engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
+                        if (stage != BatchTestHooks.OPEN_STEP && pendingCount.incrementAndGet() <= 3) {
+                            sink.accept(new TaskWait() {
+                                @Override
+                                public void arm(Runnable wake) {
+                                    wake.run();
+                                }
+
+                                @Override
+                                public void close() {
+                                }
+
+                                @Override
+                                public int getReason() {
+                                    return FiberWaitCoordinator.REASON_PROGRESS;
+                                }
+                            });
+                            throw QueryPendingException.INSTANCE;
+                        }
+                    });
+                    final String firstExportId;
+                    try (TestHttpClient httpClient = new TestHttpClient(); DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
+                        httpClient.setKeepConnection(true);
+                        exportParquet(httpClient, sink, "SELECT /*+ query_engine(batch) */ x, ts FROM pend");
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, "SELECT x, ts FROM pend", "pend_resumed.parquet", "ts");
+                        Assert.assertTrue("expected QueryPendingException suspensions during export", pendingCount.get() >= 3);
+                        firstExportId = lastExportLogId(engine, sqlExecutionContext);
+                        assertExportLog(engine, sqlExecutionContext, """
+                                phase\tstatus\tmessage
+                                stream_sending_data\tstarted\t
+                                stream_sending_data\tfinished\t
+                                success\tfinished\t
+                                """);
+
+                        // Reuse the same keep-alive HTTP connection (and HTTPSerialParquetExporter after
+                        // clearExportResources()) to verify isStreamStarted resets cleanly for a second export.
+                        pendingCount.set(0);
+                        exportParquet(httpClient, sink, "SELECT /*+ query_engine(batch) */ x, ts FROM pend");
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, "SELECT x, ts FROM pend", "pend_resumed_2.parquet", "ts");
+                        Assert.assertTrue("expected QueryPendingException suspensions during second export", pendingCount.get() >= 3);
+                        final String secondExportId = lastExportLogId(engine, sqlExecutionContext);
+                        Assert.assertNotEquals("expected distinct export id for reused connection", firstExportId, secondExportId);
+                        assertExportLog(engine, sqlExecutionContext, """
+                                phase\tstatus\tmessage
+                                stream_sending_data\tstarted\t
+                                stream_sending_data\tfinished\t
+                                success\tfinished\t
+                                """);
+                    } finally {
+                        engine.getBatchTestHooks().setPendingInjection(null);
+                    }
                 });
     }
 
@@ -4581,10 +4656,14 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
     }
 
     // Asserts the log rows of the latest export.
-    private static void assertExportLog(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String expected) throws Exception {
+    private static String lastExportLogId(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws SqlException {
         final StringSink sink = new StringSink();
         printSqlToString(engine, sqlExecutionContext, "SELECT id FROM sys.copy_export_log LIMIT -1", sink);
-        final String id = sink.subSequence(sink.indexOf("\n") + 1, sink.length() - 1).toString();
+        return sink.subSequence(sink.indexOf("\n") + 1, sink.length() - 1).toString();
+    }
+
+    private static void assertExportLog(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String expected) throws Exception {
+        final String id = lastExportLogId(engine, sqlExecutionContext);
         new QueryAssertion(engine, sqlExecutionContext, () -> {
         }, "SELECT phase, status, message FROM sys.copy_export_log WHERE id = '" + id + "'")
                 .noLeakCheck()

@@ -52,30 +52,27 @@ public class BatchExplainTest extends AbstractCairoTest {
     // each query with the table of its plan on four workers, where each box holds the operations of one group of threads
     private static final String[][] PLANS = {
             {"SELECT a.k, sum(b.x) s FROM t a JOIN t b ON a.x = b.x WHERE a.k IN (SELECT k FROM t GROUP BY k HAVING sum(x) > 9) GROUP BY a.k ORDER BY s LIMIT 5", """
-            --------------------------------------------------------------------
-            |  Id | Seg | Operation                          | Table | Workers |
-            --------------------------------------------------------------------
-            |   0 | S0  | Top K                              |       |       1 |
-            --------------------------------------------------------------------
-            |   1 | S1  | └─Partial Top K                    |       |       4 |
-            |   2 | S1  |   └─Group By                       |       |       4 |
-            --------------------------------------------------------------------
-            |   3 | S2  |     └─Partial Group By             |       |       4 |
-            |*  4 | S2  |       └─Hash Semi Join             |       |       4 |
-            |*  5 | S2  |         ├─Hash Join                |       |       4 |
-            |   6 | S2  |         │ ├─Table Scan             | t     |       4 |
-            --------------------------------------------------------------------
-            |   7 | S3  |         │ └─Hash Build             |       |       4 |
-            |   8 | S3  |         │   └─Table Scan           | t     |       4 |
-            --------------------------------------------------------------------
-            |   9 | S4  |         └─Hash Build               |       |       4 |
-            |  10 | S4  |           └─Projection             |       |       4 |
-            |* 11 | S4  |             └─Filter               |       |       4 |
-            |  12 | S4  |               └─Group By           |       |       4 |
-            --------------------------------------------------------------------
-            |  13 | S5  |                 └─Partial Group By |       |       4 |
-            |  14 | S5  |                   └─Table Scan     | t     |       4 |
-            --------------------------------------------------------------------
+            ----------------------------------------------------------------
+            |  Id | Seg | Operation                      | Table | Workers |
+            ----------------------------------------------------------------
+            |   0 | S0  | Top K                          |       |       1 |
+            ----------------------------------------------------------------
+            |   1 | S1  | └─Partial Group By             |       |       4 |
+            |*  2 | S1  |   └─Hash Semi Join             |       |       4 |
+            |*  3 | S1  |     ├─Hash Join                |       |       4 |
+            |   4 | S1  |     │ ├─Table Scan             | t     |       4 |
+            ----------------------------------------------------------------
+            |   5 | S2  |     │ └─Hash Build             |       |       4 |
+            |   6 | S2  |     │   └─Table Scan           | t     |       4 |
+            ----------------------------------------------------------------
+            |   7 | S3  |     └─Hash Build               |       |       4 |
+            |   8 | S3  |       └─Projection             |       |       4 |
+            |*  9 | S3  |         └─Filter               |       |       4 |
+            |  10 | S3  |           └─Group By           |       |       4 |
+            ----------------------------------------------------------------
+            |  11 | S4  |             └─Partial Group By |       |       4 |
+            |  12 | S4  |               └─Table Scan     | t     |       4 |
+            ----------------------------------------------------------------
             """},
             // the drivers of the scan hand their rows to the query's thread
             {"SELECT k, x FROM t WHERE x > 5", """
@@ -436,7 +433,13 @@ public class BatchExplainTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE t AS (SELECT (x % 10)::INT k, x FROM long_sequence(20_000))", context);
             engine.execute("CREATE TABLE d AS (SELECT x::INT k, x n FROM long_sequence(8))", context);
-            check.run(pool, compiler, context);
+            // Share morsels across drivers even in explicit I/O read mode (where MORSEL_ROW_LIMIT is 122_880).
+            engine.getBatchTestHooks().setSmallDataShared(true);
+            try {
+                check.run(pool, compiler, context);
+            } finally {
+                engine.getBatchTestHooks().setSmallDataShared(false);
+            }
         }, configuration, LOG));
     }
 

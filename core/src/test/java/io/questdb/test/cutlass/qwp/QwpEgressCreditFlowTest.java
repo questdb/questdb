@@ -117,6 +117,11 @@ public class QwpEgressCreditFlowTest extends AbstractQwpBootstrapTest {
                 final AtomicBoolean hasCrossedBatchWhilePaused = new AtomicBoolean();
                 TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                     @Override
+                    public boolean canReadAhead() {
+                        return true;
+                    }
+
+                    @Override
                     public boolean onGet(io.questdb.cairo.sql.Record rec, int count) {
                         if (parked.get()) {
                             readWhileParked.countDown();

@@ -2054,25 +2054,22 @@ public class JoinPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT count() FROM (SELECT b.k, first(a.id) f FROM " + join + ")")
                     .noLeakCheck().noRandomAccess().expectSize()
                             .withBatchPlan("""
-                                    ----------------------------------------------------
-                                    | Id | Operation            | Table      | Workers |
-                                    ----------------------------------------------------
-                                    |  0 | Group By             |            |       1 |
-                                    |  1 | └─Group By           |            |       1 |
-                                    |  2 |   └─Cross Join       |            |       1 |
-                                    |* 3 |     ├─Hash Join      |            |       1 |
-                                    |  4 |     │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  5 |     │ └─Hash Build   |            |       1 |
-                                    |  6 |     │   └─Table Scan | lp_cross_c |       1 |
-                                    |  7 |     └─Build          |            |       1 |
-                                    |  8 |       └─Table Scan   | lp_cross_a |       1 |
-                                    ----------------------------------------------------
+                                    --------------------------------------------------
+                                    | Id | Operation          | Table      | Workers |
+                                    --------------------------------------------------
+                                    |  0 | Group By           |            |       1 |
+                                    |  1 | └─Cross Join       |            |       1 |
+                                    |* 2 |   ├─Hash Join      |            |       1 |
+                                    |  3 |   │ ├─Table Scan   | lp_cross_b |       1 |
+                                    |  4 |   │ └─Hash Build   |            |       1 |
+                                    |  5 |   │   └─Table Scan | lp_cross_c |       1 |
+                                    |  6 |   └─Build          |            |       1 |
+                                    |  7 |     └─Table Scan   | lp_cross_a |       1 |
+                                    --------------------------------------------------
 
                                       0 - values: [count()]
-                                      1 - keys: [b.k]
-                                          values: []
-                                          groups: by build row where join keys are unique and far apart
-                                      3 - condition: b.k = c.k
+                                          keys: [b.k]
+                                      2 - condition: b.k = c.k
                                     """)
                             .withPlan("""
                             Count

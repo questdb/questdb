@@ -124,9 +124,10 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
             engine.getBatchTestHooks().setTextSlotZeroCopyObserver(zeroCopyFlag::set);
             try {
                 final String[] queries = {
-                        // SymbolLookups path over 10,000 rows (5+ chunks)
-                        "SELECT id, sym FROM outer_t WHERE sym IN (SELECT s FROM sub_mmap) ORDER BY id",
-                        "SELECT id, sym FROM outer_t WHERE sym NOT IN (SELECT s FROM sub_mmap) ORDER BY id",
+                        // SymbolLookups path over 10,000 rows (5+ chunks); OR id = -1 keeps unindexed sym IN/NOT IN
+                        // on InSymbolCursorFunctionFactory instead of top-level Hash Semi/Anti Join.
+                        "SELECT id, sym FROM outer_t WHERE sym IN (SELECT s FROM sub_mmap) OR id = -1 ORDER BY id",
+                        "SELECT id, sym FROM outer_t WHERE sym NOT IN (SELECT s FROM sub_mmap) OR id = -1 ORDER BY id",
                         // Direct Rust TextSet path (non-column SYMBOL expression -> no SymbolLookups, reads multi-chunk SlotDesc in Rust!)
                         "SELECT id, str_col FROM outer_t WHERE str_col::SYMBOL IN (SELECT s FROM sub_mmap) OR id = -1 ORDER BY id",
                         "SELECT id, str_col FROM outer_t WHERE str_col::SYMBOL NOT IN (SELECT s FROM sub_mmap) OR id = -1 ORDER BY id",
@@ -262,7 +263,7 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                             + " AND length(w0) > 0 AND length(w1) > 0 AND length(w2) > 0 AND length(w3) > 0 AND length(w4) > 0";
                     final String wideSubSameFrame = wideSub + " AND (s IS NULL OR length(s) >= 0)";
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy("SELECT id, sym FROM outer_io WHERE sym IN (" + wideSub + ") ORDER BY id");
+                    assertBatchMatchesLegacy("SELECT id, sym FROM outer_io WHERE sym IN (" + wideSub + ") OR id = -1 ORDER BY id");
                     Assert.assertEquals("Wide Parquet late-mat (direct=" + isDirect + ") must trigger 4x window-ratio spill guard", 0, zeroCopyFlag.get());
 
                     zeroCopyFlag.set(-1);
@@ -271,7 +272,7 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
 
                     // 2. Narrow Parquet subquery within 4x budget -> stays multi-chunk zero-copy (observer == 1)!
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy("SELECT id, sym FROM outer_io WHERE sym IN (SELECT s FROM narrow_pq WHERE ts < '2024-03-02') ORDER BY id");
+                    assertBatchMatchesLegacy("SELECT id, sym FROM outer_io WHERE sym IN (SELECT s FROM narrow_pq WHERE ts < '2024-03-02') OR id = -1 ORDER BY id");
                     Assert.assertEquals("Narrow Parquet within 4x budget (direct=" + isDirect + ") must stay zero-copy", 1, zeroCopyFlag.get());
 
                     // 3. Tight MemoryTracker budget on narrow Parquet: spills cleanly (or OOMs cleanly) with zero leak!
@@ -300,7 +301,7 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
 
                     // Recovery check after tight memory limit.
                     zeroCopyFlag.set(-1);
-                    assertBatchMatchesLegacy("SELECT id, sym FROM outer_io WHERE sym IN (SELECT s FROM narrow_pq WHERE ts < '2024-03-02') ORDER BY id");
+                    assertBatchMatchesLegacy("SELECT id, sym FROM outer_io WHERE sym IN (SELECT s FROM narrow_pq WHERE ts < '2024-03-02') OR id = -1 ORDER BY id");
                     Assert.assertEquals("Narrow Parquet recovery (direct=" + isDirect + ") must stay zero-copy", 1, zeroCopyFlag.get());
 
                     // 4a. Mid-accumulation spill via non-retainable CursorBatchSource STRING branch
@@ -311,7 +312,7 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                                     + "SELECT s FROM narrow_pq WHERE ts < '2024-03-02' "
                                     + "UNION ALL "
                                     + "SELECT table_name FROM tables()"
-                                    + ") ORDER BY id"
+                                    + ") OR id = -1 ORDER BY id"
                     );
                     Assert.assertEquals("Mid-accumulation non-retainable branch (direct=" + isDirect + ") must spill cleanly", 0, zeroCopyFlag.get());
 
@@ -323,13 +324,13 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                                     + "SELECT s FROM narrow_pq WHERE ts < '2024-03-01T00:00:02.500000Z' "
                                     + "UNION ALL "
                                     + wideSub
-                                    + ") ORDER BY id"
+                                    + ") OR id = -1 ORDER BY id"
                     );
                     Assert.assertEquals("Mid-accumulation narrow+wide UNION ALL (direct=" + isDirect + ") must spill cleanly", 0, zeroCopyFlag.get());
 
                     // 5. Mid-accumulation 4x window-ratio spill across multiple decoded windows on wide Parquet
                     //    under a moderate MemoryTracker limit (high enough for LEGACY & single window, tight enough to force multi-window).
-                    final String multiWinSql = "SELECT id, sym FROM outer_io WHERE sym IN (" + wideSub + ") ORDER BY id";
+                    final String multiWinSql = "SELECT id, sym FROM outer_io WHERE sym IN (" + wideSub + ") OR id = -1 ORDER BY id";
                     final StringSink multiWinExpected = new StringSink();
                     try (SqlCompiler compiler = engine.getSqlCompiler()) {
                         withQueryEngine(QueryEngine.LEGACY, () -> TestUtils.printSql(compiler, sqlExecutionContext, multiWinSql, multiWinExpected));
@@ -369,7 +370,7 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                                         + "SELECT s FROM big_native_mmap "
                                         + "UNION ALL "
                                         + wideSubSameFrame
-                                        + ") ORDER BY id"
+                                        + ") OR id = -1 ORDER BY id"
                         );
                         Assert.assertEquals("Mixed native mmap + wide Parquet UNION ALL (direct=" + isDirect + ") must still spill PooledStorage", 0, zeroCopyFlag.get());
                     } finally {
@@ -427,7 +428,7 @@ public class MultiChunkSlotZeroCopyTest extends AbstractCairoTest {
                                 + "SELECT s FROM reuse_sub WHERE tag = $1"
                                 + " AND length(w0) > 0 AND length(w1) > 0 AND length(w2) > 0 AND length(w3) > 0"
                                 + " AND (s IS NULL OR length(s) >= 0)"
-                                + ") ORDER BY id";
+                                + ") OR id = -1 ORDER BY id";
                         final BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
                         final SqlExecutionContextImpl bindCtx = new SqlExecutionContextImpl(engine, 1);
                         bindCtx.with(AllowAllSecurityContext.INSTANCE, bvs, null, -1, null);

@@ -30,15 +30,18 @@ import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.plan.PhysicalOperator;
 import io.questdb.griffin.batch.scan.DictionaryConjuncts;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SymbolKeyExtractor;
+import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -59,13 +62,13 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
     private final OutputSchema input;
     private final boolean isDirectBackwardSymbolEq;
     private final RecordMetadata metadata;
-    // top-level AND positive symbol equality / IN checks over static symbol columns for scan open early-exit, or null
-    private final @Nullable ObjList<MissingSymbolSpec> missingSymbolSpecs;
+    // immutable top-level AND positive symbol equality / IN checks over static symbol columns for scan open early-exit, or null
+    private final @Nullable ObjList<BatchFilter.MissingSymbolCheck> missingSymbolChecks;
     private final BoundExpression predicate;
 
     private PhysicalFilter(ExpressionPlanData planData, BatchTraits traits, boolean canFailMergeOrder, BoundExpression predicate, OutputSchema input,
                              RecordMetadata metadata, int columnCount, DriverReads driverReads, ObjList<BoundExpression> dictionaryConjuncts,
-                             @Nullable ObjList<MissingSymbolSpec> missingSymbolSpecs, boolean isDirectBackwardSymbolEq) {
+                             @Nullable ObjList<BatchFilter.MissingSymbolCheck> missingSymbolChecks, boolean isDirectBackwardSymbolEq) {
         super(planData, traits);
         this.canFailMergeOrder = canFailMergeOrder;
         this.predicate = predicate;
@@ -74,7 +77,7 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
         this.columnCount = columnCount;
         this.driverReads = driverReads;
         this.dictionaryConjuncts = dictionaryConjuncts;
-        this.missingSymbolSpecs = missingSymbolSpecs;
+        this.missingSymbolChecks = missingSymbolChecks;
         this.isDirectBackwardSymbolEq = isDirectBackwardSymbolEq;
     }
 
@@ -97,15 +100,15 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
             }
             final NativeExpression program = scope.planProgram(planData, NativePredicate.expressions(predicate), null, input);
             final ObjList<BoundExpression> dictionaryConjuncts = driverReads.isParquetRead ? DictionaryConjuncts.testable(predicate, program) : new ObjList<>();
-            final ObjList<MissingSymbolSpec> missingSymbolSpecs = !program.canFailRows() && !SqlExecutionRequirements.isObserved(predicate)
-                    ? extractMissingSymbolSpecs(predicate, input) : null;
+            final ObjList<BatchFilter.MissingSymbolCheck> missingSymbolChecks = !program.canFailRows() && !SqlExecutionRequirements.isObserved(predicate)
+                    ? extractMissingSymbolChecks(predicate, input) : null;
             final boolean isDirectBackwardSymbolEq = driverReads.isBackwardScan
                     && !driverReads.isParquetRead
-                    && missingSymbolSpecs != null
-                    && missingSymbolSpecs.size() == 1
+                    && missingSymbolChecks != null
+                    && missingSymbolChecks.size() == 1
                     && isSingleSymbolEqualsPredicate(predicate);
             return new PhysicalFilter(planData, BatchFilter.traits(program.evaluation(), program.canReplay()), program.canFailRows(), predicate, input, metadata,
-                    rowMetadata.getColumnCount(), driverReads, dictionaryConjuncts, missingSymbolSpecs, isDirectBackwardSymbolEq);
+                    rowMetadata.getColumnCount(), driverReads, dictionaryConjuncts, missingSymbolChecks, isDirectBackwardSymbolEq);
         } catch (Throwable th) {
             Misc.free(planData, th);
             throw th;
@@ -145,72 +148,47 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
     @Override
     protected BatchFilter build(ExecutionScope scope, int driver) throws SqlException {
         final BatchPredicate evaluated = BatchPredicate.of(predicate, input, metadata, scope);
-        ObjList<BatchFilter.MissingSymbolCheck> missingChecks = null;
         try {
-            if (missingSymbolSpecs != null && !evaluated.isWaiting()) {
-                missingChecks = buildMissingSymbolChecks(missingSymbolSpecs, input, metadata, scope);
-            }
+            final ObjList<BatchFilter.MissingSymbolCheck> missingChecks = !evaluated.isWaiting() ? missingSymbolChecks : null;
             final DictionaryConjuncts dictionaries = dictionaryConjuncts.size() > 0 ? new DictionaryConjuncts((NativePredicate) evaluated, driverReads.consumedColumns) : null;
             return new BatchFilter(columnCount, traits(), evaluated, driverReads.lateColumns, dictionaries, missingChecks,
                     isDirectBackwardSymbolEq && missingChecks != null);
         } catch (Throwable th) {
-            if (missingChecks != null) {
-                for (int i = 0, n = missingChecks.size(); i < n; i++) {
-                    Misc.free(missingChecks.getQuick(i), th);
-                }
-            }
             Misc.free(evaluated, th);
             throw th;
         }
     }
 
-    private static ObjList<BatchFilter.MissingSymbolCheck> buildMissingSymbolChecks(
-            ObjList<MissingSymbolSpec> specs,
-            OutputSchema input,
-            RecordMetadata metadata,
-            ExecutionScope scope
-    ) throws SqlException {
-        final ObjList<BatchFilter.MissingSymbolCheck> checks = new ObjList<>(specs.size());
-        try {
-            for (int i = 0, n = specs.size(); i < n; i++) {
-                final MissingSymbolSpec spec = specs.getQuick(i);
-                final int valCount = spec.values.size();
-                final ObjList<Function> fns = new ObjList<>(valCount);
-                try {
-                    for (int j = 0; j < valCount; j++) {
-                        fns.add(SymbolKeyExtractor.instantiateValue(spec.values.getQuick(j), input, metadata,
-                                scope.getFunctionInstantiator(), scope.getExecutionContext()));
-                    }
-                    checks.add(new BatchFilter.MissingSymbolCheck(spec.columnIndex, fns));
-                } catch (Throwable th) {
-                    Misc.freeObjList(fns, th);
-                    throw th;
-                }
-            }
-            return checks;
-        } catch (Throwable th) {
-            Misc.freeObjList(checks, th);
-            throw th;
+    private static BatchFilter.MissingSymbolValue toMissingSymbolValue(BoundExpression expr) throws SqlException {
+        if (expr instanceof ConstantExpression constant) {
+            final CharSequence text = ColumnType.tagOf(constant.getDataType()) == ColumnType.CHAR
+                    ? (constant.getLongValue() == 0 ? null : String.valueOf((char) constant.getLongValue()))
+                    : constant.getSymbolKeyText();
+            return BatchFilter.MissingSymbolValue.constant(text);
         }
+        final BindVariableExpression parameter = (BindVariableExpression) expr;
+        final CharSequence name = parameter.getName();
+        if (name.charAt(0) == ':') {
+            return BatchFilter.MissingSymbolValue.namedBind(Chars.toString(name));
+        }
+        return BatchFilter.MissingSymbolValue.indexedBind(FunctionResolver.bindVariableIndex(parameter.getPosition(), name));
     }
 
-    private static @Nullable ObjList<MissingSymbolSpec> extractMissingSymbolSpecs(BoundExpression predicate, OutputSchema input) {
-        ObjList<MissingSymbolSpec> out = null;
-        out = collectMissingSymbolSpecs(predicate, input, out);
-        return out;
+    private static @Nullable ObjList<BatchFilter.MissingSymbolCheck> extractMissingSymbolChecks(BoundExpression predicate, OutputSchema input) throws SqlException {
+        return collectMissingSymbolChecks(predicate, input, null);
     }
 
-    private static @Nullable ObjList<MissingSymbolSpec> collectMissingSymbolSpecs(
+    private static @Nullable ObjList<BatchFilter.MissingSymbolCheck> collectMissingSymbolChecks(
             BoundExpression expr,
             OutputSchema input,
-            @Nullable ObjList<MissingSymbolSpec> out
-    ) {
+            @Nullable ObjList<BatchFilter.MissingSymbolCheck> out
+    ) throws SqlException {
         if (!(expr instanceof FunctionExpression call)) {
             return out;
         }
         if (call.isAnd()) {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                out = collectMissingSymbolSpecs(call.argumentAt(i), input, out);
+                out = collectMissingSymbolChecks(call.argumentAt(i), input, out);
             }
             return out;
         }
@@ -224,12 +202,12 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
                     final int colIdx = input.getColumnIndexById(col.getColumnId());
                     final BoundExpression val = call.argumentAt(1 - i);
                     if (colIdx >= 0 && input.isSymbolTableStatic(colIdx) && SymbolKeyExtractor.isKeyValue(val)) {
-                        final ObjList<BoundExpression> vals = new ObjList<>(1);
-                        vals.add(val);
+                        final ObjList<BatchFilter.MissingSymbolValue> vals = new ObjList<>(1);
+                        vals.add(toMissingSymbolValue(val));
                         if (out == null) {
                             out = new ObjList<>(2);
                         }
-                        out.add(new MissingSymbolSpec(colIdx, vals));
+                        out.add(new BatchFilter.MissingSymbolCheck(colIdx, vals));
                     }
                     return out;
                 }
@@ -247,14 +225,14 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
                         return out;
                     }
                 }
-                final ObjList<BoundExpression> vals = new ObjList<>(argCount - 1);
+                final ObjList<BatchFilter.MissingSymbolValue> vals = new ObjList<>(argCount - 1);
                 for (int i = 1; i < argCount; i++) {
-                    vals.add(call.argumentAt(i));
+                    vals.add(toMissingSymbolValue(call.argumentAt(i)));
                 }
                 if (out == null) {
                     out = new ObjList<>(2);
                 }
-                out.add(new MissingSymbolSpec(colIdx, vals));
+                out.add(new BatchFilter.MissingSymbolCheck(colIdx, vals));
             }
         }
         return out;
@@ -264,9 +242,6 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
         return expr instanceof FunctionExpression call
                 && "=".equals(call.getIntrinsicName())
                 && call.getArgumentCount() == 2;
-    }
-
-    private record MissingSymbolSpec(int columnIndex, ObjList<BoundExpression> values) {
     }
 
     /**

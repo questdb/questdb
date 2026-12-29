@@ -2908,24 +2908,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(queryA)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------------
-                            | Id | Operation            | Table | Workers |
-                            -----------------------------------------------
-                            |  0 | Projection           |       |       1 |
-                            |* 1 | └─Hash Join          |       |       1 |
-                            |  2 |   ├─Table Scan       | y     |       1 |
-                            |  3 |   └─Hash Build       |       |       1 |
-                            |  4 |     └─Group By       |       |       1 |
-                            |  5 |       └─Group By     |       |       1 |
-                            |* 6 |         └─Table Scan | y1    |       1 |
-                            -----------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | y     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Group By     |       |       1 |
+                            |* 5 |       └─Table Scan | y1    |       1 |
+                            ---------------------------------------------
 
                               0 - columns: [y.x, y.ts, y1.c]
                               1 - condition: y.x = y1.c
                               4 - values: [count() AS c]
-                              5 - keys: [x]
-                                  values: []
-                              6 - filter: null != x
+                                  keys: [x]
+                              5 - filter: null != x
 
                             Note
                               - output ordered by ts
@@ -2934,24 +2932,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(queryB)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------------
-                            | Id | Operation            | Table | Workers |
-                            -----------------------------------------------
-                            |  0 | Projection           |       |       1 |
-                            |* 1 | └─Hash Join          |       |       1 |
-                            |  2 |   ├─Table Scan       | y     |       1 |
-                            |  3 |   └─Hash Build       |       |       1 |
-                            |  4 |     └─Group By       |       |       1 |
-                            |  5 |       └─Group By     |       |       1 |
-                            |* 6 |         └─Table Scan | y1    |       1 |
-                            -----------------------------------------------
+                            ---------------------------------------------
+                            | Id | Operation          | Table | Workers |
+                            ---------------------------------------------
+                            |  0 | Projection         |       |       1 |
+                            |* 1 | └─Hash Join        |       |       1 |
+                            |  2 |   ├─Table Scan     | y     |       1 |
+                            |  3 |   └─Hash Build     |       |       1 |
+                            |  4 |     └─Group By     |       |       1 |
+                            |* 5 |       └─Table Scan | y1    |       1 |
+                            ---------------------------------------------
 
                               0 - columns: [y.x, y.ts, y1.c]
                               1 - condition: y.x = y1.c
                               4 - values: [count() AS c]
-                              5 - keys: [x]
-                                  values: []
-                              6 - filter: null != x
+                                  keys: [x]
+                              5 - filter: null != x
 
                             Note
                               - output ordered by ts
@@ -3933,26 +3929,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ------------------------------------------------------------
-                            | Id | Operation           | Table               | Workers |
-                            ------------------------------------------------------------
-                            |  0 | Projection          |                     |       1 |
-                            |* 1 | └─Hash Left Join    |                     |       1 |
-                            |* 2 |   ├─Hash Left Join  |                     |       1 |
-                            |* 3 |   │ ├─Interval Scan | WorkflowEvent       |       1 |
-                            |  4 |   │ └─Hash Build    |                     |       1 |
-                            |* 5 |   │   └─Table Scan  | WorkflowEventAction |       1 |
-                            |  6 |   └─Hash Build      |                     |       1 |
-                            |* 7 |     └─Table Scan    | WorkflowEventAction |       1 |
-                            ------------------------------------------------------------
+                            --------------------------------------------------------------
+                            | Id | Operation             | Table               | Workers |
+                            --------------------------------------------------------------
+                            |  0 | Projection            |                     |       1 |
+                            |* 1 | └─Hash Left Join      |                     |       1 |
+                            |* 2 |   ├─Hash Left Join    |                     |       1 |
+                            |* 3 |   │ ├─Interval Scan   | WorkflowEvent       |       1 |
+                            |  4 |   │ └─Hash Build      |                     |       1 |
+                            |* 5 |   │   └─Interval Scan | WorkflowEventAction |       1 |
+                            |  6 |   └─Hash Build        |                     |       1 |
+                            |* 7 |     └─Interval Scan   | WorkflowEventAction |       1 |
+                            --------------------------------------------------------------
 
                               0 - columns: [1 AS 1]
                               1 - condition: el.CreateDate = ep.CreateDate AND el.Id = ep.WorkflowEventId
                               2 - condition: el.CreateDate = ep0.CreateDate AND el.Id = ep0.WorkflowEventId
                               3 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
                                   filter: el.UserId = 19 AND el.TenantId = 24024 AND el.EventTypeId = 1
-                              5 - filter: ep0.ActionTypeId = 13 AND ep0.Message = '2'
-                              7 - filter: ep.ActionTypeId = 8
+                              5 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep0.ActionTypeId = 13 AND ep0.Message = '2'
+                              7 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep.ActionTypeId = 8
                             """)
                     .assertsPlan("""
                             VirtualRecord
@@ -4001,26 +3999,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ------------------------------------------------------------
-                            | Id | Operation           | Table               | Workers |
-                            ------------------------------------------------------------
-                            |  0 | Projection          |                     |       1 |
-                            |* 1 | └─Hash Join         |                     |       1 |
-                            |* 2 |   ├─Hash Join       |                     |       1 |
-                            |* 3 |   │ ├─Interval Scan | WorkflowEvent       |       1 |
-                            |  4 |   │ └─Hash Build    |                     |       1 |
-                            |* 5 |   │   └─Table Scan  | WorkflowEventAction |       1 |
-                            |  6 |   └─Hash Build      |                     |       1 |
-                            |* 7 |     └─Table Scan    | WorkflowEventAction |       1 |
-                            ------------------------------------------------------------
+                            --------------------------------------------------------------
+                            | Id | Operation             | Table               | Workers |
+                            --------------------------------------------------------------
+                            |  0 | Projection            |                     |       1 |
+                            |* 1 | └─Hash Join           |                     |       1 |
+                            |* 2 |   ├─Hash Join         |                     |       1 |
+                            |* 3 |   │ ├─Interval Scan   | WorkflowEvent       |       1 |
+                            |  4 |   │ └─Hash Build      |                     |       1 |
+                            |* 5 |   │   └─Interval Scan | WorkflowEventAction |       1 |
+                            |  6 |   └─Hash Build        |                     |       1 |
+                            |* 7 |     └─Interval Scan   | WorkflowEventAction |       1 |
+                            --------------------------------------------------------------
 
                               0 - columns: [1 AS 1]
                               1 - condition: el.CreateDate = ep.CreateDate AND el.Id = ep.WorkflowEventId
                               2 - condition: el.CreateDate = ep0.CreateDate AND el.Id = ep0.WorkflowEventId
                               3 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
                                   filter: el.UserId = 19 AND el.TenantId = 24024 AND el.EventTypeId = 1
-                              5 - filter: ep0.ActionTypeId = 13 AND ep0.Message = '2'
-                              7 - filter: ep.ActionTypeId = 8
+                              5 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep0.ActionTypeId = 13 AND ep0.Message = '2'
+                              7 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep.ActionTypeId = 8
                             """)
                     .assertsPlan("""
                             VirtualRecord
@@ -4071,26 +4071,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ------------------------------------------------------------
-                            | Id | Operation           | Table               | Workers |
-                            ------------------------------------------------------------
-                            |  0 | Projection          |                     |       1 |
-                            |* 1 | └─Hash Left Join    |                     |       1 |
-                            |* 2 |   ├─Hash Left Join  |                     |       1 |
-                            |* 3 |   │ ├─Interval Scan | WorkflowEvent       |       1 |
-                            |  4 |   │ └─Hash Build    |                     |       1 |
-                            |* 5 |   │   └─Table Scan  | WorkflowEventAction |       1 |
-                            |  6 |   └─Hash Build      |                     |       1 |
-                            |* 7 |     └─Table Scan    | WorkflowEventAction |       1 |
-                            ------------------------------------------------------------
+                            --------------------------------------------------------------
+                            | Id | Operation             | Table               | Workers |
+                            --------------------------------------------------------------
+                            |  0 | Projection            |                     |       1 |
+                            |* 1 | └─Hash Left Join      |                     |       1 |
+                            |* 2 |   ├─Hash Left Join    |                     |       1 |
+                            |* 3 |   │ ├─Interval Scan   | WorkflowEvent       |       1 |
+                            |  4 |   │ └─Hash Build      |                     |       1 |
+                            |* 5 |   │   └─Interval Scan | WorkflowEventAction |       1 |
+                            |  6 |   └─Hash Build        |                     |       1 |
+                            |* 7 |     └─Interval Scan   | WorkflowEventAction |       1 |
+                            --------------------------------------------------------------
 
                               0 - columns: [1 AS 1]
                               1 - condition: el.CreateDate = ep.CreateDate AND el.Id = ep.WorkflowEventId
                               2 - condition: el.CreateDate = ep0.CreateDate AND el.Id = ep0.WorkflowEventId
                               3 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
                                   filter: el.UserId = 19 AND el.TenantId = 24024 AND el.EventTypeId = 1
-                              5 - filter: ep0.ActionTypeId = 13 AND ep0.Message = '2'
-                              7 - filter: ep.ActionTypeId = 8
+                              5 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep0.ActionTypeId = 13 AND ep0.Message = '2'
+                              7 - intervals: CreateDate in [2016-01-01, 2016-01-01T10:00:00.000001Z)
+                                  filter: ep.ActionTypeId = 8
                             """)
                     .assertsPlan("""
                             VirtualRecord
@@ -4138,7 +4140,31 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
                       and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
                     .noLeakCheck()
-                    .assertsLogicalPlan("""
+                    .assertsLogicalPlan(isBatchEngine() ? """
+                            Project
+                              columns: [1 AS 1]
+                              Join
+                                Master el
+                                  Filter
+                                    predicate: and(el.UserId = 19, el.TenantId = 24024, el.EventTypeId = 1, el.CreateDate >= 1451606400000000::TIMESTAMP, el.CreateDate <= 1451642400000000::TIMESTAMP)
+                                    Scan
+                                      table: WorkflowEvent
+                                      columns: [CreateDate, Id, TenantId, UserId, EventTypeId]
+                                INNER ep0
+                                  keys: [ep0.CreateDate = el.CreateDate, ep0.WorkflowEventId = el.Id]
+                                  Filter
+                                    predicate: and(ep0.ActionTypeId = 13, ep0.Message = '2', ep0.CreateDate <= 1451642400000000::TIMESTAMP, ep0.CreateDate >= 1451606400000000::TIMESTAMP)
+                                    Scan
+                                      table: WorkflowEventAction
+                                      columns: [CreateDate, WorkflowEventId, ActionTypeId, Message]
+                                INNER ep
+                                  keys: [ep.CreateDate = el.CreateDate, ep.WorkflowEventId = el.Id]
+                                  Filter
+                                    predicate: and(ep.ActionTypeId = 8, ep.CreateDate <= 1451642400000000::TIMESTAMP, ep.CreateDate >= 1451606400000000::TIMESTAMP)
+                                    Scan
+                                      table: WorkflowEventAction
+                                      columns: [CreateDate, WorkflowEventId, ActionTypeId]
+                            """ : """
                             Project
                               columns: [1 AS 1]
                               Join
@@ -9907,24 +9933,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ---------------------------------------------------------
-                            | Id | Operation                    | Table   | Workers |
-                            ---------------------------------------------------------
-                            |  0 | Fill                         |         |       1 |
-                            |  1 | └─Sort                       |         |       1 |
-                            |  2 |   └─Group By                 |         |       1 |
-                            |  3 |     └─Asof Join Frame Lookup |         |       1 |
-                            |* 4 |       ├─Interval Scan        | fromto  |       1 |
-                            |  5 |       └─Table Scan           | fromto2 |       1 |
-                            ---------------------------------------------------------
+                            -------------------------------------------------------
+                            | Id | Operation                  | Table   | Workers |
+                            -------------------------------------------------------
+                            |  0 | Fill                       |         |       1 |
+                            |  1 | └─Stream Group By          |         |       1 |
+                            |  2 |   └─Asof Join Frame Lookup |         |       1 |
+                            |* 3 |     ├─Interval Scan        | fromto  |       1 |
+                            |  4 |     └─Table Scan           | fromto2 |       1 |
+                            -------------------------------------------------------
 
                               0 - stride: 5d
                                   fill: [NULL]
                                   range: ['2017-12-20', '2018-01-31')
-                              1 - keys: [ts]
-                              2 - keys: [timestamp_floor_utc('5d', fromto.ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
+                              1 - keys: [timestamp_floor_utc('5d', fromto.ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(fromto.x)]
-                              4 - intervals: ts in [2017-12-20, 2018-01-31)
+                              3 - intervals: ts in [2017-12-20, 2018-01-31)
 
                             Note
                               - output ordered by ts
@@ -11225,35 +11249,31 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(queryA)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | y     |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
 
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [x]
-                                  values: []
-                              2 - filter: null != x
+                                  keys: [x]
+                              1 - filter: null != x
                             """)
                     .assertsPlan(expectedPlan);
             assertQuery(queryB)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Group By       |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | y     |       1 |
-                            -----------------------------------------
+                            ---------------------------------------
+                            | Id | Operation    | Table | Workers |
+                            ---------------------------------------
+                            |  0 | Group By     |       |       1 |
+                            |* 1 | └─Table Scan | y     |       1 |
+                            ---------------------------------------
 
                               0 - values: [count() AS count_distinct]
-                              1 - keys: [x]
-                                  values: []
-                              2 - filter: null != x
+                                  keys: [x]
+                              1 - filter: null != x
                             """)
                     .assertsPlan(expectedPlan);
         });
@@ -12031,57 +12051,49 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(queryA)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ---------------------------------------------
-                            | Id | Operation          | Table | Workers |
-                            ---------------------------------------------
-                            |  0 | Group By           |       |       1 |
-                            |  1 | └─Union All        |       |       1 |
-                            |  2 |   ├─Group By       |       |       1 |
-                            |  3 |   │ └─Group By     |       |       1 |
-                            |* 4 |   │   └─Table Scan | y     |       1 |
-                            |  5 |   └─Group By       |       |       1 |
-                            |  6 |     └─Group By     |       |       1 |
-                            |* 7 |       └─Table Scan | y     |       1 |
-                            ---------------------------------------------
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Union All      |       |       1 |
+                            |  2 |   ├─Group By     |       |       1 |
+                            |* 3 |   │ └─Table Scan | y     |       1 |
+                            |  4 |   └─Group By     |       |       1 |
+                            |* 5 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
 
                               0 - keys: [count_distinct]
                                   values: []
                               2 - values: [count() AS count_distinct]
-                              3 - keys: [x]
-                                  values: []
-                              4 - filter: null != x
-                              5 - values: [count() AS count_distinct]
-                              6 - keys: [z]
-                                  values: []
-                              7 - filter: null != z
+                                  keys: [x]
+                              3 - filter: null != x
+                              4 - values: [count() AS count_distinct]
+                                  keys: [z]
+                              5 - filter: null != z
                             """)
                     .assertsPlan(expectedPlan);
             assertQuery(queryB)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            ---------------------------------------------
-                            | Id | Operation          | Table | Workers |
-                            ---------------------------------------------
-                            |  0 | Group By           |       |       1 |
-                            |  1 | └─Union All        |       |       1 |
-                            |  2 |   ├─Group By       |       |       1 |
-                            |  3 |   │ └─Group By     |       |       1 |
-                            |* 4 |   │   └─Table Scan | y     |       1 |
-                            |  5 |   └─Group By       |       |       1 |
-                            |  6 |     └─Group By     |       |       1 |
-                            |* 7 |       └─Table Scan | y     |       1 |
-                            ---------------------------------------------
+                            -------------------------------------------
+                            | Id | Operation        | Table | Workers |
+                            -------------------------------------------
+                            |  0 | Group By         |       |       1 |
+                            |  1 | └─Union All      |       |       1 |
+                            |  2 |   ├─Group By     |       |       1 |
+                            |* 3 |   │ └─Table Scan | y     |       1 |
+                            |  4 |   └─Group By     |       |       1 |
+                            |* 5 |     └─Table Scan | y     |       1 |
+                            -------------------------------------------
 
                               0 - keys: [count_distinct]
                                   values: []
                               2 - values: [count() AS count_distinct]
-                              3 - keys: [x]
-                                  values: []
-                              4 - filter: null != x
-                              5 - values: [count() AS count_distinct]
-                              6 - keys: [z]
-                                  values: []
-                              7 - filter: null != z
+                                  keys: [x]
+                              3 - filter: null != x
+                              4 - values: [count() AS count_distinct]
+                                  keys: [z]
+                              5 - filter: null != z
                             """)
                     .assertsPlan(expectedPlan);
         });
@@ -13155,20 +13167,21 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .withBatchPlan("""
-                            -------------------------------------------
-                            | Id | Operation        | Table | Workers |
-                            -------------------------------------------
-                            |  0 | Projection       |       |       1 |
-                            |  1 | └─Top K          |       |       1 |
-                            |  2 |   └─Group By     |       |       1 |
-                            |  3 |     └─Table Scan | hits  |       1 |
-                            -------------------------------------------
+                            -----------------------------------------
+                            | Id | Operation      | Table | Workers |
+                            -----------------------------------------
+                            |  0 | Projection     |       |       1 |
+                            |  1 | └─Top K        |       |       1 |
+                            |  2 |   └─Table Scan | hits  |       1 |
+                            -----------------------------------------
 
                               0 - columns: %s
                               1 - keys: [c desc]
                                   limit: 10
-                              2 - keys: [ClientIP]
-                                  values: [count() AS c]
+                                  keys: [ClientIP]
+
+                            Note
+                              - operation 1 fuses partition merge into top-N
                             """.formatted(batchColumns))
                     .assertsPlan("""
                             VirtualRecord

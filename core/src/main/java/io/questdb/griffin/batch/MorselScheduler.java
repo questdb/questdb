@@ -311,8 +311,13 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
      * Whether the consumer needs no more rows of morsel {@code ordinal}, or with -1 no other morsel.
      */
     @Override
-    public synchronized boolean isInputEnded(int ordinal) {
-        return hasInputEnded || (ordinal >= 0 ? ordinal : getClaimedCount()) >= end;
+    public boolean isInputEnded(int ordinal) {
+        if (!hasInputEnded && end == Integer.MAX_VALUE && ordinal < Integer.MAX_VALUE) {
+            return false;
+        }
+        synchronized (this) {
+            return hasInputEnded || (ordinal >= 0 ? ordinal : getClaimedCount()) >= end;
+        }
     }
 
     /**
