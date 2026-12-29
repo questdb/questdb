@@ -73,6 +73,9 @@ public final class Os {
      * and therefore every GC -- would wait out the sleep. The plain binding
      * transitions to {@code _thread_in_native}, which the VM can safepoint over.
      */
+    private static final MethodHandle BLOCK_POOL_CACHED_BYTES;
+    private static final MethodHandle BLOCK_POOL_DRAIN;
+    private static final MethodHandle BLOCK_POOL_RELEASE_TLS;
     private static final MethodHandle SLEEP_MILLIS;
 
     private Os() {
@@ -83,6 +86,58 @@ public final class Os {
     public static native long currentTimeMicros();
 
     public static native long currentTimeNanos();
+
+    /**
+     * Drains all cached native Rust block-pool blocks back to the OS immediately.
+     */
+    public static void drainBlockPool() {
+        if (BLOCK_POOL_DRAIN == null) {
+            return;
+        }
+        try {
+            BLOCK_POOL_DRAIN.invokeExact();
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            // unreachable: everything a void() downcall can throw is a RuntimeException or Error
+            throw new AssertionError(t);
+        }
+    }
+
+    /**
+     * Returns total bytes currently held in the native Rust block pool's global bins.
+     */
+    public static long getBlockPoolCachedBytes() {
+        if (BLOCK_POOL_CACHED_BYTES == null) {
+            return 0L;
+        }
+        try {
+            return (long) BLOCK_POOL_CACHED_BYTES.invokeExact();
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            // unreachable: everything a long() downcall can throw is a RuntimeException or Error
+            throw new AssertionError(t);
+        }
+    }
+
+    /**
+     * Moves the calling thread's native Rust block-pool TLS reserve into the shared global pool
+     * and releases its TLS quota so parked workers do not retain thread-local reserves.
+     */
+    public static void releaseBlockPoolTls() {
+        if (BLOCK_POOL_RELEASE_TLS == null) {
+            return;
+        }
+        try {
+            BLOCK_POOL_RELEASE_TLS.invokeExact();
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            // unreachable: everything a void() downcall can throw is a RuntimeException or Error
+            throw new AssertionError(t);
+        }
+    }
 
     public static native int errno();
 
@@ -559,14 +614,31 @@ public final class Os {
                 loadLib(prdLibRoot + rustLibName);
             }
             initRust();
-            SLEEP_MILLIS = Linker.nativeLinker().downcallHandle(
-                    SymbolLookup.loaderLookup().find("qdb_sleep_millis").orElseThrow(
+            final Linker linker = Linker.nativeLinker();
+            final SymbolLookup lookup = SymbolLookup.loaderLookup();
+            SLEEP_MILLIS = linker.downcallHandle(
+                    lookup.find("qdb_sleep_millis").orElseThrow(
                             () -> new FatalError("Internal error: symbol qdb_sleep_millis not found in libquestdbr, stale native library?")),
                     FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG));
+            BLOCK_POOL_RELEASE_TLS = linker.downcallHandle(
+                    lookup.find("qdb_block_pool_release_tls").orElseThrow(
+                            () -> new FatalError("Internal error: symbol qdb_block_pool_release_tls not found in libquestdbr, stale native library?")),
+                    FunctionDescriptor.ofVoid());
+            BLOCK_POOL_CACHED_BYTES = linker.downcallHandle(
+                    lookup.find("qdb_block_pool_cached_bytes").orElseThrow(
+                            () -> new FatalError("Internal error: symbol qdb_block_pool_cached_bytes not found in libquestdbr, stale native library?")),
+                    FunctionDescriptor.of(ValueLayout.JAVA_LONG));
+            BLOCK_POOL_DRAIN = linker.downcallHandle(
+                    lookup.find("qdb_block_pool_drain").orElseThrow(
+                            () -> new FatalError("Internal error: symbol qdb_block_pool_drain not found in libquestdbr, stale native library?")),
+                    FunctionDescriptor.ofVoid());
         } else {
             type = _32Bit;
             name = System.getProperty("os.name");
             SLEEP_MILLIS = null;
+            BLOCK_POOL_RELEASE_TLS = null;
+            BLOCK_POOL_CACHED_BYTES = null;
+            BLOCK_POOL_DRAIN = null;
         }
     }
 }

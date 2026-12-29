@@ -99,8 +99,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
     static final int PREFETCH_ALL = 2;
     static final int PREFETCH_NONE = 0;
     static final int PREFETCH_SUBSET = 1;
-    // max boundary partitions searched synchronously when estimating interval row count
-    private static final int MAX_INTERVAL_SIZE_SEARCHES = 8;
     // max partitions pre-opened asynchronously ahead of the current partition on full scans
     private static final int PREOPEN_MAX = 8;
     // max FDs allowed for speculatively pre-opened native partitions (each native column opens up to 2 FDs)
@@ -1132,9 +1130,11 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
         if (circuitBreaker != null) {
             circuitBreaker.statefulThrowExceptionIfTripped();
         }
+        // Only sum intervals whose matching partitions are completely covered in metadata.
+        // Never call ioReader.findRow() synchronously here: boundary timestamp searches must
+        // stay asynchronous on FileReadPool (searchInterval / calculateSize) without double-opening ts.d.
         long rows = 0;
         int checked = 0;
-        int searches = 0;
         for (int i = 0, n = intervals.size() / 2; i < n; i++) {
             final long intervalLo = intervals.getQuick(2 * i);
             final long intervalHi = intervals.getQuick(2 * i + 1);
@@ -1151,19 +1151,10 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
                 }
                 if (isPartitionInsideInterval(p, intervalLo, intervalHi)) {
                     rows += rowCount;
-                } else if (isParquet(p) || ++searches > MAX_INTERVAL_SIZE_SEARCHES) {
+                } else {
                     cachedIntervalRows = -1;
                     isIntervalRowsComputed = true;
                     return -1;
-                } else {
-                    if (circuitBreaker != null) {
-                        circuitBreaker.statefulThrowExceptionIfTripped();
-                    }
-                    final long hiRow = ioReader.findRow(p, intervalHi, 0, rowCount, false);
-                    final long loRow = ioReader.findRow(p, intervalLo, 0, rowCount, true);
-                    if (hiRow > loRow) {
-                        rows += hiRow - loRow;
-                    }
                 }
             }
         }

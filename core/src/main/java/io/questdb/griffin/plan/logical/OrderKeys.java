@@ -77,6 +77,14 @@ final class OrderKeys {
     }
 
     /**
+     * Stops equalities below an operator that may synthesize new key values (such as a SAMPLE BY or FILL with FROM/TO)
+     * from pinning a key to a single value.
+     */
+    void disablePinning() {
+        isPinnable = false;
+    }
+
+    /**
      * The keys that the plan at hand delivers, see {@link PhysicalProperties#deliveredKeys}, with its rows in the order of
      * the keys that {@link #next} took, or in the reverse of it.
      */

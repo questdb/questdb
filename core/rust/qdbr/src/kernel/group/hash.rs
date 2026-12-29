@@ -1514,7 +1514,14 @@ impl GroupDriver {
             };
             let min_ratio = if is_array { 2usize } else { 5usize };
             let index_bytes = if is_array { 4usize } else { 32usize };
-            let bytes_per_group = spec.row_size().saturating_add(index_bytes).max(1);
+            let base_bytes_per_group = spec.row_size().saturating_add(index_bytes).max(1);
+            // Under a query memory limit, account for power-of-2 capacity headroom on both the
+            // row array and index so concurrent drivers stay within their combined budget.
+            let bytes_per_group = if query_limit.is_some() {
+                base_bytes_per_group.saturating_mul(2)
+            } else {
+                base_bytes_per_group
+            };
             let total_budget = match query_limit {
                 Some(limit) if is_array => limit / 3,
                 Some(limit) => limit / 4,
@@ -1785,7 +1792,7 @@ impl GroupDriver {
             };
             if partition == 0 && skip_rest {
                 self.compact_at = if has_query_limit {
-                    (2 * own.rows()).min(compacted_rows.saturating_mul(2))
+                    own.rows().saturating_add((compacted_rows / 2).max(256))
                 } else {
                     2 * own.rows()
                 };
@@ -3589,10 +3596,11 @@ fn step_active_merge(
                     let Merger { groups: new, input } = &mut *state.merger;
                     let groups = state.largest.as_mut().unwrap_or(new);
                     while *table_idx < state.tables.len() {
-                        let table = &state.tables[*table_idx];
+                        let table = &mut state.tables[*table_idx];
                         let keeps_texts = !state.is_streaming && table.has_texts();
                         // SAFETY: `tables` stay live in `DirectMerge` across yields; for streaming,
-                        // `tables` stay live until after `Consume` completes.
+                        // `free_table()` drops keys, states, and index while retaining text arenas
+                        // until after `Consume` completes.
                         let done = unsafe {
                             groups.merge_step(
                                 spec,
@@ -3605,6 +3613,9 @@ fn step_active_merge(
                         }?;
                         if !done {
                             return Ok(StepOutcome::NotDone(Task::MergeActive(active)));
+                        }
+                        if state.is_streaming {
+                            table.free_table();
                         }
                         *table_idx += 1;
                     }
@@ -3897,13 +3908,15 @@ impl Grouped {
         let Source { groups: Some(groups), collected, .. } = &mut **whole else {
             return Err(KernelError::invalid("a driver without its groups"));
         };
+        let has_query_limit = self.partitions.allocator().query_limit().is_some();
         let mut merged_groups = 0usize;
         while merge_state.next_source <= others.len() {
             let at = merge_state.next_source - 1;
-            let Some(other) = others[at].groups.as_ref() else {
+            let Some(other) = others[at].groups.as_mut() else {
                 merge_state.next_source += 1;
                 continue;
             };
+            let other_len = other.len();
             // SAFETY: this is the only merge of these groups, and what they point at stays
             // with the sources.
             let done = unsafe {
@@ -3919,14 +3932,17 @@ impl Grouped {
             if !done {
                 return Ok(None);
             }
+            if has_query_limit || other_len > 4_096 {
+                other.free_table();
+            }
             merge_state.next_source += 1;
-            merge_state.rest = merge_state.rest.saturating_sub(other.len());
+            merge_state.rest = merge_state.rest.saturating_sub(other_len);
             if at == 0 {
                 // the first one tells how many groups the others bring
                 let added = groups.len().saturating_sub(merge_state.first_known);
-                groups.reserve(groups.len() + merge_state.rest * added / other.len().max(1))?;
+                groups.reserve(groups.len() + merge_state.rest * added / other_len.max(1))?;
             }
-            merged_groups = merged_groups.saturating_add(other.len());
+            merged_groups = merged_groups.saturating_add(other_len);
             if merge_state.next_source <= others.len() && merged_groups >= TABLE_STEP_GROUPS {
                 return Ok(None);
             }

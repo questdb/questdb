@@ -7813,6 +7813,94 @@ fn p1_14_memory_limit_scales_compaction_and_succeeds_tight() {
         assert_eq!(grouping.count().unwrap(), 100_000);
     }
     assert_eq!(tas.rss_mem_used(), 0);
+
+    // 5) 3 drivers, 100K cyclic INT keys with `sum(LONG)` (`row_size = 24`), 500K rows fed with
+    //    interleaved morsels across drivers under a tight 20 MiB query memory limit (reproduces
+    //    `testP1_14TightQueryMemoryLimit100kGroups` recapture + spill memory pressure).
+    for interleaved in [false, true] {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        tas.set_tracker_limit(20 << 20);
+        let allocator = &tas.allocator();
+        {
+            let args = [(1u32, SqlType::LONG)];
+            let calls = [AggregateCall {
+                function: Function::Sum,
+                args: &args,
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            }];
+            let spec = shared(
+                GroupSpec::new(&[(0, SqlType::INT)], &calls, allocator).unwrap(),
+                allocator,
+            )
+            .unwrap();
+            assert_eq!(spec.row_size(), 24);
+            let grouping = Grouping::new(Arc::clone(&spec), 3, 0, 0, allocator).unwrap();
+            grouping.set_expected_rows(500_000);
+            let mut drivers: Vec<_> = (0..3)
+                .map(|_| GroupDriver::new(Arc::clone(&spec), allocator).unwrap())
+                .collect();
+            let mut key_buf = vec![0i32; BATCH_ROWS];
+            let mut val_buf = vec![0i64; BATCH_ROWS];
+            let morsels = 500_000usize.div_ceil(BATCH_ROWS);
+            for m in 0..morsels {
+                let start = m * BATCH_ROWS;
+                let len = BATCH_ROWS.min(500_000 - start);
+                for i in 0..len {
+                    let row = start + i;
+                    key_buf[i] = (row % 100_000) as i32;
+                    val_buf[i] = (row + 1) as i64;
+                }
+                let cols = [
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::INT.code(),
+                        data: key_buf.as_ptr() as u64,
+                        data_size: (len * 4) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: val_buf.as_ptr() as u64,
+                        data_size: (len * 8) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                ];
+                let input = GroupInput {
+                    columns: &cols,
+                    rows: len,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                let d = if interleaved {
+                    m % 3
+                } else {
+                    (m * 3) / morsels
+                };
+                // SAFETY: `key_buf` and `val_buf` stay live for the call.
+                unsafe { drivers[d].push(&grouping, &input) }.unwrap();
+            }
+            for driver in &mut drivers {
+                grouping.finish(driver).unwrap();
+            }
+            loop {
+                let tasks = grouping.next_round().unwrap();
+                if tasks == 0 {
+                    break;
+                }
+                for task in 0..tasks {
+                    grouping.merge(&mut drivers[0], task).unwrap();
+                }
+            }
+            assert_eq!(grouping.count().unwrap(), 100_000);
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
 }
 
 /// S2: `monotonic_index_span` and `GroupDriver` filter-span observation scale `expected_rows` by

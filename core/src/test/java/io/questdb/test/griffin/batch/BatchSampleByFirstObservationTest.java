@@ -570,10 +570,17 @@ public class BatchSampleByFirstObservationTest extends AbstractCairoTest {
                 }
             }
 
-            // Disjoint BETWEEN OR stays a residual filter -> safely skips scan peek (peeks == 0) while matching LEGACY
-            final PlanAnalysis residualOrEv = assertMatchesLegacyWithEvidence(
+            // Disjoint BETWEEN OR extracts into intrinsic multi-intervals with no residual filter -> uses Tier 2 peek (peeks == 1)
+            final PlanAnalysis disjointBetweenEv = assertMatchesLegacyWithEvidence(
                     compiler, context,
                     "SELECT ts, k, sum(v) FROM mid_nat WHERE (ts BETWEEN '2024-01-01T04:11:00Z' AND '2024-01-01T22:00:00Z') OR (ts BETWEEN '2024-01-03T01:00:00Z' AND '2024-01-05T00:00:00Z') SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k"
+            );
+            Assert.assertEquals("disjoint BETWEEN OR extracts intrinsic intervals and peeks scan origin", 1, disjointBetweenEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
+
+            // A genuine residual OR filter (mixing a non-timestamp predicate) must safely skip scan peek (peeks == 0)
+            final PlanAnalysis residualOrEv = assertMatchesLegacyWithEvidence(
+                    compiler, context,
+                    "SELECT ts, k, sum(v) FROM mid_nat WHERE (ts BETWEEN '2024-01-01T04:11:00Z' AND '2024-01-01T22:00:00Z') OR k = 5 SAMPLE BY 1h ALIGN TO FIRST OBSERVATION ORDER BY ts, k"
             );
             Assert.assertEquals("residual OR filter must not peek scan origin", 0, residualOrEv.getMetric(PlanAnalysis.Metric.FIRST_OBSERVATION_PEEKS));
 

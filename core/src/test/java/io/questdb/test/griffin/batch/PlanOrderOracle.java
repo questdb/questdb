@@ -41,11 +41,13 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlanPrinter;
@@ -55,16 +57,22 @@ import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
+import io.questdb.griffin.plan.logical.WindowPlan;
+import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.FlyweightCharSequence;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.griffin.fuzz.FuzzQueryProbe;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
 import io.questdb.test.tools.TestUtils;
@@ -75,6 +83,7 @@ import java.math.MathContext;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -323,6 +332,492 @@ public final class PlanOrderOracle {
                 Assert.assertEquals(1, rows.getFirst().size());
                 order.checkMembers(reference, rows);
             }
+        }
+    }
+
+    /**
+     * Sliding-frame window statistics ({@code covar_pop}, {@code covar_samp}, {@code var_pop}, {@code var_samp},
+     * {@code variance}, {@code stddev}, {@code stddev_pop}, {@code stddev_samp}) evaluate the removable naive
+     * sum-of-products formula in different summation orders across engines (ring-buffer add/subtract vs. chunked
+     * prefix/suffix sums). When a frame's true central moment is exact zero in arbitrary-precision arithmetic,
+     * catastrophic cancellation leaves +/- a few ULPs of the sum magnitude around zero. This check evaluates every
+     * sliding-moment frame in exact {@link BigDecimal} arithmetic, verifies that any observed residual is bounded by
+     * that frame's cancellation noise and cleanly separated from every genuine non-zero frame, canonicalizes those
+     * exact-zero residuals to {@code 0.0}, and re-runs the full {@link Case#compare} oracle.
+     */
+    public boolean compareWindowMoment(String sql, CharSequence legacyRows, CharSequence batchRows) throws Exception {
+        final QueryEngine previous = context.getQueryEngine();
+        final boolean parallel = context.isParallelGroupByEnabled();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        context.setParallelGroupByEnabled(false);
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+             RecordCursorFactory ignored = compiler.compile(sql, context).getRecordCursorFactory()) {
+            final LogicalPlan root = compiler.getPlanForTesting();
+            final WindowPlan window = findTopWindowPlan(root);
+            if (window == null) {
+                return false;
+            }
+            final int outCols = root.getOutput().getColumnCount();
+            final int[] outToWindowFn = mapOutputToSlidingMoment(root, window);
+            boolean hasCandidate = false;
+            for (int col = 0; col < outCols; col++) {
+                if (outToWindowFn[col] >= 0) {
+                    hasCandidate = true;
+                    break;
+                }
+            }
+            if (!hasCandidate) {
+                return false;
+            }
+            final double[] maxZeroBound = new double[outCols];
+            final long[] exactZeroCount = new long[outCols];
+            Arrays.fill(maxZeroBound, -1.0);
+            for (int col = 0; col < outCols; col++) {
+                final int fnIdx = outToWindowFn[col];
+                if (fnIdx < 0) {
+                    continue;
+                }
+                final WindowMomentStats stats = evaluateSlidingWindowMoment(sql, window, fnIdx);
+                if (stats != null && stats.exactZeroCount > 0 && stats.maxZeroBound < stats.minNonZeroExact) {
+                    maxZeroBound[col] = stats.maxZeroBound;
+                    exactZeroCount[col] = stats.exactZeroCount;
+                }
+            }
+            final List<List<String>> first = parse(legacyRows);
+            final List<List<String>> second = parse(batchRows);
+            boolean replaced = false;
+            for (int col = 0; col < outCols; col++) {
+                final double bound = maxZeroBound[col];
+                if (bound < 0) {
+                    continue;
+                }
+                long changedFirst = 0;
+                for (List<String> row : first) {
+                    final String val = row.get(col);
+                    if (isNonZeroWithinBound(val, bound)) {
+                        row.set(col, "0.0");
+                        changedFirst++;
+                    }
+                }
+                long changedSecond = 0;
+                for (List<String> row : second) {
+                    final String val = row.get(col);
+                    if (isNonZeroWithinBound(val, bound)) {
+                        row.set(col, "0.0");
+                        changedSecond++;
+                    }
+                }
+                if (changedFirst > exactZeroCount[col] || changedSecond > exactZeroCount[col]) {
+                    return false;
+                }
+                if (changedFirst > 0 || changedSecond > 0) {
+                    replaced = true;
+                }
+            }
+            if (!replaced) {
+                return false;
+            }
+            new Case(sql, root, first).compare(second);
+            return true;
+        } finally {
+            context.setParallelGroupByEnabled(parallel);
+            context.setQueryEngine(previous);
+        }
+    }
+
+    private static WindowPlan findTopWindowPlan(LogicalPlan root) {
+        LogicalPlan node = root;
+        while (node instanceof LimitPlan || node instanceof SortPlan || node instanceof ProjectPlan) {
+            node = node.inputAt(0);
+        }
+        return node instanceof WindowPlan w ? w : null;
+    }
+
+    private static boolean isSlidingWindowMoment(FunctionExpression call, WindowSpec spec) {
+        final String name = call.getName();
+        final boolean isMoment = switch (name) {
+            case "covar_pop", "covar_samp", "var_pop", "var_samp", "variance", "stddev", "stddev_pop", "stddev_samp" -> true;
+            default -> false;
+        };
+        if (!isMoment) {
+            return false;
+        }
+        final boolean isWhole = spec.getRowsLo() == Long.MIN_VALUE && spec.getRowsHi() == Long.MAX_VALUE
+                && spec.getExclusionKind() == WindowExpression.EXCLUDE_NO_OTHERS;
+        final boolean isRunning = spec.getRowsLo() == Long.MIN_VALUE && spec.getRowsHi() == 0
+                && spec.getExclusionKind() == WindowExpression.EXCLUDE_NO_OTHERS;
+        return !isWhole && !isRunning;
+    }
+
+    private static int[] mapOutputToSlidingMoment(LogicalPlan root, WindowPlan window) {
+        final int outCols = root.getOutput().getColumnCount();
+        final int[] map = new int[outCols];
+        Arrays.fill(map, -1);
+        final OutputSchema winOut = window.getOutput();
+        for (int col = 0; col < outCols; col++) {
+            int colId = root.getOutput().getColumnId(col);
+            LogicalPlan node = root;
+            while (node != window && colId >= 0) {
+                if (node instanceof ProjectPlan project) {
+                    final int idx = project.getOutput().getColumnIndexById(colId);
+                    if (idx >= 0 && project.getExpressions().getQuick(idx) instanceof ColumnExpression ref && !ref.isCast()) {
+                        colId = ref.getColumnId();
+                    } else {
+                        colId = -1;
+                    }
+                }
+                node = node.inputAt(0);
+            }
+            if (colId >= 0) {
+                final int fnIdx = window.getFunctionColumnIds().indexOf(colId, 0, window.getFunctionColumnIds().size());
+                if (fnIdx >= 0 && winOut.getColumnIndexById(colId) >= 0
+                        && isSlidingWindowMoment(window.getFunctions().getQuick(fnIdx), window.getSpecs().getQuick(fnIdx))) {
+                    map[col] = fnIdx;
+                }
+            }
+        }
+        return map;
+    }
+
+    private static boolean isNonZeroWithinBound(String val, double bound) {
+        if (val == null || val.isEmpty() || "null".equals(val)) {
+            return false;
+        }
+        final double d = Double.parseDouble(val);
+        return Double.isFinite(d) && d != 0.0 && Math.abs(d) <= bound;
+    }
+
+    private WindowMomentStats evaluateSlidingWindowMoment(String sql, WindowPlan window, int fnIdx) throws SqlException {
+        final FunctionExpression call = window.getFunctions().getQuick(fnIdx);
+        final WindowSpec spec = window.getSpecs().getQuick(fnIdx);
+        final String name = call.getName();
+        final boolean isBivariate = name.equals("covar_pop") || name.equals("covar_samp");
+        final boolean isSample = name.equals("covar_samp") || name.equals("var_samp") || name.equals("variance")
+                || name.equals("stddev") || name.equals("stddev_samp");
+        final boolean isStddev = name.startsWith("stddev");
+        final int partCount = spec.getPartitionBy().size();
+        final int orderCount = spec.getOrderByColumnIds().size();
+        final int argCount = isBivariate ? 2 : 1;
+        if (call.getArguments().size() < argCount) {
+            return null;
+        }
+        final boolean isRange = spec.getFramingMode() == WindowExpression.FRAMING_RANGE;
+        if (isRange && orderCount != 1) {
+            return null;
+        }
+
+        final Map<String, List<WindowInputRow>> partitions = new HashMap<>();
+        final int[] orderTypes = new int[orderCount];
+        try (WindowInputCompiler inputCompiler = new WindowInputCompiler(engine, fnIdx, argCount);
+             RecordCursorFactory factory = inputCompiler.compile(sql, context).getRecordCursorFactory();
+             RecordCursor cursor = factory.getCursor(context)) {
+            final RecordMetadata meta = factory.getMetadata();
+            for (int i = 0; i < orderCount; i++) {
+                orderTypes[i] = meta.getColumnType(partCount + i);
+                if (!isSupportedOrderType(orderTypes[i])) {
+                    return null;
+                }
+            }
+            if (isRange && !ColumnType.isTimestamp(orderTypes[0])) {
+                return null;
+            }
+            final int arg0Type = meta.getColumnType(partCount + orderCount);
+            final int arg1Type = isBivariate ? meta.getColumnType(partCount + orderCount + 1) : ColumnType.DOUBLE;
+            final StringSink partKeySink = new StringSink();
+            final var record = cursor.getRecord();
+            int rowIdx = 0;
+            while (FuzzQueryProbe.materialize(cursor, meta, partCount, partKeySink, 1) == 1) {
+                final String partKey = partCount == 0 ? "" : partKeySink.toString();
+                partKeySink.clear();
+                final Object[] orderVals = new Object[orderCount];
+                for (int i = 0; i < orderCount; i++) {
+                    orderVals[i] = readOrderValue(record, partCount + i, orderTypes[i]);
+                }
+                final double y = readNumericAsDouble(record, partCount + orderCount, arg0Type);
+                final double x = isBivariate ? readNumericAsDouble(record, partCount + orderCount + 1, arg1Type) : y;
+                partitions.computeIfAbsent(partKey, k -> new ArrayList<>())
+                        .add(new WindowInputRow(rowIdx++, orderVals, y, x));
+            }
+        }
+
+        final int tsType = isRange ? orderTypes[0] : ColumnType.TIMESTAMP;
+        final long rawLo = spec.getFrameLo(tsType);
+        final long rawHi = spec.getRowsHi() == 0 && spec.getExclusionKind() == WindowExpression.EXCLUDE_CURRENT_ROW
+                ? 0L : spec.getFrameHi(tsType);
+        final boolean excludeCurrent = spec.getExclusionKind() == WindowExpression.EXCLUDE_CURRENT_ROW;
+        final Comparator<WindowInputRow> comparator = buildOrderComparator(orderTypes, spec.getOrderByDirections());
+        final boolean orderAsc = orderCount == 0 || spec.getOrderByDirections().getQuick(0) == SortDirection.ASCENDING;
+
+        long exactZeroCount = 0;
+        double maxZeroBound = 0.0;
+        double minNonZeroExact = Double.POSITIVE_INFINITY;
+        for (List<WindowInputRow> part : partitions.values()) {
+            if (orderCount > 0) {
+                part.sort(comparator);
+            }
+            final int m = part.size();
+            double runningPrefixAbs = 0.0;
+            for (int i = 0; i < m; i++) {
+                final WindowInputRow cur = part.get(i);
+                if (Double.isFinite(cur.y) && Double.isFinite(cur.x)) {
+                    runningPrefixAbs += Math.abs(cur.y * cur.x);
+                }
+                final int lo;
+                final int hi;
+                if (!isRange) {
+                    lo = rawLo == Long.MIN_VALUE ? 0 : (int) Math.max(0L, Math.min(m, i + rawLo));
+                    hi = rawHi == Long.MAX_VALUE ? m - 1 : (int) Math.max(-1L, Math.min(m - 1L, i + rawHi));
+                } else {
+                    final long curTs = (Long) cur.orderVals[0];
+                    if (curTs == Numbers.LONG_NULL) {
+                        continue;
+                    }
+                    int rangeLo = 0;
+                    int rangeHi = m - 1;
+                    if (orderAsc) {
+                        final long minTs = rawLo == Long.MIN_VALUE ? Long.MIN_VALUE : saturatingAdd(curTs, rawLo);
+                        final long maxTs = rawHi == Long.MAX_VALUE ? Long.MAX_VALUE : saturatingAdd(curTs, rawHi);
+                        while (rangeLo < m && ((Long) part.get(rangeLo).orderVals[0]) < minTs) {
+                            rangeLo++;
+                        }
+                        while (rangeHi >= rangeLo && ((Long) part.get(rangeHi).orderVals[0]) > maxTs) {
+                            rangeHi--;
+                        }
+                    } else {
+                        final long maxTs = rawLo == Long.MIN_VALUE ? Long.MAX_VALUE : saturatingSub(curTs, rawLo);
+                        final long minTs = rawHi == Long.MAX_VALUE ? Long.MIN_VALUE : saturatingSub(curTs, rawHi);
+                        while (rangeLo < m && ((Long) part.get(rangeLo).orderVals[0]) > maxTs) {
+                            rangeLo++;
+                        }
+                        while (rangeHi >= rangeLo && ((Long) part.get(rangeHi).orderVals[0]) < minTs) {
+                            rangeHi--;
+                        }
+                    }
+                    lo = rangeLo;
+                    hi = rangeHi;
+                }
+                long n = 0;
+                BigDecimal sumY = BigDecimal.ZERO;
+                BigDecimal sumX = BigDecimal.ZERO;
+                BigDecimal sumXY = BigDecimal.ZERO;
+                double frameAbsProd = 0.0;
+                double frameSumY = 0.0;
+                double frameSumX = 0.0;
+                for (int j = lo; j <= hi; j++) {
+                    if (excludeCurrent && j == i) {
+                        continue;
+                    }
+                    final WindowInputRow r = part.get(j);
+                    if (Double.isFinite(r.y) && Double.isFinite(r.x)) {
+                        final BigDecimal by = new BigDecimal(r.y);
+                        final BigDecimal bx = isBivariate ? new BigDecimal(r.x) : by;
+                        sumY = sumY.add(by);
+                        sumX = sumX.add(bx);
+                        sumXY = sumXY.add(by.multiply(bx));
+                        frameAbsProd += Math.abs(r.y * r.x);
+                        frameSumY += r.y;
+                        frameSumX += r.x;
+                        n++;
+                    }
+                }
+                final long denom = isSample ? n - 1 : n;
+                if (denom <= 0) {
+                    continue;
+                }
+                final BigDecimal num = BigDecimal.valueOf(n).multiply(sumXY).subtract(sumX.multiply(sumY));
+                if (num.signum() == 0) {
+                    exactZeroCount++;
+                    final double scale = Math.max(Math.max(runningPrefixAbs, frameAbsProd), Math.abs(frameSumY * frameSumX) / n);
+                    double bound = 1024.0 * Math.ulp(Math.max(scale, 1.0)) / denom;
+                    if (isStddev) {
+                        bound = Math.sqrt(bound);
+                    }
+                    maxZeroBound = Math.max(maxZeroBound, bound);
+                } else {
+                    double exactVal = Math.abs(num.doubleValue()) / ((double) n * denom);
+                    if (isStddev) {
+                        exactVal = Math.sqrt(exactVal);
+                    }
+                    minNonZeroExact = Math.min(minNonZeroExact, exactVal);
+                }
+            }
+        }
+        return new WindowMomentStats(exactZeroCount, maxZeroBound, minNonZeroExact);
+    }
+
+    private static long saturatingAdd(long a, long b) {
+        final long r = a + b;
+        if (((a ^ r) & (b ^ r)) < 0) {
+            return b < 0 ? Long.MIN_VALUE : Long.MAX_VALUE;
+        }
+        return r;
+    }
+
+    private static long saturatingSub(long a, long b) {
+        return b == Long.MIN_VALUE ? Long.MAX_VALUE : saturatingAdd(a, -b);
+    }
+
+    private static boolean isSupportedOrderType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.FLOAT, ColumnType.DOUBLE,
+                 ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> true;
+            default -> false;
+        };
+    }
+
+    private static Object readOrderValue(io.questdb.cairo.sql.Record record, int col, int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> record.getBool(col);
+            case ColumnType.BYTE -> (long) record.getByte(col);
+            case ColumnType.SHORT -> (long) record.getShort(col);
+            case ColumnType.CHAR -> (long) record.getChar(col);
+            case ColumnType.INT -> {
+                final int v = record.getInt(col);
+                yield v == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) v;
+            }
+            case ColumnType.LONG -> record.getLong(col);
+            case ColumnType.DATE -> record.getDate(col);
+            case ColumnType.TIMESTAMP -> record.getTimestamp(col);
+            case ColumnType.FLOAT -> (double) record.getFloat(col);
+            case ColumnType.DOUBLE -> record.getDouble(col);
+            case ColumnType.STRING -> {
+                final CharSequence cs = record.getStrA(col);
+                yield cs == null ? null : cs.toString();
+            }
+            case ColumnType.VARCHAR -> {
+                final Utf8Sequence u = record.getVarcharA(col);
+                yield u == null ? null : Utf8s.toString(u);
+            }
+            case ColumnType.SYMBOL -> {
+                final CharSequence cs = record.getSymA(col);
+                yield cs == null ? null : cs.toString();
+            }
+            default -> null;
+        };
+    }
+
+    private static double readNumericAsDouble(io.questdb.cairo.sql.Record record, int col, int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BYTE -> record.getByte(col);
+            case ColumnType.SHORT -> record.getShort(col);
+            case ColumnType.INT -> {
+                final int v = record.getInt(col);
+                yield v == Numbers.INT_NULL ? Double.NaN : (double) v;
+            }
+            case ColumnType.LONG -> {
+                final long v = record.getLong(col);
+                yield v == Numbers.LONG_NULL ? Double.NaN : (double) v;
+            }
+            case ColumnType.FLOAT -> record.getFloat(col);
+            case ColumnType.DOUBLE -> record.getDouble(col);
+            default -> Double.NaN;
+        };
+    }
+
+    private static Comparator<WindowInputRow> buildOrderComparator(int[] orderTypes, ObjList<SortDirection> directions) {
+        return (a, b) -> {
+            for (int i = 0; i < orderTypes.length; i++) {
+                final int cmp = compareOrderValues(a.orderVals[i], b.orderVals[i], orderTypes[i]);
+                if (cmp != 0) {
+                    return directions.getQuick(i) == SortDirection.DESCENDING ? -cmp : cmp;
+                }
+            }
+            return Integer.compare(a.inputIndex, b.inputIndex);
+        };
+    }
+
+    private static int compareOrderValues(Object a, Object b, int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN -> Boolean.compare((Boolean) a, (Boolean) b);
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> Long.compare((Long) a, (Long) b);
+            case ColumnType.FLOAT, ColumnType.DOUBLE -> {
+                final double da = (Double) a;
+                final double db = (Double) b;
+                final boolean na = Double.isNaN(da);
+                final boolean nb = Double.isNaN(db);
+                if (na && nb) {
+                    yield 0;
+                }
+                if (na) {
+                    yield -1;
+                }
+                if (nb) {
+                    yield 1;
+                }
+                yield Double.compare(da, db);
+            }
+            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> {
+                if (a == null && b == null) {
+                    yield 0;
+                }
+                if (a == null) {
+                    yield -1;
+                }
+                if (b == null) {
+                    yield 1;
+                }
+                yield ((String) a).compareTo((String) b);
+            }
+            default -> 0;
+        };
+    }
+
+    private record WindowInputRow(int inputIndex, Object[] orderVals, double y, double x) {
+    }
+
+    private record WindowMomentStats(long exactZeroCount, double maxZeroBound, double minNonZeroExact) {
+    }
+
+    private static final class WindowInputCompiler extends SqlCompilerImpl {
+        private final int argCount;
+        private final int fnIdx;
+
+        WindowInputCompiler(CairoEngine engine, int fnIdx, int argCount) {
+            super(engine);
+            this.fnIdx = fnIdx;
+            this.argCount = argCount;
+        }
+
+        @Override
+        protected RecordCursorFactory generateSelectOneShot(QueryModel model, Subquery subquery, SqlExecutionContext context, boolean log)
+                throws SqlException {
+            if (subquery != null) {
+                return super.generateSelectOneShot(model, subquery, context, log);
+            }
+            final WindowPlan window = findTopWindowPlan(getPlanForTesting());
+            Assert.assertNotNull(window);
+            final LogicalPlan child = window.getChild();
+            final OutputSchema childOut = child.getOutput();
+            final WindowSpec spec = window.getSpecs().getQuick(fnIdx);
+            final FunctionExpression call = window.getFunctions().getQuick(fnIdx);
+            final ProjectPlan project = new ProjectPlan().of(child, window.getPosition());
+            int nextId = 1_000_000;
+            for (int i = 0, n = spec.getPartitionBy().size(); i < n; i++) {
+                final BoundExpression expr = spec.getPartitionBy().getQuick(i);
+                project.getOutput().add(nextId++, "p" + i, expr.getDataType(), true);
+                if (expr instanceof ColumnExpression ref) {
+                    final int srcIdx = childOut.getColumnIndexById(ref.getColumnId());
+                    if (srcIdx >= 0) {
+                        project.getOutput().setSymbolTableStatic(project.getOutput().getColumnCount() - 1, childOut.isSymbolTableStatic(srcIdx));
+                    }
+                }
+                project.getExpressions().add(expr);
+            }
+            for (int i = 0, n = spec.getOrderByColumnIds().size(); i < n; i++) {
+                final int id = spec.getOrderByColumnIds().getQuick(i);
+                final int srcIdx = childOut.getColumnIndexById(id);
+                project.getOutput().addColumnAs(childOut, srcIdx, nextId++, "o" + i, true);
+                project.getExpressions().add(new ColumnExpression().of(id, childOut.getColumnType(srcIdx), window.getPosition()));
+            }
+            for (int i = 0; i < argCount; i++) {
+                final BoundExpression arg = call.argumentAt(i);
+                project.getOutput().add(nextId++, "a" + i, arg.getDataType(), true);
+                project.getExpressions().add(arg);
+            }
+            project.setStage(window.getStage());
+            return generatePlan(project, context);
         }
     }
 
@@ -1018,6 +1513,19 @@ public final class PlanOrderOracle {
             return true;
         }
 
+        private static boolean sameColumnTypes(OutputSchema actual, OutputSchema target) {
+            final int n = target.getColumnCount();
+            if (actual.getColumnCount() != n) {
+                return false;
+            }
+            for (int i = 0; i < n; i++) {
+                if (actual.getColumnType(i) != target.getColumnType(i)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private static boolean sameOutputColumns(OutputSchema actual, OutputSchema target) {
             final int n = target.getColumnCount();
             if (actual.getColumnCount() != n) {
@@ -1047,6 +1555,7 @@ public final class PlanOrderOracle {
 
         private LogicalPlan resolveGeneratedNode(LogicalPlan root) {
             referenceReversed = false;
+            boolean crossedNegativeLimit = false;
             LogicalPlan node = root;
             boolean validPath = true;
             for (int next : generatedPath) {
@@ -1062,6 +1571,7 @@ public final class PlanOrderOracle {
                         // BATCH NegativeLimitReversal adds an outer re-sort above the positive LimitPlan,
                         // so BATCH's generatedPath is one step deeper than LEGACY's; stop right at limit.getChild().
                         referenceReversed = true;
+                        crossedNegativeLimit = true;
                         break;
                     }
                 }
@@ -1072,13 +1582,16 @@ public final class PlanOrderOracle {
             if (generatedTargetOutput != null) {
                 final PlanOrder altOrder = PlanOrder.of(root);
                 final LogicalPlan alt = altOrder.limit != null ? altOrder.limit.getChild() : altOrder.boundary;
-                if (alt != null && containsAllColumnIds(alt.getOutput(), generatedTargetOutput)) {
+                if (alt != null && (containsAllColumnIds(alt.getOutput(), generatedTargetOutput)
+                        || sameColumnTypes(alt.getOutput(), generatedTargetOutput))) {
                     if (altOrder.limit != null) {
                         readEveryRow(alt, altOrder.limit);
                         if (isPositiveLimit && altOrder.limit.getLo() instanceof ConstantExpression loConst
                                 && LogicalPlans.limitValue(loConst) < 0) {
                             referenceReversed = true;
                         }
+                    } else if (crossedNegativeLimit) {
+                        referenceReversed = true;
                     }
                     return alt;
                 }

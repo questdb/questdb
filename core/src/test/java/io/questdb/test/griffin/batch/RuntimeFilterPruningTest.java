@@ -1457,83 +1457,118 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             final String bigExpected = rows(bigNoRfSql, QueryEngine.LEGACY, compiler, context);
 
             // Binary search the tightest memory limit where EXPLAIN ANALYZE of the plain join succeeds.
-            long lo = 65_536L;
-            long hi = 32_000_000L;
-            while (hi - lo > 4_096L) {
-                final long mid = (lo + hi) >>> 1;
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, mid);
-                final MemoryTracker probeTracker = engine.getMemoryTrackerProvider().acquire(
-                        context.getSecurityContext(),
-                        3L,
-                        MemoryTrackerWorkload.QUERY
-                );
-                Assert.assertEquals(mid, probeTracker.getLimit());
-                boolean ok = false;
+            long hi = findPlainJoinMinLimit(bigNoRfSql, engine, compiler, context);
+            sawBypassedOomSuccess |= sweepBigBloomBypassedOom(bigBloomSql, bigExpected, hi, engine, compiler, context);
+            if (!sawBypassedOomSuccess && !"mmap".equals(readMode)) {
+                // Explicit I/O read buffers on rf_oom_bigprobe inflate plain min above JoinBuild + 5 Blooms,
+                // closing the [JoinBuild, JoinBuild + Blooms) OOM window under io/direct_io. Pin mmap to
+                // bracket the exact Bloom OOM degradation window (while keeping the io/direct_io sweeps above).
+                final String previousReadMode = configuration.getBatchReadMode().getName();
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
                 try {
-                    final SqlExecutionContextImpl probeCtx = new SqlExecutionContextImpl(engine, 1);
-                    probeCtx.with(context.getSecurityContext(), context.getBindVariableService(), null);
-                    probeCtx.setMemoryTracker(probeTracker);
-                    probeCtx.setQueryEngine(QueryEngine.BATCH);
-                    try (RecordCursorFactory factory = compiler.compile("EXPLAIN ANALYZE " + bigNoRfSql, probeCtx).getRecordCursorFactory()) {
-                        try (RecordCursor cursor = factory.getCursor(probeCtx)) {
-                            while (cursor.hasNext()) {
-                                // consume
-                            }
-                        }
-                        ok = true;
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.isOutOfMemory());
-                    }
+                    hi = findPlainJoinMinLimit(bigNoRfSql, engine, compiler, context);
+                    sawBypassedOomSuccess |= sweepBigBloomBypassedOom(bigBloomSql, bigExpected, hi, engine, compiler, context);
                 } finally {
-                    Assert.assertEquals(0L, probeTracker.getUsed());
-                    probeTracker.close();
-                }
-                if (ok) {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            for (long offset = 0L; offset <= 1_572_864L && !sawBypassedOomSuccess; offset += 65_536L) {
-                final long limit = hi + offset;
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
-                final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
-                        context.getSecurityContext(),
-                        4L,
-                        MemoryTrackerWorkload.QUERY
-                );
-                Assert.assertEquals(limit, tracker.getLimit());
-                try {
-                    final SqlExecutionContextImpl limitedCtx = new SqlExecutionContextImpl(engine, 1);
-                    limitedCtx.with(context.getSecurityContext(), context.getBindVariableService(), null);
-                    limitedCtx.setMemoryTracker(tracker);
-                    limitedCtx.setQueryEngine(QueryEngine.BATCH);
-                    try (RecordCursorFactory factory = compiler.compile("EXPLAIN ANALYZE " + bigBloomSql, limitedCtx).getRecordCursorFactory()) {
-                        final StringSink sink = new StringSink();
-                        try (RecordCursor cursor = factory.getCursor(limitedCtx)) {
-                            CursorPrinter.println(cursor, factory.getMetadata(), sink);
-                        }
-                        if (sink.toString().contains("bypassed: oom")) {
-                            sawBypassedOomSuccess = true;
-                            // Re-run data query at the exact same limit to verify exact result match!
-                            try (RecordCursorFactory df = compiler.compile(bigBloomSql, limitedCtx).getRecordCursorFactory()) {
-                                try (RecordCursor dc = df.getCursor(limitedCtx)) {
-                                    TestUtils.assertEquals("exact result on bypassed: oom", bigExpected, sortedRows(dc, df));
-                                }
-                            }
-                        }
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.isOutOfMemory());
-                    }
-                } finally {
-                    Assert.assertEquals(0L, tracker.getUsed());
-                    tracker.close();
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, previousReadMode);
                 }
             }
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             Assert.assertTrue("expected at least one OOM budget to gracefully degrade RF to bypassed: oom and succeed (plain min=" + hi + ")",
                     sawBypassedOomSuccess);
         });
+    }
+
+    private long findPlainJoinMinLimit(
+            String plainSql,
+            CairoEngine engine,
+            SqlCompiler compiler,
+            SqlExecutionContext context
+    ) throws Exception {
+        long lo = 65_536L;
+        long hi = 32_000_000L;
+        while (hi - lo > 4_096L) {
+            final long mid = (lo + hi) >>> 1;
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, mid);
+            final MemoryTracker probeTracker = engine.getMemoryTrackerProvider().acquire(
+                    context.getSecurityContext(),
+                    3L,
+                    MemoryTrackerWorkload.QUERY
+            );
+            Assert.assertEquals(mid, probeTracker.getLimit());
+            boolean ok = false;
+            try {
+                final SqlExecutionContextImpl probeCtx = new SqlExecutionContextImpl(engine, 1);
+                probeCtx.with(context.getSecurityContext(), context.getBindVariableService(), null);
+                probeCtx.setMemoryTracker(probeTracker);
+                probeCtx.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile("EXPLAIN ANALYZE " + plainSql, probeCtx).getRecordCursorFactory()) {
+                    try (RecordCursor cursor = factory.getCursor(probeCtx)) {
+                        while (cursor.hasNext()) {
+                            // consume
+                        }
+                    }
+                    ok = true;
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                }
+            } finally {
+                Assert.assertEquals(0L, probeTracker.getUsed());
+                probeTracker.close();
+            }
+            if (ok) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return hi;
+    }
+
+    private boolean sweepBigBloomBypassedOom(
+            String bigBloomSql,
+            String bigExpected,
+            long plainMin,
+            CairoEngine engine,
+            SqlCompiler compiler,
+            SqlExecutionContext context
+    ) throws Exception {
+        for (long offset = 0L; offset <= 1_572_864L; offset += 65_536L) {
+            final long limit = plainMin + offset;
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+            final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
+                    context.getSecurityContext(),
+                    4L,
+                    MemoryTrackerWorkload.QUERY
+            );
+            Assert.assertEquals(limit, tracker.getLimit());
+            try {
+                final SqlExecutionContextImpl limitedCtx = new SqlExecutionContextImpl(engine, 1);
+                limitedCtx.with(context.getSecurityContext(), context.getBindVariableService(), null);
+                limitedCtx.setMemoryTracker(tracker);
+                limitedCtx.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile("EXPLAIN ANALYZE " + bigBloomSql, limitedCtx).getRecordCursorFactory()) {
+                    final StringSink sink = new StringSink();
+                    try (RecordCursor cursor = factory.getCursor(limitedCtx)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                    }
+                    if (sink.toString().contains("bypassed: oom")) {
+                        // Re-run data query at the exact same limit to verify exact result match!
+                        try (RecordCursorFactory df = compiler.compile(bigBloomSql, limitedCtx).getRecordCursorFactory()) {
+                            try (RecordCursor dc = df.getCursor(limitedCtx)) {
+                                TestUtils.assertEquals("exact result on bypassed: oom", bigExpected, sortedRows(dc, df));
+                            }
+                        }
+                        return true;
+                    }
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                }
+            } finally {
+                Assert.assertEquals(0L, tracker.getUsed());
+                tracker.close();
+            }
+        }
+        return false;
     }
 
     @Test

@@ -54,6 +54,7 @@ import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
+import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.mp.TestWorkerPool;
@@ -904,6 +905,92 @@ public class BatchRound2SchedExprTimeTest extends AbstractBatchEngineTest {
                     JOIN (SELECT n, count() c FROM f WHERE p < 50 GROUP BY n) g
                     ON sm.n = g.n + 1 AND g.c > 0""";
             assertParallelMatchesLegacy(compiler, context, aggSlaveSql);
+        });
+    }
+
+    @Test(timeout = 120_000)
+    public void testP1_16FiberHostWorkerParkReleasesBlockPoolTlsReserve() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean keepBusy = new AtomicBoolean(true);
+            final TestWorkerPool pool = new TestWorkerPool(new WorkerPoolConfiguration() {
+                @Override
+                public long getNapThreshold() {
+                    return WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD;
+                }
+
+                @Override
+                public String getPoolName() {
+                    return "fiber-block-pool-tls-release-test";
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return 1;
+                }
+
+                @Override
+                public WorkerPoolMode getWorkerPoolMode() {
+                    return WorkerPoolMode.FIBER_HOST;
+                }
+            });
+            // Keep the single FIBER_HOST worker spinning until the test releases it to park.
+            pool.assign(workerContext -> keepBusy.get());
+            final FiberRuntime runtime = pool.getFiberRuntime();
+            try {
+                TestUtils.execute(pool, (db, compiler, ctx) -> {
+                    db.execute("CREATE TABLE bp_tls AS (SELECT (x % 4_000)::INT k, x v FROM long_sequence(40_000))", ctx);
+                    final String sql = "SELECT count() g, sum(s) total FROM (SELECT k, sum(v) s FROM bp_tls GROUP BY k)";
+                    final String expected = printRows(compiler, ctx, sql, QueryEngine.LEGACY);
+
+                    // Drain before launching the fiber so the worker's TLS epoch matches POOL.drain_epoch
+                    // and its freed blocks sit in TLS rather than flushing directly to the OS.
+                    Os.drainBlockPool();
+                    Assert.assertEquals(0L, Os.getBlockPoolCachedBytes());
+
+                    final CountDownLatch fiberDone = new CountDownLatch(1);
+                    final AtomicReference<Throwable> fiberErr = new AtomicReference<>();
+                    final AtomicReference<String> fiberRows = new AtomicReference<>();
+                    Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                        @Override
+                        protected boolean runStep() {
+                            try (io.questdb.griffin.SqlCompiler workerCompiler = db.getSqlCompiler();
+                                 SqlExecutionContextImpl workerCtx = new SqlExecutionContextImpl(db, 0)) {
+                                workerCtx.with(ctx.getSecurityContext());
+                                fiberRows.set(printRows(workerCompiler, workerCtx, sql, QueryEngine.BATCH));
+                            } catch (Throwable t) {
+                                fiberErr.set(t);
+                            } finally {
+                                fiberDone.countDown();
+                            }
+                            return true;
+                        }
+                    }));
+
+                    Assert.assertTrue("fiber did not finish in time", fiberDone.await(30, TimeUnit.SECONDS));
+                    Assert.assertNull("unexpected fiber error: " + fiberErr.get(), fiberErr.get());
+                    TestUtils.assertEquals(expected, fiberRows.get());
+
+                    // While busy, the worker has not parked yet so its Rust block-pool TLS reserve stays local.
+                    Assert.assertEquals("worker parked unexpectedly while busy", 0L, pool.getIdleTimedParkCountForTesting());
+                    final long cachedBeforePark = Os.getBlockPoolCachedBytes();
+
+                    // Allow the worker to enter parkFiberHost(), which calls Os.releaseBlockPoolTls().
+                    keepBusy.set(false);
+                    TestUtils.assertEventually(() -> {
+                        Assert.assertTrue("worker did not park after going idle", pool.getIdleTimedParkCountForTesting() >= 1);
+                        Assert.assertTrue(
+                                "expected worker park to flush TLS reserve into global block pool (before="
+                                        + cachedBeforePark + ", now=" + Os.getBlockPoolCachedBytes() + ")",
+                                Os.getBlockPoolCachedBytes() > cachedBeforePark
+                        );
+                    });
+
+                    Os.drainBlockPool();
+                    Assert.assertEquals(0L, Os.getBlockPoolCachedBytes());
+                }, configuration, LOG);
+            } finally {
+                keepBusy.set(false);
+            }
         });
     }
 

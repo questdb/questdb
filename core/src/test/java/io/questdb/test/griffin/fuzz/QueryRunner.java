@@ -3109,6 +3109,9 @@ public class QueryRunner {
             if (e instanceof AssertionError && matchesMomentOperands(query, pivotRows, variantRows)) {
                 return Result.ok();
             }
+            if (e instanceof AssertionError && matchesWindowMoment(sql, legacyRows, batchRows)) {
+                return Result.ok();
+            }
             if (e instanceof AssertionError && matchesJoinOrders(query, legacyRows, batchRows)) {
                 return Result.ok();
             }
@@ -3198,6 +3201,18 @@ public class QueryRunner {
         } finally {
             rowsE.clear();
         }
+    }
+
+    private boolean matchesWindowMoment(String sql, CharSequence legacyRows, CharSequence batchRows) {
+        try {
+            if (new PlanOrderOracle(engine, executionContext).compareWindowMoment(sql, legacyRows, batchRows)) {
+                LOG.info().$("verified sliding window moment against exact zero cancellation [sql=").$safe(sql).I$();
+                return true;
+            }
+        } catch (Exception | AssertionError e) {
+            LOG.info().$("window moment operands did not explain the difference [sql=").$safe(sql).$(", error=").$(e.getMessage()).I$();
+        }
+        return false;
     }
 
     private boolean matchesMomentOperands(GeneratedQuery query, CharSequence first, CharSequence second) {

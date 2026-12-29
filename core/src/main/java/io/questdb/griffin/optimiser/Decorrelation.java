@@ -377,7 +377,17 @@ final class Decorrelation implements OptimiserPass {
         return expression.walk(UNLIFTABLE_NODES) && !LogicalPlans.isUnstableWithinExecution(expression);
     }
 
-    private static boolean isRangeExistsScalarType(int type) {
+    private static boolean isRangeExistsInnerType(int type) {
+        // FLOAT and DOUBLE min()/max() treat +/-Infinity as NULL (Numbers.isNull),
+        // whereas <, <=, >, >= compare +/-Infinity against finite numbers, so
+        // floating-point inner expressions cannot be summarized by min/max.
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.INT, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isRangeExistsOuterType(int type) {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE,
                  ColumnType.DATE, ColumnType.TIMESTAMP -> true;
@@ -504,20 +514,23 @@ final class Decorrelation implements OptimiserPass {
         }
         final int innerType = innerExpr.getDataType();
         final int outerType = outerExpr.getDataType();
-        if (!isRangeExistsScalarType(innerType) || !isRangeExistsScalarType(outerType)
+        if (!isRangeExistsInnerType(innerType) || !isRangeExistsOuterType(outerType)
                 || !isCompatibleRangeFamily(innerType, outerType)) {
             return false;
         }
         final ComparisonOperator normOp = isInnerOnLeft ? op : op.mirror();
+        final boolean isInclusive = normOp == ComparisonOperator.LESS_OR_EQUAL
+                || normOp == ComparisonOperator.GREATER_OR_EQUAL;
         final String aggName = (normOp == ComparisonOperator.GREATER || normOp == ComparisonOperator.GREATER_OR_EQUAL)
                 ? "max" : "min";
 
+        final int pos = cmp.getPosition();
         final LogicalPlan aggInput = uncorrelated != null
                 ? planNodes.filters.next().of(innerSource, uncorrelated, filter.getPosition())
                 : innerSource;
         final FunctionExpression aggCall = context.bindAggregate(
                 aggName,
-                cmp.getPosition(),
+                pos,
                 context.getRewriter().copy(innerExpr),
                 aggInput.getOutput()
         );
@@ -526,6 +539,32 @@ final class Decorrelation implements OptimiserPass {
         final int aggColId = context.newColumnId();
         final CharSequence aggColName = ctx.sequencedName("__qdb_exists_bound_").toImmutable();
         agg.getOutput().add(aggColId, aggColName, aggCall.getDataType(), true);
+        int totalCountColId = -1;
+        int nonNullCountColId = -1;
+        if (isInclusive) {
+            // In QuestDB, NULL <= NULL and NULL >= NULL evaluate to true while NULL <= x is false.
+            // Track total and non-null inner counts so inclusive comparisons distinguish an empty
+            // inner table from one that actually contains a NULL inner value.
+            final FunctionExpression totalCountCall = context.bindAggregate(
+                    "count",
+                    pos,
+                    null,
+                    aggInput.getOutput()
+            );
+            agg.getAggregates().add(totalCountCall);
+            totalCountColId = context.newColumnId();
+            agg.getOutput().add(totalCountColId, ctx.sequencedName("__qdb_exists_total_").toImmutable(), ColumnType.LONG, true);
+
+            final FunctionExpression nonNullCountCall = context.bindAggregate(
+                    "count",
+                    pos,
+                    context.getRewriter().copy(innerExpr),
+                    aggInput.getOutput()
+            );
+            agg.getAggregates().add(nonNullCountCall);
+            nonNullCountColId = context.newColumnId();
+            agg.getOutput().add(nonNullCountColId, ctx.sequencedName("__qdb_exists_nonnull_").toImmutable(), ColumnType.LONG, true);
+        }
 
         final OutputSchema oldStepOutput = step.getInput().getOutput();
         final OutputSchema joinOutput = join.getOutput();
@@ -542,17 +581,43 @@ final class Decorrelation implements OptimiserPass {
         join.addMissingInputColumns();
         LogicalPlans.deriveJoinTimestamps(join);
 
-        final BoundExpression aggRef = context.column(aggColId, aggCall.getDataType(), cmp.getPosition());
+        final BoundExpression aggRef = context.column(aggColId, aggCall.getDataType(), pos);
         final BoundExpression boundOuter = ctx.masterExpression(outerExpr);
         final BoundExpression leftArg = isInnerOnLeft ? aggRef : boundOuter;
         final BoundExpression rightArg = isInnerOnLeft ? boundOuter : aggRef;
-        BoundExpression cond = context.bindCall(cmp.getName(), cmp.getPosition(), leftArg, rightArg, join.getOutput());
+        BoundExpression cond = context.bindCall(cmp.getName(), pos, leftArg, rightArg, join.getOutput());
+        if (isInclusive) {
+            final BoundExpression aggNotNull = context.bindCall(
+                    "!=",
+                    pos,
+                    context.column(aggColId, aggCall.getDataType(), pos),
+                    planNodes.constants.next().ofNull(pos).markLiteral(),
+                    join.getOutput()
+            );
+            final BoundExpression boundMatch = context.getRewriter().combineConjunction(aggNotNull, cond, pos);
+            final BoundExpression outerIsNull = context.bindCall(
+                    "=",
+                    pos,
+                    context.getRewriter().copy(boundOuter),
+                    planNodes.constants.next().ofNull(pos).markLiteral(),
+                    join.getOutput()
+            );
+            final BoundExpression innerHasNull = context.bindCall(
+                    ">",
+                    pos,
+                    context.column(totalCountColId, ColumnType.LONG, pos),
+                    context.column(nonNullCountColId, ColumnType.LONG, pos),
+                    join.getOutput()
+            );
+            final BoundExpression nullMatch = context.getRewriter().combineConjunction(outerIsNull, innerHasNull, pos);
+            cond = context.bindCall("or", pos, boundMatch, nullMatch, join.getOutput());
+        }
         if (isAnti) {
             final ObjList<BoundExpression> callArgs = context.getCallArguments();
             final int argBase = callArgs.size();
             callArgs.add(cond);
             try {
-                cond = context.bindCall("not", cmp.getPosition(), argBase, join.getOutput());
+                cond = context.bindCall("not", pos, argBase, join.getOutput());
             } finally {
                 callArgs.setPos(argBase);
             }

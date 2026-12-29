@@ -588,6 +588,7 @@ public class Worker extends Thread {
             if (!isFiberParkAllowed() || !wakeController.isReady(fiberOwnerIndex)) {
                 return false;
             }
+            Os.releaseBlockPoolTls();
             LockSupport.parkNanos(this, nanos);
             return false;
         } finally {

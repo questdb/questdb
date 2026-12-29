@@ -99,6 +99,9 @@ public final class PhysicalProperties {
             return null;
         }
         final int sortedIndex = sort.getOutput().getTimestampIndex();
+        if (!isMarkout && sortedIndex >= 0 && scanDirection(input, proof) != sortedDirection(sort)) {
+            return null;
+        }
         return sortedIndex < 0 || sortedIndex == timestampIndex(input) || isMarkout && !isTimestampRequired
                 ? SortPlan.Algorithm.INPUT_ORDER : SortPlan.Algorithm.TIMESTAMP_DECLARATION;
     }
@@ -1682,6 +1685,9 @@ public final class PhysicalProperties {
                 }
                 case SampleByPlan sample -> {
                     input = sample.getChild();
+                    if (sample.getFrom() != null || sample.getTo() != null) {
+                        keys.disablePinning();
+                    }
                     keys.moveFirst(sample.getOutput().getTimestampIndex(), sample.isTimestampRequired()
                             ? timestampIndex(input) : input.getOutput().getColumnIndexById(sample.getTimestampColumnId()));
                 }
@@ -1691,6 +1697,9 @@ public final class PhysicalProperties {
                     if (fill.getAlgorithm() == FillPlan.Algorithm.SORTED) {
                         keys.next(bucket, SortDirection.ASCENDING);
                         return longer(sorted, keys.end(false), mark, proof);
+                    }
+                    if (fill.getFrom() != null || fill.getTo() != null) {
+                        keys.disablePinning();
                     }
                     keys.moveFirst(bucket, input.getOutput().getColumnIndexById(fill.getTimestampColumnId()));
                 }

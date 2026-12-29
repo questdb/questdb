@@ -186,16 +186,19 @@ final class PlanOrder {
                 tolerance[i] = computedTolerance(project.getExpressions().getQuick(i), node.inputAt(0).getOutput(), input.tolerance);
             }
         }
+        final boolean isHiddenKeyCut = isHiddenKeyProjectionCut(node, input, ignored, isLegacyOrder);
         if (node instanceof DistinctPlan && input != null && input.limit == null) {
             // DISTINCT depends only on the set of input rows, never on their order: dropping hidden sort/bucket keys
             // in a projection directly beneath DISTINCT is not a real order cut (unlike an order-dependent aggregate or LIMIT).
-            if (input.mode != Mode.CUT
-                    || input.boundary != null && node.inputAt(0) instanceof ProjectPlan
-                    && of(input.boundary, ignored, isLegacyOrder).mode == Mode.KEYS) {
+            if (input.mode != Mode.CUT || isHiddenKeyCut) {
                 return new PlanOrder(Mode.UNORDERED, null, tolerance, null, null);
             }
         }
-        if (input != null && !(node instanceof ProjectPlan) && (input.mode == Mode.CUT || input.limit != null)) {
+        final boolean absorbsHiddenKeyCut = isHiddenKeyCut && (
+                node instanceof SortPlan
+                        || node instanceof GroupingPlan group && isOrderIndependent(group)
+        );
+        if (input != null && !(node instanceof ProjectPlan) && !absorbsHiddenKeyCut && (input.mode == Mode.CUT || input.limit != null)) {
             return new PlanOrder(Mode.CUT, null, tolerance, input.limit, input.boundary != null ? input.boundary : input.limit);
         }
         if (node instanceof GroupingPlan group) {
@@ -233,10 +236,10 @@ final class PlanOrder {
                     && scan.getAccessPath() != null && scan.getIndexOrder() == IndexOrder.KEY_PER_FRAME;
             return new PlanOrder(isKeyPerFrame ? Mode.UNORDERED : Mode.SEQUENCE, null, tolerance, null, null);
         }
-        Mode mode = input.mode;
-        LogicalPlan boundary = input.boundary;
+        Mode mode = absorbsHiddenKeyCut ? Mode.UNORDERED : input.mode;
+        LogicalPlan boundary = absorbsHiddenKeyCut ? null : input.boundary;
         LimitPlan limit = input.limit;
-        int[] keys = input.keys;
+        int[] keys = absorbsHiddenKeyCut ? null : input.keys;
         if (node instanceof LatestByPlan latest) {
             if (mode != Mode.SEQUENCE) {
                 return new PlanOrder(Mode.CUT, null, tolerance, null, node.inputAt(0));
@@ -424,11 +427,15 @@ final class PlanOrder {
                 if (scan.getScanDirection() == SortDirection.DESCENDING) {
                     return true;
                 }
-                return isDescendingTimestampMultiKeySort(sort, scan);
+                return isDescendingTimestampSort(sort, scan);
             }
             case MATERIALIZED, COPIED_LIMITED, PRESORTED_COPIED_LIMITED -> {
                 final LogicalPlan input = sortInput(sort);
-                return input instanceof ScanPlan scan && isDescendingTimestampMultiKeySort(sort, scan);
+                if (input instanceof WindowPlan) {
+                    return true;
+                }
+                return input instanceof ScanPlan scan
+                        && (scan.getScanDirection() == SortDirection.DESCENDING || isDescendingTimestampSort(sort, scan));
             }
             default -> {
                 return false;
@@ -436,10 +443,35 @@ final class PlanOrder {
         }
     }
 
-    private static boolean isDescendingTimestampMultiKeySort(SortPlan sort, ScanPlan scan) {
-        return sort.getColumnIds().size() > 1
-                && sort.getDirections().getQuick(0) == SortDirection.DESCENDING
-                && sort.getColumnIds().getQuick(0) == scan.getOutput().getTimestampColumnId();
+    private static boolean isHiddenKeyProjectionCut(LogicalPlan node, PlanOrder input, LimitPlan ignored, boolean isLegacyOrder) {
+        return input != null && input.mode == Mode.CUT && input.limit == null && input.boundary != null
+                && node.inputAt(0) instanceof ProjectPlan
+                && of(input.boundary, ignored, isLegacyOrder).mode == Mode.KEYS;
+    }
+
+    private static boolean isOrderIndependent(GroupingPlan group) {
+        for (int i = 0, n = group.getAggregates().size(); i < n; i++) {
+            if (group.getAggregates().getQuick(i).getOverload().getOrderDependence() != FunctionFactory.OrderDependence.NONE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isDescendingTimestampSort(SortPlan sort, ScanPlan scan) {
+        if (sort.getColumnIds().size() == 0 || sort.getDirections().getQuick(0) != SortDirection.DESCENDING) {
+            return false;
+        }
+        int colId = sort.getColumnIds().getQuick(0);
+        for (LogicalPlan node = sort.getChild(); node != scan; node = node.inputAt(0)) {
+            if (node instanceof ProjectPlan project) {
+                colId = LogicalPlans.orderSourceColumnId(project, colId);
+                if (colId < 0) {
+                    return false;
+                }
+            }
+        }
+        return colId == scan.getOutput().getTimestampColumnId();
     }
 
     private static LogicalPlan sortInput(SortPlan sort) {
