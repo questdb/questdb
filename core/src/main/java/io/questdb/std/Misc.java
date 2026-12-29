@@ -346,24 +346,6 @@ public final class Misc {
         return primary;
     }
 
-    /**
-     * Like {@link #freeObjListBestEffort(Throwable, ObjList)}, but promotes a later {@link Error}
-     * over an earlier non-{@link Error} {@link Throwable}.
-     */
-    public static <T extends Closeable> @Nullable Throwable freeObjListBestEffortPreferringError(
-            @Nullable Throwable primary,
-            @Nullable ObjList<T> list
-    ) {
-        if (list != null) {
-            for (int i = 0, n = list.size(); i < n; i++) {
-                final T object = list.getQuick(i);
-                list.setQuick(i, null);
-                primary = freeBestEffortPreferringError(primary, object);
-            }
-        }
-        return primary;
-    }
-
     // same as freeObjList() but can be used when input object type is not guaranteed to be Closeable
     public static <T> void freeObjListIfCloseable(ObjList<T> list) {
         if (list != null) {

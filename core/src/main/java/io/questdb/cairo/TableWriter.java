@@ -11278,6 +11278,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             } catch (Throwable th) {
                 closeError = recordCloseFailure(closeError, th);
             }
+        } catch (Throwable th) {
+            closeError = recordCloseFailure(closeError, th);
         } finally {
             try {
                 releaseLock(!truncate | tx | performRecovery | distressed);

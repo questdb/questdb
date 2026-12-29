@@ -2463,7 +2463,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     private boolean isTruncateFilesOnClose() {
-        return !sequencer.isDurabilityFailed() && walDirectoryPolicy.truncateFilesOnClose();
+        return !distressed && !sequencer.isDurabilityFailed() && walDirectoryPolicy.truncateFilesOnClose();
     }
 
     private void markColumnRemoved(int columnIndex, int columnType) {
