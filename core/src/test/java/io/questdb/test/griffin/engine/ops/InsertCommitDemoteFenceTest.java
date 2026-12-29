@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
@@ -40,6 +41,8 @@ import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.cutlass.text.Atomicity;
+import io.questdb.cutlass.text.TextLoader;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
@@ -56,6 +59,8 @@ import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.DirectUtf8Sink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -75,7 +80,8 @@ import java.util.concurrent.locks.LockSupport;
  * Verifies that the HTTP /exec write executors -- InsertOperationImpl (plain INSERT) and
  * InsertAsSelectOperationImpl (INSERT ... SELECT) -- hold the role-switch lock around the read-only
  * re-check at commit() so a PRIMARY-to-REPLICA flip that lands during the SELECT pump cannot commit
- * an unreplicated txn and return HTTP 200.
+ * an unreplicated txn and return HTTP 200. CREATE TABLE AS SELECT and text import commit in batches
+ * under the same re-check, and their tests cover a flip between two commits.
  * <p>
  * The /exec path checks ReadOnlyStatementGate before compiling, but that gate read is check-then-act:
  * the writer is acquired while the node is still PRIMARY, the rows are appended into its in-memory
@@ -167,6 +173,17 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 Assert.assertEquals(0, readOnlyEngine.getRoleSwitchReadLockCount());
             }
         });
+    }
+
+    /**
+     * A CREATE TABLE AS SELECT that runs outside a statement-wide role lock commits in batches. A demote between two
+     * batches must refuse the next commit, whether a full batch or the last rows, and keep what the primary accepted.
+     */
+    @Test
+    public void testCtasRefusedAfterDemote() throws Exception {
+        // 10 rows in batches of 4: two batch commits, then the final commit of 2 rows
+        assertCtasRefusedAfterDemote(1);
+        assertCtasRefusedAfterDemote(2);
     }
 
     /**
@@ -1069,6 +1086,18 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * A text import, as /imp runs it, commits every maxUncommittedRows rows and once at the end. A demote during the
+     * import must refuse the next commit of either kind and keep what the primary accepted.
+     */
+    @Test
+    public void testTextImportRefusedAfterDemote() throws Exception {
+        // the demote follows 3 of 8 rows: with batches of 2, one commit is in, and the 4th row triggers the next
+        assertTextImportRefusedAfterDemote(2, 1, 2);
+        // one large batch: only the final commit is left to refuse
+        assertTextImportRefusedAfterDemote(1000, 0, 0);
+    }
+
     private static void assertReadOnlyRefusal(CairoException e) {
         Assert.assertTrue("exception must be an authorization error", e.isAuthorizationError());
         Assert.assertTrue(
@@ -1202,6 +1231,118 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
 
     private static void failFiberTask() {
         throw new IllegalStateException("role-switch read lock blocks suspension");
+    }
+
+    private static void putCsvRows(DirectUtf8Sink csv, int first, int last) {
+        for (int i = first; i <= last; i++) {
+            csv.put("2024-01-01T00:00:0").put(i).put(".000000Z,").put(i).put('\n');
+        }
+    }
+
+    private void assertCtasRefusedAfterDemote(long commitsBeforeDemote) throws Exception {
+        final AtomicBoolean isDemoted = new AtomicBoolean();
+        assertMemoryLeak(() -> {
+            try (CairoEngine demotedEngine = buildDemotableEngine(isDemoted)) {
+                final SqlExecutionContext ctx = new SqlExecutionContextImpl(demotedEngine, 1).with(AllowAllSecurityContext.INSTANCE);
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record rec, int count) {
+                        final TableToken token = demotedEngine.getTableTokenIfExists("dst");
+                        if (token != null && demotedEngine.getTableSequencerAPI().lastTxn(token) == commitsBeforeDemote) {
+                            isDemoted.set(true);
+                        }
+                        return true;
+                    }
+                });
+                try {
+                    final CairoException ex = Assert.assertThrows(
+                            CairoException.class,
+                            () -> demotedEngine.execute(
+                                    """
+                                            CREATE BATCH 4 TABLE dst AS (
+                                                SELECT CASE WHEN test_latched_counter() THEN x ELSE -1 END x,
+                                                    timestamp_sequence('2024-01-01', 1_000_000) ts
+                                                FROM long_sequence(10)
+                                            ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                                            """,
+                                    ctx
+                            )
+                    );
+                    assertReadOnlyRefusal(ex);
+                    Assert.assertTrue(ex.isReadOnlyAccessRefusal());
+                    assertPromotedTableHasOnlyAcceptedRows(demotedEngine, ctx, isDemoted, commitsBeforeDemote, 4 * commitsBeforeDemote);
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+            }
+        });
+    }
+
+    private void assertPromotedTableHasOnlyAcceptedRows(
+            CairoEngine demotedEngine,
+            SqlExecutionContext ctx,
+            AtomicBoolean isDemoted,
+            long acceptedCommits,
+            long acceptedRows
+    ) throws Exception {
+        Assert.assertTrue(isDemoted.get());
+        Assert.assertEquals(acceptedCommits, demotedEngine.getTableSequencerAPI().lastTxn(demotedEngine.verifyTableName("dst")));
+        isDemoted.set(false);
+        // the next commit reuses the pooled writer: it must not carry the refused rows
+        demotedEngine.execute("INSERT INTO dst (ts, x) VALUES ('2024-01-01T01', 100)", ctx);
+        drainWalQueue(demotedEngine);
+        assertQuery("SELECT count() row_count, sum(x) total FROM dst")
+                .noLeakCheck()
+                .withEngine(demotedEngine)
+                .withContext(ctx)
+                .noRandomAccess()
+                .expectSize()
+                .returns("row_count\ttotal\n" + (acceptedRows + 1) + '\t' + (acceptedRows * (acceptedRows + 1) / 2 + 100) + '\n');
+    }
+
+    private void assertTextImportRefusedAfterDemote(int maxUncommittedRows, long expectedCommits, long expectedRows) throws Exception {
+        final AtomicBoolean isDemoted = new AtomicBoolean();
+        assertMemoryLeak(() -> {
+            try (
+                    CairoEngine demotedEngine = buildDemotableEngine(isDemoted);
+                    TextLoader loader = new TextLoader(demotedEngine);
+                    DirectUtf8Sink csv = new DirectUtf8Sink(1024)
+            ) {
+                final SqlExecutionContext ctx = new SqlExecutionContextImpl(demotedEngine, 1).with(AllowAllSecurityContext.INSTANCE);
+                demotedEngine.execute("CREATE TABLE dst (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                loader.setState(TextLoader.ANALYZE_STRUCTURE);
+                loader.configureDestination(new Utf8String("dst"), false, Atomicity.SKIP_ROW, PartitionBy.DAY, null, null);
+                loader.configureColumnDelimiter((byte) ',');
+                loader.setForceHeaders(true);
+                loader.setMaxUncommittedRows(maxUncommittedRows);
+                csv.put("ts,x\n");
+                putCsvRows(csv, 1, 3);
+                loader.parse(csv.lo(), csv.hi(), AllowAllSecurityContext.INSTANCE);
+                Assert.assertEquals(expectedCommits, demotedEngine.getTableSequencerAPI().lastTxn(demotedEngine.verifyTableName("dst")));
+
+                isDemoted.set(true);
+                csv.clear();
+                putCsvRows(csv, 4, 8);
+                final CairoException ex = Assert.assertThrows(CairoException.class, () -> {
+                    loader.parse(csv.lo(), csv.hi(), AllowAllSecurityContext.INSTANCE);
+                    Assert.assertTrue("a batch commit must be refused as the rows arrive", maxUncommittedRows > 8);
+                    loader.wrapUp();
+                });
+                assertReadOnlyRefusal(ex);
+                Assert.assertTrue(ex.isReadOnlyAccessRefusal());
+                loader.clear();
+                assertPromotedTableHasOnlyAcceptedRows(demotedEngine, ctx, isDemoted, expectedCommits, expectedRows);
+            }
+        });
+    }
+
+    private CairoEngine buildDemotableEngine(AtomicBoolean isDemoted) throws Exception {
+        return new CairoEngine(new DefaultCairoConfiguration(temp.newFolder().getAbsolutePath())) {
+            @Override
+            public boolean isReadOnlyMode() {
+                return isDemoted.get() || super.isReadOnlyMode();
+            }
+        };
     }
 
     /**
