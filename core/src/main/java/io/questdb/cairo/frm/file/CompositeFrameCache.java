@@ -40,6 +40,8 @@ import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
+import java.io.Closeable;
+
 /**
  * The writable and read-only frames a {@link io.questdb.cairo.TableWriter} last ran merge-append plans through, kept
  * open across commits for the few partitions a stream of inserts keeps landing on - the last one and the one before
@@ -395,14 +397,14 @@ public class CompositeFrameCache implements QuietCloseable {
                 }
             }
             // Close the read-only source BEFORE trimming target so its read-only mappings do not block ftruncate on Windows.
-            failure = Misc.freeBestEffort(failure, source);
+            failure = freeBestEffortPreferringError(failure, source);
             if (target != null) {
                 try {
                     target.resetReservation(isTrim && failure == null);
                 } catch (Throwable th) {
                     failure = Misc.foldCleanupFailurePreferringError(failure, th);
                 }
-                failure = Misc.freeBestEffort(failure, target);
+                failure = freeBestEffortPreferringError(failure, target);
             }
         } finally {
             if (hasUnused) {
@@ -410,6 +412,15 @@ public class CompositeFrameCache implements QuietCloseable {
             }
         }
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    private static @Nullable Throwable freeBestEffortPreferringError(@Nullable Throwable primary, @Nullable Closeable object) {
+        try {
+            Misc.free(object);
+            return primary;
+        } catch (Throwable th) {
+            return Misc.foldCleanupFailurePreferringError(primary, th);
+        }
     }
 
     private void evictEntry(Entry e, boolean isTrimUnused) {

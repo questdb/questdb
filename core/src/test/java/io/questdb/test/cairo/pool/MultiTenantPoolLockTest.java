@@ -146,6 +146,38 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGetRefreshFailureAndCloseFailureFreesSlotAndPromotesError() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
+                final TestTenant t0 = pool.get(TOKEN);
+                t0.close();
+
+                pool.setRefreshFailure(CairoException.critical(0).put("refresh failed"));
+                pool.setCloseFailures(new Error("close after refresh failed"));
+                try {
+                    pool.get(TOKEN);
+                    Assert.fail("get must surface the Error from close after refresh failure");
+                } catch (Error e) {
+                    Assert.assertEquals("close after refresh failed", e.getMessage());
+                    Assert.assertEquals(1, e.getSuppressed().length);
+                    Assert.assertTrue(e.getSuppressed()[0] instanceof CairoException);
+                    TestUtils.assertContains(((CairoException) e.getSuppressed()[0]).getFlyweightMessage(), "refresh failed");
+                } finally {
+                    pool.setRefreshFailure(null);
+                    pool.setCloseFailures();
+                }
+
+                assertEverySlotFree(pool);
+                Assert.assertNull(pool.entries().get(TOKEN.getDirName()).getTenant(0));
+                try (TestTenant replacement = pool.get(TOKEN)) {
+                    Assert.assertNotSame(t0, replacement);
+                }
+                assertCapacity(pool, 2);
+            }
+        });
+    }
+
+    @Test
     public void testLockHeldByItsThread() throws Exception {
         // The thread that holds the lock takes it again; another thread cannot take it, or a tenant, until the unlock
         assertMemoryLeak(() -> {
@@ -225,38 +257,6 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
                 Assert.assertTrue(lockAndUnlockInThread(pool));
                 try (TestTenant t = pool.get(TOKEN)) {
                     Assert.assertNotSame(t0, t);
-                }
-                assertCapacity(pool, 2);
-            }
-        });
-    }
-
-    @Test
-    public void testGetRefreshFailureAndCloseFailureFreesSlotAndPromotesError() throws Exception {
-        assertMemoryLeak(() -> {
-            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
-                final TestTenant t0 = pool.get(TOKEN);
-                t0.close();
-
-                pool.setRefreshFailure(CairoException.critical(0).put("refresh failed"));
-                pool.setCloseFailures(new Error("close after refresh failed"));
-                try {
-                    pool.get(TOKEN);
-                    Assert.fail("get must surface the Error from close after refresh failure");
-                } catch (Error e) {
-                    Assert.assertEquals("close after refresh failed", e.getMessage());
-                    Assert.assertEquals(1, e.getSuppressed().length);
-                    Assert.assertTrue(e.getSuppressed()[0] instanceof CairoException);
-                    TestUtils.assertContains(((CairoException) e.getSuppressed()[0]).getFlyweightMessage(), "refresh failed");
-                } finally {
-                    pool.setRefreshFailure(null);
-                    pool.setCloseFailures();
-                }
-
-                assertEverySlotFree(pool);
-                Assert.assertNull(pool.entries().get(TOKEN.getDirName()).getTenant(0));
-                try (TestTenant replacement = pool.get(TOKEN)) {
-                    Assert.assertNotSame(t0, replacement);
                 }
                 assertCapacity(pool, 2);
             }

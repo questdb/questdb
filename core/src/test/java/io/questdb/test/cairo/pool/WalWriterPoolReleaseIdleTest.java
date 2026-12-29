@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.view.ViewDefinition;
@@ -48,7 +49,6 @@ import org.junit.Test;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * {@code CairoEngine.releaseIdleWalWriters()} closes the WAL writers that sit idle in the WAL writer pools, which
@@ -174,6 +174,8 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
     public void testReleaseAllAndCloseDrainRemainingWalAndViewWalWritersOnMsyncEio() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         final AtomicBoolean failFirstCloseMsync = new AtomicBoolean();
+        final AtomicBoolean failViewWalDataSync = new AtomicBoolean();
+        final AtomicBoolean failWalCloseNonFatal = new AtomicBoolean();
         final AtomicBoolean failViewWalCloseNonFatal = new AtomicBoolean();
         final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
         final FilesFacade ff = new TestFilesFacadeImpl() {
@@ -181,10 +183,17 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             public boolean close(long fd) {
                 final String path = openFds.remove(fd);
                 final boolean closed = super.close(fd);
-                if (path != null && failViewWalCloseNonFatal.get()
-                        && isCalledFrom("ViewWalWriter.doClose")
-                        && failViewWalCloseNonFatal.compareAndSet(true, false)) {
-                    throw CairoException.critical(0).put("injected view wal close exception");
+                if (path != null) {
+                    if (failWalCloseNonFatal.get()
+                            && isCalledFrom("WalWriter.doClose")
+                            && failWalCloseNonFatal.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected wal close non-error exception");
+                    }
+                    if (failViewWalCloseNonFatal.get()
+                            && isCalledFrom("ViewWalWriter.doClose")
+                            && failViewWalCloseNonFatal.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected view wal close exception");
+                    }
                 }
                 return closed;
             }
@@ -201,9 +210,9 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
 
             @Override
             public boolean truncate(long fd, long size) {
-                if (failFirstCloseMsync.get()
+                if ((failViewWalDataSync.get() || failFirstCloseMsync.get())
                         && isCalledFrom("ViewWalWriter.doClose")
-                        && failFirstCloseMsync.compareAndSet(true, false)) {
+                        && (failViewWalDataSync.compareAndSet(true, false) || failFirstCloseMsync.compareAndSet(true, false))) {
                     throw CairoException.dataSyncFailure(this, 5, "ftruncate", "injected first view wal close data-sync EIO");
                 }
                 return super.truncate(fd, size);
@@ -317,6 +326,58 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             Assert.assertFalse(walLocker.isWalLocked(t1, t1Wal2));
             Assert.assertFalse(walLocker.isWalLocked(v1, v1Wal2));
 
+            // 3b. Reverse order in releaseIdleWalWriters(): walWriterPool throws non-Error FIRST and
+            // viewWalWriterPool throws CairoError SECOND -> CairoError must be promoted over non-Error!
+            final int t1Wal2b;
+            final int v1Wal2b;
+            try (WalWriter w1 = engine.getWalWriter(t1); ViewWalWriter vw1 = engine.getViewWalWriter(v1)) {
+                t1Wal2b = w1.getWalId();
+                v1Wal2b = vw1.getWalId();
+                appendRow(w1, TS_2 + 500_000L, 30);
+                vw1.replaceViewDefinition("SELECT x FROM base WHERE x > 30", dependencies(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+            }
+            failWalCloseNonFatal.set(true);
+            failViewWalDataSync.set(true);
+            try {
+                engine.releaseIdleWalWriters();
+                Assert.fail("expected CairoError promoted over earlier non-Error in releaseIdleWalWriters");
+            } catch (CairoError expected) {
+                Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected first view wal close data-sync EIO");
+                Assert.assertEquals(1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected wal close non-error exception");
+            } finally {
+                failWalCloseNonFatal.set(false);
+                failViewWalDataSync.set(false);
+                engine.resetDurabilityFailure();
+            }
+            Assert.assertFalse(walLocker.isWalLocked(t1, t1Wal2b));
+            Assert.assertFalse(walLocker.isWalLocked(v1, v1Wal2b));
+
+            // 3c. Within WalWriter.doClose(): earlier metadata.close() non-Error + later freeColumns() msync EIO
+            // must promote CairoError and attach the metadata exception as suppressed (never swallow msync EIO).
+            final int t1Wal2c;
+            try (WalWriter w1 = engine.getWalWriter(t1)) {
+                t1Wal2c = w1.getWalId();
+                appendRow(w1, TS_2 + 600_000L, 31);
+            }
+            failWalCloseNonFatal.set(true);
+            failFirstCloseMsync.set(true);
+            try {
+                engine.releaseAllWalWriters();
+                Assert.fail("expected CairoError promoted over earlier metadata.close() non-Error in WalWriter.doClose");
+            } catch (CairoError expected) {
+                Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected first wal tenant close msync EIO");
+                Assert.assertEquals(1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected wal close non-error exception");
+            } finally {
+                failWalCloseNonFatal.set(false);
+                failFirstCloseMsync.set(false);
+                engine.resetDurabilityFailure();
+            }
+            Assert.assertFalse(walLocker.isWalLocked(t1, t1Wal2c));
+
             // 4. releaseInactive() across pools when an earlier pool throws CairoError: later pools must still release.
             currentMicros = 1_000_000L;
             final int t1Wal3;
@@ -394,7 +455,12 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             final int embT2Wal;
             final int embV1Wal;
             final int embV2Wal;
+            TableReader leftBehindReader = null;
             try {
+                // Keep a reader checked out so readerPool.close() (which runs BEFORE walWriterPool.close() in
+                // CairoEngine.close()) throws a non-Error left-behind CairoException, proving CairoEngine.close()
+                // promotes walWriterPool's later CairoError over readerPool's earlier CairoException.
+                leftBehindReader = embeddedEngine.getReader(embeddedEngine.verifyTableName("base"));
                 try (
                         WalWriter ew1 = embeddedEngine.getWalWriter(embeddedEngine.verifyTableName("t1"));
                         WalWriter ew2 = embeddedEngine.getWalWriter(embeddedEngine.verifyTableName("t2"));
@@ -417,6 +483,8 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                 } catch (CairoError expected) {
                     Assert.assertTrue(CairoException.isDataSyncFailure(expected));
                     Assert.assertTrue(embeddedEngine.isDurabilityFailed());
+                    Assert.assertEquals("earlier readerPool left-behind exception must be suppressed under CairoError", 1, expected.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "table is left behind on pool shutdown");
                 } finally {
                     failEmbeddedCloseMsync.set(false);
                 }
@@ -426,6 +494,9 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                 assertNoOpenFdsFor(embeddedOpenFds, v2.getDirName(), "wal" + embV2Wal);
                 Assert.assertTrue("embedded engine must close all fds", embeddedOpenFds.isEmpty());
             } finally {
+                if (leftBehindReader != null) {
+                    leftBehindReader.close();
+                }
                 embeddedEngine.close();
                 engine.resetDurabilityFailure();
             }
@@ -485,15 +556,12 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         final AtomicBoolean failGoActiveRead = new AtomicBoolean();
         final AtomicBoolean failCloseMsync = new AtomicBoolean();
-        final AtomicInteger closeAttempts = new AtomicInteger();
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public void msync(long addr, long len, boolean async) {
-                if (!async && isCalledFrom("WalWriter.doClose")) {
-                    closeAttempts.incrementAndGet();
-                    if (failCloseMsync.compareAndSet(true, false)) {
-                        throw CairoException.dataSyncFailure(this, 5, "msync", "injected refresh-dispose close msync EIO");
-                    }
+                if (!async && isCalledFrom("WalWriter.doClose")
+                        && failCloseMsync.compareAndSet(true, false)) {
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected refresh-dispose close msync EIO");
                 }
                 super.msync(addr, len, async);
             }
@@ -550,6 +618,13 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
         });
     }
 
+    private static void appendRow(WalWriter writer, long timestamp, int x) {
+        final TableWriter.Row row = writer.newRow(timestamp);
+        row.putInt(0, x);
+        row.append();
+        writer.commit();
+    }
+
     private static void assertNoOpenFdsFor(ConcurrentHashMap<Long, String> openFds, String dirName, String walDir) {
         for (String path : openFds.values()) {
             Assert.assertFalse(
@@ -557,6 +632,18 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                     path.contains(dirName) && path.contains(walDir)
             );
         }
+    }
+
+    private static void createTable() throws Exception {
+        execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+    }
+
+    private static LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies() {
+        final LowerCaseCharSequenceHashSet columns = new LowerCaseCharSequenceHashSet();
+        columns.add("x");
+        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
+        dependencies.put("base", columns);
+        return dependencies;
     }
 
     private static boolean isCalledFrom(String classAndMethod) {
@@ -571,24 +658,5 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             }
         }
         return false;
-    }
-
-    private static void appendRow(WalWriter writer, long timestamp, int x) {
-        final TableWriter.Row row = writer.newRow(timestamp);
-        row.putInt(0, x);
-        row.append();
-        writer.commit();
-    }
-
-    private static void createTable() throws Exception {
-        execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-    }
-
-    private static LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies() {
-        final LowerCaseCharSequenceHashSet columns = new LowerCaseCharSequenceHashSet();
-        columns.add("x");
-        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
-        dependencies.put("base", columns);
-        return dependencies;
     }
 }

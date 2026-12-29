@@ -319,6 +319,40 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    public void closeNoTruncate() {
+        // Close every backing file without truncating (used on failed open/rebuild, distressed teardown,
+        // and post-poison close), still releasing native cache memory and every file descriptor best-effort.
+        Throwable failure = Misc.freeBestEffort(null, cache);
+        cache = null;
+        if (indexWriter != null) {
+            try {
+                indexWriter.closeNoTruncate();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
+        }
+        if (charMem != null) {
+            try {
+                charMem.close(false);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
+        }
+        if (offsetMem != null) {
+            final long fd = offsetMem.getFd();
+            try {
+                offsetMem.close(false);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            } finally {
+                offsetMem = null;
+            }
+            LOG.debug().$("closed [fd=").$(fd).$(']').$();
+        }
+        nullValue = false;
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
     @Override
     public int getColumnIndex() {
         return columnIndex;
@@ -656,22 +690,6 @@ public class SymbolMapWriter implements Closeable, MapWriter {
 
     private int calculateMaxHashFromCapacity() {
         return Math.max(Numbers.ceilPow2(symbolCapacity / 2) - 1, 1);
-    }
-
-    private void closeNoTruncate() {
-        // If we fail to rebuild or open the files, we need to close them without truncate.
-        // Truncating them can lead to full symbol map data loss when truncate offsets are not set correctly.
-        // The cache owns native memory either way, so it is freed on this path too.
-        cache = Misc.free(cache);
-        if (charMem != null) {
-            charMem.close(false);
-        }
-        if (offsetMem != null) {
-            offsetMem.close(false);
-        }
-        if (indexWriter != null) {
-            indexWriter.closeNoTruncate();
-        }
     }
 
     private void jumpCharMemToSymbolCount(int symbolCount) {

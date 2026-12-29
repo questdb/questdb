@@ -77,11 +77,16 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
         try {
             releaseIndexWriter();
         } finally {
-            if (buffer != 0) {
-                fd = -1;
-                Unsafe.free(buffer, bufferSize, MemoryTag.NATIVE_INDEX_READER);
-                buffer = 0;
-            }
+            freeBuffer();
+        }
+    }
+
+    @Override
+    public void closeNoTruncate() {
+        try {
+            releaseIndexWriterNoTruncate();
+        } finally {
+            freeBuffer();
         }
     }
 
@@ -172,12 +177,11 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
 
     @Override
     public void discardAndClose() {
-        writer.clearCovering();
-        Misc.free(writer);
-        if (buffer != 0) {
-            fd = -1;
-            Unsafe.free(buffer, bufferSize, MemoryTag.NATIVE_INDEX_READER);
-            buffer = 0;
+        try {
+            writer.clearCovering();
+            Misc.free(writer);
+        } finally {
+            freeBuffer();
         }
     }
 
@@ -313,6 +317,14 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
     @Override
     public boolean tryLock(long expectedSequence) {
         return Unsafe.cas(this, SEQUENCE_OFFSET, expectedSequence, expectedSequence + 1);
+    }
+
+    private void freeBuffer() {
+        if (buffer != 0) {
+            fd = -1;
+            Unsafe.free(buffer, bufferSize, MemoryTag.NATIVE_INDEX_READER);
+            buffer = 0;
+        }
     }
 
     static {

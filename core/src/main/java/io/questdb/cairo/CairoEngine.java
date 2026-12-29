@@ -4335,11 +4335,18 @@ public class CairoEngine implements Closeable, WriterSource {
 
     @TestOnly
     public void releaseInactiveTableSequencers() {
+        Throwable failure = null;
         try {
             walWriterPool.releaseInactive();
-        } finally {
-            tableSequencerAPI.releaseInactive();
+        } catch (Throwable th) {
+            failure = th;
         }
+        try {
+            tableSequencerAPI.releaseInactive();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @TestOnly

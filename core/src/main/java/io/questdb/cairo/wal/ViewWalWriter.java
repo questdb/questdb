@@ -200,9 +200,9 @@ public class ViewWalWriter extends WalWriterBase {
             Throwable closeError = null;
             if (events != null) {
                 try {
-                    events.close(truncate, Vm.TRUNCATE_TO_POINTER);
+                    events.close(truncate && !sequencer.isDurabilityFailed(), Vm.TRUNCATE_TO_POINTER);
                 } catch (Throwable th) {
-                    closeError = th;
+                    closeError = recordCloseFailure(closeError, th);
                 }
             }
 
@@ -210,7 +210,7 @@ public class ViewWalWriter extends WalWriterBase {
                 try {
                     notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
                 } catch (Throwable th) {
-                    closeError = closeError != null ? closeError : th;
+                    closeError = recordCloseFailure(closeError, th);
                 }
                 minSegmentLocked = -1;
             }
@@ -225,9 +225,8 @@ public class ViewWalWriter extends WalWriterBase {
             try {
                 notifyWalClosure();
             } catch (Throwable th) {
-                closeError = closeError != null ? closeError : th;
+                closeError = recordCloseFailure(closeError, th);
             }
-            sequencer.handleDataSyncFailure(closeError);
             CairoException.rethrowCleanupFailure(closeError);
         }
     }

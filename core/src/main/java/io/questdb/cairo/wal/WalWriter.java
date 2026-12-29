@@ -2215,46 +2215,46 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             try {
                 dropPendingDurable();
             } catch (Throwable th) {
-                closeError = th;
+                closeError = recordCloseFailure(closeError, th);
             }
             if (metadata != null) {
                 try {
-                    metadata.close(truncate, Vm.TRUNCATE_TO_POINTER);
+                    metadata.close(truncate && !sequencer.isDurabilityFailed(), Vm.TRUNCATE_TO_POINTER);
                 } catch (Throwable th) {
-                    closeError = closeError != null ? closeError : th;
+                    closeError = recordCloseFailure(closeError, th);
                 }
             }
             if (events != null) {
                 try {
-                    events.close(truncate, Vm.TRUNCATE_TO_POINTER);
+                    events.close(truncate && !sequencer.isDurabilityFailed(), Vm.TRUNCATE_TO_POINTER);
                 } catch (Throwable th) {
-                    closeError = closeError != null ? closeError : th;
+                    closeError = recordCloseFailure(closeError, th);
                 }
             }
             if (columnarAppender != null) {
                 try {
                     columnarAppender.close();
                 } catch (Throwable th) {
-                    closeError = closeError != null ? closeError : th;
+                    closeError = recordCloseFailure(closeError, th);
                 }
                 columnarAppender = null;
             }
             try {
                 freeSymbolMapReaders();
             } catch (Throwable th) {
-                closeError = closeError != null ? closeError : th;
+                closeError = recordCloseFailure(closeError, th);
             }
             try {
                 freeColumns(truncate);
             } catch (Throwable th) {
-                closeError = closeError != null ? closeError : th;
+                closeError = recordCloseFailure(closeError, th);
             }
 
             if (minSegmentLocked > -1) {
                 try {
                     notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
                 } catch (Throwable th) {
-                    closeError = closeError != null ? closeError : th;
+                    closeError = recordCloseFailure(closeError, th);
                 }
                 minSegmentLocked = -1;
             }
@@ -2269,13 +2269,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             try {
                 notifyWalClosure();
             } catch (Throwable th) {
-                closeError = closeError != null ? closeError : th;
+                closeError = recordCloseFailure(closeError, th);
             }
             columnVersionReader = Misc.free(columnVersionReader);
             txReader = Misc.free(txReader);
 
-            // All native resources are now released; surface the first close-time fault (if any) to the caller.
-            sequencer.handleDataSyncFailure(closeError);
+            // All native resources are now released; surface the folded close-time fault (if any) to the caller.
             CairoException.rethrowCleanupFailure(closeError);
         }
     }
@@ -2290,15 +2289,13 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         try {
             primaryColumn.close(isTruncateFilesOnClose(), Vm.TRUNCATE_TO_POINTER);
         } catch (Throwable th) {
-            closeError = th;
+            closeError = recordCloseFailure(closeError, th);
         }
         if (secondaryColumn != null) {
             try {
                 secondaryColumn.close(isTruncateFilesOnClose(), Vm.TRUNCATE_TO_POINTER);
             } catch (Throwable th) {
-                if (closeError == null) {
-                    closeError = th;
-                }
+                closeError = recordCloseFailure(closeError, th);
             }
         }
         CairoException.rethrowCleanupFailure(closeError);
@@ -2316,10 +2313,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     } catch (Throwable th) {
                         // A close-time sync failure on one column must not leave the rest mapped. MemoryCMARWImpl.close
                         // unmaps before its fd sync, so the failed column is already released; doClose has cleared `open`, so
-                        // no retry would reach the others. Rethrow the first failure afterwards.
-                        if (closeError == null) {
-                            closeError = th;
-                        }
+                        // no retry would reach the others. Fold every failure preferring fatal data-sync Errors.
+                        closeError = recordCloseFailure(closeError, th);
                     }
                 }
             }

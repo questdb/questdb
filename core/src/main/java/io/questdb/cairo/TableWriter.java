@@ -983,17 +983,24 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // populated. Anything that throws above reaches doClose(false) with them only partly built.
             this.fullyConstructed = true;
         } catch (Throwable e) {
-            CairoError fatal = null;
+            Throwable primary = e;
             if (engine.isDataSyncFailureFatal(e)) {
                 distressed = true;
                 // Poison now, throw after doClose(): fail-stop must not strand the table lock, fds and memory.
-                fatal = engine.poisonOnDataSyncFailure(e);
+                final CairoError fatal = engine.poisonOnDataSyncFailure(e);
+                if (fatal != null) {
+                    primary = fatal;
+                }
             }
-            doClose(false);
-            if (fatal != null) {
-                throw fatal;
+            try {
+                doClose(false);
+            } catch (Throwable closeEx) {
+                primary = Misc.foldCleanupFailurePreferringError(primary, closeEx);
             }
-            throw e;
+            if (primary instanceof Error err) {
+                throw err;
+            }
+            throw (RuntimeException) primary;
         } finally {
             this.isInCtorRecovery = false;
         }
@@ -2300,7 +2307,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         try {
             freeIndexers(truncate && !engine.isDurabilityFailed());
         } catch (Throwable th) {
-            closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+            closeError = recordCloseFailure(closeError, th);
         }
         CairoException.rethrowCleanupFailure(closeError);
     }
@@ -8667,16 +8674,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
         } else {
             for (int i = 0; i < columnCount; i++) {
-                boolean positioned = false;
+                boolean isPositioned = false;
                 try {
                     setColumnAppendPosition(i, size, false);
-                    positioned = true;
+                    isPositioned = true;
                 } catch (Throwable th) {
-                    closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+                    closeError = recordCloseFailure(closeError, th);
                 }
-                final boolean truncateCol = positioned && !engine.isDurabilityFailed();
-                closeError = closeColumnBestEffort(closeError, getPrimaryColumn(i), truncateCol);
-                closeError = closeColumnBestEffort(closeError, getSecondaryColumn(i), truncateCol);
+                // Check !engine.isDurabilityFailed() inside closeColumnBestEffort() per MemoryMA so a primary
+                // column msync EIO that poisons durability prevents truncating its paired secondary column.
+                closeError = closeColumnBestEffort(closeError, getPrimaryColumn(i), isPositioned);
+                closeError = closeColumnBestEffort(closeError, getSecondaryColumn(i), isPositioned);
             }
             forgetLastOpenPartition();
         }
@@ -8686,7 +8694,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // promotion must not size-truncate them back down to its stale, pre-promotion sizes.
             releaseIndexerWriters(!composite && !engine.isDurabilityFailed());
         } catch (Throwable th) {
-            closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+            closeError = recordCloseFailure(closeError, th);
         }
         CairoException.rethrowCleanupFailure(closeError);
     }
@@ -8694,10 +8702,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private void closeAppendMemoryTruncate(boolean truncate) {
         Throwable closeError = null;
         for (int i = 0, n = columns.size(); i < n; i++) {
-            MemoryMA m = columns.getQuick(i);
-            if (m != null) {
-                closeError = closeColumnBestEffort(closeError, m, truncate && !engine.isDurabilityFailed());
-            }
+            closeError = closeColumnBestEffort(closeError, columns.getQuick(i), truncate);
         }
         forgetLastOpenPartition();
         CairoException.rethrowCleanupFailure(closeError);
@@ -8706,9 +8711,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private @Nullable Throwable closeColumnBestEffort(@Nullable Throwable closeError, @Nullable MemoryMA mem, boolean truncate) {
         if (mem != null) {
             try {
-                mem.close(truncate);
+                mem.close(truncate && !engine.isDurabilityFailed());
             } catch (Throwable th) {
-                return Misc.foldCleanupFailurePreferringError(closeError, th);
+                return recordCloseFailure(closeError, th);
             }
         }
         return closeError;
@@ -8717,14 +8722,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private @Nullable Throwable closeColumnsNoTruncate(@Nullable Throwable closeError) {
         if (columns != null) {
             for (int i = 0, n = columns.size(); i < n; i++) {
-                final MemoryMA m = columns.getQuick(i);
-                if (m != null) {
-                    try {
-                        m.close(false);
-                    } catch (Throwable th) {
-                        closeError = recordCloseFailure(closeError, th);
-                    }
-                }
+                closeError = closeColumnBestEffort(closeError, columns.getQuick(i), false);
             }
         }
         return closeError;
@@ -11098,9 +11096,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
             // A writer that gives the table up after a failed commit must not leave that commit's _cv published, see
             // rollbackColumnVersionOfFailedCommit(). The drop path and a half-built writer close with truncate false.
+            boolean isStalePartition = false;
             if (truncate && distressed) {
                 rollbackColumnVersionOfFailedCommit();
             } else if (truncate && (isLastPartitionComposite() || isMergeAppendTable())) {
+                isStalePartition = true;
                 // A composite last partition's columns[] mapping goes stale: the frame executor grows the real file
                 // through its own fd. A merge-append table keeps columns[] closed altogether, so anything left open
                 // there is stale by definition, and truncating it would cut rows the executor wrote. Close every
@@ -11176,15 +11176,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         .$(", err=").$(th)
                         .I$();
             }
-            closeError = freeSymbolMapWritersBestEffort(closeError);
-            closeError = freeIndexersOnClose(closeError);
+            closeError = freeSymbolMapWritersBestEffort(closeError, truncate);
+            closeError = freeIndexersOnClose(closeError, truncate && !isStalePartition);
             if (compositeFrameCache != null) {
                 // Best-effort close cleanup must never unwind past Misc.free(...) and releaseLock(...) below.
                 if (fullyConstructed && truncate && !distressed && !o3InError && !engine.isDurabilityFailed()) {
                     try {
                         compositeFrameCache.evictAll(true);
                     } catch (Throwable th) {
-                        if (engine.isDataSyncFailureFatal(th)) {
+                        if (engine.isDataSyncFailureFatal(th) || th instanceof Error) {
                             closeError = recordCloseFailure(closeError, th);
                         }
                         LOG.error().$("preallocation trim close cleanup failed [table=").$(tableToken)
@@ -11195,7 +11195,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 try {
                     Misc.free(compositeFrameCache);
                 } catch (Throwable th) {
-                    if (engine.isDataSyncFailureFatal(th)) {
+                    if (engine.isDataSyncFailureFatal(th) || th instanceof Error) {
                         closeError = recordCloseFailure(closeError, th);
                     }
                     LOG.error().$("composite frame cache close failed [table=").$(tableToken)
@@ -11208,7 +11208,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             closeError = freeCloseableBestEffort(closeError, other);
             closeError = freeCloseableBestEffort(closeError, dirFsyncPath);
             dirFsyncPath = null;
-            closeError = freeCloseableBestEffort(closeError, todoMem);
+            if (todoMem != null) {
+                try {
+                    todoMem.close(truncate && !distressed && !engine.isDurabilityFailed());
+                } catch (Throwable th) {
+                    closeError = recordCloseFailure(closeError, th);
+                }
+            }
             closeError = freeCloseableBestEffort(closeError, attachMetaMem);
             closeError = freeCloseableBestEffort(closeError, attachColumnVersionReader);
             closeError = freeCloseableBestEffort(closeError, attachIndexBuilder);
@@ -12410,11 +12416,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             try {
                 closeAppendMemoryTruncate(truncate);
             } catch (Throwable th) {
-                closeError = th;
+                closeError = recordCloseFailure(closeError, th);
             }
         }
-        closeError = Misc.freeObjListAndKeepObjectsBestEffort(closeError, o3MemColumns1);
-        closeError = Misc.freeObjListAndKeepObjectsBestEffort(closeError, o3MemColumns2);
+        if (o3MemColumns1 != null) {
+            for (int i = 0, n = o3MemColumns1.size(); i < n; i++) {
+                closeError = freeCloseableBestEffort(closeError, o3MemColumns1.getQuick(i));
+            }
+        }
+        if (o3MemColumns2 != null) {
+            for (int i = 0, n = o3MemColumns2.size(); i < n; i++) {
+                closeError = freeCloseableBestEffort(closeError, o3MemColumns2.getQuick(i));
+            }
+        }
         CairoException.rethrowCleanupFailure(closeError);
     }
 
@@ -12435,7 +12449,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             indexer.releaseIndexWriterNoTruncate();
                         }
                     } catch (Throwable th) {
-                        closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+                        closeError = recordCloseFailure(closeError, th);
                     }
                 }
             }
@@ -12444,10 +12458,21 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
-    private @Nullable Throwable freeIndexersOnClose(@Nullable Throwable closeError) {
+    private @Nullable Throwable freeIndexersOnClose(@Nullable Throwable closeError, boolean truncate) {
         if (indexers != null) {
             for (int i = 0, n = indexers.size(); i < n; i++) {
-                closeError = freeCloseableBestEffort(closeError, indexers.getQuick(i));
+                final ColumnIndexer indexer = indexers.getQuick(i);
+                if (indexer != null) {
+                    try {
+                        if (truncate && !distressed && !engine.isDurabilityFailed()) {
+                            indexer.close();
+                        } else {
+                            indexer.closeNoTruncate();
+                        }
+                    } catch (Throwable th) {
+                        closeError = recordCloseFailure(closeError, th);
+                    }
+                }
             }
             indexers.clear();
         }
@@ -12459,11 +12484,21 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         nullSetters.setQuick(columnIndex, NOOP);
     }
 
-    private @Nullable Throwable freeSymbolMapWritersBestEffort(@Nullable Throwable closeError) {
+    private @Nullable Throwable freeSymbolMapWritersBestEffort(@Nullable Throwable closeError, boolean truncate) {
         if (denseSymbolMapWriters != null) {
             for (int i = 0, n = denseSymbolMapWriters.size(); i < n; i++) {
                 final Object writer = denseSymbolMapWriters.getQuick(i);
-                if (writer instanceof Closeable closeable) {
+                if (writer instanceof SymbolMapWriter symWriter) {
+                    try {
+                        if (truncate && !distressed && !engine.isDurabilityFailed()) {
+                            symWriter.close();
+                        } else {
+                            symWriter.closeNoTruncate();
+                        }
+                    } catch (Throwable th) {
+                        closeError = recordCloseFailure(closeError, th);
+                    }
+                } else if (writer instanceof Closeable closeable) {
                     closeError = freeCloseableBestEffort(closeError, closeable);
                 }
             }
@@ -20651,7 +20686,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         indexer.releaseIndexWriterNoTruncate();
                     }
                 } catch (Throwable th) {
-                    closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+                    closeError = recordCloseFailure(closeError, th);
                 }
             }
         }

@@ -25,6 +25,7 @@
 package io.questdb.cairo.wal;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.TableToken;
@@ -33,8 +34,10 @@ import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.Misc;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.wal.WalUtils.WAL_NAME_BASE;
 import static io.questdb.cairo.wal.seq.TableSequencer.NO_TXN;
@@ -233,6 +236,15 @@ abstract class WalWriterBase implements AutoCloseable {
             sequencer.notifyWalClosed(tableToken, lastSeqTxn, walId);
             LOG.debug().$("notified WAL closed [walId=").$(walId).$(", txn=").$(lastSeqTxn).I$();
         }
+    }
+
+    @NotNull Throwable recordCloseFailure(@Nullable Throwable closeError, @NotNull Throwable th) {
+        if (sequencer.isDataSyncFailureFatal(th)) {
+            distressed = true;
+            final CairoError fatal = sequencer.poisonOnDataSyncFailure(th);
+            return Misc.foldCleanupFailurePreferringError(closeError, fatal != null ? fatal : th);
+        }
+        return Misc.foldCleanupFailurePreferringError(closeError, th);
     }
 
     void releaseWalLock() {
