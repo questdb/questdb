@@ -3,7 +3,7 @@
  *    / _ \ _   _  ___  ___| |_|  _ \| __ )
  *   | | | | | | |/ _ \/ __| __| | | |  _ \
  *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
- *    \__\_\__,_|\___||___/\__|____/|____/
+ *    \__\_\\__,_|\___||___/\__|____/|____/
  *
  *  Copyright (c) 2014-2019 Appsicle
  *  Copyright (c) 2019-2026 QuestDB
@@ -22,24 +22,8 @@
  *
  ******************************************************************************/
 
-//! A Bloom filter whose keys have all their bits in one word, and an exact dense bitset, for the
-//! runtime filters of hash joins.
-//!
-//! All allocations are OOM-safe: on allocation failure or when `distinct_keys > MAX_BLOOM_KEYS`,
-//! the thread-local allocator error is cleared cleanly and construction returns `None` with zero
-//! leaked bytes so callers degrade gracefully to `MinMaxOnly` or `Bypassed`.
-//!
-//! # What a probe of the Bloom filter costs
-//!
-//! The upper half of a hash names a word of the filter, and its lowest 12 bits one of 4,096
-//! patterns of 6 bits. A key may be there when the word has all bits of the pattern. A row takes
-//! two instructions each for the place of the word and for that of the pattern, one load for each
-//! of them, the second of which joins them, and two instructions that collect the result: 8 on
-//! x86, and as many on AArch64. No tier does better with vectors: they would have to gather the
-//! words, or to compute the bits of a key by a multiplication for each, as the filter with blocks
-//! of 256 bits did that was here before (13.5 instructions with AVX2, 17 with NEON).
-//!
-//! Of the keys that are not there 1.2% pass at 12 bits a key, and 0.25% at 21.
+//! Single-word 6-bit Bloom filter (`WordBloom`) and exact dense bitset (`ExactBitset`) for hash
+//! join runtime filters. All allocations are OOM-safe with zero leaked bytes.
 
 use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
 use crate::kernel::lists::{Excess, Renew};
@@ -53,109 +37,69 @@ use std::simd::{u16x32, u32x16, u64x8, u8x64, Select};
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The bits of the filter for each distinct key, before the number of words is rounded up to a
-/// power of two.
 pub const BITS_PER_KEY: usize = 12;
-
-/// Maximum Bloom filter buffer size (16 MiB).
 pub const MAX_BLOOM_BYTES: usize = 16 * 1024 * 1024;
-
-/// The most words of a filter, a power of two.
 const MAX_BLOOM_WORDS: usize = MAX_BLOOM_BYTES / size_of::<u64>();
-
-/// The fewest words of a filter.
 const MIN_BLOOM_WORDS: usize = 4;
-
-/// Distinct-key ceiling above which Bloom construction is skipped in favour of Min/Max or Bypass.
 pub const MAX_BLOOM_KEYS: usize = 8_000_000;
-
-/// Upper bound / default threshold above which probing and bulk insertion issue software
-/// prefetches (`256 KiB`). See [`prefetch_threshold_bytes`] for the runtime L2-derived cutoff.
 pub const PREFETCH_THRESHOLD_BYTES: usize = 256 * 1024;
+const PREFETCH_DISTANCE: usize = 16;
+pub const SMALL_BITSET_DISTANCE: u64 = 65_536;
+const EXACT_BITSET_FACTOR: usize = 8;
+const MIN_LARGE_BITSET_BYTES: usize = 512 * 1024;
+const MAX_LARGE_BITSET_BYTES: usize = 8 * 1024 * 1024;
+const PATTERNS: usize = 4_096;
 
-/// Runtime prefetch cutoff for Bloom filters, derived from the detected per-core L2 cache size
-/// (`l2 / 4`, clamped to `[64 KiB, PREFETCH_THRESHOLD_BYTES]`).
+/// Runtime prefetch cutoff derived from detected per-core L2 cache (`l2 / 4`, clamped to
+/// `[64 KiB, PREFETCH_THRESHOLD_BYTES]`).
 #[inline]
 pub fn prefetch_threshold_bytes() -> usize {
     (l2_cache_bytes() / 4).clamp(64 * 1024, PREFETCH_THRESHOLD_BYTES)
 }
 
-/// How many keys ahead of a probe or an insertion its word is prefetched.
-const PREFETCH_DISTANCE: usize = 16;
-
-/// Inclusive integer range distance (`max - min`) up to which every build gets an exact dense
-/// bitset, however few keys it has (`<= 65_537` bits = `<= 8_200` bytes, in the L1 cache).
-pub const SMALL_BITSET_DISTANCE: u64 = 65_536;
-
-/// How many times the bytes of the Bloom filter for the same keys an exact bitset may take. A row
-/// needs no hash there and lets no other key pass: that pays for a bitset in the next larger cache.
-const EXACT_BITSET_FACTOR: usize = 8;
-
-/// Maximum exact bitset size before deferring to a Bloom filter, derived at runtime from the
-/// detected per-core L2 cache size (`2 * l2`, clamped to `[512 KiB, 8 MiB]`).
-const MIN_LARGE_BITSET_BYTES: usize = 512 * 1024;
-const MAX_LARGE_BITSET_BYTES: usize = 8 * 1024 * 1024;
-
-/// The number of patterns, a power of two.
-const PATTERNS: usize = 4_096;
-
-/// The bits that a pattern does not have: those of the pattern `n` are the 8 bytes from the byte
-/// `n` on. So 4 KiB hold all patterns, and two patterns that share bytes have them in other
-/// places. Of any 8 bytes in a row, 6 have one bit of a pattern each.
-static OTHER_BITS: OtherBits = OtherBits(other_bits());
-
 #[repr(C, align(64))]
 struct OtherBits([u8; PATTERNS + 7]);
 
-const fn other_bits() -> [u8; PATTERNS + 7] {
+static OTHER_BITS: OtherBits = OtherBits({
     let mut bytes = [u8::MAX; PATTERNS + 7];
-    let mut state = 0u64;
-    let mut at = 0;
+    let (mut state, mut at) = (0u64, 0);
     while at < bytes.len() {
-        // SplitMix64
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mixed = (state ^ state >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let mixed = (mixed ^ mixed >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let m = (state ^ state >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let m = (m ^ m >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
         if at % 8 < 6 {
-            bytes[at] = !(1 << (mixed >> 61));
+            bytes[at] = !(1 << (m >> 61));
         }
         at += 1;
     }
     bytes
-}
+});
 
-/// The bits that the pattern of the key with the hash `hash` does not have.
 #[inline(always)]
 fn other_bits_of(hash: u64) -> u64 {
     let place = hash as usize & (PATTERNS - 1);
-    // SAFETY: the list has 7 bytes behind the last place.
+    // SAFETY: `OTHER_BITS` has 7 trailing bytes past `PATTERNS - 1`.
     unsafe { (OTHER_BITS.0.as_ptr().add(place) as *const u64).read_unaligned() }
 }
 
-/// Shifts `hits` up by one and adds whether `bits` are all set. That is the carry of `bits + 1`,
-/// which the second instruction adds along; what the compiler makes of a comparison takes twice
-/// as many.
+/// Shifts `hits` left by 1 and sets bit 0 iff `bits == u64::MAX`.
 #[inline(always)]
 fn push_hit(hits: &mut u64, bits: u64) {
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: it computes with registers alone.
+    // SAFETY: operates on general registers only.
     unsafe {
         std::arch::asm!(
-            "add {bits}, 1",
-            "adc {hits}, {hits}",
-            bits = inout(reg) bits => _,
-            hits = inout(reg) *hits,
+            "add {bits}, 1", "adc {hits}, {hits}",
+            bits = inout(reg) bits => _, hits = inout(reg) *hits,
             options(pure, nomem, nostack),
         );
     }
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: as above.
+    // SAFETY: operates on general registers only.
     unsafe {
         std::arch::asm!(
-            "cmn {bits}, #1",
-            "adc {hits}, {hits}, {hits}",
-            bits = in(reg) bits,
-            hits = inout(reg) *hits,
+            "cmn {bits}, #1", "adc {hits}, {hits}, {hits}",
+            bits = in(reg) bits, hits = inout(reg) *hits,
             options(pure, nomem, nostack),
         );
     }
@@ -165,7 +109,24 @@ fn push_hit(hits: &mut u64, bits: u64) {
     }
 }
 
-/// The words of an active filter, as the loops over keys hold them.
+macro_rules! for_each_prefetched {
+    ($slice:expr, $do_pf:expr, $next:ident => $pf:expr, $item:ident => $body:expr) => {{
+        let ahead = if $do_pf {
+            $slice.get(PREFETCH_DISTANCE..).unwrap_or_default()
+        } else {
+            &[]
+        };
+        let (first, rest) = $slice.split_at(ahead.len());
+        for (&$item, &$next) in first.iter().zip(ahead) {
+            $pf;
+            $body;
+        }
+        for &$item in rest {
+            $body;
+        }
+    }};
+}
+
 #[derive(Copy, Clone)]
 struct Table {
     words: *mut u64,
@@ -173,31 +134,22 @@ struct Table {
 }
 
 impl Table {
-    /// The word of the key with the hash `hash`.
     #[inline(always)]
     fn word(self, hash: u64) -> *mut u64 {
         self.words
             .wrapping_add(((hash >> 32) as u32 & self.last) as usize)
     }
 
-    /// The bits of the word of the key with the hash `hash`, and those that the key does not have
-    /// in it: all are set when the key may be there.
-    ///
-    /// # Safety
-    /// The filter has the words, and no other thread writes to them.
     #[inline(always)]
     unsafe fn bits(self, hash: u64) -> u64 {
-        // SAFETY: forwarded to the caller.
+        // SAFETY: caller guarantees `self.words` holds `last + 1` initialized words.
         unsafe { *self.word(hash) | other_bits_of(hash) }
     }
 }
 
-/// A Bloom filter of a power of two of 64-bit words, each of which has all bits of its keys.
+/// Power-of-two array of 64-bit words, each holding all 6 Bloom bits for its keys.
 pub struct WordBloom {
-    /// 64-byte cache-line-aligned backing allocation. May be kept across [`Renew`] for reuse.
     words: Block,
-    /// Number of active words for the current build (0 when unbuilt, else a power of two in
-    /// `MIN_BLOOM_WORDS..=MAX_BLOOM_WORDS`).
     active_words: usize,
 }
 
@@ -211,74 +163,56 @@ impl Renew for WordBloom {
 }
 
 impl WordBloom {
-    /// An empty Bloom container with no allocated memory.
     pub fn empty(allocator: &QdbAllocator) -> Self {
         Self { words: Block::empty(allocator), active_words: 0 }
     }
 
-    /// The number of words for `expected_distinct` keys, or `None` when
-    /// `expected_distinct > MAX_BLOOM_KEYS`.
     pub fn words_for_keys(expected_distinct: usize) -> Option<usize> {
-        if expected_distinct > MAX_BLOOM_KEYS {
-            return None;
-        }
-        let bits = expected_distinct.saturating_mul(BITS_PER_KEY);
-        let words = bits.div_ceil(u64::BITS as usize).next_power_of_two();
-        Some(words.clamp(MIN_BLOOM_WORDS, MAX_BLOOM_WORDS))
+        (expected_distinct <= MAX_BLOOM_KEYS).then(|| {
+            expected_distinct
+                .saturating_mul(BITS_PER_KEY)
+                .div_ceil(64)
+                .next_power_of_two()
+                .clamp(MIN_BLOOM_WORDS, MAX_BLOOM_WORDS)
+        })
     }
 
-    /// Allocates a zeroed Bloom filter for `expected_distinct` keys.
-    ///
-    /// Returns `None` (never fails the query, clearing any allocator error) when
-    /// `expected_distinct > MAX_BLOOM_KEYS` or when allocation hits an out-of-memory limit.
     #[cfg(test)]
-    pub fn try_new(expected_distinct: usize, allocator: &QdbAllocator) -> Option<Self> {
-        let mut bloom = Self::empty(allocator);
-        if bloom.prepare(expected_distinct, allocator) {
-            Some(bloom)
-        } else {
-            None
-        }
+    pub fn try_new(n: usize, a: &QdbAllocator) -> Option<Self> {
+        let mut b = Self::empty(a);
+        b.prepare_with_budget(n, a, usize::MAX).then_some(b)
     }
 
-    /// Sizes and zeroes this filter for `expected_distinct` keys, reusing its existing 64-byte
-    /// aligned block if the size matches. On OOM or excess cardinality, frees any previous buffer,
-    /// clears any thread-local allocator error, and returns `false`.
     #[cfg(test)]
-    pub fn prepare(&mut self, expected_distinct: usize, allocator: &QdbAllocator) -> bool {
-        self.prepare_with_budget(expected_distinct, allocator, usize::MAX)
+    pub fn prepare(&mut self, n: usize, a: &QdbAllocator) -> bool {
+        self.prepare_with_budget(n, a, usize::MAX)
     }
 
-    /// Like [`Self::prepare`], but refuses allocations larger than `max_bytes` so optional runtime
-    /// filters never starve required join or sort buffers under a query memory limit.
     pub fn prepare_with_budget(
         &mut self,
-        expected_distinct: usize,
-        allocator: &QdbAllocator,
+        n: usize,
+        alloc: &QdbAllocator,
         max_bytes: usize,
     ) -> bool {
         self.active_words = 0;
-        let Some(words) = Self::words_for_keys(expected_distinct) else {
+        let Some(words) = Self::words_for_keys(n) else {
             self.words.free();
             return false;
         };
-        let needed_bytes = words * size_of::<u64>();
-        if self.words.size() == needed_bytes {
-            // SAFETY: `self.words` holds `needed_bytes` writable bytes owned exclusively here.
-            unsafe { self.words.ptr().write_bytes(0, needed_bytes) };
+        let needed = words * size_of::<u64>();
+        if self.words.size() == needed {
+            // SAFETY: `self.words` holds `needed` exclusively owned writable bytes.
+            unsafe { self.words.ptr().write_bytes(0, needed) };
             self.active_words = words;
             return true;
         }
-        // Release the old buffer first so it does not count against the query memory limit while
-        // allocating the new one.
         self.words.free();
-        if needed_bytes > max_bytes {
+        if needed > max_bytes {
             return false;
         }
-        match Block::zeroed_aligned(needed_bytes, allocator) {
+        match Block::zeroed_aligned(needed, alloc) {
             Ok(block) => {
-                self.words = block;
-                self.active_words = words;
+                (self.words, self.active_words) = (block, words);
                 true
             }
             Err(_) => {
@@ -288,7 +222,6 @@ impl WordBloom {
         }
     }
 
-    /// Frees the backing buffer unconditionally.
     pub fn clear_and_free(&mut self) {
         self.active_words = 0;
         self.words.free();
@@ -310,105 +243,82 @@ impl WordBloom {
     }
 
     #[inline(always)]
-    fn ptr(&self) -> *mut u64 {
-        self.words.ptr() as *mut u64
+    fn table(&self) -> Option<Table> {
+        let last = (self.active_words as u32).checked_sub(1)?;
+        Some(Table { words: self.words.ptr() as *mut u64, last })
     }
 
-    /// The active words.
     #[cfg(test)]
     pub fn words(&self) -> &[u64] {
         if self.active_words == 0 {
-            return &[];
+            &[]
+        } else {
+            // SAFETY: `prepare_with_budget` zeroed `active_words` words.
+            unsafe { slice::from_raw_parts(self.words.ptr() as *const u64, self.active_words) }
         }
-        // SAFETY: the block holds the active words, which `prepare` zeroed.
-        unsafe { slice::from_raw_parts(self.ptr(), self.active_words) }
     }
 
-    /// The active words, None when the filter is not active.
-    #[inline(always)]
-    fn table(&self) -> Option<Table> {
-        let last = (self.active_words as u32).checked_sub(1)?;
-        Some(Table { words: self.ptr(), last })
-    }
-
-    /// Inserts one 64-bit hash without atomics (single-threaded build fast path).
     #[cfg(test)]
-    #[inline(always)]
-    pub fn insert_hash(&mut self, hash: u64) {
-        self.insert_hashes(&[hash]);
+    pub fn insert_hash(&mut self, h: u64) {
+        self.insert_hashes(&[h]);
     }
 
-    /// Inserts a batch of 64-bit hashes without atomics, prefetching ahead when larger than L2.
-    #[inline]
+    #[cfg(test)]
+    pub fn insert_hash_atomic(&self, h: u64) {
+        self.insert_hashes_atomic(&[h]);
+    }
+
+    #[inline(always)]
     pub fn insert_hashes(&mut self, hashes: &[u64]) {
-        // SAFETY: the word is one of the active ones, which this filter owns.
-        self.for_each_word(hashes, |word, bits| unsafe { *word |= bits });
+        self.insert_hashes_inner::<false>(hashes);
     }
 
-    /// Inserts one 64-bit hash as [`WordBloom::insert_hashes_atomic`] does.
-    #[cfg(test)]
     #[inline(always)]
-    pub fn insert_hash_atomic(&self, hash: u64) {
-        self.insert_hashes_atomic(&[hash]);
-    }
-
-    /// Inserts a batch of 64-bit hashes while other threads insert theirs, prefetching ahead when
-    /// larger than L2. A word that has the bits of a key already is not written, so that it stays
-    /// in the caches of the others.
-    #[inline]
     pub fn insert_hashes_atomic(&self, hashes: &[u64]) {
-        self.for_each_word(hashes, |word, bits| {
-            // SAFETY: the word is one of the active ones, which all threads access by atomics
-            // alone while they build the filter.
-            let word = unsafe { AtomicU64::from_ptr(word) };
-            if word.load(Ordering::Relaxed) & bits != bits {
-                word.fetch_or(bits, Ordering::Relaxed);
-            }
-        });
+        self.insert_hashes_inner::<true>(hashes);
     }
 
-    /// Calls `insert` with the word of each key and the bits that the key has in it.
     #[inline(always)]
-    fn for_each_word(&self, hashes: &[u64], mut insert: impl FnMut(*mut u64, u64)) {
-        let Some(table) = self.table() else {
-            return;
-        };
-        let mut insert = |hash| insert(table.word(hash), !other_bits_of(hash));
-        let ahead = hashes.get(PREFETCH_DISTANCE..).unwrap_or_default();
-        let ahead = if self.needs_prefetch() { ahead } else { &[] };
-        let (first, rest) = hashes.split_at(ahead.len());
-        for (&hash, &next) in first.iter().zip(ahead) {
-            prefetch_read(table.word(next));
-            insert(hash);
-        }
-        rest.iter().for_each(|&hash| insert(hash));
+    fn insert_hashes_inner<const ATOMIC: bool>(&self, hashes: &[u64]) {
+        let Some(table) = self.table() else { return };
+        for_each_prefetched!(hashes, self.needs_prefetch(),
+            next => prefetch_read(table.word(next)),
+            hash => {
+                let (bits, ptr) = (!other_bits_of(hash), table.word(hash));
+                if ATOMIC {
+                    // SAFETY: parallel build mutates active words only via relaxed atomics.
+                    let w = unsafe { AtomicU64::from_ptr(ptr) };
+                    if w.load(Ordering::Relaxed) & bits != bits {
+                        w.fetch_or(bits, Ordering::Relaxed);
+                    }
+                } else {
+                    // SAFETY: exclusive `&mut self` caller guarantees unique ownership.
+                    unsafe { *ptr |= bits };
+                }
+            }
+        );
     }
 
-    /// Bitwise OR-merges `other` (with identical word count) into `self`.
     #[cfg(test)]
     pub fn merge_from(&mut self, other: &Self) -> bool {
         if self.active_words == 0 || self.active_words != other.active_words {
             return false;
         }
+        let dst = self.words.ptr() as *mut u64;
         for (at, &bits) in other.words().iter().enumerate() {
-            // SAFETY: both filters have the word `at`.
-            unsafe { *self.ptr().add(at) |= bits };
+            // SAFETY: both filters hold `active_words` words.
+            unsafe { *dst.add(at) |= bits };
         }
         true
     }
 
-    /// Whether the key with the hash `hash` may be there.
     #[inline(always)]
     pub fn probe_hash(&self, hash: u64) -> bool {
-        self.table().is_none_or(|table| {
-            // SAFETY: the filter has the words, and is built.
-            unsafe { table.bits(hash) == u64::MAX }
-        })
+        // SAFETY: filter is published and immutable during probing.
+        self.table()
+            .is_none_or(|t| unsafe { t.bits(hash) == u64::MAX })
     }
 
-    /// Probes the first `len` (`<= 64`) hashes of `hashes`: the bit `i` of the result tells
-    /// whether the key with the hash `hashes[i]` may be there. The hashes behind them are those
-    /// of the next probe, whose words are prefetched.
     #[inline(always)]
     pub fn probe_word(&self, hashes: &[u64], len: usize) -> u64 {
         let len = len.min(64).min(hashes.len());
@@ -416,16 +326,19 @@ impl WordBloom {
             return first_rows(len);
         };
         let own = hashes.get(..len).unwrap_or_default();
-        // SAFETY: the filter has the words, and is built.
-        let push = |hits: &mut u64, hash: u64| push_hit(hits, unsafe { table.bits(hash) });
-        let mut hits = 0;
+        let mut hits = 0u64;
         if !self.needs_prefetch() {
-            // from the last one on, as each hit shifts those before it up
             let (rest, chunks) = own.as_rchunks::<8>();
             for chunk in chunks.iter().rev() {
-                chunk.iter().rev().for_each(|&hash| push(&mut hits, hash));
+                for &hash in chunk.iter().rev() {
+                    // SAFETY: filter is published and immutable during probing.
+                    push_hit(&mut hits, unsafe { table.bits(hash) });
+                }
             }
-            rest.iter().rev().for_each(|&hash| push(&mut hits, hash));
+            for &hash in rest.iter().rev() {
+                // SAFETY: filter is published and immutable during probing.
+                push_hit(&mut hits, unsafe { table.bits(hash) });
+            }
             return hits;
         }
         let ahead = hashes.get(PREFETCH_DISTANCE..).unwrap_or_default();
@@ -433,36 +346,31 @@ impl WordBloom {
         let (first, rest) = own.split_at(ahead.len());
         for (&hash, &next) in first.iter().zip(ahead) {
             prefetch_read(table.word(next));
-            push(&mut hits, hash);
+            // SAFETY: filter is published and immutable during probing.
+            push_hit(&mut hits, unsafe { table.bits(hash) });
         }
-        rest.iter().for_each(|&hash| push(&mut hits, hash));
-        // the first one is the highest of the `len` hits
+        for &hash in rest {
+            // SAFETY: filter is published and immutable during probing.
+            push_hit(&mut hits, unsafe { table.bits(hash) });
+        }
         hits.reverse_bits()
             .checked_shr(u64::BITS - len as u32)
             .unwrap_or(0)
     }
 }
 
-/// Exact dense bitset for integer / `CHAR` / `IPV4` keys that lie close enough to each other, see
-/// [`ExactBitset::is_dense`].
-///
-/// Zero false positives, zero hashing, ~0.4 ns/row in the L1 cache.
+/// Exact dense bitset for bounded integer / `CHAR` / `IPV4` keys (0% FPP, zero hashing).
+/// Small bitsets (`<= Simd::REG_BITSET_MAX_BITS`) stay register-resident via [`RegBitset`].
 pub struct ExactBitset {
-    /// Minimum value encoded as `u64` (two's-complement bit pattern for signed types, zero-extended
-    /// for unsigned types).
     min: u64,
-    /// Inclusive distance `max.wrapping_sub(min)`.
     span: u64,
-    /// Active 64-bit word count (`(span + 1).div_ceil(64)`), 0 when inactive.
     active_words: usize,
     words: AcVec<u64>,
 }
 
 impl Renew for ExactBitset {
     fn renew(&mut self, excess: &mut Excess) {
-        self.min = 0;
-        self.span = 0;
-        self.active_words = 0;
+        (self.min, self.span, self.active_words) = (0, 0, 0);
         self.words.renew(excess);
     }
 }
@@ -477,8 +385,6 @@ impl ExactBitset {
         }
     }
 
-    /// Runtime cap (in bytes) beyond which [`Self::is_dense`] caps an exact bitset unless the
-    /// equivalent Bloom filter is at least as large itself.
     #[inline]
     pub fn large_bitset_bytes() -> usize {
         l2_cache_bytes()
@@ -486,34 +392,26 @@ impl ExactBitset {
             .clamp(MIN_LARGE_BITSET_BYTES, MAX_LARGE_BITSET_BYTES)
     }
 
-    /// Whether `rows` build rows whose keys span the inclusive distance `span` get a bitset: it
-    /// takes at most [`EXACT_BITSET_FACTOR`] times the bytes of their Bloom filter, or of the
-    /// largest one when they are too many for any, but no more than [`Self::large_bitset_bytes`]
-    /// unless the Bloom filter is as large itself.
     pub fn is_dense(span: u64, rows: usize) -> bool {
-        let bloom = WordBloom::words_for_keys(rows);
-        let bloom = bloom.map_or(MAX_BLOOM_BYTES, |words| words * size_of::<u64>());
+        let bloom =
+            WordBloom::words_for_keys(rows).map_or(MAX_BLOOM_BYTES, |w| w * size_of::<u64>());
         let bytes = (bloom * EXACT_BITSET_FACTOR)
             .min(Self::large_bitset_bytes())
             .max(bloom);
         span <= SMALL_BITSET_DISTANCE || span < bytes as u64 * 8
     }
 
-    /// Allocates or reuses a zeroed bitset covering `[min, min.wrapping_add(span)]`, for a `span`
-    /// that [`Self::is_dense`]. OOM-safe: returns `false` and clears allocator error.
     #[cfg(test)]
     pub fn prepare(&mut self, min: u64, span: u64) -> bool {
         self.prepare_with_budget(min, span, usize::MAX)
     }
 
-    /// Like `prepare`, but refuses growth beyond `max_bytes` so optional runtime filters never
-    /// starve required join or sort buffers under a query memory limit.
     pub fn prepare_with_budget(&mut self, min: u64, span: u64, max_bytes: usize) -> bool {
         debug_assert!(span < MAX_BLOOM_BYTES as u64 * 8);
         let word_count = (span as usize + 1).div_ceil(64);
-        let needed_bytes = word_count * size_of::<u64>();
-        let current_bytes = self.words.capacity() * size_of::<u64>();
-        if needed_bytes > current_bytes && needed_bytes - current_bytes > max_bytes {
+        let needed = word_count * size_of::<u64>();
+        let current = self.words.capacity() * size_of::<u64>();
+        if needed > current && needed - current > max_bytes {
             self.clear_and_free();
             return false;
         }
@@ -523,18 +421,14 @@ impl ExactBitset {
             self.clear_and_free();
             return false;
         }
-        self.min = min;
-        self.span = span;
-        self.active_words = word_count;
+        (self.min, self.span, self.active_words) = (min, span, word_count);
         true
     }
 
     pub fn clear_and_free(&mut self) {
-        self.min = 0;
-        self.span = 0;
-        self.active_words = 0;
-        let allocator = self.words.allocator().clone();
-        self.words = AcVec::new_in(allocator);
+        (self.min, self.span, self.active_words) = (0, 0, 0);
+        let alloc = self.words.allocator().clone();
+        self.words = AcVec::new_in(alloc);
     }
 
     #[inline(always)]
@@ -547,81 +441,76 @@ impl ExactBitset {
         self.active_words * size_of::<u64>()
     }
 
-    /// Inserts a value (already encoded in the same signed/unsigned 64-bit domain as `min`).
-    #[inline(always)]
+    #[cfg(test)]
     pub fn insert_raw(&mut self, value: u64) {
-        let d = value.wrapping_sub(self.min);
-        if d <= self.span {
-            let word_idx = (d >> 6) as usize;
-            if let Some(word) = self.words.get_mut(word_idx) {
-                *word |= 1u64 << (d & 63);
-            }
-        }
+        self.insert_raw_batch(&[value]);
     }
 
-    /// Inserts a value concurrently using lock-free relaxed `AtomicU64::fetch_or`.
     #[inline(always)]
-    pub fn insert_raw_atomic(&self, value: u64) {
-        let d = value.wrapping_sub(self.min);
-        if d <= self.span {
-            let word_idx = (d >> 6) as usize;
-            if word_idx < self.active_words {
-                let bit = 1u64 << (d & 63);
-                // SAFETY: `word_idx < self.active_words <= self.words.len()`; `u64` and
-                // `AtomicU64` share size and alignment.
-                unsafe {
-                    let atom = AtomicU64::from_ptr(self.words.as_ptr().add(word_idx) as *mut u64);
-                    if atom.load(Ordering::Relaxed) & bit == 0 {
-                        atom.fetch_or(bit, Ordering::Relaxed);
+    pub fn insert_raw_batch(&mut self, values: &[u64]) {
+        self.insert_raw_batch_inner::<false>(values);
+    }
+
+    #[inline(always)]
+    pub fn insert_raw_batch_atomic(&self, values: &[u64]) {
+        self.insert_raw_batch_inner::<true>(values);
+    }
+
+    #[inline(always)]
+    fn insert_raw_batch_inner<const ATOMIC: bool>(&self, values: &[u64]) {
+        if self.active_words == 0 {
+            return;
+        }
+        let (min, span, ptr) = (self.min, self.span, self.words.as_ptr() as *mut u64);
+        let do_pf = self.bytes() > prefetch_threshold_bytes();
+        for_each_prefetched!(values, do_pf,
+            next => {
+                let dn = next.wrapping_sub(min);
+                if dn <= span { prefetch_read(ptr.wrapping_add((dn >> 6) as usize)); }
+            },
+            v => {
+                let d = v.wrapping_sub(min);
+                if d <= span {
+                    let bit = 1u64 << (d & 63);
+                    // SAFETY: `d <= span` implies `(d >> 6) < active_words`.
+                    let slot = unsafe { ptr.add((d >> 6) as usize) };
+                    if ATOMIC {
+                        // SAFETY: parallel build mutates only via relaxed atomics.
+                        let atom = unsafe { AtomicU64::from_ptr(slot) };
+                        if atom.load(Ordering::Relaxed) & bit == 0 {
+                            atom.fetch_or(bit, Ordering::Relaxed);
+                        }
+                    } else {
+                        // SAFETY: exclusive `&mut self` caller guarantees unique ownership.
+                        unsafe { *slot |= bit };
                     }
                 }
             }
-        }
+        );
     }
 
-    /// Exact membership test for a single non-NULL encoded value.
     #[inline(always)]
     pub fn contains_raw(&self, value: u64) -> bool {
         if self.active_words == 0 {
             return false;
         }
         let d = value.wrapping_sub(self.min);
-        if d > self.span {
-            return false;
-        }
-        // SAFETY: `d <= self.span` and `self.active_words > 0` imply `(d >> 6) < self.active_words`.
-        let word = unsafe { *self.words.get_unchecked((d >> 6) as usize) };
-        ((word >> (d & 63)) & 1) != 0
+        // SAFETY: `d <= span` implies `(d >> 6) < active_words`.
+        d <= self.span
+            && ((unsafe { *self.words.get_unchecked((d >> 6) as usize) } >> (d & 63)) & 1) != 0
     }
 
-    /// Counts distinct values currently set in the bitset.
     pub fn count_ones(&self, tier: Tier) -> u64 {
         let words = &self.words[..self.active_words];
         dispatch(
             tier,
             Loop(
                 #[inline(always)]
-                || {
-                    let mut sum = 0u64;
-                    for &w in words {
-                        sum += w.count_ones() as u64;
-                    }
-                    sum
-                },
+                || words.iter().map(|&w| w.count_ones() as u64).sum(),
             ),
         )
     }
 
-    /// Inclusive signed 64-bit bounds `[min, max]` of an active signed bitset.
-    #[inline(always)]
-    fn signed_bounds(&self) -> (i64, i64) {
-        let min = self.min as i64;
-        let max = self.min.wrapping_add(self.span) as i64;
-        (min, max)
-    }
-
-    /// Prepares a register-resident copy of this bitset if it fits in `S`'s vector registers
-    /// (`<= S::REG_BITSET_MAX_BITS` bit positions). Call once per batch outside the 64-row loop.
     #[inline(always)]
     pub fn reg_bitset<S: Simd>(&self) -> Option<RegBitset> {
         let max_words = S::REG_BITSET_MAX_BITS / 64;
@@ -629,265 +518,103 @@ impl ExactBitset {
             return None;
         }
         let mut table = [0u64; 16];
-        let n = self.active_words;
-        table[..n].copy_from_slice(&self.words[..n]);
-        Some(RegBitset { table, word_count: n })
-    }
-
-    /// Probes up to 64 signed `i64` values with 2-op unsigned shifted `u64x8` SIMD range check
-    /// and register-resident SIMD lookup when `reg` is `Some`, else fused single-load lookup.
-    #[inline(always)]
-    pub fn probe_i64_word_simd<S: Simd>(
-        &self,
-        simd: S,
-        reg: Option<&RegBitset>,
-        values: &[i64],
-        null_sentinel: Option<i64>,
-        pass_null: bool,
-    ) -> u64 {
-        self.probe_signed_word_i64_simd(simd, reg, values, null_sentinel, pass_null)
-    }
-
-    /// Probes up to 64 signed `i32` values directly with `u32x16` SIMD and optional register lookup.
-    #[inline(always)]
-    pub fn probe_i32_word_simd<S: Simd>(
-        &self,
-        simd: S,
-        reg: Option<&RegBitset>,
-        values: &[i32],
-        null_sentinel: Option<i32>,
-        pass_null: bool,
-    ) -> u64 {
-        self.probe_signed_word_i32_simd(simd, reg, values, null_sentinel, pass_null)
-    }
-
-    /// Probes up to 64 signed `i16` values directly with `u16x32` SIMD and optional register lookup.
-    #[inline(always)]
-    pub fn probe_i16_word_simd<S: Simd>(
-        &self,
-        simd: S,
-        reg: Option<&RegBitset>,
-        values: &[i16],
-        null_sentinel: Option<i16>,
-        pass_null: bool,
-    ) -> u64 {
-        self.probe_signed_word_i16_simd(simd, reg, values, null_sentinel, pass_null)
-    }
-
-    /// Probes up to 64 signed `i8` values directly with `u8x64` SIMD and optional register lookup.
-    #[inline(always)]
-    pub fn probe_i8_word_simd<S: Simd>(
-        &self,
-        simd: S,
-        reg: Option<&RegBitset>,
-        values: &[i8],
-        null_sentinel: Option<i8>,
-        pass_null: bool,
-    ) -> u64 {
-        self.probe_signed_word_i8_simd(simd, reg, values, null_sentinel, pass_null)
-    }
-
-    /// Probes up to 64 unsigned `u32` values (`IPV4` where `0` is NULL) with `u32x16` SIMD.
-    #[inline(always)]
-    pub fn probe_u32_word_simd<S: Simd>(
-        &self,
-        simd: S,
-        reg: Option<&RegBitset>,
-        values: &[u32],
-        pass_null: bool,
-    ) -> u64 {
-        self.probe_unsigned_word_u32_simd(simd, reg, values, pass_null)
-    }
-
-    /// Probes up to 64 unsigned `u16` values (`CHAR` where `0` is NULL) with `u16x32` SIMD.
-    #[inline(always)]
-    pub fn probe_u16_word_simd<S: Simd>(
-        &self,
-        simd: S,
-        reg: Option<&RegBitset>,
-        values: &[u16],
-        pass_null: bool,
-    ) -> u64 {
-        self.probe_unsigned_word_u16_simd(simd, reg, values, pass_null)
-    }
-
-    /// Probes up to 64 signed `i64` values with 2-op unsigned shifted `u64x8` SIMD range check
-    /// and fused single-load bitset lookup, returning a 64-bit hit bitmask.
-    #[cfg(test)]
-    #[inline(always)]
-    pub fn probe_i64_word(
-        &self,
-        values: &[i64],
-        null_sentinel: Option<i64>,
-        pass_null: bool,
-    ) -> u64 {
-        self.probe_signed_word_i64_memory(values, null_sentinel, pass_null)
-    }
-
-    /// Probes up to 64 signed `i32` values directly with 2-op unsigned shifted `u32x16` SIMD.
-    #[cfg(test)]
-    #[inline(always)]
-    pub fn probe_i32_word(
-        &self,
-        values: &[i32],
-        null_sentinel: Option<i32>,
-        pass_null: bool,
-    ) -> u64 {
-        self.probe_signed_word_i32_memory(values, null_sentinel, pass_null)
-    }
-
-    /// Probes up to 64 signed `i16` values directly with 2-op unsigned shifted `u16x32` SIMD.
-    #[cfg(test)]
-    #[inline(always)]
-    pub fn probe_i16_word(
-        &self,
-        values: &[i16],
-        null_sentinel: Option<i16>,
-        pass_null: bool,
-    ) -> u64 {
-        self.probe_signed_word_i16_memory(values, null_sentinel, pass_null)
-    }
-
-    /// Probes up to 64 signed `i8` values directly with 2-op unsigned shifted `u8x64` SIMD.
-    #[cfg(test)]
-    #[inline(always)]
-    pub fn probe_i8_word(&self, values: &[i8], null_sentinel: Option<i8>, pass_null: bool) -> u64 {
-        self.probe_signed_word_i8_memory(values, null_sentinel, pass_null)
-    }
-
-    /// Probes up to 64 unsigned `u32` values (`IPV4` where `0` is NULL) with 2-op unsigned
-    /// shifted `u32x16` SIMD and fused single-load bitset lookup.
-    #[cfg(test)]
-    #[inline(always)]
-    pub fn probe_u32_word(&self, values: &[u32], pass_null: bool) -> u64 {
-        self.probe_unsigned_word_u32_memory(values, pass_null)
-    }
-
-    /// Probes up to 64 unsigned `u16` values (`CHAR` where `0` is NULL) with 2-op unsigned
-    /// shifted `u16x32` SIMD and fused single-load bitset lookup.
-    #[cfg(test)]
-    #[inline(always)]
-    pub fn probe_u16_word(&self, values: &[u16], pass_null: bool) -> u64 {
-        self.probe_unsigned_word_u16_memory(values, pass_null)
+        table[..self.active_words].copy_from_slice(&self.words[..self.active_words]);
+        Some(RegBitset { table, word_count: self.active_words })
     }
 }
 
-/// Zero-padded copy of a small [`ExactBitset`] sized to live in SIMD registers across a batch.
 #[derive(Copy, Clone)]
 pub struct RegBitset {
-    table: [u64; 16],
-    word_count: usize,
+    pub(crate) table: [u64; 16],
+    pub(crate) word_count: usize,
 }
 
-trait RegBitsetVec: Copy {
-    const FITS_ANY_DELTA: bool;
-    fn probe_reg<S: Simd>(simd: S, reg: &RegBitset, d: &[Self], valid_mask: u64) -> u64;
+trait RegProbe<S: Simd>: Sized {
+    fn probe_reg(simd: S, reg: &RegBitset, buf: &Self, mask: u64) -> u64;
 }
-
-impl RegBitsetVec for u64x8 {
-    const FITS_ANY_DELTA: bool = true;
-
+impl<S: Simd> RegProbe<S> for [u64x8; 8] {
     #[inline(always)]
-    fn probe_reg<S: Simd>(simd: S, reg: &RegBitset, d: &[Self], valid_mask: u64) -> u64 {
-        // SAFETY: `impl_probe_signed_word!` always passes a slice of length `64 / 8 == 8`.
-        let arr = unsafe { &*(d.as_ptr() as *const [u64x8; 8]) };
-        simd.reg_bitset_u64_64(&reg.table, reg.word_count, arr, valid_mask)
+    fn probe_reg(s: S, r: &RegBitset, b: &Self, m: u64) -> u64 {
+        s.reg_bitset_u64_64(&r.table, r.word_count, b, m)
+    }
+}
+impl<S: Simd> RegProbe<S> for [u32x16; 4] {
+    #[inline(always)]
+    fn probe_reg(s: S, r: &RegBitset, b: &Self, m: u64) -> u64 {
+        s.reg_bitset_u32_64(&r.table, r.word_count, b, m)
+    }
+}
+impl<S: Simd> RegProbe<S> for [u16x32; 2] {
+    #[inline(always)]
+    fn probe_reg(s: S, r: &RegBitset, b: &Self, m: u64) -> u64 {
+        s.reg_bitset_u16_64(&r.table, r.word_count, b, m)
+    }
+}
+impl<S: Simd> RegProbe<S> for [u8x64; 1] {
+    #[inline(always)]
+    fn probe_reg(s: S, r: &RegBitset, b: &Self, m: u64) -> u64 {
+        s.reg_bitset_u8_64(&r.table, r.word_count, b[0], m)
     }
 }
 
-impl RegBitsetVec for u32x16 {
-    const FITS_ANY_DELTA: bool = true;
-
-    #[inline(always)]
-    fn probe_reg<S: Simd>(simd: S, reg: &RegBitset, d: &[Self], valid_mask: u64) -> u64 {
-        // SAFETY: callers always pass a slice of length `64 / 16 == 4`.
-        let arr = unsafe { &*(d.as_ptr() as *const [u32x16; 4]) };
-        simd.reg_bitset_u32_64(&reg.table, reg.word_count, arr, valid_mask)
-    }
-}
-
-impl RegBitsetVec for u16x32 {
-    const FITS_ANY_DELTA: bool = true;
-
-    #[inline(always)]
-    fn probe_reg<S: Simd>(simd: S, reg: &RegBitset, d: &[Self], valid_mask: u64) -> u64 {
-        // SAFETY: callers always pass a slice of length `64 / 32 == 2`.
-        let arr = unsafe { &*(d.as_ptr() as *const [u16x32; 2]) };
-        simd.reg_bitset_u16_64(&reg.table, reg.word_count, arr, valid_mask)
-    }
-}
-
-impl RegBitsetVec for u8x64 {
-    const FITS_ANY_DELTA: bool = false;
-
-    #[inline(always)]
-    fn probe_reg<S: Simd>(simd: S, reg: &RegBitset, d: &[Self], valid_mask: u64) -> u64 {
-        // SAFETY: callers always pass a slice of length `64 / 64 == 1`.
-        let v = unsafe { *d.get_unchecked(0) };
-        simd.reg_bitset_u8_64(&reg.table, reg.word_count, v, valid_mask)
-    }
-}
-
-trait BitsetOffset: Copy {
+pub(crate) trait AsUsize: Copy {
     fn as_usize(self) -> usize;
 }
-
-impl BitsetOffset for u64 {
+impl AsUsize for u8 {
+    #[inline(always)]
+    fn as_usize(self) -> usize {
+        self as usize
+    }
+}
+impl AsUsize for u16 {
+    #[inline(always)]
+    fn as_usize(self) -> usize {
+        self as usize
+    }
+}
+impl AsUsize for u32 {
+    #[inline(always)]
+    fn as_usize(self) -> usize {
+        self as usize
+    }
+}
+impl AsUsize for u64 {
     #[inline(always)]
     fn as_usize(self) -> usize {
         self as usize
     }
 }
 
-impl BitsetOffset for u32 {
-    #[inline(always)]
-    fn as_usize(self) -> usize {
-        self as usize
-    }
-}
-
-impl BitsetOffset for u16 {
-    #[inline(always)]
-    fn as_usize(self) -> usize {
-        self as usize
-    }
-}
-
-impl BitsetOffset for u8 {
-    #[inline(always)]
-    fn as_usize(self) -> usize {
-        self as usize
-    }
-}
-
-/// Evaluates bitset membership directly from already-computed shifted offsets `d` in registers
-/// (zero second load of `values`). Every lane of `d` MUST satisfy `delta + d[j] <= span` (clamped
-/// via `ok.select(d, 0)`), and `ok_mask` MUST only set bits `< N` (where `N` is a multiple of 4).
+/// Tests `N` bit positions `delta + d[j]` in `words`, masking hits by `ok_mask`.
+///
+/// # Safety
+/// Every index with `ok_mask` set (and every `d[j]` when dense) satisfies `(delta + d[j]) >> 6`
+/// in bounds of `words`.
 #[inline(always)]
-unsafe fn lookup_chunk<T: BitsetOffset, const N: usize>(
+pub(crate) unsafe fn lookup_chunk<T: AsUsize, const N: usize>(
     words: *const u64,
     delta: usize,
     d: [T; N],
     ok_mask: u64,
 ) -> u64 {
+    const { assert!(N > 0 && N <= 64 && N.is_multiple_of(4)) };
     let mut hits = 0u64;
     if ok_mask.count_ones() <= (N as u32 / 4).max(2) {
         let mut rem = ok_mask;
         while rem != 0 {
             let j = rem.trailing_zeros() as usize;
             rem &= rem - 1;
-            // SAFETY: caller guarantees `j < N` and `(delta + d[j]) >> 6 < active_words`.
+            // SAFETY: forwarded to caller.
             unsafe {
                 let off = delta + d.get_unchecked(j).as_usize();
-                let w = *words.add(off >> 6);
-                hits |= ((w >> (off & 63)) & 1) << j;
+                hits |= ((*words.add(off >> 6) >> (off & 63)) & 1) << j;
             }
         }
         return hits;
     }
-    let mut j = 0usize;
+    let mut j = 0;
     while j + 4 <= N {
-        // SAFETY: `j + 3 < N` and every clamped offset satisfies `(off >> 6) < active_words`.
+        // SAFETY: forwarded to caller; `j + 3 < N`.
         unsafe {
             let o0 = delta + d.get_unchecked(j).as_usize();
             let o1 = delta + d.get_unchecked(j + 1).as_usize();
@@ -904,11 +631,152 @@ unsafe fn lookup_chunk<T: BitsetOffset, const N: usize>(
     hits & ok_mask
 }
 
-macro_rules! impl_probe_signed_word {
-    ($fn_simd:ident, $fn_mem:ident, $signed:ty, $unsigned:ty, $vec:ty, $lanes:literal) => {
+macro_rules! probe_u_words_core {
+    ($self:expr, $simd:expr, $reg:expr, $u_slice:expr, $u_min:expr, $u_span:expr, $delta:expr,
+     $null_check:expr, $exclude_null:expr, $pass_null:expr, $unsigned:ty, $vec:ty, $lanes:literal, $fits_delta:expr) => {{
+        let (u_slice, words) = ($u_slice, $self.words.as_ptr());
+        if u_slice.len() != 64 {
+            let mut hits = 0u64;
+            for (i, &vu) in u_slice.iter().enumerate() {
+                if $null_check == Some(vu) {
+                    if $pass_null {
+                        hits |= 1u64 << i;
+                    }
+                    continue;
+                }
+                let d = vu.wrapping_sub($u_min);
+                if d <= $u_span {
+                    let off = $delta + d as usize;
+                    // SAFETY: `off <= self.span` implies `(off >> 6) < active_words`.
+                    hits |= ((unsafe { *words.add(off >> 6) } >> (off & 63)) & 1) << i;
+                }
+            }
+            return hits;
+        }
+        let (vmin, vspan, vzero) = (
+            <$vec>::splat($u_min),
+            <$vec>::splat($u_span),
+            <$vec>::splat(0),
+        );
+        let (chunks, _) = u_slice.as_chunks::<$lanes>();
+        if let Some(reg) = $reg {
+            if $fits_delta || $delta == 0 || $self.span < 256 {
+                match ($null_check, $delta == 0) {
+                    (None, true) => {
+                        let (mut d_buf, mut ok_mask) = ([vzero; 64 / $lanes], 0u64);
+                        for (i, ch) in chunks.iter().enumerate() {
+                            let d = <$vec>::from_array(*ch) - vmin;
+                            d_buf[i] = d;
+                            ok_mask |= d.simd_le(vspan).to_bitmask() << (i * $lanes);
+                        }
+                        return if ok_mask == 0 {
+                            0
+                        } else {
+                            RegProbe::probe_reg($simd, reg, &d_buf, ok_mask)
+                        };
+                    }
+                    (None, false) => {
+                        let (vdelta, mut d_buf, mut ok_mask) =
+                            (<$vec>::splat($delta as $unsigned), [vzero; 64 / $lanes], 0u64);
+                        for (i, ch) in chunks.iter().enumerate() {
+                            let d = <$vec>::from_array(*ch) - vmin;
+                            d_buf[i] = d + vdelta;
+                            ok_mask |= d.simd_le(vspan).to_bitmask() << (i * $lanes);
+                        }
+                        return if ok_mask == 0 {
+                            0
+                        } else {
+                            RegProbe::probe_reg($simd, reg, &d_buf, ok_mask)
+                        };
+                    }
+                    (Some(su), is_zero_delta) => {
+                        let (vnull, vdelta) = (<$vec>::splat(su), <$vec>::splat($delta as $unsigned));
+                        let (mut d_buf, mut ok_mask, mut null_mask) =
+                            ([vzero; 64 / $lanes], 0u64, 0u64);
+                        for (i, ch) in chunks.iter().enumerate() {
+                            let vu = <$vec>::from_array(*ch);
+                            let is_n = vu.simd_eq(vnull);
+                            let d = vu - vmin;
+                            let mut ok = d.simd_le(vspan);
+                            if $exclude_null {
+                                ok &= !is_n;
+                            }
+                            if $pass_null {
+                                null_mask |= is_n.to_bitmask() << (i * $lanes);
+                            }
+                            d_buf[i] = if is_zero_delta { d } else { d + vdelta };
+                            ok_mask |= ok.to_bitmask() << (i * $lanes);
+                        }
+                        return if ok_mask == 0 {
+                            null_mask
+                        } else {
+                            RegProbe::probe_reg($simd, reg, &d_buf, ok_mask) | null_mask
+                        };
+                    }
+                }
+            }
+        }
+        let mut hits = 0u64;
+        if let Some(su) = $null_check {
+            let vnull = <$vec>::splat(su);
+            for (i, ch) in chunks.iter().enumerate() {
+                let vu = <$vec>::from_array(*ch);
+                let is_n = vu.simd_eq(vnull);
+                let d = vu - vmin;
+                let mut ok = d.simd_le(vspan);
+                if $exclude_null {
+                    ok &= !is_n;
+                }
+                if $pass_null {
+                    hits |= is_n.to_bitmask() << (i * $lanes);
+                }
+                let ok_mask = ok.to_bitmask();
+                if ok_mask != 0 {
+                    // SAFETY: `ok.select(d, vzero)` is in `[0, u_span]` and `delta + u_span <= span`.
+                    hits |= unsafe {
+                        lookup_chunk(words, $delta, ok.select(d, vzero).to_array(), ok_mask)
+                    } << (i * $lanes);
+                }
+            }
+        } else {
+            for (i, ch) in chunks.iter().enumerate() {
+                let d = <$vec>::from_array(*ch) - vmin;
+                let ok = d.simd_le(vspan);
+                let ok_mask = ok.to_bitmask();
+                if ok_mask != 0 {
+                    // SAFETY: `ok.select(d, vzero)` is in `[0, u_span]` and `delta + u_span <= span`.
+                    hits |= unsafe {
+                        lookup_chunk(words, $delta, ok.select(d, vzero).to_array(), ok_mask)
+                    } << (i * $lanes);
+                }
+            }
+        }
+        hits
+    }};
+}
+
+macro_rules! null_only_mask {
+    ($u_slice:expr, $sentinel:expr, $vec:ty, $lanes:literal) => {{
+        let (u_slice, mut mask) = ($u_slice, 0u64);
+        if u_slice.len() == 64 {
+            let vnull = <$vec>::splat($sentinel);
+            for (i, ch) in u_slice.as_chunks::<$lanes>().0.iter().enumerate() {
+                mask |= <$vec>::from_array(*ch).simd_eq(vnull).to_bitmask() << (i * $lanes);
+            }
+        } else {
+            for (i, &vu) in u_slice.iter().enumerate() {
+                mask |= ((vu == $sentinel) as u64) << i;
+            }
+        }
+        mask
+    }};
+}
+
+macro_rules! impl_exact_probe {
+    (signed, $pub_simd:ident, $pub_test:ident, $signed:ty, $unsigned:ty, $vec:ty, $lanes:literal, $fits_delta:expr) => {
         impl ExactBitset {
             #[inline(always)]
-            fn $fn_simd<S: Simd>(
+            pub fn $pub_simd<S: Simd>(
                 &self,
                 simd: S,
                 reg: Option<&RegBitset>,
@@ -920,257 +788,72 @@ macro_rules! impl_probe_signed_word {
                     return 0;
                 }
                 let len = values.len().min(64);
-                let slice = &values[..len];
-                // SAFETY: `$signed` and `$unsigned` have identical size, alignment, and valid bits.
+                // SAFETY: `$signed` and `$unsigned` share size and alignment.
                 let u_slice =
-                    unsafe { slice::from_raw_parts(slice.as_ptr() as *const $unsigned, len) };
-                let (min64, max64) = self.signed_bounds();
-                let type_lo = if null_sentinel == Some(<$signed>::MIN) {
-                    <$signed>::MIN as i64 + 1
-                } else {
-                    <$signed>::MIN as i64
-                };
-                let lo = min64.max(type_lo);
-                let hi = max64.min(<$signed>::MAX as i64);
+                    unsafe { slice::from_raw_parts(values.as_ptr() as *const $unsigned, len) };
+                let (min64, max64) = (self.min as i64, self.min.wrapping_add(self.span) as i64);
+                let type_lo =
+                    <$signed>::MIN as i64 + i64::from(null_sentinel == Some(<$signed>::MIN));
+                let (lo, hi) = (min64.max(type_lo), max64.min(<$signed>::MAX as i64));
                 if lo > hi {
-                    if !pass_null {
-                        return 0;
-                    }
-                    let Some(s) = null_sentinel else {
-                        return 0;
+                    return match null_sentinel {
+                        Some(s) if pass_null => {
+                            null_only_mask!(u_slice, s as $unsigned, $vec, $lanes)
+                        }
+                        _ => 0,
                     };
-                    let su = s as $unsigned;
-                    let mut null_mask = 0u64;
-                    if len == 64 {
-                        let vnull = <$vec>::splat(su);
-                        for (i, ch) in u_slice.as_chunks::<$lanes>().0.iter().enumerate() {
-                            null_mask |=
-                                <$vec>::from_array(*ch).simd_eq(vnull).to_bitmask() << (i * $lanes);
-                        }
-                    } else {
-                        for (i, &vu) in u_slice.iter().enumerate() {
-                            null_mask |= ((vu == su) as u64) << i;
-                        }
-                    }
-                    return null_mask;
                 }
                 let u_min = (lo as $signed) as $unsigned;
                 let u_span = ((hi as $signed) as $unsigned).wrapping_sub(u_min);
                 let delta = (lo as u64).wrapping_sub(self.min) as usize;
-                let interior_null = match null_sentinel {
-                    Some(s) if (s as i64) >= lo && (s as i64) <= hi => Some(s as $unsigned),
-                    _ => None,
-                };
-                if len == 64 {
-                    if let Some(reg) = reg {
-                        if <$vec>::FITS_ANY_DELTA || delta == 0 || self.span < 256 {
-                            let vmin = <$vec>::splat(u_min);
-                            let vspan = <$vec>::splat(u_span);
-                            let vdelta = <$vec>::splat(delta as $unsigned);
-                            let (chunks, _) = u_slice.as_chunks::<$lanes>();
-                            let mut d_buf = [<$vec>::splat(0); 64 / $lanes];
-                            let mut ok_mask = 0u64;
-                            let mut null_mask = 0u64;
-                            if let Some(su) = interior_null {
-                                let vnull = <$vec>::splat(su);
-                                for (i, ch) in chunks.iter().enumerate() {
-                                    let vu = <$vec>::from_array(*ch);
-                                    let is_null = vu.simd_eq(vnull);
-                                    let d = vu - vmin;
-                                    let ok = d.simd_le(vspan) & !is_null;
-                                    d_buf[i] = if delta == 0 { d } else { d + vdelta };
-                                    ok_mask |= ok.to_bitmask() << (i * $lanes);
-                                    if pass_null {
-                                        null_mask |= is_null.to_bitmask() << (i * $lanes);
-                                    }
-                                }
-                            } else if pass_null {
-                                if let Some(s) = null_sentinel {
-                                    let vnull = <$vec>::splat(s as $unsigned);
-                                    for (i, ch) in chunks.iter().enumerate() {
-                                        let vu = <$vec>::from_array(*ch);
-                                        let d = vu - vmin;
-                                        let ok = d.simd_le(vspan);
-                                        d_buf[i] = if delta == 0 { d } else { d + vdelta };
-                                        ok_mask |= ok.to_bitmask() << (i * $lanes);
-                                        null_mask |= vu.simd_eq(vnull).to_bitmask() << (i * $lanes);
-                                    }
-                                } else {
-                                    for (i, ch) in chunks.iter().enumerate() {
-                                        let vu = <$vec>::from_array(*ch);
-                                        let d = vu - vmin;
-                                        let ok = d.simd_le(vspan);
-                                        d_buf[i] = if delta == 0 { d } else { d + vdelta };
-                                        ok_mask |= ok.to_bitmask() << (i * $lanes);
-                                    }
-                                }
-                            } else {
-                                for (i, ch) in chunks.iter().enumerate() {
-                                    let vu = <$vec>::from_array(*ch);
-                                    let d = vu - vmin;
-                                    let ok = d.simd_le(vspan);
-                                    d_buf[i] = if delta == 0 { d } else { d + vdelta };
-                                    ok_mask |= ok.to_bitmask() << (i * $lanes);
-                                }
-                            }
-                            return <$vec>::probe_reg(simd, reg, &d_buf, ok_mask) | null_mask;
-                        }
+                let (mut interior, mut null_check) = (false, None);
+                if let Some(s) = null_sentinel {
+                    if (s as i64) >= lo && (s as i64) <= hi {
+                        (interior, null_check) = (true, Some(s as $unsigned));
+                    } else if pass_null {
+                        null_check = Some(s as $unsigned);
                     }
                 }
-                self.$fn_mem(values, null_sentinel, pass_null)
+                probe_u_words_core!(
+                    self,
+                    simd,
+                    reg,
+                    u_slice,
+                    u_min,
+                    u_span,
+                    delta,
+                    null_check,
+                    interior,
+                    pass_null,
+                    $unsigned,
+                    $vec,
+                    $lanes,
+                    $fits_delta
+                )
             }
 
-            #[inline(always)]
-            fn $fn_mem(
+            #[cfg(test)]
+            pub fn $pub_test(
                 &self,
                 values: &[$signed],
                 null_sentinel: Option<$signed>,
                 pass_null: bool,
             ) -> u64 {
-                if self.active_words == 0 {
-                    return 0;
-                }
-                let len = values.len().min(64);
-                let slice = &values[..len];
-                // SAFETY: `$signed` and `$unsigned` have identical size, alignment, and valid bits.
-                let u_slice =
-                    unsafe { slice::from_raw_parts(slice.as_ptr() as *const $unsigned, len) };
-                let (min64, max64) = self.signed_bounds();
-                // Clamp `lo` above `T::MIN` when `T::MIN` is the NULL sentinel so the unsigned
-                // shifted range check `(v - lo) <= span` excludes NULL automatically (2 ops).
-                let type_lo = if null_sentinel == Some(<$signed>::MIN) {
-                    <$signed>::MIN as i64 + 1
-                } else {
-                    <$signed>::MIN as i64
-                };
-                let lo = min64.max(type_lo);
-                let hi = max64.min(<$signed>::MAX as i64);
-                if lo > hi {
-                    if !pass_null {
-                        return 0;
-                    }
-                    let Some(s) = null_sentinel else {
-                        return 0;
-                    };
-                    let su = s as $unsigned;
-                    let mut null_mask = 0u64;
-                    if len == 64 {
-                        let vnull = <$vec>::splat(su);
-                        for (i, ch) in u_slice.as_chunks::<$lanes>().0.iter().enumerate() {
-                            null_mask |=
-                                <$vec>::from_array(*ch).simd_eq(vnull).to_bitmask() << (i * $lanes);
-                        }
-                    } else {
-                        for (i, &vu) in u_slice.iter().enumerate() {
-                            null_mask |= ((vu == su) as u64) << i;
-                        }
-                    }
-                    return null_mask;
-                }
-                let u_min = (lo as $signed) as $unsigned;
-                let u_span = ((hi as $signed) as $unsigned).wrapping_sub(u_min);
-                let delta = (lo as u64).wrapping_sub(self.min) as usize;
-                let words = self.words.as_ptr();
-                let interior_null = match null_sentinel {
-                    Some(s) if (s as i64) >= lo && (s as i64) <= hi => Some(s as $unsigned),
-                    _ => None,
-                };
-                let mut hits = 0u64;
-                if len == 64 {
-                    let vmin = <$vec>::splat(u_min);
-                    let vspan = <$vec>::splat(u_span);
-                    let vzero = <$vec>::splat(0);
-                    let (chunks, _) = u_slice.as_chunks::<$lanes>();
-                    if let Some(su) = interior_null {
-                        let vnull = <$vec>::splat(su);
-                        for (i, ch) in chunks.iter().enumerate() {
-                            let vu = <$vec>::from_array(*ch);
-                            let is_null = vu.simd_eq(vnull);
-                            let d = vu - vmin;
-                            let ok = d.simd_le(vspan) & !is_null;
-                            let ok_mask = ok.to_bitmask();
-                            if ok_mask != 0 {
-                                let d_safe = ok.select(d, vzero).to_array();
-                                // SAFETY: `d_safe` is clamped to `[0, hi - lo]` and `delta + (hi - lo) <= self.span`.
-                                hits |= unsafe { lookup_chunk(words, delta, d_safe, ok_mask) }
-                                    << (i * $lanes);
-                            }
-                            if pass_null {
-                                hits |= is_null.to_bitmask() << (i * $lanes);
-                            }
-                        }
-                    } else if pass_null {
-                        if let Some(s) = null_sentinel {
-                            let vnull = <$vec>::splat(s as $unsigned);
-                            for (i, ch) in chunks.iter().enumerate() {
-                                let vu = <$vec>::from_array(*ch);
-                                let d = vu - vmin;
-                                let ok = d.simd_le(vspan);
-                                let ok_mask = ok.to_bitmask();
-                                if ok_mask != 0 {
-                                    let d_safe = ok.select(d, vzero).to_array();
-                                    // SAFETY: `d_safe` is clamped to `[0, hi - lo]` and `delta + (hi - lo) <= self.span`.
-                                    hits |= unsafe { lookup_chunk(words, delta, d_safe, ok_mask) }
-                                        << (i * $lanes);
-                                }
-                                hits |= vu.simd_eq(vnull).to_bitmask() << (i * $lanes);
-                            }
-                        } else {
-                            for (i, ch) in chunks.iter().enumerate() {
-                                let vu = <$vec>::from_array(*ch);
-                                let d = vu - vmin;
-                                let ok = d.simd_le(vspan);
-                                let ok_mask = ok.to_bitmask();
-                                if ok_mask != 0 {
-                                    let d_safe = ok.select(d, vzero).to_array();
-                                    // SAFETY: `d_safe` is clamped to `[0, hi - lo]` and `delta + (hi - lo) <= self.span`.
-                                    hits |= unsafe { lookup_chunk(words, delta, d_safe, ok_mask) }
-                                        << (i * $lanes);
-                                }
-                            }
-                        }
-                    } else {
-                        for (i, ch) in chunks.iter().enumerate() {
-                            let vu = <$vec>::from_array(*ch);
-                            let d = vu - vmin;
-                            let ok = d.simd_le(vspan);
-                            let ok_mask = ok.to_bitmask();
-                            if ok_mask != 0 {
-                                let d_safe = ok.select(d, vzero).to_array();
-                                // SAFETY: `d_safe` is clamped to `[0, hi - lo]` and `delta + (hi - lo) <= self.span`.
-                                hits |= unsafe { lookup_chunk(words, delta, d_safe, ok_mask) }
-                                    << (i * $lanes);
-                            }
-                        }
-                    }
-                } else {
-                    for (i, &vu) in u_slice.iter().enumerate() {
-                        if null_sentinel == Some(vu as $signed) {
-                            if pass_null {
-                                hits |= 1u64 << i;
-                            }
-                        } else {
-                            let d = vu.wrapping_sub(u_min);
-                            if d <= u_span {
-                                let off = delta + d as usize;
-                                // SAFETY: `off <= self.span`, so `(off >> 6) < self.active_words`.
-                                let w = unsafe { *words.add(off >> 6) };
-                                hits |= ((w >> (off & 63)) & 1) << i;
-                            }
-                        }
+                struct T<'a>(&'a ExactBitset, &'a [$signed], Option<$signed>, bool);
+                impl crate::kernel::simd::SimdTask for T<'_> {
+                    type Output = u64;
+                    fn run<S: Simd>(self, simd: S) -> u64 {
+                        self.0.$pub_simd(simd, None, self.1, self.2, self.3)
                     }
                 }
-                hits
+                dispatch(Tier::detect(), T(self, values, null_sentinel, pass_null))
             }
         }
     };
-}
-
-macro_rules! impl_probe_unsigned_word {
-    ($fn_simd:ident, $fn_mem:ident, $unsigned:ty, $vec:ty, $lanes:literal) => {
+    (unsigned, $pub_simd:ident, $pub_test:ident, $unsigned:ty, $vec:ty, $lanes:literal) => {
         impl ExactBitset {
             #[inline(always)]
-            fn $fn_simd<S: Simd>(
+            pub fn $pub_simd<S: Simd>(
                 &self,
                 simd: S,
                 reg: Option<&RegBitset>,
@@ -1180,202 +863,105 @@ macro_rules! impl_probe_unsigned_word {
                 if self.active_words == 0 {
                     return 0;
                 }
-                let len = values.len().min(64);
-                let slice = &values[..len];
-                let lo64 = self.min.max(1);
-                let hi64 = self
-                    .min
-                    .saturating_add(self.span)
-                    .min(<$unsigned>::MAX as u64);
+                let u_slice = &values[..values.len().min(64)];
+                let (lo64, hi64) = (
+                    self.min.max(1),
+                    self.min
+                        .saturating_add(self.span)
+                        .min(<$unsigned>::MAX as u64),
+                );
                 if lo64 > hi64 {
-                    if !pass_null {
-                        return 0;
-                    }
-                    let mut null_mask = 0u64;
-                    if len == 64 {
-                        let vzero = <$vec>::splat(0);
-                        for (i, ch) in slice.as_chunks::<$lanes>().0.iter().enumerate() {
-                            null_mask |=
-                                <$vec>::from_array(*ch).simd_eq(vzero).to_bitmask() << (i * $lanes);
-                        }
+                    return if pass_null {
+                        null_only_mask!(u_slice, 0 as $unsigned, $vec, $lanes)
                     } else {
-                        for (i, &v) in slice.iter().enumerate() {
-                            null_mask |= ((v == 0) as u64) << i;
-                        }
-                    }
-                    return null_mask;
+                        0
+                    };
                 }
-                if len == 64 {
-                    if let Some(reg) = reg {
-                        let u_min = lo64 as $unsigned;
-                        let u_span = (hi64 - lo64) as $unsigned;
-                        let delta = (lo64 - self.min) as usize;
-                        let vmin = <$vec>::splat(u_min);
-                        let vspan = <$vec>::splat(u_span);
-                        let vdelta = <$vec>::splat(delta as $unsigned);
-                        let vzero = <$vec>::splat(0);
-                        let (chunks, _) = slice.as_chunks::<$lanes>();
-                        let mut d_buf = [vzero; 64 / $lanes];
-                        let mut ok_mask = 0u64;
-                        let mut null_mask = 0u64;
-                        if pass_null {
-                            for (i, ch) in chunks.iter().enumerate() {
-                                let vu = <$vec>::from_array(*ch);
-                                let d = vu - vmin;
-                                let ok = d.simd_le(vspan);
-                                d_buf[i] = if delta == 0 { d } else { d + vdelta };
-                                ok_mask |= ok.to_bitmask() << (i * $lanes);
-                                null_mask |= vu.simd_eq(vzero).to_bitmask() << (i * $lanes);
-                            }
-                        } else {
-                            for (i, ch) in chunks.iter().enumerate() {
-                                let vu = <$vec>::from_array(*ch);
-                                let d = vu - vmin;
-                                let ok = d.simd_le(vspan);
-                                d_buf[i] = if delta == 0 { d } else { d + vdelta };
-                                ok_mask |= ok.to_bitmask() << (i * $lanes);
-                            }
-                        }
-                        return <$vec>::probe_reg(simd, reg, &d_buf, ok_mask) | null_mask;
-                    }
-                }
-                self.$fn_mem(values, pass_null)
+                probe_u_words_core!(
+                    self,
+                    simd,
+                    reg,
+                    u_slice,
+                    lo64 as $unsigned,
+                    (hi64 - lo64) as $unsigned,
+                    (lo64 - self.min) as usize,
+                    pass_null.then_some(0 as $unsigned),
+                    false,
+                    pass_null,
+                    $unsigned,
+                    $vec,
+                    $lanes,
+                    true
+                )
             }
 
-            #[inline(always)]
-            fn $fn_mem(&self, values: &[$unsigned], pass_null: bool) -> u64 {
-                if self.active_words == 0 {
-                    return 0;
-                }
-                let len = values.len().min(64);
-                let slice = &values[..len];
-                // Clamp `lo64 >= 1` so NULL `0` is strictly outside `[lo64, hi64]`.
-                let lo64 = self.min.max(1);
-                let hi64 = self
-                    .min
-                    .saturating_add(self.span)
-                    .min(<$unsigned>::MAX as u64);
-                if lo64 > hi64 {
-                    if !pass_null {
-                        return 0;
-                    }
-                    let mut null_mask = 0u64;
-                    if len == 64 {
-                        let vzero = <$vec>::splat(0);
-                        for (i, ch) in slice.as_chunks::<$lanes>().0.iter().enumerate() {
-                            null_mask |=
-                                <$vec>::from_array(*ch).simd_eq(vzero).to_bitmask() << (i * $lanes);
-                        }
-                    } else {
-                        for (i, &v) in slice.iter().enumerate() {
-                            null_mask |= ((v == 0) as u64) << i;
-                        }
-                    }
-                    return null_mask;
-                }
-                let u_min = lo64 as $unsigned;
-                let u_span = (hi64 - lo64) as $unsigned;
-                let delta = (lo64 - self.min) as usize;
-                let words = self.words.as_ptr();
-                let mut hits = 0u64;
-                if len == 64 {
-                    let vmin = <$vec>::splat(u_min);
-                    let vspan = <$vec>::splat(u_span);
-                    let vzero = <$vec>::splat(0);
-                    let (chunks, _) = slice.as_chunks::<$lanes>();
-                    if pass_null {
-                        for (i, ch) in chunks.iter().enumerate() {
-                            let vu = <$vec>::from_array(*ch);
-                            let d = vu - vmin;
-                            let ok = d.simd_le(vspan);
-                            let ok_mask = ok.to_bitmask();
-                            if ok_mask != 0 {
-                                let d_safe = ok.select(d, vzero).to_array();
-                                // SAFETY: `d_safe` is clamped to `[0, hi64 - lo64]` and `delta + (hi64 - lo64) <= self.span`.
-                                hits |= unsafe { lookup_chunk(words, delta, d_safe, ok_mask) }
-                                    << (i * $lanes);
-                            }
-                            hits |= vu.simd_eq(vzero).to_bitmask() << (i * $lanes);
-                        }
-                    } else {
-                        for (i, ch) in chunks.iter().enumerate() {
-                            let vu = <$vec>::from_array(*ch);
-                            let d = vu - vmin;
-                            let ok = d.simd_le(vspan);
-                            let ok_mask = ok.to_bitmask();
-                            if ok_mask != 0 {
-                                let d_safe = ok.select(d, vzero).to_array();
-                                // SAFETY: `d_safe` is clamped to `[0, hi64 - lo64]` and `delta + (hi64 - lo64) <= self.span`.
-                                hits |= unsafe { lookup_chunk(words, delta, d_safe, ok_mask) }
-                                    << (i * $lanes);
-                            }
-                        }
-                    }
-                } else {
-                    for (i, &v) in slice.iter().enumerate() {
-                        if v == 0 {
-                            if pass_null {
-                                hits |= 1u64 << i;
-                            }
-                        } else {
-                            let d = v.wrapping_sub(u_min);
-                            if d <= u_span {
-                                let off = delta + d as usize;
-                                // SAFETY: `off <= self.span`, so `(off >> 6) < self.active_words`.
-                                let w = unsafe { *words.add(off >> 6) };
-                                hits |= ((w >> (off & 63)) & 1) << i;
-                            }
-                        }
+            #[cfg(test)]
+            pub fn $pub_test(&self, values: &[$unsigned], pass_null: bool) -> u64 {
+                struct T<'a>(&'a ExactBitset, &'a [$unsigned], bool);
+                impl crate::kernel::simd::SimdTask for T<'_> {
+                    type Output = u64;
+                    fn run<S: Simd>(self, simd: S) -> u64 {
+                        self.0.$pub_simd(simd, None, self.1, self.2)
                     }
                 }
-                hits
+                dispatch(Tier::detect(), T(self, values, pass_null))
             }
         }
     };
 }
 
-impl_probe_signed_word!(
-    probe_signed_word_i64_simd,
-    probe_signed_word_i64_memory,
+impl_exact_probe!(
+    signed,
+    probe_i64_word_simd,
+    probe_i64_word,
     i64,
     u64,
     u64x8,
-    8
+    8,
+    true
 );
-impl_probe_signed_word!(
-    probe_signed_word_i32_simd,
-    probe_signed_word_i32_memory,
+impl_exact_probe!(
+    signed,
+    probe_i32_word_simd,
+    probe_i32_word,
     i32,
     u32,
     u32x16,
-    16
+    16,
+    true
 );
-impl_probe_signed_word!(
-    probe_signed_word_i16_simd,
-    probe_signed_word_i16_memory,
+impl_exact_probe!(
+    signed,
+    probe_i16_word_simd,
+    probe_i16_word,
     i16,
     u16,
     u16x32,
-    32
+    32,
+    true
 );
-impl_probe_signed_word!(
-    probe_signed_word_i8_simd,
-    probe_signed_word_i8_memory,
+impl_exact_probe!(
+    signed,
+    probe_i8_word_simd,
+    probe_i8_word,
     i8,
     u8,
     u8x64,
-    64
+    64,
+    false
 );
-impl_probe_unsigned_word!(
-    probe_unsigned_word_u32_simd,
-    probe_unsigned_word_u32_memory,
+impl_exact_probe!(
+    unsigned,
+    probe_u32_word_simd,
+    probe_u32_word,
     u32,
     u32x16,
     16
 );
-impl_probe_unsigned_word!(
-    probe_unsigned_word_u16_simd,
-    probe_unsigned_word_u16_memory,
+impl_exact_probe!(
+    unsigned,
+    probe_u16_word_simd,
+    probe_u16_word,
     u16,
     u16x32,
     32

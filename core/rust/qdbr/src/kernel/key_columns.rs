@@ -96,6 +96,7 @@ use std::slice;
 pub use symbols::{
     has_place_for_each, BuildSymbols, Name, SymbolIndex, SymbolKeys, Translation, Translator,
 };
+pub(crate) use texts::{hash_utf8, hash_utf8_chunk, word_of_utf8};
 
 /// A column of a key.
 #[derive(Copy, Clone, Debug)]

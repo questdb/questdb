@@ -63,7 +63,9 @@ use crate::kernel::lists::{pop, Excess, Renew};
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::rounds::{Next, Round, Rounds};
 use crate::kernel::row_store::{Block, FailedCells, RowBuffer, RowRun};
-use crate::kernel::runtime_filter::{FilterPartial, FilterState, JoinBuildPlan, RuntimeFilter};
+use crate::kernel::runtime_filter::{
+    can_use_join_stored_word, FilterPartial, FilterState, JoinBuildPlan, RuntimeFilter,
+};
 use crate::kernel::simd::{KeyRange, Tier};
 use crate::kernel::symbol_map::{SymbolMap, SymbolMapDesc};
 use std::cell::UnsafeCell;
@@ -1014,22 +1016,27 @@ impl Merge {
             let mut utf8_buf = AcVec::new_in(allocator);
             for &rf_idx in self.pending_filters.iter() {
                 let attached = &self.runtime_filters[rf_idx];
+                let stored_word =
+                    can_use_join_stored_word(spec, &attached.key_indices, attached.filter.spec());
                 fields.clear();
                 key_symbols.clear();
-                for &k_idx in attached.key_indices.iter() {
-                    fields.push(*spec.layout.field(k_idx)?)?;
-                    let addr = self.table.symbols.get(k_idx).copied().unwrap_or(0);
-                    // SAFETY: `table.symbols` was validated in `Merge::begin`.
-                    key_symbols.push(unsafe { Symbols::at(addr) }?)?;
+                if stored_word.is_none() || attached.filter.spec().is_single_key() {
+                    for &k_idx in attached.key_indices.iter() {
+                        fields.push(*spec.layout.field(k_idx)?)?;
+                        let addr = self.table.symbols.get(k_idx).copied().unwrap_or(0);
+                        // SAFETY: `table.symbols` was validated in `Merge::begin`.
+                        key_symbols.push(unsafe { Symbols::at(addr) }?)?;
+                    }
                 }
                 for &run in runs.iter() {
                     // SAFETY: `run` holds live build rows of `spec.layout`.
                     unsafe {
-                        attached.filter.ingest_join_run_with_buf(
+                        attached.filter.ingest_join_run_with_stored_word(
                             run,
                             stride,
                             &fields,
                             &key_symbols,
+                            stored_word,
                             &mut utf8_buf,
                         )?;
                     }
@@ -1552,7 +1559,12 @@ impl Merge {
         if populated_filters {
             if filters_bypassed {
                 for &rf_idx in pending_filters.iter() {
-                    runtime_filters[rf_idx].filter.set_bypassed();
+                    // SAFETY: all `PopulateFilters` tasks have drained and probes have not started.
+                    unsafe {
+                        runtime_filters[rf_idx]
+                            .filter
+                            .bypass_and_free_before_publish()
+                    };
                 }
             } else {
                 for &rf_idx in pending_filters.iter() {
@@ -1593,20 +1605,28 @@ impl Merge {
                             let mut key_symbols = AcVec::new_in(allocator.clone());
                             for &rf_idx in self.pending_filters.iter() {
                                 let attached = &self.runtime_filters[rf_idx];
+                                let stored_word = can_use_join_stored_word(
+                                    spec,
+                                    &attached.key_indices,
+                                    attached.filter.spec(),
+                                );
                                 let mut partial =
                                     FilterPartial::new(attached.filter.spec(), &allocator);
                                 fields.clear();
                                 key_symbols.clear();
-                                for &k_idx in attached.key_indices.iter() {
-                                    fields.push(*spec.layout.field(k_idx)?)?;
-                                    let addr = table.symbols.get(k_idx).copied().unwrap_or(0);
-                                    key_symbols.push(Symbols::at(addr)?)?;
+                                if stored_word.is_none() || attached.filter.spec().is_single_key() {
+                                    for &k_idx in attached.key_indices.iter() {
+                                        fields.push(*spec.layout.field(k_idx)?)?;
+                                        let addr = table.symbols.get(k_idx).copied().unwrap_or(0);
+                                        key_symbols.push(Symbols::at(addr)?)?;
+                                    }
                                 }
-                                attached.filter.ingest_join_run_atomic_with_buf(
+                                attached.filter.ingest_join_run_atomic_with_stored_word(
                                     run,
                                     stride,
                                     &fields,
                                     &key_symbols,
+                                    stored_word,
                                     &mut partial,
                                     &mut scratch.utf8_buf,
                                 )?;
@@ -1618,9 +1638,6 @@ impl Merge {
                             Ok(partials) => Done::PopulatedFilters(partials),
                             Err(e) if e.is_out_of_memory() => {
                                 let _ = take_last_alloc_error();
-                                for &rf_idx in self.pending_filters.iter() {
-                                    self.runtime_filters[rf_idx].filter.set_bypassed();
-                                }
                                 Done::FiltersBypassed
                             }
                             Err(e) => return Err(e),

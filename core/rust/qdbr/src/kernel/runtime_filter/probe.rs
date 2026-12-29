@@ -3,7 +3,7 @@
  *    / _ \ _   _  ___  ___| |_|  _ \| __ )
  *   | | | | | | |/ _ \/ __| __| | | |  _ \
  *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
- *    \__\_\__,_|\___||___/\__|____/|____/
+ *    \__\_\\__,_|\___||___/\__|____/|____/
  *
  *  Copyright (c) 2014-2019 Appsicle
  *  Copyright (c) 2019-2026 QuestDB
@@ -30,56 +30,54 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::input::{layout, ColumnDesc, DictInput, Mapping};
 use crate::kernel::expr::symbols::Symbols;
-use crate::kernel::expr::types::{nulls, tag, SqlType};
-use crate::kernel::expr::vector::Sel;
+use crate::kernel::expr::types::{null_bytes, nulls, tag, SqlType};
+use crate::kernel::expr::vector::{Sel, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, View};
 use crate::kernel::hash::{
-    finish_columns, finish_hashes, fold_word, fold_words, hash_var, hash_word, COLUMNS_SEED,
+    finish_columns, finish_hashes, fold_word, fold_words, hash_lanes, hash_var, hash_word,
+    COLUMNS_SEED,
 };
-use crate::kernel::key_columns::hash_array;
-use crate::kernel::lists::{Excess, Renew};
+use crate::kernel::key_columns::{
+    hash_array, hash_utf8, hash_utf8_chunk, KeyForm, KeyPart, KeyReader, KeyShape, Keys, SymbolKeys,
+};
+use crate::kernel::lists::{renew_all, Excess, Renew};
 use crate::kernel::row_store::{compose, ColumnReader};
-use crate::kernel::runtime_filter::bloom::WordBloom;
+use crate::kernel::runtime_filter::bloom::{lookup_chunk, WordBloom};
 use crate::kernel::runtime_filter::minmax::{
-    cmp_decimal256, decimal128_to_i128, is_decimal256_null, is_long256_null, is_nullable_type,
-    is_uuid_null, micro_to_exact_nano, nano_to_exact_micro, utf16_bytes_to_canonical_utf8, MinMax,
-    INV_125, MAX_MICRO_FOR_NANO, MIN_MICRO_FOR_NANO,
+    cmp_decimal256, decimal128_to_i128, i128_to_decimal128, is_decimal256_null, is_long256_null,
+    is_nullable_type, is_uuid_null, micro_to_exact_nano, nano_to_exact_micro,
+    utf16_bytes_to_canonical_utf8, MinMax, INV_125, MAX_MICRO_FOR_NANO, MIN_MICRO_FOR_NANO,
 };
 use crate::kernel::runtime_filter::symbol::{match_utf8_bytes, ProbeSymbolCache};
 use crate::kernel::runtime_filter::{
-    hash_pair_words, hash_quad_words, FilterData, FilterState, RuntimeFilter, RuntimeFilterKeySpec,
-    COMPOSITE_NULL_WORD,
+    fold_row_field, hash_pair_words, hash_quad_words, FilterData, FilterState, RuntimeFilter,
+    RuntimeFilterKeySpec,
 };
 use crate::kernel::simd::{
     dispatch, first_rows, RowList, Simd, SimdTask, Tier, Words, CHUNK, WORD,
 };
+use crate::kernel::BATCH_ROWS;
 use std::cmp::Ordering;
 use std::mem::{align_of, size_of};
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::{
-    f32x16, f32x8, f64x8, i16x8, i32x16, i32x8, i64x8, i8x8, mask32x16, mask64x8, u16x32, u16x8,
-    u32x16, u32x8, u64x8, u8x64, u8x8, Select,
+    f32x16, f64x8, i32x16, i64x8, mask32x16, mask64x8, u16x32, u32x16, u64x8, u8x64, Select,
 };
 use std::slice;
 
-/// Maximum dictionary entries cached per `(filter, dict_id)` in [`ProbeScratch`].
 const MAX_DICT_CACHE_ENTRIES: u32 = 65_536;
-/// Number of small LRU/ring slots for `layout::DICT` passing-code bitsets on [`ProbeScratch`].
 const DICT_CACHE_SLOTS: usize = 4;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct DictCacheKey {
-    filter_ptr: usize,
     filter_gen: u64,
     dict_id: u64,
     dict_len: u32,
     probe_ty: SqlType,
 }
-
 impl DictCacheKey {
     const EMPTY: Self = Self {
-        filter_ptr: 0,
         filter_gen: 0,
         dict_id: 0,
         dict_len: 0,
@@ -93,23 +91,25 @@ struct DictCacheEntry {
     all_hit: bool,
     words: AcVec<u64>,
 }
-
 impl DictCacheEntry {
-    fn new(allocator: &QdbAllocator) -> Self {
+    fn new(a: &QdbAllocator) -> Self {
         Self {
             key: DictCacheKey::EMPTY,
             all_miss: false,
             all_hit: false,
-            words: AcVec::new_in(allocator.clone()),
+            words: AcVec::new_in(a.clone()),
         }
     }
-
     fn renew(&mut self, excess: &mut Excess) {
-        self.key = DictCacheKey::EMPTY;
-        self.all_miss = false;
-        self.all_hit = false;
+        (self.key, self.all_miss, self.all_hit) = (DictCacheKey::EMPTY, false, false);
         self.words.renew(excess);
     }
+}
+
+struct CachedKeyReader {
+    filter_gen: u64,
+    shape: KeyShape,
+    reader: Box<KeyReader, QdbAllocator>,
 }
 
 /// Reusable per-driver scratch space for [`RuntimeFilter::probe_batch`].
@@ -118,11 +118,12 @@ pub struct ProbeScratch {
     readers: AcVec<ColumnReader>,
     composed: AcVec<u32>,
     utf8_buf: AcVec<u8>,
-    /// Composite-key reusable per-batch buffers (zero per-batch heap allocations).
     comp_acc: AcVec<u64>,
     comp_cand: AcVec<u64>,
     comp_err: AcVec<u64>,
-    /// Per-`(filter, generation, dict_id)` cached passing-code bitsets for `layout::DICT`.
+    comp_descs: AcVec<ColumnDesc>,
+    comp_indices: AcVec<u32>,
+    comp_key_reader: Option<CachedKeyReader>,
     dict_cache: [DictCacheEntry; DICT_CACHE_SLOTS],
     dict_cache_next: usize,
     words: Words,
@@ -131,32 +132,44 @@ pub struct ProbeScratch {
 
 impl Renew for ProbeScratch {
     fn renew(&mut self, excess: &mut Excess) {
-        for r in self.readers.iter_mut() {
-            r.renew(excess);
+        self.readers.iter_mut().for_each(|r| r.renew(excess));
+        renew_all(
+            &mut [
+                &mut self.composed,
+                &mut self.utf8_buf,
+                &mut self.comp_acc,
+                &mut self.comp_cand,
+                &mut self.comp_err,
+                &mut self.comp_descs,
+                &mut self.comp_indices,
+            ],
+            excess,
+        );
+        if let Some(c) = &mut self.comp_key_reader {
+            c.reader.renew(excess);
+            if excess.takes(c.reader.base_bytes() + std::mem::size_of_val(c.shape.columns())) {
+                self.comp_key_reader = None;
+            }
         }
-        self.composed.renew(excess);
-        self.utf8_buf.renew(excess);
-        self.comp_acc.renew(excess);
-        self.comp_cand.renew(excess);
-        self.comp_err.renew(excess);
-        for slot in &mut self.dict_cache {
-            slot.renew(excess);
-        }
+        self.dict_cache.iter_mut().for_each(|s| s.renew(excess));
         self.dict_cache_next = 0;
     }
 }
 
 impl ProbeScratch {
-    pub fn new(allocator: &QdbAllocator) -> Self {
+    pub fn new(a: &QdbAllocator) -> Self {
         Self {
-            allocator: allocator.clone(),
-            readers: AcVec::new_in(allocator.clone()),
-            composed: AcVec::new_in(allocator.clone()),
-            utf8_buf: AcVec::new_in(allocator.clone()),
-            comp_acc: AcVec::new_in(allocator.clone()),
-            comp_cand: AcVec::new_in(allocator.clone()),
-            comp_err: AcVec::new_in(allocator.clone()),
-            dict_cache: std::array::from_fn(|_| DictCacheEntry::new(allocator)),
+            allocator: a.clone(),
+            readers: AcVec::new_in(a.clone()),
+            composed: AcVec::new_in(a.clone()),
+            utf8_buf: AcVec::new_in(a.clone()),
+            comp_acc: AcVec::new_in(a.clone()),
+            comp_cand: AcVec::new_in(a.clone()),
+            comp_err: AcVec::new_in(a.clone()),
+            comp_descs: AcVec::new_in(a.clone()),
+            comp_indices: AcVec::new_in(a.clone()),
+            comp_key_reader: None,
+            dict_cache: std::array::from_fn(|_| DictCacheEntry::new(a)),
             dict_cache_next: 0,
             words: Words::new(),
             hashes: [0u64; CHUNK],
@@ -167,30 +180,203 @@ impl ProbeScratch {
         while self.readers.len() <= index {
             self.readers.push(ColumnReader::new(ty, &self.allocator)?)?;
         }
-        let reader = &mut self.readers[index];
-        reader.set_type(ty)?;
-        Ok(reader)
+        let r = &mut self.readers[index];
+        r.set_type(ty)?;
+        Ok(r)
+    }
+
+    fn ensure_key_reader(&mut self, filter: &RuntimeFilter) -> KernelResult<()> {
+        let gen_id = filter.generation();
+        if self
+            .comp_key_reader
+            .as_ref()
+            .is_some_and(|c| c.filter_gen == gen_id)
+        {
+            return Ok(());
+        }
+        self.comp_key_reader = None;
+        let mut parts = AcVec::with_capacity_in(filter.spec.key_count(), self.allocator.clone())?;
+        for k in filter.spec.keys() {
+            parts.push(KeyPart { ty: k.ty, is_null_equal: k.is_null_equal })?;
+        }
+        let shape = KeyShape::of(parts)?;
+        let reader = Box::try_new_in(
+            KeyReader::new(&shape, &self.allocator)?,
+            self.allocator.clone(),
+        )?;
+        self.comp_key_reader = Some(CachedKeyReader { filter_gen: gen_id, shape, reader });
+        Ok(())
     }
 }
 
-/// Validates basic descriptor invariants before accessing raw memory.
+trait MaskSink {
+    fn has_errors(&self) -> bool;
+    fn emit<S: Simd>(&mut self, simd: S, mask: u64, base: usize, len: usize);
+}
+
+struct RowSink<'a, 'o> {
+    errors: &'a [CellError],
+    err_cur: usize,
+    input_selection: Option<&'a [u32]>,
+    out: &'a mut RowList<'o>,
+}
+impl MaskSink for RowSink<'_, '_> {
+    #[inline(always)]
+    fn has_errors(&self) -> bool {
+        !self.errors.is_empty()
+    }
+    #[inline(always)]
+    fn emit<S: Simd>(&mut self, simd: S, mask: u64, base: usize, len: usize) {
+        let (end, mut err) = (base + len, 0u64);
+        while self.err_cur < self.errors.len() {
+            let r = self.errors[self.err_cur].row as usize;
+            if r < base {
+                self.err_cur += 1;
+                continue;
+            }
+            if r >= end {
+                break;
+            }
+            err |= 1u64 << (r - base);
+            self.err_cur += 1;
+        }
+        emit_word(simd, self.out, mask | err, base, len, self.input_selection);
+    }
+}
+
+struct BitSink<'a> {
+    out_bits: &'a mut [u64],
+    passed: usize,
+}
+impl MaskSink for BitSink<'_> {
+    #[inline(always)]
+    fn has_errors(&self) -> bool {
+        false
+    }
+    #[inline(always)]
+    fn emit<S: Simd>(&mut self, _simd: S, mask: u64, base: usize, len: usize) {
+        let valid = mask & first_rows(len);
+        self.out_bits[base >> 6] = valid;
+        self.passed += valid.count_ones() as usize;
+    }
+}
+
+struct ProbeCtx<'a, M: MaskSink> {
+    data: &'a FilterData,
+    pass_null: bool,
+    sink: &'a mut M,
+    words: &'a mut Words,
+    hashes: &'a mut [u64; CHUNK],
+}
+
+impl<M: MaskSink> ProbeCtx<'_, M> {
+    #[inline(always)]
+    fn eval_bloom_raw<S: Simd, T: BloomKey>(
+        &mut self,
+        simd: S,
+        chunk: &[T],
+        in_range: &[u64; 4],
+        null_mask: &[u64; 4],
+        base: usize,
+    ) {
+        let (bloom, chunk_len) = (&self.data.bloom, chunk.len());
+        let n_words = chunk_len.div_ceil(WORD);
+        let total_cand: u32 = in_range[..n_words].iter().map(|ir| ir.count_ones()).sum();
+        if total_cand == 0 {
+            for (w, &nm) in null_mask[..n_words].iter().enumerate() {
+                self.sink
+                    .emit(simd, nm, base + w * WORD, WORD.min(chunk_len - w * WORD));
+            }
+            return;
+        }
+        let sparse_limit = if bloom.needs_prefetch() {
+            8 * n_words
+        } else {
+            4 * n_words
+        };
+        if (total_cand as usize) <= sparse_limit {
+            let (mut packed_pos, mut k) = ([0u16; 32], 0usize);
+            for (w, &ir) in in_range[..n_words].iter().enumerate() {
+                let (mut rem, w_off) = (ir, w * WORD);
+                while rem != 0 {
+                    let idx = w_off + rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    // SAFETY: `idx < chunk_len` and `k < total_cand <= 32`.
+                    unsafe {
+                        *self.words.0.get_unchecked_mut(k) = chunk.get_unchecked(idx).to_u64();
+                        *packed_pos.get_unchecked_mut(k) = idx as u16;
+                    }
+                    k += 1;
+                }
+            }
+            self.words.pad(k);
+            simd.hash_words(self.words, self.hashes, k);
+            emit_bloom_masks(
+                simd,
+                bloom,
+                self.hashes,
+                in_range,
+                null_mask,
+                n_words,
+                chunk_len,
+                base,
+                self.sink,
+                Some((&packed_pos, k)),
+            );
+            return;
+        }
+        if let Some(u64_slice) = T::as_u64_slice(chunk) {
+            hash_u64_slice_direct(u64_slice, self.hashes);
+        } else {
+            for (dst, &v) in self.words.0[..chunk_len].iter_mut().zip(chunk) {
+                *dst = v.to_u64();
+            }
+            self.words.pad(chunk_len);
+            simd.hash_words(self.words, self.hashes, chunk_len);
+        }
+        emit_bloom_masks(
+            simd,
+            bloom,
+            self.hashes,
+            in_range,
+            null_mask,
+            n_words,
+            chunk_len,
+            base,
+            self.sink,
+            None,
+        );
+    }
+
+    #[inline(always)]
+    fn eval_bloom_prehashed<S: Simd>(
+        &mut self,
+        simd: S,
+        in_range: &[u64; 4],
+        null_mask: &[u64; 4],
+        chunk_len: usize,
+        base: usize,
+    ) {
+        eval_prehashed_bloom(
+            simd,
+            &self.data.bloom,
+            self.hashes,
+            in_range,
+            null_mask,
+            chunk_len,
+            base,
+            self.sink,
+        );
+    }
+}
+
 fn validate_column_desc(desc: &ColumnDesc, column: u32, rows: usize) -> KernelResult<()> {
-    if desc.data_size > isize::MAX as u64 {
+    if desc.data_size > isize::MAX as u64
+        || desc.aux_size > isize::MAX as u64
+        || desc.error_count > isize::MAX as u64
+    {
         return Err(KernelError::invalid(format!(
-            "column {column} data size {} exceeds isize::MAX",
-            desc.data_size
-        )));
-    }
-    if desc.aux_size > isize::MAX as u64 {
-        return Err(KernelError::invalid(format!(
-            "column {column} aux size {} exceeds isize::MAX",
-            desc.aux_size
-        )));
-    }
-    if desc.error_count > isize::MAX as u64 {
-        return Err(KernelError::invalid(format!(
-            "column {column} error count {} exceeds isize::MAX",
-            desc.error_count
+            "column {column} size exceeds isize::MAX"
         )));
     }
     if desc.index != 0 && rows > 0 && !(desc.index as usize).is_multiple_of(align_of::<i32>()) {
@@ -201,32 +387,26 @@ fn validate_column_desc(desc: &ColumnDesc, column: u32, rows: usize) -> KernelRe
     Ok(())
 }
 
-/// Returns whether a probe column of `probe_ty` can legally probe a filter key of `filter_ty`.
 pub(crate) fn are_key_types_compatible(filter_ty: SqlType, probe_ty: SqlType) -> bool {
-    if filter_ty == probe_ty {
-        return true;
-    }
-    // Cross-precision TIMESTAMP (`TIMESTAMP_MICRO <-> TIMESTAMP_NANO`).
-    if filter_ty.tag() == tag::TIMESTAMP && probe_ty.tag() == tag::TIMESTAMP {
-        return true;
-    }
-    // Text types share canonical UTF-8 semantics (`VARCHAR`, `VARCHAR_SLICE`, `STRING`, `SYMBOL`).
-    if filter_ty.is_text() && probe_ty.is_text() {
-        return true;
-    }
-    // Lossless signed integer widening / narrowing among `{BYTE, SHORT, INT, LONG}`.
-    let is_plain_signed_int =
-        |t: SqlType| matches!(t.tag(), tag::BYTE | tag::SHORT | tag::INT | tag::LONG);
-    is_plain_signed_int(filter_ty) && is_plain_signed_int(probe_ty)
+    filter_ty == probe_ty
+        || (filter_ty.tag() == tag::TIMESTAMP && probe_ty.tag() == tag::TIMESTAMP)
+        || (filter_ty.is_text() && probe_ty.is_text())
+        || (matches!(
+            filter_ty.tag(),
+            tag::BYTE | tag::SHORT | tag::INT | tag::LONG
+        ) && matches!(
+            probe_ty.tag(),
+            tag::BYTE | tag::SHORT | tag::INT | tag::LONG
+        ))
 }
 
-/// Returns a zero-copy borrowed slice over `desc` when it is a contiguous, aligned, error-free
-/// `layout::FIXED` run of `rows` elements of type `T`.
-///
-/// # Safety
-/// `desc.data` points to `desc.data_size` readable bytes for `'a`.
 #[inline]
-unsafe fn try_contiguous_slice<'a, T>(desc: &ColumnDesc, rows: usize) -> Option<&'a [T]> {
+fn try_contiguous_ptr(
+    desc: &ColumnDesc,
+    width: usize,
+    align: usize,
+    rows: usize,
+) -> Option<*const u8> {
     if desc.layout != layout::FIXED
         || desc.index != 0
         || desc.identity_step != 1
@@ -236,106 +416,61 @@ unsafe fn try_contiguous_slice<'a, T>(desc: &ColumnDesc, rows: usize) -> Option<
     {
         return None;
     }
-    let width = size_of::<T>() as u64;
-    let start_bytes = (desc.identity_start as u64).checked_mul(width)?;
-    let len_bytes = (rows as u64).checked_mul(width)?;
-    let end_bytes = start_bytes.checked_add(len_bytes)?;
-    if end_bytes > desc.data_size {
-        return None;
-    }
-    let ptr_addr = desc.data.checked_add(start_bytes)?;
-    if !(ptr_addr as usize).is_multiple_of(align_of::<T>()) {
-        return None;
-    }
-    // SAFETY: forwarded to caller; bounds, non-null, and alignment verified above.
-    Some(unsafe { slice::from_raw_parts(ptr_addr as *const T, rows) })
+    let start = (desc.identity_start as u64).checked_mul(width as u64)?;
+    let end = start.checked_add((rows as u64).checked_mul(width as u64)?)?;
+    let addr = desc.data.checked_add(start)?;
+    (end <= desc.data_size && (addr as usize).is_multiple_of(align)).then_some(addr as *const u8)
 }
 
-/// Composes `desc` with `input_selection` (every index already verified `< rows`), returning a
-/// descriptor of length `input_selection.len()` whose `index` points into `composed_buf` if needed.
-///
-/// # Safety
-/// `desc.index` (if non-zero) points to at least `rows` readable `u32` values.
 unsafe fn compose_desc_for_selection(
     desc: &ColumnDesc,
     selection: &[u32],
-    composed_buf: &mut AcVec<u32>,
+    buf: &mut AcVec<u32>,
 ) -> KernelResult<ColumnDesc> {
     if desc.layout == layout::ABSENT || (desc.index == 0 && desc.identity_step == 0) {
         return Ok(*desc);
     }
-    composed_buf.clear();
-    composed_buf.resize(selection.len(), 0)?;
-    let mapping = (desc.index, desc.identity_start, desc.identity_step);
-    // SAFETY: forwarded to caller; every `selection[i] < rows`.
-    unsafe { compose(mapping, selection, composed_buf) };
+    buf.clear();
+    buf.resize(selection.len(), 0)?;
+    // SAFETY: caller verified every `selection[i] < rows`.
+    unsafe {
+        compose(
+            (desc.index, desc.identity_start, desc.identity_step),
+            selection,
+            buf,
+        )
+    };
     Ok(ColumnDesc {
-        index: composed_buf.as_ptr() as u64,
+        index: buf.as_ptr() as u64,
         identity_start: 0,
         identity_step: 0,
         ..*desc
     })
 }
 
-/// Builds a 64-bit bitmask of rows in `[base, base + len)` that carry a [`CellError`], advancing
-/// `err_cursor` monotonically through the sorted `errors` slice.
-#[inline(always)]
-fn error_mask_for_word(
-    errors: &[CellError],
-    err_cursor: &mut usize,
-    base: usize,
-    len: usize,
-) -> u64 {
-    if *err_cursor >= errors.len() {
-        return 0;
-    }
-    let end = base + len;
-    let mut mask = 0u64;
-    while *err_cursor < errors.len() {
-        let r = errors[*err_cursor].row as usize;
-        if r < base {
-            *err_cursor += 1;
-            continue;
-        }
-        if r >= end {
-            break;
-        }
-        mask |= 1u64 << (r - base);
-        *err_cursor += 1;
-    }
-    mask
-}
-
-/// Emits passing rows of a 64-row word starting at `base` into `out_list`, mapping through
-/// `input_selection` if present.
 #[inline(always)]
 fn emit_word<S: Simd>(
     simd: S,
-    out_list: &mut RowList,
+    out: &mut RowList,
     mask: u64,
     base: usize,
     len: usize,
-    input_selection: Option<&[u32]>,
+    sel: Option<&[u32]>,
 ) {
-    let valid_mask = mask & first_rows(len);
-    match input_selection {
-        None => out_list.put(simd, valid_mask, base),
-        Some(sel) => out_list.put_kept(simd, valid_mask, &sel[base..base + len]),
+    let valid = mask & first_rows(len);
+    match sel {
+        None => out.put(simd, valid, base),
+        Some(s) => out.put_kept(simd, valid, &s[base..base + len]),
     }
 }
 
-/// Emits all `count` rows (either `input_selection` or `0..count`) into `out_selection`.
 #[inline]
-fn emit_all(
-    count: usize,
-    input_selection: Option<&[u32]>,
-    out_selection: &mut [u32],
-) -> KernelResult<usize> {
-    let dst = out_selection
+fn emit_all(count: usize, sel: Option<&[u32]>, out: &mut [u32]) -> KernelResult<usize> {
+    let dst = out
         .get_mut(..count)
         .ok_or_else(|| KernelError::invalid("output selection buffer too small"))?;
-    match input_selection {
-        Some(sel) => dst.copy_from_slice(&sel[..count]),
+    match sel {
+        Some(s) => dst.copy_from_slice(&s[..count]),
         None => {
             for (i, slot) in dst.iter_mut().enumerate() {
                 *slot = i as u32;
@@ -346,8 +481,6 @@ fn emit_all(
 }
 
 impl RuntimeFilter {
-    /// Validates `columns` and `key_columns` against this filter's spec (used by both
-    /// [`Self::probe_batch`] and `Pipeline::dynamic_filter` before inspecting `state`).
     pub(crate) fn validate_probe_inputs(
         &self,
         columns: &[ColumnDesc],
@@ -361,7 +494,7 @@ impl RuntimeFilter {
                 key_columns.len()
             )));
         }
-        for (&col_idx, key_spec) in key_columns.iter().zip(self.spec.keys()) {
+        for (&col_idx, ks) in key_columns.iter().zip(self.spec.keys()) {
             let desc = columns.get(col_idx as usize).ok_or_else(|| {
                 KernelError::invalid(format!(
                     "runtime filter key column {col_idx} out of bounds ({} columns)",
@@ -370,11 +503,11 @@ impl RuntimeFilter {
             })?;
             validate_column_desc(desc, col_idx, rows)?;
             if desc.layout != layout::ABSENT || desc.ty != 0 {
-                let probe_ty = SqlType::of(desc.ty);
-                if !are_key_types_compatible(key_spec.ty, probe_ty) {
+                let pty = SqlType::of(desc.ty);
+                if !are_key_types_compatible(ks.ty, pty) {
                     return Err(KernelError::invalid(format!(
-                        "incompatible probe key type {probe_ty} for filter key type {}",
-                        key_spec.ty
+                        "incompatible probe key type {pty} for filter key type {}",
+                        ks.ty
                     )));
                 }
             }
@@ -382,18 +515,8 @@ impl RuntimeFilter {
         Ok(())
     }
 
-    /// Probes a batch of `rows` rows described by `columns` using the key columns in `key_columns`,
-    /// writing passing original row indices into `out_selection` and returning how many passed.
-    ///
-    /// - When `input_selection` is `Some(sel)`, only rows in `sel` (each validated `< rows`) are
-    ///   probed, and passing row indices from `sel` are written to `out_selection` in ascending
-    ///   order.
-    /// - Rows with a pending [`CellError`] in any key column are always preserved so downstream
-    ///   operators report errors in exact row order.
-    ///
     /// # Safety
-    /// Every referenced [`ColumnDesc`] describes readable memory valid for the duration of the
-    /// call, and any `SYMBOL` column's `symbols` descriptor is live and valid.
+    /// Every referenced [`ColumnDesc`] and `SYMBOL` dictionary is readable for this call.
     pub unsafe fn probe_batch(
         &self,
         columns: &[ColumnDesc],
@@ -421,20 +544,16 @@ impl RuntimeFilter {
                 out_selection.len()
             )));
         }
-
-        let state = self.state();
-        match state {
+        match self.state() {
             FilterState::Unbuilt => {
-                return Err(KernelError::invalid("probing an unbuilt runtime filter"));
+                return Err(KernelError::invalid("probing an unbuilt runtime filter"))
             }
             FilterState::Empty => {
-                if active_count == 0 {
-                    return Ok(0);
-                }
-                let has_any_error = key_columns
-                    .iter()
-                    .any(|&c| columns[c as usize].error_count > 0);
-                if !has_any_error {
+                if active_count == 0
+                    || !key_columns
+                        .iter()
+                        .any(|&c| columns[c as usize].error_count > 0)
+                {
                     return Ok(0);
                 }
                 // SAFETY: forwarded to caller.
@@ -449,31 +568,22 @@ impl RuntimeFilter {
                     )
                 };
             }
-            FilterState::Bypassed => {
-                return emit_all(active_count, input_selection, out_selection);
-            }
+            FilterState::Bypassed => return emit_all(active_count, input_selection, out_selection),
             FilterState::Ready | FilterState::MinMaxOnly => {}
         }
-
         if active_count == 0 {
             return Ok(0);
         }
-
-        // SAFETY: `state` Acquire load observed `Ready` or `MinMaxOnly` publication.
+        // SAFETY: `state` Acquire load observed publication.
         let data = unsafe { self.published_data() };
         if self.spec.is_single_key() {
-            let col_idx = key_columns[0];
-            let desc = &columns[col_idx as usize];
-            let key_spec = self.spec.keys()[0];
-            // SAFETY: caller of `probe_batch` guaranteed valid descriptors.
+            let c = key_columns[0];
+            // SAFETY: forwarded to caller.
             unsafe {
-                probe_single_key(
-                    self.tier,
-                    self,
+                self.probe_single(
                     data,
-                    key_spec,
-                    desc,
-                    col_idx,
+                    &columns[c as usize],
+                    c,
                     active_count,
                     input_selection,
                     out_selection,
@@ -481,10 +591,10 @@ impl RuntimeFilter {
                 )
             }
         } else {
-            dispatch(
-                self.tier,
-                ProbeCompositeTask {
-                    filter: self,
+            // SAFETY: forwarded to caller.
+            unsafe {
+                probe_composite_key(
+                    self,
                     data,
                     columns,
                     key_columns,
@@ -492,15 +602,11 @@ impl RuntimeFilter {
                     input_selection,
                     out_selection,
                     scratch,
-                },
-            )
+                )
+            }
         }
     }
 
-    /// Collects only rows that carry a key-column cell error when the filter is `Empty`.
-    ///
-    /// # Safety
-    /// Same as [`Self::probe_batch`].
     unsafe fn collect_errored_rows_only(
         &self,
         columns: &[ColumnDesc],
@@ -517,37 +623,33 @@ impl RuntimeFilter {
             if desc.error_count == 0 {
                 continue;
             }
-            let effective = match input_selection {
-                Some(sel) => {
-                    unsafe { compose_desc_for_selection(desc, sel, &mut scratch.composed) }?
-                }
+            let eff = match input_selection {
+                Some(s) => unsafe { compose_desc_for_selection(desc, s, &mut scratch.composed) }?,
                 None => *desc,
             };
-            let probe_ty = if effective.layout == layout::ABSENT && effective.ty == 0 {
+            let pty = if eff.layout == layout::ABSENT && eff.ty == 0 {
                 self.spec.keys()[k].ty
             } else {
-                SqlType::of(effective.ty)
+                SqlType::of(eff.ty)
             };
-            let reader = scratch.reader_for(k, probe_ty)?;
-            // SAFETY: forwarded to caller.
-            unsafe { reader.load(&effective, col_idx, active_count, self.tier) }?;
-            for err in reader.errors() {
-                let r = err.row as usize;
-                if r < active_count {
-                    errored[r >> 6] |= 1u64 << (r & 63);
+            let r = scratch.reader_for(k, pty)?;
+            unsafe { r.load(&eff, col_idx, active_count, self.tier) }?;
+            for e in r.errors() {
+                let row = e.row as usize;
+                if row < active_count {
+                    errored[row >> 6] |= 1u64 << (row & 63);
                 }
             }
         }
-        let mut count = 0usize;
+        let mut count = 0;
         for (w_idx, &word) in errored.iter().enumerate() {
             let mut bits = word;
             while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
+                let idx = w_idx * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                let idx = w_idx * 64 + bit;
                 if idx < active_count {
                     out_selection[count] = match input_selection {
-                        Some(sel) => sel[idx],
+                        Some(s) => s[idx],
                         None => idx as u32,
                     };
                     count += 1;
@@ -557,14 +659,86 @@ impl RuntimeFilter {
         Ok(count)
     }
 
-    // -------------------------------------------------------------------------
-    // Direct dictionary-slice probe helpers (unit-test surface)
-    // -------------------------------------------------------------------------
+    #[cfg(test)]
+    fn begin_dict_probe(
+        &self,
+        probe_ty: SqlType,
+        count: usize,
+        out_bits: &mut [u64],
+    ) -> KernelResult<Result<&FilterData, usize>> {
+        if !self.spec.is_single_key() {
+            return Err(KernelError::invalid(
+                "dictionary slice probe requires a single-key runtime filter",
+            ));
+        }
+        if !are_key_types_compatible(self.spec.primary_type(), probe_ty) {
+            return Err(KernelError::invalid(format!(
+                "incompatible dictionary probe type {probe_ty} for filter key type {}",
+                self.spec.primary_type()
+            )));
+        }
+        let words_needed = count.div_ceil(64);
+        if out_bits.len() < words_needed {
+            return Err(KernelError::invalid(format!(
+                "output bitmask ({} words) smaller than required ({words_needed})",
+                out_bits.len()
+            )));
+        }
+        match self.state() {
+            FilterState::Unbuilt => Err(KernelError::invalid("probing an unbuilt runtime filter")),
+            FilterState::Empty => {
+                out_bits[..words_needed].fill(0);
+                Ok(Err(0))
+            }
+            FilterState::Bypassed => {
+                out_bits[..count / 64].fill(u64::MAX);
+                if !count.is_multiple_of(64) {
+                    out_bits[count / 64] = first_rows(count % 64);
+                }
+                Ok(Err(count))
+            }
+            // SAFETY: `state` Acquire load observed publication.
+            FilterState::Ready | FilterState::MinMaxOnly => {
+                Ok(Ok(unsafe { self.published_data() }))
+            }
+        }
+    }
 
-    /// Probes a slice of `i32`-backed Parquet dictionary values (`BOOLEAN`, `BYTE`, `SHORT`,
-    /// `CHAR`, `INT`, `IPV4`, `DECIMAL8/16/32`, `GEOBYTE/SHORT/INT`, or narrowed integers against
-    /// a wider integer filter), writing a packed bitmask into `out_bits` and returning passing
-    /// count.
+    #[cfg(test)]
+    unsafe fn probe_raw_bits(
+        &self,
+        probe_ty: SqlType,
+        ptr: *const u8,
+        count: usize,
+        out_bits: &mut [u64],
+    ) -> KernelResult<usize> {
+        let data = match self.begin_dict_probe(probe_ty, count, out_bits)? {
+            Ok(d) => d,
+            Err(n) => return Ok(n),
+        };
+        let (mut words, mut hashes, mut sink) =
+            (Words::new(), [0u64; CHUNK], BitSink { out_bits, passed: 0 });
+        let ctx = ProbeCtx {
+            data,
+            pass_null: self.spec.primary_is_null_equal() && data.has_null,
+            sink: &mut sink,
+            words: &mut words,
+            hashes: &mut hashes,
+        };
+        // SAFETY: forwarded to caller.
+        unsafe {
+            probe_typed_raw_slice(
+                self.tier,
+                ctx,
+                self.spec.primary_type(),
+                probe_ty,
+                ptr,
+                count,
+            )
+        };
+        Ok(sink.passed)
+    }
+
     #[cfg(test)]
     pub fn probe_i32_slice(
         &self,
@@ -591,27 +765,56 @@ impl RuntimeFilter {
                 "probe_i32_slice does not accept type {probe_ty}"
             )));
         }
-        validate_dict_probe(self, probe_ty, values.len(), out_bits)?;
-        match self.state() {
-            FilterState::Unbuilt => Err(KernelError::invalid("probing an unbuilt runtime filter")),
-            FilterState::Empty => {
-                clear_words(out_bits, values.len());
-                Ok(0)
+        let data = match self.begin_dict_probe(probe_ty, values.len(), out_bits)? {
+            Ok(d) => d,
+            Err(n) => return Ok(n),
+        };
+        let (mut words, mut hashes, mut sink) =
+            (Words::new(), [0u64; CHUNK], BitSink { out_bits, passed: 0 });
+        let ctx = ProbeCtx {
+            data,
+            pass_null: self.spec.primary_is_null_equal() && data.has_null,
+            sink: &mut sink,
+            words: &mut words,
+            hashes: &mut hashes,
+        };
+        match probe_ty.tag() {
+            tag::BOOLEAN => {
+                let (pf, pt) = (
+                    probe_single_i64_scalar(data, 0),
+                    probe_single_i64_scalar(data, 1),
+                );
+                for (w, ch) in values.chunks(WORD).enumerate() {
+                    let m = ch.iter().enumerate().fold(0u64, |acc, (i, &v)| {
+                        acc | ((if v != 0 { pt } else { pf } as u64) << i)
+                    });
+                    sink.out_bits[w] = m;
+                    sink.passed += m.count_ones() as usize;
+                }
             }
-            FilterState::Bypassed => Ok(fill_all_bits(out_bits, values.len())),
-            FilterState::Ready | FilterState::MinMaxOnly => {
-                // SAFETY: state Acquire load observed publication.
-                let data = unsafe { self.published_data() };
-                Ok(dispatch(
+            tag::CHAR | tag::IPV4 => dispatch(
+                self.tier,
+                SliceTaskU32(ctx, unsafe {
+                    slice::from_raw_parts(values.as_ptr() as *const u32, values.len())
+                }),
+            ),
+            t => {
+                let (null_s, pn) = match t {
+                    tag::BYTE | tag::SHORT => (None, false),
+                    tag::DECIMAL8 => (Some(i8::MIN as i32), ctx.pass_null),
+                    tag::DECIMAL16 => (Some(i16::MIN as i32), ctx.pass_null),
+                    tag::INT | tag::DECIMAL32 => (Some(nulls::INT), ctx.pass_null),
+                    _ => (Some(-1), ctx.pass_null),
+                };
+                dispatch(
                     self.tier,
-                    DictProbeI32 { filter: self, data, probe_ty, values, out_bits },
-                ))
+                    SliceTaskI32(ProbeCtx { pass_null: pn, ..ctx }, values, null_s),
+                );
             }
         }
+        Ok(sink.passed)
     }
 
-    /// Probes a slice of `i64`-backed Parquet dictionary values (`LONG`, `DATE`, `TIMESTAMP_MICRO`,
-    /// `TIMESTAMP_NANO`, `DECIMAL64`, `GEOLONG`, including cross-precision timestamps).
     #[cfg(test)]
     pub fn probe_i64_slice(
         &self,
@@ -627,99 +830,72 @@ impl RuntimeFilter {
                 "probe_i64_slice does not accept type {probe_ty}"
             )));
         }
-        validate_dict_probe(self, probe_ty, values.len(), out_bits)?;
-        match self.state() {
-            FilterState::Unbuilt => Err(KernelError::invalid("probing an unbuilt runtime filter")),
-            FilterState::Empty => {
-                clear_words(out_bits, values.len());
-                Ok(0)
-            }
-            FilterState::Bypassed => Ok(fill_all_bits(out_bits, values.len())),
-            FilterState::Ready | FilterState::MinMaxOnly => {
-                // SAFETY: state Acquire load observed publication.
-                let data = unsafe { self.published_data() };
-                Ok(dispatch(
-                    self.tier,
-                    DictProbeI64 { filter: self, data, probe_ty, values, out_bits },
-                ))
-            }
+        unsafe {
+            self.probe_raw_bits(
+                probe_ty,
+                values.as_ptr() as *const u8,
+                values.len(),
+                out_bits,
+            )
         }
     }
 
-    /// Probes a slice of `f32` Parquet dictionary values (`FLOAT`).
     #[cfg(test)]
     pub fn probe_f32_slice(&self, values: &[f32], out_bits: &mut [u64]) -> KernelResult<usize> {
-        validate_dict_probe(self, SqlType::FLOAT, values.len(), out_bits)?;
-        match self.state() {
-            FilterState::Unbuilt => Err(KernelError::invalid("probing an unbuilt runtime filter")),
-            FilterState::Empty => {
-                clear_words(out_bits, values.len());
-                Ok(0)
-            }
-            FilterState::Bypassed => Ok(fill_all_bits(out_bits, values.len())),
-            FilterState::Ready | FilterState::MinMaxOnly => {
-                // SAFETY: state Acquire load observed publication.
-                let data = unsafe { self.published_data() };
-                Ok(dispatch(
-                    self.tier,
-                    DictProbeF32 { filter: self, data, values, out_bits },
-                ))
-            }
+        unsafe {
+            self.probe_raw_bits(
+                SqlType::FLOAT,
+                values.as_ptr() as *const u8,
+                values.len(),
+                out_bits,
+            )
         }
     }
 
-    /// Probes a slice of `f64` Parquet dictionary values (`DOUBLE`).
     #[cfg(test)]
     pub fn probe_f64_slice(&self, values: &[f64], out_bits: &mut [u64]) -> KernelResult<usize> {
-        validate_dict_probe(self, SqlType::DOUBLE, values.len(), out_bits)?;
-        match self.state() {
-            FilterState::Unbuilt => Err(KernelError::invalid("probing an unbuilt runtime filter")),
-            FilterState::Empty => {
-                clear_words(out_bits, values.len());
-                Ok(0)
-            }
-            FilterState::Bypassed => Ok(fill_all_bits(out_bits, values.len())),
-            FilterState::Ready | FilterState::MinMaxOnly => {
-                // SAFETY: state Acquire load observed publication.
-                let data = unsafe { self.published_data() };
-                Ok(dispatch(
-                    self.tier,
-                    DictProbeF64 { filter: self, data, values, out_bits },
-                ))
-            }
+        unsafe {
+            self.probe_raw_bits(
+                SqlType::DOUBLE,
+                values.as_ptr() as *const u8,
+                values.len(),
+                out_bits,
+            )
         }
     }
 
-    /// Probes a slice of optional UTF-8 byte slices (Parquet `VARCHAR` / `STRING` / `SYMBOL`
-    /// dictionary values), writing a packed bitmask into `out_bits` and returning passing count.
     #[cfg(test)]
     pub fn probe_utf8_slices(
         &self,
         values: &[Option<&[u8]>],
         out_bits: &mut [u64],
     ) -> KernelResult<usize> {
-        validate_dict_probe(self, SqlType::VARCHAR, values.len(), out_bits)?;
-        match self.state() {
-            FilterState::Unbuilt => Err(KernelError::invalid("probing an unbuilt runtime filter")),
-            FilterState::Empty => {
-                clear_words(out_bits, values.len());
-                Ok(0)
-            }
-            FilterState::Bypassed => Ok(fill_all_bits(out_bits, values.len())),
-            FilterState::Ready | FilterState::MinMaxOnly => {
-                // SAFETY: state Acquire load observed publication.
-                let data = unsafe { self.published_data() };
-                Ok(dispatch(
-                    self.tier,
-                    DictProbeUtf8 { filter: self, data, values, out_bits },
-                ))
-            }
+        let data = match self.begin_dict_probe(SqlType::VARCHAR, values.len(), out_bits)? {
+            Ok(d) => d,
+            Err(n) => return Ok(n),
+        };
+        let (pass_null, bloom, mut passed) = (
+            self.spec.primary_is_null_equal() && data.has_null,
+            data.bloom.is_active().then_some(&data.bloom),
+            0,
+        );
+        for (w, ch) in values.chunks(WORD).enumerate() {
+            let m = ch.iter().enumerate().fold(0u64, |acc, (i, item)| {
+                let hit = match item {
+                    None => pass_null,
+                    Some(b) if data.has_non_null => {
+                        match_utf8_bytes(b, &data.minmax, &data.exact_values, bloom)
+                    }
+                    Some(_) => false,
+                };
+                acc | ((hit as u64) << i)
+            });
+            out_bits[w] = m;
+            passed += m.count_ones() as usize;
         }
+        Ok(passed)
     }
 
-    /// Probes a contiguous byte slice of wide fixed-width elements (`DECIMAL128`, `UUID`,
-    /// `LONG128`, `INTERVAL`, `DECIMAL256`, `LONG256`), writing a packed bitmask into `out_bits`
-    /// and returning passing count.
     #[cfg(test)]
     pub fn probe_fixed_bytes_slice(
         &self,
@@ -736,741 +912,1346 @@ impl RuntimeFilter {
                 | tag::INTERVAL
                 | tag::DECIMAL256
                 | tag::LONG256
-        ) {
+        ) || elem_width == 0
+            || !bytes.len().is_multiple_of(elem_width)
+            || probe_ty.fixed_width() != Some(elem_width)
+        {
             return Err(KernelError::invalid(format!(
-                "probe_fixed_bytes_slice does not accept type {probe_ty}"
+                "invalid fixed-width slice for type {probe_ty} width {elem_width}"
             )));
         }
-        if elem_width == 0 || !bytes.len().is_multiple_of(elem_width) {
-            return Err(KernelError::invalid(format!(
-                "invalid fixed-width slice length {} for width {elem_width}",
-                bytes.len()
-            )));
-        }
-        let count = bytes.len() / elem_width;
-        validate_dict_probe(self, probe_ty, count, out_bits)?;
-        if probe_ty.fixed_width() != Some(elem_width) {
-            return Err(KernelError::invalid(format!(
-                "type {probe_ty} does not have fixed width {elem_width}"
-            )));
-        }
-        match self.state() {
-            FilterState::Unbuilt => Err(KernelError::invalid("probing an unbuilt runtime filter")),
-            FilterState::Empty => {
-                clear_words(out_bits, count);
-                Ok(0)
-            }
-            FilterState::Bypassed => Ok(fill_all_bits(out_bits, count)),
-            FilterState::Ready | FilterState::MinMaxOnly => {
-                // SAFETY: state Acquire load observed publication.
-                let data = unsafe { self.published_data() };
-                Ok(dispatch(
-                    self.tier,
-                    DictProbeFixedBytes {
-                        filter: self,
-                        data,
-                        probe_ty,
-                        elem_width,
-                        bytes,
-                        count,
-                        out_bits,
-                    },
-                ))
-            }
-        }
+        unsafe { self.probe_raw_bits(probe_ty, bytes.as_ptr(), bytes.len() / elem_width, out_bits) }
     }
-}
 
-#[cfg(test)]
-fn validate_dict_probe(
-    filter: &RuntimeFilter,
-    probe_ty: SqlType,
-    count: usize,
-    out_bits: &[u64],
-) -> KernelResult<()> {
-    if !filter.spec.is_single_key() {
-        return Err(KernelError::invalid(
-            "dictionary slice probe requires a single-key runtime filter",
-        ));
-    }
-    if !are_key_types_compatible(filter.spec.primary_type(), probe_ty) {
-        return Err(KernelError::invalid(format!(
-            "incompatible dictionary probe type {probe_ty} for filter key type {}",
-            filter.spec.primary_type()
-        )));
-    }
-    let words_needed = count.div_ceil(64);
-    if out_bits.len() < words_needed {
-        return Err(KernelError::invalid(format!(
-            "output bitmask ({} words) smaller than required ({words_needed})",
-            out_bits.len()
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn clear_words(out_bits: &mut [u64], count: usize) {
-    let words = count.div_ceil(64);
-    out_bits[..words].fill(0);
-}
-
-#[cfg(test)]
-fn fill_all_bits(out_bits: &mut [u64], count: usize) -> usize {
-    let full = count / 64;
-    let rem = count % 64;
-    out_bits[..full].fill(u64::MAX);
-    if rem > 0 {
-        out_bits[full] = first_rows(rem);
-    }
-    count
-}
-
-// =============================================================================
-// Per-type SIMD-dispatched batch probe tasks (small frames + clean #[target_feature])
-// =============================================================================
-
-struct ProbeCompositeTask<'a> {
-    filter: &'a RuntimeFilter,
-    data: &'a FilterData,
-    columns: &'a [ColumnDesc],
-    key_columns: &'a [u32],
-    active_count: usize,
-    input_selection: Option<&'a [u32]>,
-    out_selection: &'a mut [u32],
-    scratch: &'a mut ProbeScratch,
-}
-
-impl SimdTask for ProbeCompositeTask<'_> {
-    type Output = KernelResult<usize>;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> KernelResult<usize> {
-        // SAFETY: caller of `probe_batch` guaranteed valid descriptors.
-        unsafe {
-            probe_composite_key(
-                simd,
-                self.filter,
-                self.data,
-                self.columns,
-                self.key_columns,
-                self.active_count,
-                self.input_selection,
-                self.out_selection,
-                self.scratch,
-            )
-        }
-    }
-}
-
-struct ProbeSingleI64ScalarTask<'a> {
-    data: &'a FilterData,
-    value: i64,
-    null_sentinel: Option<i64>,
-    pass_null: bool,
-}
-
-impl SimdTask for ProbeSingleI64ScalarTask<'_> {
-    type Output = bool;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, _: S) -> bool {
-        probe_single_i64_scalar(self.data, self.value, self.null_sentinel, self.pass_null)
-    }
-}
-
-macro_rules! def_slice_task {
-    ($name:ident, $val:ty, $func:ident) => {
-        struct $name<'a, 'o> {
-            data: &'a FilterData,
-            vals: &'a [$val],
-            pass_null: bool,
-            errors: &'a [CellError],
-            input_selection: Option<&'a [u32]>,
-            out: &'a mut RowList<'o>,
-            words: &'a mut Words,
-            hashes: &'a mut [u64; CHUNK],
-        }
-
-        impl SimdTask for $name<'_, '_> {
-            type Output = ();
-
-            #[inline(always)]
-            fn run<S: Simd>(self, simd: S) {
-                $func(
-                    simd,
-                    self.data,
-                    self.vals,
-                    self.pass_null,
-                    self.errors,
-                    self.input_selection,
-                    self.out,
-                    self.words,
-                    self.hashes,
-                );
-            }
-        }
-    };
-    ($name:ident, $val:ty, $func:ident, sentinel) => {
-        struct $name<'a, 'o> {
-            data: &'a FilterData,
-            vals: &'a [$val],
-            null_sentinel: Option<$val>,
-            pass_null: bool,
-            errors: &'a [CellError],
-            input_selection: Option<&'a [u32]>,
-            out: &'a mut RowList<'o>,
-            words: &'a mut Words,
-            hashes: &'a mut [u64; CHUNK],
-        }
-
-        impl SimdTask for $name<'_, '_> {
-            type Output = ();
-
-            #[inline(always)]
-            fn run<S: Simd>(self, simd: S) {
-                $func(
-                    simd,
-                    self.data,
-                    self.vals,
-                    self.null_sentinel,
-                    self.pass_null,
-                    self.errors,
-                    self.input_selection,
-                    self.out,
-                    self.words,
-                    self.hashes,
-                );
-            }
-        }
-    };
-}
-
-def_slice_task!(ProbeI64SliceTask, i64, probe_i64_slice_simd, sentinel);
-def_slice_task!(ProbeI32SliceTask, i32, probe_i32_slice_simd, sentinel);
-def_slice_task!(ProbeI16SliceTask, i16, probe_i16_slice_simd, sentinel);
-def_slice_task!(ProbeI8SliceTask, i8, probe_i8_slice_simd, sentinel);
-def_slice_task!(ProbeU32SliceTask, u32, probe_u32_slice_simd);
-def_slice_task!(ProbeU16SliceTask, u16, probe_u16_slice_simd);
-def_slice_task!(ProbeF32SliceTask, f32, probe_f32_slice_simd);
-def_slice_task!(ProbeF64SliceTask, f64, probe_f64_slice_simd);
-def_slice_task!(ProbeGeoByteSliceTask, i8, probe_geobyte_slice_simd);
-def_slice_task!(ProbeGeoShortSliceTask, i16, probe_geoshort_slice_simd);
-def_slice_task!(ProbeGeoIntSliceTask, i32, probe_geoint_slice_simd);
-def_slice_task!(ProbeGeoLongSliceTask, i64, probe_geolong_slice_simd);
-
-struct ProbeBoolSliceTask<'a, 'o> {
-    data: &'a FilterData,
-    vals: &'a [u8],
-    errors: &'a [CellError],
-    input_selection: Option<&'a [u32]>,
-    out: &'a mut RowList<'o>,
-}
-
-impl SimdTask for ProbeBoolSliceTask<'_, '_> {
-    type Output = ();
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) {
-        probe_bool_slice_simd(
-            simd,
-            self.data,
-            self.vals,
-            self.errors,
-            self.input_selection,
-            self.out,
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn probe_single(
+        &self,
+        data: &FilterData,
+        desc: &ColumnDesc,
+        col_idx: u32,
+        active_count: usize,
+        input_selection: Option<&[u32]>,
+        out_selection: &mut [u32],
+        scratch: &mut ProbeScratch,
+    ) -> KernelResult<usize> {
+        let key_spec = self.spec.keys()[0];
+        let (tier, filter_ty, pass_null) = (
+            self.tier,
+            key_spec.ty,
+            key_spec.is_null_equal && data.has_null,
         );
-    }
-}
-
-struct ProbeCrossTsSliceTask<'a, 'o> {
-    data: &'a FilterData,
-    filter_ty: SqlType,
-    probe_ty: SqlType,
-    vals: &'a [i64],
-    pass_null: bool,
-    errors: &'a [CellError],
-    input_selection: Option<&'a [u32]>,
-    out: &'a mut RowList<'o>,
-    words: &'a mut Words,
-    hashes: &'a mut [u64; CHUNK],
-}
-
-impl SimdTask for ProbeCrossTsSliceTask<'_, '_> {
-    type Output = ();
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) {
-        probe_cross_timestamp_slice(
-            simd,
-            self.data,
-            self.filter_ty,
-            self.probe_ty,
-            self.vals,
-            self.pass_null,
-            self.errors,
-            self.input_selection,
-            self.out,
-            self.words,
-            self.hashes,
-        );
-    }
-}
-
-struct ProbeSymbolSliceTask<'a, 'o> {
-    data: &'a FilterData,
-    vals: &'a [i32],
-    symbols: Option<Symbols>,
-    pass_null: bool,
-    errors: &'a [CellError],
-    input_selection: Option<&'a [u32]>,
-    out: &'a mut RowList<'o>,
-    utf8_buf: &'a mut AcVec<u8>,
-}
-
-impl SimdTask for ProbeSymbolSliceTask<'_, '_> {
-    type Output = KernelResult<()>;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
-        // SAFETY: caller guarantees valid `symbols`.
-        unsafe {
-            probe_symbol_slice(
-                simd,
-                self.data,
-                self.vals,
-                self.symbols,
-                self.pass_null,
-                self.errors,
-                self.input_selection,
-                self.out,
-                self.utf8_buf,
-            )
+        if desc.layout == layout::ABSENT {
+            let pty = if desc.ty != 0 {
+                SqlType::of(desc.ty)
+            } else {
+                filter_ty
+            };
+            if if is_nullable_type(pty) {
+                pass_null
+            } else {
+                probe_single_i64_scalar(data, 0)
+            } {
+                return emit_all(active_count, input_selection, out_selection);
+            }
+            if desc.error_count == 0 {
+                return Ok(0);
+            }
+            return unsafe {
+                self.collect_errored_rows_only(
+                    slice::from_ref(desc),
+                    &[0],
+                    active_count,
+                    input_selection,
+                    out_selection,
+                    scratch,
+                )
+            };
         }
-    }
-}
-
-struct ProbeWideDenseTask<'a, 'o> {
-    data: &'a FilterData,
-    probe_ty: SqlType,
-    vec: &'a crate::kernel::expr::vector::Vector,
-    pass_null: bool,
-    rows: usize,
-    errors: &'a [CellError],
-    input_selection: Option<&'a [u32]>,
-    out: &'a mut RowList<'o>,
-    hashes: &'a mut [u64; CHUNK],
-    utf8_buf: &'a mut AcVec<u8>,
-}
-
-impl SimdTask for ProbeWideDenseTask<'_, '_> {
-    type Output = KernelResult<()>;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
-        // SAFETY: caller guarantees `vec` holds `rows` valid elements of `probe_ty`.
-        unsafe {
-            probe_wide_dense_vector(
-                simd,
-                self.data,
-                self.probe_ty,
-                self.vec,
-                self.pass_null,
-                self.rows,
-                self.errors,
-                self.input_selection,
-                self.out,
-                self.hashes,
-                self.utf8_buf,
-            )
+        let probe_ty = SqlType::of(desc.ty);
+        if desc.layout == layout::DICT
+            && DictInput::is_cache_eligible(desc, probe_ty, MAX_DICT_CACHE_ENTRIES)
+        {
+            if let Some(n) = unsafe {
+                try_probe_single_dict_cached(
+                    self,
+                    data,
+                    filter_ty,
+                    probe_ty,
+                    desc,
+                    col_idx,
+                    pass_null,
+                    active_count,
+                    input_selection,
+                    out_selection,
+                    scratch,
+                )?
+            } {
+                return Ok(n);
+            }
         }
-    }
-}
-
-/// Probes a single-key filter across all supported QuestDB types, layouts, and mappings.
-#[allow(clippy::too_many_arguments)]
-unsafe fn probe_single_key(
-    tier: Tier,
-    filter: &RuntimeFilter,
-    data: &FilterData,
-    key_spec: RuntimeFilterKeySpec,
-    desc: &ColumnDesc,
-    col_idx: u32,
-    active_count: usize,
-    input_selection: Option<&[u32]>,
-    out_selection: &mut [u32],
-    scratch: &mut ProbeScratch,
-) -> KernelResult<usize> {
-    let filter_ty = key_spec.ty;
-    let pass_null = key_spec.is_null_equal && data.has_null;
-
-    // ABSENT column fast path: all rows hold the type's default/NULL value.
-    if desc.layout == layout::ABSENT {
-        let probe_ty = if desc.ty != 0 {
-            SqlType::of(desc.ty)
-        } else {
-            filter_ty
-        };
-        let passes = if is_nullable_type(probe_ty) {
-            pass_null
-        } else {
-            // Non-nullable BOOLEAN / BYTE / SHORT absent column reads as 0.
-            dispatch(
-                tier,
-                ProbeSingleI64ScalarTask { data, value: 0, null_sentinel: None, pass_null },
-            )
-        };
-        if passes {
-            return emit_all(active_count, input_selection, out_selection);
-        }
-        if desc.error_count == 0 {
-            return Ok(0);
-        }
-        // SAFETY: forwarded to caller.
-        return unsafe {
-            filter.collect_errored_rows_only(
-                slice::from_ref(desc),
-                &[0],
-                active_count,
-                input_selection,
-                out_selection,
-                scratch,
-            )
-        };
-    }
-
-    let probe_ty = SqlType::of(desc.ty);
-
-    // Cached `layout::DICT` fast path: evaluate `dict_len` unique dictionary entries once per
-    // `(filter, generation, dict_id)` and probe rows via SIMD code validation + bitset lookup.
-    if desc.layout == layout::DICT
-        && DictInput::is_cache_eligible(desc, probe_ty, MAX_DICT_CACHE_ENTRIES)
-    {
-        if let Some(passed) = unsafe {
-            try_probe_single_dict_cached(
-                tier,
-                filter,
-                data,
-                filter_ty,
-                probe_ty,
-                desc,
-                col_idx,
-                pass_null,
-                active_count,
-                input_selection,
-                out_selection,
-                scratch,
-            )?
-        } {
-            return Ok(passed);
-        }
-    }
-
-    // Zero-copy contiguous fast path (no input_selection, contiguous FIXED, no errors).
-    if input_selection.is_none() && desc.layout == layout::FIXED && desc.error_count == 0 {
-        if let Some(passed) = unsafe {
-            try_probe_single_contiguous(
-                tier,
-                data,
-                filter_ty,
-                probe_ty,
-                desc,
-                pass_null,
-                active_count,
-                out_selection,
-                scratch,
-            )?
-        } {
-            return Ok(passed);
-        }
-    }
-
-    // General path: compose with `input_selection` if present, load through `ColumnReader::load`.
-    let effective = match input_selection {
-        Some(sel) => unsafe { compose_desc_for_selection(desc, sel, &mut scratch.composed) }?,
-        None => *desc,
-    };
-    {
-        let reader = scratch.reader_for(0, probe_ty)?;
-        // SAFETY: forwarded to caller.
-        unsafe { reader.load(&effective, col_idx, active_count, filter.tier) }?;
-    }
-
-    let probe_symbols = if probe_ty == SqlType::SYMBOL && effective.symbols != 0 {
-        // SAFETY: forwarded to caller; `effective.layout != layout::ABSENT` and `ty == SYMBOL`.
-        unsafe { Symbols::at(effective.symbols) }?
-    } else {
-        None
-    };
-
-    let ProbeScratch { readers, utf8_buf, words, hashes, .. } = scratch;
-    let reader = &readers[0];
-    let vec = reader.vector();
-    let errors = reader.errors();
-
-    // Constant / scalar column fast path: test 1 value -> emit all or only errored rows.
-    if vec.is_scalar() {
-        // SAFETY: caller guarantees valid vector and symbol descriptor.
-        let passes = unsafe {
-            probe_scalar_vector_value(
-                data,
-                filter_ty,
-                probe_ty,
-                vec,
-                probe_symbols,
-                pass_null,
-                utf8_buf,
-            )
-        }?;
-        if passes {
-            return emit_all(active_count, input_selection, out_selection);
-        }
-        if errors.is_empty() {
-            return Ok(0);
-        }
-        let mut count = 0usize;
-        for err in errors {
-            let r = err.row as usize;
-            if r < active_count {
-                out_selection[count] = match input_selection {
-                    Some(sel) => sel[r],
-                    None => r as u32,
+        if input_selection.is_none() && desc.layout == layout::FIXED && desc.error_count == 0 {
+            if let Some(ptr) = probe_ty
+                .fixed_width()
+                .and_then(|w| try_contiguous_ptr(desc, w, w.min(8), active_count))
+            {
+                let mut out_list = RowList::new(out_selection);
+                let mut sink = RowSink {
+                    errors: &[],
+                    err_cur: 0,
+                    input_selection: None,
+                    out: &mut out_list,
                 };
-                count += 1;
+                if probe_ty == SqlType::SYMBOL {
+                    let syms = if desc.symbols != 0 {
+                        unsafe { Symbols::at(desc.symbols) }?
+                    } else {
+                        None
+                    };
+                    let keys = unsafe { slice::from_raw_parts(ptr as *const i32, active_count) };
+                    dispatch(
+                        tier,
+                        ProbeSymbolSliceTask(
+                            data,
+                            keys,
+                            syms,
+                            pass_null,
+                            &mut sink,
+                            &mut scratch.utf8_buf,
+                        ),
+                    )?;
+                    return Ok(out_list.count());
+                }
+                let ctx = ProbeCtx {
+                    data,
+                    pass_null,
+                    sink: &mut sink,
+                    words: &mut scratch.words,
+                    hashes: &mut scratch.hashes,
+                };
+                if unsafe {
+                    probe_typed_raw_slice(tier, ctx, filter_ty, probe_ty, ptr, active_count)
+                } {
+                    return Ok(out_list.count());
+                }
             }
         }
-        return Ok(count);
-    }
-
-    let mut out_list = RowList::new(out_selection);
-    // SAFETY: `vec` holds `active_count` valid elements of `probe_ty`.
-    unsafe {
-        probe_dense_vector(
+        let eff = match input_selection {
+            Some(s) => unsafe { compose_desc_for_selection(desc, s, &mut scratch.composed) }?,
+            None => *desc,
+        };
+        {
+            let r = scratch.reader_for(0, probe_ty)?;
+            unsafe { r.load(&eff, col_idx, active_count, tier) }?;
+        }
+        let syms = if probe_ty == SqlType::SYMBOL && eff.symbols != 0 {
+            unsafe { Symbols::at(eff.symbols) }?
+        } else {
+            None
+        };
+        let ProbeScratch { readers, utf8_buf, words, hashes, .. } = scratch;
+        let (vec, errors) = (readers[0].vector(), readers[0].errors());
+        if vec.is_scalar() {
+            let mut bit = [0u64; 1];
+            let mut b_sink = BitSink { out_bits: &mut bit, passed: 0 };
+            let ctx = ProbeCtx { data, pass_null, sink: &mut b_sink, words, hashes };
+            probe_typed_vector(tier, ctx, filter_ty, probe_ty, vec, syms, 1, utf8_buf)?;
+            if (bit[0] & 1) != 0 {
+                return emit_all(active_count, input_selection, out_selection);
+            }
+            let mut count = 0;
+            for e in errors {
+                let r = e.row as usize;
+                if r < active_count {
+                    out_selection[count] = match input_selection {
+                        Some(s) => s[r],
+                        None => r as u32,
+                    };
+                    count += 1;
+                }
+            }
+            return Ok(count);
+        }
+        let mut out_list = RowList::new(out_selection);
+        let mut sink = RowSink {
+            errors,
+            err_cur: 0,
+            input_selection,
+            out: &mut out_list,
+        };
+        let ctx = ProbeCtx { data, pass_null, sink: &mut sink, words, hashes };
+        probe_typed_vector(
             tier,
-            data,
+            ctx,
             filter_ty,
             probe_ty,
             vec,
-            probe_symbols,
-            pass_null,
+            syms,
             active_count,
-            errors,
-            input_selection,
-            &mut out_list,
-            words,
-            hashes,
             utf8_buf,
         )?;
+        Ok(out_list.count())
     }
-    Ok(out_list.count())
 }
 
 // =============================================================================
-// Cached `layout::DICT` single-key fast path (per-`(filter, gen, dict_id)` bitset)
+// Core SIMD Bloom evaluators & native-width slice probers
 // =============================================================================
 
-struct BuildDictCacheTask<'a> {
-    filter: &'a RuntimeFilter,
-    data: &'a FilterData,
-    probe_ty: SqlType,
-    col_idx: u32,
-    dict: &'a DictInput<'a>,
-    pass_null: bool,
-    out_bits: &'a mut [u64],
+#[inline(always)]
+fn hash_u64_slice_direct(src: &[u64], hashes: &mut [u64; CHUNK]) {
+    let (src_chunks, src_tail) = src.as_chunks::<8>();
+    for (dst, ch) in hashes[..src.len()]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(src_chunks)
+    {
+        *dst = hash_lanes(ch);
+    }
+    let tb = src_chunks.len() * 8;
+    for (i, &w) in src_tail.iter().enumerate() {
+        hashes[tb + i] = hash_word(w);
+    }
 }
 
-impl SimdTask for BuildDictCacheTask<'_> {
-    type Output = Option<usize>;
-
+trait BloomKey: Copy {
+    fn to_u64(self) -> u64;
     #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> Option<usize> {
-        let Self {
-            filter,
-            data,
-            probe_ty,
-            col_idx,
-            dict,
-            pass_null,
-            out_bits,
-        } = self;
-        let dict_len = dict.dict_len as usize;
-        if dict_len == 0 {
-            return Some(0);
+    fn as_u64_slice(_slice: &[Self]) -> Option<&[u64]> {
+        None
+    }
+}
+impl BloomKey for i64 {
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self as u64
+    }
+    #[inline(always)]
+    fn as_u64_slice(s: &[Self]) -> Option<&[u64]> {
+        Some(unsafe { slice::from_raw_parts(s.as_ptr() as *const u64, s.len()) })
+    }
+}
+impl BloomKey for f64 {
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self.to_bits()
+    }
+    #[inline(always)]
+    fn as_u64_slice(s: &[Self]) -> Option<&[u64]> {
+        Some(unsafe { slice::from_raw_parts(s.as_ptr() as *const u64, s.len()) })
+    }
+}
+impl BloomKey for i32 {
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self as i64 as u64
+    }
+}
+impl BloomKey for i16 {
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self as i64 as u64
+    }
+}
+impl BloomKey for i8 {
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self as i64 as u64
+    }
+}
+impl BloomKey for u32 {
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self as u64
+    }
+}
+impl BloomKey for u16 {
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self as u64
+    }
+}
+impl BloomKey for f32 {
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self.to_bits() as u64
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn emit_bloom_masks<S: Simd, M: MaskSink>(
+    simd: S,
+    bloom: &WordBloom,
+    hashes: &[u64],
+    in_range: &[u64; 4],
+    null_mask: &[u64; 4],
+    n_words: usize,
+    chunk_len: usize,
+    base: usize,
+    sink: &mut M,
+    sparse: Option<(&[u16; 32], usize)>,
+) {
+    if let Some((packed_pos, k)) = sparse {
+        let (mut rem, mut bm) = (bloom.probe_word(&hashes[..k], k), [0u64; 4]);
+        while rem != 0 {
+            let pos = packed_pos[rem.trailing_zeros() as usize] as usize;
+            rem &= rem - 1;
+            bm[pos >> 6] |= 1u64 << (pos & 63);
         }
-        let bloom_opt = data.bloom.is_active().then_some(&data.bloom);
-        match probe_ty.tag() {
-            tag::VARCHAR => {
-                let mut passed = 0usize;
-                let mut base = 0usize;
-                let mut w_idx = 0usize;
-                while base < dict_len {
-                    let len = WORD.min(dict_len - base);
-                    let mut mask = 0u64;
-                    for i in 0..len {
-                        let code = (base + i) as u32;
-                        // SAFETY: `code < dict.dict_len` and `dict` is a validated VARCHAR dict.
-                        let Ok(view) = (unsafe { dict.view_of_entry(code, col_idx) }) else {
-                            // Unreferenced malformed dictionary entry: bail out to `ColumnReader`
-                            // so an error only triggers if a batch row actually references it.
-                            return None;
-                        };
-                        let hit = if view.is_null() {
-                            pass_null
-                        } else if !data.has_non_null {
-                            false
-                        } else {
-                            // SAFETY: `view` is a live non-NULL VARCHAR view.
-                            let bytes = unsafe { view.bytes(SqlType::VARCHAR) };
-                            match_utf8_bytes(bytes, &data.minmax, &data.exact_values, bloom_opt)
-                        };
-                        mask |= (hit as u64) << i;
-                    }
-                    out_bits[w_idx] = mask;
-                    passed += mask.count_ones() as usize;
+        for w in 0..n_words {
+            sink.emit(
+                simd,
+                (bm[w] & in_range[w]) | null_mask[w],
+                base + w * WORD,
+                WORD.min(chunk_len - w * WORD),
+            );
+        }
+        return;
+    }
+    for w in 0..n_words {
+        let (w_off, w_len) = (w * WORD, WORD.min(chunk_len - w * WORD));
+        let m = if in_range[w] == 0 {
+            null_mask[w]
+        } else {
+            (bloom.probe_word(&hashes[w_off..chunk_len], w_len) & in_range[w]) | null_mask[w]
+        };
+        sink.emit(simd, m, base + w_off, w_len);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_prehashed_bloom<S: Simd, M: MaskSink>(
+    simd: S,
+    bloom: &WordBloom,
+    hashes: &[u64],
+    in_range: &[u64; 4],
+    null_mask: &[u64; 4],
+    chunk_len: usize,
+    base: usize,
+    sink: &mut M,
+) {
+    let n_words = chunk_len.div_ceil(WORD);
+    let total_cand: u32 = in_range[..n_words].iter().map(|ir| ir.count_ones()).sum();
+    if total_cand == 0 {
+        for (w, &nm) in null_mask[..n_words].iter().enumerate() {
+            sink.emit(simd, nm, base + w * WORD, WORD.min(chunk_len - w * WORD));
+        }
+        return;
+    }
+    let sparse_limit = if bloom.needs_prefetch() {
+        8 * n_words
+    } else {
+        4 * n_words
+    };
+    if (total_cand as usize) <= sparse_limit {
+        let (mut ph, mut pp, mut k) = ([0u64; 32], [0u16; 32], 0usize);
+        for (w, &ir) in in_range[..n_words].iter().enumerate() {
+            let (mut rem, w_off) = (ir, w * WORD);
+            while rem != 0 {
+                let idx = w_off + rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                // SAFETY: `idx < chunk_len <= hashes.len()` and `k < total_cand <= 32`.
+                unsafe {
+                    *ph.get_unchecked_mut(k) = *hashes.get_unchecked(idx);
+                    *pp.get_unchecked_mut(k) = idx as u16;
+                }
+                k += 1;
+            }
+        }
+        emit_bloom_masks(
+            simd,
+            bloom,
+            &ph,
+            in_range,
+            null_mask,
+            n_words,
+            chunk_len,
+            base,
+            sink,
+            Some((&pp, k)),
+        );
+        return;
+    }
+    emit_bloom_masks(
+        simd, bloom, hashes, in_range, null_mask, n_words, chunk_len, base, sink, None,
+    );
+}
+
+macro_rules! probe_int_core {
+    ($simd:expr, $ctx:expr, $values:expr, $bounds:expr, $null_u:expr, $unsigned:ty, $vec:ty, $lanes:literal, $bitset_fn:ident $(, $bs_null:expr)?) => {{
+        let (mut ctx, total) = ($ctx, $values.len());
+        if ctx.data.has_non_null && ctx.data.exact_bitset.is_active() {
+            if let Some(reg) = ctx.data.exact_bitset.reg_bitset::<S>() {
+                let mut base = 0;
+                while base < total {
+                    let len = WORD.min(total - base);
+                    let m = ctx.data.exact_bitset.$bitset_fn($simd, Some(&reg), &$values[base..base + len], $($bs_null,)? ctx.pass_null);
+                    ctx.sink.emit($simd, m, base, len);
                     base += len;
-                    w_idx += 1;
                 }
-                Some(passed)
+            } else {
+                let mut base = 0;
+                while base < total {
+                    let len = WORD.min(total - base);
+                    let m = ctx.data.exact_bitset.$bitset_fn($simd, None, &$values[base..base + len], $($bs_null,)? ctx.pass_null);
+                    ctx.sink.emit($simd, m, base, len);
+                    base += len;
+                }
             }
-            tag::BOOLEAN => {
-                // SAFETY: `dict.aux` holds `dict_len` readable `u8` entries.
-                let vals = unsafe { slice::from_raw_parts(dict.aux as *const u8, dict_len) };
-                let pass_false = probe_single_i64_scalar(data, 0, None, false);
-                let pass_true = probe_single_i64_scalar(data, 1, None, false);
-                let mut passed = 0usize;
-                for (w_idx, chunk) in vals.chunks(WORD).enumerate() {
-                    let len = chunk.len();
-                    let mask = match (pass_false, pass_true) {
-                        (true, true) => first_rows(len),
-                        (false, false) => 0,
-                        _ => {
-                            let mut m = 0u64;
-                            for (i, &b) in chunk.iter().enumerate() {
-                                let hit = if b != 0 { pass_true } else { pass_false };
-                                m |= (hit as u64) << i;
-                            }
-                            m
+            return;
+        }
+        let Some((u_min, u_span, null_check, exclude_null)) = $bounds else {
+            let mut base = 0;
+            while base < total {
+                let (len, mut m) = (WORD.min(total - base), 0u64);
+                if let Some(su) = $null_u {
+                    // SAFETY: `$values` and `$unsigned` share layout.
+                    let u = unsafe { slice::from_raw_parts($values.as_ptr().add(base) as *const $unsigned, len) };
+                    if len == WORD {
+                        let vn = <$vec>::splat(su);
+                        for (i, ch) in u.as_chunks::<$lanes>().0.iter().enumerate() { m |= <$vec>::from_array(*ch).simd_eq(vn).to_bitmask() << (i * $lanes); }
+                    } else {
+                        for (i, &vu) in u.iter().enumerate() { m |= ((vu == su) as u64) << i; }
+                    }
+                }
+                ctx.sink.emit($simd, m, base, len);
+                base += len;
+            }
+            return;
+        };
+        let (use_bloom, pass_null) = (ctx.data.bloom.is_active(), ctx.pass_null);
+        let (vmin, vspan) = (<$vec>::splat(u_min), <$vec>::splat(u_span));
+        let mut base = 0;
+        while base < total {
+            let chunk_len = if use_bloom { CHUNK } else { WORD }.min(total - base);
+            let n_words = chunk_len.div_ceil(WORD);
+            let (mut in_range, mut null_mask) = ([0u64; 4], [0u64; 4]);
+            for w in 0..n_words {
+                let (w_off, w_len) = (w * WORD, WORD.min(chunk_len - w * WORD));
+                // SAFETY: `$values` and `$unsigned` share layout.
+                let u = unsafe { slice::from_raw_parts($values.as_ptr().add(base + w_off) as *const $unsigned, w_len) };
+                let (mut ir, mut nm) = (0u64, 0u64);
+                if w_len == WORD {
+                    if let Some(su) = null_check {
+                        let vnull = <$vec>::splat(su);
+                        for (i, ch) in u.as_chunks::<$lanes>().0.iter().enumerate() {
+                            let vu = <$vec>::from_array(*ch);
+                            let is_n = vu.simd_eq(vnull);
+                            let mut ok = (vu - vmin).simd_le(vspan);
+                            if exclude_null { ok &= !is_n; }
+                            if pass_null { nm |= is_n.to_bitmask() << (i * $lanes); }
+                            ir |= ok.to_bitmask() << (i * $lanes);
                         }
+                    } else {
+                        for (i, ch) in u.as_chunks::<$lanes>().0.iter().enumerate() {
+                            ir |= (<$vec>::from_array(*ch) - vmin).simd_le(vspan).to_bitmask() << (i * $lanes);
+                        }
+                    }
+                } else {
+                    for (i, &vu) in u.iter().enumerate() {
+                        if null_check == Some(vu) { if pass_null { nm |= 1u64 << i; } }
+                        else if vu.wrapping_sub(u_min) <= u_span { ir |= 1u64 << i; }
+                    }
+                }
+                (in_range[w], null_mask[w]) = (ir, nm);
+            }
+            if use_bloom { ctx.eval_bloom_raw($simd, &$values[base..base + chunk_len], &in_range, &null_mask, base); }
+            else { ctx.sink.emit($simd, in_range[0] | null_mask[0], base, chunk_len); }
+            base += chunk_len;
+        }
+    }};
+}
+
+macro_rules! impl_int_probe {
+    (signed, $task:ident, $signed:ty, $unsigned:ty, $vec:ty, $lanes:literal, $bitset_fn:ident) => {
+        struct $task<'a, M: MaskSink>(ProbeCtx<'a, M>, &'a [$signed], Option<$signed>);
+        impl<M: MaskSink> SimdTask for $task<'_, M> {
+            type Output = ();
+            #[inline(always)]
+            fn run<S: Simd>(self, simd: S) {
+                let Self(ctx, values, null_sentinel) = self;
+                let type_lo =
+                    <$signed>::MIN as i64 + i64::from(null_sentinel == Some(<$signed>::MIN));
+                let mut bounds = None;
+                if ctx.data.has_non_null {
+                    let (lo, hi) = match ctx.data.minmax {
+                        MinMax::Signed64 { min, max } => {
+                            (min.max(type_lo), max.min(<$signed>::MAX as i64))
+                        }
+                        _ => (type_lo, <$signed>::MAX as i64),
                     };
-                    out_bits[w_idx] = mask;
-                    passed += mask.count_ones() as usize;
-                }
-                Some(passed)
-            }
-            tag::BYTE | tag::DECIMAL8 | tag::GEOBYTE => {
-                // SAFETY: `dict.aux` holds `dict_len` readable `i8` entries.
-                let vals = unsafe { slice::from_raw_parts(dict.aux as *const i8, dict_len) };
-                let mut passed = 0usize;
-                for (w_idx, chunk) in vals.chunks(WORD).enumerate() {
-                    let mut mask = 0u64;
-                    for (i, &v) in chunk.iter().enumerate() {
-                        let hit = match probe_ty.tag() {
-                            tag::BYTE => probe_single_i64_scalar(data, v as i64, None, false),
-                            tag::DECIMAL8 => probe_single_i64_scalar(
-                                data,
-                                v as i64,
-                                Some(i8::MIN as i64),
-                                pass_null,
-                            ),
-                            _ => probe_geohash_scalar(data, v as i64, pass_null),
-                        };
-                        mask |= (hit as u64) << i;
+                    if lo <= hi {
+                        let u_min = (lo as $signed) as $unsigned;
+                        let u_span = ((hi as $signed) as $unsigned).wrapping_sub(u_min);
+                        let (mut interior, mut null_check) = (false, None);
+                        if let Some(s) = null_sentinel {
+                            if (s as i64) >= lo && (s as i64) <= hi {
+                                (interior, null_check) = (true, Some(s as $unsigned));
+                            } else if ctx.pass_null {
+                                null_check = Some(s as $unsigned);
+                            }
+                        }
+                        bounds = Some((u_min, u_span, null_check, interior));
                     }
-                    out_bits[w_idx] = mask;
-                    passed += mask.count_ones() as usize;
                 }
-                Some(passed)
-            }
-            tag::SHORT | tag::DECIMAL16 | tag::GEOSHORT => {
-                // SAFETY: `dict.aux` holds `dict_len` readable aligned `i16` entries.
-                let vals = unsafe { slice::from_raw_parts(dict.aux as *const i16, dict_len) };
-                let mut passed = 0usize;
-                for (w_idx, chunk) in vals.chunks(WORD).enumerate() {
-                    let mut mask = 0u64;
-                    for (i, &v) in chunk.iter().enumerate() {
-                        let hit = match probe_ty.tag() {
-                            tag::SHORT => probe_single_i64_scalar(data, v as i64, None, false),
-                            tag::DECIMAL16 => probe_single_i64_scalar(
-                                data,
-                                v as i64,
-                                Some(i16::MIN as i64),
-                                pass_null,
-                            ),
-                            _ => probe_geohash_scalar(data, v as i64, pass_null),
-                        };
-                        mask |= (hit as u64) << i;
-                    }
-                    out_bits[w_idx] = mask;
-                    passed += mask.count_ones() as usize;
-                }
-                Some(passed)
-            }
-            tag::CHAR => {
-                // SAFETY: `dict.aux` holds `dict_len` readable aligned `u16` entries.
-                let vals = unsafe { slice::from_raw_parts(dict.aux as *const u16, dict_len) };
-                let mut passed = 0usize;
-                for (w_idx, chunk) in vals.chunks(WORD).enumerate() {
-                    let mut mask = 0u64;
-                    for (i, &v) in chunk.iter().enumerate() {
-                        let hit = probe_single_u32_scalar(data, v as u32, pass_null);
-                        mask |= (hit as u64) << i;
-                    }
-                    out_bits[w_idx] = mask;
-                    passed += mask.count_ones() as usize;
-                }
-                Some(passed)
-            }
-            tag::INT | tag::DECIMAL32 | tag::GEOINT | tag::IPV4 => {
-                // SAFETY: `dict.aux` holds `dict_len` readable aligned 4-byte entries.
-                let vals = unsafe { slice::from_raw_parts(dict.aux as *const i32, dict_len) };
-                Some(DictProbeI32 { filter, data, probe_ty, values: vals, out_bits }.run(simd))
-            }
-            tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 | tag::GEOLONG => {
-                // SAFETY: `dict.aux` holds `dict_len` readable aligned `i64` entries.
-                let vals = unsafe { slice::from_raw_parts(dict.aux as *const i64, dict_len) };
-                Some(DictProbeI64 { filter, data, probe_ty, values: vals, out_bits }.run(simd))
-            }
-            tag::FLOAT => {
-                // SAFETY: `dict.aux` holds `dict_len` readable aligned `f32` entries.
-                let vals = unsafe { slice::from_raw_parts(dict.aux as *const f32, dict_len) };
-                Some(DictProbeF32 { filter, data, values: vals, out_bits }.run(simd))
-            }
-            tag::DOUBLE => {
-                // SAFETY: `dict.aux` holds `dict_len` readable aligned `f64` entries.
-                let vals = unsafe { slice::from_raw_parts(dict.aux as *const f64, dict_len) };
-                Some(DictProbeF64 { filter, data, values: vals, out_bits }.run(simd))
-            }
-            tag::DECIMAL128
-            | tag::UUID
-            | tag::LONG128
-            | tag::INTERVAL
-            | tag::DECIMAL256
-            | tag::LONG256 => {
-                // SAFETY: `dict.aux` holds `dict_len * dict.entry_size` readable bytes.
-                let bytes = unsafe {
-                    slice::from_raw_parts(dict.aux as *const u8, dict_len * dict.entry_size)
+                let null_u = match null_sentinel {
+                    Some(s) if ctx.pass_null => Some(s as $unsigned),
+                    _ => None,
                 };
-                Some(
-                    DictProbeFixedBytes {
-                        filter,
-                        data,
-                        probe_ty,
-                        elem_width: dict.entry_size,
-                        bytes,
-                        count: dict_len,
-                        out_bits,
+                probe_int_core!(
+                    simd,
+                    ctx,
+                    values,
+                    bounds,
+                    null_u,
+                    $unsigned,
+                    $vec,
+                    $lanes,
+                    $bitset_fn,
+                    null_sentinel
+                );
+            }
+        }
+    };
+    (unsigned, $task:ident, $unsigned:ty, $vec:ty, $lanes:literal, $bitset_fn:ident) => {
+        struct $task<'a, M: MaskSink>(ProbeCtx<'a, M>, &'a [$unsigned]);
+        impl<M: MaskSink> SimdTask for $task<'_, M> {
+            type Output = ();
+            #[inline(always)]
+            fn run<S: Simd>(self, simd: S) {
+                let Self(ctx, values) = self;
+                let mut bounds = None;
+                if ctx.data.has_non_null {
+                    let (lo, hi) = match ctx.data.minmax {
+                        MinMax::Unsigned32 { min, max } => {
+                            (min.max(1), max.min(<$unsigned>::MAX as u32))
+                        }
+                        _ => (1, <$unsigned>::MAX as u32),
+                    };
+                    if lo <= hi {
+                        bounds = Some((
+                            lo as $unsigned,
+                            (hi - lo) as $unsigned,
+                            ctx.pass_null.then_some(0 as $unsigned),
+                            false,
+                        ));
                     }
-                    .run(simd),
-                )
+                }
+                let null_u = if ctx.pass_null {
+                    Some(0 as $unsigned)
+                } else {
+                    None
+                };
+                probe_int_core!(
+                    simd, ctx, values, bounds, null_u, $unsigned, $vec, $lanes, $bitset_fn
+                );
+            }
+        }
+    };
+}
+
+macro_rules! impl_float_probe {
+    ($task:ident, $float:ty, $vec:ty, $mask_ty:ty, $lanes:literal) => {
+        struct $task<'a, M: MaskSink>(ProbeCtx<'a, M>, &'a [$float]);
+        impl<M: MaskSink> SimdTask for $task<'_, M> {
+            type Output = ();
+            #[inline(always)]
+            fn run<S: Simd>(self, simd: S) {
+                let Self(mut ctx, values) = self;
+                let (total, use_bloom, pass_null, has_nn) = (
+                    values.len(),
+                    ctx.data.bloom.is_active(),
+                    ctx.pass_null,
+                    ctx.data.has_non_null,
+                );
+                let (fmin, fmax, has_fin, has_ni, has_pi) = if !has_nn {
+                    (0.0, 0.0, false, false, false)
+                } else {
+                    match ctx.data.minmax {
+                        MinMax::Float64 {
+                            min,
+                            max,
+                            has_finite,
+                            has_neg_inf,
+                            has_pos_inf,
+                        } => (
+                            min as $float,
+                            max as $float,
+                            has_finite,
+                            has_neg_inf,
+                            has_pos_inf,
+                        ),
+                        _ => (<$float>::MIN, <$float>::MAX, true, true, true),
+                    }
+                };
+                let (vmin, vmax, vni, vpi) = (
+                    <$vec>::splat(fmin),
+                    <$vec>::splat(fmax),
+                    <$vec>::splat(<$float>::NEG_INFINITY),
+                    <$vec>::splat(<$float>::INFINITY),
+                );
+                let mut base = 0;
+                while base < total {
+                    let chunk_len = if use_bloom { CHUNK } else { WORD }.min(total - base);
+                    let n_words = chunk_len.div_ceil(WORD);
+                    let (mut in_range, mut null_mask) = ([0u64; 4], [0u64; 4]);
+                    for w in 0..n_words {
+                        let (w_off, w_len) = (w * WORD, WORD.min(chunk_len - w * WORD));
+                        let sl = &values[base + w_off..base + w_off + w_len];
+                        let (mut ir, mut nm) = (0u64, 0u64);
+                        if w_len == WORD {
+                            for (i, ch) in sl.as_chunks::<$lanes>().0.iter().enumerate() {
+                                let vf = <$vec>::from_array(*ch);
+                                if pass_null {
+                                    nm |= vf.is_nan().to_bitmask() << (i * $lanes);
+                                }
+                                let mut ok = <$mask_ty>::splat(false);
+                                if has_fin {
+                                    ok |= vf.simd_ge(vmin) & vf.simd_le(vmax);
+                                }
+                                if has_ni {
+                                    ok |= vf.simd_eq(vni);
+                                }
+                                if has_pi {
+                                    ok |= vf.simd_eq(vpi);
+                                }
+                                ir |= ok.to_bitmask() << (i * $lanes);
+                            }
+                        } else {
+                            for (i, &f) in sl.iter().enumerate() {
+                                if f.is_nan() {
+                                    if pass_null {
+                                        nm |= 1u64 << i;
+                                    }
+                                } else if has_nn && ctx.data.minmax.contains_float64(f as f64) {
+                                    ir |= 1u64 << i;
+                                }
+                            }
+                        }
+                        (in_range[w], null_mask[w]) = (ir, nm);
+                    }
+                    if use_bloom {
+                        ctx.eval_bloom_raw(
+                            simd,
+                            &values[base..base + chunk_len],
+                            &in_range,
+                            &null_mask,
+                            base,
+                        );
+                    } else {
+                        ctx.sink
+                            .emit(simd, in_range[0] | null_mask[0], base, chunk_len);
+                    }
+                    base += chunk_len;
+                }
+            }
+        }
+    };
+}
+
+impl_int_probe!(
+    signed,
+    SliceTaskI64,
+    i64,
+    u64,
+    u64x8,
+    8,
+    probe_i64_word_simd
+);
+impl_int_probe!(
+    signed,
+    SliceTaskI32,
+    i32,
+    u32,
+    u32x16,
+    16,
+    probe_i32_word_simd
+);
+impl_int_probe!(
+    signed,
+    SliceTaskI16,
+    i16,
+    u16,
+    u16x32,
+    32,
+    probe_i16_word_simd
+);
+impl_int_probe!(signed, SliceTaskI8, i8, u8, u8x64, 64, probe_i8_word_simd);
+impl_int_probe!(unsigned, SliceTaskU32, u32, u32x16, 16, probe_u32_word_simd);
+impl_int_probe!(unsigned, SliceTaskU16, u16, u16x32, 32, probe_u16_word_simd);
+impl_float_probe!(SliceTaskF32, f32, f32x16, mask32x16, 16);
+impl_float_probe!(SliceTaskF64, f64, f64x8, mask64x8, 8);
+
+struct SliceTaskCrossTs<'a, M: MaskSink>(ProbeCtx<'a, M>, &'a [i64], bool);
+impl<M: MaskSink> SimdTask for SliceTaskCrossTs<'_, M> {
+    type Output = ();
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) {
+        let Self(mut ctx, values, probe_is_nano) = self;
+        let (has_nn, pass_null) = (ctx.data.has_non_null, ctx.pass_null);
+        let use_bs = has_nn && ctx.data.exact_bitset.is_active();
+        let use_bl = !use_bs && has_nn && ctx.data.bloom.is_active();
+        let reg = if use_bs {
+            ctx.data.exact_bitset.reg_bitset::<S>()
+        } else {
+            None
+        };
+        let (mm_lo, mm_hi) = match ctx.data.minmax {
+            MinMax::Signed64 { min, max } if has_nn => (min, max),
+            _ => (i64::MIN + 1, i64::MAX),
+        };
+        let (u_min, u_span) = (mm_lo as u64, (mm_hi as u64).wrapping_sub(mm_lo as u64));
+        let (vnull, vinv, v7, vzero) = (
+            i64x8::splat(nulls::LONG),
+            i64x8::splat(INV_125),
+            i64x8::splat(7),
+            i64x8::splat(0),
+        );
+        let (vmin_m, vmax_m, vk, vneg_max) = (
+            i64x8::splat(MIN_MICRO_FOR_NANO),
+            i64x8::splat(MAX_MICRO_FOR_NANO),
+            i64x8::splat(1_000),
+            i64x8::splat(-MAX_MICRO_FOR_NANO),
+        );
+        let (vumin, vuspan, mut conv_buf, mut base) =
+            (u64x8::splat(u_min), u64x8::splat(u_span), [0i64; CHUNK], 0);
+        while base < values.len() {
+            let chunk_len = if use_bl { CHUNK } else { WORD }.min(values.len() - base);
+            let n_words = chunk_len.div_ceil(WORD);
+            let (mut in_range, mut null_mask) = ([0u64; 4], [0u64; 4]);
+            for w in 0..n_words {
+                let (w_off, w_len) = (w * WORD, WORD.min(chunk_len - w * WORD));
+                let (src, dst) = (
+                    &values[base + w_off..base + w_off + w_len],
+                    &mut conv_buf[w_off..w_off + w_len],
+                );
+                let (mut ir, mut nm) = (0u64, 0u64);
+                if w_len == WORD {
+                    for (i, (sc, dc)) in src
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .zip(dst.as_chunks_mut::<8>().0)
+                        .enumerate()
+                    {
+                        let v = i64x8::from_array(*sc);
+                        let is_n = v.simd_eq(vnull);
+                        if pass_null {
+                            nm |= is_n.to_bitmask() << (i * 8);
+                        }
+                        let (conv, valid) = if probe_is_nano {
+                            let m = (v >> 3) * vinv;
+                            (
+                                m,
+                                (v & v7).simd_eq(vzero)
+                                    & m.simd_ge(vneg_max)
+                                    & m.simd_le(vmax_m)
+                                    & !is_n,
+                            )
+                        } else {
+                            (v * vk, v.simd_ge(vmin_m) & v.simd_le(vmax_m) & !is_n)
+                        };
+                        *dc = valid.select(conv, vnull).to_array();
+                        if has_nn {
+                            ir |= (valid & (conv.cast::<u64>() - vumin).simd_le(vuspan))
+                                .to_bitmask()
+                                << (i * 8);
+                        }
+                    }
+                } else {
+                    for (i, (&v, d)) in src.iter().zip(dst.iter_mut()).enumerate() {
+                        if v == nulls::LONG {
+                            *d = nulls::LONG;
+                            if pass_null {
+                                nm |= 1u64 << i;
+                            }
+                        } else if let Some(c) = if probe_is_nano {
+                            nano_to_exact_micro(v)
+                        } else {
+                            micro_to_exact_nano(v)
+                        } {
+                            *d = c;
+                            if has_nn && (c as u64).wrapping_sub(u_min) <= u_span {
+                                ir |= 1u64 << i;
+                            }
+                        } else {
+                            *d = nulls::LONG;
+                        }
+                    }
+                }
+                (in_range[w], null_mask[w]) = (ir, nm);
+            }
+            if use_bs {
+                let m = if in_range[0] == 0 {
+                    null_mask[0]
+                } else {
+                    (ctx.data.exact_bitset.probe_i64_word_simd(
+                        simd,
+                        reg.as_ref(),
+                        &conv_buf[..chunk_len],
+                        Some(nulls::LONG),
+                        false,
+                    ) & in_range[0])
+                        | null_mask[0]
+                };
+                ctx.sink.emit(simd, m, base, chunk_len);
+            } else if use_bl {
+                ctx.eval_bloom_raw(simd, &conv_buf[..chunk_len], &in_range, &null_mask, base);
+            } else {
+                ctx.sink
+                    .emit(simd, in_range[0] | null_mask[0], base, chunk_len);
+            }
+            base += chunk_len;
+        }
+    }
+}
+
+/// Vectorized 8-wide 128-bit probe (`UUID`, `DECIMAL128`, `LONG128`, `INTERVAL`).
+struct ProbePair128Task<'a, M: MaskSink>(ProbeCtx<'a, M>, SqlType, &'a [u8], usize);
+impl<M: MaskSink> SimdTask for ProbePair128Task<'_, M> {
+    type Output = ();
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) {
+        let Self(mut ctx, probe_ty, bytes, total) = self;
+        let (has_nn, pass_null, tag) = (ctx.data.has_non_null, ctx.pass_null, probe_ty.tag());
+        let use_bl = has_nn && ctx.data.bloom.is_active();
+        let (vseed, vnull_min, vzero) = (
+            u64x8::splat(COLUMNS_SEED),
+            u64x8::splat(i64::MIN as u64),
+            u64x8::splat(0),
+        );
+        let dec_mm = match ctx.data.minmax {
+            MinMax::Signed128 { min, max } if tag == tag::DECIMAL128 && has_nn => {
+                Some((i128_to_decimal128(min), i128_to_decimal128(max)))
             }
             _ => None,
+        };
+        let uuid_mm = match ctx.data.minmax {
+            MinMax::Unsigned128 { min_hi, min_lo, max_hi, max_lo }
+                if matches!(tag, tag::UUID | tag::LONG128) && has_nn =>
+            {
+                Some((min_hi, min_lo, max_hi, max_lo))
+            }
+            _ => None,
+        };
+        let (ptr, mut base) = (bytes.as_ptr(), 0);
+        while base < total {
+            let chunk_len = if use_bl { CHUNK } else { WORD }.min(total - base);
+            let (mut cand, mut nulls) = ([0u64; 4], [0u64; 4]);
+            let full_words = chunk_len / WORD;
+            macro_rules! scan_words {
+                ($is_dec:expr, |$w0:ident, $w1:ident, $is_n:ident| $ok_expr:expr) => {
+                    for w in 0..full_words {
+                        let (mut cw, mut nw) = (0u64, 0u64);
+                        for sub in 0..8 {
+                            let idx = w * 8 + sub;
+                            // SAFETY: `base + (idx + 1) * 8 <= total` (`bytes` holds `total * 16` bytes).
+                            let [low, high] = unsafe {
+                                (ptr.add((base + idx * 8) * 16) as *const [u64x8; 2])
+                                    .read_unaligned()
+                            };
+                            let ($w0, $w1) = low.deinterleave(high);
+                            let $is_n = if $is_dec {
+                                $w0.simd_eq(vnull_min) & $w1.simd_eq(vzero)
+                            } else {
+                                $w0.simd_eq(vnull_min) & $w1.simd_eq(vnull_min)
+                            };
+                            let ok = $ok_expr;
+                            cw |= ok.to_bitmask() << (sub * 8);
+                            if pass_null {
+                                nw |= $is_n.to_bitmask() << (sub * 8);
+                            }
+                            if use_bl {
+                                let h = finish_hashes::<8>(fold_words::<8>(
+                                    fold_words::<8>(vseed, $w0),
+                                    $w1,
+                                ));
+                                ctx.hashes[idx * 8..idx * 8 + 8].copy_from_slice(&h.to_array());
+                            }
+                        }
+                        (cand[w], nulls[w]) = (cw, nw);
+                    }
+                };
+            }
+            if !has_nn {
+                scan_words!(tag == tag::DECIMAL128, |_w0, _w1, _is_n| mask64x8::splat(
+                    false
+                ));
+            } else if let Some((mn, mx)) = dec_mm {
+                let (mnh, mnl, mxh, mxl) = (
+                    i64x8::splat(mn[0] as i64),
+                    u64x8::splat(mn[1]),
+                    i64x8::splat(mx[0] as i64),
+                    u64x8::splat(mx[1]),
+                );
+                scan_words!(true, |w0, w1, is_n| {
+                    let hs = w0.cast::<i64>();
+                    !is_n
+                        & (hs.simd_gt(mnh) | (hs.simd_eq(mnh) & w1.simd_ge(mnl)))
+                        & (hs.simd_lt(mxh) | (hs.simd_eq(mxh) & w1.simd_le(mxl)))
+                });
+            } else if let Some((mnh, mnl, mxh, mxl)) = uuid_mm {
+                let (vmnh, vmnl, vmxh, vmxl) = (
+                    u64x8::splat(mnh),
+                    u64x8::splat(mnl),
+                    u64x8::splat(mxh),
+                    u64x8::splat(mxl),
+                );
+                scan_words!(false, |w0, w1, is_n| {
+                    !is_n
+                        & (w1.simd_gt(vmnh) | (w1.simd_eq(vmnh) & w0.simd_ge(vmnl)))
+                        & (w1.simd_lt(vmxh) | (w1.simd_eq(vmxh) & w0.simd_le(vmxl)))
+                });
+            } else {
+                scan_words!(tag == tag::DECIMAL128, |_w0, _w1, is_n| !is_n);
+            }
+            for row in full_words * WORD..chunk_len {
+                // SAFETY: `base + row < total`.
+                let w = unsafe { (ptr.add((base + row) * 16) as *const [u64; 2]).read_unaligned() };
+                let bit = 1u64 << (row & 63);
+                if if tag == tag::DECIMAL128 {
+                    decimal128_to_i128(w) == i128::MIN
+                } else {
+                    is_uuid_null(w)
+                } {
+                    if pass_null {
+                        nulls[row >> 6] |= bit;
+                    }
+                } else if has_nn {
+                    let in_r = match ctx.data.minmax {
+                        MinMax::Signed128 { min, max } if tag == tag::DECIMAL128 => {
+                            (min..=max).contains(&decimal128_to_i128(w))
+                        }
+                        MinMax::Unsigned128 { min_hi, min_lo, max_hi, max_lo }
+                            if matches!(tag, tag::UUID | tag::LONG128) =>
+                        {
+                            (w[1], w[0]) >= (min_hi, min_lo) && (w[1], w[0]) <= (max_hi, max_lo)
+                        }
+                        _ => true,
+                    };
+                    if in_r {
+                        cand[row >> 6] |= bit;
+                        if use_bl {
+                            ctx.hashes[row] = hash_pair_words(w);
+                        }
+                    }
+                }
+            }
+            if use_bl {
+                ctx.eval_bloom_prehashed(simd, &cand, &nulls, chunk_len, base);
+            } else {
+                ctx.sink.emit(simd, cand[0] | nulls[0], base, chunk_len);
+            }
+            base += chunk_len;
         }
     }
 }
 
-/// Validates up to 64 `layout::DICT` `i32` codes via SIMD `i32x16`/`u32x16` and looks up passing
-/// bits directly from `words` (zero second load of `codes`). Returns `Err((lane, bad_code))` on
-/// the first out-of-range code (`code != -1 && (code as u32) >= dict_len`).
+/// Vectorized `VARCHAR`/`VARCHAR_SLICE` probe routed through `key_columns::hash_utf8_chunk`.
+struct ProbeVarcharTask<'a, M: MaskSink>(ProbeCtx<'a, M>, &'a [View]);
+impl<M: MaskSink> SimdTask for ProbeVarcharTask<'_, M> {
+    type Output = ();
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) {
+        let Self(mut ctx, views) = self;
+        let (has_nn, pass_null) = (ctx.data.has_non_null, ctx.pass_null);
+        if has_nn && ctx.data.bloom.is_active() {
+            let mut base = 0;
+            while base < views.len() {
+                let chunk_len = CHUNK.min(views.len() - base);
+                let n_words = chunk_len.div_ceil(WORD);
+                // SAFETY: `views` came from `ColumnReader::load`.
+                let nm = unsafe { hash_utf8_chunk(&views[base..base + chunk_len], ctx.hashes) };
+                let (mut cand, mut nulls) = ([0u64; 4], [0u64; 4]);
+                for w in 0..n_words {
+                    let valid = first_rows(WORD.min(chunk_len - w * WORD));
+                    cand[w] = !nm[w] & valid;
+                    if pass_null {
+                        nulls[w] = nm[w] & valid;
+                    }
+                }
+                ctx.eval_bloom_prehashed(simd, &cand, &nulls, chunk_len, base);
+                base += chunk_len;
+            }
+            return;
+        }
+        let use_ex = ctx.data.exact_values.is_valid() && ctx.data.exact_values.count() > 0;
+        let mut base = 0;
+        while base < views.len() {
+            let (len, mut m) = (WORD.min(views.len() - base), 0u64);
+            for (i, &v) in views[base..base + len].iter().enumerate() {
+                let hit = if v.is_null() {
+                    pass_null
+                } else if !has_nn {
+                    false
+                } else {
+                    let b = unsafe { v.bytes(SqlType::VARCHAR) };
+                    if use_ex {
+                        ctx.data.exact_values.contains_utf8(b)
+                    } else {
+                        ctx.data.minmax.contains_utf8(b)
+                    }
+                };
+                m |= (hit as u64) << i;
+            }
+            ctx.sink.emit(simd, m, base, len);
+            base += len;
+        }
+    }
+}
+
+/// Unified prober for cold/wide types: `BOOLEAN`, `DECIMAL256`, `LONG256`, `STRING`, `BINARY`, `ARRAY`, `NULL`.
+struct ProbeOtherTask<'a, M: MaskSink>(
+    ProbeCtx<'a, M>,
+    SqlType,
+    &'a [u8],
+    usize,
+    Option<&'a mut AcVec<u8>>,
+);
+impl<M: MaskSink> SimdTask for ProbeOtherTask<'_, M> {
+    type Output = KernelResult<()>;
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
+        let Self(mut ctx, ty, bytes, total, mut utf8_buf) = self;
+        let (has_nn, pass_null) = (ctx.data.has_non_null, ctx.pass_null);
+        if matches!(ty.tag(), tag::BOOLEAN | tag::NULL) {
+            let (pf, pt) = if ty.tag() == tag::NULL {
+                (pass_null, pass_null)
+            } else {
+                (
+                    probe_single_i64_scalar(ctx.data, 0),
+                    probe_single_i64_scalar(ctx.data, 1),
+                )
+            };
+            for base in (0..total).step_by(WORD) {
+                let len = WORD.min(total - base);
+                let m = match (pf, pt) {
+                    (true, true) => first_rows(len),
+                    (false, false) => 0,
+                    _ => {
+                        let nz = bytes[base..base + len]
+                            .iter()
+                            .enumerate()
+                            .fold(0u64, |acc, (i, &b)| acc | (((b != 0) as u64) << i));
+                        if pt {
+                            nz
+                        } else {
+                            !nz & first_rows(len)
+                        }
+                    }
+                };
+                ctx.sink.emit(simd, m, base, len);
+            }
+            return Ok(());
+        }
+        let use_bl = has_nn && ctx.data.bloom.is_active();
+        let use_ex =
+            !use_bl && ctx.data.exact_values.is_valid() && ctx.data.exact_values.count() > 0;
+        let (ptr, mut base) = (bytes.as_ptr(), 0);
+        while base < total {
+            let chunk_len = if use_bl { CHUNK } else { WORD }.min(total - base);
+            let (mut cand, mut nulls) = ([0u64; 4], [0u64; 4]);
+            match ty.tag() {
+                tag::DECIMAL256 | tag::LONG256 => {
+                    let is_dec = ty.tag() == tag::DECIMAL256;
+                    for idx in 0..chunk_len {
+                        let w = unsafe {
+                            (ptr.add((base + idx) * 32) as *const [u64; 4]).read_unaligned()
+                        };
+                        let bit = 1u64 << (idx & 63);
+                        if if is_dec {
+                            is_decimal256_null(w)
+                        } else {
+                            is_long256_null(w)
+                        } {
+                            if pass_null {
+                                nulls[idx >> 6] |= bit;
+                            }
+                        } else if has_nn
+                            && !matches!(ctx.data.minmax, MinMax::Signed256 { min, max } if is_dec && (cmp_decimal256(w, min) == Ordering::Less || cmp_decimal256(w, max) == Ordering::Greater))
+                        {
+                            cand[idx >> 6] |= bit;
+                            if use_bl {
+                                ctx.hashes[idx] = hash_quad_words(w);
+                            }
+                        }
+                    }
+                }
+                tag::STRING => {
+                    let Some(buf) = utf8_buf.as_deref_mut() else {
+                        return Ok(());
+                    };
+                    for idx in 0..chunk_len {
+                        let view = unsafe {
+                            (ptr.add((base + idx) * size_of::<View>()) as *const View)
+                                .read_unaligned()
+                        };
+                        let bit = 1u64 << (idx & 63);
+                        if view.is_null() {
+                            if pass_null {
+                                nulls[idx >> 6] |= bit;
+                            }
+                        } else if has_nn {
+                            utf16_bytes_to_canonical_utf8(
+                                Utf16::bytes(unsafe { view.units::<Utf16>() }),
+                                buf,
+                            )?;
+                            if use_bl {
+                                ctx.hashes[idx] = hash_utf8(buf);
+                                cand[idx >> 6] |= bit;
+                            } else if if use_ex {
+                                ctx.data.exact_values.contains_utf8(buf)
+                            } else {
+                                ctx.data.minmax.contains_utf8(buf)
+                            } {
+                                cand[idx >> 6] |= bit;
+                            }
+                        }
+                    }
+                }
+                tag::BINARY | tag::ARRAY => {
+                    let is_arr = ty.tag() == tag::ARRAY;
+                    for idx in 0..chunk_len {
+                        let v = unsafe {
+                            (ptr.add((base + idx) * size_of::<View>()) as *const View)
+                                .read_unaligned()
+                        };
+                        let bit = 1u64 << (idx & 63);
+                        if v.is_null() {
+                            if pass_null {
+                                nulls[idx >> 6] |= bit;
+                            }
+                        } else if has_nn {
+                            cand[idx >> 6] |= bit;
+                            if use_bl {
+                                ctx.hashes[idx] = if is_arr {
+                                    unsafe { hash_array(v, ty) }
+                                } else {
+                                    hash_var(unsafe { v.bytes(SqlType::BINARY) })
+                                };
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if use_bl {
+                ctx.eval_bloom_prehashed(simd, &cand, &nulls, chunk_len, base);
+            } else {
+                ctx.sink.emit(simd, cand[0] | nulls[0], base, chunk_len);
+            }
+            base += chunk_len;
+        }
+        Ok(())
+    }
+}
+
+unsafe fn probe_typed_raw_slice<M: MaskSink>(
+    tier: Tier,
+    ctx: ProbeCtx<'_, M>,
+    filter_ty: SqlType,
+    probe_ty: SqlType,
+    ptr: *const u8,
+    len: usize,
+) -> bool {
+    macro_rules! sl {
+        ($t:ty) => {
+            unsafe { slice::from_raw_parts(ptr as *const $t, len) }
+        };
+    }
+    match probe_ty.tag() {
+        tag::BYTE => dispatch(
+            tier,
+            SliceTaskI8(ProbeCtx { pass_null: false, ..ctx }, sl!(i8), None),
+        ),
+        tag::SHORT => dispatch(
+            tier,
+            SliceTaskI16(ProbeCtx { pass_null: false, ..ctx }, sl!(i16), None),
+        ),
+        tag::DECIMAL8 => dispatch(tier, SliceTaskI8(ctx, sl!(i8), Some(i8::MIN))),
+        tag::DECIMAL16 => dispatch(tier, SliceTaskI16(ctx, sl!(i16), Some(i16::MIN))),
+        tag::INT | tag::DECIMAL32 => dispatch(tier, SliceTaskI32(ctx, sl!(i32), Some(nulls::INT))),
+        tag::LONG | tag::DATE | tag::DECIMAL64 => {
+            dispatch(tier, SliceTaskI64(ctx, sl!(i64), Some(nulls::LONG)))
+        }
+        tag::TIMESTAMP if probe_ty == filter_ty => {
+            dispatch(tier, SliceTaskI64(ctx, sl!(i64), Some(nulls::LONG)))
+        }
+        tag::TIMESTAMP => dispatch(
+            tier,
+            SliceTaskCrossTs(ctx, sl!(i64), probe_ty == SqlType::TIMESTAMP_NANO),
+        ),
+        tag::CHAR => dispatch(tier, SliceTaskU16(ctx, sl!(u16))),
+        tag::IPV4 => dispatch(tier, SliceTaskU32(ctx, sl!(u32))),
+        tag::FLOAT => dispatch(tier, SliceTaskF32(ctx, sl!(f32))),
+        tag::DOUBLE => dispatch(tier, SliceTaskF64(ctx, sl!(f64))),
+        tag::GEOBYTE => dispatch(tier, SliceTaskI8(ctx, sl!(i8), Some(-1))),
+        tag::GEOSHORT => dispatch(tier, SliceTaskI16(ctx, sl!(i16), Some(-1))),
+        tag::GEOINT => dispatch(tier, SliceTaskI32(ctx, sl!(i32), Some(-1))),
+        tag::GEOLONG => dispatch(tier, SliceTaskI64(ctx, sl!(i64), Some(-1))),
+        tag::DECIMAL128 | tag::UUID | tag::LONG128 | tag::INTERVAL => dispatch(
+            tier,
+            ProbePair128Task(
+                ctx,
+                probe_ty,
+                unsafe { slice::from_raw_parts(ptr, len * 16) },
+                len,
+            ),
+        ),
+        tag::BOOLEAN => {
+            let _ = dispatch(
+                tier,
+                ProbeOtherTask(
+                    ctx,
+                    probe_ty,
+                    unsafe { slice::from_raw_parts(ptr, len) },
+                    len,
+                    None,
+                ),
+            );
+        }
+        tag::DECIMAL256 | tag::LONG256 => {
+            let _ = dispatch(
+                tier,
+                ProbeOtherTask(
+                    ctx,
+                    probe_ty,
+                    unsafe { slice::from_raw_parts(ptr, len * 32) },
+                    len,
+                    None,
+                ),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_typed_vector<M: MaskSink>(
+    tier: Tier,
+    ctx: ProbeCtx<'_, M>,
+    filter_ty: SqlType,
+    probe_ty: SqlType,
+    vec: &Vector,
+    probe_symbols: Option<Symbols>,
+    rows: usize,
+    utf8_buf: &mut AcVec<u8>,
+) -> KernelResult<()> {
+    match probe_ty.tag() {
+        tag::SYMBOL => dispatch(
+            tier,
+            ProbeSymbolSliceTask(
+                ctx.data,
+                &vec.values::<i32>()?[..rows],
+                probe_symbols,
+                ctx.pass_null,
+                ctx.sink,
+                utf8_buf,
+            ),
+        ),
+        tag::VARCHAR | tag::VARCHAR_SLICE => {
+            dispatch(tier, ProbeVarcharTask(ctx, &vec.values::<View>()?[..rows]));
+            Ok(())
+        }
+        tag::STRING | tag::BINARY | tag::ARRAY | tag::NULL => dispatch(
+            tier,
+            ProbeOtherTask(ctx, probe_ty, vec.bytes(), rows, Some(utf8_buf)),
+        ),
+        _ => {
+            if !unsafe {
+                probe_typed_raw_slice(tier, ctx, filter_ty, probe_ty, vec.bytes().as_ptr(), rows)
+            } {
+                return Err(KernelError::invalid(format!(
+                    "unsupported probe key type {probe_ty}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[inline(always)]
+fn probe_single_i64_scalar(data: &FilterData, v: i64) -> bool {
+    if !data.has_non_null {
+        return false;
+    }
+    if data.exact_bitset.is_active() {
+        return data.exact_bitset.contains_raw(v as u64);
+    }
+    if let MinMax::Signed64 { min, max } = data.minmax {
+        if v < min || v > max {
+            return false;
+        }
+    }
+    !data.bloom.is_active() || data.bloom.probe_hash(hash_word(v as u64))
+}
+
+// =============================================================================
+// Cached `layout::DICT` single-key fast path & `SYMBOL` slice prober
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn build_dict_cache(
+    tier: Tier,
+    data: &FilterData,
+    filter_ty: SqlType,
+    probe_ty: SqlType,
+    col_idx: u32,
+    dict: &DictInput<'_>,
+    pass_null: bool,
+    out_bits: &mut [u64],
+    words: &mut Words,
+    hashes: &mut [u64; CHUNK],
+) -> Option<usize> {
+    let dict_len = dict.dict_len as usize;
+    if dict_len == 0 {
+        return Some(0);
+    }
+    let mut sink = BitSink { out_bits, passed: 0 };
+    if probe_ty.tag() == tag::VARCHAR {
+        let bloom_opt = data.bloom.is_active().then_some(&data.bloom);
+        for base in (0..dict_len).step_by(WORD) {
+            let (len, mut m) = (WORD.min(dict_len - base), 0u64);
+            for i in 0..len {
+                let Ok(view) = (unsafe { dict.view_of_entry((base + i) as u32, col_idx) }) else {
+                    return None;
+                };
+                let hit = if view.is_null() {
+                    pass_null
+                } else if data.has_non_null {
+                    match_utf8_bytes(
+                        unsafe { view.bytes(SqlType::VARCHAR) },
+                        &data.minmax,
+                        &data.exact_values,
+                        bloom_opt,
+                    )
+                } else {
+                    false
+                };
+                m |= (hit as u64) << i;
+            }
+            sink.out_bits[base >> 6] = m;
+            sink.passed += m.count_ones() as usize;
+        }
+        return Some(sink.passed);
+    }
+    let ctx = ProbeCtx { data, pass_null, sink: &mut sink, words, hashes };
+    unsafe {
+        probe_typed_raw_slice(
+            tier,
+            ctx,
+            filter_ty,
+            probe_ty,
+            dict.aux as *const u8,
+            dict_len,
+        )
+    }
+    .then_some(sink.passed)
+}
+
 #[inline(always)]
 fn eval_dict_codes_word(
     codes: &[i32],
@@ -1480,78 +2261,48 @@ fn eval_dict_codes_word(
     all_hit: bool,
     pass_neg1: bool,
 ) -> Result<u64, (usize, i32)> {
-    let len = codes.len();
-    if len == WORD {
-        let vneg1 = i32x16::splat(-1);
-        let vlen = u32x16::splat(dict_len);
-        let vzero = u32x16::splat(0);
-        let words_ptr = words.as_ptr();
-        let mut hits = 0u64;
+    if codes.len() == WORD {
+        let (vneg1, vlen, vzero, mut hits) = (
+            i32x16::splat(-1),
+            u32x16::splat(dict_len),
+            u32x16::splat(0),
+            0u64,
+        );
         for (c_idx, ch) in codes.as_chunks::<16>().0.iter().enumerate() {
             let vi = i32x16::from_array(*ch);
             let vu = vi.cast::<u32>();
-            let is_neg1 = vi.simd_eq(vneg1);
-            let in_bounds = vu.simd_lt(vlen);
-            let bad = !(in_bounds | is_neg1);
+            let (is_neg1, in_b) = (vi.simd_eq(vneg1), vu.simd_lt(vlen));
+            let bad = !(in_b | is_neg1);
             if bad.any() {
                 let j = bad.to_bitmask().trailing_zeros() as usize;
                 return Err((c_idx * 16 + j, ch[j]));
             }
-            if all_miss {
-                if pass_neg1 {
-                    hits |= is_neg1.to_bitmask() << (c_idx * 16);
-                }
+            let mut h = if all_miss {
+                0
             } else if all_hit {
-                if pass_neg1 {
-                    hits |= 0xFFFFu64 << (c_idx * 16);
-                } else {
-                    hits |= in_bounds.to_bitmask() << (c_idx * 16);
-                }
+                in_b.to_bitmask()
             } else {
-                let ok_mask = in_bounds.to_bitmask();
-                if ok_mask != 0 {
-                    let mut h = 0u64;
-                    if ok_mask.count_ones() <= 4 {
-                        let mut rem = ok_mask;
-                        while rem != 0 {
-                            let j = rem.trailing_zeros() as usize;
-                            rem &= rem - 1;
-                            let code = ch[j] as u32;
-                            // SAFETY: `in_bounds` guarantees `code < dict_len`, so `(code >> 6) < words.len()`.
-                            let w = unsafe { *words_ptr.add((code >> 6) as usize) };
-                            h |= ((w >> (code & 63)) & 1) << j;
-                        }
-                    } else {
-                        let c_safe = in_bounds.select(vu, vzero).to_array();
-                        let mut j = 0usize;
-                        while j < 16 {
-                            // SAFETY: `!all_miss && !all_hit` implies `dict_len > 0` (`words` non-empty)
-                            // and every `c_safe` lane is `< dict_len`.
-                            unsafe {
-                                let c0 = *c_safe.get_unchecked(j);
-                                let c1 = *c_safe.get_unchecked(j + 1);
-                                let c2 = *c_safe.get_unchecked(j + 2);
-                                let c3 = *c_safe.get_unchecked(j + 3);
-                                let b0 = (*words_ptr.add((c0 >> 6) as usize) >> (c0 & 63)) & 1;
-                                let b1 = (*words_ptr.add((c1 >> 6) as usize) >> (c1 & 63)) & 1;
-                                let b2 = (*words_ptr.add((c2 >> 6) as usize) >> (c2 & 63)) & 1;
-                                let b3 = (*words_ptr.add((c3 >> 6) as usize) >> (c3 & 63)) & 1;
-                                h |= (b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)) << j;
-                            }
-                            j += 4;
-                        }
-                        h &= ok_mask;
+                let ok_mask = in_b.to_bitmask();
+                if ok_mask == 0 {
+                    0
+                } else {
+                    unsafe {
+                        lookup_chunk(
+                            words.as_ptr(),
+                            0,
+                            in_b.select(vu, vzero).to_array(),
+                            ok_mask,
+                        )
                     }
-                    hits |= h << (c_idx * 16);
                 }
-                if pass_neg1 {
-                    hits |= is_neg1.to_bitmask() << (c_idx * 16);
-                }
+            };
+            if pass_neg1 {
+                h |= is_neg1.to_bitmask();
             }
+            hits |= h << (c_idx * 16);
         }
         return Ok(hits);
     }
-
     let mut hits = 0u64;
     for (i, &code) in codes.iter().enumerate() {
         if code == -1 {
@@ -1559,14 +2310,8 @@ fn eval_dict_codes_word(
                 hits |= 1u64 << i;
             }
         } else if (code as u32) < dict_len {
-            let hit = if all_miss {
-                false
-            } else if all_hit {
-                true
-            } else {
-                let c = code as usize;
-                ((words[c >> 6] >> (c & 63)) & 1) != 0
-            };
+            let hit =
+                !all_miss && (all_hit || ((words[code as usize >> 6] >> (code & 63)) & 1) != 0);
             hits |= (hit as u64) << i;
         } else {
             return Err((i, code));
@@ -1575,109 +2320,67 @@ fn eval_dict_codes_word(
     Ok(hits)
 }
 
-struct ProbeDictCodesTask<'a, 'o> {
-    dict: &'a DictInput<'a>,
-    col_idx: u32,
-    active_count: usize,
-    words: &'a [u64],
-    all_miss: bool,
-    all_hit: bool,
-    pass_neg1: bool,
-    input_selection: Option<&'a [u32]>,
-    out: &'a mut RowList<'o>,
-}
-
+struct ProbeDictCodesTask<'a, 'o>(
+    &'a DictInput<'a>,
+    u32,
+    usize,
+    &'a DictCacheEntry,
+    bool,
+    Option<&'a [u32]>,
+    &'a mut RowList<'o>,
+);
 impl SimdTask for ProbeDictCodesTask<'_, '_> {
     type Output = KernelResult<()>;
-
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
-        let Self {
-            dict,
-            col_idx,
-            active_count,
-            words,
-            all_miss,
-            all_hit,
-            pass_neg1,
-            input_selection,
-            out,
-        } = self;
-        let dict_len = dict.dict_len;
-        match dict.mapping {
-            Mapping::Empty => Ok(()),
-            Mapping::Shared(_) => Ok(()),
-            Mapping::Run { start, step: 1 } => {
-                let codes = dict.codes_slice(start as usize, active_count);
-                let mut base = 0usize;
-                while base < active_count {
-                    let len = WORD.min(active_count - base);
-                    let mask = eval_dict_codes_word(
-                        &codes[base..base + len],
-                        dict_len,
-                        words,
-                        all_miss,
-                        all_hit,
-                        pass_neg1,
-                    )
-                    .map_err(|(lane, bad)| {
-                        DictInput::invalid_code(
-                            col_idx,
-                            start as usize + base + lane,
-                            bad,
-                            dict_len,
-                        )
-                    })?;
-                    emit_word(simd, out, mask, base, len, input_selection);
-                    base += len;
-                }
-                Ok(())
-            }
-            _ => {
-                let mut code_buf = [0i32; WORD];
-                let mut base = 0usize;
-                while base < active_count {
-                    let len = WORD.min(active_count - base);
-                    for (i, slot) in code_buf[..len].iter_mut().enumerate() {
-                        *slot = dict.code_at_physical(dict.mapping.physical(base + i));
-                    }
-                    let mask = eval_dict_codes_word(
-                        &code_buf[..len],
-                        dict_len,
-                        words,
-                        all_miss,
-                        all_hit,
-                        pass_neg1,
-                    )
-                    .map_err(|(lane, bad)| {
-                        DictInput::invalid_code(
-                            col_idx,
-                            dict.mapping.physical(base + lane),
-                            bad,
-                            dict_len,
-                        )
-                    })?;
-                    emit_word(simd, out, mask, base, len, input_selection);
-                    base += len;
-                }
-                Ok(())
-            }
+        let Self(dict, col_idx, active_count, slot, pass_neg1, input_selection, out) = self;
+        if matches!(dict.mapping, Mapping::Empty | Mapping::Shared(_)) {
+            return Ok(());
         }
+        let (run_slice, mut buf, mut base) = (
+            match dict.mapping {
+                Mapping::Run { start, step: 1 } => Some((
+                    start as usize,
+                    dict.codes_slice(start as usize, active_count),
+                )),
+                _ => None,
+            },
+            [0i32; WORD],
+            0,
+        );
+        while base < active_count {
+            let len = WORD.min(active_count - base);
+            let slice = if let Some((_, codes)) = run_slice {
+                &codes[base..base + len]
+            } else {
+                for (i, s) in buf[..len].iter_mut().enumerate() {
+                    *s = dict.code_at_physical(dict.mapping.physical(base + i));
+                }
+                &buf[..len]
+            };
+            let m = eval_dict_codes_word(
+                slice,
+                dict.dict_len,
+                &slot.words,
+                slot.all_miss,
+                slot.all_hit,
+                pass_neg1,
+            )
+            .map_err(|(l, b)| {
+                DictInput::invalid_code(col_idx, dict.mapping.physical(base + l), b, dict.dict_len)
+            })?;
+            emit_word(simd, out, m, base, len, input_selection);
+            base += len;
+        }
+        Ok(())
     }
 }
 
-/// Probing fast path for `layout::DICT` columns: evaluates the `dict_len` unique entries once per
-/// `(filter, generation, dict_id)` into a cached L1 bitset on `ProbeScratch`, then scans batch
-/// codes directly without decompressing, hashing, or re-probing repeated dictionary values.
-///
-/// Returns `Ok(None)` to fall back transparently to `ColumnReader::load` on OOM or on a malformed
-/// unreferenced `VARCHAR` dictionary entry.
 #[allow(clippy::too_many_arguments)]
 unsafe fn try_probe_single_dict_cached(
-    tier: Tier,
     filter: &RuntimeFilter,
     data: &FilterData,
-    _filter_ty: SqlType,
+    filter_ty: SqlType,
     probe_ty: SqlType,
     desc: &ColumnDesc,
     col_idx: u32,
@@ -1687,77 +2390,65 @@ unsafe fn try_probe_single_dict_cached(
     out_selection: &mut [u32],
     scratch: &mut ProbeScratch,
 ) -> KernelResult<Option<usize>> {
-    let effective = match input_selection {
-        Some(sel) => unsafe { compose_desc_for_selection(desc, sel, &mut scratch.composed) }?,
+    let eff = match input_selection {
+        Some(s) => unsafe { compose_desc_for_selection(desc, s, &mut scratch.composed) }?,
         None => *desc,
     };
-    // SAFETY: forwarded to caller; `DictInput::parse` validates all descriptor bounds & mapping.
     let dict = unsafe {
         DictInput::parse(
-            &effective,
+            &eff,
             col_idx,
             probe_ty,
             active_count,
             Sel::All(active_count),
         )
     }?;
-    // For non-nullable `BOOLEAN` / `BYTE` / `SHORT`, `code == -1` materializes as `0`/`false`.
     let pass_neg1 = if is_nullable_type(probe_ty) {
         pass_null
     } else {
         filter.passes_zero_value()
     };
-
     let key = DictCacheKey {
-        filter_ptr: filter as *const RuntimeFilter as usize,
         filter_gen: filter.generation(),
         dict_id: dict.dict_id,
         dict_len: dict.dict_len,
         probe_ty,
     };
-
     let slot_idx = if let Some(idx) = scratch.dict_cache.iter().position(|e| e.key == key) {
         idx
     } else {
         let idx = scratch.dict_cache_next;
         scratch.dict_cache_next = (idx + 1) % DICT_CACHE_SLOTS;
-        let slot = &mut scratch.dict_cache[idx];
-        slot.key = DictCacheKey::EMPTY;
-        slot.all_miss = false;
-        slot.all_hit = false;
+        let ProbeScratch { dict_cache, words, hashes, .. } = scratch;
+        let slot = &mut dict_cache[idx];
+        (slot.key, slot.all_miss, slot.all_hit) = (DictCacheKey::EMPTY, false, false);
+        slot.words.clear();
         let dict_len = dict.dict_len as usize;
         if dict_len == 0 {
-            slot.words.clear();
-            slot.all_miss = true;
-            slot.key = key;
+            (slot.all_miss, slot.key) = (true, key);
         } else {
-            let words_needed = dict_len.div_ceil(WORD);
-            slot.words.clear();
-            if slot.words.resize(words_needed, 0).is_err() {
+            if slot.words.resize(dict_len.div_ceil(WORD), 0).is_err() {
                 let _ = take_last_alloc_error();
                 return Ok(None);
             }
-            let Some(passed) = dispatch(
-                tier,
-                BuildDictCacheTask {
-                    filter,
-                    data,
-                    probe_ty,
-                    col_idx,
-                    dict: &dict,
-                    pass_null,
-                    out_bits: &mut slot.words,
-                },
+            let Some(passed) = build_dict_cache(
+                filter.tier,
+                data,
+                filter_ty,
+                probe_ty,
+                col_idx,
+                &dict,
+                pass_null,
+                &mut slot.words,
+                words,
+                hashes,
             ) else {
                 return Ok(None);
             };
-            slot.all_miss = passed == 0;
-            slot.all_hit = passed == dict_len;
-            slot.key = key;
+            (slot.all_miss, slot.all_hit, slot.key) = (passed == 0, passed == dict_len, key);
         }
         idx
     };
-
     let slot = &scratch.dict_cache[slot_idx];
     if let Mapping::Shared(physical) = dict.mapping {
         let code = dict.code_at_physical(physical);
@@ -1771,3196 +2462,165 @@ unsafe fn try_probe_single_dict_cached(
         }
         let passes = if code == -1 {
             pass_neg1
-        } else if slot.all_miss {
-            false
-        } else if slot.all_hit {
-            true
         } else {
-            let c = code as usize;
-            ((slot.words[c >> 6] >> (c & 63)) & 1) != 0
+            !slot.all_miss
+                && (slot.all_hit || ((slot.words[code as usize >> 6] >> (code & 63)) & 1) != 0)
         };
-        return if passes {
-            Ok(Some(emit_all(
-                active_count,
-                input_selection,
-                out_selection,
-            )?))
+        return Ok(Some(if passes {
+            emit_all(active_count, input_selection, out_selection)?
         } else {
-            Ok(Some(0))
-        };
+            0
+        }));
     }
-
     let mut out = RowList::new(out_selection);
     dispatch(
-        tier,
-        ProbeDictCodesTask {
-            dict: &dict,
+        filter.tier,
+        ProbeDictCodesTask(
+            &dict,
             col_idx,
             active_count,
-            words: &slot.words,
-            all_miss: slot.all_miss,
-            all_hit: slot.all_hit,
+            slot,
             pass_neg1,
             input_selection,
-            out: &mut out,
-        },
+            &mut out,
+        ),
     )?;
     Ok(Some(out.count()))
 }
 
-/// Zero-copy contiguous fast path for fixed-width columns (`index == 0, step == 1, no errors`).
-#[allow(clippy::too_many_arguments)]
-unsafe fn try_probe_single_contiguous(
-    tier: Tier,
-    data: &FilterData,
-    filter_ty: SqlType,
-    probe_ty: SqlType,
-    desc: &ColumnDesc,
-    pass_null: bool,
-    rows: usize,
-    out_selection: &mut [u32],
-    scratch: &mut ProbeScratch,
-) -> KernelResult<Option<usize>> {
-    match probe_ty.tag() {
-        tag::LONG | tag::DATE | tag::DECIMAL64 => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i64>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeI64SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: Some(nulls::LONG),
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::TIMESTAMP => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i64>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            if filter_ty == probe_ty {
-                dispatch(
-                    tier,
-                    ProbeI64SliceTask {
-                        data,
-                        vals,
-                        null_sentinel: Some(nulls::LONG),
-                        pass_null,
-                        errors: &[],
-                        input_selection: None,
-                        out: &mut out,
-                        words: &mut scratch.words,
-                        hashes: &mut scratch.hashes,
-                    },
-                );
-            } else {
-                dispatch(
-                    tier,
-                    ProbeCrossTsSliceTask {
-                        data,
-                        filter_ty,
-                        probe_ty,
-                        vals,
-                        pass_null,
-                        errors: &[],
-                        input_selection: None,
-                        out: &mut out,
-                        words: &mut scratch.words,
-                        hashes: &mut scratch.hashes,
-                    },
-                );
-            }
-            Ok(Some(out.count()))
-        }
-        tag::INT | tag::DECIMAL32 => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i32>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeI32SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: Some(nulls::INT),
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::SHORT => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i16>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeI16SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: None,
-                    pass_null: false,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::DECIMAL16 => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i16>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeI16SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: Some(i16::MIN),
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::BYTE => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i8>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeI8SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: None,
-                    pass_null: false,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::DECIMAL8 => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i8>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeI8SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: Some(i8::MIN),
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::BOOLEAN => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<u8>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeBoolSliceTask {
-                    data,
-                    vals,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::IPV4 => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<u32>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeU32SliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::CHAR => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<u16>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeU16SliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::FLOAT => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<f32>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeF32SliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::DOUBLE => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<f64>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeF64SliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::GEOBYTE => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i8>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeGeoByteSliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::GEOSHORT => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i16>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeGeoShortSliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::GEOINT => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i32>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeGeoIntSliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::GEOLONG => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i64>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeGeoLongSliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    words: &mut scratch.words,
-                    hashes: &mut scratch.hashes,
-                },
-            );
-            Ok(Some(out.count()))
-        }
-        tag::SYMBOL => {
-            let Some(vals) = (unsafe { try_contiguous_slice::<i32>(desc, rows) }) else {
-                return Ok(None);
-            };
-            let symbols = if desc.symbols != 0 {
-                // SAFETY: forwarded to caller.
-                unsafe { Symbols::at(desc.symbols) }?
-            } else {
-                None
-            };
-            let mut out = RowList::new(out_selection);
-            dispatch(
-                tier,
-                ProbeSymbolSliceTask {
-                    data,
-                    vals,
-                    symbols,
-                    pass_null,
-                    errors: &[],
-                    input_selection: None,
-                    out: &mut out,
-                    utf8_buf: &mut scratch.utf8_buf,
-                },
-            )?;
-            Ok(Some(out.count()))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// Scalar single-key membership test for one `i64` value.
-#[inline(always)]
-fn probe_single_i64_scalar(
-    data: &FilterData,
-    val: i64,
-    null_sentinel: Option<i64>,
-    pass_null: bool,
-) -> bool {
-    if null_sentinel == Some(val) {
-        return pass_null;
-    }
-    if !data.has_non_null {
-        return false;
-    }
-    if data.exact_bitset.is_active() {
-        return data.exact_bitset.contains_raw(val as u64);
-    }
-    if let MinMax::Signed64 { min, max } = data.minmax {
-        if val < min || val > max {
-            return false;
-        }
-    }
-    if data.bloom.is_active() {
-        data.bloom
-            .probe_hash(crate::kernel::hash::hash_word(val as u64))
-    } else {
-        true
-    }
-}
-
-// =============================================================================
-// CHUNK = 256 cross-word Bloom prefetch + sparse bypass + zero-copy 64-bit hash
-// =============================================================================
-
-/// Hashes a 64-bit word slice directly in 8-wide SIMD (`u64x8`) without copying into `Words`.
-/// Matches [`hash_word`] bit for bit across all SIMD tiers.
-#[inline(always)]
-fn hash_u64_slice_direct(src: &[u64], hashes: &mut [u64; CHUNK]) {
-    let seed = u64x8::splat(COLUMNS_SEED);
-    let len = src.len();
-    let (src_chunks, src_tail) = src.as_chunks::<8>();
-    let (dst_chunks, _) = hashes[..len].as_chunks_mut::<8>();
-    for (dst, ch) in dst_chunks.iter_mut().zip(src_chunks) {
-        let folded = fold_words::<8>(seed, u64x8::from_array(*ch));
-        *dst = finish_hashes::<8>(folded).to_array();
-    }
-    let tail_base = src_chunks.len() * 8;
-    for (i, &w) in src_tail.iter().enumerate() {
-        hashes[tail_base + i] = hash_word(w);
-    }
-}
-
-/// Sealed helper enabling zero-copy 64-bit direct hashing (`i64`, `f64`) inside
-/// [`eval_bloom_chunk_256`] while widening narrower keys into `Words`.
-trait BloomKey: Copy {
-    fn to_u64(self) -> u64;
+struct ProbeSymbolSliceTask<'a, M: MaskSink>(
+    &'a FilterData,
+    &'a [i32],
+    Option<Symbols>,
+    bool,
+    &'a mut M,
+    &'a mut AcVec<u8>,
+);
+impl<M: MaskSink> SimdTask for ProbeSymbolSliceTask<'_, M> {
+    type Output = KernelResult<()>;
     #[inline(always)]
-    fn as_u64_slice(_slice: &[Self]) -> Option<&[u64]> {
-        None
-    }
-}
-
-impl BloomKey for i64 {
-    #[inline(always)]
-    fn to_u64(self) -> u64 {
-        self as u64
-    }
-    #[inline(always)]
-    fn as_u64_slice(slice: &[Self]) -> Option<&[u64]> {
-        // SAFETY: `i64` and `u64` share identical size, alignment, and valid bit patterns.
-        Some(unsafe { slice::from_raw_parts(slice.as_ptr() as *const u64, slice.len()) })
-    }
-}
-
-impl BloomKey for f64 {
-    #[inline(always)]
-    fn to_u64(self) -> u64 {
-        self.to_bits()
-    }
-    #[inline(always)]
-    fn as_u64_slice(slice: &[Self]) -> Option<&[u64]> {
-        // SAFETY: `f64` and `u64` share identical size and alignment; every bit pattern is valid `u64`.
-        Some(unsafe { slice::from_raw_parts(slice.as_ptr() as *const u64, slice.len()) })
-    }
-}
-
-impl BloomKey for i32 {
-    #[inline(always)]
-    fn to_u64(self) -> u64 {
-        self as i64 as u64
-    }
-}
-
-impl BloomKey for i16 {
-    #[inline(always)]
-    fn to_u64(self) -> u64 {
-        self as i64 as u64
-    }
-}
-
-impl BloomKey for i8 {
-    #[inline(always)]
-    fn to_u64(self) -> u64 {
-        self as i64 as u64
-    }
-}
-
-impl BloomKey for u32 {
-    #[inline(always)]
-    fn to_u64(self) -> u64 {
-        self as u64
-    }
-}
-
-impl BloomKey for u16 {
-    #[inline(always)]
-    fn to_u64(self) -> u64 {
-        self as u64
-    }
-}
-
-impl BloomKey for f32 {
-    #[inline(always)]
-    fn to_u64(self) -> u64 {
-        self.to_bits() as u64
-    }
-}
-
-/// Evaluates up to `CHUNK` (256) rows across `n_words` (1..=4) 64-row words against `bloom`,
-/// using:
-/// - **All-zero bypass**: skips hashing & Bloom completely when `in_range` is empty across the
-///   chunk.
-/// - **Sparse bypass**: compacts and hashes ONLY the passing candidate positions when
-///   `total_cand <= 8 * n_words` (L3/prefetch Bloom) or `<= 4 * n_words` (L1/L2 Bloom).
-/// - **Dense 256-row cross-word prefetch**: hashes 64-bit keys directly with zero copy into
-///   `Words`, or widens narrower keys once via `simd.hash_words`, and passes
-///   `&hashes[w * WORD..chunk_len]` into `bloom.probe_word` so that it prefetches
-///   the words of the first keys behind the 64 it probes.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn eval_bloom_chunk_256<S: Simd, T: BloomKey>(
-    simd: S,
-    bloom: &WordBloom,
-    chunk: &[T],
-    in_range: &[u64; 4],
-    null_mask: &[u64; 4],
-    n_words: usize,
-    base: usize,
-    errors: &[CellError],
-    err_cur: &mut usize,
-    input_selection: Option<&[u32]>,
-    out: &mut RowList,
-    words: &mut Words,
-    hashes: &mut [u64; CHUNK],
-) {
-    let chunk_len = chunk.len();
-    let mut total_cand = 0u32;
-    for &ir in in_range.iter().take(n_words) {
-        total_cand += ir.count_ones();
-    }
-
-    if total_cand == 0 {
-        for (w, &nm) in null_mask.iter().enumerate().take(n_words) {
-            let w_off = w * WORD;
-            let w_len = WORD.min(chunk_len - w_off);
-            let err_mask = error_mask_for_word(errors, err_cur, base + w_off, w_len);
-            emit_word(
-                simd,
-                out,
-                nm | err_mask,
-                base + w_off,
-                w_len,
-                input_selection,
-            );
-        }
-        return;
-    }
-
-    // Sparse Bloom bypass for both L1/L2 (`<= 4 * n_words`) and L3 (`<= 8 * n_words`) Blooms.
-    let sparse_limit = if bloom.needs_prefetch() {
-        8 * n_words
-    } else {
-        4 * n_words
-    };
-    if (total_cand as usize) <= sparse_limit {
-        let mut packed_pos = [0u16; 32];
-        let mut k = 0usize;
-        for (w, &ir) in in_range.iter().take(n_words).enumerate() {
-            let mut rem = ir;
-            let w_off = w * WORD;
-            while rem != 0 {
-                let bit = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                let idx = w_off + bit;
-                // SAFETY: `idx < chunk_len` and `k < total_cand <= 32`.
-                unsafe {
-                    *words.0.get_unchecked_mut(k) = chunk.get_unchecked(idx).to_u64();
-                    *packed_pos.get_unchecked_mut(k) = idx as u16;
-                }
-                k += 1;
-            }
-        }
-        words.pad(k);
-        simd.hash_words(words, hashes, k);
-        let hit_bits = bloom.probe_word(&hashes[..k], k);
-        let mut bloom_masks = [0u64; 4];
-        let mut rem = hit_bits;
-        while rem != 0 {
-            let j = rem.trailing_zeros() as usize;
-            rem &= rem - 1;
-            let pos = packed_pos[j] as usize;
-            bloom_masks[pos >> 6] |= 1u64 << (pos & 63);
-        }
-        for w in 0..n_words {
-            let w_off = w * WORD;
-            let w_len = WORD.min(chunk_len - w_off);
-            let err_mask = error_mask_for_word(errors, err_cur, base + w_off, w_len);
-            let mask = (bloom_masks[w] & in_range[w]) | null_mask[w] | err_mask;
-            emit_word(simd, out, mask, base + w_off, w_len, input_selection);
-        }
-        return;
-    }
-
-    // Dense 256-row chunk: zero-copy direct hash for 64-bit keys, or `simd.hash_words` + cross-word
-    // prefetched `bloom.probe_word`!
-    if let Some(u64_slice) = T::as_u64_slice(chunk) {
-        hash_u64_slice_direct(u64_slice, hashes);
-    } else {
-        for (dst, &v) in words.0[..chunk_len].iter_mut().zip(chunk) {
-            *dst = v.to_u64();
-        }
-        words.pad(chunk_len);
-        simd.hash_words(words, hashes, chunk_len);
-    }
-    for w in 0..n_words {
-        let w_off = w * WORD;
-        let w_len = WORD.min(chunk_len - w_off);
-        let err_mask = error_mask_for_word(errors, err_cur, base + w_off, w_len);
-        let mask = if in_range[w] == 0 {
-            null_mask[w] | err_mask
-        } else {
-            // the hashes behind the 64 of the word are there to be prefetched
-            let b_mask = bloom.probe_word(&hashes[w_off..chunk_len], w_len);
-            (b_mask & in_range[w]) | null_mask[w] | err_mask
-        };
-        emit_word(simd, out, mask, base + w_off, w_len, input_selection);
-    }
-}
-
-/// Evaluates up to `CHUNK` (256) pre-hashed rows (`hashes[..chunk_len]`) against `bloom` with
-/// all-zero bypass, sparse bypass, and prefetches for the keys behind each 64.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn eval_prehashed_bloom_chunk_256<S: Simd>(
-    simd: S,
-    bloom: &WordBloom,
-    hashes: &[u64],
-    in_range: &[u64; 4],
-    null_mask: &[u64; 4],
-    n_words: usize,
-    chunk_len: usize,
-    base: usize,
-    errors: &[CellError],
-    err_cur: &mut usize,
-    input_selection: Option<&[u32]>,
-    out: &mut RowList,
-) {
-    let mut total_cand = 0u32;
-    for &ir in in_range.iter().take(n_words) {
-        total_cand += ir.count_ones();
-    }
-
-    if total_cand == 0 {
-        for (w, &nm) in null_mask.iter().enumerate().take(n_words) {
-            let w_off = w * WORD;
-            let w_len = WORD.min(chunk_len - w_off);
-            let err_mask = error_mask_for_word(errors, err_cur, base + w_off, w_len);
-            emit_word(
-                simd,
-                out,
-                nm | err_mask,
-                base + w_off,
-                w_len,
-                input_selection,
-            );
-        }
-        return;
-    }
-
-    let sparse_limit = if bloom.needs_prefetch() {
-        8 * n_words
-    } else {
-        4 * n_words
-    };
-    if (total_cand as usize) <= sparse_limit {
-        let mut packed_hashes = [0u64; 32];
-        let mut packed_pos = [0u16; 32];
-        let mut k = 0usize;
-        for (w, &ir) in in_range.iter().take(n_words).enumerate() {
-            let mut rem = ir;
-            let w_off = w * WORD;
-            while rem != 0 {
-                let bit = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                let idx = w_off + bit;
-                // SAFETY: `idx < chunk_len <= hashes.len()` and `k < total_cand <= 32`.
-                unsafe {
-                    *packed_hashes.get_unchecked_mut(k) = *hashes.get_unchecked(idx);
-                    *packed_pos.get_unchecked_mut(k) = idx as u16;
-                }
-                k += 1;
-            }
-        }
-        let hit_bits = bloom.probe_word(&packed_hashes[..k], k);
-        let mut bloom_masks = [0u64; 4];
-        let mut rem = hit_bits;
-        while rem != 0 {
-            let j = rem.trailing_zeros() as usize;
-            rem &= rem - 1;
-            let pos = packed_pos[j] as usize;
-            bloom_masks[pos >> 6] |= 1u64 << (pos & 63);
-        }
-        for w in 0..n_words {
-            let w_off = w * WORD;
-            let w_len = WORD.min(chunk_len - w_off);
-            let err_mask = error_mask_for_word(errors, err_cur, base + w_off, w_len);
-            let mask = (bloom_masks[w] & in_range[w]) | null_mask[w] | err_mask;
-            emit_word(simd, out, mask, base + w_off, w_len, input_selection);
-        }
-        return;
-    }
-
-    for w in 0..n_words {
-        let w_off = w * WORD;
-        let w_len = WORD.min(chunk_len - w_off);
-        let err_mask = error_mask_for_word(errors, err_cur, base + w_off, w_len);
-        let mask = if in_range[w] == 0 {
-            null_mask[w] | err_mask
-        } else {
-            let b_mask = bloom.probe_word(&hashes[w_off..chunk_len], w_len);
-            (b_mask & in_range[w]) | null_mask[w] | err_mask
-        };
-        emit_word(simd, out, mask, base + w_off, w_len, input_selection);
-    }
-}
-
-// =============================================================================
-// 2-op unsigned-shifted SIMD range / null-mask helpers
-// =============================================================================
-
-macro_rules! impl_signed_range_masks {
-    ($fn_name:ident, $signed:ty, $unsigned:ty, $vec:ty, $lanes:literal) => {
-        #[inline(always)]
-        fn $fn_name(
-            slice: &[$signed],
-            range: Option<($signed, $signed)>,
-            null_sentinel: Option<$signed>,
-            pass_null: bool,
-        ) -> (u64, u64) {
-            let len = slice.len();
-            // SAFETY: `$signed` and `$unsigned` have identical size, alignment, and valid bits.
-            let u_slice = unsafe { slice::from_raw_parts(slice.as_ptr() as *const $unsigned, len) };
-            let mut in_range = 0u64;
-            let mut null_mask = 0u64;
-
-            if len == WORD {
-                let (chunks, _) = u_slice.as_chunks::<$lanes>();
-                match range {
-                    Some((min, max)) => {
-                        // Clamp `lo` above `T::MIN` when `T::MIN` is the NULL sentinel so
-                        // `(v - lo) <= span` excludes NULL in 2 SIMD ops with no `& !is_null`!
-                        let lo = if null_sentinel == Some(<$signed>::MIN) && min == <$signed>::MIN {
-                            if max == <$signed>::MIN {
-                                if pass_null {
-                                    let vnull = <$vec>::splat(<$signed>::MIN as $unsigned);
-                                    for (i, ch) in chunks.iter().enumerate() {
-                                        null_mask |=
-                                            <$vec>::from_array(*ch).simd_eq(vnull).to_bitmask()
-                                                << (i * $lanes);
-                                    }
-                                }
-                                return (0, null_mask);
-                            }
-                            min + 1
-                        } else {
-                            min
-                        };
-                        if lo > max {
-                            if pass_null {
-                                if let Some(s) = null_sentinel {
-                                    let vnull = <$vec>::splat(s as $unsigned);
-                                    for (i, ch) in chunks.iter().enumerate() {
-                                        null_mask |=
-                                            <$vec>::from_array(*ch).simd_eq(vnull).to_bitmask()
-                                                << (i * $lanes);
-                                    }
-                                }
-                            }
-                            return (0, null_mask);
-                        }
-                        let u_min = lo as $unsigned;
-                        let u_span = (max as $unsigned).wrapping_sub(u_min);
-                        let vmin = <$vec>::splat(u_min);
-                        let vspan = <$vec>::splat(u_span);
-                        let interior_null = match null_sentinel {
-                            Some(s) if s >= lo && s <= max => Some(s as $unsigned),
-                            _ => None,
-                        };
-                        if let Some(su) = interior_null {
-                            let vnull = <$vec>::splat(su);
-                            for (i, ch) in chunks.iter().enumerate() {
-                                let vu = <$vec>::from_array(*ch);
-                                let is_null = vu.simd_eq(vnull);
-                                let ok = (vu - vmin).simd_le(vspan) & !is_null;
-                                in_range |= ok.to_bitmask() << (i * $lanes);
-                                if pass_null {
-                                    null_mask |= is_null.to_bitmask() << (i * $lanes);
-                                }
-                            }
-                        } else if pass_null {
-                            if let Some(s) = null_sentinel {
-                                let vnull = <$vec>::splat(s as $unsigned);
-                                for (i, ch) in chunks.iter().enumerate() {
-                                    let vu = <$vec>::from_array(*ch);
-                                    in_range |=
-                                        (vu - vmin).simd_le(vspan).to_bitmask() << (i * $lanes);
-                                    null_mask |= vu.simd_eq(vnull).to_bitmask() << (i * $lanes);
-                                }
-                            } else {
-                                for (i, ch) in chunks.iter().enumerate() {
-                                    let vu = <$vec>::from_array(*ch);
-                                    in_range |=
-                                        (vu - vmin).simd_le(vspan).to_bitmask() << (i * $lanes);
-                                }
-                            }
-                        } else {
-                            for (i, ch) in chunks.iter().enumerate() {
-                                let vu = <$vec>::from_array(*ch);
-                                in_range |= (vu - vmin).simd_le(vspan).to_bitmask() << (i * $lanes);
-                            }
-                        }
-                    }
-                    None => match null_sentinel {
-                        Some(s) => {
-                            let vnull = <$vec>::splat(s as $unsigned);
-                            for (i, ch) in chunks.iter().enumerate() {
-                                let vu = <$vec>::from_array(*ch);
-                                let is_null = vu.simd_eq(vnull);
-                                in_range |= (!is_null).to_bitmask() << (i * $lanes);
-                                if pass_null {
-                                    null_mask |= is_null.to_bitmask() << (i * $lanes);
-                                }
-                            }
-                        }
-                        None => {
-                            in_range = u64::MAX;
-                        }
-                    },
-                }
-                return (in_range, null_mask);
-            }
-
-            for (i, &v) in slice.iter().enumerate() {
-                if null_sentinel == Some(v) {
-                    if pass_null {
-                        null_mask |= 1u64 << i;
-                    }
-                } else if range.is_none_or(|(min, max)| v >= min && v <= max) {
-                    in_range |= 1u64 << i;
-                }
-            }
-            (in_range, null_mask)
-        }
-    };
-}
-
-macro_rules! impl_unsigned_range_masks {
-    ($fn_name:ident, $unsigned:ty, $vec:ty, $lanes:literal) => {
-        #[inline(always)]
-        fn $fn_name(
-            slice: &[$unsigned],
-            range: Option<($unsigned, $unsigned)>,
-            pass_null: bool,
-        ) -> (u64, u64) {
-            let len = slice.len();
-            let (mut in_range, mut null_mask) = (0u64, 0u64);
-            if len == WORD {
-                let (chunks, _) = slice.as_chunks::<$lanes>();
-                let vzero = <$vec>::splat(0);
-                match range {
-                    Some((min, max)) => {
-                        let lo = min.max(1);
-                        if lo > max {
-                            if pass_null {
-                                for (i, ch) in chunks.iter().enumerate() {
-                                    null_mask |=
-                                        <$vec>::from_array(*ch).simd_eq(vzero).to_bitmask()
-                                            << (i * $lanes);
-                                }
-                            }
-                            return (0, null_mask);
-                        }
-                        let vmin = <$vec>::splat(lo);
-                        let vspan = <$vec>::splat(max - lo);
-                        if pass_null {
-                            for (i, ch) in chunks.iter().enumerate() {
-                                let v = <$vec>::from_array(*ch);
-                                in_range |= (v - vmin).simd_le(vspan).to_bitmask() << (i * $lanes);
-                                null_mask |= v.simd_eq(vzero).to_bitmask() << (i * $lanes);
-                            }
-                        } else {
-                            for (i, ch) in chunks.iter().enumerate() {
-                                let v = <$vec>::from_array(*ch);
-                                in_range |= (v - vmin).simd_le(vspan).to_bitmask() << (i * $lanes);
-                            }
-                        }
-                    }
-                    None => {
-                        for (i, ch) in chunks.iter().enumerate() {
-                            let v = <$vec>::from_array(*ch);
-                            let is_null = v.simd_eq(vzero);
-                            in_range |= (!is_null).to_bitmask() << (i * $lanes);
-                            if pass_null {
-                                null_mask |= is_null.to_bitmask() << (i * $lanes);
-                            }
-                        }
-                    }
-                }
-                return (in_range, null_mask);
-            }
-            for (i, &v) in slice.iter().enumerate() {
-                if v == 0 {
-                    if pass_null {
-                        null_mask |= 1u64 << i;
-                    }
-                } else if range.is_none_or(|(min, max)| v >= min && v <= max) {
-                    in_range |= 1u64 << i;
-                }
-            }
-            (in_range, null_mask)
-        }
-    };
-}
-
-impl_signed_range_masks!(i64_range_and_null_masks, i64, u64, u64x8, 8);
-impl_signed_range_masks!(i32_range_and_null_masks, i32, u32, u32x16, 16);
-impl_signed_range_masks!(i16_range_and_null_masks, i16, u16, u16x32, 32);
-impl_signed_range_masks!(i8_range_and_null_masks, i8, u8, u8x64, 64);
-impl_unsigned_range_masks!(u32_range_and_null_masks, u32, u32x16, 16);
-impl_unsigned_range_masks!(u16_range_and_null_masks, u16, u16x32, 32);
-
-/// Vectorized `f32x16` Min/Max + infinity + NaN mask computation (zero branches per row!).
-#[inline(always)]
-fn f32_range_and_null_masks(
-    slice: &[f32],
-    minmax: &MinMax,
-    has_non_null: bool,
-    pass_null: bool,
-) -> (u64, u64) {
-    let len = slice.len();
-    let (mut in_range, mut null_mask) = (0u64, 0u64);
-
-    if len == WORD {
-        let (chunks, _) = slice.as_chunks::<16>();
-        if !has_non_null {
-            if pass_null {
-                for (i, ch) in chunks.iter().enumerate() {
-                    let v = f32x16::from_array(*ch);
-                    null_mask |= v.simd_ne(v).to_bitmask() << (i * 16);
-                }
-            }
-            return (0, null_mask);
-        }
-        match *minmax {
-            MinMax::Float64 { min, max, has_finite, has_neg_inf, has_pos_inf } => {
-                // Outward-rounded f32 bounds preserve 0 false negatives even for arbitrary f64.
-                let mut min_f = min as f32;
-                if (min_f as f64) > min {
-                    min_f = min_f.next_down();
-                }
-                let mut max_f = max as f32;
-                if (max_f as f64) < max {
-                    max_f = max_f.next_up();
-                }
-                let vmin = f32x16::splat(min_f);
-                let vmax = f32x16::splat(max_f);
-                let vneg_inf = f32x16::splat(f32::NEG_INFINITY);
-                let vpos_inf = f32x16::splat(f32::INFINITY);
-                for (i, ch) in chunks.iter().enumerate() {
-                    let v = f32x16::from_array(*ch);
-                    let mut ok: mask32x16 = if has_finite {
-                        v.simd_ge(vmin) & v.simd_le(vmax)
-                    } else {
-                        mask32x16::splat(false)
-                    };
-                    if has_neg_inf {
-                        ok |= v.simd_eq(vneg_inf);
-                    }
-                    if has_pos_inf {
-                        ok |= v.simd_eq(vpos_inf);
-                    }
-                    in_range |= ok.to_bitmask() << (i * 16);
-                    if pass_null {
-                        null_mask |= v.simd_ne(v).to_bitmask() << (i * 16);
-                    }
-                }
-            }
-            _ => {
-                for (i, ch) in chunks.iter().enumerate() {
-                    let v = f32x16::from_array(*ch);
-                    let is_nan = v.simd_ne(v);
-                    in_range |= (!is_nan).to_bitmask() << (i * 16);
-                    if pass_null {
-                        null_mask |= is_nan.to_bitmask() << (i * 16);
-                    }
-                }
-            }
-        }
-        return (in_range, null_mask);
-    }
-
-    for (i, &f) in slice.iter().enumerate() {
-        if f.is_nan() {
-            if pass_null {
-                null_mask |= 1u64 << i;
-            }
-        } else if has_non_null && minmax.contains_float64(f as f64) {
-            in_range |= 1u64 << i;
-        }
-    }
-    (in_range, null_mask)
-}
-
-/// Vectorized `f64x8` Min/Max + infinity + NaN mask computation (zero branches per row!).
-#[inline(always)]
-fn f64_range_and_null_masks(
-    slice: &[f64],
-    minmax: &MinMax,
-    has_non_null: bool,
-    pass_null: bool,
-) -> (u64, u64) {
-    let len = slice.len();
-    let (mut in_range, mut null_mask) = (0u64, 0u64);
-
-    if len == WORD {
-        let (chunks, _) = slice.as_chunks::<8>();
-        if !has_non_null {
-            if pass_null {
-                for (i, ch) in chunks.iter().enumerate() {
-                    let v = f64x8::from_array(*ch);
-                    null_mask |= v.simd_ne(v).to_bitmask() << (i * 8);
-                }
-            }
-            return (0, null_mask);
-        }
-        match *minmax {
-            MinMax::Float64 { min, max, has_finite, has_neg_inf, has_pos_inf } => {
-                let vmin = f64x8::splat(min);
-                let vmax = f64x8::splat(max);
-                let vneg_inf = f64x8::splat(f64::NEG_INFINITY);
-                let vpos_inf = f64x8::splat(f64::INFINITY);
-                for (i, ch) in chunks.iter().enumerate() {
-                    let v = f64x8::from_array(*ch);
-                    let mut ok: mask64x8 = if has_finite {
-                        v.simd_ge(vmin) & v.simd_le(vmax)
-                    } else {
-                        mask64x8::splat(false)
-                    };
-                    if has_neg_inf {
-                        ok |= v.simd_eq(vneg_inf);
-                    }
-                    if has_pos_inf {
-                        ok |= v.simd_eq(vpos_inf);
-                    }
-                    in_range |= ok.to_bitmask() << (i * 8);
-                    if pass_null {
-                        null_mask |= v.simd_ne(v).to_bitmask() << (i * 8);
-                    }
-                }
-            }
-            _ => {
-                for (i, ch) in chunks.iter().enumerate() {
-                    let v = f64x8::from_array(*ch);
-                    let is_nan = v.simd_ne(v);
-                    in_range |= (!is_nan).to_bitmask() << (i * 8);
-                    if pass_null {
-                        null_mask |= is_nan.to_bitmask() << (i * 8);
-                    }
-                }
-            }
-        }
-        return (in_range, null_mask);
-    }
-
-    for (i, &f) in slice.iter().enumerate() {
-        if f.is_nan() {
-            if pass_null {
-                null_mask |= 1u64 << i;
-            }
-        } else if has_non_null && minmax.contains_float64(f) {
-            in_range |= 1u64 << i;
-        }
-    }
-    (in_range, null_mask)
-}
-
-// =============================================================================
-// SIMD 256-row-chunked slice kernels (2-op range + ExactBitset / WordBloom)
-// =============================================================================
-
-macro_rules! impl_signed_slice_probe {
-    ($fn_name:ident, $ty:ty, $bitset_fn:ident, $range_fn:ident) => {
-        #[allow(clippy::too_many_arguments)]
-        #[inline(always)]
-        fn $fn_name<S: Simd>(
-            simd: S,
-            data: &FilterData,
-            vals: &[$ty],
-            null_sentinel: Option<$ty>,
-            pass_null: bool,
-            errors: &[CellError],
-            input_selection: Option<&[u32]>,
-            out: &mut RowList,
-            words: &mut Words,
-            hashes: &mut [u64; CHUNK],
-        ) {
-            let mut err_cur = 0usize;
-            let total = vals.len();
-
-            if !data.has_non_null {
-                if !pass_null && errors.is_empty() {
-                    return;
-                }
-                let mut base = 0;
-                while base < total {
+    fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
+        let Self(data, keys, probe_symbols, pass_null, sink, utf8_buf) = self;
+        let total = keys.len();
+        macro_rules! emit_dense {
+            ($words:expr, $bitset_count:expr, $probe_count:expr) => {{
+                for base in (0..total).step_by(WORD) {
                     let len = WORD.min(total - base);
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-                    let (_, null_mask) =
-                        $range_fn(&vals[base..base + len], None, null_sentinel, pass_null);
-                    emit_word(simd, out, null_mask | err_mask, base, len, input_selection);
-                    base += len;
-                }
-                return;
-            }
-
-            let narrowed: Option<Option<($ty, $ty)>> = match data.minmax {
-                MinMax::Signed64 { min, max } => {
-                    let type_lo = if null_sentinel == Some(<$ty>::MIN) {
-                        <$ty>::MIN as i64 + 1
-                    } else {
-                        <$ty>::MIN as i64
-                    };
-                    let lo = min.max(type_lo);
-                    let hi = max.min(<$ty>::MAX as i64);
-                    if lo > hi {
-                        Some(None)
-                    } else {
-                        Some(Some((lo as $ty, hi as $ty)))
-                    }
-                }
-                _ => None,
-            };
-
-            if matches!(narrowed, Some(None)) {
-                if !pass_null && errors.is_empty() {
-                    return;
-                }
-                let mut base = 0;
-                while base < total {
-                    let len = WORD.min(total - base);
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-                    let (_, null_mask) =
-                        $range_fn(&vals[base..base + len], None, null_sentinel, pass_null);
-                    emit_word(simd, out, null_mask | err_mask, base, len, input_selection);
-                    base += len;
-                }
-                return;
-            }
-
-            if data.exact_bitset.is_active() {
-                let reg = data.exact_bitset.reg_bitset::<S>();
-                let mut base = 0;
-                while base < total {
-                    let len = WORD.min(total - base);
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-                    let mask = data.exact_bitset.$bitset_fn(
+                    sink.emit(
                         simd,
-                        reg.as_ref(),
-                        &vals[base..base + len],
-                        null_sentinel,
-                        pass_null,
-                    ) | err_mask;
-                    emit_word(simd, out, mask, base, len, input_selection);
-                    base += len;
-                }
-                return;
-            }
-
-            let range = narrowed.flatten();
-            let use_bloom = data.bloom.is_active();
-            let mut base = 0;
-            while base < total {
-                let chunk_len = if use_bloom {
-                    CHUNK.min(total - base)
-                } else {
-                    WORD.min(total - base)
-                };
-                let chunk = &vals[base..base + chunk_len];
-                let n_words = chunk_len.div_ceil(WORD);
-                let mut in_range = [0u64; 4];
-                let mut null_mask = [0u64; 4];
-                for w in 0..n_words {
-                    let off = w * WORD;
-                    let w_len = WORD.min(chunk_len - off);
-                    let (ir, nm) =
-                        $range_fn(&chunk[off..off + w_len], range, null_sentinel, pass_null);
-                    in_range[w] = ir;
-                    null_mask[w] = nm;
-                }
-                if !use_bloom {
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, chunk_len);
-                    emit_word(
-                        simd,
-                        out,
-                        in_range[0] | null_mask[0] | err_mask,
+                        ProbeSymbolCache::probe_dense_word(
+                            $words,
+                            $bitset_count,
+                            $probe_count,
+                            &keys[base..base + len],
+                            pass_null,
+                        ),
                         base,
-                        chunk_len,
-                        input_selection,
-                    );
-                } else {
-                    eval_bloom_chunk_256(
-                        simd,
-                        &data.bloom,
-                        chunk,
-                        &in_range,
-                        &null_mask,
-                        n_words,
-                        base,
-                        errors,
-                        &mut err_cur,
-                        input_selection,
-                        out,
-                        words,
-                        hashes,
+                        len,
                     );
                 }
-                base += chunk_len;
-            }
+                return Ok(());
+            }};
         }
-    };
-}
-
-impl_signed_slice_probe!(
-    probe_i64_slice_simd,
-    i64,
-    probe_i64_word_simd,
-    i64_range_and_null_masks
-);
-impl_signed_slice_probe!(
-    probe_i32_slice_simd,
-    i32,
-    probe_i32_word_simd,
-    i32_range_and_null_masks
-);
-impl_signed_slice_probe!(
-    probe_i16_slice_simd,
-    i16,
-    probe_i16_word_simd,
-    i16_range_and_null_masks
-);
-impl_signed_slice_probe!(
-    probe_i8_slice_simd,
-    i8,
-    probe_i8_word_simd,
-    i8_range_and_null_masks
-);
-
-/// Vectorized `u8x64` `BOOLEAN` probe (`2` SIMD ops per 64 rows!).
-#[inline(always)]
-fn probe_bool_slice_simd<S: Simd>(
-    simd: S,
-    data: &FilterData,
-    vals: &[u8],
-    errors: &[CellError],
-    input_selection: Option<&[u32]>,
-    out: &mut RowList,
-) {
-    let pass_false = probe_single_i64_scalar(data, 0, None, false);
-    let pass_true = probe_single_i64_scalar(data, 1, None, false);
-    let mut err_cur = 0usize;
-    let total = vals.len();
-    let vzero = u8x64::splat(0);
-    let mut base = 0;
-    while base < total {
-        let len = WORD.min(total - base);
-        let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-        let mask = match (pass_false, pass_true) {
-            (true, true) => first_rows(len),
-            (false, false) => err_mask,
-            (false, true) => {
-                let m = if len == WORD {
-                    u8x64::from_slice(&vals[base..base + WORD])
-                        .simd_ne(vzero)
-                        .to_bitmask()
-                } else {
-                    let mut m = 0u64;
-                    for (i, &b) in vals[base..base + len].iter().enumerate() {
-                        m |= ((b != 0) as u64) << i;
-                    }
-                    m
-                };
-                m | err_mask
-            }
-            (true, false) => {
-                let m = if len == WORD {
-                    u8x64::from_slice(&vals[base..base + WORD])
-                        .simd_eq(vzero)
-                        .to_bitmask()
-                } else {
-                    let mut m = 0u64;
-                    for (i, &b) in vals[base..base + len].iter().enumerate() {
-                        m |= ((b == 0) as u64) << i;
-                    }
-                    m
-                };
-                m | err_mask
-            }
-        };
-        emit_word(simd, out, mask, base, len, input_selection);
-        base += len;
-    }
-}
-
-macro_rules! impl_unsigned_slice_probe {
-    ($fn_name:ident, $ty:ty, $bitset_fn:ident, $range_fn:ident) => {
-        #[allow(clippy::too_many_arguments)]
-        #[inline(always)]
-        fn $fn_name<S: Simd>(
-            simd: S,
-            data: &FilterData,
-            vals: &[$ty],
-            pass_null: bool,
-            errors: &[CellError],
-            input_selection: Option<&[u32]>,
-            out: &mut RowList,
-            words: &mut Words,
-            hashes: &mut [u64; CHUNK],
-        ) {
-            let mut err_cur = 0usize;
-            let total = vals.len();
-
-            if !data.has_non_null {
-                if !pass_null && errors.is_empty() {
-                    return;
-                }
-                let mut base = 0;
-                while base < total {
+        let Some(symbols) = probe_symbols else {
+            if pass_null || sink.has_errors() {
+                for base in (0..total).step_by(WORD) {
                     let len = WORD.min(total - base);
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-                    let (_, null_mask) = $range_fn(&vals[base..base + len], None, pass_null);
-                    emit_word(simd, out, null_mask | err_mask, base, len, input_selection);
-                    base += len;
-                }
-                return;
-            }
-
-            if data.exact_bitset.is_active() {
-                let reg = data.exact_bitset.reg_bitset::<S>();
-                let mut base = 0;
-                while base < total {
-                    let len = WORD.min(total - base);
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-                    let mask = data.exact_bitset.$bitset_fn(
-                        simd,
-                        reg.as_ref(),
-                        &vals[base..base + len],
-                        pass_null,
-                    ) | err_mask;
-                    emit_word(simd, out, mask, base, len, input_selection);
-                    base += len;
-                }
-                return;
-            }
-
-            let narrowed: Option<Option<($ty, $ty)>> = match data.minmax {
-                MinMax::Unsigned32 { min, max } => {
-                    let lo = min.max(1);
-                    let hi = max.min(<$ty>::MAX as u32);
-                    if lo > hi {
-                        Some(None)
-                    } else {
-                        Some(Some((lo as $ty, hi as $ty)))
-                    }
-                }
-                _ => None,
-            };
-
-            if matches!(narrowed, Some(None)) {
-                if !pass_null && errors.is_empty() {
-                    return;
-                }
-                let mut base = 0;
-                while base < total {
-                    let len = WORD.min(total - base);
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-                    let (_, null_mask) = $range_fn(&vals[base..base + len], None, pass_null);
-                    emit_word(simd, out, null_mask | err_mask, base, len, input_selection);
-                    base += len;
-                }
-                return;
-            }
-
-            let range = narrowed.flatten();
-            let use_bloom = data.bloom.is_active();
-            let mut base = 0;
-            while base < total {
-                let chunk_len = if use_bloom {
-                    CHUNK.min(total - base)
-                } else {
-                    WORD.min(total - base)
-                };
-                let chunk = &vals[base..base + chunk_len];
-                let n_words = chunk_len.div_ceil(WORD);
-                let mut in_range = [0u64; 4];
-                let mut null_mask = [0u64; 4];
-                for w in 0..n_words {
-                    let off = w * WORD;
-                    let w_len = WORD.min(chunk_len - off);
-                    let (ir, nm) = $range_fn(&chunk[off..off + w_len], range, pass_null);
-                    in_range[w] = ir;
-                    null_mask[w] = nm;
-                }
-                if !use_bloom {
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, chunk_len);
-                    emit_word(
-                        simd,
-                        out,
-                        in_range[0] | null_mask[0] | err_mask,
-                        base,
-                        chunk_len,
-                        input_selection,
-                    );
-                } else {
-                    eval_bloom_chunk_256(
-                        simd,
-                        &data.bloom,
-                        chunk,
-                        &in_range,
-                        &null_mask,
-                        n_words,
-                        base,
-                        errors,
-                        &mut err_cur,
-                        input_selection,
-                        out,
-                        words,
-                        hashes,
-                    );
-                }
-                base += chunk_len;
-            }
-        }
-    };
-}
-
-impl_unsigned_slice_probe!(
-    probe_u32_slice_simd,
-    u32,
-    probe_u32_word_simd,
-    u32_range_and_null_masks
-);
-impl_unsigned_slice_probe!(
-    probe_u16_slice_simd,
-    u16,
-    probe_u16_word_simd,
-    u16_range_and_null_masks
-);
-
-/// Vectorized `i64x8` cross-precision timestamp conversion (`TIMESTAMP_MICRO <-> TIMESTAMP_NANO`)
-/// writing converted values into `out_conv[..len]` and returning `(valid_in_range_mask,
-/// null_mask)`.
-#[inline(always)]
-fn cross_timestamp_convert_word(
-    slice: &[i64],
-    filter_is_micro: bool,
-    range: Option<(i64, i64)>,
-    has_non_null: bool,
-    pass_null: bool,
-    out_conv: &mut [i64; WORD],
-) -> (u64, u64) {
-    let len = slice.len();
-    let (mut valid_mask, mut null_mask) = (0u64, 0u64);
-
-    if len == WORD {
-        let vnull = i64x8::splat(nulls::LONG);
-        let (chunks, _) = slice.as_chunks::<8>();
-        if !has_non_null {
-            if pass_null {
-                for (i, ch) in chunks.iter().enumerate() {
-                    null_mask |= i64x8::from_array(*ch).simd_eq(vnull).to_bitmask() << (i * 8);
+                    sink.emit(simd, if pass_null { first_rows(len) } else { 0 }, base, len);
                 }
             }
-            return (0, null_mask);
-        }
-        let vmin = range.map(|(min, _)| i64x8::splat(min));
-        let vmax = range.map(|(_, max)| i64x8::splat(max));
-        if filter_is_micro {
-            // Probe is NANO -> convert to exact MICRO via `i64x8` SIMD!
-            let v7 = i64x8::splat(7);
-            let vzero = i64x8::splat(0);
-            let vinv = i64x8::splat(INV_125);
-            let vneg_max = i64x8::splat(-MAX_MICRO_FOR_NANO);
-            let vmax_m = i64x8::splat(MAX_MICRO_FOR_NANO);
-            for (i, ch) in chunks.iter().enumerate() {
-                let v = i64x8::from_array(*ch);
-                let is_null = v.simd_eq(vnull);
-                let micros = (v >> i64x8::splat(3)) * vinv;
-                let mut ok = !is_null
-                    & (v & v7).simd_eq(vzero)
-                    & micros.simd_ge(vneg_max)
-                    & micros.simd_le(vmax_m);
-                if let (Some(lo), Some(hi)) = (vmin, vmax) {
-                    ok &= micros.simd_ge(lo) & micros.simd_le(hi);
-                }
-                out_conv[i * 8..i * 8 + 8].copy_from_slice(&micros.to_array());
-                valid_mask |= ok.to_bitmask() << (i * 8);
-                if pass_null {
-                    null_mask |= is_null.to_bitmask() << (i * 8);
-                }
-            }
-        } else {
-            // Probe is MICRO -> convert to NANO via `i64x8` SIMD!
-            let vmin_m = i64x8::splat(MIN_MICRO_FOR_NANO);
-            let vmax_m = i64x8::splat(MAX_MICRO_FOR_NANO);
-            let v1000 = i64x8::splat(1_000);
-            for (i, ch) in chunks.iter().enumerate() {
-                let v = i64x8::from_array(*ch);
-                let is_null = v.simd_eq(vnull);
-                let nanos = v * v1000;
-                let mut ok = !is_null & v.simd_ge(vmin_m) & v.simd_le(vmax_m);
-                if let (Some(lo), Some(hi)) = (vmin, vmax) {
-                    ok &= nanos.simd_ge(lo) & nanos.simd_le(hi);
-                }
-                out_conv[i * 8..i * 8 + 8].copy_from_slice(&nanos.to_array());
-                valid_mask |= ok.to_bitmask() << (i * 8);
-                if pass_null {
-                    null_mask |= is_null.to_bitmask() << (i * 8);
-                }
-            }
-        }
-        return (valid_mask, null_mask);
-    }
-
-    for (i, &raw) in slice.iter().enumerate() {
-        if raw == nulls::LONG {
-            if pass_null {
-                null_mask |= 1u64 << i;
-            }
-            out_conv[i] = 0;
-            continue;
-        }
-        if !has_non_null {
-            out_conv[i] = 0;
-            continue;
-        }
-        let converted = if filter_is_micro {
-            nano_to_exact_micro(raw)
-        } else {
-            micro_to_exact_nano(raw)
+            return Ok(());
         };
-        if let Some(v) = converted {
-            out_conv[i] = v;
-            if range.is_none_or(|(min, max)| v >= min && v <= max) {
-                valid_mask |= 1u64 << i;
+        let bloom_opt = data.bloom.is_active().then_some(&data.bloom);
+        if data.has_non_null {
+            if let Some((seen_words, build_count)) =
+                data.symbol_cache.same_dict_bitset(&symbols, pass_null)
+            {
+                emit_dense!(seen_words, build_count, symbols.count());
             }
-        } else {
-            out_conv[i] = 0;
-        }
-    }
-    (valid_mask, null_mask)
-}
-
-/// Vectorized cross-precision `TIMESTAMP_MICRO <-> TIMESTAMP_NANO` probe with 256-row cross-word
-/// Bloom prefetching and zero-copy 64-bit hashing.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn probe_cross_timestamp_slice<S: Simd>(
-    simd: S,
-    data: &FilterData,
-    filter_ty: SqlType,
-    probe_ty: SqlType,
-    vals: &[i64],
-    pass_null: bool,
-    errors: &[CellError],
-    input_selection: Option<&[u32]>,
-    out: &mut RowList,
-    words: &mut Words,
-    hashes: &mut [u64; CHUNK],
-) {
-    let filter_is_micro = filter_ty == SqlType::TIMESTAMP_MICRO;
-    debug_assert_ne!(filter_ty, probe_ty);
-    let mut err_cur = 0usize;
-    let total = vals.len();
-    let range = match data.minmax {
-        MinMax::Signed64 { min, max } => Some((min, max)),
-        _ => None,
-    };
-    let use_bitset = data.exact_bitset.is_active();
-    let reg_bitset = if use_bitset {
-        data.exact_bitset.reg_bitset::<S>()
-    } else {
-        None
-    };
-    let use_bloom = !use_bitset && data.bloom.is_active();
-    let mut conv_buf = [0i64; CHUNK];
-
-    let mut base = 0;
-    while base < total {
-        let chunk_len = if use_bloom {
-            CHUNK.min(total - base)
-        } else {
-            WORD.min(total - base)
-        };
-        let chunk = &vals[base..base + chunk_len];
-        let n_words = chunk_len.div_ceil(WORD);
-        let mut in_range = [0u64; 4];
-        let mut null_mask = [0u64; 4];
-        {
-            let (conv_words, _) = conv_buf.as_chunks_mut::<WORD>();
-            for w in 0..n_words {
-                let off = w * WORD;
-                let w_len = WORD.min(chunk_len - off);
-                let (cm, nm) = cross_timestamp_convert_word(
-                    &chunk[off..off + w_len],
-                    filter_is_micro,
-                    range,
-                    data.has_non_null,
+            if let Some(cache) = unsafe {
+                data.symbol_cache.get_or_build(
+                    &symbols,
                     pass_null,
-                    &mut conv_words[w],
-                );
-                in_range[w] = cm;
-                null_mask[w] = nm;
-            }
-        }
-        if use_bloom {
-            eval_bloom_chunk_256(
-                simd,
-                &data.bloom,
-                &conv_buf[..chunk_len],
-                &in_range,
-                &null_mask,
-                n_words,
-                base,
-                errors,
-                &mut err_cur,
-                input_selection,
-                out,
-                words,
-                hashes,
-            );
-        } else {
-            let err_mask = error_mask_for_word(errors, &mut err_cur, base, chunk_len);
-            let mask = if in_range[0] == 0 {
-                null_mask[0] | err_mask
-            } else if use_bitset {
-                let bs_mask = data.exact_bitset.probe_i64_word_simd(
-                    simd,
-                    reg_bitset.as_ref(),
-                    &conv_buf[..chunk_len],
-                    Some(nulls::LONG),
-                    false,
-                );
-                (bs_mask & in_range[0]) | null_mask[0] | err_mask
-            } else {
-                in_range[0] | null_mask[0] | err_mask
-            };
-            emit_word(simd, out, mask, base, chunk_len, input_selection);
-        }
-        base += chunk_len;
-    }
-}
-
-/// Vectorized `FLOAT` probe (`f32x16` Min/Max + infinity + NaN + 256-row cross-word Bloom).
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn probe_f32_slice_simd<S: Simd>(
-    simd: S,
-    data: &FilterData,
-    vals: &[f32],
-    pass_null: bool,
-    errors: &[CellError],
-    input_selection: Option<&[u32]>,
-    out: &mut RowList,
-    words: &mut Words,
-    hashes: &mut [u64; CHUNK],
-) {
-    let mut err_cur = 0usize;
-    let total = vals.len();
-    let use_bloom = data.bloom.is_active();
-    let mut base = 0;
-    while base < total {
-        let chunk_len = if use_bloom {
-            CHUNK.min(total - base)
-        } else {
-            WORD.min(total - base)
-        };
-        let chunk = &vals[base..base + chunk_len];
-        let n_words = chunk_len.div_ceil(WORD);
-        let mut in_range = [0u64; 4];
-        let mut null_mask = [0u64; 4];
-        for w in 0..n_words {
-            let off = w * WORD;
-            let w_len = WORD.min(chunk_len - off);
-            let (ir, nm) = f32_range_and_null_masks(
-                &chunk[off..off + w_len],
-                &data.minmax,
-                data.has_non_null,
-                pass_null,
-            );
-            in_range[w] = ir;
-            null_mask[w] = nm;
-        }
-        if !use_bloom {
-            let err_mask = error_mask_for_word(errors, &mut err_cur, base, chunk_len);
-            emit_word(
-                simd,
-                out,
-                in_range[0] | null_mask[0] | err_mask,
-                base,
-                chunk_len,
-                input_selection,
-            );
-        } else {
-            eval_bloom_chunk_256(
-                simd,
-                &data.bloom,
-                chunk,
-                &in_range,
-                &null_mask,
-                n_words,
-                base,
-                errors,
-                &mut err_cur,
-                input_selection,
-                out,
-                words,
-                hashes,
-            );
-        }
-        base += chunk_len;
-    }
-}
-
-/// Vectorized `DOUBLE` probe (`f64x8` Min/Max + infinity + NaN + 256-row cross-word Bloom).
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn probe_f64_slice_simd<S: Simd>(
-    simd: S,
-    data: &FilterData,
-    vals: &[f64],
-    pass_null: bool,
-    errors: &[CellError],
-    input_selection: Option<&[u32]>,
-    out: &mut RowList,
-    words: &mut Words,
-    hashes: &mut [u64; CHUNK],
-) {
-    let mut err_cur = 0usize;
-    let total = vals.len();
-    let use_bloom = data.bloom.is_active();
-    let mut base = 0;
-    while base < total {
-        let chunk_len = if use_bloom {
-            CHUNK.min(total - base)
-        } else {
-            WORD.min(total - base)
-        };
-        let chunk = &vals[base..base + chunk_len];
-        let n_words = chunk_len.div_ceil(WORD);
-        let mut in_range = [0u64; 4];
-        let mut null_mask = [0u64; 4];
-        for w in 0..n_words {
-            let off = w * WORD;
-            let w_len = WORD.min(chunk_len - off);
-            let (ir, nm) = f64_range_and_null_masks(
-                &chunk[off..off + w_len],
-                &data.minmax,
-                data.has_non_null,
-                pass_null,
-            );
-            in_range[w] = ir;
-            null_mask[w] = nm;
-        }
-        if !use_bloom {
-            let err_mask = error_mask_for_word(errors, &mut err_cur, base, chunk_len);
-            emit_word(
-                simd,
-                out,
-                in_range[0] | null_mask[0] | err_mask,
-                base,
-                chunk_len,
-                input_selection,
-            );
-        } else {
-            eval_bloom_chunk_256(
-                simd,
-                &data.bloom,
-                chunk,
-                &in_range,
-                &null_mask,
-                n_words,
-                base,
-                errors,
-                &mut err_cur,
-                input_selection,
-                out,
-                words,
-                hashes,
-            );
-        }
-        base += chunk_len;
-    }
-}
-
-macro_rules! impl_geohash_slice_probe {
-    ($fn_name:ident, $ty:ty, $range_fn:ident) => {
-        #[allow(clippy::too_many_arguments)]
-        #[inline(always)]
-        fn $fn_name<S: Simd>(
-            simd: S,
-            data: &FilterData,
-            vals: &[$ty],
-            pass_null: bool,
-            errors: &[CellError],
-            input_selection: Option<&[u32]>,
-            out: &mut RowList,
-            words: &mut Words,
-            hashes: &mut [u64; CHUNK],
-        ) {
-            let mut err_cur = 0usize;
-            let total = vals.len();
-            let use_bloom = data.has_non_null && data.bloom.is_active();
-            let mut base = 0;
-            while base < total {
-                let chunk_len = if use_bloom {
-                    CHUNK.min(total - base)
-                } else {
-                    WORD.min(total - base)
-                };
-                let chunk = &vals[base..base + chunk_len];
-                let n_words = chunk_len.div_ceil(WORD);
-                let mut in_range = [0u64; 4];
-                let mut null_mask = [0u64; 4];
-                for w in 0..n_words {
-                    let off = w * WORD;
-                    let w_len = WORD.min(chunk_len - off);
-                    let (ir, nm) = $range_fn(&chunk[off..off + w_len], None, Some(-1), pass_null);
-                    in_range[w] = if data.has_non_null { ir } else { 0 };
-                    null_mask[w] = nm;
+                    &data.minmax,
+                    &data.exact_values,
+                    bloom_opt,
+                    utf8_buf,
+                )?
+            } {
+                match &*cache {
+                    ProbeSymbolCache::Dense { symbol_count, all_miss, words, .. } => {
+                        if *all_miss && !pass_null && !sink.has_errors() {
+                            return Ok(());
+                        }
+                        emit_dense!(
+                            if *all_miss { &[] } else { words.as_slice() },
+                            *symbol_count,
+                            symbols.count()
+                        );
+                    }
+                    ProbeSymbolCache::Lazy { symbol_count, entries, .. } => {
+                        for base in (0..total).step_by(WORD) {
+                            let len = WORD.min(total - base);
+                            let m = unsafe {
+                                ProbeSymbolCache::probe_lazy_word(
+                                    entries,
+                                    *symbol_count,
+                                    &symbols,
+                                    &keys[base..base + len],
+                                    pass_null,
+                                    &data.minmax,
+                                    &data.exact_values,
+                                    bloom_opt,
+                                    utf8_buf,
+                                )?
+                            };
+                            sink.emit(simd, m, base, len);
+                        }
+                        return Ok(());
+                    }
                 }
-                if !use_bloom {
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, chunk_len);
-                    emit_word(
-                        simd,
-                        out,
-                        in_range[0] | null_mask[0] | err_mask,
-                        base,
-                        chunk_len,
-                        input_selection,
-                    );
-                } else {
-                    eval_bloom_chunk_256(
-                        simd,
-                        &data.bloom,
-                        chunk,
-                        &in_range,
-                        &null_mask,
-                        n_words,
-                        base,
-                        errors,
-                        &mut err_cur,
-                        input_selection,
-                        out,
-                        words,
-                        hashes,
-                    );
-                }
-                base += chunk_len;
             }
-        }
-    };
-}
-
-impl_geohash_slice_probe!(probe_geobyte_slice_simd, i8, i8_range_and_null_masks);
-impl_geohash_slice_probe!(probe_geoshort_slice_simd, i16, i16_range_and_null_masks);
-impl_geohash_slice_probe!(probe_geoint_slice_simd, i32, i32_range_and_null_masks);
-impl_geohash_slice_probe!(probe_geolong_slice_simd, i64, i64_range_and_null_masks);
-
-/// Two-tier `SYMBOL` probe:
-/// 1. Same unique dictionary owned `seen` bitset (0% FPP, 0 text lookups)
-/// 2. Tier 1 eager dense probe-ID bitset (`<= 65_536` non-shared probe symbols, O(1) `all_miss`)
-/// 3. Tier 2 lazy atomic byte cache (`> 65_536` or `FLAG_SHARED` probe symbols)
-/// 4. Direct per-row UTF-8 fallback (OOM or unstable dictionary)
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-unsafe fn probe_symbol_slice<S: Simd>(
-    simd: S,
-    data: &FilterData,
-    keys: &[i32],
-    probe_symbols: Option<Symbols>,
-    pass_null: bool,
-    errors: &[CellError],
-    input_selection: Option<&[u32]>,
-    out: &mut RowList,
-    utf8_buf: &mut AcVec<u8>,
-) -> KernelResult<()> {
-    let mut err_cur = 0usize;
-    let total = keys.len();
-
-    // Null-only filter fast path (checks sentinel, OOB IDs, unassigned shared slots, and NULL
-    // dictionary entries!).
-    if !data.has_non_null {
-        if !pass_null && errors.is_empty() {
+        } else if !pass_null && !sink.has_errors() {
             return Ok(());
         }
-        let sym_count = probe_symbols.map_or(0, |s| s.count());
-        let is_shared = probe_symbols.is_some_and(|s| s.is_shared());
-        let mut base = 0;
-        while base < total {
-            let len = WORD.min(total - base);
-            let mut mask = error_mask_for_word(errors, &mut err_cur, base, len);
-            if pass_null {
-                for (i, &k) in keys[base..base + len].iter().enumerate() {
-                    let is_null = if k < 0 || (k as u32) >= sym_count {
-                        true
-                    } else if let Some(symbols) = probe_symbols {
-                        if is_shared && !unsafe { symbols.has_text(k) } {
-                            true
-                        } else {
-                            // SAFETY: `0 <= k < symbols.count()` and `symbols` is valid.
-                            unsafe { symbols.text(k) }?.is_null()
-                        }
-                    } else {
-                        true
-                    };
-                    if is_null {
-                        mask |= 1u64 << i;
-                    }
-                }
-            }
-            emit_word(simd, out, mask, base, len, input_selection);
-            base += len;
-        }
-        return Ok(());
-    }
-
-    let Some(symbols) = probe_symbols else {
-        if pass_null || !errors.is_empty() {
-            let mut base = 0;
-            while base < total {
-                let len = WORD.min(total - base);
-                let mask = if pass_null {
-                    first_rows(len)
-                } else {
-                    error_mask_for_word(errors, &mut err_cur, base, len)
-                };
-                emit_word(simd, out, mask, base, len, input_selection);
-                base += len;
-            }
-        }
-        return Ok(());
-    };
-
-    // Fast path 1: probe shares exact unique non-shared build dictionary identity (when !pass_null).
-    if let Some((seen_words, build_count)) = data.symbol_cache.same_dict_bitset(&symbols, pass_null)
-    {
-        let probe_count = symbols.count();
-        let mut base = 0;
-        while base < total {
-            let len = WORD.min(total - base);
-            let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-            let mask = ProbeSymbolCache::probe_dense_word(
-                seen_words,
-                build_count,
-                probe_count,
-                &keys[base..base + len],
-                pass_null,
-            ) | err_mask;
-            emit_word(simd, out, mask, base, len, input_selection);
-            base += len;
-        }
-        return Ok(());
-    }
-
-    let bloom_opt = data.bloom.is_active().then_some(&data.bloom);
-
-    // Fast path 2 & 3: Tier 1 dense bitset or Tier 2 lazy atomic cache.
-    // SAFETY: `symbols` is live per caller.
-    let cached = unsafe {
-        data.symbol_cache.get_or_build(
-            &symbols,
-            pass_null,
-            &data.minmax,
-            &data.exact_values,
-            bloom_opt,
-            utf8_buf,
-        )?
-    };
-    if let Some(cache) = cached {
-        match &*cache {
-            ProbeSymbolCache::Dense { symbol_count, all_miss, words, .. } => {
-                if *all_miss && !pass_null && errors.is_empty() {
-                    return Ok(());
-                }
-                let probe_count = symbols.count();
-                let mut base = 0;
-                while base < total {
-                    let len = WORD.min(total - base);
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-                    let mask = if *all_miss {
-                        let mut m = err_mask;
-                        if pass_null {
-                            for (i, &k) in keys[base..base + len].iter().enumerate() {
-                                if k < 0 || (k as u32) >= probe_count {
-                                    m |= 1u64 << i;
-                                }
-                            }
-                        }
-                        m
-                    } else {
-                        ProbeSymbolCache::probe_dense_word(
-                            words,
-                            *symbol_count,
-                            probe_count,
-                            &keys[base..base + len],
-                            pass_null,
-                        ) | err_mask
-                    };
-                    emit_word(simd, out, mask, base, len, input_selection);
-                    base += len;
-                }
-                return Ok(());
-            }
-            ProbeSymbolCache::Lazy { symbol_count, entries, .. } => {
-                let mut base = 0;
-                while base < total {
-                    let len = WORD.min(total - base);
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-                    // SAFETY: `symbols` valid per caller.
-                    let mask = unsafe {
-                        ProbeSymbolCache::probe_lazy_word(
-                            entries,
-                            *symbol_count,
-                            &symbols,
-                            &keys[base..base + len],
-                            pass_null,
-                            &data.minmax,
-                            &data.exact_values,
-                            bloom_opt,
-                            utf8_buf,
-                        )?
-                    } | err_mask;
-                    emit_word(simd, out, mask, base, len, input_selection);
-                    base += len;
-                }
-                return Ok(());
-            }
-        }
-    }
-
-    // Fallback: unstable dictionary or OOM -> direct UTF-8 lookup per row.
-    let sym_count = symbols.count();
-    let is_shared = symbols.is_shared();
-    let mut base = 0;
-    while base < total {
-        let len = WORD.min(total - base);
-        let err_mask = error_mask_for_word(errors, &mut err_cur, base, len);
-        let mut mask = err_mask;
-        for (i, &k) in keys[base..base + len].iter().enumerate() {
-            let hit = if k < 0
-                || (k as u32) >= sym_count
-                || (is_shared && !unsafe { symbols.has_text(k) })
-            {
-                pass_null
-            } else {
-                // SAFETY: `symbols` valid per caller.
-                let view = unsafe { symbols.text(k) }?;
-                if view.is_null() {
+        let (sym_count, is_shared) = (symbols.count(), symbols.is_shared());
+        for base in (0..total).step_by(WORD) {
+            let (len, mut m) = (WORD.min(total - base), 0u64);
+            for (i, &k) in keys[base..base + len].iter().enumerate() {
+                let hit = if k < 0
+                    || (k as u32) >= sym_count
+                    || (is_shared && !unsafe { symbols.has_text(k) })
+                {
                     pass_null
                 } else {
-                    // SAFETY: `view` is a live UTF-16 slice into `symbols`.
-                    let units = Utf16::bytes(unsafe { view.units::<Utf16>() });
-                    utf16_bytes_to_canonical_utf8(units, utf8_buf)?;
-                    match_utf8_bytes(utf8_buf, &data.minmax, &data.exact_values, bloom_opt)
-                }
-            };
-            mask |= (hit as u64) << i;
-        }
-        emit_word(simd, out, mask, base, len, input_selection);
-        base += len;
-    }
-    Ok(())
-}
-
-/// Evaluates a single scalar (constant) vector element against a single-key filter.
-#[allow(clippy::too_many_arguments)]
-unsafe fn probe_scalar_vector_value(
-    data: &FilterData,
-    filter_ty: SqlType,
-    probe_ty: SqlType,
-    vec: &crate::kernel::expr::vector::Vector,
-    probe_symbols: Option<Symbols>,
-    pass_null: bool,
-    utf8_buf: &mut AcVec<u8>,
-) -> KernelResult<bool> {
-    let bloom_opt = data.bloom.is_active().then_some(&data.bloom);
-    match probe_ty.tag() {
-        tag::BOOLEAN => {
-            let v = (vec.first::<u8>()? != 0) as i64;
-            Ok(probe_single_i64_scalar(data, v, None, false))
-        }
-        tag::BYTE => {
-            let v = vec.first::<i8>()? as i64;
-            Ok(probe_single_i64_scalar(data, v, None, false))
-        }
-        tag::SHORT => {
-            let v = vec.first::<i16>()? as i64;
-            Ok(probe_single_i64_scalar(data, v, None, false))
-        }
-        tag::DECIMAL8 => {
-            let v = vec.first::<i8>()? as i64;
-            Ok(probe_single_i64_scalar(
-                data,
-                v,
-                Some(i8::MIN as i64),
-                pass_null,
-            ))
-        }
-        tag::DECIMAL16 => {
-            let v = vec.first::<i16>()? as i64;
-            Ok(probe_single_i64_scalar(
-                data,
-                v,
-                Some(i16::MIN as i64),
-                pass_null,
-            ))
-        }
-        tag::INT | tag::DECIMAL32 => {
-            let v = vec.first::<i32>()? as i64;
-            Ok(probe_single_i64_scalar(
-                data,
-                v,
-                Some(i32::MIN as i64),
-                pass_null,
-            ))
-        }
-        tag::LONG | tag::DATE | tag::DECIMAL64 => {
-            let v = vec.first::<i64>()?;
-            Ok(probe_single_i64_scalar(
-                data,
-                v,
-                Some(nulls::LONG),
-                pass_null,
-            ))
-        }
-        tag::TIMESTAMP => {
-            let raw = vec.first::<i64>()?;
-            if raw == nulls::LONG {
-                return Ok(pass_null);
-            }
-            if !data.has_non_null {
-                return Ok(false);
-            }
-            let v = if filter_ty == probe_ty {
-                raw
-            } else if filter_ty == SqlType::TIMESTAMP_MICRO {
-                let Some(us) = nano_to_exact_micro(raw) else {
-                    return Ok(false);
-                };
-                us
-            } else {
-                let Some(ns) = micro_to_exact_nano(raw) else {
-                    return Ok(false);
-                };
-                ns
-            };
-            Ok(probe_single_i64_scalar(
-                data,
-                v,
-                Some(nulls::LONG),
-                pass_null,
-            ))
-        }
-        tag::IPV4 => {
-            let v = vec.first::<u32>()?;
-            Ok(probe_single_u32_scalar(data, v, pass_null))
-        }
-        tag::CHAR => {
-            let v = vec.first::<u16>()? as u32;
-            Ok(probe_single_u32_scalar(data, v, pass_null))
-        }
-        tag::FLOAT => {
-            let f = vec.first::<f32>()?;
-            if f.is_nan() {
-                return Ok(pass_null);
-            }
-            if !data.has_non_null || !data.minmax.contains_float64(f as f64) {
-                return Ok(false);
-            }
-            Ok(bloom_opt
-                .is_none_or(|b| b.probe_hash(crate::kernel::hash::hash_word(f.to_bits() as u64))))
-        }
-        tag::DOUBLE => {
-            let f = vec.first::<f64>()?;
-            if f.is_nan() {
-                return Ok(pass_null);
-            }
-            if !data.has_non_null || !data.minmax.contains_float64(f) {
-                return Ok(false);
-            }
-            Ok(bloom_opt.is_none_or(|b| b.probe_hash(crate::kernel::hash::hash_word(f.to_bits()))))
-        }
-        tag::GEOBYTE => {
-            let v = vec.first::<i8>()?;
-            Ok(probe_geohash_scalar(data, v as i64, pass_null))
-        }
-        tag::GEOSHORT => {
-            let v = vec.first::<i16>()?;
-            Ok(probe_geohash_scalar(data, v as i64, pass_null))
-        }
-        tag::GEOINT => {
-            let v = vec.first::<i32>()?;
-            Ok(probe_geohash_scalar(data, v as i64, pass_null))
-        }
-        tag::GEOLONG => {
-            let v = vec.first::<i64>()?;
-            Ok(probe_geohash_scalar(data, v, pass_null))
-        }
-        tag::DECIMAL128 => {
-            let w = vec.first::<[u64; 2]>()?;
-            Ok(probe_decimal128_scalar(data, w, pass_null))
-        }
-        tag::UUID | tag::LONG128 => {
-            let w = vec.first::<[u64; 2]>()?;
-            Ok(probe_uuid_scalar(data, w, pass_null))
-        }
-        tag::INTERVAL => {
-            let w = vec.first::<[u64; 2]>()?;
-            if is_uuid_null(w) {
-                return Ok(pass_null);
-            }
-            if !data.has_non_null {
-                return Ok(false);
-            }
-            Ok(bloom_opt.is_none_or(|b| b.probe_hash(hash_pair_words(w))))
-        }
-        tag::DECIMAL256 => {
-            let w = vec.first::<[u64; 4]>()?;
-            Ok(probe_decimal256_scalar(data, w, pass_null))
-        }
-        tag::LONG256 => {
-            let w = vec.first::<[u64; 4]>()?;
-            if is_long256_null(w) {
-                return Ok(pass_null);
-            }
-            if !data.has_non_null {
-                return Ok(false);
-            }
-            Ok(bloom_opt.is_none_or(|b| b.probe_hash(hash_quad_words(w))))
-        }
-        tag::VARCHAR | tag::VARCHAR_SLICE => {
-            let view = vec.first::<View>()?;
-            if view.is_null() {
-                return Ok(pass_null);
-            }
-            if !data.has_non_null {
-                return Ok(false);
-            }
-            // SAFETY: `view` is a valid non-NULL VARCHAR view from `ColumnReader`.
-            let bytes = unsafe { view.bytes(SqlType::VARCHAR) };
-            Ok(match_utf8_bytes(
-                bytes,
-                &data.minmax,
-                &data.exact_values,
-                bloom_opt,
-            ))
-        }
-        tag::STRING => {
-            let view = vec.first::<View>()?;
-            if view.is_null() {
-                return Ok(pass_null);
-            }
-            if !data.has_non_null {
-                return Ok(false);
-            }
-            // SAFETY: `view` is a valid non-NULL STRING view from `ColumnReader`.
-            let units = Utf16::bytes(unsafe { view.units::<Utf16>() });
-            utf16_bytes_to_canonical_utf8(units, utf8_buf)?;
-            Ok(match_utf8_bytes(
-                utf8_buf,
-                &data.minmax,
-                &data.exact_values,
-                bloom_opt,
-            ))
-        }
-        tag::SYMBOL => {
-            let k = vec.first::<i32>()?;
-            let Some(symbols) = probe_symbols else {
-                return Ok(pass_null);
-            };
-            if k < 0 || (k as u32) >= symbols.count() {
-                return Ok(pass_null);
-            }
-            if symbols.is_shared() && !unsafe { symbols.has_text(k) } {
-                return Ok(pass_null);
-            }
-            if !data.has_non_null {
-                // SAFETY: `0 <= k < symbols.count()`.
-                let view = unsafe { symbols.text(k) }?;
-                return Ok(view.is_null() && pass_null);
-            }
-            // SAFETY: `symbols` valid per caller.
-            let view = unsafe { symbols.text(k) }?;
-            if view.is_null() {
-                return Ok(pass_null);
-            }
-            // SAFETY: `view` is live UTF-16 inside `symbols`.
-            let units = Utf16::bytes(unsafe { view.units::<Utf16>() });
-            utf16_bytes_to_canonical_utf8(units, utf8_buf)?;
-            Ok(match_utf8_bytes(
-                utf8_buf,
-                &data.minmax,
-                &data.exact_values,
-                bloom_opt,
-            ))
-        }
-        tag::BINARY => {
-            let view = vec.first::<View>()?;
-            if view.is_null() {
-                return Ok(pass_null);
-            }
-            if !data.has_non_null {
-                return Ok(false);
-            }
-            // SAFETY: `view` is valid BINARY from `ColumnReader`.
-            let bytes = unsafe { view.bytes(SqlType::BINARY) };
-            Ok(bloom_opt.is_none_or(|b| b.probe_hash(hash_var(bytes))))
-        }
-        tag::ARRAY => {
-            let view = vec.first::<View>()?;
-            if view.is_null() {
-                return Ok(pass_null);
-            }
-            if !data.has_non_null {
-                return Ok(false);
-            }
-            // SAFETY: `view` is valid ARRAY from `ColumnReader`.
-            let h = unsafe { hash_array(view, probe_ty) };
-            Ok(bloom_opt.is_none_or(|b| b.probe_hash(h)))
-        }
-        tag::NULL => Ok(pass_null),
-        _ => Ok(true),
-    }
-}
-
-#[inline(always)]
-fn probe_single_u32_scalar(data: &FilterData, v: u32, pass_null: bool) -> bool {
-    if v == 0 {
-        return pass_null;
-    }
-    if !data.has_non_null {
-        return false;
-    }
-    if data.exact_bitset.is_active() {
-        return data.exact_bitset.contains_raw(v as u64);
-    }
-    if let MinMax::Unsigned32 { min, max } = data.minmax {
-        if v < min || v > max {
-            return false;
-        }
-    }
-    if data.bloom.is_active() {
-        data.bloom
-            .probe_hash(crate::kernel::hash::hash_word(v as u64))
-    } else {
-        true
-    }
-}
-
-#[inline(always)]
-fn probe_geohash_scalar(data: &FilterData, v: i64, pass_null: bool) -> bool {
-    if v == -1 {
-        return pass_null;
-    }
-    if !data.has_non_null {
-        return false;
-    }
-    if data.bloom.is_active() {
-        data.bloom
-            .probe_hash(crate::kernel::hash::hash_word(v as u64))
-    } else {
-        true
-    }
-}
-
-#[inline(always)]
-fn probe_decimal128_scalar(data: &FilterData, w: [u64; 2], pass_null: bool) -> bool {
-    let val = decimal128_to_i128(w);
-    if val == i128::MIN {
-        return pass_null;
-    }
-    if !data.has_non_null {
-        return false;
-    }
-    if let MinMax::Signed128 { min, max } = data.minmax {
-        if val < min || val > max {
-            return false;
-        }
-    }
-    if data.bloom.is_active() {
-        data.bloom.probe_hash(hash_pair_words(w))
-    } else {
-        true
-    }
-}
-
-#[inline(always)]
-fn probe_uuid_scalar(data: &FilterData, w: [u64; 2], pass_null: bool) -> bool {
-    if is_uuid_null(w) {
-        return pass_null;
-    }
-    if !data.has_non_null {
-        return false;
-    }
-    if let MinMax::Unsigned128 { min_hi, min_lo, max_hi, max_lo } = data.minmax {
-        let cur = (w[1], w[0]);
-        if cur < (min_hi, min_lo) || cur > (max_hi, max_lo) {
-            return false;
-        }
-    }
-    if data.bloom.is_active() {
-        data.bloom.probe_hash(hash_pair_words(w))
-    } else {
-        true
-    }
-}
-
-#[inline(always)]
-fn probe_decimal256_scalar(data: &FilterData, w: [u64; 4], pass_null: bool) -> bool {
-    if is_decimal256_null(w) {
-        return pass_null;
-    }
-    if !data.has_non_null {
-        return false;
-    }
-    if let MinMax::Signed256 { min, max } = data.minmax {
-        if cmp_decimal256(w, min) == Ordering::Less || cmp_decimal256(w, max) == Ordering::Greater {
-            return false;
-        }
-    }
-    if data.bloom.is_active() {
-        data.bloom.probe_hash(hash_quad_words(w))
-    } else {
-        true
-    }
-}
-
-/// Probes a dense vector loaded by `ColumnReader` across every QuestDB column type.
-#[allow(clippy::too_many_arguments)]
-unsafe fn probe_dense_vector(
-    tier: Tier,
-    data: &FilterData,
-    filter_ty: SqlType,
-    probe_ty: SqlType,
-    vec: &crate::kernel::expr::vector::Vector,
-    probe_symbols: Option<Symbols>,
-    pass_null: bool,
-    rows: usize,
-    errors: &[CellError],
-    input_selection: Option<&[u32]>,
-    out: &mut RowList,
-    words: &mut Words,
-    hashes: &mut [u64; CHUNK],
-    utf8_buf: &mut AcVec<u8>,
-) -> KernelResult<()> {
-    match probe_ty.tag() {
-        tag::BOOLEAN => {
-            let vals = &vec.values::<u8>()?[..rows];
-            dispatch(
-                tier,
-                ProbeBoolSliceTask { data, vals, errors, input_selection, out },
-            );
-        }
-        tag::BYTE => {
-            let vals = &vec.values::<i8>()?[..rows];
-            dispatch(
-                tier,
-                ProbeI8SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: None,
-                    pass_null: false,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::DECIMAL8 => {
-            let vals = &vec.values::<i8>()?[..rows];
-            dispatch(
-                tier,
-                ProbeI8SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: Some(i8::MIN),
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::SHORT => {
-            let vals = &vec.values::<i16>()?[..rows];
-            dispatch(
-                tier,
-                ProbeI16SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: None,
-                    pass_null: false,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::DECIMAL16 => {
-            let vals = &vec.values::<i16>()?[..rows];
-            dispatch(
-                tier,
-                ProbeI16SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: Some(i16::MIN),
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::INT | tag::DECIMAL32 => {
-            let vals = &vec.values::<i32>()?[..rows];
-            dispatch(
-                tier,
-                ProbeI32SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: Some(nulls::INT),
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::LONG | tag::DATE | tag::DECIMAL64 => {
-            let vals = &vec.values::<i64>()?[..rows];
-            dispatch(
-                tier,
-                ProbeI64SliceTask {
-                    data,
-                    vals,
-                    null_sentinel: Some(nulls::LONG),
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::TIMESTAMP => {
-            let vals = &vec.values::<i64>()?[..rows];
-            if filter_ty == probe_ty {
-                dispatch(
-                    tier,
-                    ProbeI64SliceTask {
-                        data,
-                        vals,
-                        null_sentinel: Some(nulls::LONG),
-                        pass_null,
-                        errors,
-                        input_selection,
-                        out,
-                        words,
-                        hashes,
-                    },
-                );
-            } else {
-                dispatch(
-                    tier,
-                    ProbeCrossTsSliceTask {
-                        data,
-                        filter_ty,
-                        probe_ty,
-                        vals,
-                        pass_null,
-                        errors,
-                        input_selection,
-                        out,
-                        words,
-                        hashes,
-                    },
-                );
-            }
-        }
-        tag::IPV4 => {
-            let vals = &vec.values::<u32>()?[..rows];
-            dispatch(
-                tier,
-                ProbeU32SliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::CHAR => {
-            let vals = &vec.values::<u16>()?[..rows];
-            dispatch(
-                tier,
-                ProbeU16SliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::FLOAT => {
-            let vals = &vec.values::<f32>()?[..rows];
-            dispatch(
-                tier,
-                ProbeF32SliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::DOUBLE => {
-            let vals = &vec.values::<f64>()?[..rows];
-            dispatch(
-                tier,
-                ProbeF64SliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::SYMBOL => {
-            let vals = &vec.values::<i32>()?[..rows];
-            dispatch(
-                tier,
-                ProbeSymbolSliceTask {
-                    data,
-                    vals,
-                    symbols: probe_symbols,
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    utf8_buf,
-                },
-            )?;
-        }
-        tag::GEOBYTE => {
-            let vals = &vec.values::<i8>()?[..rows];
-            dispatch(
-                tier,
-                ProbeGeoByteSliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::GEOSHORT => {
-            let vals = &vec.values::<i16>()?[..rows];
-            dispatch(
-                tier,
-                ProbeGeoShortSliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::GEOINT => {
-            let vals = &vec.values::<i32>()?[..rows];
-            dispatch(
-                tier,
-                ProbeGeoIntSliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        tag::GEOLONG => {
-            let vals = &vec.values::<i64>()?[..rows];
-            dispatch(
-                tier,
-                ProbeGeoLongSliceTask {
-                    data,
-                    vals,
-                    pass_null,
-                    errors,
-                    input_selection,
-                    out,
-                    words,
-                    hashes,
-                },
-            );
-        }
-        _ => {
-            dispatch(
-                tier,
-                ProbeWideDenseTask {
-                    data,
-                    probe_ty,
-                    vec,
-                    pass_null,
-                    rows,
-                    errors,
-                    input_selection,
-                    out,
-                    hashes,
-                    utf8_buf,
-                },
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// Probes wide fixed-width (`DECIMAL128`, `UUID`, `INTERVAL`, `DECIMAL256`, `LONG256`) and
-/// variable-width (`VARCHAR`, `STRING`, `BINARY`, `ARRAY`, `NULL`) dense vectors in `CHUNK = 256`
-/// batches with cross-word Bloom prefetching and sparse bypass.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-unsafe fn probe_wide_dense_vector<S: Simd>(
-    simd: S,
-    data: &FilterData,
-    probe_ty: SqlType,
-    vec: &crate::kernel::expr::vector::Vector,
-    pass_null: bool,
-    rows: usize,
-    errors: &[CellError],
-    input_selection: Option<&[u32]>,
-    out: &mut RowList,
-    hashes: &mut [u64; CHUNK],
-    utf8_buf: &mut AcVec<u8>,
-) -> KernelResult<()> {
-    macro_rules! run_wide_chunked {
-        ($use_bloom:expr, $slice:expr, |$idx:ident, $item:ident, $in_range:ident, $null_mask:ident, $bit:ident, $h_slot:ident| $body:block) => {{
-            let use_bloom = $use_bloom;
-            let mut err_cur = 0usize;
-            let mut base = 0usize;
-            while base < rows {
-                let chunk_len = if use_bloom {
-                    CHUNK.min(rows - base)
-                } else {
-                    WORD.min(rows - base)
-                };
-                let n_words = chunk_len.div_ceil(WORD);
-                let mut cand_arr = [0u64; 4];
-                let mut null_arr = [0u64; 4];
-                for w in 0..n_words {
-                    let w_off = w * WORD;
-                    let w_len = WORD.min(chunk_len - w_off);
-                    let mut $in_range = 0u64;
-                    let mut $null_mask = 0u64;
-                    for ($idx, &$item) in $slice[base + w_off..base + w_off + w_len]
-                        .iter()
-                        .enumerate()
-                    {
-                        let $bit = 1u64 << $idx;
-                        let $h_slot = &mut hashes[w_off + $idx];
-                        $body
-                    }
-                    cand_arr[w] = $in_range;
-                    null_arr[w] = $null_mask;
-                }
-                if !use_bloom {
-                    let err_mask = error_mask_for_word(errors, &mut err_cur, base, chunk_len);
-                    emit_word(
-                        simd,
-                        out,
-                        cand_arr[0] | null_arr[0] | err_mask,
-                        base,
-                        chunk_len,
-                        input_selection,
-                    );
-                } else {
-                    eval_prehashed_bloom_chunk_256(
-                        simd,
-                        &data.bloom,
-                        hashes,
-                        &cand_arr,
-                        &null_arr,
-                        n_words,
-                        chunk_len,
-                        base,
-                        errors,
-                        &mut err_cur,
-                        input_selection,
-                        out,
-                    );
-                }
-                base += chunk_len;
-            }
-        }};
-    }
-
-    match probe_ty.tag() {
-        tag::DECIMAL128 => {
-            let vals = &vec.values::<[u64; 2]>()?[..rows];
-            let bloom_active = data.bloom.is_active();
-            run_wide_chunked!(
-                bloom_active,
-                vals,
-                |i, w, in_range, null_mask, bit, h_slot| {
-                    let v = decimal128_to_i128(w);
-                    if v == i128::MIN {
-                        if pass_null {
-                            null_mask |= bit;
-                        }
-                        *h_slot = 0;
-                    } else if data.has_non_null
-                        && !matches!(data.minmax, MinMax::Signed128 { min, max } if v < min || v > max)
-                    {
-                        in_range |= bit;
-                        if bloom_active {
-                            *h_slot = hash_pair_words(w);
-                        }
-                    } else {
-                        *h_slot = 0;
-                    }
-                }
-            );
-        }
-        tag::UUID | tag::LONG128 => {
-            let vals = &vec.values::<[u64; 2]>()?[..rows];
-            let bloom_active = data.bloom.is_active();
-            run_wide_chunked!(
-                bloom_active,
-                vals,
-                |i, w, in_range, null_mask, bit, h_slot| {
-                    if is_uuid_null(w) {
-                        if pass_null {
-                            null_mask |= bit;
-                        }
-                        *h_slot = 0;
-                    } else if data.has_non_null
-                        && !matches!(
-                            data.minmax,
-                            MinMax::Unsigned128 { min_hi, min_lo, max_hi, max_lo }
-                                if (w[1], w[0]) < (min_hi, min_lo) || (w[1], w[0]) > (max_hi, max_lo)
-                        )
-                    {
-                        in_range |= bit;
-                        if bloom_active {
-                            *h_slot = hash_pair_words(w);
-                        }
-                    } else {
-                        *h_slot = 0;
-                    }
-                }
-            );
-        }
-        tag::INTERVAL => {
-            let vals = &vec.values::<[u64; 2]>()?[..rows];
-            let bloom_active = data.bloom.is_active();
-            run_wide_chunked!(bloom_active, vals, |i, w, cand, null_mask, bit, h_slot| {
-                if is_uuid_null(w) {
-                    if pass_null {
-                        null_mask |= bit;
-                    }
-                    *h_slot = 0;
-                } else if data.has_non_null {
-                    cand |= bit;
-                    if bloom_active {
-                        *h_slot = hash_pair_words(w);
-                    }
-                } else {
-                    *h_slot = 0;
-                }
-            });
-        }
-        tag::DECIMAL256 => {
-            let vals = &vec.values::<[u64; 4]>()?[..rows];
-            let bloom_active = data.bloom.is_active();
-            run_wide_chunked!(
-                bloom_active,
-                vals,
-                |i, w, in_range, null_mask, bit, h_slot| {
-                    if is_decimal256_null(w) {
-                        if pass_null {
-                            null_mask |= bit;
-                        }
-                        *h_slot = 0;
-                    } else if data.has_non_null
-                        && !matches!(
-                            data.minmax,
-                            MinMax::Signed256 { min, max }
-                                if cmp_decimal256(w, min) == Ordering::Less
-                                    || cmp_decimal256(w, max) == Ordering::Greater
-                        )
-                    {
-                        in_range |= bit;
-                        if bloom_active {
-                            *h_slot = hash_quad_words(w);
-                        }
-                    } else {
-                        *h_slot = 0;
-                    }
-                }
-            );
-        }
-        tag::LONG256 => {
-            let vals = &vec.values::<[u64; 4]>()?[..rows];
-            let bloom_active = data.bloom.is_active();
-            run_wide_chunked!(bloom_active, vals, |i, w, cand, null_mask, bit, h_slot| {
-                if is_long256_null(w) {
-                    if pass_null {
-                        null_mask |= bit;
-                    }
-                    *h_slot = 0;
-                } else if data.has_non_null {
-                    cand |= bit;
-                    if bloom_active {
-                        *h_slot = hash_quad_words(w);
-                    }
-                } else {
-                    *h_slot = 0;
-                }
-            });
-        }
-        tag::VARCHAR | tag::VARCHAR_SLICE => {
-            let views = &vec.values::<View>()?[..rows];
-            let use_exact = data.exact_values.is_valid() && data.exact_values.count() > 0;
-            let use_bloom = !use_exact && data.bloom.is_active();
-            run_wide_chunked!(use_bloom, views, |i, view, cand, null_mask, bit, h_slot| {
-                if view.is_null() {
-                    if pass_null {
-                        null_mask |= bit;
-                    }
-                    *h_slot = 0;
-                } else if data.has_non_null {
-                    // SAFETY: `view` is live VARCHAR from `ColumnReader`.
-                    let bytes = unsafe { view.bytes(SqlType::VARCHAR) };
-                    if use_exact {
-                        if data.exact_values.contains_utf8(bytes) {
-                            cand |= bit;
-                        }
-                    } else if data.minmax.contains_utf8(bytes) {
-                        cand |= bit;
-                        if use_bloom {
-                            *h_slot = hash_var(bytes);
-                        }
-                    } else {
-                        *h_slot = 0;
-                    }
-                } else {
-                    *h_slot = 0;
-                }
-            });
-        }
-        tag::STRING => {
-            let views = &vec.values::<View>()?[..rows];
-            let use_exact = data.exact_values.is_valid() && data.exact_values.count() > 0;
-            let use_bloom = !use_exact && data.bloom.is_active();
-            run_wide_chunked!(use_bloom, views, |i, view, cand, null_mask, bit, h_slot| {
-                if view.is_null() {
-                    if pass_null {
-                        null_mask |= bit;
-                    }
-                    *h_slot = 0;
-                } else if data.has_non_null {
-                    // SAFETY: `view` is live STRING from `ColumnReader`.
-                    let units = Utf16::bytes(unsafe { view.units::<Utf16>() });
-                    utf16_bytes_to_canonical_utf8(units, utf8_buf)?;
-                    if use_exact {
-                        if data.exact_values.contains_utf8(utf8_buf) {
-                            cand |= bit;
-                        }
-                    } else if data.minmax.contains_utf8(utf8_buf) {
-                        cand |= bit;
-                        if use_bloom {
-                            *h_slot = hash_var(utf8_buf);
-                        }
-                    } else {
-                        *h_slot = 0;
-                    }
-                } else {
-                    *h_slot = 0;
-                }
-            });
-        }
-        tag::BINARY => {
-            let views = &vec.values::<View>()?[..rows];
-            let bloom_active = data.bloom.is_active();
-            run_wide_chunked!(
-                bloom_active,
-                views,
-                |i, view, cand, null_mask, bit, h_slot| {
+                    let view = unsafe { symbols.text(k) }?;
                     if view.is_null() {
-                        if pass_null {
-                            null_mask |= bit;
-                        }
-                        *h_slot = 0;
-                    } else if data.has_non_null {
-                        cand |= bit;
-                        if bloom_active {
-                            // SAFETY: `view` is live BINARY from `ColumnReader`.
-                            *h_slot = hash_var(unsafe { view.bytes(SqlType::BINARY) });
-                        }
+                        pass_null
+                    } else if !data.has_non_null {
+                        false
                     } else {
-                        *h_slot = 0;
+                        utf16_bytes_to_canonical_utf8(
+                            Utf16::bytes(unsafe { view.units::<Utf16>() }),
+                            utf8_buf,
+                        )?;
+                        match_utf8_bytes(utf8_buf, &data.minmax, &data.exact_values, bloom_opt)
                     }
-                }
-            );
-        }
-        tag::ARRAY => {
-            let views = &vec.values::<View>()?[..rows];
-            let bloom_active = data.bloom.is_active();
-            run_wide_chunked!(
-                bloom_active,
-                views,
-                |i, view, cand, null_mask, bit, h_slot| {
-                    if view.is_null() {
-                        if pass_null {
-                            null_mask |= bit;
-                        }
-                        *h_slot = 0;
-                    } else if data.has_non_null {
-                        cand |= bit;
-                        if bloom_active {
-                            // SAFETY: `view` is live ARRAY from `ColumnReader`.
-                            *h_slot = unsafe { hash_array(view, probe_ty) };
-                        }
-                    } else {
-                        *h_slot = 0;
-                    }
-                }
-            );
-        }
-        tag::NULL => {
-            let mut err_cur = 0;
-            let mut base = 0;
-            while base < rows {
-                let len = WORD.min(rows - base);
-                let mask = if pass_null {
-                    first_rows(len)
-                } else {
-                    error_mask_for_word(errors, &mut err_cur, base, len)
                 };
-                emit_word(simd, out, mask, base, len, input_selection);
-                base += len;
+                m |= (hit as u64) << i;
             }
+            sink.emit(simd, m, base, len);
         }
-        _ => {
-            let mut base = 0;
-            while base < rows {
-                let len = WORD.min(rows - base);
-                emit_word(simd, out, first_rows(len), base, len, input_selection);
-                base += len;
-            }
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 // =============================================================================
-// Composite-key batch probe (`key_count >= 2`) with SIMD `fold_words` + `finish_hashes`
+// Composite-key probing: cached `KeyReader` fast path + unified `fold_row_field` fallback
 // =============================================================================
 
-/// Applies `fold_words::<8>` in SIMD over 8-element blocks of `acc` and `src`.
-#[inline(always)]
-fn fold_acc_words_simd(acc: &mut [u64], src: &[u64]) {
-    let (acc_ch, acc_tail) = acc.as_chunks_mut::<8>();
-    let (src_ch, src_tail) = src.as_chunks::<8>();
-    for (a, s) in acc_ch.iter_mut().zip(src_ch) {
-        let folded = fold_words::<8>(u64x8::from_array(*a), u64x8::from_array(*s));
-        *a = folded.to_array();
-    }
-    for (a, &s) in acc_tail.iter_mut().zip(src_tail) {
-        *a = fold_word(*a, s);
-    }
-}
-
-/// Applies `finish_hashes::<8>` in SIMD over 8-element blocks of `acc`.
-#[inline(always)]
-fn finish_acc_simd(acc: &mut [u64]) {
-    let (chunks, tail) = acc.as_chunks_mut::<8>();
-    for ch in chunks {
-        *ch = finish_hashes::<8>(u64x8::from_array(*ch)).to_array();
-    }
-    for h in tail {
-        *h = finish_columns(*h);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
-unsafe fn probe_composite_key<S: Simd>(
-    simd: S,
+unsafe fn probe_composite_key(
     filter: &RuntimeFilter,
     data: &FilterData,
     columns: &[ColumnDesc],
@@ -4973,1169 +2633,526 @@ unsafe fn probe_composite_key<S: Simd>(
     if !data.bloom.is_active() {
         return emit_all(active_count, input_selection, out_selection);
     }
-
     let keys = filter.spec.keys();
-
-    // Upfront layout check before any column short-circuiting so hostile `(SYMBOL, layout::DICT)`
-    // descriptors always fail without touching `desc.symbols`.
-    for (&col_idx, key_spec) in key_columns.iter().zip(keys) {
-        let desc = &columns[col_idx as usize];
-        let probe_ty = if desc.layout == layout::ABSENT && desc.ty == 0 {
-            key_spec.ty
-        } else {
-            SqlType::of(desc.ty)
-        };
-        if probe_ty == SqlType::SYMBOL && desc.layout == layout::DICT {
+    for &c in key_columns {
+        if columns[c as usize].layout == layout::DICT
+            && SqlType::of(columns[c as usize].ty) == SqlType::SYMBOL
+        {
             return Err(KernelError::invalid(format!(
-                "column {col_idx} has unsupported layout DICT for SYMBOL"
+                "column {c} has unsupported layout DICT for type SYMBOL"
             )));
         }
     }
-
-    let total_words = active_count.div_ceil(WORD);
-    scratch.comp_cand.clear();
-    scratch.comp_cand.resize(total_words, u64::MAX)?;
-    if total_words > 0 {
-        let last_len = active_count - (total_words - 1) * WORD;
-        scratch.comp_cand[total_words - 1] = first_rows(last_len);
-    }
-    scratch.comp_err.clear();
-    scratch.comp_err.resize(total_words, 0)?;
-    scratch.comp_acc.clear();
-    scratch.comp_acc.resize(active_count, COLUMNS_SEED)?;
-
-    let mut any_cand = active_count > 0;
-    let mut last_composed: Option<(u64, i32, i32)> = None;
-
-    // Column-at-a-time processing:
-    // - Reuses a single `ColumnReader` and `ProbeScratch` buffers (zero per-batch heap allocs).
-    // - Reuses composed selection indices when consecutive columns share mapping.
-    // - Short-circuits error-free columns as soon as `comp_cand` is empty.
-    for (&col_idx, key_spec) in key_columns.iter().zip(keys) {
-        let desc = &columns[col_idx as usize];
-        if !any_cand && desc.error_count == 0 {
-            continue;
+    let can_use_kr = input_selection.is_none()
+        && !keys.iter().any(|k| {
+            matches!(
+                k.ty.tag(),
+                tag::SYMBOL | tag::STRING | tag::BOOLEAN | tag::NULL
+            ) || (k.is_null_equal && matches!(k.ty.tag(), tag::FLOAT | tag::DOUBLE))
+        })
+        && key_columns.iter().zip(keys).all(|(&c, ks)| {
+            let d = &columns[c as usize];
+            let pty = SqlType::of(d.ty);
+            d.layout != layout::ABSENT
+                && d.error_count == 0
+                && (pty == ks.ty
+                    || (ks.ty == SqlType::TIMESTAMP_MICRO && pty == SqlType::TIMESTAMP_NANO))
+        });
+    if can_use_kr {
+        if let Some(n) = unsafe {
+            try_probe_composite_key_reader(
+                filter,
+                data,
+                columns,
+                key_columns,
+                active_count,
+                out_selection,
+                scratch,
+            )?
+        } {
+            return Ok(n);
         }
-        let effective = match input_selection {
-            Some(sel) => {
-                if desc.layout == layout::ABSENT || (desc.index == 0 && desc.identity_step == 0) {
-                    *desc
-                } else {
-                    let mapping = (desc.index, desc.identity_start, desc.identity_step);
-                    if last_composed != Some(mapping) {
-                        scratch.composed.clear();
-                        scratch.composed.resize(sel.len(), 0)?;
-                        // SAFETY: forwarded to caller; every `sel[i] < rows`.
-                        unsafe { compose(mapping, sel, &mut scratch.composed) };
-                        last_composed = Some(mapping);
+    }
+    unsafe {
+        probe_composite_fallback(
+            filter,
+            data,
+            columns,
+            key_columns,
+            active_count,
+            input_selection,
+            out_selection,
+            scratch,
+        )
+    }
+}
+
+enum CompositeSource<'a> {
+    Prehashed {
+        hashes: &'a [u64],
+        unequal: Option<&'a [bool]>,
+        offset: usize,
+    },
+    Fallback {
+        form: KeyForm,
+        acc: &'a [u64],
+        cand: &'a [u64],
+        err: &'a [u64],
+        words: &'a mut Words,
+        hashes: &'a mut [u64; CHUNK],
+    },
+}
+
+struct EmitCompositeTask<'a, 'o>(
+    &'a WordBloom,
+    usize,
+    Option<&'a [u32]>,
+    &'a mut RowList<'o>,
+    CompositeSource<'a>,
+);
+impl SimdTask for EmitCompositeTask<'_, '_> {
+    type Output = ();
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) {
+        let Self(bloom, active_count, input_selection, out, mut source) = self;
+        let mut sink = RowSink { errors: &[], err_cur: 0, input_selection, out };
+        for base in (0..active_count).step_by(CHUNK) {
+            let (chunk_len, n_words) = (
+                CHUNK.min(active_count - base),
+                CHUNK.min(active_count - base).div_ceil(WORD),
+            );
+            match &mut source {
+                CompositeSource::Prehashed { hashes, unequal, offset } => {
+                    let mut cand = [0u64; 4];
+                    for (w, dst) in cand[..n_words].iter_mut().enumerate() {
+                        let (w_off, w_len) = (w * WORD, WORD.min(chunk_len - w * WORD));
+                        let mut m = first_rows(w_len);
+                        if let Some(un) = *unequal {
+                            for (i, &bad) in
+                                un[base + w_off..base + w_off + w_len].iter().enumerate()
+                            {
+                                if bad {
+                                    m &= !(1u64 << i);
+                                }
+                            }
+                        }
+                        *dst = m;
                     }
-                    ColumnDesc {
-                        index: scratch.composed.as_ptr() as u64,
-                        identity_start: 0,
-                        identity_step: 0,
-                        ..*desc
+                    eval_prehashed_bloom(
+                        simd,
+                        bloom,
+                        &hashes[base..base + chunk_len],
+                        &cand,
+                        &[0u64; 4],
+                        chunk_len,
+                        *offset + base,
+                        &mut sink,
+                    );
+                }
+                CompositeSource::Fallback { form, acc, cand, err, words, hashes } => {
+                    let (mut ir, mut er, mut any) = ([0u64; 4], [0u64; 4], false);
+                    for w in 0..n_words {
+                        (ir[w], er[w]) = (cand[(base >> 6) + w], err[(base >> 6) + w]);
+                        any |= ir[w] != 0;
+                    }
+                    if !any {
+                        for (w, &ew) in er[..n_words].iter().enumerate() {
+                            sink.emit(simd, ew, base + w * WORD, WORD.min(chunk_len - w * WORD));
+                        }
+                    } else {
+                        let src = &acc[base..base + chunk_len];
+                        match *form {
+                            KeyForm::Hash => {
+                                let (s_ch, s_rest) = src.as_chunks::<8>();
+                                for (dst, ch) in hashes[..chunk_len]
+                                    .as_chunks_mut::<8>()
+                                    .0
+                                    .iter_mut()
+                                    .zip(s_ch)
+                                {
+                                    *dst = finish_hashes::<8>(u64x8::from_array(*ch)).to_array();
+                                }
+                                let tb = s_ch.len() * 8;
+                                for (i, &a) in s_rest.iter().enumerate() {
+                                    hashes[tb + i] = finish_columns(a);
+                                }
+                            }
+                            KeyForm::Word32 => {
+                                for (dst, &a) in words.0[..chunk_len].iter_mut().zip(src) {
+                                    *dst = a as i32 as i64 as u64;
+                                }
+                                words.pad(chunk_len);
+                                simd.hash_words(words, hashes, chunk_len);
+                            }
+                            KeyForm::Word64 => hash_u64_slice_direct(src, hashes),
+                        }
+                        eval_prehashed_bloom(
+                            simd,
+                            bloom,
+                            &hashes[..chunk_len],
+                            &ir,
+                            &er,
+                            chunk_len,
+                            base,
+                            &mut sink,
+                        );
                     }
                 }
             }
-            None => *desc,
-        };
-        // Preserve declared `desc.ty` on `layout::ABSENT` so non-nullable BYTE/SHORT/BOOLEAN
-        // read as 0 instead of taking a wider nullable `key_spec.ty` NULL sentinel!
-        let probe_ty = if effective.layout == layout::ABSENT && effective.ty == 0 {
-            key_spec.ty
-        } else {
-            SqlType::of(effective.ty)
-        };
-        {
-            let reader = scratch.reader_for(0, probe_ty)?;
-            // SAFETY: forwarded to caller.
-            unsafe { reader.read(&effective, col_idx, active_count, filter.tier) }?;
         }
-        let sym = if any_cand
-            && probe_ty == SqlType::SYMBOL
-            && effective.layout != layout::ABSENT
-            && effective.layout != layout::DICT
-            && effective.symbols != 0
-        {
-            // SAFETY: forwarded to caller.
-            unsafe { Symbols::at(effective.symbols) }?
-        } else {
-            None
-        };
+    }
+}
 
-        let ProbeScratch {
-            readers,
-            comp_acc,
-            comp_cand,
-            comp_err,
-            utf8_buf,
-            words,
-            ..
-        } = scratch;
-        let reader = &readers[0];
-        for err in reader.errors() {
-            let r = err.row as usize;
-            if r < active_count {
-                comp_err[r >> 6] |= 1u64 << (r & 63);
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_probe_composite_key_reader(
+    filter: &RuntimeFilter,
+    data: &FilterData,
+    columns: &[ColumnDesc],
+    key_columns: &[u32],
+    active_count: usize,
+    out_selection: &mut [u32],
+    scratch: &mut ProbeScratch,
+) -> KernelResult<Option<usize>> {
+    let k = key_columns.len();
+    scratch.comp_indices.clear();
+    for i in 0..k {
+        scratch.comp_indices.push(i as u32)?;
+    }
+    scratch.comp_descs.clear();
+    scratch.comp_descs.resize(k, ColumnDesc::default())?;
+    scratch.ensure_key_reader(filter)?;
+    let (tier, mut out_list, mut offset) = (filter.tier, RowList::new(out_selection), 0usize);
+    while offset < active_count {
+        let slice_len = BATCH_ROWS.min(active_count - offset);
+        for (i, &col_idx) in key_columns.iter().enumerate() {
+            let mut d = columns[col_idx as usize];
+            if offset > 0 {
+                if d.index != 0 {
+                    let Some(next) = (offset as u64)
+                        .checked_mul(size_of::<u32>() as u64)
+                        .and_then(|dt| d.index.checked_add(dt))
+                    else {
+                        return Ok(None);
+                    };
+                    d.index = next;
+                } else if d.identity_step != 0 {
+                    let Some(next) = i32::try_from(offset)
+                        .ok()
+                        .and_then(|o| o.checked_mul(d.identity_step))
+                        .and_then(|dt| d.identity_start.checked_add(dt))
+                    else {
+                        return Ok(None);
+                    };
+                    d.identity_start = next;
+                }
             }
+            scratch.comp_descs[i] = d;
         }
-        if !any_cand {
+        let ProbeScratch { comp_descs, comp_indices, comp_key_reader, .. } = scratch;
+        let Some(cached) = comp_key_reader.as_mut() else {
+            return Ok(None);
+        };
+        unsafe {
+            cached.reader.read(
+                &cached.shape,
+                comp_descs,
+                comp_indices,
+                slice_len,
+                SymbolKeys::Own,
+                tier,
+            )
+        }?;
+        cached.reader.hash(tier)?;
+        let src = CompositeSource::Prehashed {
+            hashes: cached.reader.hashes(),
+            unequal: cached.reader.unequal(),
+            offset,
+        };
+        dispatch(
+            tier,
+            EmitCompositeTask(&data.bloom, slice_len, None, &mut out_list, src),
+        );
+        offset += slice_len;
+    }
+    Ok(Some(out_list.count()))
+}
+
+fn fold_const_bytes(
+    acc: &mut [u64],
+    packed_shift: Option<u32>,
+    ty: SqlType,
+    bytes: &[u8],
+    utf8_buf: &mut AcVec<u8>,
+) -> KernelResult<()> {
+    for a in acc {
+        // SAFETY: `bytes` holds a valid fixed/null representation of `ty`.
+        *a = unsafe { fold_row_field(*a, packed_shift, bytes.as_ptr(), ty, None, utf8_buf)? }.0;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn probe_composite_fallback(
+    filter: &RuntimeFilter,
+    data: &FilterData,
+    columns: &[ColumnDesc],
+    key_columns: &[u32],
+    active_count: usize,
+    input_selection: Option<&[u32]>,
+    out_selection: &mut [u32],
+    scratch: &mut ProbeScratch,
+) -> KernelResult<usize> {
+    let (form, n_words) = (filter.spec.composite_form(), active_count.div_ceil(WORD));
+    scratch.comp_acc.clear();
+    scratch.comp_acc.resize(
+        active_count,
+        if form == KeyForm::Hash {
+            COLUMNS_SEED
+        } else {
+            0
+        },
+    )?;
+    scratch.comp_cand.clear();
+    scratch.comp_cand.resize(n_words, u64::MAX)?;
+    if !active_count.is_multiple_of(WORD) {
+        scratch.comp_cand[n_words - 1] = first_rows(active_count % WORD);
+    }
+    scratch.comp_err.clear();
+    scratch.comp_err.resize(n_words, 0)?;
+
+    let (mut has_cand, mut shift) = (true, 0u32);
+    for (&col_idx, &ks) in key_columns.iter().zip(filter.spec.keys()) {
+        let (desc, col_shift) = (&columns[col_idx as usize], shift);
+        shift += 8 * ks.ty.fixed_width().unwrap_or(0) as u32;
+        if !has_cand && desc.error_count == 0 {
             continue;
         }
-        let vec = reader.vector();
-        let mut live_any = false;
-        for (w, cand) in comp_cand.iter_mut().enumerate().take(total_words) {
-            if *cand == 0 {
-                continue;
+        let packed_shift = (form != KeyForm::Hash).then_some(col_shift);
+        let is_absent = desc.layout == layout::ABSENT;
+        let pty = if is_absent && desc.ty == 0 {
+            ks.ty
+        } else {
+            SqlType::of(desc.ty)
+        };
+        let need_load = !is_absent || desc.error_count > 0;
+        let mut syms = None;
+        if need_load {
+            let eff = match input_selection {
+                Some(s) => unsafe { compose_desc_for_selection(desc, s, &mut scratch.composed) }?,
+                None => *desc,
+            };
+            {
+                let r = scratch.reader_for(0, pty)?;
+                unsafe { r.load(&eff, col_idx, active_count, filter.tier) }?;
             }
-            let w_off = w * WORD;
-            let w_len = WORD.min(active_count - w_off);
-            // SAFETY: `vec` holds `active_count` valid elements of `probe_ty`.
-            let drop_mask = unsafe {
-                fold_composite_vector_word(
-                    &mut comp_acc[w_off..w_off + w_len],
-                    &mut words.0[..w_len],
-                    vec,
-                    w_off,
-                    w_len,
-                    key_spec.ty,
-                    probe_ty,
-                    key_spec.is_null_equal,
-                    sym,
+            if pty == SqlType::SYMBOL && eff.symbols != 0 {
+                syms = unsafe { Symbols::at(eff.symbols) }?;
+            }
+            for e in scratch.readers[0].errors() {
+                let r = e.row as usize;
+                if r < active_count {
+                    scratch.comp_err[r >> 6] |= 1u64 << (r & 63);
+                }
+            }
+        }
+        if !has_cand {
+            continue;
+        }
+        if is_absent {
+            if is_nullable_type(pty) {
+                if !ks.is_null_equal || !is_nullable_type(ks.ty) {
+                    scratch.comp_cand.fill(0);
+                    has_cand = false;
+                } else if let Some(nb) = null_bytes(ks.ty) {
+                    fold_const_bytes(
+                        &mut scratch.comp_acc,
+                        packed_shift,
+                        ks.ty,
+                        &nb,
+                        &mut scratch.utf8_buf,
+                    )?;
+                }
+            } else {
+                fold_const_bytes(
+                    &mut scratch.comp_acc,
+                    packed_shift,
+                    ks.ty,
+                    &[0u8; 32],
+                    &mut scratch.utf8_buf,
+                )?;
+            }
+        } else {
+            let ProbeScratch { readers, utf8_buf, comp_acc, comp_cand, .. } = scratch;
+            has_cand = unsafe {
+                fold_composite_col(
+                    comp_acc,
+                    comp_cand,
+                    packed_shift,
+                    ks,
+                    pty,
+                    readers[0].vector(),
+                    syms,
+                    active_count,
                     utf8_buf,
                 )?
             };
-            *cand &= !drop_mask;
-            if *cand != 0 {
-                live_any = true;
-            }
         }
-        any_cand = live_any;
     }
-
     let mut out_list = RowList::new(out_selection);
-    if !any_cand {
-        for (w, &em) in scratch.comp_err.iter().enumerate().take(total_words) {
-            let w_off = w * WORD;
-            let w_len = WORD.min(active_count - w_off);
-            emit_word(simd, &mut out_list, em, w_off, w_len, input_selection);
-        }
-        return Ok(out_list.count());
-    }
-
-    let mut err_cur = 0usize;
-    let mut base = 0usize;
-    while base < active_count {
-        let chunk_len = CHUNK.min(active_count - base);
-        let n_words = chunk_len.div_ceil(WORD);
-        let w_base = base / WORD;
-        let mut cand_arr = [0u64; 4];
-        let mut err_arr = [0u64; 4];
-        let mut chunk_has_cand = false;
-        for w in 0..n_words {
-            cand_arr[w] = scratch.comp_cand[w_base + w];
-            err_arr[w] = scratch.comp_err[w_base + w];
-            chunk_has_cand |= cand_arr[w] != 0;
-        }
-        if chunk_has_cand {
-            finish_acc_simd(&mut scratch.comp_acc[base..base + chunk_len]);
-        }
-        eval_prehashed_bloom_chunk_256(
-            simd,
+    let ProbeScratch { comp_acc, comp_cand, comp_err, words, hashes, .. } = scratch;
+    let src = CompositeSource::Fallback {
+        form,
+        acc: comp_acc,
+        cand: comp_cand,
+        err: comp_err,
+        words,
+        hashes,
+    };
+    dispatch(
+        filter.tier,
+        EmitCompositeTask(
             &data.bloom,
-            &scratch.comp_acc[base..base + chunk_len],
-            &cand_arr,
-            &err_arr,
-            n_words,
-            chunk_len,
-            base,
-            &[],
-            &mut err_cur,
+            active_count,
             input_selection,
             &mut out_list,
-        );
-        base += chunk_len;
-    }
-
+            src,
+        ),
+    );
     Ok(out_list.count())
 }
 
-/// Folds one key column of a composite key into `acc[0..len]` using 8-lane SIMD widening and
-/// `fold_words::<8>` for all fixed-width columns, returning a bitmask of rows in `0..len` that
-/// MUST be dropped.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn fold_composite_vector_word(
-    acc: &mut [u64],
-    tmp: &mut [u64],
-    vec: &crate::kernel::expr::vector::Vector,
-    base: usize,
-    len: usize,
-    filter_ty: SqlType,
-    probe_ty: SqlType,
-    is_null_equal: bool,
-    sym: Option<Symbols>,
-    utf8_buf: &mut AcVec<u8>,
-) -> KernelResult<u64> {
-    let mut drop_mask = 0u64;
-    let vnull_word = u64x8::splat(COMPOSITE_NULL_WORD);
-
-    macro_rules! fold_signed_nullable_8 {
-        ($ty:ty, $vec_ty:ty, $sentinel:expr) => {{
-            let vals = &vec.values::<$ty>()?[base..base + len];
-            let (acc_ch, acc_tail) = acc.as_chunks_mut::<8>();
-            let (val_ch, val_tail) = vals.as_chunks::<8>();
-            let vsent = <$vec_ty>::splat($sentinel);
-            for (c_idx, (a, v_arr)) in acc_ch.iter_mut().zip(val_ch).enumerate() {
-                let vi = <$vec_ty>::from_array(*v_arr);
-                let is_null = vi.simd_eq(vsent);
-                if !is_null_equal {
-                    drop_mask |= is_null.to_bitmask() << (c_idx * 8);
-                }
-                let widened = vi.cast::<i64>().cast::<u64>();
-                let w = is_null.cast::<i64>().select(vnull_word, widened);
-                *a = fold_words::<8>(u64x8::from_array(*a), w).to_array();
-            }
-            let tail_base = val_ch.len() * 8;
-            for (i, (a, &v)) in acc_tail.iter_mut().zip(val_tail).enumerate() {
-                if v == $sentinel {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << (tail_base + i);
-                    }
-                    *a = fold_word(*a, COMPOSITE_NULL_WORD);
-                } else {
-                    *a = fold_word(*a, v as i64 as u64);
-                }
-            }
-        }};
-    }
-
-    macro_rules! fold_unsigned_zero_null_8 {
-        ($ty:ty, $vec_ty:ty) => {{
-            let vals = &vec.values::<$ty>()?[base..base + len];
-            let (acc_ch, acc_tail) = acc.as_chunks_mut::<8>();
-            let (val_ch, val_tail) = vals.as_chunks::<8>();
-            let vzero = <$vec_ty>::splat(0);
-            for (c_idx, (a, v_arr)) in acc_ch.iter_mut().zip(val_ch).enumerate() {
-                let vu = <$vec_ty>::from_array(*v_arr);
-                let is_null = vu.simd_eq(vzero);
-                if !is_null_equal {
-                    drop_mask |= is_null.to_bitmask() << (c_idx * 8);
-                }
-                let widened = vu.cast::<u64>();
-                let w = is_null.cast::<i64>().select(vnull_word, widened);
-                *a = fold_words::<8>(u64x8::from_array(*a), w).to_array();
-            }
-            let tail_base = val_ch.len() * 8;
-            for (i, (a, &v)) in acc_tail.iter_mut().zip(val_tail).enumerate() {
-                if v == 0 {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << (tail_base + i);
-                    }
-                    *a = fold_word(*a, COMPOSITE_NULL_WORD);
-                } else {
-                    *a = fold_word(*a, v as u64);
-                }
-            }
-        }};
-    }
-
-    match probe_ty.tag() {
-        tag::BOOLEAN => {
-            let vals = &vec.values::<u8>()?[base..base + len];
-            let (acc_ch, acc_tail) = acc.as_chunks_mut::<8>();
-            let (val_ch, val_tail) = vals.as_chunks::<8>();
-            let vzero = u8x8::splat(0);
-            let vone = u64x8::splat(1);
-            let vzero64 = u64x8::splat(0);
-            for (a, v_arr) in acc_ch.iter_mut().zip(val_ch) {
-                let w = u8x8::from_array(*v_arr)
-                    .simd_ne(vzero)
-                    .cast::<i64>()
-                    .select(vone, vzero64);
-                *a = fold_words::<8>(u64x8::from_array(*a), w).to_array();
-            }
-            for (a, &v) in acc_tail.iter_mut().zip(val_tail) {
-                *a = fold_word(*a, (v != 0) as u64);
-            }
-        }
-        tag::BYTE => {
-            let vals = &vec.values::<i8>()?[base..base + len];
-            let (acc_ch, acc_tail) = acc.as_chunks_mut::<8>();
-            let (val_ch, val_tail) = vals.as_chunks::<8>();
-            for (a, v_arr) in acc_ch.iter_mut().zip(val_ch) {
-                let w = i8x8::from_array(*v_arr).cast::<i64>().cast::<u64>();
-                *a = fold_words::<8>(u64x8::from_array(*a), w).to_array();
-            }
-            for (a, &v) in acc_tail.iter_mut().zip(val_tail) {
-                *a = fold_word(*a, v as i64 as u64);
-            }
-        }
-        tag::SHORT => {
-            let vals = &vec.values::<i16>()?[base..base + len];
-            let (acc_ch, acc_tail) = acc.as_chunks_mut::<8>();
-            let (val_ch, val_tail) = vals.as_chunks::<8>();
-            for (a, v_arr) in acc_ch.iter_mut().zip(val_ch) {
-                let w = i16x8::from_array(*v_arr).cast::<i64>().cast::<u64>();
-                *a = fold_words::<8>(u64x8::from_array(*a), w).to_array();
-            }
-            for (a, &v) in acc_tail.iter_mut().zip(val_tail) {
-                *a = fold_word(*a, v as i64 as u64);
-            }
-        }
-        tag::DECIMAL8 => fold_signed_nullable_8!(i8, i8x8, i8::MIN),
-        tag::DECIMAL16 => fold_signed_nullable_8!(i16, i16x8, i16::MIN),
-        tag::CHAR => fold_unsigned_zero_null_8!(u16, u16x8),
-        tag::INT | tag::DECIMAL32 => fold_signed_nullable_8!(i32, i32x8, nulls::INT),
-        tag::LONG | tag::DATE | tag::DECIMAL64 => fold_signed_nullable_8!(i64, i64x8, nulls::LONG),
-        tag::TIMESTAMP => {
-            if filter_ty == probe_ty {
-                fold_signed_nullable_8!(i64, i64x8, nulls::LONG);
-            } else {
-                let vals = &vec.values::<i64>()?[base..base + len];
-                let filter_is_micro = filter_ty == SqlType::TIMESTAMP_MICRO;
-                let mut conv_buf = [0i64; WORD];
-                let (valid_mask, null_mask) = cross_timestamp_convert_word(
-                    vals,
-                    filter_is_micro,
-                    None,
-                    true,
-                    true,
-                    &mut conv_buf,
-                );
-                let all_bits = first_rows(len);
-                let non_exact_drop = all_bits & !valid_mask & !null_mask;
-                drop_mask |= non_exact_drop;
-                if !is_null_equal {
-                    drop_mask |= null_mask;
-                }
-                for i in 0..len {
-                    tmp[i] = if (null_mask & (1u64 << i)) != 0 {
-                        COMPOSITE_NULL_WORD
-                    } else {
-                        conv_buf[i] as u64
-                    };
-                }
-                fold_acc_words_simd(acc, tmp);
-            }
-        }
-        tag::IPV4 => fold_unsigned_zero_null_8!(u32, u32x8),
-        tag::FLOAT => {
-            let vals = &vec.values::<f32>()?[base..base + len];
-            let (acc_ch, acc_tail) = acc.as_chunks_mut::<8>();
-            let (val_ch, val_tail) = vals.as_chunks::<8>();
-            for (c_idx, (a, v_arr)) in acc_ch.iter_mut().zip(val_ch).enumerate() {
-                let vf = f32x8::from_array(*v_arr);
-                let is_nan = vf.simd_ne(vf);
-                if !is_null_equal {
-                    drop_mask |= is_nan.to_bitmask() << (c_idx * 8);
-                }
-                let bits = vf.to_bits().cast::<u64>();
-                let w = is_nan.cast::<i64>().select(vnull_word, bits);
-                *a = fold_words::<8>(u64x8::from_array(*a), w).to_array();
-            }
-            let tail_base = val_ch.len() * 8;
-            for (i, (a, &f)) in acc_tail.iter_mut().zip(val_tail).enumerate() {
-                if f.is_nan() {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << (tail_base + i);
-                    }
-                    *a = fold_word(*a, COMPOSITE_NULL_WORD);
-                } else {
-                    *a = fold_word(*a, f.to_bits() as u64);
-                }
-            }
-        }
-        tag::DOUBLE => {
-            let vals = &vec.values::<f64>()?[base..base + len];
-            let (acc_ch, acc_tail) = acc.as_chunks_mut::<8>();
-            let (val_ch, val_tail) = vals.as_chunks::<8>();
-            for (c_idx, (a, v_arr)) in acc_ch.iter_mut().zip(val_ch).enumerate() {
-                let vf = f64x8::from_array(*v_arr);
-                let is_nan = vf.simd_ne(vf);
-                if !is_null_equal {
-                    drop_mask |= is_nan.to_bitmask() << (c_idx * 8);
-                }
-                let w = is_nan.select(vnull_word, vf.to_bits());
-                *a = fold_words::<8>(u64x8::from_array(*a), w).to_array();
-            }
-            let tail_base = val_ch.len() * 8;
-            for (i, (a, &f)) in acc_tail.iter_mut().zip(val_tail).enumerate() {
-                if f.is_nan() {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << (tail_base + i);
-                    }
-                    *a = fold_word(*a, COMPOSITE_NULL_WORD);
-                } else {
-                    *a = fold_word(*a, f.to_bits());
-                }
-            }
-        }
-        tag::GEOBYTE => fold_signed_nullable_8!(i8, i8x8, -1),
-        tag::GEOSHORT => fold_signed_nullable_8!(i16, i16x8, -1),
-        tag::GEOINT => fold_signed_nullable_8!(i32, i32x8, -1),
-        tag::GEOLONG => fold_signed_nullable_8!(i64, i64x8, -1),
-        tag::DECIMAL128 => {
-            let vals = &vec.values::<[u64; 2]>()?[base..base + len];
-            for (i, (slot, &w)) in acc.iter_mut().zip(vals).enumerate() {
-                if decimal128_to_i128(w) == i128::MIN {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << i;
-                    }
-                    *slot = fold_word(*slot, COMPOSITE_NULL_WORD);
-                } else {
-                    *slot = fold_word(fold_word(*slot, w[0]), w[1]);
-                }
-            }
-        }
-        tag::UUID | tag::LONG128 | tag::INTERVAL => {
-            let vals = &vec.values::<[u64; 2]>()?[base..base + len];
-            for (i, (slot, &w)) in acc.iter_mut().zip(vals).enumerate() {
-                if is_uuid_null(w) {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << i;
-                    }
-                    *slot = fold_word(*slot, COMPOSITE_NULL_WORD);
-                } else {
-                    *slot = fold_word(fold_word(*slot, w[0]), w[1]);
-                }
-            }
-        }
-        tag::DECIMAL256 => {
-            let vals = &vec.values::<[u64; 4]>()?[base..base + len];
-            for (i, (slot, &w)) in acc.iter_mut().zip(vals).enumerate() {
-                if is_decimal256_null(w) {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << i;
-                    }
-                    *slot = fold_word(*slot, COMPOSITE_NULL_WORD);
-                } else {
-                    let half = fold_word(fold_word(*slot, w[0]), w[1]);
-                    *slot = fold_word(fold_word(half, w[2]), w[3]);
-                }
-            }
-        }
-        tag::LONG256 => {
-            let vals = &vec.values::<[u64; 4]>()?[base..base + len];
-            for (i, (slot, &w)) in acc.iter_mut().zip(vals).enumerate() {
-                if is_long256_null(w) {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << i;
-                    }
-                    *slot = fold_word(*slot, COMPOSITE_NULL_WORD);
-                } else {
-                    let half = fold_word(fold_word(*slot, w[0]), w[1]);
-                    *slot = fold_word(fold_word(half, w[2]), w[3]);
-                }
-            }
-        }
-        tag::VARCHAR | tag::VARCHAR_SLICE => {
-            let views = &vec.values::<View>()?[base..base + len];
-            for (i, (dst, &view)) in tmp.iter_mut().zip(views).enumerate() {
-                if view.is_null() {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << i;
-                    }
-                    *dst = COMPOSITE_NULL_WORD;
-                } else {
-                    // SAFETY: `view` is live VARCHAR from `ColumnReader`.
-                    *dst = hash_var(unsafe { view.bytes(SqlType::VARCHAR) });
-                }
-            }
-            fold_acc_words_simd(acc, tmp);
-        }
-        tag::STRING => {
-            let views = &vec.values::<View>()?[base..base + len];
-            for (i, (dst, &view)) in tmp.iter_mut().zip(views).enumerate() {
-                if view.is_null() {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << i;
-                    }
-                    *dst = COMPOSITE_NULL_WORD;
-                } else {
-                    // SAFETY: `view` is live STRING from `ColumnReader`.
-                    let units = Utf16::bytes(unsafe { view.units::<Utf16>() });
-                    utf16_bytes_to_canonical_utf8(units, utf8_buf)?;
-                    *dst = hash_var(utf8_buf);
-                }
-            }
-            fold_acc_words_simd(acc, tmp);
-        }
-        tag::SYMBOL => {
-            let vals = &vec.values::<i32>()?[base..base + len];
-            let is_shared = sym.is_some_and(|s| s.is_shared());
-            for (i, (dst, &k)) in tmp.iter_mut().zip(vals).enumerate() {
-                let Some(symbols) = sym else {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << i;
-                    }
-                    *dst = COMPOSITE_NULL_WORD;
-                    continue;
-                };
-                if k < 0
-                    || (k as u32) >= symbols.count()
-                    || (is_shared && !unsafe { symbols.has_text(k) })
-                {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << i;
-                    }
-                    *dst = COMPOSITE_NULL_WORD;
-                } else {
-                    // SAFETY: `symbols` valid per caller and `0 <= k < symbols.count()`.
-                    let view = unsafe { symbols.text(k) }?;
-                    if view.is_null() {
-                        if !is_null_equal {
-                            drop_mask |= 1u64 << i;
-                        }
-                        *dst = COMPOSITE_NULL_WORD;
-                    } else {
-                        // SAFETY: `view` is live UTF-16 in `symbols`.
-                        let units = Utf16::bytes(unsafe { view.units::<Utf16>() });
-                        utf16_bytes_to_canonical_utf8(units, utf8_buf)?;
-                        *dst = hash_var(utf8_buf);
-                    }
-                }
-            }
-            fold_acc_words_simd(acc, tmp);
-        }
-        tag::BINARY => {
-            let views = &vec.values::<View>()?[base..base + len];
-            for (i, (dst, &view)) in tmp.iter_mut().zip(views).enumerate() {
-                if view.is_null() {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << i;
-                    }
-                    *dst = COMPOSITE_NULL_WORD;
-                } else {
-                    // SAFETY: `view` is live BINARY from `ColumnReader`.
-                    *dst = hash_var(unsafe { view.bytes(SqlType::BINARY) });
-                }
-            }
-            fold_acc_words_simd(acc, tmp);
-        }
-        tag::ARRAY => {
-            let views = &vec.values::<View>()?[base..base + len];
-            for (i, (dst, &view)) in tmp.iter_mut().zip(views).enumerate() {
-                if view.is_null() {
-                    if !is_null_equal {
-                        drop_mask |= 1u64 << i;
-                    }
-                    *dst = COMPOSITE_NULL_WORD;
-                } else {
-                    // SAFETY: `view` is live ARRAY from `ColumnReader`.
-                    *dst = unsafe { hash_array(view, probe_ty) };
-                }
-            }
-            fold_acc_words_simd(acc, tmp);
-        }
-        tag::NULL => {
-            if !is_null_equal {
-                drop_mask = first_rows(len);
-            }
-            tmp.fill(COMPOSITE_NULL_WORD);
-            fold_acc_words_simd(acc, tmp);
-        }
-        _ => {}
-    }
-    Ok(drop_mask)
-}
-
-// =============================================================================
-// Vectorized SIMD tasks for Parquet DictionaryFilter slice helpers
-// =============================================================================
-
-struct DictProbeI32<'a> {
-    filter: &'a RuntimeFilter,
-    data: &'a FilterData,
-    probe_ty: SqlType,
-    values: &'a [i32],
-    out_bits: &'a mut [u64],
-}
-
-impl SimdTask for DictProbeI32<'_> {
-    type Output = usize;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> usize {
-        let Self { filter, data, probe_ty, values, out_bits } = self;
-        let pass_null = filter.spec.primary_is_null_equal() && data.has_null;
-        let mut passed = 0usize;
-        let mut words = Words::new();
-        let mut hashes = [0u64; CHUNK];
-
-        match probe_ty.tag() {
-            tag::BOOLEAN => {
-                let pass_false = probe_single_i64_scalar(data, 0, None, false);
-                let pass_true = probe_single_i64_scalar(data, 1, None, false);
-                for (w_idx, chunk) in values.chunks(WORD).enumerate() {
-                    let len = chunk.len();
-                    let mask = match (pass_false, pass_true) {
-                        (true, true) => first_rows(len),
-                        (false, false) => 0,
-                        _ => {
-                            let mut m = 0u64;
-                            for (i, &v) in chunk.iter().enumerate() {
-                                let hit = if v != 0 { pass_true } else { pass_false };
-                                m |= (hit as u64) << i;
-                            }
-                            m
-                        }
-                    };
-                    out_bits[w_idx] = mask;
-                    passed += mask.count_ones() as usize;
-                }
-            }
-            tag::IPV4 | tag::CHAR => {
-                let range = match data.minmax {
-                    MinMax::Unsigned32 { min, max } => Some((min, max)),
-                    _ => None,
-                };
-                let reg_bitset = data.exact_bitset.reg_bitset::<S>();
-                for (w_idx, chunk) in values.chunks(WORD).enumerate() {
-                    let len = chunk.len();
-                    let mut u32_buf = [0u32; WORD];
-                    let mask_bits = if probe_ty.tag() == tag::CHAR {
-                        0xFFFFu32
-                    } else {
-                        u32::MAX
-                    };
-                    for (dst, &v) in u32_buf[..len].iter_mut().zip(chunk) {
-                        *dst = (v as u32) & mask_bits;
-                    }
-                    let mask = if !data.has_non_null {
-                        u32_range_and_null_masks(&u32_buf[..len], None, pass_null).1
-                    } else if data.exact_bitset.is_active() {
-                        data.exact_bitset.probe_u32_word_simd(
-                            simd,
-                            reg_bitset.as_ref(),
-                            &u32_buf[..len],
-                            pass_null,
-                        )
-                    } else {
-                        let (in_range, null_mask) =
-                            u32_range_and_null_masks(&u32_buf[..len], range, pass_null);
-                        if !data.bloom.is_active() {
-                            in_range | null_mask
-                        } else if in_range == 0 {
-                            null_mask
-                        } else {
-                            for (dst, &v) in words.0[..len].iter_mut().zip(&u32_buf[..len]) {
-                                *dst = v as u64;
-                            }
-                            words.pad(len);
-                            simd.hash_words(&words, &mut hashes, len);
-                            (data.bloom.probe_word(&hashes[..len], len) & in_range) | null_mask
-                        }
-                    } & first_rows(len);
-                    out_bits[w_idx] = mask;
-                    passed += mask.count_ones() as usize;
-                }
-            }
-            tag::GEOBYTE | tag::GEOSHORT | tag::GEOINT => {
-                for (w_idx, chunk) in values.chunks(WORD).enumerate() {
-                    let len = chunk.len();
-                    let (mut cand, null_mask) =
-                        i32_range_and_null_masks(chunk, None, Some(-1i32), pass_null);
-                    if !data.has_non_null {
-                        cand = 0;
-                    }
-                    let mask = if !data.bloom.is_active() {
-                        cand | null_mask
-                    } else if cand == 0 {
-                        null_mask
-                    } else {
-                        for (dst, &v) in words.0[..len].iter_mut().zip(chunk) {
-                            *dst = v as i64 as u64;
-                        }
-                        words.pad(len);
-                        simd.hash_words(&words, &mut hashes, len);
-                        (data.bloom.probe_word(&hashes[..len], len) & cand) | null_mask
-                    } & first_rows(len);
-                    out_bits[w_idx] = mask;
-                    passed += mask.count_ones() as usize;
-                }
-            }
-            _ => {
-                // Signed integer / decimal stored in i32: BYTE, SHORT, INT, DECIMAL8/16/32.
-                let null_sentinel: Option<i32> = match probe_ty.tag() {
-                    tag::BYTE | tag::SHORT => None,
-                    tag::DECIMAL8 => Some(i8::MIN as i32),
-                    tag::DECIMAL16 => Some(i16::MIN as i32),
-                    _ => Some(nulls::INT),
-                };
-                let (type_lo, type_hi) = match probe_ty.tag() {
-                    tag::BYTE => (i8::MIN as i64, i8::MAX as i64),
-                    tag::SHORT => (i16::MIN as i64, i16::MAX as i64),
-                    tag::DECIMAL8 => (i8::MIN as i64 + 1, i8::MAX as i64),
-                    tag::DECIMAL16 => (i16::MIN as i64 + 1, i16::MAX as i64),
-                    _ => (i32::MIN as i64 + 1, i32::MAX as i64),
-                };
-                let range: Option<Option<(i32, i32)>> = match data.minmax {
-                    MinMax::Signed64 { min, max } => {
-                        let lo = min.max(type_lo);
-                        let hi = max.min(type_hi);
-                        if lo > hi {
-                            Some(None)
-                        } else {
-                            Some(Some((lo as i32, hi as i32)))
-                        }
-                    }
-                    _ => None,
-                };
-                let effective_pass_null = null_sentinel.is_some() && pass_null;
-                let reg_bitset = data.exact_bitset.reg_bitset::<S>();
-                for (w_idx, chunk) in values.chunks(WORD).enumerate() {
-                    let len = chunk.len();
-                    let mask = if !data.has_non_null || matches!(range, Some(None)) {
-                        i32_range_and_null_masks(chunk, None, null_sentinel, effective_pass_null).1
-                    } else if data.exact_bitset.is_active() {
-                        data.exact_bitset.probe_i32_word_simd(
-                            simd,
-                            reg_bitset.as_ref(),
-                            chunk,
-                            null_sentinel,
-                            effective_pass_null,
-                        )
-                    } else {
-                        let (in_range, null_mask) = i32_range_and_null_masks(
-                            chunk,
-                            range.flatten(),
-                            null_sentinel,
-                            effective_pass_null,
-                        );
-                        if !data.bloom.is_active() {
-                            in_range | null_mask
-                        } else if in_range == 0 {
-                            null_mask
-                        } else {
-                            for (dst, &v) in words.0[..len].iter_mut().zip(chunk) {
-                                *dst = v as i64 as u64;
-                            }
-                            words.pad(len);
-                            simd.hash_words(&words, &mut hashes, len);
-                            (data.bloom.probe_word(&hashes[..len], len) & in_range) | null_mask
-                        }
-                    } & first_rows(len);
-                    out_bits[w_idx] = mask;
-                    passed += mask.count_ones() as usize;
-                }
-            }
-        }
-        passed
-    }
-}
-
-struct DictProbeI64<'a> {
-    filter: &'a RuntimeFilter,
-    data: &'a FilterData,
-    probe_ty: SqlType,
-    values: &'a [i64],
-    out_bits: &'a mut [u64],
-}
-
-impl SimdTask for DictProbeI64<'_> {
-    type Output = usize;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> usize {
-        let Self { filter, data, probe_ty, values, out_bits } = self;
-        let filter_ty = filter.spec.primary_type();
-        let pass_null = filter.spec.primary_is_null_equal() && data.has_null;
-        let mut passed = 0usize;
-        let mut words = Words::new();
-        let mut hashes = [0u64; CHUNK];
-        let mut conv_buf = [0i64; WORD];
-        let cross_ts = probe_ty.tag() == tag::TIMESTAMP && filter_ty != probe_ty;
-        let filter_is_micro = filter_ty == SqlType::TIMESTAMP_MICRO;
-        let range = match data.minmax {
-            MinMax::Signed64 { min, max } => Some((min, max)),
-            _ => None,
+fn convert_cross_numeric(probe_ty: SqlType, filter_ty: SqlType, v: i64) -> Option<u64> {
+    if probe_ty.tag() == tag::TIMESTAMP {
+        let conv = if probe_ty == SqlType::TIMESTAMP_NANO {
+            nano_to_exact_micro(v)
+        } else {
+            micro_to_exact_nano(v)
         };
-
-        let reg_bitset = data.exact_bitset.reg_bitset::<S>();
-        for (w_idx, chunk) in values.chunks(WORD).enumerate() {
-            let len = chunk.len();
-            let mask = if probe_ty.tag() == tag::GEOLONG {
-                let (mut cand, null_mask) =
-                    i64_range_and_null_masks(chunk, None, Some(-1i64), pass_null);
-                if !data.has_non_null {
-                    cand = 0;
-                }
-                if !data.bloom.is_active() {
-                    cand | null_mask
-                } else if cand == 0 {
-                    null_mask
-                } else {
-                    for (dst, &v) in words.0[..len].iter_mut().zip(chunk) {
-                        *dst = v as u64;
-                    }
-                    words.pad(len);
-                    simd.hash_words(&words, &mut hashes, len);
-                    (data.bloom.probe_word(&hashes[..len], len) & cand) | null_mask
-                }
-            } else if cross_ts {
-                let (cand, null_mask) = cross_timestamp_convert_word(
-                    chunk,
-                    filter_is_micro,
-                    range,
-                    data.has_non_null,
-                    pass_null,
-                    &mut conv_buf,
-                );
-                if cand == 0 {
-                    null_mask
-                } else if data.exact_bitset.is_active() {
-                    (data.exact_bitset.probe_i64_word_simd(
-                        simd,
-                        reg_bitset.as_ref(),
-                        &conv_buf[..len],
-                        Some(nulls::LONG),
-                        false,
-                    ) & cand)
-                        | null_mask
-                } else if !data.bloom.is_active() {
-                    cand | null_mask
-                } else {
-                    for (dst, &v) in words.0[..len].iter_mut().zip(&conv_buf[..len]) {
-                        *dst = v as u64;
-                    }
-                    words.pad(len);
-                    simd.hash_words(&words, &mut hashes, len);
-                    (data.bloom.probe_word(&hashes[..len], len) & cand) | null_mask
-                }
-            } else if !data.has_non_null {
-                i64_range_and_null_masks(chunk, None, Some(nulls::LONG), pass_null).1
-            } else if data.exact_bitset.is_active() {
-                data.exact_bitset.probe_i64_word_simd(
-                    simd,
-                    reg_bitset.as_ref(),
-                    chunk,
-                    Some(nulls::LONG),
-                    pass_null,
-                )
-            } else {
-                let (in_range, null_mask) =
-                    i64_range_and_null_masks(chunk, range, Some(nulls::LONG), pass_null);
-                if !data.bloom.is_active() {
-                    in_range | null_mask
-                } else if in_range == 0 {
-                    null_mask
-                } else {
-                    for (dst, &v) in words.0[..len].iter_mut().zip(chunk) {
-                        *dst = v as u64;
-                    }
-                    words.pad(len);
-                    simd.hash_words(&words, &mut hashes, len);
-                    (data.bloom.probe_word(&hashes[..len], len) & in_range) | null_mask
-                }
-            } & first_rows(len);
-            out_bits[w_idx] = mask;
-            passed += mask.count_ones() as usize;
-        }
-        passed
+        return conv.map(|c| c as u64);
+    }
+    match filter_ty.tag() {
+        tag::BYTE => (i8::MIN as i64..=i8::MAX as i64)
+            .contains(&v)
+            .then_some(v as i8 as u8 as u64),
+        tag::SHORT => (i16::MIN as i64..=i16::MAX as i64)
+            .contains(&v)
+            .then_some(v as i16 as u16 as u64),
+        tag::INT => (i32::MIN as i64 + 1..=i32::MAX as i64)
+            .contains(&v)
+            .then_some(v as i32 as u32 as u64),
+        _ => Some(v as u64),
     }
 }
 
-struct DictProbeF32<'a> {
-    filter: &'a RuntimeFilter,
-    data: &'a FilterData,
-    values: &'a [f32],
-    out_bits: &'a mut [u64],
-}
-
-impl SimdTask for DictProbeF32<'_> {
-    type Output = usize;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> usize {
-        let Self { filter, data, values, out_bits } = self;
-        let pass_null = filter.spec.primary_is_null_equal() && data.has_null;
-        let mut passed = 0usize;
-        let mut words = Words::new();
-        let mut hashes = [0u64; CHUNK];
-        for (w_idx, chunk) in values.chunks(WORD).enumerate() {
-            let len = chunk.len();
-            let (in_range, null_mask) =
-                f32_range_and_null_masks(chunk, &data.minmax, data.has_non_null, pass_null);
-            let mask = if !data.bloom.is_active() {
-                in_range | null_mask
-            } else if in_range == 0 {
-                null_mask
-            } else {
-                for (dst, &f) in words.0[..len].iter_mut().zip(chunk) {
-                    *dst = f.to_bits() as u64;
-                }
-                words.pad(len);
-                simd.hash_words(&words, &mut hashes, len);
-                (data.bloom.probe_word(&hashes[..len], len) & in_range) | null_mask
-            } & first_rows(len);
-            out_bits[w_idx] = mask;
-            passed += mask.count_ones() as usize;
-        }
-        passed
-    }
-}
-
-struct DictProbeF64<'a> {
-    filter: &'a RuntimeFilter,
-    data: &'a FilterData,
-    values: &'a [f64],
-    out_bits: &'a mut [u64],
-}
-
-impl SimdTask for DictProbeF64<'_> {
-    type Output = usize;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> usize {
-        let Self { filter, data, values, out_bits } = self;
-        let pass_null = filter.spec.primary_is_null_equal() && data.has_null;
-        let mut passed = 0usize;
-        let mut words = Words::new();
-        let mut hashes = [0u64; CHUNK];
-        for (w_idx, chunk) in values.chunks(WORD).enumerate() {
-            let len = chunk.len();
-            let (in_range, null_mask) =
-                f64_range_and_null_masks(chunk, &data.minmax, data.has_non_null, pass_null);
-            let mask = if !data.bloom.is_active() {
-                in_range | null_mask
-            } else if in_range == 0 {
-                null_mask
-            } else {
-                for (dst, &f) in words.0[..len].iter_mut().zip(chunk) {
-                    *dst = f.to_bits();
-                }
-                words.pad(len);
-                simd.hash_words(&words, &mut hashes, len);
-                (data.bloom.probe_word(&hashes[..len], len) & in_range) | null_mask
-            } & first_rows(len);
-            out_bits[w_idx] = mask;
-            passed += mask.count_ones() as usize;
-        }
-        passed
-    }
-}
-
-#[cfg(test)]
-struct DictProbeUtf8<'a> {
-    filter: &'a RuntimeFilter,
-    data: &'a FilterData,
-    values: &'a [Option<&'a [u8]>],
-    out_bits: &'a mut [u64],
-}
-
-#[cfg(test)]
-impl SimdTask for DictProbeUtf8<'_> {
-    type Output = usize;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, _: S) -> usize {
-        let Self { filter, data, values, out_bits } = self;
-        let pass_null = filter.spec.primary_is_null_equal() && data.has_null;
-        let exact = &data.exact_values;
-        let use_exact = exact.is_valid() && exact.count() > 0;
-        let use_bloom = !use_exact && data.bloom.is_active();
-        let mut hashes = [0u64; WORD];
-        let mut passed = 0usize;
-        for (w_idx, chunk) in values.chunks(WORD).enumerate() {
-            let len = chunk.len();
-            let (mut cand, mut null_mask) = (0u64, 0u64);
-            for (i, entry) in chunk.iter().enumerate() {
-                match entry {
-                    None => {
-                        if pass_null {
-                            null_mask |= 1u64 << i;
-                        }
-                        hashes[i] = 0;
-                    }
-                    Some(bytes) if data.has_non_null => {
-                        if use_exact {
-                            if exact.contains_utf8(bytes) {
-                                cand |= 1u64 << i;
-                            }
-                        } else if data.minmax.contains_utf8(bytes) {
-                            cand |= 1u64 << i;
-                            if use_bloom {
-                                hashes[i] = hash_var(bytes);
-                            }
-                        } else {
-                            hashes[i] = 0;
-                        }
-                    }
-                    Some(_) => hashes[i] = 0,
-                }
-            }
-            let mask = if !use_bloom {
-                cand | null_mask
-            } else if cand == 0 {
-                null_mask
-            } else {
-                (data.bloom.probe_word(&hashes[..len], len) & cand) | null_mask
-            };
-            out_bits[w_idx] = mask;
-            passed += mask.count_ones() as usize;
-        }
-        passed
-    }
-}
-
-struct DictProbeFixedBytes<'a> {
-    filter: &'a RuntimeFilter,
-    data: &'a FilterData,
+#[allow(clippy::too_many_arguments)]
+unsafe fn fold_composite_col(
+    acc: &mut [u64],
+    cand: &mut [u64],
+    packed_shift: Option<u32>,
+    ks: RuntimeFilterKeySpec,
     probe_ty: SqlType,
-    elem_width: usize,
-    bytes: &'a [u8],
-    count: usize,
-    out_bits: &'a mut [u64],
-}
-
-impl SimdTask for DictProbeFixedBytes<'_> {
-    type Output = usize;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, _: S) -> usize {
-        let Self {
-            filter,
-            data,
-            probe_ty,
-            elem_width,
-            bytes,
-            count,
-            out_bits,
-        } = self;
-        let pass_null = filter.spec.primary_is_null_equal() && data.has_null;
-        let use_bloom = data.bloom.is_active();
-        let mut hashes = [0u64; WORD];
-        let mut passed = 0usize;
-        let mut base = 0usize;
-        let mut w_idx = 0usize;
-        while base < count {
-            let len = WORD.min(count - base);
-            let (mut in_range, mut null_mask) = (0u64, 0u64);
-            for (i, h_slot) in hashes.iter_mut().enumerate().take(len) {
-                let off = (base + i) * elem_width;
-                let elem = &bytes[off..off + elem_width];
-                match probe_ty.tag() {
-                    tag::DECIMAL128 => {
-                        let w = [
-                            u64::from_le_bytes(elem[0..8].try_into().unwrap_or([0; 8])),
-                            u64::from_le_bytes(elem[8..16].try_into().unwrap_or([0; 8])),
-                        ];
-                        let val = decimal128_to_i128(w);
-                        if val == i128::MIN {
-                            if pass_null {
-                                null_mask |= 1u64 << i;
-                            }
-                            *h_slot = 0;
-                        } else if data.has_non_null
-                            && !matches!(data.minmax, MinMax::Signed128 { min, max } if val < min || val > max)
-                        {
-                            in_range |= 1u64 << i;
-                            *h_slot = hash_pair_words(w);
-                        } else {
-                            *h_slot = 0;
-                        }
-                    }
-                    tag::UUID | tag::LONG128 => {
-                        let w = [
-                            u64::from_le_bytes(elem[0..8].try_into().unwrap_or([0; 8])),
-                            u64::from_le_bytes(elem[8..16].try_into().unwrap_or([0; 8])),
-                        ];
-                        if is_uuid_null(w) {
-                            if pass_null {
-                                null_mask |= 1u64 << i;
-                            }
-                            *h_slot = 0;
-                        } else if data.has_non_null
-                            && !matches!(
-                                data.minmax,
-                                MinMax::Unsigned128 { min_hi, min_lo, max_hi, max_lo }
-                                    if (w[1], w[0]) < (min_hi, min_lo) || (w[1], w[0]) > (max_hi, max_lo)
-                            )
-                        {
-                            in_range |= 1u64 << i;
-                            *h_slot = hash_pair_words(w);
-                        } else {
-                            *h_slot = 0;
-                        }
-                    }
-                    tag::INTERVAL => {
-                        let w = [
-                            u64::from_le_bytes(elem[0..8].try_into().unwrap_or([0; 8])),
-                            u64::from_le_bytes(elem[8..16].try_into().unwrap_or([0; 8])),
-                        ];
-                        if is_uuid_null(w) {
-                            if pass_null {
-                                null_mask |= 1u64 << i;
-                            }
-                            *h_slot = 0;
-                        } else if data.has_non_null {
-                            in_range |= 1u64 << i;
-                            *h_slot = hash_pair_words(w);
-                        } else {
-                            *h_slot = 0;
-                        }
-                    }
-                    tag::DECIMAL256 => {
-                        let w = [
-                            u64::from_le_bytes(elem[0..8].try_into().unwrap_or([0; 8])),
-                            u64::from_le_bytes(elem[8..16].try_into().unwrap_or([0; 8])),
-                            u64::from_le_bytes(elem[16..24].try_into().unwrap_or([0; 8])),
-                            u64::from_le_bytes(elem[24..32].try_into().unwrap_or([0; 8])),
-                        ];
-                        if is_decimal256_null(w) {
-                            if pass_null {
-                                null_mask |= 1u64 << i;
-                            }
-                            *h_slot = 0;
-                        } else if data.has_non_null
-                            && !matches!(
-                                data.minmax,
-                                MinMax::Signed256 { min, max }
-                                    if cmp_decimal256(w, min) == Ordering::Less
-                                        || cmp_decimal256(w, max) == Ordering::Greater
-                            )
-                        {
-                            in_range |= 1u64 << i;
-                            *h_slot = hash_quad_words(w);
-                        } else {
-                            *h_slot = 0;
-                        }
-                    }
-                    tag::LONG256 => {
-                        let w = [
-                            u64::from_le_bytes(elem[0..8].try_into().unwrap_or([0; 8])),
-                            u64::from_le_bytes(elem[8..16].try_into().unwrap_or([0; 8])),
-                            u64::from_le_bytes(elem[16..24].try_into().unwrap_or([0; 8])),
-                            u64::from_le_bytes(elem[24..32].try_into().unwrap_or([0; 8])),
-                        ];
-                        if is_long256_null(w) {
-                            if pass_null {
-                                null_mask |= 1u64 << i;
-                            }
-                            *h_slot = 0;
-                        } else if data.has_non_null {
-                            in_range |= 1u64 << i;
-                            *h_slot = hash_quad_words(w);
-                        } else {
-                            *h_slot = 0;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let mask = if !use_bloom {
-                in_range | null_mask
-            } else if in_range == 0 {
-                null_mask
-            } else {
-                (data.bloom.probe_word(&hashes[..len], len) & in_range) | null_mask
-            };
-            out_bits[w_idx] = mask;
-            passed += mask.count_ones() as usize;
-            base += len;
-            w_idx += 1;
+    vec: &Vector,
+    probe_symbols: Option<Symbols>,
+    rows: usize,
+    utf8_buf: &mut AcVec<u8>,
+) -> KernelResult<bool> {
+    let (is_scalar, filter_ty, null_eq) = (vec.is_scalar(), ks.ty, ks.is_null_equal);
+    if probe_ty.tag() == tag::NULL {
+        if !null_eq || !is_nullable_type(filter_ty) {
+            cand.fill(0);
+            return Ok(false);
         }
-        passed
+        if let Some(nb) = null_bytes(filter_ty) {
+            fold_const_bytes(acc, packed_shift, filter_ty, &nb, utf8_buf)?;
+        }
+        return Ok(true);
     }
+    let Some(width) = probe_ty.vector_width() else {
+        return Ok(true);
+    };
+    let (ptr, same_or_text, nb, mut any_cand) = (
+        vec.bytes().as_ptr(),
+        probe_ty == filter_ty || probe_ty.is_text(),
+        null_bytes(filter_ty).unwrap_or([0u8; 32]),
+        false,
+    );
+    for (w_idx, cw) in cand.iter_mut().enumerate() {
+        let (mut mask, mut rem, base) = (*cw, *cw, w_idx * WORD);
+        while rem != 0 {
+            let bit = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let r = base + bit;
+            if r >= rows {
+                break;
+            }
+            let addr = unsafe { ptr.add((if is_scalar { 0 } else { r }) * width) };
+            let keep = if same_or_text {
+                let (next, is_n) = unsafe {
+                    fold_row_field(
+                        acc[r],
+                        packed_shift,
+                        addr,
+                        probe_ty,
+                        probe_symbols,
+                        utf8_buf,
+                    )?
+                };
+                if !is_n || null_eq {
+                    acc[r] = next;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                let val: Option<i64> = unsafe {
+                    match probe_ty.tag() {
+                        tag::BYTE => Some(*(addr as *const i8) as i64),
+                        tag::SHORT => Some((addr as *const i16).read_unaligned() as i64),
+                        tag::INT => {
+                            let v = (addr as *const i32).read_unaligned();
+                            (v != nulls::INT).then_some(v as i64)
+                        }
+                        _ => {
+                            let v = (addr as *const i64).read_unaligned();
+                            (v != nulls::LONG).then_some(v)
+                        }
+                    }
+                };
+                match val {
+                    None if null_eq && is_nullable_type(filter_ty) => {
+                        acc[r] = unsafe {
+                            fold_row_field(
+                                acc[r],
+                                packed_shift,
+                                nb.as_ptr(),
+                                filter_ty,
+                                None,
+                                utf8_buf,
+                            )?
+                        }
+                        .0;
+                        true
+                    }
+                    Some(v) => match convert_cross_numeric(probe_ty, filter_ty, v) {
+                        Some(w) => {
+                            acc[r] = match packed_shift {
+                                Some(s) => acc[r] | (w << s),
+                                None => fold_word(acc[r], w),
+                            };
+                            true
+                        }
+                        None => false,
+                    },
+                    None => false,
+                }
+            };
+            if !keep {
+                mask &= !(1u64 << bit);
+            }
+        }
+        *cw = mask;
+        any_cand |= mask != 0;
+    }
+    Ok(any_cand)
 }

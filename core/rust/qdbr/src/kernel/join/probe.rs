@@ -66,7 +66,7 @@
 //! set it with a relaxed store when it is not set, so rows that match often stay in the
 //! caches of every core. [`BuildReader`] reads them once every probe ended.
 
-use crate::allocator::{AcVec, QdbAllocator};
+use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::{layout, ColumnDesc, DictInput};
@@ -516,7 +516,7 @@ impl ProbeDriver {
                 if let Some(&desc) = columns.get(probe_col as usize) {
                     if DictInput::is_cache_eligible(&desc, key_part.ty, MAX_DICT_CACHE_ENTRIES) {
                         // SAFETY: forwarded to the caller.
-                        return unsafe {
+                        match unsafe {
                             self.begin_dict(
                                 build.id,
                                 table,
@@ -526,7 +526,16 @@ impl ProbeDriver {
                                 key_part.is_null_equal,
                                 rows,
                             )
-                        };
+                        } {
+                            Ok(()) => return Ok(()),
+                            Err(e) if e.is_out_of_memory() => {
+                                let _ = take_last_alloc_error();
+                                self.dict_cache = None;
+                                self.heads.len = 0;
+                                self.stage = Stage::Idle;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
             }

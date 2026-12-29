@@ -71,12 +71,15 @@
 
 use crate::kernel::expr::equal_bytes;
 use crate::kernel::expr::types::SqlType;
-use crate::kernel::expr::view::{View, KEY_MASK, LEN_MASK};
-use crate::kernel::hash::{fold_mul, fold_word, fold_words, WORD_M0, WORD_M1, WORD_M2};
+use crate::kernel::expr::view::{prefix_of, View, KEY_MASK, LEN_MASK, MAX_TEXT_LEN, NULL_HEAD};
+use crate::kernel::hash::{
+    finish_columns, finish_hashes, fold_mul, fold_word, fold_words, hash_lanes, COLUMNS_SEED,
+    WORD_M0, WORD_M1, WORD_M2,
+};
 use crate::kernel::row_store::{read_inline_tail, MAX_INLINE_TEXT_BYTES};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 use std::hint::select_unpredictable;
-use std::simd::cmp::SimdOrd;
+use std::simd::cmp::{SimdOrd, SimdPartialEq};
 use std::simd::num::SimdUint;
 use std::simd::{simd_swizzle, u32x8, u64x2, u64x4, u64x8};
 use std::slice;
@@ -125,6 +128,126 @@ pub unsafe fn word_of(value: &View) -> u64 {
     // SAFETY: forwarded to the caller.
     let [first, second] = unsafe { split::<0, 0, { usize::MAX }>(value, value.head() & KEY_MASK) };
     first ^ fold_word(0, second)
+}
+
+/// The word that [`fold`] folds for any canonical UTF-8 byte slice (identical to [`word_of`] on
+/// a `VARCHAR` [`View`] of the same bytes).
+#[inline(always)]
+pub fn word_of_utf8(bytes: &[u8]) -> u64 {
+    let len = bytes.len().min(MAX_TEXT_LEN);
+    let bytes = &bytes[..len];
+    let head = (len as u64 & LEN_MASK) | ((prefix_of(bytes) as u64) << 32);
+    let view = View::of_head(head, bytes.as_ptr() as u64);
+    // SAFETY: `view` points to `len <= bytes.len()` readable bytes; `len <= 4` never dereferences.
+    let [first, second] = unsafe { split::<0, 0, { usize::MAX }>(&view, head) };
+    first ^ fold_word(0, second)
+}
+
+/// Final 64-bit hash for a single canonical UTF-8 text key, bit-for-bit identical to
+/// `KeyReader`'s hash of a single-column `VARCHAR` key.
+#[inline(always)]
+pub fn hash_utf8(bytes: &[u8]) -> u64 {
+    finish_columns(fold_word(COLUMNS_SEED, word_of_utf8(bytes)))
+}
+
+/// Vectorized single-key hash of up to [`CHUNK`] (256) UTF-8 `VARCHAR` views into `hashes`,
+/// returning a 64-bit `null_mask` per 64-row word (bits set where `view.is_null()`).
+///
+/// Matches [`hash_utf8`] and `KeyReader`'s `VARCHAR` hash bit-for-bit across all SIMD tiers.
+///
+/// # Safety
+/// Every view in `views` is readable and `views.len() <= CHUNK`.
+#[inline(always)]
+pub unsafe fn hash_utf8_chunk(views: &[View], hashes: &mut [u64; CHUNK]) -> [u64; 4] {
+    let len = views.len().min(CHUNK);
+    let views = &views[..len];
+    let (mut firsts, mut seconds) = ([0u64; CHUNK], [0u64; CHUNK]);
+    let (shortest, longest, null_masks) = read_heads_and_nulls(views, &mut firsts);
+    macro_rules! split_from {
+        ($min:literal, $max:expr) => {
+            // SAFETY: every non-null text has `$min`..=`$max` bytes (NULL has len 0); rest from caller.
+            unsafe { split_all::<0, $min, { $max }>(views, &mut firsts, &mut seconds) }
+        };
+    }
+    match (shortest, longest) {
+        (_, ..=4) => (),
+        (5.., ..=8) => split_from!(5, 8),
+        (_, ..=8) => split_from!(0, 8),
+        (9.., ..=16) => split_from!(9, 16),
+        (5.., ..=16) => split_from!(5, 16),
+        (_, ..=16) => split_from!(0, 16),
+        (17.., ..=32) => split_from!(17, 32),
+        (9.., ..=32) => split_from!(9, 32),
+        (33.., ..=64) => split_from!(33, 64),
+        _ => split_from!(0, usize::MAX),
+    }
+    let has_seconds = longest > 8;
+    let seed = u64x8::splat(COLUMNS_SEED);
+    let zero = u64x8::splat(0);
+    let (lanes, rest) = hashes[..len].as_chunks_mut::<8>();
+    let whole = 8 * lanes.len();
+    let texts = lanes.iter_mut().zip(firsts.as_chunks::<8>().0);
+    if has_seconds {
+        for ((dst, first), second) in texts.zip(seconds.as_chunks::<8>().0) {
+            let second = fold_words(zero, u64x8::from_array(*second));
+            let text = u64x8::from_array(*first) ^ second;
+            *dst = finish_hashes(fold_words(seed, text)).to_array();
+        }
+    } else {
+        for (dst, first) in texts {
+            *dst = hash_lanes(first);
+        }
+    }
+    for (dst, (&first, &second)) in rest
+        .iter_mut()
+        .zip(firsts[whole..len].iter().zip(&seconds[whole..len]))
+    {
+        let second = if has_seconds { fold_word(0, second) } else { 0 };
+        *dst = finish_columns(fold_word(COLUMNS_SEED, first ^ second));
+    }
+    null_masks
+}
+
+/// Like [`read_heads`], also extracting 64-bit NULL masks (4 words of 64 rows) in the same
+/// 8-wide SIMD pass over `views`.
+#[inline(always)]
+fn read_heads_and_nulls(values: &[View], heads: &mut [u64; CHUNK]) -> (usize, usize, [u64; 4]) {
+    const { assert!(CHUNK == 256) };
+    let (mut shortest, mut longest) = (u32x8::splat(u32::MAX), u32x8::splat(0));
+    let mut null_masks = [0u64; 4];
+    let vkey = u64x8::splat(KEY_MASK);
+    let vlen = u64x8::splat(LEN_MASK);
+    let vnull_flag = u64x8::splat(NULL_HEAD);
+    let vzero = u64x8::splat(0);
+    let (whole, rest) = values.as_chunks::<8>();
+    let (lanes, _) = heads.as_chunks_mut::<8>();
+    for (w, (v_word, h_word)) in whole.chunks(8).zip(lanes.chunks_mut(8)).enumerate() {
+        let mut word_nm = 0u64;
+        for (sub, (v8, h8)) in v_word.iter().zip(h_word).enumerate() {
+            const { assert!(size_of::<[View; 8]>() == size_of::<[u64x8; 2]>()) };
+            // SAFETY: a view is a head and an address, two words.
+            let [low, high] = unsafe { (&raw const *v8).cast::<[u64x8; 2]>().read_unaligned() };
+            let (head, _) = low.deinterleave(high);
+            *h8 = (head & vkey).to_array();
+            let len = (head & vlen).cast();
+            shortest = shortest.simd_min(len);
+            longest = longest.simd_max(len);
+            word_nm |= (head & vnull_flag).simd_ne(vzero).to_bitmask() << (sub * 8);
+        }
+        null_masks[w] = word_nm;
+    }
+    let (mut shortest, mut longest) = (shortest.reduce_min(), longest.reduce_max());
+    let base = whole.len() * 8;
+    for (j, value) in rest.iter().enumerate() {
+        let row = base + j;
+        heads[row] = value.head() & KEY_MASK;
+        shortest = shortest.min(value.len() as u32);
+        longest = longest.max(value.len() as u32);
+        if value.is_null() {
+            null_masks[row >> 6] |= 1u64 << (row & 63);
+        }
+    }
+    (shortest as usize, longest as usize, null_masks)
 }
 
 /// [`fold`] for texts of `1 << UNIT` bytes per unit.
@@ -954,5 +1077,70 @@ mod tests {
             |i| [b'a' + (i % 26), i / 26],
             |[lo, hi], bit| [lo ^ (1 << (bit & 7)), hi],
         );
+    }
+
+    #[test]
+    fn utf8_helpers_match_fold_and_finish_across_lengths_and_nulls() {
+        let mut rng = StdRng::seed_from_u64(test_seed());
+        for lens in [
+            0..=0,
+            0..=4,
+            1..=8,
+            5..=16,
+            9..=32,
+            17..=64,
+            33..=120,
+            0..=250,
+        ] {
+            let texts = Texts::<Utf8>::random(&mut rng, lens.clone(), |i| b'a' + (i % 26));
+            let views = texts.views(&mut rng);
+            let mut expected = vec![COLUMNS_SEED; views.len()];
+            for tier in tiers() {
+                expected.fill(COLUMNS_SEED);
+                dispatch(tier, Fold(SqlType::VARCHAR, &mut expected, &views));
+                for (row, &h) in expected.iter().enumerate() {
+                    let expected_final = finish_columns(h);
+                    if let Some(bytes) = texts.0[row].as_deref() {
+                        assert_eq!(
+                            word_of_utf8(bytes),
+                            unsafe { word_of(&views[row]) },
+                            "{lens:?} row={row}"
+                        );
+                        assert_eq!(hash_utf8(bytes), expected_final, "{lens:?} row={row}");
+                    }
+                }
+                for chunk_start in (0..views.len()).step_by(CHUNK) {
+                    let slice = &views[chunk_start..views.len().min(chunk_start + CHUNK)];
+                    let mut hashes = [0u64; CHUNK];
+                    struct HashChunk<'a>(&'a [View], &'a mut [u64; CHUNK]);
+                    impl SimdTask for HashChunk<'_> {
+                        type Output = [u64; 4];
+                        fn run<S: Simd>(self, _simd: S) -> [u64; 4] {
+                            // SAFETY: `self.0` holds live views for the test.
+                            unsafe { hash_utf8_chunk(self.0, self.1) }
+                        }
+                    }
+                    let nm = dispatch(tier, HashChunk(slice, &mut hashes));
+                    for (j, v) in slice.iter().enumerate() {
+                        let is_null_bit = ((nm[j >> 6] >> (j & 63)) & 1) != 0;
+                        assert_eq!(
+                            is_null_bit,
+                            v.is_null(),
+                            "null mask {lens:?} row={}",
+                            chunk_start + j
+                        );
+                        if !v.is_null() {
+                            assert_eq!(
+                                hashes[j],
+                                finish_columns(expected[chunk_start + j]),
+                                "hash_utf8_chunk {} {lens:?} row={}",
+                                tier.isa().name(),
+                                chunk_start + j
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

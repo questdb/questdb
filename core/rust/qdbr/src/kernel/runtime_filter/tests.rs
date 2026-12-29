@@ -7486,3 +7486,1334 @@ fn exact_bitset_register_simd_matches_scalar_across_all_boundaries_and_types() {
     drop(alloc);
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+// =============================================================================
+// M4-Part2B: Vectorized text, composite stored-word build, 128-bit & OOM tests
+// =============================================================================
+
+#[test]
+fn m4_part2b_varchar_and_string_vectorized_key_reader_hash_parity() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // Cover every length class: empty, <=4B, 5..=12B, 13..=64B, >64B, multibyte UTF-8, and NULL.
+    let mut build_texts: Vec<Option<Vec<u8>>> = vec![
+        Some(b"".to_vec()),
+        Some(b"a".to_vec()),
+        Some(b"abcd".to_vec()),
+        Some(b"hello_12byte".to_vec()),
+        Some(b"thirteenbytes".to_vec()),
+        Some("multi_utf8_\u{00e9}\u{1f680}".as_bytes().to_vec()),
+        Some(vec![b'q'; 97]),
+        None,
+    ];
+    for i in 0..320u32 {
+        build_texts.push(Some(
+            format!("key_{i:04}_payload_{:x}", i * 31).into_bytes(),
+        ));
+    }
+    let build_set: HashSet<Vec<u8>> = build_texts.iter().flatten().cloned().collect();
+
+    let mut probe_texts: Vec<Option<Vec<u8>>> = build_texts.clone();
+    for i in 0..700u32 {
+        probe_texts.push(Some(format!("miss_{i:04}_noise_{:x}", i * 17).into_bytes()));
+    }
+    probe_texts.push(None);
+    let p_vc = Column::varchar(&probe_texts);
+    let p_str_vals: Vec<Option<Vec<u8>>> = probe_texts
+        .iter()
+        .map(|opt| {
+            opt.as_deref()
+                .map(|b| utf16(std::str::from_utf8(b).unwrap()))
+        })
+        .collect();
+    let p_str = Column::strings(&p_str_vals);
+    let sel: Vec<u32> = (0..probe_texts.len() as u32)
+        .filter(|i| i % 3 != 1)
+        .collect();
+
+    for is_null_equal in [false, true] {
+        // Build via JoinBuild so the stored-hash path is exercised for single VARCHAR key too.
+        let b_vc = Column::varchar(&build_texts);
+        let rf_spec = single_spec(SqlType::VARCHAR, is_null_equal, &alloc);
+        let rf = shared(RuntimeFilter::new(rf_spec, &alloc), &alloc).unwrap();
+        let keys = [KeyColumn {
+            ty: SqlType::VARCHAR,
+            build: 0,
+            probe: 0,
+            is_null_equal,
+        }];
+        let (_js, _jb) = run_join_build_with_filters(
+            JoinKind::INNER,
+            &keys,
+            &[b_vc.desc()],
+            build_texts.len(),
+            &[0],
+            &[(Arc::clone(&rf), vec![0])],
+            2,
+            &alloc,
+        )
+        .unwrap();
+        assert_eq!(rf.state(), FilterState::Ready);
+
+        // Probe both VARCHAR (vectorized ProbeVarcharTask) and STRING (UTF-16 -> UTF-8 hash).
+        for desc in [p_vc.desc(), p_str.desc()] {
+            for input_sel in [None, Some(sel.as_slice())] {
+                let got =
+                    probe_single_desc(&rf, desc, probe_texts.len(), input_sel, &alloc).unwrap();
+                let got_set: HashSet<u32> = got.iter().copied().collect();
+                let rows: Vec<u32> = match input_sel {
+                    None => (0..probe_texts.len() as u32).collect(),
+                    Some(s) => s.to_vec(),
+                };
+                let mut fp = 0usize;
+                let mut neg = 0usize;
+                for &r in &rows {
+                    match &probe_texts[r as usize] {
+                        None => assert_eq!(
+                            got_set.contains(&r),
+                            is_null_equal,
+                            "null row {r} is_null_equal={is_null_equal}"
+                        ),
+                        Some(b) if build_set.contains(b) => {
+                            assert!(got_set.contains(&r), "false negative at row {r}");
+                        }
+                        Some(_) => {
+                            neg += 1;
+                            if got_set.contains(&r) {
+                                fp += 1;
+                            }
+                        }
+                    }
+                }
+                assert!(fp * 20 <= neg.max(1), "excessive FPR {fp}/{neg}");
+            }
+        }
+    }
+
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn m4_part2b_composite_stored_word_builds_key_reader_probe_and_aba() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // 1. Composite (LONG, INT) and (INT, VARCHAR) built via JoinBuild stored-word path,
+    //    probed through the cached KeyReader composite path, across 1 and 4 merge drivers.
+    let b_len = 600usize;
+    let b_long: Vec<i64> = (0..b_len)
+        .map(|i| {
+            if i == 5 {
+                nulls::LONG
+            } else {
+                (i as i64) * 13 - 500
+            }
+        })
+        .collect();
+    let b_int: Vec<i32> = (0..b_len)
+        .map(|i| {
+            if i == 9 {
+                nulls::INT
+            } else {
+                (i as i32) * 7 + 3
+            }
+        })
+        .collect();
+    let b_vc_data: Vec<Option<Vec<u8>>> = (0..b_len)
+        .map(|i| {
+            if i == 11 {
+                None
+            } else {
+                Some(format!("tok_{i:04}_abc").into_bytes())
+            }
+        })
+        .collect();
+    let b_vc = Column::varchar(&b_vc_data);
+
+    let p_len = 1_100usize;
+    let p_long: Vec<i64> = (0..p_len)
+        .map(|i| {
+            if i < b_len {
+                b_long[i]
+            } else if i == b_len {
+                nulls::LONG
+            } else {
+                (i as i64) * 999 + 1
+            }
+        })
+        .collect();
+    let p_int: Vec<i32> = (0..p_len)
+        .map(|i| {
+            if i < b_len {
+                b_int[i]
+            } else if i == b_len {
+                b_int[5]
+            } else {
+                (i as i32) * 53 + 11
+            }
+        })
+        .collect();
+    let p_vc_data: Vec<Option<Vec<u8>>> = (0..p_len)
+        .map(|i| {
+            if i < b_len {
+                b_vc_data[i].clone()
+            } else {
+                Some(format!("miss_{i:04}_xyz").into_bytes())
+            }
+        })
+        .collect();
+    let p_vc = Column::varchar(&p_vc_data);
+
+    // Reuse one ProbeScratch across back-to-back filters with flipped is_null_equal to
+    // guard against ABA cache collisions on recycled heap allocations.
+    let mut scratch = ProbeScratch::new(&alloc);
+    let mut out = vec![0u32; p_len];
+
+    for (drivers, is_null_equal) in [(1, false), (4, true), (2, false)] {
+        // (a) (LONG, INT)
+        let rf_spec = RuntimeFilterSpec::new(
+            &[
+                RuntimeFilterKeySpec { ty: SqlType::LONG, is_null_equal },
+                RuntimeFilterKeySpec { ty: SqlType::INT, is_null_equal },
+            ],
+            &alloc,
+        )
+        .unwrap();
+        let rf = shared(RuntimeFilter::new(rf_spec, &alloc), &alloc).unwrap();
+        let keys = [
+            KeyColumn {
+                ty: SqlType::LONG,
+                build: 0,
+                probe: 0,
+                is_null_equal,
+            },
+            KeyColumn {
+                ty: SqlType::INT,
+                build: 1,
+                probe: 1,
+                is_null_equal,
+            },
+        ];
+        let (_js, _jb) = run_join_build_with_filters(
+            JoinKind::INNER,
+            &keys,
+            &[
+                fixed_desc(SqlType::LONG, &b_long),
+                fixed_desc(SqlType::INT, &b_int),
+            ],
+            b_len,
+            &[0, 0],
+            &[(Arc::clone(&rf), vec![0, 1])],
+            drivers,
+            &alloc,
+        )
+        .unwrap();
+        assert_eq!(rf.state(), FilterState::Ready);
+
+        let p_descs = [
+            fixed_desc(SqlType::LONG, &p_long),
+            fixed_desc(SqlType::INT, &p_int),
+        ];
+        let n = unsafe { rf.probe_batch(&p_descs, &[0, 1], p_len, None, &mut out, &mut scratch) }
+            .unwrap();
+        let hits: HashSet<u32> = out[..n].iter().copied().collect();
+        for r in 0..b_len {
+            let has_null = b_long[r] == nulls::LONG || b_int[r] == nulls::INT;
+            if has_null {
+                assert_eq!(
+                    hits.contains(&(r as u32)),
+                    is_null_equal,
+                    "composite (LONG,INT) null row {r} drivers={drivers} ne={is_null_equal}"
+                );
+            } else {
+                assert!(
+                    hits.contains(&(r as u32)),
+                    "composite (LONG,INT) false negative row {r}"
+                );
+            }
+        }
+        // Row b_len matches the partial-null key at index 5: (NULL, b_int[5]).
+        assert_eq!(
+            hits.contains(&(b_len as u32)),
+            is_null_equal,
+            "ABA / partial-null row {b_len} ne={is_null_equal}"
+        );
+        drop(rf);
+
+        // (b) (INT, VARCHAR)
+        let rf_spec2 = RuntimeFilterSpec::new(
+            &[
+                RuntimeFilterKeySpec { ty: SqlType::INT, is_null_equal },
+                RuntimeFilterKeySpec { ty: SqlType::VARCHAR, is_null_equal },
+            ],
+            &alloc,
+        )
+        .unwrap();
+        let rf2 = shared(RuntimeFilter::new(rf_spec2, &alloc), &alloc).unwrap();
+        let keys2 = [
+            KeyColumn {
+                ty: SqlType::INT,
+                build: 0,
+                probe: 0,
+                is_null_equal,
+            },
+            KeyColumn {
+                ty: SqlType::VARCHAR,
+                build: 1,
+                probe: 1,
+                is_null_equal,
+            },
+        ];
+        let (_js2, _jb2) = run_join_build_with_filters(
+            JoinKind::INNER,
+            &keys2,
+            &[fixed_desc(SqlType::INT, &b_int), b_vc.desc()],
+            b_len,
+            &[0, 0],
+            &[(Arc::clone(&rf2), vec![0, 1])],
+            drivers,
+            &alloc,
+        )
+        .unwrap();
+        assert_eq!(rf2.state(), FilterState::Ready);
+
+        let p_descs2 = [fixed_desc(SqlType::INT, &p_int), p_vc.desc()];
+        let n2 =
+            unsafe { rf2.probe_batch(&p_descs2, &[0, 1], p_len, None, &mut out, &mut scratch) }
+                .unwrap();
+        let hits2: HashSet<u32> = out[..n2].iter().copied().collect();
+        for r in 0..b_len {
+            let has_null = b_int[r] == nulls::INT || b_vc_data[r].is_none();
+            if has_null {
+                assert_eq!(
+                    hits2.contains(&(r as u32)),
+                    is_null_equal,
+                    "composite (INT,VARCHAR) null row {r} ne={is_null_equal}"
+                );
+            } else {
+                assert!(
+                    hits2.contains(&(r as u32)),
+                    "composite (INT,VARCHAR) false negative row {r}"
+                );
+            }
+        }
+    }
+
+    drop(scratch);
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn m4_part2b_vectorized_128bit_uuid_and_decimal128_probes() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // Exercise ProbePair128Task (> 256 rows -> full chunks + remainder) for both UUID and
+    // DECIMAL128, with NULLs, extremes, selection vectors, and is_null_equal toggled.
+    let d128 = SqlType::decimal_in(tag::DECIMAL128, 38, 6);
+    let mut b_uuid: Vec<[u64; 2]> = vec![[nulls::LONG as u64, nulls::LONG as u64]];
+    let mut b_dec: Vec<[u64; 2]> = vec![
+        i128_to_decimal128(i128::MIN),
+        i128_to_decimal128(i128::MIN + 1),
+        i128_to_decimal128(-1),
+        i128_to_decimal128(0),
+        i128_to_decimal128(1),
+        i128_to_decimal128(i128::MAX),
+    ];
+    for i in 1..400u64 {
+        b_uuid.push([i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55aa_55aa]);
+        b_dec.push(i128_to_decimal128((i as i128) * 1_000_003 - 200_000_000));
+    }
+
+    let mut p_uuid = b_uuid.clone();
+    let mut p_dec = b_dec.clone();
+    for i in 1..600u64 {
+        p_uuid.push([
+            i.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 1,
+            i.wrapping_add(99_999),
+        ]);
+        p_dec.push(i128_to_decimal128((i as i128) * 7_919 + 900_000_000_000));
+    }
+    let sel_u: Vec<u32> = (0..p_uuid.len() as u32).filter(|i| i % 2 == 0).collect();
+    let sel_d: Vec<u32> = (0..p_dec.len() as u32).filter(|i| i % 3 != 0).collect();
+
+    for is_null_equal in [false, true] {
+        // UUID
+        let rf_u = shared(
+            RuntimeFilter::new(single_spec(SqlType::UUID, is_null_equal, &alloc), &alloc),
+            &alloc,
+        )
+        .unwrap();
+        let keys_u = [KeyColumn {
+            ty: SqlType::UUID,
+            build: 0,
+            probe: 0,
+            is_null_equal,
+        }];
+        let _ = run_join_build_with_filters(
+            JoinKind::INNER,
+            &keys_u,
+            &[fixed_desc(SqlType::UUID, &b_uuid)],
+            b_uuid.len(),
+            &[0],
+            &[(Arc::clone(&rf_u), vec![0])],
+            1,
+            &alloc,
+        )
+        .unwrap();
+        assert_eq!(rf_u.state(), FilterState::Ready);
+        for input_sel in [None, Some(sel_u.as_slice())] {
+            let got = probe_single_desc(
+                &rf_u,
+                fixed_desc(SqlType::UUID, &p_uuid),
+                p_uuid.len(),
+                input_sel,
+                &alloc,
+            )
+            .unwrap();
+            let got_set: HashSet<u32> = got.iter().copied().collect();
+            let rows: Vec<u32> =
+                input_sel.map_or_else(|| (0..p_uuid.len() as u32).collect(), |s| s.to_vec());
+            for &r in &rows {
+                if r == 0 {
+                    assert_eq!(got_set.contains(&0), is_null_equal);
+                } else if (r as usize) < b_uuid.len() {
+                    assert!(got_set.contains(&r), "UUID false negative row {r}");
+                }
+            }
+        }
+
+        // DECIMAL128
+        let rf_d = shared(
+            RuntimeFilter::new(single_spec(d128, is_null_equal, &alloc), &alloc),
+            &alloc,
+        )
+        .unwrap();
+        let keys_d = [KeyColumn { ty: d128, build: 0, probe: 0, is_null_equal }];
+        let _ = run_join_build_with_filters(
+            JoinKind::INNER,
+            &keys_d,
+            &[fixed_desc(d128, &b_dec)],
+            b_dec.len(),
+            &[0],
+            &[(Arc::clone(&rf_d), vec![0])],
+            1,
+            &alloc,
+        )
+        .unwrap();
+        assert_eq!(rf_d.state(), FilterState::Ready);
+        for input_sel in [None, Some(sel_d.as_slice())] {
+            let got = probe_single_desc(
+                &rf_d,
+                fixed_desc(d128, &p_dec),
+                p_dec.len(),
+                input_sel,
+                &alloc,
+            )
+            .unwrap();
+            let got_set: HashSet<u32> = got.iter().copied().collect();
+            let rows: Vec<u32> =
+                input_sel.map_or_else(|| (0..p_dec.len() as u32).collect(), |s| s.to_vec());
+            for &r in &rows {
+                if r == 0 {
+                    assert_eq!(got_set.contains(&0), is_null_equal);
+                } else if (r as usize) < b_dec.len() {
+                    assert!(got_set.contains(&r), "DECIMAL128 false negative row {r}");
+                }
+            }
+        }
+    }
+
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn m4_part2b_tight_memory_oom_key_reader_and_stored_word_build() {
+    let b_int: Vec<i32> = (0..180).map(|i| i * 11 - 500).collect();
+    let b_vc_data: Vec<Option<Vec<u8>>> = (0..180)
+        .map(|i| Some(format!("oom_key_{i:03}_val").into_bytes()))
+        .collect();
+    let b_vc = Column::varchar(&b_vc_data);
+    let p_int: Vec<i32> = (0..320)
+        .map(|i| if i < 180 { b_int[i] } else { i as i32 * 997 })
+        .collect();
+    let p_vc_data: Vec<Option<Vec<u8>>> = (0..320)
+        .map(|i| {
+            if i < 180 {
+                b_vc_data[i].clone()
+            } else {
+                Some(format!("oom_miss_{i:03}").into_bytes())
+            }
+        })
+        .collect();
+    let p_vc = Column::varchar(&p_vc_data);
+
+    breach_everywhere(|tas| {
+        let alloc = tas.allocator();
+        let key_cols = [
+            KeyColumn {
+                ty: SqlType::INT,
+                build: 0,
+                probe: 0,
+                is_null_equal: false,
+            },
+            KeyColumn {
+                ty: SqlType::VARCHAR,
+                build: 1,
+                probe: 1,
+                is_null_equal: false,
+            },
+        ];
+        let spec = EitherSpec::new(
+            SpecParts {
+                kind: JoinKind::INNER,
+                keys: &key_cols,
+                stored: &[],
+                output: &[],
+                deferred: None,
+                residual: None,
+                extension: Extension::ByKeys,
+                is_marked: false,
+                is_counting: false,
+                extremes: None,
+            },
+            None,
+            true,
+            &alloc,
+        )?;
+        let build = EitherBuild::new(&spec, b_int.len() as u64, 0, &alloc)?;
+        let rf_spec = RuntimeFilterSpec::new(
+            &[
+                RuntimeFilterKeySpec { ty: SqlType::INT, is_null_equal: false },
+                RuntimeFilterKeySpec { ty: SqlType::VARCHAR, is_null_equal: false },
+            ],
+            &alloc,
+        )?;
+        let rf = shared(RuntimeFilter::new(rf_spec, &alloc), &alloc)?;
+        build.attach_runtime_filter(Arc::clone(&rf), &[0, 1])?;
+
+        let mut drv = EitherBuildDriver::new(&spec, &alloc)?;
+        let b_descs = [fixed_desc(SqlType::INT, &b_int), b_vc.desc()];
+        assert!(unsafe { drv.push(&build, &b_descs, b_int.len(), &[0, 0]) }?);
+        build.finish(&mut drv)?;
+        loop {
+            let tasks = unsafe { build.next_round(&[0, 0], 1) }?;
+            if tasks == 0 {
+                break;
+            }
+            for t in 0..tasks {
+                build.merge(&mut drv, t)?;
+            }
+        }
+        assert!(matches!(
+            rf.state(),
+            FilterState::Ready | FilterState::Bypassed
+        ));
+
+        let p_descs = [fixed_desc(SqlType::INT, &p_int), p_vc.desc()];
+        let mut out = vec![0u32; p_int.len()];
+        let mut scratch = ProbeScratch::new(&alloc);
+        let n = unsafe {
+            rf.probe_batch(&p_descs, &[0, 1], p_int.len(), None, &mut out, &mut scratch)
+        }?;
+        let hits: HashSet<u32> = out[..n].iter().copied().collect();
+        for r in 0..b_int.len() as u32 {
+            assert!(hits.contains(&r), "OOM recovery false negative at row {r}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn m4_part2b_composite_nan_boolean_null_key_parity_all_paths() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let mut scratch = ProbeScratch::new(&alloc);
+
+    // 1. Composite (DOUBLE, INT) and (FLOAT, INT) with non-canonical NaNs (-NaN, payload NaN)
+    //    under is_null_equal = true across both JoinBuild and probe paths (with/without input_sel).
+    let neg_nan_f64 = f64::from_bits(0xFFF8_0000_0000_0001);
+    let pos_nan_f64 = f64::NAN;
+    let payload_nan_f64 = f64::from_bits(0x7FF8_0000_0000_0042);
+    let b_f64 = [neg_nan_f64, 1.5, -0.0, 42.0];
+    let b_i32 = [1i32, 2, 3, 4];
+    let p_f64 = [pos_nan_f64, payload_nan_f64, 1.5, -0.0, 99.0];
+    let p_i32 = [1i32, 1, 2, 3, 99];
+    let sel5 = [0u32, 1, 2, 3, 4];
+
+    for is_null_equal in [true, false] {
+        let rf_spec = RuntimeFilterSpec::new(
+            &[
+                RuntimeFilterKeySpec { ty: SqlType::DOUBLE, is_null_equal },
+                RuntimeFilterKeySpec { ty: SqlType::INT, is_null_equal },
+            ],
+            &alloc,
+        )
+        .unwrap();
+        let rf = shared(RuntimeFilter::new(rf_spec, &alloc), &alloc).unwrap();
+        let keys = [
+            KeyColumn {
+                ty: SqlType::DOUBLE,
+                build: 0,
+                probe: 0,
+                is_null_equal,
+            },
+            KeyColumn {
+                ty: SqlType::INT,
+                build: 1,
+                probe: 1,
+                is_null_equal,
+            },
+        ];
+        let _ = run_join_build_with_filters(
+            JoinKind::INNER,
+            &keys,
+            &[
+                fixed_desc(SqlType::DOUBLE, &b_f64),
+                fixed_desc(SqlType::INT, &b_i32),
+            ],
+            b_f64.len(),
+            &[0, 0],
+            &[(Arc::clone(&rf), vec![0, 1])],
+            1,
+            &alloc,
+        )
+        .unwrap();
+        assert_eq!(rf.state(), FilterState::Ready);
+
+        let p_descs = [
+            fixed_desc(SqlType::DOUBLE, &p_f64),
+            fixed_desc(SqlType::INT, &p_i32),
+        ];
+        for input_sel in [None, Some(sel5.as_slice())] {
+            let mut out = vec![0u32; p_f64.len()];
+            let n = unsafe {
+                rf.probe_batch(
+                    &p_descs,
+                    &[0, 1],
+                    p_f64.len(),
+                    input_sel,
+                    &mut out,
+                    &mut scratch,
+                )
+            }
+            .unwrap();
+            let hits: HashSet<u32> = out[..n].iter().copied().collect();
+            assert_eq!(
+                hits.contains(&0),
+                is_null_equal,
+                "f64 +NaN vs -NaN ne={is_null_equal} sel={input_sel:?}"
+            );
+            assert_eq!(
+                hits.contains(&1),
+                is_null_equal,
+                "f64 payload NaN vs -NaN ne={is_null_equal} sel={input_sel:?}"
+            );
+            assert!(hits.contains(&2), "f64 1.5 false negative");
+            assert!(hits.contains(&3), "f64 -0.0 false negative");
+        }
+    }
+
+    // Also test FLOAT (-NaN vs +NaN) under is_null_equal = true.
+    let b_f32 = [f32::from_bits(0xFFC0_0001), 3.25f32];
+    let b_i32_2 = [10i32, 20];
+    let p_f32 = [f32::NAN, 3.25f32];
+    let p_i32_2 = [10i32, 20];
+    let sel2 = [0u32, 1];
+    let rf_f32 = shared(
+        RuntimeFilter::new(
+            RuntimeFilterSpec::new(
+                &[
+                    RuntimeFilterKeySpec { ty: SqlType::FLOAT, is_null_equal: true },
+                    RuntimeFilterKeySpec { ty: SqlType::INT, is_null_equal: true },
+                ],
+                &alloc,
+            )
+            .unwrap(),
+            &alloc,
+        ),
+        &alloc,
+    )
+    .unwrap();
+    let _ = run_join_build_with_filters(
+        JoinKind::INNER,
+        &[
+            KeyColumn {
+                ty: SqlType::FLOAT,
+                build: 0,
+                probe: 0,
+                is_null_equal: true,
+            },
+            KeyColumn {
+                ty: SqlType::INT,
+                build: 1,
+                probe: 1,
+                is_null_equal: true,
+            },
+        ],
+        &[
+            fixed_desc(SqlType::FLOAT, &b_f32),
+            fixed_desc(SqlType::INT, &b_i32_2),
+        ],
+        b_f32.len(),
+        &[0, 0],
+        &[(Arc::clone(&rf_f32), vec![0, 1])],
+        1,
+        &alloc,
+    )
+    .unwrap();
+    for input_sel in [None, Some(sel2.as_slice())] {
+        let mut out = vec![0u32; 2];
+        let n = unsafe {
+            rf_f32.probe_batch(
+                &[
+                    fixed_desc(SqlType::FLOAT, &p_f32),
+                    fixed_desc(SqlType::INT, &p_i32_2),
+                ],
+                &[0, 1],
+                2,
+                input_sel,
+                &mut out,
+                &mut scratch,
+            )
+        }
+        .unwrap();
+        let hits: HashSet<u32> = out[..n].iter().copied().collect();
+        assert!(hits.contains(&0), "f32 +NaN vs -NaN false negative");
+        assert!(hits.contains(&1), "f32 3.25 false negative");
+    }
+
+    // 2. Composite (BOOLEAN, INT) with non-0/1 truthy bytes (2u8, 0xFFu8 vs 1u8).
+    let b_bool = [2u8, 0u8];
+    let p_bool = [1u8, 0xFFu8, 0u8];
+    let p_bool_i32 = [10i32, 10, 20];
+    let sel3 = [0u32, 1, 2];
+    let rf_bool = shared(
+        RuntimeFilter::new(
+            RuntimeFilterSpec::new(
+                &[
+                    RuntimeFilterKeySpec { ty: SqlType::BOOLEAN, is_null_equal: false },
+                    RuntimeFilterKeySpec { ty: SqlType::INT, is_null_equal: false },
+                ],
+                &alloc,
+            )
+            .unwrap(),
+            &alloc,
+        ),
+        &alloc,
+    )
+    .unwrap();
+    let _ = run_join_build_with_filters(
+        JoinKind::INNER,
+        &[
+            KeyColumn {
+                ty: SqlType::BOOLEAN,
+                build: 0,
+                probe: 0,
+                is_null_equal: false,
+            },
+            KeyColumn {
+                ty: SqlType::INT,
+                build: 1,
+                probe: 1,
+                is_null_equal: false,
+            },
+        ],
+        &[
+            fixed_desc(SqlType::BOOLEAN, &b_bool),
+            fixed_desc(SqlType::INT, &b_i32_2),
+        ],
+        b_bool.len(),
+        &[0, 0],
+        &[(Arc::clone(&rf_bool), vec![0, 1])],
+        1,
+        &alloc,
+    )
+    .unwrap();
+    for input_sel in [None, Some(sel3.as_slice())] {
+        let mut out = vec![0u32; 3];
+        let n = unsafe {
+            rf_bool.probe_batch(
+                &[
+                    fixed_desc(SqlType::BOOLEAN, &p_bool),
+                    fixed_desc(SqlType::INT, &p_bool_i32),
+                ],
+                &[0, 1],
+                3,
+                input_sel,
+                &mut out,
+                &mut scratch,
+            )
+        }
+        .unwrap();
+        let hits: HashSet<u32> = out[..n].iter().copied().collect();
+        assert!(hits.contains(&0), "BOOLEAN 1u8 vs 2u8 false negative");
+        assert!(hits.contains(&1), "BOOLEAN 0xFFu8 vs 2u8 false negative");
+        assert!(hits.contains(&2), "BOOLEAN 0u8 vs 0u8 false negative");
+    }
+
+    // 3. Composite (NULL, INT) with non-zero dummy bytes in the NULL column.
+    let b_null_dummy = [0xAAu8, 0xBBu8];
+    let p_null_dummy = [0x11u8, 0x22u8];
+    for is_null_equal in [true, false] {
+        let rf_null = shared(
+            RuntimeFilter::new(
+                RuntimeFilterSpec::new(
+                    &[
+                        RuntimeFilterKeySpec { ty: SqlType::NULL, is_null_equal },
+                        RuntimeFilterKeySpec { ty: SqlType::INT, is_null_equal },
+                    ],
+                    &alloc,
+                )
+                .unwrap(),
+                &alloc,
+            ),
+            &alloc,
+        )
+        .unwrap();
+        let _ = run_join_build_with_filters(
+            JoinKind::INNER,
+            &[
+                KeyColumn {
+                    ty: SqlType::NULL,
+                    build: 0,
+                    probe: 0,
+                    is_null_equal,
+                },
+                KeyColumn {
+                    ty: SqlType::INT,
+                    build: 1,
+                    probe: 1,
+                    is_null_equal,
+                },
+            ],
+            &[
+                fixed_desc(SqlType::NULL, &b_null_dummy),
+                fixed_desc(SqlType::INT, &b_i32_2),
+            ],
+            2,
+            &[0, 0],
+            &[(Arc::clone(&rf_null), vec![0, 1])],
+            1,
+            &alloc,
+        )
+        .unwrap();
+        if is_null_equal {
+            assert_eq!(rf_null.state(), FilterState::Ready);
+            assert_eq!(rf_null.stats().has_null, 1);
+            assert!(rf_null.passes_null());
+            for input_sel in [None, Some(sel2.as_slice())] {
+                let mut out = vec![0u32; 2];
+                let n = unsafe {
+                    rf_null.probe_batch(
+                        &[
+                            fixed_desc(SqlType::NULL, &p_null_dummy),
+                            fixed_desc(SqlType::INT, &p_i32_2),
+                        ],
+                        &[0, 1],
+                        2,
+                        input_sel,
+                        &mut out,
+                        &mut scratch,
+                    )
+                }
+                .unwrap();
+                let hits: HashSet<u32> = out[..n].iter().copied().collect();
+                assert!(hits.contains(&0), "NULL dummy byte mismatch row 0");
+                assert!(hits.contains(&1), "NULL dummy byte mismatch row 1");
+            }
+        } else {
+            assert_eq!(rf_null.state(), FilterState::Empty);
+            assert!(!rf_null.passes_null());
+        }
+    }
+
+    drop(rf_bool);
+    drop(rf_f32);
+    drop(scratch);
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn m4_part2b_composite_has_null_and_passes_null_stats() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    let b_long = [nulls::LONG, nulls::LONG, 10i64, 20];
+    let b_int = [nulls::INT, 7i32, nulls::INT, 30];
+
+    for is_null_equal in [true, false] {
+        let rf = shared(
+            RuntimeFilter::new(
+                RuntimeFilterSpec::new(
+                    &[
+                        RuntimeFilterKeySpec { ty: SqlType::LONG, is_null_equal },
+                        RuntimeFilterKeySpec { ty: SqlType::INT, is_null_equal },
+                    ],
+                    &alloc,
+                )
+                .unwrap(),
+                &alloc,
+            ),
+            &alloc,
+        )
+        .unwrap();
+        let _ = run_join_build_with_filters(
+            JoinKind::INNER,
+            &[
+                KeyColumn {
+                    ty: SqlType::LONG,
+                    build: 0,
+                    probe: 0,
+                    is_null_equal,
+                },
+                KeyColumn {
+                    ty: SqlType::INT,
+                    build: 1,
+                    probe: 1,
+                    is_null_equal,
+                },
+            ],
+            &[
+                fixed_desc(SqlType::LONG, &b_long),
+                fixed_desc(SqlType::INT, &b_int),
+            ],
+            b_long.len(),
+            &[0, 0],
+            &[(Arc::clone(&rf), vec![0, 1])],
+            2,
+            &alloc,
+        )
+        .unwrap();
+        assert_eq!(rf.state(), FilterState::Ready);
+        if is_null_equal {
+            assert_eq!(rf.stats().has_null, 1, "composite has_null must be 1");
+            assert!(rf.passes_null(), "composite passes_null must be true");
+        } else {
+            assert_eq!(rf.stats().has_null, 0, "stored-word equi-join drops nulls");
+            assert!(!rf.passes_null(), "is_null_equal=false must not pass null");
+        }
+    }
+
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn m4_part2b_cross_type_composite_null_vs_non_nullable_filter() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let mut scratch = ProbeScratch::new(&alloc);
+
+    // Build composite (SHORT, INT) containing (0i16, 42i32) with is_null_equal = true.
+    let b_short = [0i16, 5i16];
+    let b_int = [42i32, 99i32];
+    let rf = shared(
+        RuntimeFilter::new(
+            RuntimeFilterSpec::new(
+                &[
+                    RuntimeFilterKeySpec { ty: SqlType::SHORT, is_null_equal: true },
+                    RuntimeFilterKeySpec { ty: SqlType::INT, is_null_equal: true },
+                ],
+                &alloc,
+            )
+            .unwrap(),
+            &alloc,
+        ),
+        &alloc,
+    )
+    .unwrap();
+    let _ = run_join_build_with_filters(
+        JoinKind::INNER,
+        &[
+            KeyColumn {
+                ty: SqlType::SHORT,
+                build: 0,
+                probe: 0,
+                is_null_equal: true,
+            },
+            KeyColumn {
+                ty: SqlType::INT,
+                build: 1,
+                probe: 1,
+                is_null_equal: true,
+            },
+        ],
+        &[
+            fixed_desc(SqlType::SHORT, &b_short),
+            fixed_desc(SqlType::INT, &b_int),
+        ],
+        b_short.len(),
+        &[0, 0],
+        &[(Arc::clone(&rf), vec![0, 1])],
+        1,
+        &alloc,
+    )
+    .unwrap();
+    assert_eq!(rf.state(), FilterState::Ready);
+
+    // 1. Cross-type INT(NULL) against non-nullable SHORT(0) must NOT match!
+    let p_int_k0 = [nulls::INT, 0i32, 5i32];
+    let p_int_k1 = [42i32, 42i32, 99i32];
+    let mut out = vec![0u32; 3];
+    let n = unsafe {
+        rf.probe_batch(
+            &[
+                fixed_desc(SqlType::INT, &p_int_k0),
+                fixed_desc(SqlType::INT, &p_int_k1),
+            ],
+            &[0, 1],
+            3,
+            None,
+            &mut out,
+            &mut scratch,
+        )
+    }
+    .unwrap();
+    assert_eq!(&out[..n], &[1, 2], "INT(NULL) must not match SHORT(0)");
+
+    // 2. ABSENT nullable INT column against non-nullable SHORT(0) must NOT match!
+    let absent_int = ColumnDesc {
+        layout: layout::ABSENT,
+        ty: SqlType::INT.code(),
+        ..ColumnDesc::default()
+    };
+    let n_abs = unsafe {
+        rf.probe_batch(
+            &[absent_int, fixed_desc(SqlType::INT, &p_int_k1)],
+            &[0, 1],
+            3,
+            None,
+            &mut out,
+            &mut scratch,
+        )
+    }
+    .unwrap();
+    assert_eq!(n_abs, 0, "ABSENT nullable INT must not match SHORT(0)");
+
+    drop(rf);
+    drop(scratch);
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn m4_part2b_exact_values_overflow_and_float_full_word_tail_parity() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // 1. ExactValues capacity overflow on fixed and utf8 without OOM.
+    let mut ev_i32 = ExactValues::new(4, &alloc);
+    for i in 0..=(MAX_EXACT_VALUES as i32) {
+        ev_i32.insert_fixed(&i.to_le_bytes());
+    }
+    assert!(!ev_i32.is_valid());
+    assert!(take_last_alloc_error().is_none());
+
+    let mut ev_txt = ExactValues::new(0, &alloc);
+    let big = vec![b'x'; 5_000];
+    ev_txt.insert_utf8(&big);
+    assert!(!ev_txt.is_valid());
+    assert!(take_last_alloc_error().is_none());
+
+    // 2. FLOAT/DOUBLE filter probed across full 64-row SIMD word + scalar tail (70 rows).
+    let b_f64 = [
+        f64::NEG_INFINITY,
+        -10.5,
+        0.0,
+        42.25,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    let mut p_f64 = Vec::with_capacity(70);
+    for i in 0..70 {
+        p_f64.push(b_f64[i % b_f64.len()]);
+    }
+    let rf = shared(
+        RuntimeFilter::new(single_spec(SqlType::DOUBLE, true, &alloc), &alloc),
+        &alloc,
+    )
+    .unwrap();
+    let _ = run_join_build_with_filters(
+        JoinKind::INNER,
+        &[KeyColumn {
+            ty: SqlType::DOUBLE,
+            build: 0,
+            probe: 0,
+            is_null_equal: true,
+        }],
+        &[fixed_desc(SqlType::DOUBLE, &b_f64)],
+        b_f64.len(),
+        &[0],
+        &[(Arc::clone(&rf), vec![0])],
+        1,
+        &alloc,
+    )
+    .unwrap();
+    let got = probe_single_desc(
+        &rf,
+        fixed_desc(SqlType::DOUBLE, &p_f64),
+        p_f64.len(),
+        None,
+        &alloc,
+    )
+    .unwrap();
+    assert_eq!(got.len(), 70);
+
+    drop(ev_i32);
+    drop(ev_txt);
+    drop(rf);
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn m4_part2b_c1_concurrent_set_bypassed_and_populate_filters_no_uaf() {
+    use super::{FilterPartial, JoinBuildPlan};
+    use crate::kernel::simd::KeyRange;
+    use std::sync::Barrier;
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // Test both large Bloom (200k keys -> >256 KiB) and dense ExactBitset (60k span) racing
+    // 4 parallel PopulateFilters writer threads against a concurrent set_bypassed() call
+    // (simulating JoinBuild.stop() from an empty sibling join or query cancel).
+    let rows_per_worker = 16_384usize;
+    let total_rows = rows_per_worker * 4;
+    let dense_vals: Vec<i64> = (0..total_rows).map(|i| (i % 60_000) as i64).collect();
+    let sparse_vals: Vec<i64> = (0..total_rows)
+        .map(|i| (i as i64).wrapping_mul(1_000_003))
+        .collect();
+
+    for (vals, known_range, build_rows) in [
+        (
+            &sparse_vals,
+            Some(KeyRange { min: 0, max: 200_000_000_000, has_sentinel: false }),
+            200_000usize,
+        ),
+        (
+            &dense_vals,
+            Some(KeyRange { min: 0, max: 59_999, has_sentinel: false }),
+            total_rows,
+        ),
+    ] {
+        for iter in 0..8 {
+            let rf = shared(
+                RuntimeFilter::new(single_spec(SqlType::LONG, false, &alloc), &alloc),
+                &alloc,
+            )
+            .unwrap();
+            assert_eq!(
+                rf.begin_join_build(build_rows, known_range),
+                JoinBuildPlan::ScanRows
+            );
+            let barrier = Arc::new(Barrier::new(5));
+            let field = Field { offset: 0, width: 8, ty: SqlType::LONG };
+            thread::scope(|s| {
+                for w in 0..4 {
+                    let rf_w = Arc::clone(&rf);
+                    let bar = Arc::clone(&barrier);
+                    let chunk = &vals[w * rows_per_worker..(w + 1) * rows_per_worker];
+                    let alloc_w = alloc.clone();
+                    s.spawn(move || {
+                        let mut partial = FilterPartial::new(rf_w.spec(), &alloc_w);
+                        let run = RowRun {
+                            start: chunk.as_ptr() as *const u8,
+                            rows: chunk.len(),
+                        };
+                        bar.wait();
+                        for _ in 0..4 {
+                            unsafe {
+                                rf_w.ingest_join_run_atomic(
+                                    run,
+                                    std::mem::size_of::<i64>(),
+                                    &[field],
+                                    &[None],
+                                    &mut partial,
+                                )
+                            }
+                            .unwrap();
+                        }
+                    });
+                }
+                let rf_stop = Arc::clone(&rf);
+                let bar = Arc::clone(&barrier);
+                s.spawn(move || {
+                    bar.wait();
+                    rf_stop.set_bypassed();
+                    let st = rf_stop.stats();
+                    assert_eq!(st.state, FilterState::Bypassed as i32);
+                });
+            });
+            assert_eq!(rf.state(), FilterState::Bypassed);
+            // finish_join_build must preserve Bypassed and never overwrite it with Ready.
+            rf.finish_join_build();
+            assert_eq!(rf.state(), FilterState::Bypassed);
+            // Buffers are released cleanly on renew_in_place(MAX) once workers have stopped.
+            let rss_before_renew = tas.rss_mem_used();
+            if iter % 2 == 0 {
+                rf.renew_in_place(&mut Excess::new(0));
+                assert_eq!(rf.state(), FilterState::Unbuilt);
+            }
+            rf.renew_in_place(&mut Excess::new(usize::MAX));
+            assert_eq!(rf.state(), FilterState::Unbuilt);
+            assert!(
+                tas.rss_mem_used() < rss_before_renew,
+                "renew_in_place(MAX) must release filter buffers"
+            );
+            drop(rf);
+        }
+
+        // Also race single-threaded `ingest_join_run` against concurrent `set_bypassed` + `stats`.
+        for _iter in 0..8 {
+            let rf = shared(
+                RuntimeFilter::new(single_spec(SqlType::LONG, false, &alloc), &alloc),
+                &alloc,
+            )
+            .unwrap();
+            assert_eq!(
+                rf.begin_join_build(build_rows, known_range),
+                JoinBuildPlan::ScanRows
+            );
+            let barrier = Arc::new(Barrier::new(2));
+            let field = Field { offset: 0, width: 8, ty: SqlType::LONG };
+            thread::scope(|s| {
+                let rf_w = Arc::clone(&rf);
+                let bar_w = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let run = RowRun {
+                        start: vals.as_ptr() as *const u8,
+                        rows: rows_per_worker,
+                    };
+                    bar_w.wait();
+                    for _ in 0..4 {
+                        unsafe {
+                            rf_w.ingest_join_run(run, std::mem::size_of::<i64>(), &[field], &[None])
+                        }
+                        .unwrap();
+                    }
+                });
+                let rf_stop = Arc::clone(&rf);
+                let bar_s = Arc::clone(&barrier);
+                s.spawn(move || {
+                    bar_s.wait();
+                    rf_stop.set_bypassed();
+                    let st = rf_stop.stats();
+                    assert_eq!(st.state, FilterState::Bypassed as i32);
+                });
+            });
+            assert_eq!(rf.state(), FilterState::Bypassed);
+            let rss_before_renew = tas.rss_mem_used();
+            rf.renew_in_place(&mut Excess::new(usize::MAX));
+            assert!(tas.rss_mem_used() < rss_before_renew);
+            drop(rf);
+        }
+    }
+
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn m4_part2b_l2_join_probe_dict_cache_oom_falls_back_cleanly() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // Build a small INNER join on LONG.
+    let b_keys = [10i64, 20, 30, 40];
+    let key_cols = [KeyColumn {
+        ty: SqlType::LONG,
+        build: 0,
+        probe: 0,
+        is_null_equal: false,
+    }];
+    let spec = EitherSpec::new(
+        SpecParts {
+            kind: JoinKind::INNER,
+            keys: &key_cols,
+            stored: &[],
+            output: &[],
+            deferred: None,
+            residual: None,
+            extension: Extension::ByKeys,
+            is_marked: false,
+            is_counting: false,
+            extremes: None,
+        },
+        None,
+        true,
+        &alloc,
+    )
+    .unwrap();
+    let build = EitherBuild::new(&spec, b_keys.len() as u64, 0, &alloc).unwrap();
+    let mut drv = EitherBuildDriver::new(&spec, &alloc).unwrap();
+    assert!(unsafe {
+        drv.push(
+            &build,
+            &[fixed_desc(SqlType::LONG, &b_keys)],
+            b_keys.len(),
+            &[0],
+        )
+    }
+    .unwrap());
+    build.finish(&mut drv).unwrap();
+    loop {
+        let tasks = unsafe { build.next_round(&[0], 1) }.unwrap();
+        if tasks == 0 {
+            break;
+        }
+        for t in 0..tasks {
+            build.merge(&mut drv, t).unwrap();
+        }
+    }
+
+    // Prepare a 65,536-entry layout::DICT probe batch (512 KiB Address-mode cache) with 8 rows.
+    let dict_vals: Vec<i64> = (0..65_536i64).collect();
+    let codes = [10i32, 999, 20, -1, 30, 500, 40, 10];
+    let dict_desc = ColumnDesc {
+        layout: layout::DICT,
+        ty: SqlType::LONG.code(),
+        data: codes.as_ptr() as u64,
+        data_size: std::mem::size_of_val(&codes) as u64,
+        aux: dict_vals.as_ptr() as u64,
+        aux_size: std::mem::size_of_val(dict_vals.as_slice()) as u64,
+        symbols: 777,
+        identity_start: 0,
+        identity_step: 1,
+        ..ColumnDesc::default()
+    };
+
+    let mut probe = EitherProbe::new(&spec, &alloc).unwrap();
+    let mut out = RowBatch::new(&alloc);
+    // Set memory limit tight enough that the 512 KiB optional DictJoinProbeCache OOMs, while
+    // standard KeyReader probing for 8 rows easily fits!
+    let used_before = tas.rss_mem_used();
+    tas.set_mem_rss_limit(used_before + 128 * 1024);
+
+    unsafe { probe.begin(&build, &[dict_desc], codes.len()) }.unwrap();
+    let mut matched_rows = 0usize;
+    loop {
+        let prog = unsafe { probe.next(&build, None, usize::MAX, &mut out) }.unwrap();
+        matched_rows += out.rows();
+        if prog == Progress::NeedsInput {
+            break;
+        }
+    }
+    assert_eq!(matched_rows, 5, "fallback probe must produce all 5 matches");
+    assert!(take_last_alloc_error().is_none());
+
+    tas.set_mem_rss_limit(usize::MAX);
+    drop(out);
+    drop(probe);
+    drop(drv);
+    drop(build);
+    drop(spec);
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
