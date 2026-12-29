@@ -147,6 +147,10 @@ public abstract class AbstractTextLexer implements Closeable, Mutable {
 
     final void restartWithFieldCount(int fieldCount) {
         restart(false);
+        this.eol = true;
+        this.ignoreEolOnce = false;
+        this.lastLineStart = 0;
+        this.lastQuotePos = -1;
         for (int i = 0; i < fieldCount; i++) {
             addField();
             fields.getQuick(i).of(0, 0, true);

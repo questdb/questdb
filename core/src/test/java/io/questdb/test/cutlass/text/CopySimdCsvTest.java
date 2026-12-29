@@ -1579,6 +1579,167 @@ public class CopySimdCsvTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testSerialFallbackNoTrailingNewlineR3H1() throws Exception {
+        final File dir = temp.newFolder("r3_h1_" + System.nanoTime());
+
+        // (a) Short (~35-byte) final row with NO trailing newline after mid-file named-TZ fallback
+        //     and intermediate ic() (lastLineStart from analyzeAndPrepareTable is >1 KiB!).
+        final StringBuilder shortFinalSb = new StringBuilder("id,ts,vc\n");
+        for (int i = 0; i < 40; i++) {
+            shortFinalSb.append(i)
+                    .append(",2024-08-01T00:00:")
+                    .append(String.format("%02d", i))
+                    .append(".000000Z,val_")
+                    .append(i)
+                    .append('\n');
+        }
+        // Final row has NO trailing '\n' and triggers COPY_ERR_FALLBACK -> resumeSerialLegacyTail!
+        shortFinalSb.append("40,2024-08-01T00:00:40.000000EST,short_tail");
+        TestUtils.writeStringToFile(new File(dir, "no_nl_short.csv"), shortFinalSb.toString());
+
+        // (b) >2 KiB final row (longer than stale lastLineStart) with NO trailing newline!
+        final StringBuilder longPayload = new StringBuilder(2_048);
+        for (int i = 0; i < 2_048; i++) {
+            longPayload.append((char) ('a' + (i % 26)));
+        }
+        final StringBuilder longFinalSb = new StringBuilder("id,ts,vc\n");
+        for (int i = 0; i < 40; i++) {
+            longFinalSb.append(i)
+                    .append(",2024-08-01T00:00:")
+                    .append(String.format("%02d", i))
+                    .append(".000000Z,val_")
+                    .append(i)
+                    .append('\n');
+        }
+        longFinalSb.append("40,2024-08-01T00:00:40.000000EST,").append(longPayload);
+        TestUtils.writeStringToFile(new File(dir, "no_nl_long.csv"), longFinalSb.toString());
+
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            setProperty(PropertyKey.CAIRO_MAX_UNCOMMITTED_ROWS, 10);
+            assertMemoryLeak(() -> {
+                for (String file : new String[]{"no_nl_short.csv", "no_nl_long.csv"}) {
+                    final String suffix = file.replace('.', '_');
+                    execute("CREATE TABLE leg_" + suffix + " (id INT, ts TIMESTAMP, vc VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("CREATE TABLE simd_" + suffix + " (id INT, ts TIMESTAMP, vc VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("INSERT INTO leg_" + suffix + " VALUES (-1, '2024-07-31T00:00:00.000000Z', 'seed')");
+                    execute("INSERT INTO simd_" + suffix + " VALUES (-1, '2024-07-31T00:00:00.000000Z', 'seed')");
+
+                    CopySimdCsvImporter.setEnabledForTesting(false);
+                    runSerialImport("leg_" + suffix, file, "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUz", Atomicity.SKIP_ALL);
+
+                    CopySimdCsvImporter.setEnabledForTesting(true);
+                    runSerialImport("simd_" + suffix, file, "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUz", Atomicity.SKIP_ALL);
+
+                    Assert.assertEquals("parity for " + file, queryToString("SELECT * FROM leg_" + suffix), queryToString("SELECT * FROM simd_" + suffix));
+                    assertQuery("SELECT count() FROM simd_" + suffix)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n42\n");
+                }
+            });
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    @Test
+    public void testSerialFallbackLeadingBlankLinesR3H2() throws Exception {
+        final File dir = temp.newFolder("r3_h2_" + System.nanoTime());
+
+        // Blank lines ('\n' and '\r\n') immediately between the last committed SIMD batch (row 39,
+        // right after ic() at maxUncommittedRows=10) and the fallback row 40 ('EST').
+        final StringBuilder sb = new StringBuilder("id,ts,sym\n");
+        for (int i = 0; i < 40; i++) {
+            sb.append(i)
+                    .append(",2024-08-01T00:00:")
+                    .append(String.format("%02d", i))
+                    .append(".000000Z,s")
+                    .append(i % 5)
+                    .append('\n');
+        }
+        sb.append("\n\r\n");
+        for (int i = 40; i < 50; i++) {
+            // 00:00:40EST is 05:00:40Z, so keep rows 41..49 monotonic at 06:00:xxZ for PARTITION BY NONE.
+            sb.append(i)
+                    .append(i == 40 ? ",2024-08-01T00:00:" : ",2024-08-01T06:00:")
+                    .append(String.format("%02d", i))
+                    .append(".000000")
+                    .append(i == 40 ? "EST" : "Z")
+                    .append(",s")
+                    .append(i % 5)
+                    .append('\n');
+        }
+        TestUtils.writeStringToFile(new File(dir, "blank_handoff.csv"), sb.toString());
+
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            setProperty(PropertyKey.CAIRO_MAX_UNCOMMITTED_ROWS, 10);
+            assertMemoryLeak(() -> {
+                // 1. Partitioned table (ON ERROR ABORT) hitting resumeSerialLegacyTail after ic().
+                execute("CREATE TABLE r3h2_part_leg (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("CREATE TABLE r3h2_part_simd (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO r3h2_part_leg VALUES (-1, '2024-07-31T00:00:00.000000Z', 'seed')");
+                execute("INSERT INTO r3h2_part_simd VALUES (-1, '2024-07-31T00:00:00.000000Z', 'seed')");
+
+                CopySimdCsvImporter.setEnabledForTesting(false);
+                runSerialImport("r3h2_part_leg", "blank_handoff.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUz", Atomicity.SKIP_ALL);
+
+                CopySimdCsvImporter.setEnabledForTesting(true);
+                runSerialImport("r3h2_part_simd", "blank_handoff.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUz", Atomicity.SKIP_ALL);
+
+                Assert.assertEquals(queryToString("SELECT * FROM r3h2_part_leg"), queryToString("SELECT * FROM r3h2_part_simd"));
+                assertQuery("SELECT count() FROM r3h2_part_simd")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n51\n");
+
+                // 2. Non-partitioned tables (both without designated timestamp and PARTITION BY NONE):
+                //    zero spurious all-NULL rows and exact parity with legacy.
+                execute("CREATE TABLE r3h2_none_leg (id INT, ts TIMESTAMP, sym SYMBOL)");
+                execute("CREATE TABLE r3h2_none_simd (id INT, ts TIMESTAMP, sym SYMBOL)");
+
+                CopySimdCsvImporter.setEnabledForTesting(false);
+                runSerialImport("r3h2_none_leg", "blank_handoff.csv", null, null, Atomicity.SKIP_ALL);
+
+                CopySimdCsvImporter.setEnabledForTesting(true);
+                runSerialImport("r3h2_none_simd", "blank_handoff.csv", null, null, Atomicity.SKIP_ALL);
+
+                Assert.assertEquals(queryToString("SELECT * FROM r3h2_none_leg"), queryToString("SELECT * FROM r3h2_none_simd"));
+                assertQuery("SELECT count() FROM r3h2_none_simd WHERE id IS NULL")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n0\n");
+                assertQuery("SELECT count() FROM r3h2_none_simd")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n50\n");
+
+                execute("CREATE TABLE r3h2_pnone_leg (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
+                execute("CREATE TABLE r3h2_pnone_simd (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
+                CopySimdCsvImporter.setEnabledForTesting(false);
+                runSerialImport("r3h2_pnone_leg", "blank_handoff.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUz", Atomicity.SKIP_ALL);
+                CopySimdCsvImporter.setEnabledForTesting(true);
+                runSerialImport("r3h2_pnone_simd", "blank_handoff.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUz", Atomicity.SKIP_ALL);
+                Assert.assertEquals(queryToString("SELECT * FROM r3h2_pnone_leg"), queryToString("SELECT * FROM r3h2_pnone_simd"));
+                assertQuery("SELECT count() FROM r3h2_pnone_simd")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n50\n");
+            });
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
     private void assertNoDirectStagingDirs(String tableName) {
         final TableToken token = engine.verifyTableName(tableName);
         try (Path p = new Path()) {
