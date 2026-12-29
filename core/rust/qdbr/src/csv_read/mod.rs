@@ -1057,6 +1057,53 @@ mod tests {
         let s_csv_lit = sniff_sample(csv_lit, SniffOptions::default()).unwrap();
         assert!(!s_csv_lit.has_quotes);
 
+        // R-H1: Unquoted TSV fields starting with literal `"` (closed before trailing text or unclosed).
+        for (input, expected_rows, expected_last) in [
+            (
+                b"1\t\"Breaking News\" at 10\n".as_slice(),
+                1usize,
+                b"\"Breaking News\" at 10".as_slice(),
+            ),
+            (
+                b"1\thello\n2\t\"Breaking News\" at 10\n".as_slice(),
+                2usize,
+                b"\"Breaking News\" at 10".as_slice(),
+            ),
+            (
+                b"1\thello\n2\t\"unclosed quote in title\n3\tplain\n".as_slice(),
+                3usize,
+                b"plain".as_slice(),
+            ),
+        ] {
+            let s = sniff_sample(
+                input,
+                SniffOptions { delimiter: Some(b'\t'), has_header: Some(false) },
+            )
+            .unwrap();
+            assert!(!s.has_quotes, "expected has_quotes=false for {input:?}");
+            assert_eq!(s.column_names.len(), 2);
+            cur = 0;
+            let n = h3_bufs
+                .parse_batch(
+                    input,
+                    &mut cur,
+                    input.len(),
+                    true,
+                    b'\t',
+                    s.has_quotes,
+                    2,
+                    16,
+                    tier,
+                )
+                .unwrap();
+            assert_eq!(n, expected_rows);
+            let aux = &h3_bufs.column_aux_slice(1)[(n - 1) * 16..n * 16];
+            let hdr = u64::from_le_bytes(aux[0..8].try_into().unwrap());
+            let ptr = u64::from_le_bytes(aux[8..16].try_into().unwrap());
+            let got = unsafe { std::slice::from_raw_parts(ptr as *const u8, (hdr >> 4) as usize) };
+            assert_eq!(got, expected_last);
+        }
+
         // L4: Sniffer rejects > 65,536 columns cleanly.
         let mut wide_commas = vec![b','; 70_000];
         wide_commas.push(b'\n');

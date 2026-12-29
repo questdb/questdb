@@ -28,6 +28,8 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableUtils;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8String;
@@ -104,7 +106,8 @@ public final class CsvNativeDecoder {
             long bufLen,
             int explicitDelim,
             int explicitHeader,
-            boolean isFullFile
+            boolean isFullFile,
+            int maxFileNameLength
     ) {
         final long handle = sniffSample(bufAddr, bufLen, explicitDelim, explicitHeader, isFullFile);
         if (handle == 0) {
@@ -123,9 +126,12 @@ public final class CsvNativeDecoder {
             final long dataStartOffset = Unsafe.getLong(ptr + 8);
             final long estimatedRowBytes = Unsafe.getLong(ptr + 16);
 
+            final int effectiveMaxLen = TableUtils.effectiveMaxFileNameLength(maxFileNameLength);
             final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            final LowerCaseCharSequenceHashSet usedNames = new LowerCaseCharSequenceHashSet();
             final DirectUtf8String utf8View = new DirectUtf8String();
             final StringSink nameSink = new StringSink();
+            final StringSink cleanSink = new StringSink();
             long pos = 24;
             for (int i = 0; i < colCount; i++) {
                 if (pos + 8 > len) {
@@ -141,8 +147,40 @@ public final class CsvNativeDecoder {
                 utf8View.of(ptr + pos, ptr + pos + nameLen);
                 Utf8s.utf8ToUtf16(utf8View, nameSink);
                 pos += nameLen;
+
+                final String raw = nameSink.toString();
+                final String base;
+                if (TableUtils.isValidColumnName(raw, maxFileNameLength)) {
+                    base = raw;
+                } else {
+                    cleanSink.clear();
+                    final int cap = Math.min(raw.length(), Math.max(1, effectiveMaxLen));
+                    for (int j = 0; j < cap; j++) {
+                        final char c = raw.charAt(j);
+                        cleanSink.put(isAllowedSanitizedNameChar(c) ? c : '_');
+                    }
+                    final String candidate = cleanSink.toString().trim();
+                    base = !candidate.isEmpty() && TableUtils.isValidColumnName(candidate, maxFileNameLength)
+                            ? candidate
+                            : "f" + i;
+                }
+                String finalName = base;
+                int suffix = 1;
+                while (!usedNames.add(finalName)) {
+                    final String suffixStr = "_" + suffix++;
+                    int maxBaseLen = Math.max(1, Math.min(base.length(), effectiveMaxLen - suffixStr.length()));
+                    String candidate = base.substring(0, maxBaseLen) + suffixStr;
+                    while (maxBaseLen > 1 && !TableUtils.isValidColumnName(candidate, maxFileNameLength)) {
+                        maxBaseLen--;
+                        candidate = base.substring(0, maxBaseLen) + suffixStr;
+                    }
+                    finalName = TableUtils.isValidColumnName(candidate, maxFileNameLength)
+                            ? candidate
+                            : ("f" + i + suffixStr);
+                }
+
                 metadata.add(new TableColumnMetadata(
-                        nameSink.toString(),
+                        finalName,
                         colType,
                         IndexType.NONE,
                         0,
@@ -163,6 +201,13 @@ public final class CsvNativeDecoder {
         } finally {
             destroySniffResult(handle);
         }
+    }
+
+    private static boolean isAllowedSanitizedNameChar(char c) {
+        return switch (c) {
+            case '?', '.', ',', '\'', '"', '\\', '/', ':', ')', '(', '+', '-', '*', '%', '~' -> false;
+            default -> c >= 0x20 && c != 0x7F;
+        };
     }
 
     private static native void destroySniffResult(long handle);

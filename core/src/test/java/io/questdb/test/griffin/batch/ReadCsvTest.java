@@ -832,17 +832,24 @@ public class ReadCsvTest extends AbstractCairoTest {
             final QueryEngine prev = sqlExecutionContext.getQueryEngine();
             try {
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                // 320 KiB allows the first 256 KiB explicit chunk, then fails OOM on the next prefetch chunk.
-                for (String mode : EXPLICIT_MODES) {
-                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 320 * 1024);
-                    try {
-                        printSql("SELECT count() c, sum(id) s FROM read_csv('" + oomFile + "')", new StringSink());
-                        Assert.fail("expected OOM in explicit mode " + mode);
-                    } catch (CairoException e) {
-                        Assert.assertTrue("expected OOM in " + mode + ": " + e.getFlyweightMessage(), e.isOutOfMemory());
-                    } finally {
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                // 320 KiB triggers OOM inside openExplicit() prefetch; 640 KiB lets openExplicit() succeed
+                // with 2 prefetched chunks (~520 KiB), transfers chunk 0, then hits OOM in nextExplicitMorsel()
+                // when submitPrefetch() allocates chunk 2 (C3).
+                for (long limitBytes : new long[]{320L * 1024, 640L * 1024}) {
+                    for (String mode : EXPLICIT_MODES) {
+                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
+                        try {
+                            printSql("SELECT count() c, sum(id) s FROM read_csv('" + oomFile + "')", new StringSink());
+                            Assert.fail("expected OOM in explicit mode " + mode + " at limit " + limitBytes);
+                        } catch (CairoException e) {
+                            Assert.assertTrue(
+                                    "expected OOM in " + mode + " at limit " + limitBytes + ": " + e.getFlyweightMessage(),
+                                    e.isOutOfMemory()
+                            );
+                        } finally {
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        }
                     }
                 }
 
@@ -908,11 +915,16 @@ public class ReadCsvTest extends AbstractCairoTest {
                     "x\tx_1\tx_2\ninf\tinfinity\tnan\n-inf\tNaN\tInfinity\n"
             );
 
-            // M5: Messy sniffed headers sanitized cleanly; explicit schema validates column names & unescapes quoted names.
+            // M5 & R-L2: Messy sniffed headers & Unicode case collisions sanitized cleanly; exact headers asserted.
             writeCsv("messy_headers.csv", "price ($)/unit,a.b,a.b\n10,foo,bar\n");
             assertAllModesExact(
-                    "SELECT count() c FROM read_csv('messy_headers.csv')",
-                    "c\n1\n"
+                    "SELECT * FROM read_csv('messy_headers.csv')",
+                    "price _$__unit\ta_b\ta_b_1\n10\tfoo\tbar\n"
+            );
+            writeCsv("unicode_dup_headers.csv", "Ü,ü\n1,2\n");
+            assertAllModesExact(
+                    "SELECT * FROM read_csv('unicode_dup_headers.csv')",
+                    "Ü\tü_1\n1\t2\n"
             );
             writeCsv("quoted_schema.csv", "1,hello\n");
             assertAllModesExact(
@@ -946,6 +958,36 @@ public class ReadCsvTest extends AbstractCairoTest {
                     "SELECT id, info FROM read_csv('csv_literal_quote.csv')",
                     "id\tinfo\n1\t5\" pipe\n2\tplain\n"
             );
+            // R-H1: Unquoted TSV fields starting with literal `"` (trailing text or unclosed) across all modes.
+            writeCsv("tsv_lead_quote_1.tsv", "1\t\"Breaking News\" at 10\n");
+            assertAllModesExact(
+                    "SELECT f0, f1 FROM read_csv('tsv_lead_quote_1.tsv', '\\t', false)",
+                    "f0\tf1\n1\t\"Breaking News\" at 10\n"
+            );
+            writeCsv("tsv_lead_quote_2.tsv", "1\thello\n2\t\"Breaking News\" at 10\n");
+            assertAllModesExact(
+                    "SELECT f0, f1 FROM read_csv('tsv_lead_quote_2.tsv', '\\t', false) ORDER BY f0",
+                    "f0\tf1\n1\thello\n2\t\"Breaking News\" at 10\n"
+            );
+            writeCsv("tsv_lead_quote_unclosed.tsv", "1\thello\n2\t\"unclosed quote in title\n3\tplain\n");
+            assertAllModesExact(
+                    "SELECT f0, f1 FROM read_csv('tsv_lead_quote_unclosed.tsv', '\\t', false) ORDER BY f0",
+                    "f0\tf1\n1\thello\n2\t\"unclosed quote in title\n3\tplain\n"
+            );
+
+            // R-M1: Huge (>300 KiB) quoted TSV row with unquoted col 0 and embedded `\n` + `\t`.
+            final StringBuilder hugeQuotedTsv = new StringBuilder(310_000);
+            hugeQuotedTsv.append("1\t\"line1\nwith\ttab_");
+            for (int i = 0; i < 300_000; i++) {
+                hugeQuotedTsv.append('q');
+            }
+            hugeQuotedTsv.append("\"\n2\tshort\n");
+            writeCsv("huge_quoted_tsv.tsv", hugeQuotedTsv.toString());
+            assertAllModesExact(
+                    "SELECT id, length(txt) len FROM read_csv('huge_quoted_tsv.tsv', '\\t', false, 'id INT, txt VARCHAR') ORDER BY id",
+                    "id\tlen\n1\t300015\n2\t5\n"
+            );
+
             final StringBuilder hugeTsv = new StringBuilder(310_000);
             hugeTsv.append("1\t5\"_pipe_");
             for (int i = 0; i < 300_000; i++) {

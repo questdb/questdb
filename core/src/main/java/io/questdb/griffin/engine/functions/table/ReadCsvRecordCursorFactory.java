@@ -105,10 +105,9 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
             cursor.of(path.$(), executionContext);
             return cursor;
         } catch (Throwable th) {
-            try {
-                cursor.close();
-            } catch (Throwable cleanup) {
-                th.addSuppressed(cleanup);
+            final Throwable failure = Misc.freeBestEffort(th, cursor);
+            if (failure != th) {
+                CairoException.rethrowCleanupFailure(failure);
             }
             throw th;
         }

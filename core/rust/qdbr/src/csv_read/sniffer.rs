@@ -203,7 +203,7 @@ fn parse_sample_rows(
                 )));
             }
             if pos < len && sample[pos] == b'"' {
-                saw_quoted_field = true;
+                let field_start = pos;
                 pos += 1;
                 let mut val = Vec::new();
                 let mut closed = false;
@@ -222,62 +222,83 @@ fn parse_sample_rows(
                         val.push(b);
                     }
                 }
+                let valid_after_close = closed
+                    && ((pos < len && sample[pos] == delimiter)
+                        || (pos < len && sample[pos] == b'\n')
+                        || (pos + 1 < len && sample[pos] == b'\r' && sample[pos + 1] == b'\n')
+                        || (pos == len && is_full_file));
+                if valid_after_close {
+                    saw_quoted_field = true;
+                    fields.push(SampleField { bytes: val, was_quoted: true });
+                    // Advance past delimiter or line ending.
+                    if pos < len && sample[pos] == delimiter {
+                        pos += 1;
+                        continue;
+                    }
+                    if pos < len && sample[pos] == b'\r' {
+                        pos += 1;
+                    }
+                    if pos < len && sample[pos] == b'\n' {
+                        pos += 1;
+                        row_complete = true;
+                    } else if pos == len && is_full_file {
+                        row_complete = true;
+                    }
+                    break;
+                }
                 if !closed {
-                    // Truncated quoted field at end of sample window.
-                    return Ok(SampleParseResult { rows, saw_quoted_field, saw_unquoted_quote });
-                }
-                fields.push(SampleField { bytes: val, was_quoted: true });
-                // Advance past delimiter or line ending.
-                if pos < len && sample[pos] == delimiter {
-                    pos += 1;
-                    continue;
-                }
-                if pos < len && sample[pos] == b'\r' {
-                    pos += 1;
-                }
-                if pos < len && sample[pos] == b'\n' {
-                    pos += 1;
-                    row_complete = true;
-                } else if pos == len && is_full_file {
-                    row_complete = true;
-                }
-                break;
-            } else {
-                let field_start = pos;
-                while pos < len {
-                    let b = sample[pos];
-                    if b == delimiter || b == b'\n' {
-                        break;
+                    // For TSV, if an unclosed leading `"` spans a newline (or reaches full-file EOF),
+                    // rewind and treat it as a literal unquoted field instead of swallowing the sample.
+                    let tsv_literal = delimiter == b'\t'
+                        && (is_full_file || sample[field_start..].contains(&b'\n'));
+                    if !tsv_literal {
+                        // Truncated quoted field at end of non-full sample window.
+                        return Ok(SampleParseResult {
+                            rows,
+                            saw_quoted_field,
+                            saw_unquoted_quote,
+                        });
                     }
-                    if b == b'"' {
-                        saw_unquoted_quote = true;
-                    }
-                    pos += 1;
                 }
-                let mut field_end = pos;
-                if pos < len
-                    && sample[pos] == b'\n'
-                    && field_end > field_start
-                    && sample[field_end - 1] == b'\r'
-                {
-                    field_end -= 1;
-                }
-                fields.push(SampleField {
-                    bytes: sample[field_start..field_end].to_vec(),
-                    was_quoted: false,
-                });
-                if pos < len && sample[pos] == delimiter {
-                    pos += 1;
-                    continue;
-                }
-                if pos < len && sample[pos] == b'\n' {
-                    pos += 1;
-                    row_complete = true;
-                } else if pos == len && is_full_file {
-                    row_complete = true;
-                }
-                break;
+                // Closing `"` was followed by non-delimiter/non-EOL bytes (e.g. `"Breaking News" at 10`)
+                // or TSV had a literal unclosed leading `"`: rewind and parse as an unquoted literal field.
+                pos = field_start;
+                saw_unquoted_quote = true;
             }
+            let field_start = pos;
+            while pos < len {
+                let b = sample[pos];
+                if b == delimiter || b == b'\n' {
+                    break;
+                }
+                if b == b'"' {
+                    saw_unquoted_quote = true;
+                }
+                pos += 1;
+            }
+            let mut field_end = pos;
+            if pos < len
+                && sample[pos] == b'\n'
+                && field_end > field_start
+                && sample[field_end - 1] == b'\r'
+            {
+                field_end -= 1;
+            }
+            fields.push(SampleField {
+                bytes: sample[field_start..field_end].to_vec(),
+                was_quoted: false,
+            });
+            if pos < len && sample[pos] == delimiter {
+                pos += 1;
+                continue;
+            }
+            if pos < len && sample[pos] == b'\n' {
+                pos += 1;
+                row_complete = true;
+            } else if pos == len && is_full_file {
+                row_complete = true;
+            }
+            break;
         }
         if !row_complete {
             break;
@@ -514,16 +535,13 @@ pub fn sniff_sample_with_eof(
         .map_or(64, |v| v.max(16));
 
     // Reconcile quote mode with the SIMD scanner:
-    // - If unquoted fields contain literal `"` and no properly quoted fields exist,
-    //   disable quote state toggling so mid-field literal `"` (e.g. `5" pipe`) parses identically.
-    // - TSV disables quotes unless properly quoted fields were observed in the sample.
-    // - Standard comma/semicolon/pipe CSV enables RFC-4180 quotes otherwise.
-    let has_quotes = if saw_unquoted_quote && !saw_quoted_field {
-        false
-    } else if delimiter == b'\t' {
-        saw_quoted_field
+    // - TSV enables RFC-4180 quotes only when properly quoted fields exist and no literal
+    //   unquoted `"` bytes were seen (so unquoted titles starting with `"` parse verbatim).
+    // - Non-TSV disables quotes only when literal unquoted `"` bytes exist with no quoted fields.
+    let has_quotes = if delimiter == b'\t' {
+        saw_quoted_field && !saw_unquoted_quote
     } else {
-        true
+        !saw_unquoted_quote || saw_quoted_field
     };
 
     Ok(SniffedSchema {

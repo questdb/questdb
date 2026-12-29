@@ -54,7 +54,7 @@ import org.jetbrains.annotations.Nullable;
  * Rust SIMD {@link CsvNativeDecoder} batch engine. Keeps the mapped file open
  * across {@link #toTop()} so rewinds observe a stable snapshot.
  */
-public final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
+final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
     private static final Log LOG = LogFactory.getLog(ReadCsvRecordCursor.class);
 
     private final BatchRecord batchRecord = new BatchRecord();
@@ -79,7 +79,7 @@ public final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
     private long mapAddr;
     private int rowInBatch;
 
-    public ReadCsvRecordCursor(
+    ReadCsvRecordCursor(
             FilesFacade ff,
             RecordMetadata fileMetadata,
             RecordMetadata projectedMetadata,

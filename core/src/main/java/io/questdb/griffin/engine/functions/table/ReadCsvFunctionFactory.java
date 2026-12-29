@@ -55,6 +55,7 @@ import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 
 /**
@@ -241,7 +242,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
 
             final byte candidateDelim = explicitDelim >= 0 ? (byte) explicitDelim : (byte) ',';
             final boolean isCandidateQuotes = candidateDelim != '\t'
-                    || Unsafe.getByte(bufAddr + bomLen) == (byte) '"';
+                    || hasLeadingTsvQuotedField(bufAddr, bomLen, sampleLen);
             final boolean hasCompleteSampleRow = isFullFile
                     || CsvNativeDecoder.findFirstUnquotedNewline(
                             bufAddr + bomLen,
@@ -265,7 +266,8 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                         sampleLen,
                         explicitDelim,
                         explicitHeader,
-                        isFullFile
+                        isFullFile,
+                        maxFileNameLength
                 );
                 if (explicitMeta != null) {
                     if (explicitMeta.getColumnCount() != sniffed.metadata().getColumnCount()) {
@@ -277,7 +279,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                     }
                     finalMeta = explicitMeta;
                 } else {
-                    finalMeta = sanitizeSniffedMetadata(sniffed.metadata(), maxFileNameLength);
+                    finalMeta = sniffed.metadata();
                 }
                 finalDelim = sniffed.delimiter();
                 hasResolvedHeader = sniffed.hasHeader();
@@ -401,6 +403,8 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             }
         } catch (SqlException e) {
             throw e;
+        } catch (InvalidPathException e) {
+            throw SqlException.$(position, "invalid csv file path");
         } catch (IOException | SecurityException e) {
             throw SqlException.$(position, "relative path is not allowed");
         }
@@ -516,69 +520,65 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
         return metadata;
     }
 
-    private static GenericRecordMetadata sanitizeSniffedMetadata(
-            GenericRecordMetadata sniffed,
-            int maxFileNameLength
-    ) {
-        final int count = sniffed.getColumnCount();
-        boolean isAllValid = true;
-        for (int i = 0; i < count; i++) {
-            if (!TableUtils.isValidColumnName(sniffed.getColumnName(i), maxFileNameLength)) {
-                isAllValid = false;
-                break;
-            }
-        }
-        if (isAllValid) {
-            return sniffed;
-        }
-        final GenericRecordMetadata clean = new GenericRecordMetadata();
-        final LowerCaseCharSequenceHashSet used = new LowerCaseCharSequenceHashSet();
-        final StringSink sink = new StringSink();
-        for (int i = 0; i < count; i++) {
-            final String raw = sniffed.getColumnName(i);
-            final String base;
-            if (TableUtils.isValidColumnName(raw, maxFileNameLength)) {
-                base = raw;
-            } else {
-                sink.clear();
-                final int cap = Math.min(raw.length(), Math.max(1, maxFileNameLength - 16));
-                for (int j = 0; j < cap; j++) {
-                    final char c = raw.charAt(j);
-                    if (isAllowedSanitizedNameChar(c)) {
-                        sink.put(c);
-                    } else {
-                        sink.put('_');
+    /**
+     * Scans fields of the first line (up to the first '\n' or end of sample) for a TSV field
+     * starting with '"' (at {@code start} or immediately after '\t') that is either still open
+     * at the end of the sample (e.g. a multi-line or >256 KiB quoted field) or closed cleanly
+     * immediately before '\t', '\r\n', or '\n'. Distinguishes quoted huge TSV rows like
+     * {@code 1\t"line1\n<300 KiB>"} and {@code 1\t"a\tb<300 KiB>"} from unquoted TSV fields with
+     * literal quotes like {@code 1\t5"_pipe} and {@code 1\t"Breaking News" at 10}.
+     */
+    private static boolean hasLeadingTsvQuotedField(long bufAddr, long start, long end) {
+        long pos = start;
+        boolean hasValidQuoted = false;
+        while (pos < end) {
+            final byte first = Unsafe.getByte(bufAddr + pos);
+            if (first == (byte) '"') {
+                pos++;
+                boolean isClosed = false;
+                while (pos < end) {
+                    final byte b = Unsafe.getByte(bufAddr + pos++);
+                    if (b == (byte) '"') {
+                        if (pos < end && Unsafe.getByte(bufAddr + pos) == (byte) '"') {
+                            pos++;
+                        } else {
+                            isClosed = true;
+                            break;
+                        }
                     }
                 }
-                final String candidate = sink.toString().trim();
-                base = !candidate.isEmpty() && TableUtils.isValidColumnName(candidate, maxFileNameLength)
-                        ? candidate
-                        : "f" + i;
+                if (!isClosed || pos == end) {
+                    return true;
+                }
+                final byte after = Unsafe.getByte(bufAddr + pos);
+                if (after == (byte) '\t') {
+                    hasValidQuoted = true;
+                    pos++;
+                    continue;
+                }
+                if (after == (byte) '\n'
+                        || (after == (byte) '\r' && pos + 1 < end && Unsafe.getByte(bufAddr + pos + 1) == (byte) '\n')) {
+                    return true;
+                }
+                // Closing '"' followed by non-delimiter/non-EOL text (e.g. `"Breaking News" at 10`).
+                return false;
             }
-            String name = base;
-            int suffix = 1;
-            while (!used.add(name)) {
-                name = base + '_' + suffix++;
+            while (pos < end) {
+                final byte b = Unsafe.getByte(bufAddr + pos);
+                if (b == (byte) '\t') {
+                    pos++;
+                    break;
+                }
+                if (b == (byte) '\n') {
+                    return hasValidQuoted;
+                }
+                if (b == (byte) '"') {
+                    return false;
+                }
+                pos++;
             }
-            clean.add(new TableColumnMetadata(
-                    name,
-                    sniffed.getColumnType(i),
-                    IndexType.NONE,
-                    0,
-                    false,
-                    null,
-                    i,
-                    false
-            ));
         }
-        return clean;
-    }
-
-    private static boolean isAllowedSanitizedNameChar(char c) {
-        return switch (c) {
-            case '?', '.', ',', '\'', '"', '\\', '/', ':', ')', '(', '+', '-', '*', '%', '~' -> false;
-            default -> c >= 0x20 && c != 0x7F;
-        };
+        return hasValidQuoted;
     }
 
     private static int resolveCsvColumnType(String typeToken, int pos) throws SqlException {
