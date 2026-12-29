@@ -720,7 +720,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             final int completeResult = delivery.complete(completed, completeWakeups);
             final int consumed = delivery.consumed();
             if (completeResult != SegmentDelivery.COMPLETE_NONE) {
-                segment.maybeRampUpSmallLimitDrivers(consumed, completeWakeups);
+                if (!segment.isAlone()) {
+                    segment.maybeRampUpSmallLimitDrivers(consumed);
+                }
                 segment.signal();
             }
             if (scheduler.complete(consumed, completeWakeups)) {

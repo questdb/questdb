@@ -61,15 +61,68 @@ import java.util.concurrent.atomic.AtomicReference;
  * Deterministic tests covering small-LIMIT early-stop optimizations:
  * <ol>
  *     <li>Skipping {@code WindowCopier} sparse-column densification when {@code enoughRows <= BATCH_ROW_COUNT}.</li>
- *     <li>Capping morsel row limit and {@code OrderedGather} claim lookahead window under small LIMIT.</li>
+ *     <li>Capping morsel row limit, {@code OrderedGather} claim lookahead window, and progressive concurrency
+ *     slow-start under small LIMIT, plus safe {@code Mode.LEADING} completion without infinite ramp loops.</li>
  *     <li>Clean early exit from {@code NativeRun.execute()} when {@code segment.isStopped()} becomes true,
- *     including cursor reuse, rewind, and bind-variable changes across executions.</li>
+ *     including cursor reuse, rewind, and small/large bind-variable transitions on the same compiled factory.</li>
  *     <li>Skipping dictionary descriptions for unused passthrough SYMBOL columns and non-dictionary SYMBOL reads.</li>
- *     <li>Edge cases: LIMIT 0/1/10/offset/boundaries/negative/backward, empty/0-match tables, tight memory limit,
- *     and deferred row errors in discarded non-head morsels.</li>
+ *     <li>Edge cases: LIMIT 0/1/10/offset/boundaries/negative/backward, mixed native+Parquet partitions,
+ *     empty/0-match tables, tight memory limit, and deferred row errors in discarded non-head morsels.</li>
  * </ol>
  */
 public class BatchLimitEarlyStopTest extends AbstractCairoTest {
+
+    @Test(timeout = 120_000)
+    public void testModeLeadingDefaultSmallLimitDoesNotHang() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+        final TestWorkerPool pool = new TestWorkerPool("q24-leading", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
+            ctx.setQueryEngine(QueryEngine.LEGACY);
+            db.execute("""
+                    CREATE TABLE lead_wide AS (
+                        SELECT
+                            x id,
+                            CASE WHEN x % 120 = 0 THEN ('https://www.google.com/search?q=' || x)::VARCHAR
+                                 ELSE ('https://example.org/item/' || x)::VARCHAR END url,
+                            ('sym_' || (x % 19))::SYMBOL sym0,
+                            ('vc_' || (x % 2048))::VARCHAR vc0,
+                            (x * 3)::LONG l0,
+                            (x / 7.0)::DOUBLE d0,
+                            timestamp_sequence('2024-01-01', 100_000L) ts
+                        FROM long_sequence(200_000)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR""", ctx);
+
+            // Default smallDataShared=false enters Mode.LEADING on DriverSegment (launchedDriverCount==0, taskCount==0);
+            // completing empty leading morsels must never spin in maybeRampUpSmallLimitDrivers() and must transition
+            // cleanly to progressive Mode.PARALLEL when lead ends.
+            final String[] queries = {
+                    "SELECT * FROM lead_wide WHERE id > 170_000 AND url LIKE '%google%' ORDER BY ts LIMIT 10",
+                    "SELECT * FROM lead_wide WHERE id > 170_000 ORDER BY ts LIMIT 10",
+                    "SELECT * FROM lead_wide WHERE id = -1 ORDER BY ts LIMIT 10",
+                    "SELECT * FROM lead_wide WHERE url LIKE '%google%' ORDER BY ts LIMIT 10"
+            };
+            for (String sql : queries) {
+                final String expected = rows(compiler, ctx, QueryEngine.LEGACY, sql);
+                ctx.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                    final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
+                    final StringSink actual = new StringSink();
+                    long densifiedBytes = 0L;
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                        final BatchExecution exec = bf.getOpenedExecutionForTesting();
+                        final DriverSegment seg = exec.getSegmentForTesting(0);
+                        Assert.assertNotNull(seg);
+                        for (int i = 0, n = seg.getActiveDriverCount(); i < n; i++) {
+                            densifiedBytes += seg.getDriverForTesting(i).getWindowDensifiedBytesForTesting();
+                        }
+                    }
+                    TestUtils.assertEquals("Mode.LEADING default: " + sql, expected, actual);
+                    Assert.assertEquals("small LIMIT must skip sparse densification: " + sql, 0L, densifiedBytes);
+                }
+            }
+        }, configuration, LOG));
+    }
 
     @Test(timeout = 120_000)
     public void testNativeRunEarlyStopExitsCleanlyAndReusesWithoutLeaks() throws Exception {
@@ -77,55 +130,56 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
         final TestWorkerPool pool = new TestWorkerPool("q24-early-stop", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
             ctx.setQueryEngine(QueryEngine.LEGACY);
+            // 400_000 rows with 1% matches (4_000 matching rows) so bind-variable tests cross BATCH_ROW_COUNT (2048).
             db.execute("""
                     CREATE TABLE stop_t AS (
                         SELECT
                             x id,
                             CASE
-                                WHEN x <= 20_000 AND x % 1_000 = 0 THEN ('https://www.google.com/search?q=' || x)::VARCHAR
+                                WHEN x % 100 = 0 THEN ('https://www.google.com/search?q=' || x)::VARCHAR
                                 ELSE ('https://example.org/page/' || x)::VARCHAR
                             END url,
                             ('sym_' || (x % 17))::SYMBOL s0,
                             ('cat_' || (x % 29))::SYMBOL s1,
                             (x * 1.5)::DOUBLE metric,
                             timestamp_sequence('2024-01-01', 100_000L) ts
-                        FROM long_sequence(250_000)
+                        FROM long_sequence(400_000)
                     ) TIMESTAMP(ts) PARTITION BY DAY""", ctx);
 
-            // Force parallel launch with regex so workers enter NativeRun concurrently across ahead morsels.
-            final String regexLimitSql = "SELECT * FROM stop_t WHERE url ~ 'google' ORDER BY ts LIMIT 10";
-            final String likeLimitSql = "SELECT * FROM stop_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10";
-            final String expectedRegex = rows(compiler, ctx, QueryEngine.LEGACY, regexLimitSql);
-            final String expectedLike = rows(compiler, ctx, QueryEngine.LEGACY, likeLimitSql);
-            Assert.assertEquals(expectedRegex, expectedLike);
-
-            // 1. Deterministic native-step hook: hold a peer worker mid-batch (step >= 2 on a non-matching
-            // ahead morsel) until LIMIT 10 stops the segment, then verify NativeRun breaks out immediately
-            // with zero further native steps on that worker and clean reuse/rewind afterwards.
-            final String pad = "x".repeat(256);
+            // 1. Deterministic mid-batch early-stop test:
+            // Under a 2 MiB query memory limit, a writing projection (`regexp_replace`) followed by a regex filter
+            // runs inside a single NativeRun with small per-round slices (`FIRST_ROWS=32`, then `batch_bytes / row_bytes`).
+            // Rows 1..10 match in round 1 (emitting all 10 rows to slot 0 on Step 1), whereas the 2 KiB non-matching rows
+            // exceed NativePipelines' ROUNDS=64 budget per call and loop back to Step 2 inside NativeRun.execute().
+            // Holding a peer worker ONLY on its 2nd step guarantees we never block morsel 0's 10 matching rows (even if
+            // the peer claims morsel 0) and proves NativeRun breaks out cleanly on segment.stop() without timing out.
+            final String pad = "x".repeat(2048);
             db.execute("CREATE TABLE stop_slow AS (SELECT x id, "
                     + "CASE WHEN x <= 10 THEN ('https://www.google.com/match/' || x)::VARCHAR "
                     + "ELSE ('https://other.invalid/" + pad + "/' || x)::VARCHAR END url, "
                     + "('sym_' || (x % 17))::SYMBOL s0, "
                     + "timestamp_sequence('2024-01-01', 100_000L) ts "
-                    + "FROM long_sequence(250_000)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
-            final String slowRegexSql = "SELECT * FROM stop_slow WHERE url ~ 'google.*match' ORDER BY ts LIMIT 10";
+                    + "FROM long_sequence(100_000)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            final String slowRegexSql = "SELECT id, rewritten, s0, ts "
+                    + "FROM (SELECT id, regexp_replace(url, 'x', 'y') rewritten, s0, ts FROM stop_slow) "
+                    + "WHERE rewritten ~ 'google.*match' ORDER BY ts LIMIT 10";
             final String expectedSlow = rows(compiler, ctx, QueryEngine.LEGACY, slowRegexSql);
 
             final AtomicInteger nativeSteps = new AtomicInteger();
             final AtomicBoolean isPeerHeld = new AtomicBoolean();
+            final AtomicBoolean isPeerReleasedInTime = new AtomicBoolean();
             final AtomicReference<Thread> heldPeerThread = new AtomicReference<>();
             final AtomicInteger stepsOnHeldPeerAfterRelease = new AtomicInteger();
             final CountDownLatch peerMidBatch = new CountDownLatch(1);
             final CountDownLatch segmentStopped = new CountDownLatch(1);
             final Thread owner = Thread.currentThread();
+            final ThreadLocal<int[]> peerStepCounts = ThreadLocal.withInitial(() -> new int[1]);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L << 20);
             db.getBatchTestHooks().setSmallDataShared(true);
             db.getBatchTestHooks().setNativeStepObserver(() -> {
                 nativeSteps.incrementAndGet();
                 final Thread current = Thread.currentThread();
                 if (current == owner) {
-                    // Driver 0 runs on the owner thread while peers 1..N run on worker threads;
-                    // wait briefly for a peer worker to enter NativeRun mid-batch before delivering morsel 0.
                     try {
                         peerMidBatch.await(5, TimeUnit.SECONDS);
                     } catch (InterruptedException e) {
@@ -137,11 +191,13 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
                     stepsOnHeldPeerAfterRelease.incrementAndGet();
                     return;
                 }
-                if (isPeerHeld.compareAndSet(false, true)) {
+                // Only hold on step >= 2 of a peer worker: morsel 0 finishes all 10 matches in step 1 (first 32 rows),
+                // so step >= 2 is guaranteed to belong to a non-head ahead morsel.
+                if (++peerStepCounts.get()[0] == 2 && isPeerHeld.compareAndSet(false, true)) {
                     heldPeerThread.set(current);
                     peerMidBatch.countDown();
                     try {
-                        segmentStopped.await(5, TimeUnit.SECONDS);
+                        isPeerReleasedInTime.set(segmentStopped.await(5, TimeUnit.SECONDS));
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -156,9 +212,10 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
                         TestUtils.assertEquals("mid-batch stop pass1", expectedSlow, pass1);
                         // BatchLimit(10) has already called DriverSegment.stop() before cursor.close().
                         // Release the held peer worker now so it hits NativeRun's isStopped check and exits cleanly.
-                        Assert.assertTrue("expected peer worker mid-batch inside NativeRun", peerMidBatch.await(5, TimeUnit.SECONDS));
+                        Assert.assertTrue("expected peer worker mid-batch (step 2) inside NativeRun", peerMidBatch.await(5, TimeUnit.SECONDS));
                         segmentStopped.countDown();
                     }
+                    Assert.assertTrue("held peer must be released by segment.stop(), not timeout", isPeerReleasedInTime.get());
                     Assert.assertEquals(
                             "held peer worker must break out of NativeRun immediately after segment.stop()",
                             0,
@@ -185,27 +242,14 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
                 segmentStopped.countDown();
                 db.getBatchTestHooks().setNativeStepObserver(null);
                 db.getBatchTestHooks().setSmallDataShared(false);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
 
-            // Also verify repeated execution + rewind on stop_t with both regex and LIKE.
-            ctx.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory factory = compiler.compile(regexLimitSql, ctx).getRecordCursorFactory()) {
-                for (int iter = 0; iter < 2; iter++) {
-                    try (RecordCursor cursor = factory.getCursor(ctx)) {
-                        final StringSink pass1 = new StringSink();
-                        CursorPrinter.println(cursor, factory.getMetadata(), pass1);
-                        TestUtils.assertEquals("regex iter=" + iter + " pass1", expectedRegex, pass1);
-                        cursor.toTop();
-                        final StringSink pass2 = new StringSink();
-                        CursorPrinter.println(cursor, factory.getMetadata(), pass2);
-                        TestUtils.assertEquals("regex iter=" + iter + " pass2", expectedRegex, pass2);
-                    }
-                }
-            }
-
-            // 2. Bind variable changing LIMIT from small (10) -> large (25) -> small (5) on the same compiled factory.
-            final String bindSql = "SELECT id, url, s0, s1, metric, ts FROM stop_t WHERE url LIKE '%google%' ORDER BY ts LIMIT $1";
-            final int[] limits = {10, 20, 5, 1, 15};
+            // 2. Bind variable transitioning small <-> large LIMIT (> BATCH_ROW_COUNT = 2048) on the SAME compiled factory
+            // in default production mode (smallDataShared = false, regex predicate enters Mode.PARALLEL immediately).
+            // Verifies claimWindow (2 <-> full), morselRowLimit, and sparse densification all reset cleanly across executions.
+            final String bindSql = "SELECT id, url, s0, s1, metric, ts FROM stop_t WHERE url ~ 'google' ORDER BY ts LIMIT $1";
+            final int[] limits = {10, 2_500, 5, 3_000, 1};
             final String[] expectedByLimit = new String[limits.length];
             for (int i = 0; i < limits.length; i++) {
                 ctx.getBindVariableService().clear();
@@ -216,10 +260,54 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
             ctx.getBindVariableService().clear();
             ctx.getBindVariableService().setInt(0, limits[0]);
             try (RecordCursorFactory factory = compiler.compile(bindSql, ctx).getRecordCursorFactory()) {
+                final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
                 for (int i = 0; i < limits.length; i++) {
-                    ctx.getBindVariableService().setInt(0, limits[i]);
-                    final String actual = rows(factory, ctx);
-                    TestUtils.assertEquals("bind limit=" + limits[i], expectedByLimit[i], actual);
+                    final int limit = limits[i];
+                    final boolean isSmallLimit = limit <= BatchRuntime.BATCH_ROW_COUNT;
+                    ctx.getBindVariableService().setInt(0, limit);
+                    final StringSink actual = new StringSink();
+                    long densifiedBytes = 0L;
+                    int activeDrivers;
+                    int claimWindow;
+                    int morselRowLimit;
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                        final BatchExecution exec = bf.getOpenedExecutionForTesting();
+                        final DriverSegment seg = exec.getSegmentForTesting(0);
+                        Assert.assertNotNull(seg);
+                        activeDrivers = seg.getActiveDriverCount();
+                        claimWindow = BatchTestHooks.getSegmentClaimWindow(seg);
+                        morselRowLimit = BatchTestHooks.getSegmentMorselRowLimit(seg);
+                        for (int d = 0; d < activeDrivers; d++) {
+                            densifiedBytes += seg.getDriverForTesting(d).getWindowDensifiedBytesForTesting();
+                        }
+                    }
+                    TestUtils.assertEquals("bind limit=" + limit, expectedByLimit[i], actual);
+                    if (isSmallLimit) {
+                        Assert.assertEquals("small bind limit must skip densification [limit=" + limit + ']', 0L, densifiedBytes);
+                        Assert.assertTrue(
+                                "small bind limit must cap morselRowLimit [limit=" + limit + ", actual=" + morselRowLimit + ']',
+                                morselRowLimit <= SegmentInput.MIN_MORSEL_ROWS
+                        );
+                        Assert.assertEquals(
+                                "small bind limit must bound claimWindow [limit=" + limit + ']',
+                                2,
+                                claimWindow
+                        );
+                    } else {
+                        Assert.assertTrue(
+                                "large bind limit must restore full claimWindow [limit=" + limit + ", window=" + claimWindow + ", drivers=" + activeDrivers + ']',
+                                claimWindow >= 2 * activeDrivers
+                        );
+                        Assert.assertTrue(
+                                "large bind limit must restore unsliced morselRowLimit [limit=" + limit + ", actual=" + morselRowLimit + ']',
+                                morselRowLimit > SegmentInput.MIN_MORSEL_ROWS
+                        );
+                        Assert.assertTrue(
+                                "large bind limit must restore sparse densification [limit=" + limit + ']',
+                                densifiedBytes > 0L
+                        );
+                    }
                 }
             }
         }, configuration, LOG));
@@ -230,6 +318,7 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
         final TestWorkerPool pool = new TestWorkerPool("q24-edges", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
             ctx.setQueryEngine(QueryEngine.LEGACY);
+            // 120_000 rows * 100_000 us = 12_000 s = 3h20m -> 4 hourly partitions (00:00, 01:00, 02:00, 03:00).
             db.execute("""
                     CREATE TABLE edge_t AS (
                         SELECT
@@ -245,12 +334,13 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
                             (x * 2)::LONG v,
                             timestamp_sequence('2024-01-01', 100_000L) ts
                         FROM long_sequence(120_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""", ctx);
+                    ) TIMESTAMP(ts) PARTITION BY HOUR""", ctx);
 
-            db.execute("CREATE TABLE empty_t (id LONG, url VARCHAR, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            db.execute("CREATE TABLE empty_t (id LONG, url VARCHAR, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", ctx);
 
-            // Convert one partition to Parquet so mixed native + Parquet execution is covered.
-            db.execute("ALTER TABLE edge_t CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T12:00:00'", ctx);
+            // Convert the first 2 hourly partitions to Parquet, leaving 2 native partitions so mixed execution is verified.
+            db.execute("ALTER TABLE edge_t CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T02:00:00'", ctx);
+            assertHasMixedNativeAndParquetPartitions(compiler, ctx, "edge_t");
 
             for (String readMode : new String[]{"mmap", "io"}) {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
@@ -268,7 +358,7 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
                         "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%nonexistent_needle%' ORDER BY ts LIMIT 10",
                         "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' AND id <= 300 ORDER BY ts LIMIT 10",
                         "SELECT id, url, sym, ts FROM empty_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10",
-                        // Deferred row error in a discarded non-head morsel (x = 80_000 is well past the first 10 matches).
+                        // Deferred row error in a discarded non-head morsel (x = 80_000 is in native partition 2).
                         "SELECT id, 10::DECIMAL(4, 0) / denom_late q, url, sym, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 10",
                         "SELECT id, 10::DECIMAL(4, 0) / denom_late q, url, sym, ts FROM edge_t WHERE url ~ 'google' ORDER BY ts LIMIT 10"
                 };
@@ -285,12 +375,24 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
                 }
                 assertMatchesLegacy(compiler, ctx, "SELECT id, url FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 5", readMode);
 
-                // Tight memory limit under small and large LIMIT.
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1L << 20);
+                // Tight memory limit (6 MiB, below OrderedGather's 16 MiB default slot limit while fitting
+                // Parquet row-group decode across the 5 projected columns) for BATCH under small, large, and
+                // negative LIMIT across mixed Parquet + native partitions.
+                final String[] tightQueries = {
+                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url ~ 'google' ORDER BY ts LIMIT 10",
+                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 2049",
+                        "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT -10"
+                };
+                final String[] expectedTight = new String[tightQueries.length];
+                for (int i = 0; i < tightQueries.length; i++) {
+                    expectedTight[i] = rows(compiler, ctx, QueryEngine.LEGACY, tightQueries[i]);
+                }
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 6L << 20);
                 try {
-                    assertMatchesLegacy(compiler, ctx, "SELECT id, url, sym, v, ts FROM edge_t WHERE url ~ 'google' ORDER BY ts LIMIT 10", readMode);
-                    assertMatchesLegacy(compiler, ctx, "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT 2049", readMode);
-                    assertMatchesLegacy(compiler, ctx, "SELECT id, url, sym, v, ts FROM edge_t WHERE url LIKE '%google%' ORDER BY ts LIMIT -10", readMode);
+                    for (int i = 0; i < tightQueries.length; i++) {
+                        final String actual = rows(compiler, ctx, QueryEngine.BATCH, tightQueries[i]);
+                        TestUtils.assertEquals("tight 6MiB [" + readMode + "] " + tightQueries[i], expectedTight[i], actual);
+                    }
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 }
@@ -311,6 +413,7 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
         final TestWorkerPool pool = new TestWorkerPool("q24-symbols", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
             ctx.setQueryEngine(QueryEngine.LEGACY);
+            // 80_000 rows * 200_000 us = 16_000 s = 4h26m -> 5 hourly partitions.
             db.execute("""
                     CREATE TABLE sym_wide AS (
                         SELECT
@@ -326,26 +429,45 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
                             ('s7_' || (x % 41))::SYMBOL s7,
                             ('s8_' || (x % 43))::SYMBOL s8,
                             ('s9_' || (x % 47))::SYMBOL s9,
-                            timestamp_sequence('2024-01-01', 100_000L) ts
+                            timestamp_sequence('2024-01-01', 200_000L) ts
                         FROM long_sequence(80_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""", ctx);
+                    ) TIMESTAMP(ts) PARTITION BY HOUR""", ctx);
 
-            db.execute("ALTER TABLE sym_wide CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T10:00:00'", ctx);
+            // Convert 2 hourly partitions to Parquet and leave 3 native partitions.
+            db.execute("ALTER TABLE sym_wide CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T02:00:00'", ctx);
+            assertHasMixedNativeAndParquetPartitions(compiler, ctx, "sym_wide");
 
             final String[] queries = {
-                    // All 10 SYMBOL columns are passthrough (none read by filter).
+                    // All 10 SYMBOL columns are passthrough (none read by filter) across Parquet (ASC) and native (DESC) partitions.
                     "SELECT * FROM sym_wide WHERE url LIKE '%google%' ORDER BY ts LIMIT 10",
+                    "SELECT * FROM sym_wide WHERE url LIKE '%google%' ORDER BY ts DESC LIMIT 10",
                     "SELECT * FROM sym_wide WHERE url ~ 'google' ORDER BY ts LIMIT 10",
                     // One SYMBOL column read by filter, 9 SYMBOL columns passthrough.
                     "SELECT * FROM sym_wide WHERE s0 = 's0_3' AND url LIKE '%google%' ORDER BY ts LIMIT 10",
-                    "SELECT * FROM sym_wide WHERE s2 IS NOT NULL AND url LIKE '%google%' ORDER BY ts LIMIT 15",
-                    // Fused GroupPush reading SYMBOL key without dictionary text access (isDictionaryNeeded = false).
+                    "SELECT * FROM sym_wide WHERE s2 IS NOT NULL AND url LIKE '%google%' ORDER BY ts DESC LIMIT 15",
+                    // Fused GroupPush reading SYMBOL key without dictionary text access (isDictionaryNeeded = false) over mixed partitions.
                     "SELECT s0, count() c FROM sym_wide WHERE url LIKE '%google%' GROUP BY s0 ORDER BY s0",
-                    // Fused GroupPush reading SYMBOL with dictionary text access (min/max on SYMBOL).
+                    // Fused GroupPush reading SYMBOL with dictionary text access (min/max on SYMBOL) over mixed partitions.
                     "SELECT s0, min(s1) m1, max(s2) m2 FROM sym_wide WHERE url LIKE '%google%' GROUP BY s0 ORDER BY s0"
             };
+            // Compile each query once and reuse the factory across multiple getCursor() + toTop() executions.
             for (String sql : queries) {
-                assertMatchesLegacy(compiler, ctx, sql, "mmap-symbols");
+                final String expected = rows(compiler, ctx, QueryEngine.LEGACY, sql);
+                ctx.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                    for (int iter = 0; iter < 2; iter++) {
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            final StringSink pass1 = new StringSink();
+                            CursorPrinter.println(cursor, factory.getMetadata(), pass1);
+                            TestUtils.assertEquals("reuse iter=" + iter + " pass1: " + sql, expected, pass1);
+
+                            cursor.toTop();
+                            final StringSink pass2 = new StringSink();
+                            CursorPrinter.println(cursor, factory.getMetadata(), pass2);
+                            TestUtils.assertEquals("reuse iter=" + iter + " pass2: " + sql, expected, pass2);
+                        }
+                    }
+                }
             }
         }, configuration, LOG));
     }
@@ -392,113 +514,152 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
             final String expectedLike = rows(compiler, ctx, QueryEngine.LEGACY, q24Like);
             Assert.assertEquals(expectedRegex, expectedLike);
 
-            // Force parallel OrderedGather with smallDataShared to verify densification skip, morsel cap, and claimWindow cap.
-            db.getBatchTestHooks().setSmallDataShared(true);
-            try {
-                for (String sql : new String[]{q24Regex, q24Like}) {
-                    ctx.setQueryEngine(QueryEngine.BATCH);
-                    try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
-                        final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
-                        final StringSink actual = new StringSink();
-                        long densifiedBytes = 0L;
-                        int activeDrivers;
-                        int claimWindow;
-                        int launchedDrivers;
-                        int morselRowLimit;
-                        int claimedCount;
-                        final PlanAnalysis ev;
-                        try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(ctx)) {
-                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
-                            final BatchExecution exec = bf.getOpenedExecutionForTesting();
-                            final DriverSegment seg = exec.getSegmentForTesting(0);
-                            Assert.assertNotNull(seg);
-                            activeDrivers = seg.getActiveDriverCount();
-                            Assert.assertTrue("expected parallel drivers for " + sql, activeDrivers > 1);
-                            Assert.assertTrue("expected OrderedGather for " + sql, BatchTestHooks.isOrderedGather(seg));
-                            claimWindow = BatchTestHooks.getSegmentClaimWindow(seg);
-                            launchedDrivers = BatchTestHooks.getSegmentLaunchedDriverCount(seg);
-                            morselRowLimit = BatchTestHooks.getSegmentMorselRowLimit(seg);
-                            claimedCount = BatchTestHooks.getSegmentClaimedCount(seg);
-                            for (int i = 0; i < activeDrivers; i++) {
-                                densifiedBytes += seg.getDriverForTesting(i).getWindowDensifiedBytesForTesting();
-                            }
-                            ev = metrics.metrics();
-                        }
-                        TestUtils.assertEquals(sql, expectedRegex, actual);
-                        Assert.assertEquals("small LIMIT must skip sparse densification: " + sql, 0L, densifiedBytes);
-                        Assert.assertEquals("mmap small LIMIT must not write windowCopiedBytes: " + sql, 0L, ev.getMetric(Metric.WINDOW_COPIED_BYTES));
-                        Assert.assertTrue(
-                                "morselRowLimit must be capped at MIN_MORSEL_ROWS [actual=" + morselRowLimit + ']',
-                                morselRowLimit <= SegmentInput.MIN_MORSEL_ROWS
-                        );
-                        Assert.assertEquals(
-                                "progressive slow-start must probe with 2 drivers when first morsel fills LIMIT 10",
-                                2,
-                                launchedDrivers
-                        );
-                        Assert.assertEquals(
-                                "OrderedGather claimWindow must start at 2 under progressive slow-start",
-                                2,
-                                claimWindow
-                        );
-                        Assert.assertTrue(
-                                "claimed morsels must stay tightly bounded under slow-start LIMIT 10 [claimed=" + claimedCount + ']',
-                                claimedCount <= 3
-                        );
+            // 1a. Default production mode (smallDataShared = false):
+            // Regex filter (`hasCostlyRows = true`) enters Mode.PARALLEL immediately with progressive slow-start
+            // (2 initial drivers, claimWindow = 2, morselRowLimit <= 16_384, zero sparse densification).
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compiler.compile(q24Regex, ctx).getRecordCursorFactory()) {
+                final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
+                final StringSink actual = new StringSink();
+                long densifiedBytes = 0L;
+                int activeDrivers;
+                int claimWindow;
+                int launchedDrivers;
+                int morselRowLimit;
+                int claimedCount;
+                final PlanAnalysis ev;
+                try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(ctx)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                    final BatchExecution exec = bf.getOpenedExecutionForTesting();
+                    final DriverSegment seg = exec.getSegmentForTesting(0);
+                    Assert.assertNotNull(seg);
+                    activeDrivers = seg.getActiveDriverCount();
+                    Assert.assertTrue("expected parallel drivers for " + q24Regex, activeDrivers > 1);
+                    Assert.assertTrue("expected OrderedGather for " + q24Regex, BatchTestHooks.isOrderedGather(seg));
+                    claimWindow = BatchTestHooks.getSegmentClaimWindow(seg);
+                    launchedDrivers = BatchTestHooks.getSegmentLaunchedDriverCount(seg);
+                    morselRowLimit = BatchTestHooks.getSegmentMorselRowLimit(seg);
+                    claimedCount = BatchTestHooks.getSegmentClaimedCount(seg);
+                    for (int i = 0; i < activeDrivers; i++) {
+                        densifiedBytes += seg.getDriverForTesting(i).getWindowDensifiedBytesForTesting();
+                    }
+                    ev = metrics.metrics();
+                }
+                TestUtils.assertEquals(q24Regex, expectedRegex, actual);
+                Assert.assertEquals("small LIMIT must skip sparse densification: " + q24Regex, 0L, densifiedBytes);
+                Assert.assertEquals("mmap small LIMIT must not write windowCopiedBytes: " + q24Regex, 0L, ev.getMetric(Metric.WINDOW_COPIED_BYTES));
+                Assert.assertTrue(
+                        "morselRowLimit must be capped at MIN_MORSEL_ROWS [actual=" + morselRowLimit + ']',
+                        morselRowLimit <= SegmentInput.MIN_MORSEL_ROWS
+                );
+                Assert.assertEquals(
+                        "progressive slow-start must probe with 2 drivers when first morsel fills LIMIT 10",
+                        2,
+                        launchedDrivers
+                );
+                Assert.assertEquals(
+                        "OrderedGather claimWindow must start at 2 under progressive slow-start",
+                        2,
+                        claimWindow
+                );
+                Assert.assertTrue(
+                        "claimed morsels must stay tightly bounded under slow-start LIMIT 10 [claimed=" + claimedCount + ']',
+                        claimedCount <= 3
+                );
+            }
+
+            // Verify progressive concurrency ramps up past initial 2 drivers when matches only appear deep in the table.
+            final String lateMatchSql = "SELECT * FROM hits_wide WHERE id > 170_000 AND url ~ 'google' ORDER BY ts LIMIT 10";
+            final String expectedLate = rows(compiler, ctx, QueryEngine.LEGACY, lateMatchSql);
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compiler.compile(lateMatchSql, ctx).getRecordCursorFactory()) {
+                final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
+                final StringSink actual = new StringSink();
+                long densifiedBytes = 0L;
+                int activeDrivers;
+                int launchedDrivers;
+                int claimWindow;
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                    final BatchExecution exec = bf.getOpenedExecutionForTesting();
+                    final DriverSegment seg = exec.getSegmentForTesting(0);
+                    Assert.assertNotNull(seg);
+                    activeDrivers = seg.getActiveDriverCount();
+                    launchedDrivers = BatchTestHooks.getSegmentLaunchedDriverCount(seg);
+                    claimWindow = BatchTestHooks.getSegmentClaimWindow(seg);
+                    for (int i = 0; i < activeDrivers; i++) {
+                        densifiedBytes += seg.getDriverForTesting(i).getWindowDensifiedBytesForTesting();
                     }
                 }
+                TestUtils.assertEquals(lateMatchSql, expectedLate, actual);
+                Assert.assertEquals("late-match small LIMIT must still skip sparse densification", 0L, densifiedBytes);
+                Assert.assertTrue(
+                        "progressive slow-start must ramp up past initial 2 drivers on deep scans [launched=" + launchedDrivers + ", active=" + activeDrivers + ']',
+                        launchedDrivers > 2 && launchedDrivers <= activeDrivers
+                );
+                Assert.assertEquals("ramped OrderedGather claimWindow must match launchedDrivers", launchedDrivers, claimWindow);
+            }
 
-                // Verify progressive concurrency ramps up to full activeDriverCount when matches only appear deep in the table.
-                final String lateMatchSql = "SELECT * FROM hits_wide WHERE id > 170_000 AND url ~ 'google' ORDER BY ts LIMIT 10";
-                final String expectedLate = rows(compiler, ctx, QueryEngine.LEGACY, lateMatchSql);
+            // A 0-match deep scan over all partitions ramps all the way up to activeDriverCount.
+            final String zeroMatchSql = "SELECT * FROM hits_wide WHERE url ~ 'nonexistent_deep_needle' ORDER BY ts LIMIT 10";
+            ctx.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compiler.compile(zeroMatchSql, ctx).getRecordCursorFactory()) {
+                final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
+                int activeDrivers;
+                int launchedDrivers;
+                int claimWindow;
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    Assert.assertFalse(cursor.hasNext());
+                    final BatchExecution exec = bf.getOpenedExecutionForTesting();
+                    final DriverSegment seg = exec.getSegmentForTesting(0);
+                    Assert.assertNotNull(seg);
+                    activeDrivers = seg.getActiveDriverCount();
+                    launchedDrivers = BatchTestHooks.getSegmentLaunchedDriverCount(seg);
+                    claimWindow = BatchTestHooks.getSegmentClaimWindow(seg);
+                }
+                Assert.assertEquals("0-match deep scan must ramp up to all drivers", activeDrivers, launchedDrivers);
+                Assert.assertEquals("0-match deep scan claimWindow must reach activeDriverCount", activeDrivers, claimWindow);
+            }
+
+            // 1b. With smallDataShared = true, all drivers launch immediately per BatchTestHooks contract while still
+            // skipping sparse densification, capping morselRowLimit, and bounding claimWindow at activeDriverCount.
+            db.getBatchTestHooks().setSmallDataShared(true);
+            try {
                 ctx.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory factory = compiler.compile(lateMatchSql, ctx).getRecordCursorFactory()) {
+                try (RecordCursorFactory factory = compiler.compile(q24Like, ctx).getRecordCursorFactory()) {
                     final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
                     final StringSink actual = new StringSink();
                     long densifiedBytes = 0L;
                     int activeDrivers;
-                    int launchedDrivers;
                     int claimWindow;
-                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    int launchedDrivers;
+                    int morselRowLimit;
+                    final PlanAnalysis ev;
+                    try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(ctx)) {
                         CursorPrinter.println(cursor, factory.getMetadata(), actual);
                         final BatchExecution exec = bf.getOpenedExecutionForTesting();
                         final DriverSegment seg = exec.getSegmentForTesting(0);
                         Assert.assertNotNull(seg);
                         activeDrivers = seg.getActiveDriverCount();
-                        launchedDrivers = BatchTestHooks.getSegmentLaunchedDriverCount(seg);
+                        Assert.assertTrue("expected parallel drivers for " + q24Like, activeDrivers > 1);
+                        Assert.assertTrue("expected OrderedGather for " + q24Like, BatchTestHooks.isOrderedGather(seg));
                         claimWindow = BatchTestHooks.getSegmentClaimWindow(seg);
+                        launchedDrivers = BatchTestHooks.getSegmentLaunchedDriverCount(seg);
+                        morselRowLimit = BatchTestHooks.getSegmentMorselRowLimit(seg);
                         for (int i = 0; i < activeDrivers; i++) {
                             densifiedBytes += seg.getDriverForTesting(i).getWindowDensifiedBytesForTesting();
                         }
+                        ev = metrics.metrics();
                     }
-                    TestUtils.assertEquals(lateMatchSql, expectedLate, actual);
-                    Assert.assertEquals("late-match small LIMIT must still skip sparse densification", 0L, densifiedBytes);
+                    TestUtils.assertEquals(q24Like, expectedLike, actual);
+                    Assert.assertEquals("small LIMIT must skip sparse densification: " + q24Like, 0L, densifiedBytes);
+                    Assert.assertEquals("mmap small LIMIT must not write windowCopiedBytes: " + q24Like, 0L, ev.getMetric(Metric.WINDOW_COPIED_BYTES));
                     Assert.assertTrue(
-                            "progressive slow-start must ramp up past initial 2 drivers on deep scans [launched=" + launchedDrivers + ", active=" + activeDrivers + ']',
-                            launchedDrivers > 2 && launchedDrivers <= activeDrivers
+                            "morselRowLimit must be capped at MIN_MORSEL_ROWS [actual=" + morselRowLimit + ']',
+                            morselRowLimit <= SegmentInput.MIN_MORSEL_ROWS
                     );
-                    Assert.assertEquals("ramped OrderedGather claimWindow must match launchedDrivers", launchedDrivers, claimWindow);
-                }
-
-                // A 0-match deep scan over all partitions ramps all the way up to activeDriverCount.
-                final String zeroMatchSql = "SELECT * FROM hits_wide WHERE url ~ 'nonexistent_deep_needle' ORDER BY ts LIMIT 10";
-                ctx.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory factory = compiler.compile(zeroMatchSql, ctx).getRecordCursorFactory()) {
-                    final BatchRecordCursorFactory bf = (BatchRecordCursorFactory) factory.getBaseFactory();
-                    int activeDrivers;
-                    int launchedDrivers;
-                    int claimWindow;
-                    try (RecordCursor cursor = factory.getCursor(ctx)) {
-                        Assert.assertFalse(cursor.hasNext());
-                        final BatchExecution exec = bf.getOpenedExecutionForTesting();
-                        final DriverSegment seg = exec.getSegmentForTesting(0);
-                        Assert.assertNotNull(seg);
-                        activeDrivers = seg.getActiveDriverCount();
-                        launchedDrivers = BatchTestHooks.getSegmentLaunchedDriverCount(seg);
-                        claimWindow = BatchTestHooks.getSegmentClaimWindow(seg);
-                    }
-                    Assert.assertEquals("0-match deep scan must ramp up to all drivers", activeDrivers, launchedDrivers);
-                    Assert.assertEquals("0-match deep scan claimWindow must reach activeDriverCount", activeDrivers, claimWindow);
+                    Assert.assertEquals("smallDataShared must launch all drivers", activeDrivers, launchedDrivers);
+                    Assert.assertEquals("small LIMIT claimWindow under smallDataShared must be bounded at activeDriverCount", activeDrivers, claimWindow);
                 }
             } finally {
                 db.getBatchTestHooks().setSmallDataShared(false);
@@ -572,6 +733,20 @@ public class BatchLimitEarlyStopTest extends AbstractCairoTest {
                 db.getBatchTestHooks().setSmallDataShared(false);
             }
         }, configuration, LOG));
+    }
+
+    private static void assertHasMixedNativeAndParquetPartitions(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String tableName
+    ) throws SqlException {
+        final String out = rows(
+                compiler,
+                ctx,
+                QueryEngine.LEGACY,
+                "SELECT isParquet, count() c FROM table_partitions('" + tableName + "') GROUP BY isParquet ORDER BY isParquet"
+        );
+        Assert.assertTrue("expected both native and Parquet partitions for " + tableName + ":\n" + out, out.contains("false\t") && out.contains("true\t"));
     }
 
     private static void assertMatchesLegacy(SqlCompiler compiler, SqlExecutionContext ctx, String sql, String tag) throws SqlException {

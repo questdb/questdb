@@ -99,7 +99,6 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
     private SegmentRows rows;
     // the driver that alone reads the current phase, or null
     private @Nullable BatchDriver soloDriver;
-    private int window;
     // upper bound on the next ordinal already accounted for by previously woken waiters
     private int wokenNext;
 
@@ -1059,6 +1058,7 @@ abstract class MorselSchedulerReadMostly extends MorselSchedulerHeaderPadding {
     volatile int end;
     // whether a driver ended the input at once, see MorselScheduler#endInput()
     volatile boolean hasInputEnded;
+    volatile int window;
 }
 
 @SuppressWarnings("unused")

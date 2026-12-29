@@ -83,7 +83,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     private final ObjList<BatchDriver> waiters = new ObjList<>();
     private final int window;
     // the active claim lookahead limit (1 <= claimWindow <= window), narrowed under small LIMIT
-    private int claimWindow;
+    private volatile int claimWindow;
     // the capacity charged to the slots ahead of the head, their reservations included
     private long aheadBytes;
     // the pages of the file that the batches of the completed morsels ahead of the head keep, beside aheadBytes. Those of a

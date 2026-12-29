@@ -254,7 +254,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     // number of drivers launched so far in Mode.PARALLEL (equals activeDriverCount unless slow-start is active)
     private volatile int launchedDriverCount;
     // next delivery.consumed() ordinal at which progressive slow-start doubles launchedDriverCount
-    private volatile int rampAtOrdinal;
+    private volatile int rampAtOrdinal = Integer.MAX_VALUE;
     // the drivers that have a task in this execution: those that started
     private volatile int taskCount;
     private SqlExecutionContext context;
@@ -450,16 +450,18 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             // read first: the batches a delivery holds once no morsel is in flight are those before the phase
             final boolean isPreparationDue = scheduler.isPreparationDue(canPrepareAhead() && rows.canPrepareAhead(scheduler.getPhase()));
             final BatchLease lease;
-            final boolean ended;
+            boolean ended = false;
+            boolean isTakeSucceeded = false;
             try {
                 lease = delivery.take(wakeups);
                 ended = lease == null && delivery.isEnded();
+                isTakeSucceeded = true;
             } finally {
                 final int consumed = delivery.consumed();
-                scheduler.resumeClaims(consumed, wakeups);
-                if (isSmallLimitRamp && consumed >= rampAtOrdinal && !isStopped) {
-                    maybeRampUpSmallLimitDrivers(consumed, wakeups);
+                if (isTakeSucceeded && !ended && isSmallLimitRamp && consumed >= rampAtOrdinal && !isStopped) {
+                    maybeRampUpSmallLimitDrivers(consumed);
                 }
+                scheduler.resumeClaims(consumed, wakeups);
                 wakeDrivers();
             }
             if (lease != null) {
@@ -531,7 +533,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isPeerLaunchDeferred = false;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
-        rampAtOrdinal = 0;
+        rampAtOrdinal = Integer.MAX_VALUE;
         handoffState = HANDOFF_NONE;
         handoffUpstream = null;
         handoffPrep = null;
@@ -627,7 +629,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         canSkipWaitScope = isTaskStateDeferred && (isSingleFrame || (scan != null && scan.hasMappedPages() && !rows.hasSecondInput()))
                 && executionContext.getCairoEngine().getBatchTestHooks().getPendingInjection() == null
                 && !drivers.getQuick(0).getPipeline().hasWaitingOperator();
-        morselRowLimit = baseMorselRowLimit;
         openDelivery();
         open.register(this);
         if (isTaskStateDeferred) {
@@ -903,7 +904,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isPeerLaunchDeferred = false;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
-        rampAtOrdinal = 0;
+        rampAtOrdinal = Integer.MAX_VALUE;
         final boolean isSingleFrameBeforeRelease = isSingleFrame;
         isSingleFrame = false;
         enoughRows = Long.MAX_VALUE;
@@ -1134,7 +1135,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isPeerLaunchDeferred = false;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
-        rampAtOrdinal = 0;
+        rampAtOrdinal = Integer.MAX_VALUE;
         handoffState = HANDOFF_NONE;
         handoffUpstream = null;
         handoffPrep = null;
@@ -1248,6 +1249,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     void launchDeferredPeers() {
         if (PEER_LAUNCH_DEFERRED.compareAndSet(this, true, false) && !isStopped) {
+            launchedDriverCount = activeDriverCount;
             launchChainedTasks(1, activeDriverCount);
         }
     }
@@ -1258,6 +1260,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 local.endLead();
             }
             if (!isStopped) {
+                launchedDriverCount = activeDriverCount;
                 launchChainedTasks(1, activeDriverCount);
             }
         }
@@ -2094,7 +2097,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             if (hasFewRows) {
                 morselRowLimit = Math.min(baseMorselRowLimit, SMALL_LIMIT_MORSEL_ROWS);
                 if (gather != null && delivery == gather) {
-                    isSmallLimitRamp = handedInput == null && activeDriverCount > SMALL_LIMIT_INITIAL_DRIVERS;
+                    // Honor BatchTestHooks#setSmallDataShared(true), which asks tests to run every driver immediately.
+                    final boolean isSmallDataShared = context.getCairoEngine().getBatchTestHooks().isSmallDataShared();
+                    isSmallLimitRamp = !isSmallDataShared && handedInput == null && activeDriverCount > SMALL_LIMIT_INITIAL_DRIVERS;
                     final int initialWindow = isSmallLimitRamp ? SMALL_LIMIT_INITIAL_DRIVERS : activeDriverCount;
                     gather.setClaimWindow(initialWindow);
                     scheduler.refreshClaimWindow();
@@ -2221,7 +2226,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 ? Math.min(activeDriverCount, SMALL_LIMIT_INITIAL_DRIVERS)
                 : activeDriverCount;
         launchedDriverCount = isDeferringPeers ? 1 : initialDrivers;
-        rampAtOrdinal = isSmallLimitRamp && !isDeferringPeers ? delivery.consumed() + initialDrivers : Integer.MAX_VALUE;
+        final int consumed = delivery.consumed();
+        rampAtOrdinal = isSmallLimitRamp && !isDeferringPeers && consumed <= Integer.MAX_VALUE - initialDrivers
+                ? consumed + initialDrivers
+                : Integer.MAX_VALUE;
         if (isDeferringPeers) {
             if (isDeferringDriver0) {
                 drivers.getQuick(0).makeReadyWithoutLaunch();
@@ -2243,9 +2251,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     /**
      * Doubles parallel concurrency and {@link OrderedGather} lookahead for an ordered small-LIMIT execution
      * once earlier morsels have been consumed or retired empty without satisfying the consumer's limit.
-     * Safe to invoke from either the consumer thread or a worker thread finishing an empty head morsel.
+     * Safe to invoke from either the consumer thread or a worker thread finishing an empty head morsel;
+     * callers wake eligible scheduler waiters right after this call returns.
      */
-    void maybeRampUpSmallLimitDrivers(int consumed, ObjList<BatchDriver> wakeupsOut) {
+    void maybeRampUpSmallLimitDrivers(int consumed) {
         if (!isSmallLimitRamp || consumed < rampAtOrdinal || isStopped) {
             return;
         }
@@ -2253,15 +2262,20 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         final int next;
         synchronized (rampLock) {
             if (!isSmallLimitRamp || consumed < rampAtOrdinal || isStopped
-                    || gather == null || delivery != gather || scheduler.isInputEnded(-1)) {
+                    || gather == null || delivery != gather || taskCount == 0 || scheduler.isInputEnded(-1)) {
                 return;
             }
             prev = launchedDriverCount;
+            if (prev <= 0) {
+                return;
+            }
             int target = prev;
             int threshold = rampAtOrdinal;
             while (target < activeDriverCount && consumed >= threshold) {
                 target = Math.min(activeDriverCount, target << 1);
-                threshold = target < activeDriverCount ? threshold + target : Integer.MAX_VALUE;
+                threshold = target < activeDriverCount && threshold <= Integer.MAX_VALUE - target
+                        ? threshold + target
+                        : Integer.MAX_VALUE;
             }
             if (target <= prev) {
                 return;
@@ -2272,7 +2286,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             gather.setClaimWindow(next);
             scheduler.refreshClaimWindow();
         }
-        scheduler.resumeClaims(consumed, wakeupsOut);
         if (!isStopped) {
             launchChainedTasks(prev, next);
         }
@@ -2647,7 +2660,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 }
                 failure = releaseDelivery(failure);
                 morselRowLimit = baseMorselRowLimit;
-        openDelivery();
+                openDelivery();
             }
             CairoException.rethrowCleanupFailure(failure);
         }
