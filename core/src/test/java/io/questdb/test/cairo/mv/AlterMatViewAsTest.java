@@ -3259,6 +3259,63 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBaseReplacedDuringCompile() throws Exception {
+        // The base table is dropped and created again after the statement resolved it: the statement resolves it again.
+        assertMemoryLeak(() -> {
+            createBaseWithRefreshedView("IMMEDIATE");
+            createBase2WithRow();
+            // the check reads the semicolon before the retry
+            assertAlterWithBaseReplacedDuringCompile("AS (" + TEN_TIMES_MAX_SQL + ");", "base", 1);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(TEN_TIMES_MAX_SQL, viewDefinition().getMatViewSql());
+
+            // the retry parses the CTE again
+            final String cteSql = "WITH b AS (SELECT ts, sym, price FROM base) SELECT ts, sym, max(price) AS price FROM b SAMPLE BY 1h";
+            assertAlterWithBaseReplacedDuringCompile("AS (" + cteSql + ")", "base", 1);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(cteSql, viewDefinition().getMatViewSql());
+
+            assertAlterWithBaseReplacedDuringCompile("WITH BASE base2 AS (" + BASE2_SQL + ")", "base2", 1);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals("base2", viewDefinition().getBaseTableName());
+            Assert.assertEquals(BASE2_SQL, viewDefinition().getMatViewSql());
+
+            // the view refreshes from the table that replaced base2
+            execute("INSERT INTO base2 VALUES ('d', 7.0, 1.0, '2024-01-03T00:10:00.000000Z')");
+            drainWalQueue();
+            execute(RESUME_SKIP_SQL);
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            assertViewStatus("valid", "");
+            assertViewRows("""
+                    ts\tsym\tprice
+                    2024-01-03T00:00:00.000000Z\td\t7.0
+                    """);
+        });
+    }
+
+    @Test
+    public void testBaseReplacedDuringEveryCompileIsRefused() throws Exception {
+        // The retries are bounded, and the refused statement writes nothing to the view's WAL.
+        assertMemoryLeak(() -> {
+            createBaseWithRefreshedView("MANUAL");
+            final long viewSeqTxn = viewSeqTxn();
+            final long errorsBefore = engine.getMetrics().healthMetrics().queryErrorCounter();
+            final AtomicInteger compileCount = new AtomicInteger();
+            try {
+                compileAlterWithBaseReplaced("AS (" + TEN_TIMES_MAX_SQL + ")", "base", Integer.MAX_VALUE, compileCount);
+                Assert.fail();
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "too many cached query plan cannot be used because table schema has changed [table=base");
+            }
+            Assert.assertEquals(configuration.getMaxSqlRecompileAttempts() + 1, compileCount.get());
+            Assert.assertEquals(errorsBefore + 1, engine.getMetrics().healthMetrics().queryErrorCounter());
+            Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+            Assert.assertEquals(VIEW_SQL, viewDefinition().getMatViewSql());
+        });
+    }
+
+    @Test
     public void testBaseReplacedByRegularViewWithoutWithBaseIsRefusedAtViewReference() throws Exception {
         // Without WITH BASE the view keeps its base table's name. When a regular view took the name, the parse expands
         // it, so the SQL reads the view's own tables; the statement refuses the view as CREATE does, at the SQL's first
@@ -3840,6 +3897,111 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPassthroughBaseReplacedDuringCompile() throws Exception {
+        // When a drop and recreate replaces the base table of a passthrough view during compilation,
+        // compileInner() retries the statement instead of failing with a passthrough base-table mismatch.
+        assertMemoryLeak(() -> {
+            createBase("base");
+            createBase2WithRow();
+            execute("CREATE MATERIALIZED VIEW pv AS (SELECT ts, sym, price FROM base) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            final String sameBaseSql = "SELECT ts, sym, price * 2.0 AS price FROM base";
+            assertAlterWithBaseReplacedDuringCompile("pv", "AS (" + sameBaseSql + ")", "base", 1);
+            drainWalAndMatViewQueues();
+            final MatViewDefinition defAfterSameBase = engine.getDependentViewGraph().getViewDefinition(engine.verifyTableName("pv"));
+            Assert.assertEquals("base", defAfterSameBase.getBaseTableName());
+            Assert.assertEquals(sameBaseSql, defAfterSameBase.getMatViewSql());
+
+            final String base2Sql = "SELECT ts, sym, price * 3.0 AS price FROM base2";
+            assertAlterWithBaseReplacedDuringCompile("pv", "WITH BASE base2 AS (" + base2Sql + ")", "base2", 1);
+            drainWalAndMatViewQueues();
+            final MatViewDefinition defAfterBase2 = engine.getDependentViewGraph().getViewDefinition(engine.verifyTableName("pv"));
+            Assert.assertEquals("base2", defAfterBase2.getBaseTableName());
+            Assert.assertEquals(base2Sql, defAfterBase2.getMatViewSql());
+
+            execute("INSERT INTO base2 VALUES ('d', 7.0, 1.0, '2024-01-03T00:10:00.000000Z')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW pv RESUME SKIP BACKLOG");
+            execute("REFRESH MATERIALIZED VIEW pv FULL");
+            drainWalAndMatViewQueues();
+            assertViewStatus("pv", "valid", "");
+            assertQuery("pv").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    ts\tsym\tprice
+                    2024-01-03T00:10:00.000000Z\td\t21.0
+                    """);
+        });
+    }
+
+    @Test
+    public void testPassthroughBaseReplacedOverRegularViewDuringCompile() throws Exception {
+        // When a passthrough ALTER MATERIALIZED VIEW ... AS reads through a regular view that temporarily
+        // binds to another live table while the resolved base table is replaced, isBaseTableScan() detects
+        // the stale baseTableToken via checkLiveToken(engine, baseTableToken) before rejecting the query as
+        // non-passthrough, so compileInner() retries once the view points back to the recreated base table.
+        assertMemoryLeak(() -> {
+            createBase("base");
+            createBase("other");
+            execute("CREATE VIEW v AS (SELECT ts, sym, price FROM base)");
+            execute("CREATE MATERIALIZED VIEW pv AS (SELECT ts, sym, price FROM base) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            final String viewSql = "SELECT ts, sym, price FROM v";
+            final AtomicInteger compileCount = new AtomicInteger();
+            try (
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public void setMatViewCompile(boolean isMatViewCompile) {
+                            super.setMatViewCompile(isMatViewCompile);
+                            if (!isMatViewCompile && compileCount.get() == 1) {
+                                try {
+                                    execute("ALTER VIEW v AS (SELECT ts, sym, price FROM base)");
+                                } catch (Exception e) {
+                                    throw new AssertionError(e);
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void setViewSqlCompile(boolean isViewSqlCompile) {
+                            super.setViewSqlCompile(isViewSqlCompile);
+                            if (isViewSqlCompile && compileCount.getAndIncrement() == 0) {
+                                try {
+                                    execute("ALTER VIEW v AS (SELECT ts, sym, price FROM other)");
+                                    execute("DROP TABLE base");
+                                    createBase("base");
+                                } catch (Exception e) {
+                                    throw new AssertionError(e);
+                                }
+                            }
+                        }
+                    };
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                context.with(sqlExecutionContext.getSecurityContext());
+                compiler.compile("ALTER MATERIALIZED VIEW pv AS (" + viewSql + ")", context);
+            }
+
+            Assert.assertEquals(2, compileCount.get());
+            drainWalAndMatViewQueues();
+            final MatViewDefinition def = engine.getDependentViewGraph().getViewDefinition(engine.verifyTableName("pv"));
+            Assert.assertEquals("base", def.getBaseTableName());
+            Assert.assertEquals(viewSql, def.getMatViewSql());
+
+            execute("INSERT INTO base VALUES ('a', 5.0, 1.0, '2024-01-01T00:10:00.000000Z')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW pv RESUME SKIP BACKLOG");
+            execute("REFRESH MATERIALIZED VIEW pv FULL");
+            drainWalAndMatViewQueues();
+            assertViewStatus("pv", "valid", "");
+            assertQuery("pv").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    ts\tsym\tprice
+                    2024-01-01T00:10:00.000000Z\ta\t5.0
+                    """);
+        });
+    }
+
+    @Test
     public void testPassthroughTimestampCheckOrder() throws Exception {
         // The rule comes after the designated timestamp check, so a SQL without the view's designated timestamp keeps
         // that error, and before the column checks, so a shifted timestamp fails on the rule first. An aggregating view
@@ -3867,6 +4029,105 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertViewStatus("price_1h", "valid", "");
             assertQuery("price_1h").timestamp("ts").noLeakCheck().expectSize().returns(PASSTHROUGH_VIEW_ROWS + "2024-01-01T12:00:00.000000Z\tc\t3.0\n");
+        });
+    }
+
+    @Test
+    public void testPendingExpiryPolicyUpdateDuringCompile() throws Exception {
+        // When a referenced view carries a pending row-expiry update, ALTER MATERIALIZED VIEW ... AS enters
+        // REJECT mode only internally: compileInner() retries transient updates on both compile() and
+        // compileBatch(), and converts an exhausted retry budget into SqlException rather than leaking raw
+        // ExpiryPolicyVersionChangedException.
+        assertMemoryLeak(() -> {
+            createBase("base");
+            execute("CREATE MATERIALIZED VIEW parent_mv AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW child_mv AS (SELECT ts, sym, last(price) AS price FROM parent_mv SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            final TableToken parentToken = engine.verifyTableName("parent_mv");
+            final TableToken childToken = engine.verifyTableName("child_mv");
+
+            // Transient pending update via compile()
+            final String compileSql = "SELECT ts, sym, max(price) AS price FROM parent_mv SAMPLE BY 1h";
+            final AtomicInteger singleCompiles = new AtomicInteger();
+            engine.getMetadataCache().markExpiryPolicyPossible(parentToken.getTableId());
+            try (
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public void setViewSqlCompile(boolean isViewSqlCompile) {
+                            super.setViewSqlCompile(isViewSqlCompile);
+                            if (isViewSqlCompile && singleCompiles.getAndIncrement() == 1) {
+                                engine.getMetadataCache().cancelExpiryPolicyUpdate(parentToken.getTableId());
+                            }
+                        }
+                    };
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                context.with(sqlExecutionContext.getSecurityContext());
+                compiler.compile("ALTER MATERIALIZED VIEW child_mv AS (" + compileSql + ")", context);
+            } finally {
+                engine.getMetadataCache().cancelExpiryPolicyUpdate(parentToken.getTableId());
+            }
+            Assert.assertEquals(2, singleCompiles.get());
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(compileSql, engine.getDependentViewGraph().getViewDefinition(childToken).getMatViewSql());
+
+            // Transient pending update via compileBatch()
+            final String batchSql = "SELECT ts, sym, min(price) AS price FROM parent_mv SAMPLE BY 1h";
+            final AtomicInteger batchCompiles = new AtomicInteger();
+            engine.getMetadataCache().markExpiryPolicyPossible(parentToken.getTableId());
+            try (
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public void setViewSqlCompile(boolean isViewSqlCompile) {
+                            super.setViewSqlCompile(isViewSqlCompile);
+                            if (isViewSqlCompile && batchCompiles.getAndIncrement() == 1) {
+                                engine.getMetadataCache().cancelExpiryPolicyUpdate(parentToken.getTableId());
+                            }
+                        }
+                    };
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                context.with(sqlExecutionContext.getSecurityContext());
+                compiler.compileBatch("ALTER MATERIALIZED VIEW child_mv AS (" + batchSql + ");", context, null);
+            } finally {
+                engine.getMetadataCache().cancelExpiryPolicyUpdate(parentToken.getTableId());
+            }
+            Assert.assertEquals(2, batchCompiles.get());
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(batchSql, engine.getDependentViewGraph().getViewDefinition(childToken).getMatViewSql());
+
+            // Persistent pending update exhausts retries and throws SqlException
+            final long childSeqTxn = engine.getTableSequencerAPI().getTxnTracker(childToken).getSeqTxn();
+            final AtomicInteger persistentCompiles = new AtomicInteger();
+            engine.getMetadataCache().markExpiryPolicyPossible(parentToken.getTableId());
+            try (
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public void setViewSqlCompile(boolean isViewSqlCompile) {
+                            super.setViewSqlCompile(isViewSqlCompile);
+                            if (isViewSqlCompile) {
+                                persistentCompiles.incrementAndGet();
+                            }
+                        }
+                    };
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                context.with(sqlExecutionContext.getSecurityContext());
+                try {
+                    compiler.compile("ALTER MATERIALIZED VIEW child_mv AS (SELECT ts, sym, avg(price) AS price FROM parent_mv SAMPLE BY 1h)", context);
+                    Assert.fail("expected SqlException after exhausting retries");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(
+                            e.getFlyweightMessage(),
+                            "too many cached query plan cannot be used because the row-expiry policy changed during compilation"
+                    );
+                }
+            } finally {
+                engine.getMetadataCache().cancelExpiryPolicyUpdate(parentToken.getTableId());
+            }
+            Assert.assertEquals(configuration.getMaxSqlRecompileAttempts() + 1, persistentCompiles.get());
+            Assert.assertEquals(childSeqTxn, engine.getTableSequencerAPI().getTxnTracker(childToken).getSeqTxn());
+            Assert.assertEquals(batchSql, engine.getDependentViewGraph().getViewDefinition(childToken).getMatViewSql());
         });
     }
 
@@ -5846,6 +6107,17 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
         Assert.assertFalse(state.isLocked());
     }
 
+    // Runs the ALTER while the first replaceCount compiles of its SQL each start with the table dropped and created again.
+    private void assertAlterWithBaseReplacedDuringCompile(String alter, String tableName, int replaceCount) throws Exception {
+        assertAlterWithBaseReplacedDuringCompile("price_1h", alter, tableName, replaceCount);
+    }
+
+    private void assertAlterWithBaseReplacedDuringCompile(String viewName, String alter, String tableName, int replaceCount) throws Exception {
+        final AtomicInteger compileCount = new AtomicInteger();
+        compileAlterWithBaseReplaced(viewName, alter, tableName, replaceCount, compileCount);
+        Assert.assertEquals(replaceCount + 1, compileCount.get());
+    }
+
     // Fails, with the refusal at the view name, each form of view ALTER that checks the view's SQL: ADD COLUMN, DROP
     // COLUMN, ALTER ... AS and ALTER ... WITH BASE ... AS, see assertAlterRefused(), on the valid view price_1h.
     private void assertDefinitionWaitRefused(String refusal) throws Exception {
@@ -6127,6 +6399,44 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns("view_status\tinvalidation_reason\n" + status + "\t" + reason + "\n");
+    }
+
+    private void compileAlterWithBaseReplaced(
+            String alter,
+            String tableName,
+            int replaceCount,
+            AtomicInteger compileCount
+    ) throws Exception {
+        compileAlterWithBaseReplaced("price_1h", alter, tableName, replaceCount, compileCount);
+    }
+
+    private void compileAlterWithBaseReplaced(
+            String viewName,
+            String alter,
+            String tableName,
+            int replaceCount,
+            AtomicInteger compileCount
+    ) throws Exception {
+        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+            @Override
+            public void setViewSqlCompile(boolean isViewSqlCompile) {
+                super.setViewSqlCompile(isViewSqlCompile);
+                if (isViewSqlCompile && compileCount.getAndIncrement() < replaceCount) {
+                    try {
+                        execute("DROP TABLE " + tableName);
+                        createBase(tableName);
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            }
+        }) {
+            context.with(sqlExecutionContext.getSecurityContext());
+            // compile(), which HTTP and PG call, not CairoEngine.execute(), which retries the statement as well
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.compile("ALTER MATERIALIZED VIEW " + viewName + " " + alter, context);
+            }
+        }
     }
 
     private void createBase(String name) throws Exception {

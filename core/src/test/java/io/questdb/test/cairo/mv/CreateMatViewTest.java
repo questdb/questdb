@@ -38,11 +38,14 @@ import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
+import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -210,6 +213,73 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .fails(30, "'refresh' or 'as' expected");
             assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewBaseReplacedAfterBind() throws Exception {
+        // Plain SAMPLE BY and timestamp_floor() views already recover from a single base-table recreate via
+        // PlanTables.refresh(), whereas passthrough views (isPassthroughQuery), nested timestamp_floor() with
+        // an outer stride that requires fitting to the inner SAMPLE BY (SamplingGrid.readTimestampFloorAlignment),
+        // and empty-filter case renames (ColumnTrace.baseColumnIndex) rely on isBaseTableScan() to detect the
+        // stale token and retry.
+        assertMemoryLeak(() -> {
+            final String[][] cases = {
+                    {"mv_pass", "CREATE MATERIALIZED VIEW mv_pass AS (SELECT ts, k, v FROM " + TABLE1 + ") PARTITION BY DAY", "replace"},
+                    {"mv_agg", "CREATE MATERIALIZED VIEW mv_agg AS (SELECT ts, k, avg(v) AS avg_v FROM " + TABLE1 + " SAMPLE BY 1h) PARTITION BY DAY", "replace"},
+                    {"mv_floor", "CREATE MATERIALIZED VIEW mv_floor AS (SELECT timestamp_floor('1h', ts) AS ts, k, avg(v) AS avg_v FROM " + TABLE1 + " GROUP BY ts, k) PARTITION BY DAY", "replace"},
+                    {
+                            "mv_nested_floor",
+                            "CREATE MATERIALIZED VIEW mv_nested_floor AS " +
+                                    "(SELECT timestamp_floor('1500n', ts) AS ts, sum(s) AS s FROM (SELECT ts, sum(v) AS s FROM " + TABLE1 + " SAMPLE BY 1h)) PARTITION BY DAY",
+                            "replace"
+                    },
+                    {
+                            "mv_empty_case_rename",
+                            "CREATE MATERIALIZED VIEW mv_empty_case_rename AS (SELECT ts, k, avg(v) AS avg_v FROM " + TABLE1 + " WHERE 1 = 0 SAMPLE BY 1h) PARTITION BY DAY",
+                            "case_rename"
+                    },
+            };
+            for (String[] testCase : cases) {
+                final String viewName = testCase[0];
+                final String createViewSql = testCase[1];
+                final boolean isCaseRename = "case_rename".equals(testCase[2]);
+                createTable(TABLE1);
+                final AtomicInteger bindCount = new AtomicInteger();
+                try (
+                        SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                            @Override
+                            public void setMatViewCompile(boolean isMatViewCompile) {
+                                super.setMatViewCompile(isMatViewCompile);
+                                if (!isMatViewCompile && bindCount.getAndIncrement() == 0) {
+                                    try {
+                                        if (isCaseRename) {
+                                            execute("RENAME TABLE " + TABLE1 + " TO " + TABLE1 + "_tmp");
+                                            execute("RENAME TABLE " + TABLE1 + "_tmp TO " + TABLE1.toUpperCase());
+                                        } else {
+                                            execute("DROP TABLE " + TABLE1);
+                                            createTable(TABLE1);
+                                        }
+                                    } catch (Exception e) {
+                                        throw new AssertionError(e);
+                                    }
+                                }
+                            }
+                        };
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        Operation op = compiler.compile(createViewSql, context).getOperation()
+                ) {
+                    context.with(sqlExecutionContext.getSecurityContext());
+                    try (OperationFuture future = op.execute(context, null)) {
+                        future.await();
+                    }
+                }
+                Assert.assertEquals(viewName, 2, bindCount.get());
+                assertNotNull(viewName, getMatViewDefinition(viewName));
+                execute("DROP MATERIALIZED VIEW " + viewName);
+                execute("DROP TABLE " + (isCaseRename ? TABLE1.toUpperCase() : TABLE1));
+                drainWalQueue();
+            }
         });
     }
 
@@ -1292,6 +1362,115 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewJoinDroppedOrRenamedToBaseAfterBind() throws Exception {
+        // When a joined table is dropped or renamed over the base table between bind and plan validation,
+        // SamplingGrid.readTimestampFloorAlignment() calls isBaseTableScan(), which detects the stale token
+        // before validateStride() rejects the 1500n stride on the microsecond base table and before
+        // PlanTables.refresh() runs, retrying so the second bind reports the missing table.
+        assertMemoryLeak(() -> {
+            final String createViewSql = "CREATE MATERIALIZED VIEW mv_join_stale WITH BASE " + TABLE1
+                    + " AS (SELECT timestamp_floor('1500n', d.ts) AS ts, avg(t.v) AS avg_v FROM " + TABLE1
+                    + " t JOIN dim d ON (k) GROUP BY ts) PARTITION BY DAY";
+            for (int mode = 0; mode < 2; mode++) {
+                final boolean isRenameToBase = mode == 1;
+                createTable(TABLE1);
+                execute("CREATE TABLE dim (ts TIMESTAMP, k SYMBOL, name STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final AtomicInteger bindCount = new AtomicInteger();
+                try (
+                        SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                            @Override
+                            public void setMatViewCompile(boolean isMatViewCompile) {
+                                super.setMatViewCompile(isMatViewCompile);
+                                if (!isMatViewCompile && bindCount.getAndIncrement() == 0) {
+                                    try {
+                                        if (isRenameToBase) {
+                                            execute("DROP TABLE " + TABLE1);
+                                            execute("RENAME TABLE dim TO " + TABLE1);
+                                        } else {
+                                            execute("DROP TABLE dim");
+                                        }
+                                    } catch (Exception e) {
+                                        throw new AssertionError(e);
+                                    }
+                                }
+                            }
+                        };
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        Operation op = compiler.compile(createViewSql, context).getOperation()
+                ) {
+                    context.with(sqlExecutionContext.getSecurityContext());
+                    try (OperationFuture future = op.execute(context, null)) {
+                        future.await();
+                        Assert.fail("expected SqlException");
+                    } catch (SqlException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "table does not exist [table=dim]");
+                    }
+                }
+                Assert.assertEquals(2, bindCount.get());
+                assertNull(getMatViewDefinition("mv_join_stale"));
+                execute("DROP TABLE " + TABLE1);
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewJoinSharedTableId() throws Exception {
+        // Two live tables can share the same tableId (e.g. after table ID reset or legacy backup/restore).
+        // Selecting a plain column from the joined table must treat it as a distinct live table rather than
+        // misclassifying the scan as a stale reference to the base table and exhausting retries.
+        assertMemoryLeak(() -> {
+            // Case 1: WAL base table + non-WAL dimension table sharing the same tableId.
+            execute("CREATE TABLE trades (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final int tradesId = engine.verifyTableName("trades").getTableId();
+            engine.getTableIdGenerator().reset();
+            engine.getTableIdGenerator().ensureAtLeast(tradesId - 1);
+            execute("CREATE TABLE dim (k SYMBOL, name STRING)");
+            Assert.assertEquals(tradesId, engine.verifyTableName("dim").getTableId());
+
+            execute("INSERT INTO dim VALUES ('a', 'alpha'), ('b', 'beta')");
+            execute("INSERT INTO trades VALUES ('2024-01-01T00:10:00.000000Z', 'a', 10.0), ('2024-01-01T00:20:00.000000Z', 'a', 20.0), ('2024-01-01T01:05:00.000000Z', 'b', 30.0)");
+            drainWalQueue();
+
+            execute("CREATE MATERIALIZED VIEW mv_join_nonwal WITH BASE trades AS (SELECT t.ts, d.name, avg(t.v) AS avg_v FROM trades t JOIN dim d ON (k) SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertQuery0(
+                    """
+                            ts\tname\tavg_v
+                            2024-01-01T00:00:00.000000Z\talpha\t15.0
+                            2024-01-01T01:00:00.000000Z\tbeta\t30.0
+                            """,
+                    "mv_join_nonwal",
+                    "ts"
+            );
+
+            // Case 2: WAL base table + WAL dimension table sharing the same tableId.
+            execute("CREATE TABLE trades2 (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final int trades2Id = engine.verifyTableName("trades2").getTableId();
+            engine.getTableIdGenerator().reset();
+            engine.getTableIdGenerator().ensureAtLeast(trades2Id - 1);
+            execute("CREATE TABLE dim2 (ts TIMESTAMP, k SYMBOL, name STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            Assert.assertEquals(trades2Id, engine.verifyTableName("dim2").getTableId());
+
+            execute("INSERT INTO dim2 VALUES ('2024-01-01T00:00:00.000000Z', 'a', 'alpha2'), ('2024-01-01T00:00:00.000000Z', 'b', 'beta2')");
+            execute("INSERT INTO trades2 VALUES ('2024-01-01T00:10:00.000000Z', 'a', 40.0), ('2024-01-01T01:05:00.000000Z', 'b', 60.0)");
+            drainWalQueue();
+
+            execute("CREATE MATERIALIZED VIEW mv_join_wal WITH BASE trades2 AS (SELECT t.ts, d.name, avg(t.v) AS avg_v FROM trades2 t JOIN dim2 d ON (k) SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertQuery0(
+                    """
+                            ts\tname\tavg_v
+                            2024-01-01T00:00:00.000000Z\talpha2\t40.0
+                            2024-01-01T01:00:00.000000Z\tbeta2\t60.0
+                            """,
+                    "mv_join_wal",
+                    "ts"
+            );
+        });
+    }
+
+    @Test
     public void testCreateMatViewKeyedSampleBy() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
@@ -1695,6 +1874,84 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .fails(64, "base table has to be WAL enabled");
             assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughOverViewTargetChangedAfterBind() throws Exception {
+        // When a passthrough CREATE MATERIALIZED VIEW reads through a regular view whose bound target table is
+        // dropped, renamed to the base name, or mid-rename (aliased to the base name under the same directory)
+        // between bind and plan validation, isPassthroughQuery() -> isBaseTableScan() detects the stale token
+        // before rejecting the query as non-passthrough and retries.
+        assertMemoryLeak(() -> {
+            final String createViewSql = "CREATE MATERIALIZED VIEW mv_pass_view WITH BASE " + TABLE1
+                    + " AS (SELECT ts, k, v FROM v) PARTITION BY DAY";
+            for (int mode = 0; mode < 3; mode++) {
+                final int currentMode = mode;
+                createTable(TABLE1);
+                execute("CREATE TABLE dim (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken dimToken = engine.verifyTableName("dim");
+                execute("CREATE VIEW v AS (SELECT ts, k, v FROM " + TABLE1 + ")");
+
+                final AtomicInteger bindCount = new AtomicInteger();
+                final TableToken[] aliasToken = new TableToken[1];
+                try (
+                        SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                            @Override
+                            public void setMatViewCompile(boolean isMatViewCompile) {
+                                super.setMatViewCompile(isMatViewCompile);
+                                if (isMatViewCompile && currentMode == 2 && bindCount.get() == 1 && aliasToken[0] != null) {
+                                    engine.getTableNameRegistry().removeAlias(aliasToken[0]);
+                                    aliasToken[0] = null;
+                                    try {
+                                        execute("RENAME TABLE dim TO " + TABLE1);
+                                    } catch (Exception e) {
+                                        throw new AssertionError(e);
+                                    }
+                                }
+                                if (!isMatViewCompile && bindCount.getAndIncrement() == 0) {
+                                    try {
+                                        if (currentMode == 0) {
+                                            execute("DROP TABLE dim");
+                                        } else if (currentMode == 1) {
+                                            execute("DROP TABLE " + TABLE1);
+                                            execute("RENAME TABLE dim TO " + TABLE1);
+                                        } else {
+                                            execute("DROP TABLE " + TABLE1);
+                                            aliasToken[0] = engine.getTableNameRegistry().addTableAlias(TABLE1, dimToken);
+                                            Assert.assertNotNull(aliasToken[0]);
+                                        }
+                                    } catch (Exception e) {
+                                        throw new AssertionError(e);
+                                    }
+                                }
+                            }
+                        };
+                        SqlCompiler compiler = engine.getSqlCompiler()
+                ) {
+                    context.with(sqlExecutionContext.getSecurityContext());
+                    try (Operation op = compiler.compile(createViewSql, context).getOperation()) {
+                        execute("ALTER VIEW v AS (SELECT ts, k, v FROM dim)");
+                        try (OperationFuture future = op.execute(context, null)) {
+                            future.await();
+                            Assert.fail("expected SqlException for mode " + currentMode);
+                        } catch (SqlException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "table does not exist [table=dim]");
+                        }
+                    }
+                } finally {
+                    if (aliasToken[0] != null) {
+                        engine.getTableNameRegistry().removeAlias(aliasToken[0]);
+                        aliasToken[0] = null;
+                    }
+                }
+                Assert.assertEquals("mode=" + currentMode, 2, bindCount.get());
+                assertNull(getMatViewDefinition("mv_pass_view"));
+                execute("DROP VIEW IF EXISTS v");
+                execute("DROP TABLE IF EXISTS " + TABLE1);
+                execute("DROP TABLE IF EXISTS dim");
+                drainWalQueue();
+            }
         });
     }
 

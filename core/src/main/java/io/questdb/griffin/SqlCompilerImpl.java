@@ -249,6 +249,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private final ObjList<TableWriterAPI> tableWriters = new ObjList<>();
     private final CompilerTemporaries temporaries;
     private final PostOrderTreeTraversalAlgo traversalAlgo = new PostOrderTreeTraversalAlgo();
+    private final IntList truncateTablePositions = new IntList();
     private final VacuumColumnVersions vacuumColumnVersions;
     protected CharSequence sqlText;
     private boolean closed = false;
@@ -597,8 +598,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * {@inheritDoc}
      * <p>
      * The compile runs in view-SQL compile mode, which reports whether the SQL relies on generated column names, binds
-     * the SQL under the rules of CREATE MATERIALIZED VIEW, see {@link #compileMatViewQuery}, and compiles it again while
-     * a table it reads goes out of date.
+     * the SQL under the rules of CREATE MATERIALIZED VIEW, see {@link #compileMatViewQuery}. A table out of date reaches
+     * {@link #compileInner}, since the validator holds the base table that the statement resolved.
      */
     @Override
     public void compileMatViewSql(
@@ -613,32 +614,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final MatViewPlanCheck planCheck = (root, positions) -> validator.validatePlan(root, executionContext);
         executionContext.setViewSqlCompile(true);
         try {
-            for (int attempt = 0; ; attempt++) {
-                // The parser reports only on a query; anything else counts as relying on generated names.
-                executionContext.setViewSqlGeneratedColumnNames(true);
-                RecordCursorFactory factory = null;
-                try {
-                    // The view has a designated timestamp, which the query must produce as its own.
-                    compileMatViewQuery(executionContext, matViewName, sql, sqlPosition, true, planCheck);
-                    factory = compiledQuery.getRecordCursorFactory();
-                    final boolean hasGeneratedColumnNames = executionContext.hasViewSqlGeneratedColumnNames();
-                    // As in CREATE MATERIALIZED VIEW, the cursor's open checks SELECT on every table the SQL reads, and
-                    // the cursor closes with no row read.
-                    final boolean wasMetadataProbe = executionContext.isMetadataProbe();
-                    executionContext.setMetadataProbe(true);
-                    try (RecordCursor ignore = factory.getCursor(executionContext)) {
-                        validator.validateMetadata(factory.getMetadata(), hasGeneratedColumnNames);
-                    } finally {
-                        executionContext.setMetadataProbe(wasMetadataProbe);
-                    }
-                    return;
-                } catch (TableReferenceOutOfDateException e) {
-                    if (attempt >= maxRecompileAttempts) {
-                        throw tooManyRetries(sqlPosition, e);
-                    }
-                    LOG.info().$("retrying materialized view SQL [view=").$(matViewName).I$();
+            // The parser reports only on a query; anything else counts as relying on generated names.
+            executionContext.setViewSqlGeneratedColumnNames(true);
+            // The view has a designated timestamp, which the query must produce as its own.
+            compileMatViewQuery(executionContext, matViewName, sql, sqlPosition, true, planCheck);
+            try (RecordCursorFactory factory = compiledQuery.getRecordCursorFactory()) {
+                final boolean hasGeneratedColumnNames = executionContext.hasViewSqlGeneratedColumnNames();
+                // As in CREATE MATERIALIZED VIEW, the cursor's open checks SELECT on every table the SQL reads, and
+                // the cursor closes with no row read.
+                final boolean wasMetadataProbe = executionContext.isMetadataProbe();
+                executionContext.setMetadataProbe(true);
+                try (RecordCursor ignore = factory.getCursor(executionContext)) {
+                    validator.validateMetadata(factory.getMetadata(), hasGeneratedColumnNames);
                 } finally {
-                    Misc.free(factory);
+                    executionContext.setMetadataProbe(wasMetadataProbe);
                 }
             }
         } finally {
@@ -3780,7 +3769,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (viewDefinition.isPassthrough()) {
             final TableToken baseTableToken = engine.verifyTableName(viewDefinition.getBaseTableName());
             try (TableMetadata baseTableMetadata = engine.getTableMetadata(baseTableToken)) {
-                CreateMatViewOperationImpl.inheritBaseSymbolColumnIndexes(root, baseTableToken, baseTableMetadata, matViewInheritedIndexes);
+                CreateMatViewOperationImpl.inheritBaseSymbolColumnIndexes(engine, root, baseTableToken, baseTableMetadata, matViewInheritedIndexes);
             }
         }
     }
@@ -5413,6 +5402,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
+    // Compiles the statement the lexer stands at. While a table that the statement resolved goes out of date, compiles the
+    // statement again from its start, so that it resolves every table anew. An executor that writes during the compile
+    // must not throw TableReferenceOutOfDateException after a write that a second run would repeat, see compileTruncate().
     private void compileInner(
             @NotNull SqlExecutionContext executionContext,
             CharSequence sqlText,
@@ -5422,14 +5414,45 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (!circuitBreaker.isTimerSet()) {
             circuitBreaker.resetTimer();
         }
-        final CharSequence tok = SqlUtil.fetchNext(lexer);
-        if (tok == null) {
-            compiledQuery.ofEmpty();
-            return;
+        final boolean isRejectExpiryOnEntry = executionContext.getExpiryReadPolicy() == ExpiryReadPolicy.REJECT;
+        for (int attempt = 0; ; attempt++) {
+            final CharSequence tok = SqlUtil.fetchNext(lexer);
+            if (tok == null) {
+                compiledQuery.ofEmpty();
+                return;
+            }
+            final long beginNanos = configuration.getNanosecondClock().getTicks();
+            try {
+                compileInnerOneShot(executionContext, sqlText, tok, beginNanos, generateProgressLogger);
+                return;
+            } catch (TableReferenceOutOfDateException e) {
+                // WAL apply maps the statement to the table's new token before it compiles again, and a caller that
+                // entered in REJECT mode reads the policy again before compiling. Statements that enter REJECT mode
+                // only internally (such as ALTER MATERIALIZED VIEW ... AS) retry here.
+                final boolean isRetriedByCaller = executionContext.isWalApplication()
+                        || (isRejectExpiryOnEntry && e instanceof ExpiryPolicyVersionChangedException);
+                if (isRetriedByCaller || attempt >= maxRecompileAttempts) {
+                    QueryProgress.logError(e, -1, this.sqlText, executionContext, beginNanos);
+                    if (isRetriedByCaller) {
+                        throw e;
+                    }
+                    throw tooManyRetries(0, e);
+                }
+                LOG.info().$("retrying statement [reason=").$safe(e.getFlyweightMessage()).I$();
+                clear();
+                lexer.restart();
+            }
         }
+    }
 
+    private void compileInnerOneShot(
+            @NotNull SqlExecutionContext executionContext,
+            CharSequence sqlText,
+            CharSequence tok,
+            long beginNanos,
+            boolean generateProgressLogger
+    ) throws SqlException {
         final KeywordBasedExecutor executor = keywordBasedExecutors.get(tok);
-        final long beginNanos = configuration.getNanosecondClock().getTicks();
 
         if (executor != null) {
             // an executor can return compiled query with NONE type as a fallback to execution model
@@ -5454,7 +5477,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // that before parsing secrets the executor will notify the execution context. In that, even if
                 // executor fails, the secret SQL text must not be logged
                 this.sqlText = executionContext.containsSecret() ? "** redacted for privacy** " : sqlText;
-                QueryProgress.logError(th, -1, this.sqlText, executionContext, beginNanos);
+                // compileInner() retries on a table out of date, and logs the error once it gives up
+                if (!(th instanceof TableReferenceOutOfDateException)) {
+                    QueryProgress.logError(th, -1, this.sqlText, executionContext, beginNanos);
+                }
                 throw th;
             }
         } else {
@@ -6305,6 +6331,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
 
         tableWriters.clear();
+        truncateTablePositions.clear();
         try {
             do {
                 if (tok == null || Chars.equals(tok, ',')) {
@@ -6315,10 +6342,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     tok = unquote(tok);
                 }
 
+                final int tableNamePosition = lexer.lastTokenPosition();
                 // a table the principal may not see truncates exactly like a missing one, IF EXISTS included
                 final TableToken tableToken = executionContext.getVisibleTableTokenIfExists(tok);
                 if (tableToken == null && !hasIfExists) {
-                    throw SqlException.$(lexer.lastTokenPosition(), "table does not exist [table=").put(tok).put(']');
+                    throw SqlException.$(tableNamePosition, "table does not exist [table=").put(tok).put(']');
                 }
                 if (tableToken != null) {
                     checkViewModification(tableToken);
@@ -6328,6 +6356,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     if (!executionContext.isValidationOnly()) {
                         try {
                             tableWriters.add(engine.getTableWriterAPI(tableToken, "truncateTables"));
+                            truncateTablePositions.add(tableNamePosition);
                         } catch (CairoException e) {
                             if (e.isAuthorizationError()) {
                                 // A read-only refusal (e.g. a demoted replica) already carries the
@@ -6336,7 +6365,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 throw e;
                             }
                             LOG.info().$("table busy [table=").$(tok).$(", e=").$((Throwable) e).I$();
-                            throw SqlException.$(lexer.lastTokenPosition(), "table '").put(tok).put("' could not be truncated: ").put(e);
+                            throw SqlException.$(tableNamePosition, "table '").put(tok).put("' could not be truncated: ").put(e);
                         }
                     }
                 }
@@ -6420,12 +6449,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                     engine.unlockReaders(tableToken);
                                 }
                             } else {
-                                throw SqlException.$(0, "there is an active query against '").put(tableToken.getTableName()).put("'. Try again.");
+                                throw SqlException.$(truncateTablePositions.getQuick(i), "there is an active query against '").put(tableToken.getTableName()).put("'. Try again.");
                             }
                         }
                     } catch (CairoException | CairoError e) {
                         LOG.error().$("could not truncate [table=").$(writer.getTableToken()).$(", e=").$((Sinkable) e).I$();
                         throw e;
+                    } catch (TableReferenceOutOfDateException e) {
+                        if (i == 0) {
+                            throw e;
+                        }
+                        // A retry of the statement would truncate the tables before this one again, along with the rows
+                        // written to them since.
+                        throw SqlException.$(truncateTablePositions.getQuick(i), "table was renamed while TRUNCATE ran, the tables listed before it are truncated [table=")
+                                .put(writer.getTableToken().getTableName()).put(']');
                     }
                 }
             } finally {
@@ -6433,6 +6470,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
         } finally {
             Misc.freeObjListAndClear(tableWriters);
+            truncateTablePositions.clear();
         }
         compiledQuery.ofTruncate();
     }
@@ -6653,7 +6691,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             // unregister query on error
             queryRegistry.unregister(sqlId, executionContext);
 
-            QueryProgress.logError(th, sqlId, sqlText, executionContext, beginNanos);
+            // compileInner() retries on a table out of date, and logs the error once it gives up
+            if (!(th instanceof TableReferenceOutOfDateException)) {
+                QueryProgress.logError(th, sqlId, sqlText, executionContext, beginNanos);
+            }
             throw th;
         }
     }

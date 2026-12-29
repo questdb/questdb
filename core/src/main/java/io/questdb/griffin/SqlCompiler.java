@@ -99,7 +99,8 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
      * ALTER MATERIALIZED VIEW ... AS: every bare name is a column, the SQL may call no non-deterministic function and
      * read no view with a row-expiry policy, and the cursor's open checks SELECT on every table the SQL reads, with no
      * row read. The validator checks the optimised query and the columns it produces. Positions of errors point into
-     * the statement that holds the SQL.
+     * the statement that holds the SQL. When a table goes out of date, the method throws
+     * {@link io.questdb.cairo.sql.TableReferenceOutOfDateException}, and the statement resolves its tables again.
      *
      * @param executionContext the context to compile the SQL with, which the method leaves as it found it
      * @param matViewName      the name of the view, for the row-expiry policy check

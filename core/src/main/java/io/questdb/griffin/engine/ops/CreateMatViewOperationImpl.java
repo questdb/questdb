@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -234,6 +235,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
      * the first of the view's columns that pass it. The columns of an aggregating view inherit no index.
      */
     public static void inheritBaseSymbolColumnIndexes(
+            @NotNull CairoEngine engine,
             @NotNull LogicalPlan root,
             @NotNull TableToken baseTableToken,
             @NotNull TableMetadata baseTableMetadata,
@@ -242,12 +244,12 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         final ColumnTrace trace = new ColumnTrace();
         final OutputSchema columns = root.getOutput();
         final ObjList<String> passthroughColumnNames = new ObjList<>(baseTableMetadata.getColumnCount());
-        collectPassthroughColumnNames(trace, root, baseTableToken, baseTableMetadata, passthroughColumnNames);
+        collectPassthroughColumnNames(engine, trace, root, baseTableToken, baseTableMetadata, passthroughColumnNames);
         for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
             final String columnName = Chars.toString(columns.getColumnName(i));
             final CreateTableColumnModel columnModel = CreateTableColumnModel.FACTORY.newInstance();
             inheritBaseSymbolColumnIndex(
-                    trace.baseColumnIndex(root, columns.getColumnId(i), baseTableToken, baseTableMetadata, false),
+                    trace.baseColumnIndex(engine, root, columns.getColumnId(i), baseTableToken, baseTableMetadata, false),
                     0,
                     columnModel,
                     columnName,
@@ -271,13 +273,14 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
      * CREATE MATERIALIZED VIEW does.
      */
     public static boolean isBaseTimestampColumn(
+            @NotNull CairoEngine engine,
             @NotNull LogicalPlan root,
             int columnId,
             @NotNull TableToken baseTableToken,
             @NotNull TableMetadata baseTableMetadata,
             boolean isPassthrough
     ) {
-        return isBaseTimestampColumn(new ColumnTrace(), root, columnId, baseTableToken, baseTableMetadata, isPassthrough);
+        return isBaseTimestampColumn(engine, new ColumnTrace(), root, columnId, baseTableToken, baseTableMetadata, isPassthrough);
     }
 
     /**
@@ -286,12 +289,16 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
      * operands together. A view of anything else holds rows that are not base rows, so EXPIRE ROWS physical cleanup
      * must never run on it. The caller has already established there is no SAMPLE BY or timestamp_floor().
      */
-    public static boolean isPassthroughQuery(@NotNull LogicalPlan root, @NotNull TableToken baseTableToken) {
+    public static boolean isPassthroughQuery(
+            @NotNull CairoEngine engine,
+            @NotNull LogicalPlan root,
+            @NotNull TableToken baseTableToken
+    ) {
         LogicalPlan plan = root;
         while (true) {
             switch (plan) {
                 case ScanPlan scan -> {
-                    return scan.getTableToken().equals(baseTableToken);
+                    return isBaseTableScan(engine, scan, baseTableToken);
                 }
                 case ProjectPlan _, FilterPlan _, SortPlan _, LimitPlan _ -> plan = plan.inputAt(0);
                 default -> {
@@ -621,8 +628,9 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         // (e.g. SELECT * FROM base) when the query has no aggregates/joins. Such a view copies base
         // rows 1:1; samplingInterval becomes the granularity of refresh ranges (set later in
         // validateAndUpdateMetadataFromSelect), not an aggregation bucket.
+        final CairoEngine engine = sqlExecutionContext.getCairoEngine();
         if (sampleBy == null && floor == null) {
-            if (isPassthroughQuery(root, baseTableToken)) {
+            if (isPassthroughQuery(engine, root, baseTableToken)) {
                 passthrough = true;
             } else if (timestamp != null) {
                 // The designated timestamp column was already confirmed present in the select
@@ -650,14 +658,13 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         }
         final int intervalPos = grid.intervalPosition;
 
-        CairoEngine engine = sqlExecutionContext.getCairoEngine();
         try (TableMetadata baseTableMetadata = engine.getTableMetadata(baseTableToken)) {
             if (!passthrough) {
                 TimestampSamplerFactory.validateStride(baseTableMetadata.getTimestampType(), samplingInterval, samplingIntervalUnit, selectTextPosition + intervalPos);
             }
             for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
                 final int columnId = columns.getColumnId(i);
-                if (isBaseTimestampColumn(columnTrace, root, columnId, baseTableToken, baseTableMetadata, passthrough)
+                if (isBaseTimestampColumn(engine, columnTrace, root, columnId, baseTableToken, baseTableMetadata, passthrough)
                         && (passthrough || grid.isBucketedByGrid(columnId))) {
                     baseTimestampColumnNames.add(Chars.toString(columns.getColumnName(i)));
                 }
@@ -666,7 +673,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
             if (columnListMetadata == null) {
                 final ObjList<String> passthroughColumnNames = new ObjList<>(baseTableMetadata.getColumnCount());
                 if (passthrough) {
-                    collectPassthroughColumnNames(columnTrace, root, baseTableToken, baseTableMetadata, passthroughColumnNames);
+                    collectPassthroughColumnNames(engine, columnTrace, root, baseTableToken, baseTableMetadata, passthroughColumnNames);
                 }
                 for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
                     if (!readsAggregate(root, columns.getColumnId(i))) {
@@ -675,7 +682,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                         if (columnModel == null) {
                             throw SqlException.$(0, "missing column [name=").put(columnName).put(']');
                         }
-                        final int baseColumnIndex = columnTrace.baseColumnIndex(root, columns.getColumnId(i), baseTableToken, baseTableMetadata, false);
+                        final int baseColumnIndex = columnTrace.baseColumnIndex(engine, root, columns.getColumnId(i), baseTableToken, baseTableMetadata, false);
                         copyBaseTableSymbolColumnCapacity(baseColumnIndex, columnModel, baseTableMetadata);
                         if (passthrough) {
                             // A passthrough view (e.g. SELECT * FROM base, as used by EXPIRE ROWS retention
@@ -801,11 +808,19 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         }
     }
 
+    private static void checkLiveToken(CairoEngine engine, TableToken token) {
+        final TableToken current = engine.getTableTokenIfExists(token.getTableName());
+        if (!token.equals(current)) {
+            throw staleTokenException(token, current);
+        }
+    }
+
     /**
      * Puts into {@code passthroughColumnNames}, at the index of each base table column, the name of the first root
      * column of the passthrough query that passes the base column through, or null when none does.
      */
     private static void collectPassthroughColumnNames(
+            CairoEngine engine,
             ColumnTrace trace,
             LogicalPlan root,
             TableToken baseTableToken,
@@ -815,7 +830,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         final OutputSchema columns = root.getOutput();
         passthroughColumnNames.setPos(baseTableMetadata.getColumnCount());
         for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
-            final int baseColumnIndex = trace.baseColumnIndex(root, columns.getColumnId(i), baseTableToken, baseTableMetadata, false);
+            final int baseColumnIndex = trace.baseColumnIndex(engine, root, columns.getColumnId(i), baseTableToken, baseTableMetadata, false);
             if (baseColumnIndex > -1 && passthroughColumnNames.getQuick(baseColumnIndex) == null) {
                 passthroughColumnNames.setQuick(baseColumnIndex, Chars.toString(columns.getColumnName(i)));
             }
@@ -1014,7 +1029,26 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         return floored.getDataType() == floor.getDataType() ? floored : null;
     }
 
+    // Whether scan reads baseTableToken. When the two tokens differ, rejects tokens that cannot both be live at once
+    // (same case-insensitive name or same directory) before checking both against the engine's live table registry, so
+    // a concurrent rename between the two lookups cannot hide staleness. Throws TableReferenceOutOfDateException if
+    // either has been dropped, renamed, or replaced since it was resolved, so the caller compiles the statement again.
+    private static boolean isBaseTableScan(CairoEngine engine, ScanPlan scan, TableToken baseTableToken) {
+        final TableToken scanToken = scan.getTableToken();
+        if (scanToken.equals(baseTableToken)) {
+            return true;
+        }
+        if (Chars.equalsIgnoreCase(scanToken.getTableName(), baseTableToken.getTableName())
+                || scanToken.getDirName().equals(baseTableToken.getDirName())) {
+            throw staleTokenException(baseTableToken, scanToken);
+        }
+        checkLiveToken(engine, baseTableToken);
+        checkLiveToken(engine, scanToken);
+        return false;
+    }
+
     private static boolean isBaseTimestampColumn(
+            CairoEngine engine,
             ColumnTrace trace,
             LogicalPlan root,
             int columnId,
@@ -1022,7 +1056,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
             TableMetadata baseTableMetadata,
             boolean isPassthrough
     ) {
-        final int baseColumnIndex = trace.baseColumnIndex(root, columnId, baseTableToken, baseTableMetadata, !isPassthrough);
+        final int baseColumnIndex = trace.baseColumnIndex(engine, root, columnId, baseTableToken, baseTableMetadata, !isPassthrough);
         return baseColumnIndex > -1 && baseColumnIndex == baseTableMetadata.getTimestampIndex();
     }
 
@@ -1195,6 +1229,13 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                 }
             }
         }
+    }
+
+    private static TableReferenceOutOfDateException staleTokenException(TableToken token, @Nullable TableToken current) {
+        if (current != null && current.getTableId() != token.getTableId()) {
+            return TableReferenceOutOfDateException.ofReplacedTable(token, token.getTableId(), current.getTableId());
+        }
+        return TableReferenceOutOfDateException.of(token);
     }
 
     /**
@@ -1425,6 +1466,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
          * when it reads none.
          */
         int baseColumnIndex(
+                CairoEngine engine,
                 LogicalPlan root,
                 int columnId,
                 TableToken baseTableToken,
@@ -1432,7 +1474,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                 boolean isFloorFollowed
         ) {
             final ScanPlan scan = of(root, columnId, null, isFloorFollowed);
-            if (scan == null || !scan.getTableToken().equals(baseTableToken)) {
+            if (scan == null || !isBaseTableScan(engine, scan, baseTableToken)) {
                 return -1;
             }
             return baseTableMetadata.getColumnIndexQuiet(scan.getOutput().getColumnName(scanColumnIndex(scan)));
@@ -1974,7 +2016,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         ) throws SqlException {
             final int readId = flooredColumnId(floor);
             final ScanPlan scan = readId > -1 ? trace.of(floorInput, readId, null, true) : null;
-            final boolean isBaseTimestamp = scan != null && scan.getTableToken().equals(baseTableToken)
+            final boolean isBaseTimestamp = scan != null && isBaseTableScan(sqlExecutionContext.getCairoEngine(), scan, baseTableToken)
                     && Chars.equalsIgnoreCase(scan.getOutput().getColumnName(trace.scanColumnIndex(scan)), baseTimestampName(sqlExecutionContext, baseTableToken));
             if (isBaseTimestamp) {
                 checkFloorOrigin(floor, selectTextPosition);
