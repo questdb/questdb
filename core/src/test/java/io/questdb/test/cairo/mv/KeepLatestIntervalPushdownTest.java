@@ -24,15 +24,26 @@
 
 package io.questdb.test.cairo.mv;
 
+import io.questdb.ParanoiaState;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.lv.LiveViewInMemoryTier;
+import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
+import io.questdb.std.Chars;
+import io.questdb.std.ObjList;
 import io.questdb.std.datetime.millitime.DateFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8String;
@@ -40,6 +51,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -1259,6 +1271,173 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                                     + "\"),(\"2026-01-05T00:00:00" + tsSuffix + "\",\"2026-01-05T23:59:59" + tsHiSuffix + "\")]"
                     )
                     .returns("k\tv\nk1\t1\nk2\t2\n");
+        });
+    }
+
+    @Test
+    public void testLiveViewEmptyAndNonEmptyLatestOnOuterFilters() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertTrue("PLAN_PARANOIA_MODE must be active", ParanoiaState.PLAN_PARANOIA_MODE);
+            setCurrentMicros(0L);
+            execute("CREATE TABLE base (ts " + timestampType.getTypeName()
+                    + ", sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s IN MEMORY 30m START FROM NOW AS "
+                    + "SELECT ts, sym, price, count(*) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) AS rn "
+                    + "FROM base");
+
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("""
+                        INSERT INTO base VALUES
+                        ('2026-01-01T10:00:00.000000Z', 's1', 10.0),
+                        ('2026-01-03T10:00:00.000000Z', 's2', 20.0),
+                        ('2026-01-05T14:30:00.000000Z', 's1', 30.0)
+                        """);
+                drainWalQueue();
+                while (job.run()) {
+                    // first tick at clock 0 flushes the batch to disk
+                }
+                drainWalQueue();
+
+                // Add an unflushed lead row at clock 0 so the live view holds both flushed disk rows and an active RAM lead.
+                execute("INSERT INTO base VALUES ('2026-01-05T14:45:00.000000Z', 's3', 40.0)");
+                drainWalQueue();
+                while (job.run()) {
+                    // consume into RAM lead without advancing past FLUSH EVERY 1s
+                }
+            }
+
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            Assert.assertNotNull(instance);
+            final LiveViewInMemoryTier tier = instance.getInMemoryTier();
+            Assert.assertNotNull(tier);
+            Assert.assertTrue("live view tier must hold rows", tier.getSlot(tier.getPublishedIdx()).rowCount() > 0);
+            Assert.assertTrue("live view must have unflushed lead rows", instance.getLeadRowCount() > 0);
+
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+
+            final String[] emptySqls = {
+                    // Contradictory static outer interval pushed onto Live View LATEST ON
+                    """
+                            SELECT sym, price FROM (
+                                SELECT * FROM lv LATEST ON ts PARTITION BY sym
+                            ) WHERE ts > '2026-01-05' AND ts < '2026-01-01'
+                            """,
+                    // Self-comparison false outer filter pushed onto Live View LATEST ON
+                    """
+                            SELECT sym, price FROM (
+                                SELECT * FROM lv LATEST ON ts PARTITION BY sym
+                            ) WHERE ts > ts
+                            """,
+                    // Contradictory inner + outer static intervals on Live View LATEST ON
+                    """
+                            SELECT sym, price FROM (
+                                SELECT * FROM lv WHERE ts < '2026-01-02' LATEST ON ts PARTITION BY sym
+                            ) WHERE ts >= '2026-01-05'
+                            """,
+                    // Empty inner self-comparison on Live View LATEST ON
+                    "SELECT sym, price FROM lv WHERE ts != ts LATEST ON ts PARTITION BY sym",
+                    // Constant-false inner filter on Live View LATEST ON
+                    "SELECT sym, price FROM lv WHERE false LATEST ON ts PARTITION BY sym",
+                    // Contradictory inner key filter on Live View LATEST ON
+                    "SELECT sym, price FROM lv WHERE sym = 's1' AND sym = 's2' LATEST ON ts PARTITION BY sym",
+                    // Plain Live View scan with intrinsic-false interval
+                    "SELECT sym, price FROM lv WHERE ts != ts"
+            };
+
+            final AtomicBoolean slotPinned = new AtomicBoolean();
+            for (String sql : emptySqls) {
+                slotPinned.set(false);
+                LiveViewRecordCursorFactory.setOnSlotPinnedHook(() -> slotPinned.set(true));
+                try {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .withPlanContaining("Empty table")
+                            .withPlanNotContaining("LiveView")
+                            .returns("sym\tprice\n");
+
+                    try (RecordCursorFactory factory = select(sql)) {
+                        Assert.assertFalse("empty scan must not be wrapped in LiveViewRecordCursorFactory",
+                                containsLiveViewFactory(factory));
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertFalse(cursor.hasNext());
+                            Assert.assertFalse("empty scan must not pin the live-view tier", slotPinned.get());
+                            Assert.assertFalse("empty scan must not hold a live-view tier pin", isPublishedSlotReaderPinned(tier));
+                        }
+                    }
+                } finally {
+                    LiveViewRecordCursorFactory.setOnSlotPinnedHook(null);
+                }
+                Assert.assertFalse("tier must remain unpinned after cursor close", isPublishedSlotReaderPinned(tier));
+            }
+
+            // Security authorization must still be enforced when opening an empty Live View scan.
+            try (SqlExecutionContext denyCtx = new SqlExecutionContextImpl(engine, 1).with(
+                    new AllowAllSecurityContext() {
+                        @Override
+                        public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+                            for (int i = 0, n = columnNames.size(); i < n; i++) {
+                                if (Chars.equalsIgnoreCase(columnNames.getQuick(i), "price")) {
+                                    throw CairoException.nonCritical()
+                                            .put("permission denied [table=").put(tableToken.getTableName())
+                                            .put(", column=price]");
+                                }
+                            }
+                        }
+                    }
+            )) {
+                assertQuery("""
+                        SELECT sym, price FROM (
+                            SELECT * FROM lv LATEST ON ts PARTITION BY sym
+                        ) WHERE ts > '2026-01-05' AND ts < '2026-01-01'
+                        """)
+                        .withContext(denyCtx)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=lv, column=price]");
+            }
+
+            // Non-empty static and dynamic outer lower bounds on Live View LATEST ON still work under PLAN_PARANOIA_MODE.
+            // Direct LATEST ON on a live view is disk-only (s1=30.0 is flushed; s3=40.0 is still in RAM lead).
+            final String nonEmptyStaticSql = """
+                    SELECT sym, price FROM (
+                        SELECT * FROM lv LATEST ON ts PARTITION BY sym
+                    ) WHERE ts >= '2026-01-04' ORDER BY sym
+                    """;
+            assertQuery(nonEmptyStaticSql)
+                    .noLeakCheck()
+                    .withPlanContaining("LiveView", "Interval backward scan on: lv")
+                    .returns("""
+                            sym\tprice
+                            s1\t30.0
+                            """);
+
+            // Confirm the slot-pin hook observes transient tier pinning on a wrapped Live View scan.
+            slotPinned.set(false);
+            LiveViewRecordCursorFactory.setOnSlotPinnedHook(() -> slotPinned.set(true));
+            try (RecordCursorFactory factory = select(nonEmptyStaticSql)) {
+                Assert.assertTrue("non-empty scan must be wrapped in LiveViewRecordCursorFactory",
+                        containsLiveViewFactory(factory));
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertTrue("non-empty LiveView scan must trigger the slot-pin hook", slotPinned.get());
+                }
+            } finally {
+                LiveViewRecordCursorFactory.setOnSlotPinnedHook(null);
+            }
+            Assert.assertFalse("tier must remain unpinned after non-empty cursor close", isPublishedSlotReaderPinned(tier));
+
+            assertQuery("""
+                    SELECT sym, price FROM (
+                        SELECT * FROM lv LATEST ON ts PARTITION BY sym
+                    ) WHERE ts >= dateadd('h', -1, now()) ORDER BY sym
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("LiveView", "Interval backward scan on: lv")
+                    .returns("""
+                            sym\tprice
+                            s1\t30.0
+                            """);
+
+            execute("DROP LIVE VIEW lv");
         });
     }
 
@@ -3755,6 +3934,15 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
         });
     }
 
+    private static boolean containsLiveViewFactory(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof LiveViewRecordCursorFactory) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static TestFilesFacadeImpl failOpenForPartitions(String... partitions) {
         return new TestFilesFacadeImpl() {
             @Override
@@ -3767,6 +3955,15 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                 return TestFilesFacadeImpl.INSTANCE.openRO(name);
             }
         };
+    }
+
+    private static boolean isPublishedSlotReaderPinned(LiveViewInMemoryTier tier) {
+        final int idx = tier.getPublishedIdx();
+        if (tier.tryAcquireWrite(idx) == null) {
+            return true;
+        }
+        tier.releaseWriteWithoutPublish(idx);
+        return false;
     }
 
     private void createOrdersAndKeepLatestView(String partitionBy, boolean isClientIdIndexed) throws Exception {

@@ -572,7 +572,7 @@ final class ScanFactoryGenerator {
     private RecordCursorFactory generateScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext, IntervalExtractor scanIntervals,
                                              LatestByPlan latest, @Nullable PreparedFilter stolenFilter) throws SqlException {
         final RecordCursorFactory factory = generateTableScan(frame, scan, executionContext, scanIntervals, latest, stolenFilter);
-        if (!scan.getTableToken().isLiveView() || scan.isUpdate()) {
+        if (!scan.getTableToken().isLiveView() || scan.isUpdate() || factory.isEmpty()) {
             return factory;
         }
         // The live-view wrapper pins the in-memory tier and routes rows by seam timestamp.
