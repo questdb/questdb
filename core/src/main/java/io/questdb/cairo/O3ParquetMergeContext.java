@@ -43,12 +43,18 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     private DirectIntList bloomFilterColumns;
     // The column ids of the non-timestamp dedup keys, see TableUtils.collectDedupKeyIds()
     private DirectIntList dedupKeyIds;
+    // The first MERGE action that isUpsertIdenticalUpToPartitionMax() checked and freed, and the
+    // first global row moved if dedup key sorting reordered its merge index, see setFirstMergeSortRowLimit()
+    private int firstMergeActionIndex = -1;
+    private long firstMergeSortRowLimit = Long.MAX_VALUE;
     // Non-owning descriptor for the O3-only writers (writeFreshParquetFromO3 +
     // copyO3ToRowGroup). Column pointers reference already-sorted/deduped O3
     // source buffers — and the merge index for the designated timestamp — so
     // nothing in this descriptor needs to be freed by the descriptor itself.
     private PartitionDescriptor freshPartitionDescriptor;
     private LongList gapO3Ranges;
+    // Whether dedup key sorting reordered at least one equal-timestamp run of the current merge index
+    private boolean isMergeKeyReordered;
     // Whether the merge index waits for the pass that puts the rows of each timestamp in dedup key order, see
     // setMergeKeySortPending()
     private boolean isMergeKeySortPending;
@@ -129,6 +135,8 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         rowGroupIndexRowLos.clear();
         rowGroupOrder.clear();
         srcPtrs.clear();
+        firstMergeActionIndex = -1;
+        firstMergeSortRowLimit = Long.MAX_VALUE;
         keptTopMergeAction = -1;
         unchangedMergeActionLo = 0;
         unchangedMergeActionHi = 0;
@@ -176,6 +184,7 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         mergeIndexSize = 0;
         mergeActiveColCount = 0;
         mergeDedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+        isMergeKeyReordered = false;
         isMergeKeySortPending = false;
         mergeFirstStageDecodedColumnCount = 0;
         mergeTimestampDataAddr = 0;
@@ -192,6 +201,14 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
 
     public DirectIntList getDedupKeyIds() {
         return dedupKeyIds;
+    }
+
+    public int getFirstMergeActionIndex() {
+        return firstMergeActionIndex;
+    }
+
+    public long getFirstMergeSortRowLimit() {
+        return firstMergeSortRowLimit;
     }
 
     public PartitionDescriptor getFreshPartitionDescriptor() {
@@ -306,6 +323,10 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         return srcPtrs;
     }
 
+    public boolean isMergeKeyReordered() {
+        return isMergeKeyReordered;
+    }
+
     public boolean isMergeKeySortPending() {
         return isMergeKeySortPending;
     }
@@ -357,6 +378,7 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         mergeActiveToDecodeIdx.setPos(columnCount);
         mergeActiveColCount = 0;
         mergeDedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+        isMergeKeyReordered = false;
         isMergeKeySortPending = false;
     }
 
@@ -380,6 +402,16 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
         super.releaseDecodeBuffers();
         Misc.free(keyRowGroupBuffers);
         Misc.free(rebaseAuxMem);
+    }
+
+    /**
+     * Records the first global row moved by dedup key sorting for the first MERGE action that
+     * {@code O3PartitionJob.isUpsertIdenticalUpToPartitionMax()} inspected and freed.
+     * {@link #clear()} resets it.
+     */
+    public void setFirstMergeSortRowLimit(int actionIndex, long rowLimit) {
+        firstMergeActionIndex = actionIndex;
+        firstMergeSortRowLimit = rowLimit;
     }
 
     /**
@@ -416,6 +448,10 @@ public class O3ParquetMergeContext extends ParquetConversionContext {
     public void setMergeFirstStage(long timestampDataAddr, int decodedColumnCount) {
         mergeTimestampDataAddr = timestampDataAddr;
         mergeFirstStageDecodedColumnCount = decodedColumnCount;
+    }
+
+    public void setMergeKeyReordered(boolean isMergeKeyReordered) {
+        this.isMergeKeyReordered = isMergeKeyReordered;
     }
 
     /**

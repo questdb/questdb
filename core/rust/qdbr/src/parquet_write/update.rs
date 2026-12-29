@@ -138,11 +138,11 @@ pub struct ParquetUpdater {
     /// The QuestDB type of each column of the old file, in the order of its schema, as its QDB
     /// metadata gives it, see is_row_group_rewrite_unchanged().
     old_column_types: Vec<ColumnType>,
-    /// The columns whose old top the chunk null counts cannot verify. with_kept_column_tops()
-    /// keeps such a top only over rows the caller passes as 0.
+    /// The columns whose old top the chunk null counts cannot verify.
     unverified_column_tops: HashSet<i32>,
-    /// The row at which with_kept_column_tops() found a value below an unverified top, keyed by
-    /// column id: the column keeps no top from that row on.
+    /// The row at which with_kept_column_tops() or check_kept_tops_against_written_row_group()
+    /// found a value below a kept top, keyed by column id: the column keeps no top from that
+    /// row on.
     lowered_column_tops: RapidHashMap<i32, usize>,
     /// Row count of the old file, the top of a column the old file lacks.
     old_row_count: usize,
@@ -856,9 +856,10 @@ impl ParquetUpdater {
     /// with the rows of the kept top that fall into it, as a column top, for a row group
     /// that starts at output row `row_offset`. Returns `None` when no column needs it.
     ///
-    /// A top that the chunk null counts cannot verify is kept only over rows that the
-    /// partition holds as 0, the value of a NULL of these types: a row with another value
-    /// shows the top stale, and the column keeps no top from `row_offset` on. The row groups
+    /// A kept top is encoded as NULLs only over rows that the partition holds as 0, the
+    /// value of a NULL of these types: a row with another value shows the top no longer
+    /// holds (a stale legacy top or rows reordered below the limit), and the column keeps
+    /// no top from `row_offset` on so no non-zero value is ever discarded. The row groups
     /// come in output row order, so the rows before `row_offset` that already went out as
     /// the top hold 0.
     fn with_kept_column_tops(
@@ -894,9 +895,7 @@ impl ParquetUpdater {
                 ));
             }
             let (skipped_data, primary_data) = col.primary_data.split_at(skipped_bytes);
-            if self.unverified_column_tops.contains(&col.id)
-                && skipped_data.iter().any(|&byte| byte != 0)
-            {
+            if skipped_data.iter().any(|&byte| byte != 0) {
                 self.lowered_column_tops.insert(col.id, row_offset);
                 continue;
             }
@@ -10591,6 +10590,45 @@ mod tests {
     }
 
     #[test]
+    fn verified_top_ends_at_row_group_with_non_zero_value_below_it() -> Result<(), Box<dyn Error>> {
+        // Every no-sentinel column starts with a verified top of 6 (row group 0 holds 4 NULLs,
+        // row group 1 starts with 2 NULLs). Passing a non-zero value at row 4 (< top) must never
+        // discard it: with_kept_column_tops() lowers each verified top to row_offset (4) and
+        // preserves the written non-zero value.
+        let alloc = crate::allocator::TestAllocatorState::new();
+        let (src, src_len) = write_topped_source([6; 5])?;
+        let out = NamedTempFile::new()?;
+        let mut updater = open_topped_updater(&alloc, &src, src_len, Some(&out))?;
+        for col_id in 1..=4 {
+            assert!(!updater.unverified_column_tops.contains(&col_id));
+        }
+        updater.set_column_top_row_limit(7);
+        updater.insert_row_group(
+            &topped_partition(&[10, 20, 30, 40], [0; 5], |_| NULL_BELOW_TOP),
+            0,
+            0,
+        )?;
+        updater.insert_row_group(
+            &topped_partition(&[50, 60, 70, 80], [0; 5], |row| match row {
+                0 => 42,
+                1 => NULL_BELOW_TOP,
+                row => row as i64 + 5,
+            }),
+            1,
+            4,
+        )?;
+        updater.end(None)?;
+        let md = read_footer(&out)?;
+        assert_eq!(footer_column_tops(&md), vec![0, 4, 4, 4, 4, 0]);
+        assert_eq!(topped_null_counts(&md, 0), vec![4, 4, 4, 4, 4]);
+        assert_eq!(topped_null_counts(&md, 1), vec![0, 0, 0, 0, 1]);
+        let byte_stats = chunk_statistics(&md, 1, 2);
+        assert_eq!(byte_stats.min_value, Some(0i32.to_le_bytes().to_vec()));
+        assert_eq!(byte_stats.max_value, Some(42i32.to_le_bytes().to_vec()));
+        Ok(())
+    }
+
+    #[test]
     fn rewrite_row_group_columns_keeps_top_of_retyped_column() -> Result<(), Box<dyn Error>> {
         // the hybrid rewrite re-encodes BYTE only; its row groups start where the source
         // ones do, so the top (6) covers row group 0 and rows 4, 5 of row group 1
@@ -10627,7 +10665,13 @@ mod tests {
         let (src, src_len) = write_topped_source([6; 5])?;
         let mut updater = open_topped_updater(&alloc, &src, src_len, None)?;
         updater.set_column_top_row_limit(7);
-        let partition = topped_partition(&[10, 20, 30, 40], [0; 5], |row| row as i64);
+        let partition = topped_partition(&[10, 20, 30, 40], [0; 5], |row| {
+            if row < 2 {
+                0
+            } else {
+                row as i64
+            }
+        });
         // at or past the limit, or past the kept top: no copy
         assert!(updater.with_kept_column_tops(&partition, 7)?.is_none());
         assert!(updater.with_kept_column_tops(&partition, 6)?.is_none());
@@ -10639,9 +10683,15 @@ mod tests {
         assert!(updater.with_kept_column_tops(&int_only, 0)?.is_none());
 
         // row group from row 4: rows 4, 5 of the top; a column that already has a top of
-        // 1 skips one more value
+        // 1 skips one more value (which holds 0 for a NULL below the top)
         let mut partition = partition;
-        partition.columns[2] = topped_column(2, "b", ColumnTypeTag::Byte, 1, 4, |row| row as i64);
+        partition.columns[2] = topped_column(2, "b", ColumnTypeTag::Byte, 1, 4, |row| {
+            if row < 2 {
+                0
+            } else {
+                row as i64
+            }
+        });
         let topped = updater
             .with_kept_column_tops(&partition, 4)?
             .expect("a copy");
