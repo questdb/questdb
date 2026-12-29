@@ -3,9 +3,11 @@ use std::slice;
 
 use crate::allocator::QdbAllocator;
 use crate::parquet::error::{fmt_err, ParquetResult};
+use crate::parquet_read::column_chunk::FileExtents;
 use crate::parquet_read::decode_progress::WantedRows;
 use crate::parquet_read::jni::{validate_jni_column_types, DecodeMode};
 use crate::parquet_read::meta::MAX_FOOTER_BYTES;
+use crate::parquet_read::page_index::FilePageIndex;
 use crate::parquet_read::row_groups::{file_source_of, FileSource, ParquetColumnIndex};
 use crate::parquet_read::{
     ColumnFilterPacked, ColumnMeta, DecodeContext, ParquetDecoder, RowGroupBuffers,
@@ -227,6 +229,25 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     file_size: u64,
 ) -> *mut DecodeContext {
     Box::into_raw(Box::new(DecodeContext::new(file_ptr, file_size)))
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_rebindDecodeContext(
+    _env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    file_ptr: *const u8,
+    file_size: u64,
+    extents: *const FileExtents,
+    page_index: *const FilePageIndex,
+    prefetch_lookahead_rgs: i32,
+) {
+    if let Some(ctx) = unsafe { ctx.as_mut() } {
+        let clamped =
+            prefetch_lookahead_rgs.clamp(0, DecodeContext::MAX_PREFETCH_LOOKAHEAD_RGS as i32) as u8;
+        ctx.rebind(file_ptr, file_size, extents, page_index, clamped);
+    }
 }
 
 #[no_mangle]

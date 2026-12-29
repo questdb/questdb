@@ -117,7 +117,7 @@ const VARCHAR_AUX_ENTRY_BYTES: usize = 16;
 const VARCHAR_INLINED_PREFIX_BYTES: usize = 6;
 const RADIX_SMALL_THRESHOLD: usize = 128;
 
-// Exact 80-byte descriptor written by Java `ColumnView.describe(address, type)`.
+// Exact 96-byte descriptor written by Java `ColumnView.describe(address, type)`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ColumnDesc {
@@ -133,9 +133,15 @@ pub struct ColumnDesc {
     pub errors_ptr: u64,
     pub error_count: i64,
     pub symbols_or_dict: u64,
+    pub slice_pages: u64,
+    pub slice_pages_count: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<ColumnDesc>() == 80);
+const _: () = assert!(std::mem::size_of::<ColumnDesc>() == 96);
+const _: () = assert!(
+    std::mem::size_of::<ColumnDesc>()
+        == std::mem::size_of::<crate::kernel::expr::input::ColumnDesc>()
+);
 
 /// Column schema entry for `DirectParquetSink`.
 #[derive(Clone, Debug)]
@@ -3398,6 +3404,8 @@ mod tests {
             errors_ptr: 0,
             error_count: 0,
             symbols_or_dict: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         }
     }
 
@@ -3683,6 +3691,8 @@ mod tests {
                 errors_ptr: 0,
                 error_count: 0,
                 symbols_or_dict: 0,
+                slice_pages: 0,
+                slice_pages_count: 0,
             },
         ];
 
@@ -3709,6 +3719,8 @@ mod tests {
                 errors_ptr: 0,
                 error_count: 0,
                 symbols_or_dict: 0,
+                slice_pages: 0,
+                slice_pages_count: 0,
             },
         ];
         assert_eq!(sink.append_batch(&ov_descs, 1).unwrap(), APPEND_OVERLAP);
@@ -3995,6 +4007,8 @@ mod tests {
             errors_ptr: 0,
             error_count: 0,
             symbols_or_dict: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         };
 
         let descs = [
@@ -4017,6 +4031,8 @@ mod tests {
                 errors_ptr: 0,
                 error_count: 0,
                 symbols_or_dict: 0,
+                slice_pages: 0,
+                slice_pages_count: 0,
             },
             ColumnDesc {
                 layout: LAYOUT_STRING,
@@ -4031,6 +4047,8 @@ mod tests {
                 errors_ptr: 0,
                 error_count: 0,
                 symbols_or_dict: 0,
+                slice_pages: 0,
+                slice_pages_count: 0,
             },
             ColumnDesc {
                 layout: LAYOUT_BINARY,
@@ -4045,6 +4063,8 @@ mod tests {
                 errors_ptr: 0,
                 error_count: 0,
                 symbols_or_dict: 0,
+                slice_pages: 0,
+                slice_pages_count: 0,
             },
             fixed_desc(bool_type, flags.as_ptr(), flags.len()),
             dec_absent,
@@ -4449,6 +4469,8 @@ mod tests {
             errors_ptr: 0,
             error_count: 0,
             symbols_or_dict: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         };
         let null_str = ColumnDesc {
             layout: LAYOUT_STRING,
@@ -4463,6 +4485,8 @@ mod tests {
             errors_ptr: 0,
             error_count: 0,
             symbols_or_dict: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         };
         assert_eq!(
             sink.append_batch(&[ts_d, null_vc, null_str], 1).unwrap(),
@@ -4486,6 +4510,8 @@ mod tests {
             errors_ptr: 0,
             error_count: 0,
             symbols_or_dict: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         };
         let absent_str = ColumnDesc {
             layout: LAYOUT_ABSENT,
@@ -4500,6 +4526,8 @@ mod tests {
             errors_ptr: 0,
             error_count: 0,
             symbols_or_dict: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         };
         assert!(sink
             .append_batch(&[ts_d, aux_only_vc, absent_str], 1)

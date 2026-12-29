@@ -2430,6 +2430,8 @@ mod tests {
                 errors: 0,
                 error_count: 0,
                 symbols: 0,
+                slice_pages: 0,
+                slice_pages_count: 0,
             };
             let r_cols = [
                 dense(SqlType::INT, &rk),

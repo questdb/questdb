@@ -34,6 +34,28 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDecod
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDecodeProgress_forgetMorsel(
+    _env: JNIEnv,
+    _class: JClass,
+    progress: *mut DecodeProgress,
+) {
+    if let Some(progress) = unsafe { progress.as_mut() } {
+        progress.forget_morsel();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDecodeProgress_releaseSparePages(
+    _env: JNIEnv,
+    _class: JClass,
+    progress: *mut DecodeProgress,
+) {
+    if let Some(progress) = unsafe { progress.as_mut() } {
+        progress.release_spare_pages();
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDecodeProgress_keepNoPages(
     _env: JNIEnv,
     _class: JClass,

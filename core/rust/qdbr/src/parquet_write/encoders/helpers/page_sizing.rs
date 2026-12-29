@@ -68,5 +68,11 @@ pub fn rows_per_group_page(
     options: &WriteOptions,
     column_type: ColumnType,
 ) -> ParquetResult<usize> {
-    Ok(rows_per_page(options, bytes_per_group_type(column_type)?))
+    let bytes_per_row = bytes_per_group_type(column_type)?;
+    let max_page_size = if column_type.tag() == ColumnTypeTag::Array {
+        varlen_max_page_size(options)
+    } else {
+        options.data_page_size.unwrap_or(DEFAULT_PAGE_SIZE)
+    };
+    Ok(cmp::max(max_page_size / bytes_per_row, 1))
 }

@@ -41,6 +41,7 @@ use jni::objects::JClass;
 use jni::sys::jboolean;
 use jni::JNIEnv;
 use std::slice;
+use std::sync::Arc;
 
 /// Holds a parsed [`ParquetMetaReader`] whose backing slice is owned by the
 /// Java mmap. The `'static` lifetime is a documented lie — the actual data
@@ -110,11 +111,23 @@ pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_createNativeR
         Ok(reader)
     });
     match res {
-        Ok(reader) => Box::into_raw(Box::new(reader)),
+        Ok(reader) => Arc::into_raw(Arc::new(reader)) as *mut JniParquetMetaReader,
         Err(mut err) => {
             err.add_context("error in ParquetMetaFileReader.createNativeReader");
             err.into_cairo_exception().throw(env)
         }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_retainNativeReader(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: *const JniParquetMetaReader,
+) {
+    if !ptr.is_null() {
+        // SAFETY: caller holds a live Arc reference from createNativeReader / retainNativeReader.
+        unsafe { Arc::increment_strong_count(ptr) };
     }
 }
 
@@ -125,7 +138,8 @@ pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_destroyNative
     ptr: *mut JniParquetMetaReader,
 ) {
     if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr) });
+        // SAFETY: balances createNativeReader / retainNativeReader.
+        drop(unsafe { Arc::from_raw(ptr) });
     }
 }
 
@@ -800,5 +814,36 @@ mod tests {
         assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 0, 0, 7).unwrap());
         assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 1, 1, 7).unwrap());
         assert!(!is_row_group_range_dedup_key_ordered_impl(&reader, 0, 1, 7).unwrap());
+    }
+
+    #[test]
+    fn arc_retain_and_release_keeps_reader_alive_across_threads() {
+        let bytes = build_dedup_sorted_meta(&[(1, 3, 7, Some((&[1], &[5]))), (4, 6, 7, None)]);
+        let reader = unsafe { JniParquetMetaReader::new(bytes.as_ptr(), bytes.len() as u64) }
+            .expect("valid _pm bytes");
+        let ptr = Arc::into_raw(Arc::new(reader)) as *mut JniParquetMetaReader;
+        let addr = ptr as usize;
+
+        // Retain 4 extra references, spawn concurrent readers, then drop the original before
+        // workers finish so Arc refcounting is exercised under contention.
+        for _ in 0..4 {
+            unsafe { Arc::increment_strong_count(ptr) };
+        }
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let p = addr as *const JniParquetMetaReader;
+                    let r = unsafe { &*p };
+                    assert_eq!(r.reader().row_group_count(), 2);
+                    assert_eq!(r.reader().column_count(), 1);
+                    drop(unsafe { Arc::from_raw(p) });
+                })
+            })
+            .collect();
+        // Drop the creator's reference while worker threads still hold retained Arcs.
+        drop(unsafe { Arc::from_raw(ptr) });
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

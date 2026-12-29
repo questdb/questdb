@@ -1047,8 +1047,9 @@ impl Test {
         let gap_bytes = *gap_bytes;
         let allocator = entries.columns.allocator().clone();
         entries.page_buf.clear();
-        let ProgressParts { state, decompressed_pages, .. } =
-            progress.chunk(pages.column).begin_with_offset_index(
+        let (chunk_progress, pool) = progress.chunk_and_pool(pages.column);
+        let ProgressParts { state, decompressed_pages, .. } = chunk_progress
+            .begin_with_offset_index(
                 chunk,
                 row_group,
                 column_type,
@@ -1092,6 +1093,7 @@ impl Test {
                         &allocator,
                         decompressed_pages,
                         &mut entries.zstd_dctx,
+                        Some(&mut *pool),
                     )?;
                     self.judge(claim.as_deref_mut(), pages, &dict.page(chunk)?, entries)?;
                 }
@@ -1225,7 +1227,7 @@ impl Test {
                 is_costly = true;
                 if entry.shared.is_none() && entry.is_compressed() {
                     *decompressed_pages += 1;
-                    entry.share(chunk, &allocator, &mut entries.zstd_dctx)?;
+                    entry.share(chunk, &allocator, &mut entries.zstd_dctx, Some(&mut *pool))?;
                     keep_page(&mut state.kept, at);
                 }
                 let Entries { scratch, tier, page_buf, zstd_dctx, .. } = entries;
@@ -1242,7 +1244,9 @@ impl Test {
                     &mut RowBits::new(&mut bits.kept, place),
                 )?;
                 if is_page_discardable || !bits.has_any_kept(place, count) {
-                    entry.shared = None;
+                    if let Some(shared) = entry.shared.take() {
+                        pool.park_page_same_allocator(shared);
+                    }
                 }
             }
             return Ok(Told::KeptDirect { is_costly });
@@ -1279,7 +1283,7 @@ impl Test {
             }
             if entry.shared.is_none() && entry.is_compressed() {
                 *decompressed_pages += 1;
-                entry.share(chunk, &allocator, &mut entries.zstd_dctx)?;
+                entry.share(chunk, &allocator, &mut entries.zstd_dctx, Some(&mut *pool))?;
                 keep_page(&mut state.kept, at);
             }
             let Entries { scratch, tier, page_buf, zstd_dctx, .. } = entries;

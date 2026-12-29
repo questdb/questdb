@@ -53,7 +53,7 @@ pub struct SlotChunkDesc {
 }
 
 // NativeExpressions.java writes or reads it at these places.
-assert_layout!(SlotChunkDesc, 88, values = 0, count = 80);
+assert_layout!(SlotChunkDesc, 104, values = 0, count = 96);
 
 /// The values of one slot, as Java describes them.
 #[repr(C)]
@@ -75,11 +75,11 @@ pub struct SlotDesc {
 // NativeExpressions.java writes or reads it at these places.
 assert_layout!(
     SlotDesc,
-    104,
+    120,
     values = 0,
-    count = 80,
-    chunks = 88,
-    chunk_count = 96
+    count = 96,
+    chunks = 104,
+    chunk_count = 112
 );
 
 /// The size Java writes for each [`SlotDesc`].

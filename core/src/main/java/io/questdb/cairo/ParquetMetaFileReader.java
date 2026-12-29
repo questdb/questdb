@@ -1283,8 +1283,9 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
      * without re-walking the MVCC chain or re-validating the layout. The
      * underlying mmap is NOT copied — this reader borrows the same
      * {@code addr} and must not outlive the mapping {@code other} points
-     * at. The native handle is not shared; it will be lazily allocated on
-     * first use (freed independently by {@link #clear()}).
+     * at. When {@code other} already holds a cached native handle or page
+     * index, both are retained via reference counting (freed independently
+     * by {@link #clear()}).
      *
      * @param other a reader whose state has already been resolved via
      *              {@link #resolveFooter(long)}
@@ -1302,16 +1303,25 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         this.checksumVerified = other.checksumVerified;
         final long sharedPageIndex;
         final boolean attempted;
+        final long sharedNativeReader;
+        final long sharedNativeReaderFileSize;
         synchronized (other) {
             sharedPageIndex = other.pageIndexPtr;
             attempted = other.isPageIndexAttempted;
             if (sharedPageIndex != 0) {
                 retainPageIndex0(sharedPageIndex);
             }
+            sharedNativeReader = other.nativeReaderPtr;
+            sharedNativeReaderFileSize = other.nativeReaderFileSize;
+            if (sharedNativeReader != 0) {
+                retainNativeReader(sharedNativeReader);
+            }
         }
         synchronized (this) {
             this.pageIndexPtr = sharedPageIndex;
             this.isPageIndexAttempted = attempted;
+            this.nativeReaderPtr = sharedNativeReader;
+            this.nativeReaderFileSize = sharedNativeReaderFileSize;
         }
     }
 
@@ -1494,6 +1504,8 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     private static native long createNativeReader(long addr, long fileSize, boolean verifyChecksum);
 
     private static native void destroyNativeReader(long ptr);
+
+    private static native void retainNativeReader(long ptr);
 
     private static native boolean isRowGroupRangeDedupKeyOrdered0(
             long ptr,

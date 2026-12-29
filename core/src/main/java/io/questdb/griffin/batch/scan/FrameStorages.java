@@ -30,6 +30,7 @@ import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.ColumnMapping;
+import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -93,16 +94,17 @@ final class FrameStorages {
     /**
      * Ends the current morsel, whose storage held a window of a frame, or of the rows an index read selected, when
      * {@code isWindowed}. Storage that published batches still read stays with them while the source goes on with a spare,
-     * so ending a morsel copies nothing.
+     * so ending a morsel copies nothing. When {@code isWindowed} and the storage is unshared, unique decompressed page
+     * buffers recycle into {@code progress} so the next row group avoids re-allocating and zero-faulting fresh pages.
      */
-    void finish(boolean isWindowed) {
+    void finish(boolean isWindowed, @Nullable ParquetDecodeProgress progress) {
         storage.isWindow = isWindowed;
         if (storage.isShared()) {
             detachStorage();
             return;
         }
         // the next morsel decodes into the memory of a window
-        CairoException.rethrowCleanupFailure(isWindowed ? storage.park(null) : storage.clear(null));
+        CairoException.rethrowCleanupFailure(isWindowed ? storage.park(null, progress) : storage.clear(null));
     }
 
     @Nullable IntHashSet getAuxOnlyColumns() {
@@ -375,10 +377,14 @@ final class FrameStorages {
          */
         @Override
         @Nullable Throwable park(@Nullable Throwable failure) {
+            return park(failure, null);
+        }
+
+        @Nullable Throwable park(@Nullable Throwable failure, @Nullable ParquetDecodeProgress progress) {
             resetCopiedBytes();
             keptBytes = 0;
             try {
-                keptBytes = decoder != null ? decoder.park() : 0;
+                keptBytes = decoder != null ? decoder.park(progress) : 0;
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
             }

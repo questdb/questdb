@@ -236,6 +236,8 @@ impl ColumnBuffer {
                 errors: errors.as_ptr() as u64,
                 error_count: errors.len() as u64,
                 symbols: self.symbols,
+                slice_pages: 0,
+                slice_pages_count: 0,
             });
         }
         let output = self.buffer.describe(&self.vector, self.ty, rows)?;

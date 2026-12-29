@@ -68,10 +68,13 @@ public final class ParquetFilterState implements QuietCloseable {
     private int lastDynamicCountedRowGroup = -1;
     private int lastSkippedPartition = -1;
     private int lastSkippedRowGroup = -1;
+    private boolean isProjectedColumnsPrepared;
     private boolean isSlicingAllowedCached;
     private boolean hasSlicingIntervalFilter;
     private int slicingPartitionIndex = -1;
     private int slicingWorkerCount = -1;
+    private @Nullable IntList pendingProjectedColumnIndexes;
+    private @Nullable TableReaderMetadata pendingProjectedTableMeta;
     private int pendingSliceCursor;
     private @Nullable DirectLongList pendingSlices;
     private @Nullable DirectIntList projectedParquetCols;
@@ -344,6 +347,7 @@ public final class ParquetFilterState implements QuietCloseable {
         ensureSliceBuffers();
         clearPendingSlices();
         ParquetMetaFileReader.collectProjectedColumns(metadata, tableMeta, columnIndexes, projectedParquetCols);
+        isProjectedColumnsPrepared = true;
     }
 
     public boolean prepareMmapBatchSlices(
@@ -378,6 +382,22 @@ public final class ParquetFilterState implements QuietCloseable {
         );
     }
 
+    public boolean needsMmapBatchSlicing(
+            ParquetMetaFileReader metadata,
+            TableReader reader,
+            int partitionIndex,
+            int workerCount,
+            @Nullable LongList intervals,
+            boolean hasIntervalFilter,
+            boolean isBackward,
+            boolean isRowIdOrderSensitive
+    ) {
+        if (hasFilterList() || hasRfPageFilters()) {
+            return true;
+        }
+        return resolveSlicingAllowed(metadata, reader, partitionIndex, workerCount, intervals, hasIntervalFilter, isBackward, isRowIdOrderSensitive);
+    }
+
     public boolean prepareMmapBatchSlices(
             ParquetPartitionDecoder decoder,
             ParquetMetaFileReader metadata,
@@ -398,44 +418,80 @@ public final class ParquetFilterState implements QuietCloseable {
         if (rgLocalLo >= rgLocalHi) {
             return false;
         }
+        final boolean isSlicingAllowed = resolveSlicingAllowed(
+                metadata,
+                reader,
+                partitionIndex,
+                workerCount,
+                intervals,
+                hasIntervalFilter,
+                isBackward,
+                isRowIdOrderSensitive
+        );
         ensureSliceBuffers();
-        final boolean isPruneAllowed = metadata.getPageIndexPtr() != 0
-                || projectedRowGroupBytes(metadata, rg) >= MIN_MMAP_PAGE_INDEX_RG_BYTES;
+        final boolean hasPageFilter = hasFilterList() || hasRfPageFilters();
+        if (isSlicingAllowed || (hasPageFilter && metadata.getPageIndexPtr() == 0)) {
+            ensureProjectedColumns(metadata);
+        }
+        final boolean isPruneAllowed = hasPageFilter
+                && (metadata.getPageIndexPtr() != 0 || projectedRowGroupBytes(metadata, rg) >= MIN_MMAP_PAGE_INDEX_RG_BYTES);
         final int pruneCount = isPruneAllowed
                 ? pruneRowGroupPages(decoder, null, rg, null, 0, tmpPruneRanges, false)
                 : -1;
-        final boolean isSlicingAllowed;
-        if (isBackward && isRowIdOrderSensitive) {
-            isSlicingAllowed = false;
-        } else {
-            if (slicingPartitionIndex != partitionIndex
-                    || slicingWorkerCount != workerCount
-                    || hasSlicingIntervalFilter != hasIntervalFilter) {
-                isSlicingAllowedCached = shouldSliceRowGroup(
-                        metadata,
-                        reader,
-                        partitionIndex,
-                        intervals,
-                        hasIntervalFilter,
-                        workerCount
-                );
-                slicingPartitionIndex = partitionIndex;
-                slicingWorkerCount = workerCount;
-                hasSlicingIntervalFilter = hasIntervalFilter;
-            }
-            isSlicingAllowed = isSlicingAllowedCached;
-        }
         return appendPrunedSlices(decoder, null, rg, pruneCount, rgLocalLo, rgLocalHi, rowLimit, minSlice,
                 workerCount * 2L, isSlicingAllowed, isBackward, isRowIdOrderSensitive);
     }
 
     public void prepareMmapSlicing(ParquetPartitionDecoder decoder, TableReaderMetadata tableMeta, IntList columnIndexes) {
-        ensureSliceBuffers();
         slicingPartitionIndex = -1;
-        ParquetMetaFileReader.collectProjectedColumns(decoder.metadata(), tableMeta, columnIndexes, projectedParquetCols);
+        isProjectedColumnsPrepared = false;
+        pendingProjectedTableMeta = tableMeta;
+        pendingProjectedColumnIndexes = columnIndexes;
+    }
+
+    private void ensureProjectedColumns(ParquetMetaFileReader metadata) {
+        if (!isProjectedColumnsPrepared && pendingProjectedTableMeta != null && pendingProjectedColumnIndexes != null) {
+            ParquetMetaFileReader.collectProjectedColumns(metadata, pendingProjectedTableMeta, pendingProjectedColumnIndexes, projectedParquetCols);
+            isProjectedColumnsPrepared = true;
+        }
+    }
+
+    private boolean resolveSlicingAllowed(
+            ParquetMetaFileReader metadata,
+            TableReader reader,
+            int partitionIndex,
+            int workerCount,
+            @Nullable LongList intervals,
+            boolean hasIntervalFilter,
+            boolean isBackward,
+            boolean isRowIdOrderSensitive
+    ) {
+        if (isBackward && isRowIdOrderSensitive) {
+            return false;
+        }
+        if (slicingPartitionIndex != partitionIndex
+                || slicingWorkerCount != workerCount
+                || hasSlicingIntervalFilter != hasIntervalFilter) {
+            isSlicingAllowedCached = shouldSliceRowGroup(
+                    metadata,
+                    reader,
+                    partitionIndex,
+                    intervals,
+                    hasIntervalFilter,
+                    workerCount
+            );
+            slicingPartitionIndex = partitionIndex;
+            slicingWorkerCount = workerCount;
+            hasSlicingIntervalFilter = hasIntervalFilter;
+        }
+        return isSlicingAllowedCached;
     }
 
     public long projectedRowGroupBytes(ParquetMetaFileReader metadata, int rg) {
+        if (!isProjectedColumnsPrepared && pendingProjectedTableMeta != null && pendingProjectedColumnIndexes != null) {
+            ensureSliceBuffers();
+            ensureProjectedColumns(metadata);
+        }
         long bytes = 0;
         if (projectedParquetCols != null) {
             for (long i = 0, n = projectedParquetCols.size(); i < n; i++) {
@@ -491,6 +547,9 @@ public final class ParquetFilterState implements QuietCloseable {
         }
         clearRfPageInputs();
         pendingSliceCursor = 0;
+        pendingProjectedTableMeta = null;
+        pendingProjectedColumnIndexes = null;
+        isProjectedColumnsPrepared = false;
         resetIteration(true);
         return failure;
     }
@@ -503,6 +562,7 @@ public final class ParquetFilterState implements QuietCloseable {
         lastDynamicCountedRowGroup = -1;
         slicingPartitionIndex = -1;
         slicingWorkerCount = -1;
+        isProjectedColumnsPrepared = false;
         if (isResetSkippedCount) {
             skippedRowGroups = 0;
         }

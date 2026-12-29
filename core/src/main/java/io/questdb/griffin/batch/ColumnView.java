@@ -80,6 +80,9 @@ public final class ColumnView {
     private @Nullable BufferOwner mappingOwner;
     private BatchView recordFields;
     private BatchCopier recordCopier;
+    // Contiguous [page_start_addr, page_byte_len] backing spans for multi-page VARCHAR_SLICE scans.
+    private long slicePagesAddress;
+    private long slicePagesCount;
     private SymbolTable symbolTable;
     // the owner whose storage keeps the dictionary of a SYMBOL column valid beyond the execution, null for a dictionary
     // that lives only as long as the execution
@@ -115,6 +118,8 @@ public final class ColumnView {
         dictId = that.dictId;
         auxAddress = that.auxAddress;
         auxSize = that.auxSize;
+        slicePagesAddress = that.slicePagesAddress;
+        slicePagesCount = that.slicePagesCount;
         identityStart = that.identityStart;
         identityStep = that.identityStep;
         indexAddress = that.indexAddress;
@@ -199,6 +204,13 @@ public final class ColumnView {
     public void markAuxOnly() {
         assert (layout == LAYOUT_VARCHAR || layout == LAYOUT_VARCHAR_SLICE) && dataAddress == 0 && dataSize == 0;
         isAuxOnly = true;
+        slicePagesAddress = 0;
+        slicePagesCount = 0;
+    }
+
+    public void setSlicePages(long slicePagesAddress, long slicePagesCount) {
+        this.slicePagesAddress = slicePagesAddress;
+        this.slicePagesCount = slicePagesCount;
     }
 
     /**
@@ -368,6 +380,8 @@ public final class ColumnView {
         this.dictId = 0;
         this.auxAddress = auxAddress;
         this.auxSize = auxSize;
+        this.slicePagesAddress = 0;
+        this.slicePagesCount = 0;
         this.symbolTable = symbolTable;
         this.symbolOwner = null;
     }
@@ -423,6 +437,9 @@ public final class ColumnView {
         );
         if (layout == LAYOUT_DICT) {
             dictId = Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET);
+        } else if (layout == LAYOUT_VARCHAR_SLICE) {
+            slicePagesAddress = Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_SLICE_PAGES_OFFSET);
+            slicePagesCount = Unsafe.getLong(address + NativeExpressions.COLUMN_DESC_SLICE_PAGES_COUNT_OFFSET);
         }
         // Rust copies the types of the values with their entries
         hasRowArrayTypes = layout == LAYOUT_ARRAY;
@@ -438,8 +455,16 @@ public final class ColumnView {
      * when {@code isDecoded}, and returns true, or to an absent column when the memory has none, and returns false.
      */
     public boolean ofPage(PageFrameMemory memory, int columnIndex, int type, boolean isDecoded, @Nullable SymbolTable symbolTable) {
-        return ofPage(layoutOf(type, isDecoded), memory.getPageAddress(columnIndex), memory.getPageSize(columnIndex),
-                memory.getAuxPageAddress(columnIndex), memory.getAuxPageSize(columnIndex), symbolTable);
+        final int targetLayout = layoutOf(type, isDecoded);
+        if (!ofPage(targetLayout, memory.getPageAddress(columnIndex), memory.getPageSize(columnIndex),
+                memory.getAuxPageAddress(columnIndex), memory.getAuxPageSize(columnIndex), symbolTable)) {
+            return false;
+        }
+        if (targetLayout == LAYOUT_VARCHAR_SLICE && !memory.isAuxOnly(columnIndex)) {
+            slicePagesAddress = memory.getSlicePagesAddress(columnIndex);
+            slicePagesCount = memory.getSlicePagesCount(columnIndex);
+        }
+        return true;
     }
 
     /**
@@ -559,6 +584,8 @@ public final class ColumnView {
         Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_ERRORS_OFFSET, errors);
         Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET, errorCount);
         Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, layout == LAYOUT_DICT ? dictId : 0);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_SLICE_PAGES_OFFSET, layout == LAYOUT_VARCHAR_SLICE ? slicePagesAddress : 0);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_SLICE_PAGES_COUNT_OFFSET, layout == LAYOUT_VARCHAR_SLICE ? slicePagesCount : 0);
     }
 
     /**

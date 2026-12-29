@@ -282,12 +282,17 @@ pub struct ColumnDesc {
     /// The address of the [`SymbolsDesc`](crate::kernel::expr::symbols::SymbolsDesc)
     /// of a SYMBOL column's dictionary, or 0.
     pub symbols: u64,
+    /// Optional address of a contiguous `[u64; 2]` array of `[page_start_addr, page_byte_len]`
+    /// backing spans for `VARCHAR_SLICE` columns whose entries point across multiple pages, or 0.
+    pub slice_pages: u64,
+    /// Number of `[page_start_addr, page_byte_len]` entries at `slice_pages`, or 0.
+    pub slice_pages_count: u64,
 }
 
 // NativeExpressions.java writes or reads it at these places.
 assert_layout!(
     ColumnDesc,
-    80,
+    96,
     layout = 0,
     ty = 4,
     data = 8,
@@ -299,7 +304,9 @@ assert_layout!(
     identity_step = 52,
     errors = 56,
     error_count = 64,
-    symbols = 72
+    symbols = 72,
+    slice_pages = 80,
+    slice_pages_count = 88
 );
 
 impl Claim for ColumnDesc {}
@@ -815,7 +822,7 @@ impl PatternEncoding for Utf8 {
                 layout::VARCHAR => match_varchar_buffer::<Utf8, CHECKED, EXACT_CONTAINS>(
                     desc, column, cx, head, needle, f, is_valid, out,
                 ),
-                layout::VARCHAR_SLICE if desc.data != 0 && desc.data_size > 0 => {
+                layout::VARCHAR_SLICE if SliceBacking::from_desc(desc).is_some() => {
                     match_slice_buffer::<Utf8, CHECKED, EXACT_CONTAINS>(
                         desc, column, cx, head, needle, f, is_valid, out,
                     )
@@ -1154,20 +1161,39 @@ pub unsafe fn load_multi_contains_matches_cached(
         Sel::All(_) => true,
         Sel::Rows(sel_rows) => cx.rows >= 64 && sel_rows.len().saturating_mul(2) >= cx.rows,
     };
-    if desc.layout == layout::VARCHAR && is_dense_sel {
-        if cx.rows == 0 {
-            out.dense::<u8>(0)?;
-            return Ok(());
-        }
-        // SAFETY: forwarded to the caller.
-        if unsafe {
-            match_varchar_multi_buffer(desc, column, cx, prefilter, min_len, needles, out)?
-        } {
-            if desc.error_count > 0 {
-                // SAFETY: forwarded to the caller.
-                unsafe { fail_errors(desc, column, cx)? };
+    if is_dense_sel {
+        if desc.layout == layout::VARCHAR {
+            if cx.rows == 0 {
+                out.dense::<u8>(0)?;
+                return Ok(());
             }
-            return Ok(());
+            // SAFETY: forwarded to the caller.
+            if unsafe {
+                match_varchar_multi_buffer(desc, column, cx, prefilter, min_len, needles, out)?
+            } {
+                if desc.error_count > 0 {
+                    // SAFETY: forwarded to the caller.
+                    unsafe { fail_errors(desc, column, cx)? };
+                }
+                return Ok(());
+            }
+        } else if desc.layout == layout::VARCHAR_SLICE
+            && unsafe { SliceBacking::from_desc(desc) }.is_some()
+        {
+            if cx.rows == 0 {
+                out.dense::<u8>(0)?;
+                return Ok(());
+            }
+            // SAFETY: forwarded to the caller.
+            if unsafe {
+                match_slice_multi_buffer(desc, column, cx, prefilter, min_len, needles, out)?
+            } {
+                if desc.error_count > 0 {
+                    // SAFETY: forwarded to the caller.
+                    unsafe { fail_errors(desc, column, cx)? };
+                }
+                return Ok(());
+            }
         }
     }
     #[derive(Copy, Clone)]
@@ -5074,11 +5100,214 @@ impl SimdTask for StringClassRunBufferScan<'_> {
     }
 }
 
-/// SIMD task that scans one chunk of contiguous `VARCHAR_SLICE` entries whose pointers lie inside
-/// `[data.address, data.address + data.size)`.
+/// Backing memory spans for a `VARCHAR_SLICE` column: either a single contiguous buffer
+/// (`desc.data`/`desc.data_size`) or an ordered list of `[start_addr, byte_len]` pages
+/// (`desc.slice_pages`/`desc.slice_pages_count`).
+#[derive(Copy, Clone)]
+enum SliceBacking<'a> {
+    Single { start: u64, end: u64 },
+    Pages(&'a [[u64; 2]]),
+}
+
+impl<'a> SliceBacking<'a> {
+    /// Resolves `desc`'s backing page spans, or `None` when none are declared or invalid.
+    ///
+    /// # Safety
+    /// When `desc.slice_pages != 0 && desc.slice_pages_count > 0`, `desc.slice_pages` must point
+    /// to `desc.slice_pages_count` readable `[u64; 2]` entries valid for `'a`.
+    #[inline]
+    unsafe fn from_desc(desc: &ColumnDesc) -> Option<Self> {
+        if desc.data != 0 && desc.data_size > 0 {
+            let readable = Data { address: desc.data, size: desc.data_size }.readable();
+            let end = desc.data.checked_add(readable)?;
+            return Some(Self::Single { start: desc.data, end });
+        }
+        if desc.slice_pages != 0 && desc.slice_pages_count > 0 {
+            let count = usize::try_from(desc.slice_pages_count).ok()?;
+            let bytes = count.checked_mul(size_of::<[u64; 2]>())?;
+            if bytes > isize::MAX as usize
+                || !(desc.slice_pages as usize).is_multiple_of(align_of::<[u64; 2]>())
+            {
+                return None;
+            }
+            // SAFETY: caller guarantees `desc.slice_pages` points to `count` aligned `[u64; 2]`
+            // descriptors valid for the kernel call.
+            let pages =
+                unsafe { slice::from_raw_parts(desc.slice_pages as *const [u64; 2], count) };
+            return Some(Self::Pages(pages));
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn page_bounds(&self, idx: usize) -> Option<(u64, u64)> {
+        match *self {
+            Self::Single { start, end } => (idx == 0).then_some((start, end)),
+            Self::Pages(pages) => {
+                let &[start, len] = pages.get(idx)?;
+                if start == 0 || len == 0 || len > isize::MAX as u64 {
+                    return None;
+                }
+                let end = start.checked_add(len)?;
+                Some((start, end))
+            }
+        }
+    }
+
+    /// Finds a page containing `[address, addr_end)`, checking `cur_idx + 1` first for O(1)
+    /// sequential page transitions.
+    #[inline]
+    fn find_page(&self, cur_idx: usize, address: u64, addr_end: u64) -> Option<(usize, u64, u64)> {
+        let Self::Pages(pages) = *self else {
+            return None;
+        };
+        let next = cur_idx.wrapping_add(1);
+        if let Some((start, end)) = self.page_bounds(next) {
+            if address >= start && addr_end <= end {
+                return Some((next, start, end));
+            }
+        }
+        for idx in 0..pages.len() {
+            if idx == cur_idx || idx == next {
+                continue;
+            }
+            if let Some((start, end)) = self.page_bounds(idx) {
+                if address >= start && addr_end <= end {
+                    return Some((idx, start, end));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Scans rows `[start, start + n)` of a `VARCHAR_SLICE` column and invokes `scan_run` on each
+/// contiguous monotonic byte span within a single backing page. Crossing a page boundary flushes
+/// the accumulated run on the old page and opens a new run on the next page.
+///
+/// # Safety
+/// `start + n` lies within `entries.aux` and every page in `backing` stays valid for this call.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn for_each_slice_run(
+    entries: SliceEntries,
+    backing: SliceBacking<'_>,
+    cur_page: &mut usize,
+    start: usize,
+    n: usize,
+    min_len: usize,
+    max_len: usize,
+    mut scan_run: impl FnMut(&[u8], &[u16], &[u32], &[u32]),
+) -> Result<bool, BufferChunkStatus> {
+    let Some((mut page_start, mut page_end)) = backing.page_bounds(*cur_page) else {
+        return Err(BufferChunkStatus::Fallback);
+    };
+    let mut ool_rows = [0u16; BUFFER_CHUNK];
+    let mut ool_offs = [0u32; BUFFER_CHUNK];
+    let mut ool_ends = [0u32; BUFFER_CHUNK];
+    let mut ool_count = 0usize;
+    let mut first_off = 0u64;
+    let mut prev_end = 0u64;
+    let mut total_bytes = 0u64;
+    let mut has_ool = false;
+    let mut is_all_ascii = true;
+
+    for i in 0..n {
+        let physical = start + i;
+        // SAFETY: caller verified `start + n` lies within `entries.aux`.
+        let [low, address] =
+            unsafe { read_at::<[u64; 2]>(entries.aux, physical * SliceEntries::SIZE) };
+        if low & VARCHAR_NULL != 0 {
+            continue;
+        }
+        let size = (low as u32 >> 4) as usize;
+        if size < min_len || size > max_len || size == 0 {
+            continue;
+        }
+        if low & VARCHAR_ASCII == 0 {
+            is_all_ascii = false;
+        }
+        if address == 0 {
+            return Err(BufferChunkStatus::Malformed(physical));
+        }
+        let Some(addr_end) = address.checked_add(size as u64) else {
+            return Err(BufferChunkStatus::Malformed(physical));
+        };
+        if address < page_start || addr_end > page_end {
+            if ool_count > 0 {
+                let span = prev_end - first_off;
+                if page_start == 0
+                    || span == 0
+                    || span > total_bytes.saturating_mul(2).saturating_add(4096)
+                {
+                    return Err(BufferChunkStatus::Fallback);
+                }
+                // SAFETY: `first_off <= prev_end <= page_end - page_start` inside one page.
+                let buf = unsafe {
+                    slice::from_raw_parts((page_start + first_off) as *const u8, span as usize)
+                };
+                scan_run(
+                    buf,
+                    &ool_rows[..ool_count],
+                    &ool_offs[..ool_count],
+                    &ool_ends[..ool_count],
+                );
+                ool_count = 0;
+                has_ool = false;
+                total_bytes = 0;
+            }
+            let Some((next_idx, next_start, next_end)) =
+                backing.find_page(*cur_page, address, addr_end)
+            else {
+                return Err(BufferChunkStatus::Fallback);
+            };
+            *cur_page = next_idx;
+            page_start = next_start;
+            page_end = next_end;
+        }
+        let off = address - page_start;
+        let end = addr_end - page_start;
+        if !has_ool {
+            first_off = off;
+            prev_end = end;
+            has_ool = true;
+        } else if off < prev_end || end - first_off > u32::MAX as u64 {
+            return Err(BufferChunkStatus::Fallback);
+        } else {
+            prev_end = end;
+        }
+        ool_rows[ool_count] = i as u16;
+        ool_offs[ool_count] = (off - first_off) as u32;
+        ool_ends[ool_count] = (end - first_off) as u32;
+        ool_count += 1;
+        total_bytes += size as u64;
+    }
+
+    if ool_count > 0 {
+        let span = prev_end - first_off;
+        if page_start == 0 || span == 0 || span > total_bytes.saturating_mul(2).saturating_add(4096)
+        {
+            return Err(BufferChunkStatus::Fallback);
+        }
+        // SAFETY: `first_off <= prev_end <= page_end - page_start` inside one page.
+        let buf =
+            unsafe { slice::from_raw_parts((page_start + first_off) as *const u8, span as usize) };
+        scan_run(
+            buf,
+            &ool_rows[..ool_count],
+            &ool_offs[..ool_count],
+            &ool_ends[..ool_count],
+        );
+    }
+    Ok(is_all_ascii)
+}
+
+/// SIMD task that scans one chunk of contiguous `VARCHAR_SLICE` entries across one or more
+/// backing pages described by `backing`.
 struct SliceBufferScan<'a, const DIRECT_WRITE: bool, const HAS_FOLD: bool> {
     entries: SliceEntries,
-    data: Data,
+    backing: SliceBacking<'a>,
+    cur_page: &'a mut usize,
     start: usize,
     n: usize,
     min_len: usize,
@@ -5097,7 +5326,8 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
     fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
         let Self {
             entries,
-            data,
+            backing,
+            cur_page,
             start,
             n,
             min_len,
@@ -5106,210 +5336,73 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
             direct_out,
             candidates,
         } = self;
-        let data_start = data.address;
-        let Some(data_end) = data_start.checked_add(data.readable()) else {
-            return BufferChunkStatus::Fallback;
-        };
         let needle_len = needle.len();
         if needle_len == 0 {
             return BufferChunkStatus::Fallback;
         }
-        let mut ool_rows = [0u16; BUFFER_CHUNK];
-        let mut ool_offs = [0u32; BUFFER_CHUNK];
-        let mut ool_ends = [0u32; BUFFER_CHUNK];
-        let mut ool_count = 0usize;
-        let mut first_off = 0u64;
-        let mut prev_end = 0u64;
-        let mut total_bytes = 0u64;
-        let mut has_ool = false;
-
-        for i in 0..n {
-            let physical = start + i;
-            // SAFETY: caller verified `start + n` lies within `entries.aux`.
-            let [low, address] =
-                unsafe { read_at::<[u64; 2]>(entries.aux, physical * SliceEntries::SIZE) };
-            if low & VARCHAR_NULL != 0 {
-                continue;
-            }
-            let size = (low as u32 >> 4) as usize;
-            if size < min_len || size > max_len || size == 0 {
-                continue;
-            }
-            if address == 0 {
-                return BufferChunkStatus::Malformed(physical);
-            }
-            let Some(addr_end) = address.checked_add(size as u64) else {
-                return BufferChunkStatus::Malformed(physical);
-            };
-            if address < data_start || addr_end > data_end {
-                return BufferChunkStatus::Fallback;
-            }
-            let off = address - data_start;
-            let end = addr_end - data_start;
-            if !has_ool {
-                first_off = off;
-                prev_end = end;
-                has_ool = true;
-            } else if off < prev_end || end - first_off > u32::MAX as u64 {
-                return BufferChunkStatus::Fallback;
-            } else {
-                prev_end = end;
-            }
-            ool_rows[ool_count] = i as u16;
-            ool_offs[ool_count] = (off - first_off) as u32;
-            ool_ends[ool_count] = (end - first_off) as u32;
-            ool_count += 1;
-            total_bytes += size as u64;
-        }
-
-        if ool_count == 0 {
-            return BufferChunkStatus::Done;
-        }
-        let span = prev_end - first_off;
-        if data_start == 0 || span == 0 || span > total_bytes.saturating_mul(2).saturating_add(4096)
-        {
-            return BufferChunkStatus::Fallback;
-        }
-
-        // SAFETY: `first_off <= prev_end <= data.readable()` inside `data`.
-        let buf =
-            unsafe { slice::from_raw_parts((data_start + first_off) as *const u8, span as usize) };
-        let ool_ends_slice = &ool_ends[..ool_count];
-        let mut search_pos = 0usize;
-        let mut row_idx = 0usize;
-        while let Some(hit) = needle.find_in_buffer::<HAS_FOLD, _>(simd, buf, search_pos) {
-            row_idx = advance_ool_row(ool_ends_slice, row_idx, hit);
-            if row_idx >= ool_count {
-                break;
-            }
-            let r_off = ool_offs[row_idx] as usize;
-            let r_end = ool_ends[row_idx] as usize;
-            if hit < r_off {
-                search_pos = r_off;
-                continue;
-            }
-            if hit + needle_len > r_end {
-                row_idx += 1;
-                if row_idx >= ool_count {
-                    break;
-                }
-                search_pos = ool_offs[row_idx] as usize;
-                continue;
-            }
-            let i = ool_rows[row_idx] as usize;
-            if DIRECT_WRITE {
-                direct_out[i] = 1;
-            } else {
-                candidates[i >> 6] |= 1u64 << (i & 63);
-            }
-            row_idx += 1;
-            if row_idx >= ool_count {
-                break;
-            }
-            search_pos = ool_offs[row_idx] as usize;
-        }
-        BufferChunkStatus::Done
-    }
-}
-
-/// Helper extracting contiguous out-of-line row spans for a `VARCHAR_SLICE` chunk.
-enum SliceChunk<'a> {
-    Done,
-    Fallback,
-    Malformed(usize),
-    Ready {
-        buf: &'a [u8],
-        ool_count: usize,
-        is_all_ascii: bool,
-    },
-}
-
-/// Collects contiguous `VARCHAR_SLICE` row offsets inside `data` into caller-provided stack arrays.
-///
-/// # Safety
-/// `start + n` lies within `entries.aux` and `data` stays valid for the returned slice lifetime.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-unsafe fn collect_slice_chunk<'a>(
-    entries: SliceEntries,
-    data: Data,
-    start: usize,
-    n: usize,
-    min_len: usize,
-    ool_rows: &mut [u16; BUFFER_CHUNK],
-    ool_offs: &mut [u32; BUFFER_CHUNK],
-    ool_ends: &mut [u32; BUFFER_CHUNK],
-) -> SliceChunk<'a> {
-    let data_start = data.address;
-    let Some(data_end) = data_start.checked_add(data.readable()) else {
-        return SliceChunk::Fallback;
-    };
-    let mut ool_count = 0usize;
-    let mut first_off = 0u64;
-    let mut prev_end = 0u64;
-    let mut total_bytes = 0u64;
-    let mut has_ool = false;
-    let mut is_all_ascii = true;
-
-    for i in 0..n {
-        let physical = start + i;
-        // SAFETY: caller verified `start + n` lies within `entries.aux`.
-        let [low, address] =
-            unsafe { read_at::<[u64; 2]>(entries.aux, physical * SliceEntries::SIZE) };
-        if low & VARCHAR_NULL != 0 {
-            continue;
-        }
-        let size = (low as u32 >> 4) as usize;
-        if size < min_len || size == 0 {
-            continue;
-        }
-        if low & VARCHAR_ASCII == 0 {
-            is_all_ascii = false;
-        }
-        if address == 0 {
-            return SliceChunk::Malformed(physical);
-        }
-        let Some(addr_end) = address.checked_add(size as u64) else {
-            return SliceChunk::Malformed(physical);
+        // SAFETY: caller verified `start + n` lies within `entries.aux` and `backing` is live.
+        let res = unsafe {
+            for_each_slice_run(
+                entries,
+                backing,
+                cur_page,
+                start,
+                n,
+                min_len,
+                max_len,
+                |buf, ool_rows, ool_offs, ool_ends| {
+                    let ool_count = ool_rows.len();
+                    let mut search_pos = 0usize;
+                    let mut row_idx = 0usize;
+                    while let Some(hit) =
+                        needle.find_in_buffer::<HAS_FOLD, _>(simd, buf, search_pos)
+                    {
+                        row_idx = advance_ool_row(ool_ends, row_idx, hit);
+                        if row_idx >= ool_count {
+                            break;
+                        }
+                        let r_off = ool_offs[row_idx] as usize;
+                        let r_end = ool_ends[row_idx] as usize;
+                        if hit < r_off {
+                            search_pos = r_off;
+                            continue;
+                        }
+                        if hit + needle_len > r_end {
+                            row_idx += 1;
+                            if row_idx >= ool_count {
+                                break;
+                            }
+                            search_pos = ool_offs[row_idx] as usize;
+                            continue;
+                        }
+                        let i = ool_rows[row_idx] as usize;
+                        if DIRECT_WRITE {
+                            direct_out[i] = 1;
+                        } else {
+                            candidates[i >> 6] |= 1u64 << (i & 63);
+                        }
+                        row_idx += 1;
+                        if row_idx >= ool_count {
+                            break;
+                        }
+                        search_pos = ool_offs[row_idx] as usize;
+                    }
+                },
+            )
         };
-        if address < data_start || addr_end > data_end {
-            return SliceChunk::Fallback;
+        match res {
+            Ok(_) => BufferChunkStatus::Done,
+            Err(status) => status,
         }
-        let off = address - data_start;
-        let end = addr_end - data_start;
-        if !has_ool {
-            first_off = off;
-            prev_end = end;
-            has_ool = true;
-        } else if off < prev_end || end - first_off > u32::MAX as u64 {
-            return SliceChunk::Fallback;
-        } else {
-            prev_end = end;
-        }
-        ool_rows[ool_count] = i as u16;
-        ool_offs[ool_count] = (off - first_off) as u32;
-        ool_ends[ool_count] = (end - first_off) as u32;
-        ool_count += 1;
-        total_bytes += size as u64;
     }
-
-    if ool_count == 0 {
-        return SliceChunk::Done;
-    }
-    let span = prev_end - first_off;
-    if data_start == 0 || span == 0 || span > total_bytes.saturating_mul(2).saturating_add(4096) {
-        return SliceChunk::Fallback;
-    }
-    // SAFETY: `first_off <= prev_end <= data.readable()` inside `data`.
-    let buf =
-        unsafe { slice::from_raw_parts((data_start + first_off) as *const u8, span as usize) };
-    SliceChunk::Ready { buf, ool_count, is_all_ascii }
 }
 
-/// SIMD task that scans one contiguous `VARCHAR_SLICE` chunk with a Teddy multi-needle prefilter.
+/// SIMD task that scans one contiguous `VARCHAR_SLICE` chunk across one or more backing pages
+/// with a Teddy multi-needle prefilter.
 struct SliceMultiBufferScan<'a> {
     entries: SliceEntries,
-    data: Data,
+    backing: SliceBacking<'a>,
+    cur_page: &'a mut usize,
     start: usize,
     n: usize,
     min_len: usize,
@@ -5325,7 +5418,8 @@ impl SimdTask for SliceMultiBufferScan<'_> {
     fn run<S: Simd>(self, _simd: S) -> BufferChunkStatus {
         let Self {
             entries,
-            data,
+            backing,
+            cur_page,
             start,
             n,
             min_len,
@@ -5342,75 +5436,72 @@ impl SimdTask for SliceMultiBufferScan<'_> {
                 BufferChunkStatus::Fallback
             };
         }
-        let mut ool_rows = [0u16; BUFFER_CHUNK];
-        let mut ool_offs = [0u32; BUFFER_CHUNK];
-        let mut ool_ends = [0u32; BUFFER_CHUNK];
-        // SAFETY: caller verified `start + n` lies within `entries.aux`.
-        let (buf, ool_count, ascii) = match unsafe {
-            collect_slice_chunk(
+        // SAFETY: caller verified `start + n` lies within `entries.aux` and `backing` is live.
+        let res = unsafe {
+            for_each_slice_run(
                 entries,
-                data,
+                backing,
+                cur_page,
                 start,
                 n,
                 min_len,
-                &mut ool_rows,
-                &mut ool_offs,
-                &mut ool_ends,
+                usize::MAX,
+                |buf, ool_rows, ool_offs, ool_ends| {
+                    let ool_count = ool_rows.len();
+                    let total = buf.len();
+                    let mut pos = 0usize;
+                    let mut row_idx = 0usize;
+                    while pos < total {
+                        let Some(span) = prefilter.find(buf, RegexSpan { start: pos, end: total })
+                        else {
+                            break;
+                        };
+                        row_idx = advance_ool_row(ool_ends, row_idx, span.start);
+                        if row_idx >= ool_count {
+                            break;
+                        }
+                        let r_off = ool_offs[row_idx] as usize;
+                        let r_end = ool_ends[row_idx] as usize;
+                        if span.start < r_off {
+                            pos = r_off;
+                            continue;
+                        }
+                        let i = ool_rows[row_idx] as usize;
+                        if span.end <= r_end
+                            || prefilter
+                                .find(
+                                    &buf[span.start..r_end],
+                                    RegexSpan { start: 0, end: r_end - span.start },
+                                )
+                                .is_some()
+                        {
+                            candidates[i >> 6] |= 1u64 << (i & 63);
+                        }
+                        row_idx += 1;
+                        if row_idx >= ool_count {
+                            break;
+                        }
+                        pos = ool_offs[row_idx] as usize;
+                    }
+                },
             )
-        } {
-            SliceChunk::Done => {
-                *is_all_ascii = true;
-                return BufferChunkStatus::Done;
-            }
-            SliceChunk::Fallback => return BufferChunkStatus::Fallback,
-            SliceChunk::Malformed(physical) => return BufferChunkStatus::Malformed(physical),
-            SliceChunk::Ready { buf, ool_count, is_all_ascii } => (buf, ool_count, is_all_ascii),
         };
-        *is_all_ascii = ascii;
-        let total = buf.len();
-        let ool_ends_slice = &ool_ends[..ool_count];
-        let mut pos = 0usize;
-        let mut row_idx = 0usize;
-        while pos < total {
-            let Some(span) = prefilter.find(buf, RegexSpan { start: pos, end: total }) else {
-                break;
-            };
-            row_idx = advance_ool_row(ool_ends_slice, row_idx, span.start);
-            if row_idx >= ool_count {
-                break;
+        match res {
+            Ok(ascii) => {
+                *is_all_ascii = ascii;
+                BufferChunkStatus::Done
             }
-            let r_off = ool_offs[row_idx] as usize;
-            let r_end = ool_ends[row_idx] as usize;
-            if span.start < r_off {
-                pos = r_off;
-                continue;
-            }
-            let i = ool_rows[row_idx] as usize;
-            if span.end <= r_end
-                || prefilter
-                    .find(
-                        &buf[span.start..r_end],
-                        RegexSpan { start: 0, end: r_end - span.start },
-                    )
-                    .is_some()
-            {
-                candidates[i >> 6] |= 1u64 << (i & 63);
-            }
-            row_idx += 1;
-            if row_idx >= ool_count {
-                break;
-            }
-            pos = ool_offs[row_idx] as usize;
+            Err(status) => status,
         }
-        BufferChunkStatus::Done
     }
 }
 
-/// SIMD task that scans one contiguous `VARCHAR_SLICE` chunk for runs of `>= min_run` consecutive
-/// bytes in `set` (e.g. `[0-9]{6}`).
+/// SIMD task that scans one contiguous `VARCHAR_SLICE` chunk across one or more backing pages
+/// for runs of `>= min_run` consecutive bytes in `set` (e.g. `[0-9]{6}`).
 struct SliceClassRunBufferScan<'a> {
     entries: SliceEntries,
-    data: Data,
+    backing: SliceBacking<'a>,
+    cur_page: &'a mut usize,
     start: usize,
     n: usize,
     set: &'a RegexByteSet,
@@ -5426,7 +5517,8 @@ impl SimdTask for SliceClassRunBufferScan<'_> {
     fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
         let Self {
             entries,
-            data,
+            backing,
+            cur_page,
             start,
             n,
             set,
@@ -5443,62 +5535,57 @@ impl SimdTask for SliceClassRunBufferScan<'_> {
                 BufferChunkStatus::Fallback
             };
         }
-        let mut ool_rows = [0u16; BUFFER_CHUNK];
-        let mut ool_offs = [0u32; BUFFER_CHUNK];
-        let mut ool_ends = [0u32; BUFFER_CHUNK];
-        // SAFETY: caller verified `start + n` lies within `entries.aux`.
-        let (buf, ool_count, ascii) = match unsafe {
-            collect_slice_chunk(
+        // SAFETY: caller verified `start + n` lies within `entries.aux` and `backing` is live.
+        let res = unsafe {
+            for_each_slice_run(
                 entries,
-                data,
+                backing,
+                cur_page,
                 start,
                 n,
                 min_run,
-                &mut ool_rows,
-                &mut ool_offs,
-                &mut ool_ends,
+                usize::MAX,
+                |buf, ool_rows, ool_offs, ool_ends| {
+                    let ool_count = ool_rows.len();
+                    let mut search_pos = 0usize;
+                    let mut row_idx = 0usize;
+                    while let Some(hit) = set.find_run_bytes(simd, buf, search_pos, min_run) {
+                        row_idx = advance_ool_row(ool_ends, row_idx, hit);
+                        if row_idx >= ool_count {
+                            break;
+                        }
+                        let r_off = ool_offs[row_idx] as usize;
+                        let r_end = ool_ends[row_idx] as usize;
+                        if hit < r_off {
+                            search_pos = r_off;
+                            continue;
+                        }
+                        if hit + min_run > r_end {
+                            row_idx += 1;
+                            if row_idx >= ool_count {
+                                break;
+                            }
+                            search_pos = ool_offs[row_idx] as usize;
+                            continue;
+                        }
+                        let i = ool_rows[row_idx] as usize;
+                        candidates[i >> 6] |= 1u64 << (i & 63);
+                        row_idx += 1;
+                        if row_idx >= ool_count {
+                            break;
+                        }
+                        search_pos = ool_offs[row_idx] as usize;
+                    }
+                },
             )
-        } {
-            SliceChunk::Done => {
-                *is_all_ascii = true;
-                return BufferChunkStatus::Done;
-            }
-            SliceChunk::Fallback => return BufferChunkStatus::Fallback,
-            SliceChunk::Malformed(physical) => return BufferChunkStatus::Malformed(physical),
-            SliceChunk::Ready { buf, ool_count, is_all_ascii } => (buf, ool_count, is_all_ascii),
         };
-        *is_all_ascii = ascii;
-        let ool_ends_slice = &ool_ends[..ool_count];
-        let mut search_pos = 0usize;
-        let mut row_idx = 0usize;
-        while let Some(hit) = set.find_run_bytes(simd, buf, search_pos, min_run) {
-            row_idx = advance_ool_row(ool_ends_slice, row_idx, hit);
-            if row_idx >= ool_count {
-                break;
+        match res {
+            Ok(ascii) => {
+                *is_all_ascii = ascii;
+                BufferChunkStatus::Done
             }
-            let r_off = ool_offs[row_idx] as usize;
-            let r_end = ool_ends[row_idx] as usize;
-            if hit < r_off {
-                search_pos = r_off;
-                continue;
-            }
-            if hit + min_run > r_end {
-                row_idx += 1;
-                if row_idx >= ool_count {
-                    break;
-                }
-                search_pos = ool_offs[row_idx] as usize;
-                continue;
-            }
-            let i = ool_rows[row_idx] as usize;
-            candidates[i >> 6] |= 1u64 << (i & 63);
-            row_idx += 1;
-            if row_idx >= ool_count {
-                break;
-            }
-            search_pos = ool_offs[row_idx] as usize;
+            Err(status) => status,
         }
-        BufferChunkStatus::Done
     }
 }
 
@@ -6214,7 +6301,9 @@ unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT
     let Mapping::Run { start, step: 1 } = mapping else {
         return Ok(BufferOutcome::Unhandled);
     };
-    let data = Data { address: desc.data, size: desc.data_size };
+    let Some(backing) = (unsafe { SliceBacking::from_desc(desc) }) else {
+        return Ok(BufferOutcome::Unhandled);
+    };
     let start = start as usize;
     let rows = cx.rows;
     let values = out.dense::<u8>(rows)?;
@@ -6228,6 +6317,7 @@ unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT
     let mut sel_pos = 0usize;
     let mut candidate_total = 0usize;
     let mut has_fallback = false;
+    let mut cur_page = 0usize;
     let mut chunk_start = 0usize;
     while chunk_start < rows {
         let n = (rows - chunk_start).min(BUFFER_CHUNK);
@@ -6243,7 +6333,8 @@ unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT
                 cx.tier,
                 SliceBufferScan::<true, false> {
                     entries,
-                    data,
+                    backing,
+                    cur_page: &mut cur_page,
                     start: start + chunk_start,
                     n,
                     min_len,
@@ -6257,7 +6348,8 @@ unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT
                 cx.tier,
                 SliceBufferScan::<true, true> {
                     entries,
-                    data,
+                    backing,
+                    cur_page: &mut cur_page,
                     start: start + chunk_start,
                     n,
                     min_len,
@@ -6271,7 +6363,8 @@ unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT
                 cx.tier,
                 SliceBufferScan::<false, false> {
                     entries,
-                    data,
+                    backing,
+                    cur_page: &mut cur_page,
                     start: start + chunk_start,
                     n,
                     min_len,
@@ -6285,7 +6378,8 @@ unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT
                 cx.tier,
                 SliceBufferScan::<false, true> {
                     entries,
-                    data,
+                    backing,
+                    cur_page: &mut cur_page,
                     start: start + chunk_start,
                     n,
                     min_len,
@@ -6363,6 +6457,121 @@ unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT
         Some(candidate_total)
     };
     Ok(BufferOutcome::Handled(measured))
+}
+
+/// Evaluates `load_multi_contains_matches_cached` over `VARCHAR_SLICE` columns backed by one or
+/// more contiguous pages using Teddy multi-needle SIMD scanning.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn match_slice_multi_buffer(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    prefilter: &MultiPrefilter,
+    min_len: usize,
+    needles: &[SearchNeedle<Utf8>],
+    out: &mut Vector,
+) -> KernelResult<bool> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<SliceEntries>(desc, column, cx) }?;
+    let Mapping::Run { start, step: 1 } = mapping else {
+        return Ok(false);
+    };
+    let Some(backing) = (unsafe { SliceBacking::from_desc(desc) }) else {
+        return Ok(false);
+    };
+    let start = start as usize;
+    let rows = cx.rows;
+    let values = out.dense::<u8>(rows)?;
+    values.fill(0);
+    let sel_rows = match cx.sel {
+        Sel::All(_) => None,
+        Sel::Rows(list) => Some(list),
+    };
+    #[derive(Copy, Clone)]
+    struct MultiVerify<'a>(&'a [SearchNeedle<Utf8>]);
+    impl TextPred<u8> for MultiVerify<'_> {
+        #[inline(always)]
+        fn test<S: Simd>(self, simd: S, text: &[u8], _: bool) -> bool {
+            self.0.iter().any(|n| n.find_with(simd, text, 0).is_some())
+        }
+    }
+    let mut sel_pos = 0usize;
+    let mut cur_page = 0usize;
+    let mut chunk_start = 0usize;
+    while chunk_start < rows {
+        let n = (rows - chunk_start).min(BUFFER_CHUNK);
+        let chunk_sel = sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
+        if chunk_sel.is_some_and(|list| list.is_empty()) {
+            chunk_start += n;
+            continue;
+        }
+        let mut candidates = [0u64; CANDIDATE_WORDS];
+        let direct_out = &mut values[chunk_start..chunk_start + n];
+        let mut is_all_ascii = false;
+        let status = dispatch(
+            cx.tier,
+            SliceMultiBufferScan {
+                entries,
+                backing,
+                cur_page: &mut cur_page,
+                start: start + chunk_start,
+                n,
+                min_len,
+                prefilter,
+                candidates: &mut candidates,
+                is_all_ascii: &mut is_all_ascii,
+            },
+        );
+        match status {
+            BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
+                return Err(outside(desc, column, physical));
+            }
+            BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
+                direct_out.fill(0);
+                if let Err(physical) = dispatch(
+                    cx.tier,
+                    SliceBufferVerify::<Utf8, _, _, false, false> {
+                        entries,
+                        start: start + chunk_start,
+                        chunk_start,
+                        chunk_sel,
+                        min_len,
+                        max_len: usize::MAX,
+                        direct_out,
+                        candidates: &candidates,
+                        is_fallback: true,
+                        f: MultiVerify(needles),
+                        is_valid: #[inline(always)]
+                        |_: &[u8]| true,
+                        encoding: std::marker::PhantomData,
+                    },
+                ) {
+                    return Err(outside(desc, column, physical));
+                }
+            }
+            BufferChunkStatus::Done => {
+                if let Some(list) = chunk_sel {
+                    let mask = build_chunk_sel_mask(list, chunk_start);
+                    for w in 0..CANDIDATE_WORDS {
+                        candidates[w] &= mask[w];
+                    }
+                }
+                for (word_idx, &word) in candidates.iter().enumerate() {
+                    let mut bits = word;
+                    let base = word_idx << 6;
+                    while bits != 0 {
+                        let i = base + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        direct_out[i] = 1;
+                    }
+                }
+            }
+        }
+        chunk_start += n;
+    }
+    Ok(true)
 }
 
 struct SliceBufferVerify<'a, E, F, V, const CHECKED: bool, const EXACT_CONTAINS: bool> {
@@ -6941,8 +7150,8 @@ unsafe fn regex_over_slice<
         Sel::Rows(sel_rows) => cx.rows >= 64 && sel_rows.len().saturating_mul(2) >= cx.rows,
     };
     if let (Some(pf), true, &Mapping::Run { start, step: 1 }) = (prefilter, is_dense_sel, mapping) {
-        let is_bufferable = desc.data != 0
-            && desc.data_size > 0
+        let backing = unsafe { SliceBacking::from_desc(desc) };
+        let is_bufferable = backing.is_some()
             && match pf {
                 RegexPrefilter::Single(needle) => E::as_utf8(needle).is_some(),
                 RegexPrefilter::Multi { .. } | RegexPrefilter::ClassRun { .. } => {
@@ -6950,9 +7159,8 @@ unsafe fn regex_over_slice<
                 }
                 RegexPrefilter::AnchoredPrefixes(_) | RegexPrefilter::AnchoredSuffix(_) => false,
             };
-        if is_bufferable {
+        if let (true, Some(backing)) = (is_bufferable, backing) {
             values.fill(miss_val);
-            let data = Data { address: desc.data, size: desc.data_size };
             let start = start as usize;
             let rows = cx.rows;
             let sel_rows = match cx.sel {
@@ -6960,6 +7168,7 @@ unsafe fn regex_over_slice<
                 Sel::Rows(list) => Some(list),
             };
             let mut sel_pos = 0usize;
+            let mut cur_page = 0usize;
             let mut chunk_start = 0usize;
             let failures = &mut *cx.failures;
             while chunk_start < rows {
@@ -6986,7 +7195,8 @@ unsafe fn regex_over_slice<
                                 tier,
                                 SliceBufferScan::<false, true> {
                                     entries,
-                                    data,
+                                    backing,
+                                    cur_page: &mut cur_page,
                                     start: start + chunk_start,
                                     n,
                                     min_len,
@@ -7001,7 +7211,8 @@ unsafe fn regex_over_slice<
                                 tier,
                                 SliceBufferScan::<false, false> {
                                     entries,
-                                    data,
+                                    backing,
+                                    cur_page: &mut cur_page,
                                     start: start + chunk_start,
                                     n,
                                     min_len,
@@ -7019,7 +7230,8 @@ unsafe fn regex_over_slice<
                             tier,
                             SliceMultiBufferScan {
                                 entries,
-                                data,
+                                backing,
+                                cur_page: &mut cur_page,
                                 start: start + chunk_start,
                                 n,
                                 min_len,
@@ -7038,7 +7250,8 @@ unsafe fn regex_over_slice<
                             tier,
                             SliceClassRunBufferScan {
                                 entries,
-                                data,
+                                backing,
+                                cur_page: &mut cur_page,
                                 start: start + chunk_start,
                                 n,
                                 set,
@@ -12877,6 +13090,226 @@ mod tests {
         assert_eq!(
             values::<u8>(&st_re.outputs()[1], codes_4.len()),
             &[1, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn varchar_slice_multi_page_simd_like_ilike_multi_and_regex() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::tests::{state_on, tiers, values, Writer};
+
+        // Build 4 distinct heap-allocated backing pages (simulating multi-page Parquet SharedPages)
+        // with DLBA-style 0-byte spacing and PLAIN-style 4-byte length-prefix gaps, crossing page
+        // boundaries well inside a 256-row BUFFER_CHUNK, plus NULLs, empty strings, and UTF-8.
+        let mut page0 = Vec::<u8>::new();
+        let mut page1 = Vec::<u8>::new();
+        let mut page2 = Vec::<u8>::new();
+        let mut page3 = Vec::<u8>::new();
+
+        let total_rows = 600usize;
+        let mut expected_like = vec![0u8; total_rows];
+        let mut expected_ilike = vec![0u8; total_rows];
+        let mut expected_multi = vec![0u8; total_rows];
+        let mut expected_class = vec![0u8; total_rows];
+        let mut row_texts: Vec<Option<(usize, usize, usize, bool)>> =
+            Vec::with_capacity(total_rows);
+
+        for i in 0..total_rows {
+            if i % 19 == 0 {
+                row_texts.push(None);
+                continue;
+            }
+            if i % 23 == 0 {
+                row_texts.push(Some((i / 150, 0, 0, true)));
+                continue;
+            }
+            let text: Vec<u8> = match i % 11 {
+                0 => format!("https://search.google.com/item/{i:04}").into_bytes(),
+                1 => format!("https://SEARCH.GOOGLE.COM/item/{i:04}").into_bytes(),
+                2 => format!("https://yandex.ru/path/{i:04}").into_bytes(),
+                3 => format!("order_id=987654_{i}").into_bytes(),
+                4 => format!("café_google_🚀_{i}").into_bytes(),
+                _ => format!("https://example.org/p/{i:04}/plain_payload").into_bytes(),
+            };
+            let is_ascii = text.is_ascii();
+            let s = std::str::from_utf8(&text).unwrap();
+            expected_like[i] = u8::from(s.contains("google"));
+            expected_ilike[i] = u8::from(s.to_ascii_lowercase().contains("google"));
+            expected_multi[i] = u8::from(s.contains("google") || s.contains("yandex"));
+            expected_class[i] = u8::from(
+                s.as_bytes()
+                    .windows(6)
+                    .any(|w| w.iter().all(|b| b.is_ascii_digit())),
+            );
+            let page_idx = (i / 150).min(3);
+            let page = match page_idx {
+                0 => &mut page0,
+                1 => &mut page1,
+                2 => &mut page2,
+                _ => &mut page3,
+            };
+            // Alternate 0-byte (DLBA) and 4-byte (PLAIN length header) spacing across pages.
+            if page_idx % 2 == 1 {
+                page.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            }
+            let off = page.len();
+            page.extend_from_slice(&text);
+            row_texts.push(Some((page_idx, off, text.len(), is_ascii)));
+        }
+
+        let pages: [[u64; 2]; 4] = [
+            [page0.as_ptr() as u64, page0.len() as u64],
+            [page1.as_ptr() as u64, page1.len() as u64],
+            [page2.as_ptr() as u64, page2.len() as u64],
+            [page3.as_ptr() as u64, page3.len() as u64],
+        ];
+        let mut aux = Vec::<[u64; 2]>::with_capacity(total_rows);
+        for spec in &row_texts {
+            match *spec {
+                None => aux.push([VARCHAR_NULL, 0]),
+                Some((_, _, 0, _)) => aux.push([VARCHAR_ASCII, 0]),
+                Some((page_idx, off, len, is_ascii)) => {
+                    let header = ((len as u64) << 4) | if is_ascii { 3 } else { 1 };
+                    let addr = pages[page_idx][0] + off as u64;
+                    aux.push([header, addr]);
+                }
+            }
+        }
+
+        let multi_page_desc = ColumnDesc {
+            layout: layout::VARCHAR_SLICE,
+            ty: SqlType::VARCHAR.code(),
+            data: 0,
+            data_size: 0,
+            aux: aux.as_ptr() as u64,
+            aux_size: (aux.len() * 16) as u64,
+            identity_step: 1,
+            slice_pages: pages.as_ptr() as u64,
+            slice_pages_count: pages.len() as u64,
+            ..ColumnDesc::default()
+        };
+
+        let tas = TestAllocatorState::new();
+        // 1. LIKE '%google%'
+        let mut w_like = Writer::default();
+        let col = w_like.column(0, SqlType::VARCHAR);
+        let pat = w_like.constant(
+            SqlType::STRING,
+            &crate::kernel::expr::tests::layouts::utf16("%google%"),
+        );
+        let root = w_like.call("LIKE", SqlType::BOOLEAN, &[col, pat]);
+        w_like.root(root);
+
+        // 2. ILIKE '%GOOGLE%'
+        let mut w_ilike = Writer::default();
+        let col = w_ilike.column(0, SqlType::VARCHAR);
+        let pat = w_ilike.constant(
+            SqlType::STRING,
+            &crate::kernel::expr::tests::layouts::utf16("%GOOGLE%"),
+        );
+        let root = w_ilike.call("ILIKE", SqlType::BOOLEAN, &[col, pat]);
+        w_ilike.root(root);
+
+        // 3. Multi-contains OR: LIKE '%google%' OR LIKE '%yandex%'
+        let mut w_multi = Writer::default();
+        let col1 = w_multi.column(0, SqlType::VARCHAR);
+        let p1 = w_multi.constant(
+            SqlType::STRING,
+            &crate::kernel::expr::tests::layouts::utf16("%google%"),
+        );
+        let col2 = w_multi.column(0, SqlType::VARCHAR);
+        let p2 = w_multi.constant(
+            SqlType::STRING,
+            &crate::kernel::expr::tests::layouts::utf16("%yandex%"),
+        );
+        let l1 = w_multi.call("LIKE", SqlType::BOOLEAN, &[col1, p1]);
+        let l2 = w_multi.call("LIKE", SqlType::BOOLEAN, &[col2, p2]);
+        let root = w_multi.call("OR", SqlType::BOOLEAN, &[l1, l2]);
+        w_multi.root(root);
+
+        // 4. Regex class-run prefilter: ~ '[0-9]{6}'
+        let mut w_re = Writer::default();
+        let col = w_re.column(0, SqlType::VARCHAR);
+        let pre = w_re.constant(
+            SqlType::STRING,
+            &crate::kernel::expr::tests::layouts::utf16("[0-9]{6}"),
+        );
+        let root = w_re.instr(
+            "MATCH",
+            0,
+            SqlType::BOOLEAN,
+            &[col, pre],
+            &[
+                SqlType::VARCHAR.code() as i64,
+                SqlType::STRING.code() as i64,
+                0,
+            ],
+        );
+        w_re.root(root);
+
+        for tier in tiers() {
+            for (writer, expected, label) in [
+                (&w_like, &expected_like, "LIKE"),
+                (&w_ilike, &expected_ilike, "ILIKE"),
+                (&w_multi, &expected_multi, "MULTI_OR"),
+                (&w_re, &expected_class, "REGEX_CLASS_RUN"),
+            ] {
+                let mut st = state_on(writer, tier, &tas);
+                st.open().unwrap();
+                unsafe { st.evaluate(&[multi_page_desc], total_rows) }.unwrap();
+                assert_eq!(
+                    values::<u8>(&st.outputs()[0], total_rows),
+                    expected.as_slice(),
+                    "{label} multi-page mismatch on {tier:?}"
+                );
+                // Also test starting mid-batch (identity_start = 160, starting on page 1!).
+                let offset_desc = ColumnDesc { identity_start: 160, ..multi_page_desc };
+                unsafe { st.evaluate(&[offset_desc], total_rows - 160) }.unwrap();
+                assert_eq!(
+                    values::<u8>(&st.outputs()[0], total_rows - 160),
+                    &expected[160..],
+                    "{label} offset multi-page mismatch on {tier:?}"
+                );
+            }
+        }
+
+        // 5. Fallback / defensive handling: unaligned slice_pages, invalid/zero page entry,
+        // non-monotonic row pointers (RLE dict order) must all fall back cleanly to exact results.
+        let mut st_like = state_on(&w_like, crate::kernel::simd::Tier::detect(), &tas);
+        st_like.open().unwrap();
+        let unaligned_desc = ColumnDesc {
+            slice_pages: pages.as_ptr() as u64 + 1,
+            slice_pages_count: 1,
+            ..multi_page_desc
+        };
+        unsafe { st_like.evaluate(&[unaligned_desc], total_rows) }.unwrap();
+        assert_eq!(
+            values::<u8>(&st_like.outputs()[0], total_rows),
+            expected_like.as_slice()
+        );
+
+        let zero_page: [[u64; 2]; 1] = [[0, 0]];
+        let bad_entry_desc = ColumnDesc {
+            slice_pages: zero_page.as_ptr() as u64,
+            slice_pages_count: 1,
+            ..multi_page_desc
+        };
+        unsafe { st_like.evaluate(&[bad_entry_desc], total_rows) }.unwrap();
+        assert_eq!(
+            values::<u8>(&st_like.outputs()[0], total_rows),
+            expected_like.as_slice()
+        );
+
+        // Non-monotonic pointers (reversed aux) must fall back cleanly and match reversed expectation.
+        let mut rev_aux = aux.clone();
+        rev_aux.reverse();
+        let mut rev_expected = expected_like.clone();
+        rev_expected.reverse();
+        let rev_desc = ColumnDesc { aux: rev_aux.as_ptr() as u64, ..multi_page_desc };
+        unsafe { st_like.evaluate(&[rev_desc], total_rows) }.unwrap();
+        assert_eq!(
+            values::<u8>(&st_like.outputs()[0], total_rows),
+            rev_expected.as_slice()
         );
     }
 }

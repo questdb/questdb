@@ -68,6 +68,8 @@ const EMPTY_COLUMN_DESC: ColumnDesc = ColumnDesc {
     errors: 0,
     error_count: 0,
     symbols: 0,
+    slice_pages: 0,
+    slice_pages_count: 0,
 };
 
 /// Synthetic identity sequence `0, 1, 2, ...` used with `id_base` to pass group indices into the
@@ -85,6 +87,8 @@ const COUNTING_IDS: ColumnDesc = ColumnDesc {
     errors: 0,
     error_count: 0,
     symbols: 0,
+    slice_pages: 0,
+    slice_pages_count: 0,
 };
 
 /// L1/L2-hot chunk width for small-LIMIT Top-N streaming so per-worker staging buffers stay tiny.

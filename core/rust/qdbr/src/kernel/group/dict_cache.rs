@@ -75,6 +75,8 @@ pub fn synthetic_dict_desc(orig: &ColumnDesc, codes: &[i32]) -> ColumnDesc {
         errors: 0,
         error_count: 0,
         symbols: orig.symbols,
+        slice_pages: 0,
+        slice_pages_count: 0,
     }
 }
 

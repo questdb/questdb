@@ -312,10 +312,8 @@ impl Decode {
             row_group_index: 0,
             reset_bufs: true,
             records_top_rows: false,
-            window: (path == Path::Window).then(|| WindowDecode {
-                progress: self.progress.chunk(column as i32),
-                pages: &mut self.pages,
-            }),
+            window: (path == Path::Window)
+                .then(|| WindowDecode::of(&mut self.progress, column as i32, &mut self.pages)),
             offset_index,
             page_index: None,
             col_index: column,

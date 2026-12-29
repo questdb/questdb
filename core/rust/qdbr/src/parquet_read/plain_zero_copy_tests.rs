@@ -1817,7 +1817,7 @@ fn zero_copy_disqualifiers_1_2_3_4_7_and_lifecycle_reset() -> ParquetResult<()> 
         0,
         true,
         false,
-        Some(WindowDecode { progress: progress.chunk(0), pages: &mut wp }),
+        Some(WindowDecode::of(&mut progress, 0, &mut wp)),
         Some(&oi),
         None,
         0,

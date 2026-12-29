@@ -388,6 +388,8 @@ fn load_placed_allows_zero_rows_with_null_memory() {
             errors: 0,
             error_count: 0,
             symbols: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         };
         let placed = Placed {
             rows: 0,

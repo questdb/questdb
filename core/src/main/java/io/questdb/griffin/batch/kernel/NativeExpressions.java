@@ -84,7 +84,9 @@ public final class NativeExpressions {
     public static final int COLUMN_DESC_IDENTITY_STEP_OFFSET = 52;
     public static final int COLUMN_DESC_INDEX_OFFSET = 40;
     public static final int COLUMN_DESC_LAYOUT_OFFSET = 0;
-    public static final int COLUMN_DESC_SIZE = 80;
+    public static final int COLUMN_DESC_SIZE = 96;
+    public static final int COLUMN_DESC_SLICE_PAGES_COUNT_OFFSET = 88;
+    public static final int COLUMN_DESC_SLICE_PAGES_OFFSET = 80;
     public static final int COLUMN_DESC_SYMBOLS_OFFSET = 72;
     public static final int COLUMN_DESC_TYPE_OFFSET = 4;
     /**

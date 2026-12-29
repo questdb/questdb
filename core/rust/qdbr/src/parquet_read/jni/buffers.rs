@@ -1,5 +1,5 @@
 use crate::allocator::QdbAllocator;
-use crate::parquet_read::decode_progress::SharedPage;
+use crate::parquet_read::decode_progress::{DecodeProgress, SharedPage};
 use crate::parquet_read::{ColumnChunkBuffers, ExternalColumnView, RowGroupBuffers};
 use jni::objects::JClass;
 use jni::JNIEnv;
@@ -121,6 +121,19 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuff
 
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_resetWithProgress(
+    _env: JNIEnv,
+    _class: JClass,
+    buffers: *mut RowGroupBuffers,
+    progress: *mut DecodeProgress,
+) {
+    if let Some(buffers) = unsafe { buffers.as_mut() } {
+        buffers.reset_with_progress(unsafe { progress.as_mut() });
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_installExternalColumnViews(
     mut env: JNIEnv,
     _class: JClass,
@@ -237,4 +250,20 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuff
     _class: JClass,
 ) -> usize {
     offset_of!(ColumnChunkBuffers, is_aux_only)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_chunkSlicePagesPtrOffset(
+    _env: JNIEnv,
+    _class: JClass,
+) -> usize {
+    offset_of!(ColumnChunkBuffers, slice_pages_ptr)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_chunkSlicePagesCountOffset(
+    _env: JNIEnv,
+    _class: JClass,
+) -> usize {
+    offset_of!(ColumnChunkBuffers, slice_pages_count)
 }

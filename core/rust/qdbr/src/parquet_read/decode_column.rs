@@ -1938,7 +1938,7 @@ fn decode_window(
     allow_aux_only: bool,
     copies_varchars: bool,
 ) -> ParquetResult<usize> {
-    let WindowDecode { progress, pages: chunk_pages } = window;
+    let WindowDecode { progress, pages: chunk_pages, pool } = window;
     let allocator = bufs.data_vec.allocator().clone();
     let ProgressParts {
         state,
@@ -2049,6 +2049,7 @@ fn decode_window(
                 decompressed_pages,
                 allow_borrowed_varchar && !copies_varchars,
                 zstd_dctx,
+                Some(&mut *pool),
             )?;
             let (dict_aux_page, dict_id, dict_len) = dict_entry.get_or_build_dict_aux(
                 chunk,
@@ -2086,7 +2087,7 @@ fn decode_window(
                 if entry.shared.is_none() && entry.is_compressed() {
                     *decompressed_pages += 1;
                     if is_needed(entry.rows()) {
-                        entry.share(chunk, &allocator, zstd_dctx)?;
+                        entry.share(chunk, &allocator, zstd_dctx, Some(&mut *pool))?;
                         keep_page(kept, at);
                     }
                 }
@@ -2125,7 +2126,7 @@ fn decode_window(
                     }
                 }
             }
-            state.release_pages(is_needed);
+            state.release_pages_into(is_needed, (!is_frugal).then_some(&mut *pool));
             return Ok(decoded);
         }
     }
@@ -2163,6 +2164,7 @@ fn decode_window(
                         decompressed_pages,
                         allow_borrowed_varchar,
                         zstd_dctx,
+                        Some(&mut *pool),
                     )?;
                     // the values of the page point into the dictionary, which the window then holds
                     match dict.shared.as_ref() {
@@ -2175,7 +2177,13 @@ fn decode_window(
                     Some(dict.page(chunk)?)
                 }
                 Some(dict) => {
-                    dict.decompress(chunk, &allocator, decompressed_pages, zstd_dctx)?;
+                    dict.decompress(
+                        chunk,
+                        &allocator,
+                        decompressed_pages,
+                        zstd_dctx,
+                        Some(&mut *pool),
+                    )?;
                     Some(dict.page(chunk)?)
                 }
                 None => None,
@@ -2185,7 +2193,13 @@ fn decode_window(
             if entry.shared.is_none() && entry.is_compressed() {
                 *decompressed_pages += 1;
                 if is_needed(entry.rows()) {
-                    entry.share_aux_only(chunk, &allocator, decompress_buffer, zstd_dctx)?;
+                    entry.share_aux_only(
+                        chunk,
+                        &allocator,
+                        decompress_buffer,
+                        zstd_dctx,
+                        Some(&mut *pool),
+                    )?;
                     keep_page(kept, at);
                 }
             }
@@ -2233,7 +2247,7 @@ fn decode_window(
                 *decompressed_pages += 1;
                 // the page of the window's edge row whose rows continue past it stays for the next one
                 if entry.is_referenced || is_needed(entry.rows()) {
-                    entry.share(chunk, &allocator, zstd_dctx)?;
+                    entry.share(chunk, &allocator, zstd_dctx, Some(&mut *pool))?;
                     keep_page(kept, at);
                 }
             } else if can_borrow {
@@ -2285,8 +2299,12 @@ fn decode_window(
                 }
                 None if !allow_borrowed_varchar => {
                     let stored = entry.stored(chunk)?.page.buffer;
-                    let owned =
-                        SharedPage::fill(stored.len(), &allocator, |buf| copy_page(stored, buf))?;
+                    let owned = SharedPage::fill_reusing(
+                        stored.len(),
+                        &allocator,
+                        Some(&mut *pool),
+                        |buf| copy_page(stored, buf),
+                    )?;
                     chunk_pages.share(&owned);
                     if is_needed(entry.rows()) {
                         entry.shared = Some(owned);
@@ -2343,7 +2361,7 @@ fn decode_window(
             )?,
         }
     }
-    state.release_pages(is_needed);
+    state.release_pages_into(is_needed, (!is_frugal).then_some(&mut *pool));
     Ok(decoded)
 }
 
@@ -2377,6 +2395,15 @@ fn decode_page_rows(
 ) -> ParquetResult<()> {
     let lo = row_lo.saturating_sub(page_row);
     let hi = cmp::min(page_row_count, row_hi - page_row);
+    if lo < hi
+        && col_info.column_type.tag() == ColumnTypeTag::VarcharSlice
+        && matches!(
+            page.encoding(),
+            Encoding::Plain | Encoding::DeltaLengthByteArray
+        )
+    {
+        bufs.record_slice_page(page.buffer);
+    }
     decode_page(page, dict, bufs, col_info, lo, hi, top_rows).with_context(|_| {
         format!(
             "could not decode page for column {:?} in row group {}",
@@ -2471,6 +2498,15 @@ fn decode_filtered_page_rows<const FILL_NULLS: bool>(
     row_group_index: usize,
     referenced: Option<&mut WindowPages>,
 ) -> ParquetResult<()> {
+    if !rows_filter.is_empty()
+        && col_info.column_type.tag() == ColumnTypeTag::VarcharSlice
+        && matches!(
+            page.encoding(),
+            Encoding::Plain | Encoding::DeltaLengthByteArray
+        )
+    {
+        bufs.record_slice_page(page.buffer);
+    }
     decode_page_filtered::<FILL_NULLS>(
         page,
         dict,
@@ -4964,7 +5000,7 @@ mod tests {
                     row_group_index: 0,
                     reset_bufs: true,
                     records_top_rows: false,
-                    window: Some(WindowDecode { progress: progress.chunk(0), pages: &mut pages }),
+                    window: Some(WindowDecode::of(&mut progress, 0, &mut pages)),
                     offset_index: Some(&oi_i64),
                     page_index: Some(&page_index),
                     col_index: 0,
@@ -5022,7 +5058,7 @@ mod tests {
                     row_group_index: 0,
                     reset_bufs: true,
                     records_top_rows: false,
-                    window: Some(WindowDecode { progress: progress.chunk(0), pages: &mut pages }),
+                    window: Some(WindowDecode::of(&mut progress, 0, &mut pages)),
                     offset_index: Some(&oi_i64),
                     page_index: Some(&page_index),
                     col_index: 0,
@@ -5075,7 +5111,7 @@ mod tests {
                     row_group_index: 0,
                     reset_bufs: true,
                     records_top_rows: false,
-                    window: Some(WindowDecode { progress: progress.chunk(1), pages: &mut pages }),
+                    window: Some(WindowDecode::of(&mut progress, 1, &mut pages)),
                     offset_index: Some(&oi_var),
                     page_index: Some(&page_index),
                     col_index: 1,
@@ -5124,7 +5160,7 @@ mod tests {
                     row_group_index: 0,
                     reset_bufs: true,
                     records_top_rows: false,
-                    window: Some(WindowDecode { progress: progress.chunk(1), pages: &mut pages }),
+                    window: Some(WindowDecode::of(&mut progress, 1, &mut pages)),
                     offset_index: Some(&oi_var),
                     page_index: Some(&page_index),
                     col_index: 1,
@@ -5334,10 +5370,7 @@ mod tests {
                         row_group_index: 0,
                         reset_bufs: true,
                         records_top_rows: false,
-                        window: Some(WindowDecode {
-                            progress: progress.chunk(2),
-                            pages: &mut pages,
-                        }),
+                        window: Some(WindowDecode::of(&mut progress, 2, &mut pages)),
                         offset_index: Some(&oi_plain),
                         page_index: None,
                         col_index: 2,
@@ -5437,10 +5470,7 @@ mod tests {
                         row_group_index: 0,
                         reset_bufs: true,
                         records_top_rows: false,
-                        window: Some(WindowDecode {
-                            progress: progress.chunk(0),
-                            pages: &mut pages,
-                        }),
+                        window: Some(WindowDecode::of(&mut progress, 0, &mut pages)),
                         offset_index: Some(&oi_i64),
                         page_index: None,
                         col_index: 0,
@@ -5476,10 +5506,7 @@ mod tests {
                         row_group_index: 0,
                         reset_bufs: true,
                         records_top_rows: false,
-                        window: Some(WindowDecode {
-                            progress: progress.chunk(0),
-                            pages: &mut pages,
-                        }),
+                        window: Some(WindowDecode::of(&mut progress, 0, &mut pages)),
                         offset_index: Some(&oi_i64),
                         page_index: None,
                         col_index: 0,
@@ -5531,7 +5558,7 @@ mod tests {
                     row_group_index: 0,
                     reset_bufs: true,
                     records_top_rows: false,
-                    window: Some(WindowDecode { progress: progress.chunk(0), pages: &mut pages }),
+                    window: Some(WindowDecode::of(&mut progress, 0, &mut pages)),
                     offset_index: Some(&oi_i64),
                     page_index: None,
                     col_index: 0,
@@ -6377,10 +6404,7 @@ mod tests {
                         row_group_index: 0,
                         reset_bufs: true,
                         records_top_rows: false,
-                        window: Some(WindowDecode {
-                            progress: progress.chunk(0),
-                            pages: &mut pages,
-                        }),
+                        window: Some(WindowDecode::of(&mut progress, 0, &mut pages)),
                         offset_index: None,
                         page_index: None,
                         col_index: 0,
@@ -6735,7 +6759,7 @@ mod tests {
                     row_group_index: 0,
                     reset_bufs: true,
                     records_top_rows: false,
-                    window: Some(WindowDecode { progress: progress.chunk(0), pages: &mut pages }),
+                    window: Some(WindowDecode::of(&mut progress, 0, &mut pages)),
                     offset_index: None,
                     page_index: None,
                     col_index: 0,

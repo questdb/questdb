@@ -840,6 +840,8 @@ public final class ParquetPartitionSink {
         Unsafe.putLong(addr + NativeExpressions.COLUMN_DESC_ERRORS_OFFSET, 0);
         Unsafe.putLong(addr + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET, 0);
         Unsafe.putLong(addr + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, 0);
+        Unsafe.putLong(addr + NativeExpressions.COLUMN_DESC_SLICE_PAGES_OFFSET, 0);
+        Unsafe.putLong(addr + NativeExpressions.COLUMN_DESC_SLICE_PAGES_COUNT_OFFSET, 0);
     }
 
     private static void writeDenseFixedDesc(long addr, int colType, long dataPtr, long dataSize) {
@@ -855,6 +857,8 @@ public final class ParquetPartitionSink {
         Unsafe.putLong(addr + NativeExpressions.COLUMN_DESC_ERRORS_OFFSET, 0);
         Unsafe.putLong(addr + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET, 0);
         Unsafe.putLong(addr + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, 0);
+        Unsafe.putLong(addr + NativeExpressions.COLUMN_DESC_SLICE_PAGES_OFFSET, 0);
+        Unsafe.putLong(addr + NativeExpressions.COLUMN_DESC_SLICE_PAGES_COUNT_OFFSET, 0);
     }
 
     private static final class DirectPlan {

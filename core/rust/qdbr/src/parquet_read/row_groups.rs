@@ -11,7 +11,9 @@ use crate::parquet_read::decode_column::{
     decode_column_chunk_filtered_with_options, decode_column_chunk_with_options,
     DecodeColumnOptions,
 };
-use crate::parquet_read::decode_progress::{SharedPage, WantedRows, WindowDecode, WindowPages};
+use crate::parquet_read::decode_progress::{
+    DecodeProgress, SharedPage, WantedRows, WindowDecode, WindowPages,
+};
 use crate::parquet_read::dictionary_filter::FilterChunk;
 use crate::parquet_read::page::{DataPage, DictPage};
 use crate::parquet_read::page_index::{
@@ -134,22 +136,27 @@ impl RowGroupBuffers {
     }
 
     /// The buffers of slot `slot`, which [`Self::ensure_n_columns`] sized, for a decode that
-    /// resets them, and for a decode through a progress, `is_window`, the pages the window shares
-    /// with the progress. The pages of the slot's previous decode go, since the decode leaves no
-    /// value pointing into them: a decode that fails leaves the buffers half-initialized, which
-    /// their owner never reads again.
+    /// resets them, and for a decode through a progress, the pages the window shares with the
+    /// progress. Unique pages of the slot's previous decode recycle into `progress`'s warm buffer
+    /// pool before the next decode runs.
     pub(super) fn decode_slot(
         &mut self,
         slot: usize,
-        is_window: bool,
+        progress: Option<&mut DecodeProgress>,
     ) -> ParquetResult<(&mut ColumnChunkBuffers, Option<&mut WindowPages>)> {
+        let is_window = progress.is_some();
         if is_window && self.window_pages.len() <= slot {
             self.window_pages
                 .resize_with(slot + 1, WindowPages::default)?;
         }
+        let allocator = self.column_bufs.allocator().clone();
         let mut pages = self.window_pages.get_mut(slot);
         if let Some(pages) = pages.as_deref_mut() {
-            pages.release();
+            if let Some(progress) = progress {
+                progress.recycle_window_pages(pages, &allocator);
+            } else {
+                pages.release();
+            }
         }
         Ok((&mut self.column_bufs[slot], pages.filter(|_| is_window)))
     }
@@ -222,12 +229,25 @@ impl RowGroupBuffers {
     /// Forgets the decoded chunks and lets go of the pages their values point into, keeping the
     /// capacity of their values and offsets for the next decode.
     pub(super) fn reset(&mut self) {
+        self.reset_with_progress(None);
+    }
+
+    /// Like [`Self::reset`], recycling unique decompressed page buffers from `window_pages` into
+    /// `progress`'s warm buffer pool when `progress` is `Some`.
+    pub(super) fn reset_with_progress(&mut self, mut progress: Option<&mut DecodeProgress>) {
         self.mmap_referenced = false;
         for col in self.column_bufs.iter_mut() {
             col.reset();
         }
-        for pages in self.window_pages.iter_mut() {
-            pages.release();
+        if let Some(progress) = progress.as_deref_mut() {
+            let allocator = self.column_bufs.allocator().clone();
+            for pages in self.window_pages.iter_mut() {
+                progress.recycle_window_pages(pages, &allocator);
+            }
+        } else {
+            for pages in self.window_pages.iter_mut() {
+                pages.release();
+            }
         }
     }
 
@@ -2671,41 +2691,58 @@ impl ParquetDecoder {
         row_group_bufs.reset_trailing_slots(columns.len());
         row_group_bufs.mmap_referenced = false;
 
-        let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
-        let is_descending = progress.as_deref().is_some_and(|p| p.is_descending());
-        let is_rg_start = if is_descending {
-            row_group_hi as usize >= rg_row_count
-        } else {
-            row_group_lo == 0
-        };
-        let is_scan_decode = progress.is_some()
-            || (row_group_hi > row_group_lo + 1
-                && (row_group_hi.saturating_sub(row_group_lo) as usize).saturating_mul(2)
-                    >= rg_row_count);
-        if is_rg_start && is_scan_decode && !columns.is_empty() {
-            if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
-                if file_data.len() >= PREFETCH_MIN_FILE_BYTES {
-                    let cols_hash = hash_prefetch_columns(columns);
-                    let file_ptr = file_data.as_ptr() as usize;
-                    let file_len = file_data.len();
-                    if ctx.should_prefetch(file_ptr, file_len as u64, row_group_index, cols_hash) {
-                        plan_mmap_prefetch_ranges(
-                            file_len,
-                            prefetch_page_size(),
-                            row_group_index as usize,
-                            self.row_group_count as usize,
-                            ctx.prefetch_lookahead_rgs,
-                            is_descending,
-                            columns,
-                            |rg, col| {
-                                self.metadata.row_groups[rg]
-                                    .columns()
-                                    .get(col)
-                                    .map(|m| m.byte_range())
-                            },
-                            &mut ctx.prefetch_ranges_scratch,
-                        );
-                        issue_madvise_willneed(file_data, &ctx.prefetch_ranges_scratch);
+        #[cfg(target_os = "linux")]
+        {
+            let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
+            let is_descending = progress.as_deref().is_some_and(|p| p.is_descending());
+            let is_rg_start = if is_descending {
+                row_group_hi as usize >= rg_row_count
+            } else {
+                row_group_lo == 0
+            };
+            let is_scan_decode = progress.is_some()
+                || (row_group_hi > row_group_lo + 1
+                    && (row_group_hi.saturating_sub(row_group_lo) as usize).saturating_mul(2)
+                        >= rg_row_count);
+            if is_rg_start && is_scan_decode && !columns.is_empty() {
+                if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
+                    if file_data.len() >= PREFETCH_MIN_FILE_BYTES {
+                        let cols_hash = hash_prefetch_columns(columns);
+                        let file_ptr = file_data.as_ptr() as usize;
+                        let file_len = file_data.len();
+                        if ctx.should_prefetch(
+                            file_ptr,
+                            file_len as u64,
+                            row_group_index,
+                            cols_hash,
+                        ) {
+                            plan_mmap_prefetch_ranges(
+                                file_len,
+                                prefetch_page_size(),
+                                row_group_index as usize,
+                                self.row_group_count as usize,
+                                ctx.prefetch_lookahead_rgs,
+                                is_descending,
+                                columns,
+                                |rg, col| {
+                                    self.metadata.row_groups[rg]
+                                        .columns()
+                                        .get(col)
+                                        .map(|m| m.byte_range())
+                                },
+                                &mut ctx.prefetch_ranges_scratch,
+                            );
+                            subtract_sorted_ranges(
+                                &ctx.prefetch_ranges_scratch,
+                                &ctx.prefetch_prev_ranges,
+                                &mut ctx.prefetch_delta_scratch,
+                            );
+                            issue_madvise_willneed(file_data, &ctx.prefetch_delta_scratch);
+                            std::mem::swap(
+                                &mut ctx.prefetch_prev_ranges,
+                                &mut ctx.prefetch_ranges_scratch,
+                            );
+                        }
                     }
                 }
             }
@@ -2715,7 +2752,7 @@ impl ParquetDecoder {
         for (dest_col_idx, &(column, to_column_type)) in columns.iter().enumerate() {
             let column_idx = column as usize;
             let (column_chunk_bufs, mut pages) =
-                row_group_bufs.decode_slot(dest_col_idx, progress.is_some())?;
+                row_group_bufs.decode_slot(dest_col_idx, progress.as_deref_mut())?;
             let Some((col_info, original_column_type)) =
                 self.decode_column_info(column_idx, to_column_type, row_group_index, row_group_hi)?
             else {
@@ -2758,7 +2795,10 @@ impl ParquetDecoder {
                 progress
                     .as_deref_mut()
                     .zip(pages.as_deref_mut())
-                    .map(|(p, pages)| WindowDecode { progress: p.chunk(column), pages }),
+                    .map(|(p, pages)| {
+                        let (chunk_progress, pool) = p.chunk_and_pool(column);
+                        WindowDecode { progress: chunk_progress, pages, pool }
+                    }),
                 allow_borrowed,
                 want_dict_codes,
                 want_aux_only,
@@ -2767,6 +2807,7 @@ impl ParquetDecoder {
                 // a failed decode may have read past what the progress records: the next one starts over
                 if let Some(progress) = progress.as_deref_mut() {
                     progress.chunk(column).discard();
+                    progress.release_spare_pages();
                 }
             }
             match chunk_decoded {
@@ -2790,7 +2831,11 @@ impl ParquetDecoder {
             {
                 copy_varchar_slices(column_chunk_bufs)?;
                 if let Some(pages) = pages {
-                    pages.release();
+                    if let Some(p) = progress.as_deref_mut() {
+                        p.recycle_window_pages(pages, column_chunk_bufs.data_vec.allocator());
+                    } else {
+                        pages.release();
+                    }
                 }
             }
 
@@ -2879,7 +2924,7 @@ impl ParquetDecoder {
             }
             for i in 0..columns.len() {
                 let (column_chunk_bufs, _) =
-                    row_group_bufs.decode_slot(dest_col_offset + i, false)?;
+                    row_group_bufs.decode_slot(dest_col_offset + i, None)?;
                 column_chunk_bufs.reset();
             }
             return Ok(0);
@@ -2892,36 +2937,53 @@ impl ParquetDecoder {
             row_group_bufs.mmap_referenced = false;
         }
 
-        let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
-        if row_group_lo == 0
-            && (row_group_hi as usize).saturating_mul(2) >= rg_row_count
-            && rows_filter.len().saturating_mul(16) >= rg_row_count
-            && !columns.is_empty()
+        #[cfg(target_os = "linux")]
         {
-            if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
-                if file_data.len() >= PREFETCH_MIN_FILE_BYTES {
-                    let cols_hash = hash_prefetch_columns(columns);
-                    let file_ptr = file_data.as_ptr() as usize;
-                    let file_len = file_data.len();
-                    if ctx.should_prefetch(file_ptr, file_len as u64, row_group_index, cols_hash) {
-                        // Filtered/sparse decodes never look ahead into subsequent row groups.
-                        plan_mmap_prefetch_ranges(
-                            file_len,
-                            prefetch_page_size(),
-                            row_group_index as usize,
-                            self.row_group_count as usize,
-                            0,
-                            false,
-                            columns,
-                            |rg, col| {
-                                self.metadata.row_groups[rg]
-                                    .columns()
-                                    .get(col)
-                                    .map(|m| m.byte_range())
-                            },
-                            &mut ctx.prefetch_ranges_scratch,
-                        );
-                        issue_madvise_willneed(file_data, &ctx.prefetch_ranges_scratch);
+            let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
+            if row_group_lo == 0
+                && (row_group_hi as usize).saturating_mul(2) >= rg_row_count
+                && rows_filter.len().saturating_mul(16) >= rg_row_count
+                && !columns.is_empty()
+            {
+                if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
+                    if file_data.len() >= PREFETCH_MIN_FILE_BYTES {
+                        let cols_hash = hash_prefetch_columns(columns);
+                        let file_ptr = file_data.as_ptr() as usize;
+                        let file_len = file_data.len();
+                        if ctx.should_prefetch(
+                            file_ptr,
+                            file_len as u64,
+                            row_group_index,
+                            cols_hash,
+                        ) {
+                            // Filtered/sparse decodes never look ahead into subsequent row groups.
+                            plan_mmap_prefetch_ranges(
+                                file_len,
+                                prefetch_page_size(),
+                                row_group_index as usize,
+                                self.row_group_count as usize,
+                                0,
+                                false,
+                                columns,
+                                |rg, col| {
+                                    self.metadata.row_groups[rg]
+                                        .columns()
+                                        .get(col)
+                                        .map(|m| m.byte_range())
+                                },
+                                &mut ctx.prefetch_ranges_scratch,
+                            );
+                            subtract_sorted_ranges(
+                                &ctx.prefetch_ranges_scratch,
+                                &ctx.prefetch_prev_ranges,
+                                &mut ctx.prefetch_delta_scratch,
+                            );
+                            issue_madvise_willneed(file_data, &ctx.prefetch_delta_scratch);
+                            std::mem::swap(
+                                &mut ctx.prefetch_prev_ranges,
+                                &mut ctx.prefetch_ranges_scratch,
+                            );
+                        }
                     }
                 }
             }
@@ -2989,7 +3051,7 @@ impl ParquetDecoder {
             }
 
             let (column_chunk_bufs, mut pages) =
-                row_group_bufs.decode_slot(dest_col_idx, progress.is_some())?;
+                row_group_bufs.decode_slot(dest_col_idx, progress.as_deref_mut())?;
 
             // Get the column's format from the "questdb" key-value metadata stored in the file.
             let (column_top, format, mut ascii) = self
@@ -3067,7 +3129,10 @@ impl ParquetDecoder {
                                 reset_bufs: true,
                                 records_top_rows,
                                 window: progress.as_deref_mut().zip(pages.as_deref_mut()).map(
-                                    |(p, pages)| WindowDecode { progress: p.chunk(column), pages },
+                                    |(p, pages)| {
+                                        let (chunk_progress, pool) = p.chunk_and_pool(column);
+                                        WindowDecode { progress: chunk_progress, pages, pool }
+                                    },
                                 ),
                                 offset_index: offset_index.as_deref(),
                                 page_index: page_index.map(|pi| pi.as_ref()),
@@ -3088,6 +3153,7 @@ impl ParquetDecoder {
                 // a failed decode may have read past what the progress records: the next one starts over
                 if let Some(progress) = progress.as_deref_mut() {
                     progress.chunk(column).discard();
+                    progress.release_spare_pages();
                 }
             }
             match filter_result {
@@ -3112,7 +3178,11 @@ impl ParquetDecoder {
                 copy_varchar_slices(column_chunk_bufs)?;
                 // no value of the chunk points into the pages its window shares any more
                 if let Some(pages) = pages {
-                    pages.release();
+                    if let Some(p) = progress.as_deref_mut() {
+                        p.recycle_window_pages(pages, column_chunk_bufs.data_vec.allocator());
+                    } else {
+                        pages.release();
+                    }
                 }
             }
 
@@ -5633,14 +5703,19 @@ fn compare_signed_be_varlen(a: &[u8], b: &[u8]) -> cmp::Ordering {
 }
 
 /// Minimum file size (1 MiB) before `MADV_WILLNEED` prefetching activates on `mmap` scans.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const PREFETCH_MIN_FILE_BYTES: usize = 1024 * 1024;
 /// Minimum compressed column-chunk size (16 KiB) worth a `MADV_WILLNEED` hint.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const PREFETCH_MIN_CHUNK_BYTES: usize = 16 * 1024;
 /// Upper bound on bytes prefetched for the current row group in a single call.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const PREFETCH_MAX_CURRENT_RG_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound on cumulative lookahead bytes across upcoming row groups in a single call.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const PREFETCH_MAX_LOOKAHEAD_BYTES: usize = 16 * 1024 * 1024;
 
+#[cfg(any(target_os = "linux", test))]
 #[inline]
 pub(crate) fn hash_prefetch_columns(columns: &[(ParquetColumnIndex, ColumnType)]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (columns.len() as u64);
@@ -5651,7 +5726,7 @@ pub(crate) fn hash_prefetch_columns(columns: &[(ParquetColumnIndex, ColumnType)]
     hash
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[inline]
 pub(crate) fn prefetch_page_size() -> usize {
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
@@ -5666,12 +5741,7 @@ pub(crate) fn prefetch_page_size() -> usize {
     })
 }
 
-#[cfg(not(unix))]
-#[inline]
-pub(crate) fn prefetch_page_size() -> usize {
-    4096
-}
-
+#[cfg(any(target_os = "linux", test))]
 fn coalesce_sorted_ranges(ranges: &mut Vec<(usize, usize)>, from: usize) {
     if ranges.len().saturating_sub(from) <= 1 {
         return;
@@ -5698,6 +5768,7 @@ fn coalesce_sorted_ranges(ranges: &mut Vec<(usize, usize)>, from: usize) {
 /// Appends page-aligned `[start, end)` byte ranges strictly inside `[0, file_len)` for the given
 /// projected column chunks, coalescing overlapping/adjacent ranges and capping cumulative bytes at
 /// `max_bytes`. Returns total bytes appended.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn collect_coalesced_prefetch_ranges(
     file_len: usize,
     page_size: usize,
@@ -5765,6 +5836,7 @@ pub(crate) fn collect_coalesced_prefetch_ranges(
 /// Plans bounded `MADV_WILLNEED` byte ranges for `row_group_index` plus up to `lookahead_rgs`
 /// upcoming row groups in scan direction (`is_descending`), touching ONLY `columns` and clamping
 /// strictly inside `[0, file_len)`.
+#[cfg(any(target_os = "linux", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_mmap_prefetch_ranges(
     file_len: usize,
@@ -5828,6 +5900,44 @@ pub(crate) fn plan_mmap_prefetch_ranges(
     coalesce_sorted_ranges(out, 0);
 }
 
+/// Computes the set difference `planned \ prev` for two sorted, disjoint, half-open `[start, end)`
+/// byte-range lists into `out`, avoiding redundant `MADV_WILLNEED` syscalls on overlapping
+/// consecutive row-group lookahead windows.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn subtract_sorted_ranges(
+    planned: &[(usize, usize)],
+    prev: &[(usize, usize)],
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    if prev.is_empty() {
+        out.extend_from_slice(planned);
+        return;
+    }
+    let mut j = 0usize;
+    for &(mut start, end) in planned {
+        while j < prev.len() && prev[j].1 <= start {
+            j += 1;
+        }
+        let mut k = j;
+        while k < prev.len() && prev[k].0 < end {
+            let (ps, pe) = prev[k];
+            if ps > start {
+                out.push((start, ps));
+            }
+            if pe >= end {
+                start = end;
+                break;
+            }
+            start = pe;
+            k += 1;
+        }
+        if start < end {
+            out.push((start, end));
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn issue_madvise_willneed(file_data: &[u8], ranges: &[(usize, usize)]) {
     if ranges.is_empty() || file_data.is_empty() {
@@ -5858,8 +5968,9 @@ pub(crate) fn issue_madvise_willneed(file_data: &[u8], ranges: &[(usize, usize)]
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), test))]
 #[inline(always)]
+#[allow(dead_code)]
 pub(crate) fn issue_madvise_willneed(_file_data: &[u8], _ranges: &[(usize, usize)]) {}
 
 #[cfg(test)]
@@ -9400,5 +9511,27 @@ mod range_bounds_tests {
         assert!(ctx.should_prefetch(0x1000, file_len as u64, 1, h1));
         assert!(ctx.should_prefetch(0x1000, file_len as u64, 1, h2));
         assert!(ctx.should_prefetch(0x2000, file_len as u64, 1, h2));
+    }
+
+    #[test]
+    fn subtract_sorted_ranges_eliminates_overlapping_lookahead() {
+        let mut out = Vec::new();
+        // Empty prev returns planned verbatim.
+        subtract_sorted_ranges(&[(0, 100), (200, 300)], &[], &mut out);
+        assert_eq!(out, vec![(0, 100), (200, 300)]);
+
+        // Sliding window: RG 0..=2 covered, next plans RG 1..=3 -> only RG 3 emitted.
+        let prev = [(0, 100), (200, 300), (400, 500)];
+        let next = [(200, 300), (400, 500), (600, 700)];
+        subtract_sorted_ranges(&next, &prev, &mut out);
+        assert_eq!(out, vec![(600, 700)]);
+
+        // Partial left/right overlap and interior hole splitting.
+        subtract_sorted_ranges(&[(50, 350)], &[(0, 100), (150, 200), (300, 400)], &mut out);
+        assert_eq!(out, vec![(100, 150), (200, 300)]);
+
+        // Fully covered returns empty.
+        subtract_sorted_ranges(&[(10, 20), (30, 40)], &[(0, 50)], &mut out);
+        assert!(out.is_empty());
     }
 }

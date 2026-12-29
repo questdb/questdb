@@ -43,6 +43,7 @@ public final class TableReaderSnapshot implements QuietCloseable {
     private TableReader anchor;
     private CairoEngine detachedFrom;
     private ObjList<PartitionGeometry> geometries;
+    private boolean isAllLocalOpen;
     private boolean isAllNativeOpen;
     private int openingWaiters;
     private ObjList<PrivateReader> privateReaders;
@@ -77,6 +78,7 @@ public final class TableReaderSnapshot implements QuietCloseable {
             failure = Misc.freeBestEffort(failure, anchor);
             anchor = null;
             detachedFrom = null;
+            isAllLocalOpen = false;
             isAllNativeOpen = false;
             reader = null;
             CairoException.rethrowCleanupFailure(failure);
@@ -146,6 +148,10 @@ public final class TableReaderSnapshot implements QuietCloseable {
             geometries.setQuick(partition, geometry);
         }
         return geometry;
+    }
+
+    boolean isAllLocalOpen() {
+        return isAllLocalOpen;
     }
 
     boolean isAllNativeOpen() {
@@ -266,9 +272,11 @@ public final class TableReaderSnapshot implements QuietCloseable {
             return false;
         }
         reader.setActiveColumns(columns);
-        final boolean isAllNativeOpen = reader.markAllNativePartitionsAndActiveColumnsOpen();
-        opened.setAll(reader.getPartitionCount(), isAllNativeOpen ? 1 : 0);
-        this.isAllNativeOpen = isAllNativeOpen;
+        final int openState = reader.markAllOpenPartitionsReady();
+        final boolean isAllLocalOpen = openState != TableReader.OPEN_NONE;
+        opened.setAll(reader.getPartitionCount(), isAllLocalOpen ? PARTITION_OPEN : PARTITION_CLOSED);
+        this.isAllLocalOpen = isAllLocalOpen;
+        this.isAllNativeOpen = openState == TableReader.OPEN_ALL_NATIVE;
         this.anchor = anchor;
         this.detachedFrom = detachedFrom;
         this.reader = reader;

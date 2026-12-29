@@ -41,6 +41,8 @@ fn fixed_col<T>(ty: SqlType, values: &[T]) -> ColumnDesc {
         errors: 0,
         error_count: 0,
         symbols: 0,
+        slice_pages: 0,
+        slice_pages_count: 0,
     }
 }
 
@@ -103,6 +105,8 @@ impl OwnedVarchar {
             errors: 0,
             error_count: 0,
             symbols: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         }
     }
 }
@@ -153,6 +157,8 @@ impl OwnedVarcharSlice {
             errors: 0,
             error_count: 0,
             symbols: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         }
     }
 }
@@ -204,6 +210,8 @@ impl OwnedString {
             errors: 0,
             error_count: 0,
             symbols: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         }
     }
 }
@@ -248,6 +256,8 @@ impl OwnedSymbols {
             errors: 0,
             error_count: 0,
             symbols: &self.sym_desc as *const SymbolsDesc as u64,
+            slice_pages: 0,
+            slice_pages_count: 0,
         }
     }
 }
@@ -702,6 +712,8 @@ fn test_mappings_slices_dict_compact_and_fallbacks() {
         errors: 0,
         error_count: 0,
         symbols: 0,
+        slice_pages: 0,
+        slice_pages_count: 0,
     };
     let _ = &mut dict_vc;
 
@@ -719,6 +731,8 @@ fn test_mappings_slices_dict_compact_and_fallbacks() {
         errors: 0,
         error_count: 0,
         symbols: 0,
+        slice_pages: 0,
+        slice_pages_count: 0,
     };
 
     let absent_col = ColumnDesc {
@@ -1321,6 +1335,8 @@ fn test_hostile_descriptors_rejected_without_ub() {
         identity_step: 1,
         errors: 0,
         error_count: 0,
+        slice_pages: 0,
+        slice_pages_count: 0,
     };
     assert!(!is_supported_column(&sym_dict_desc, true));
     assert!(!is_supported_column(&sym_dict_desc, false));

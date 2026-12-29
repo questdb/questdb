@@ -149,6 +149,8 @@ const COUNTING: ColumnDesc = ColumnDesc {
     errors: 0,
     error_count: 0,
     symbols: 0,
+    slice_pages: 0,
+    slice_pages_count: 0,
 };
 
 /// What an ORDER BY does.

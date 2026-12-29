@@ -236,6 +236,8 @@ pub(crate) fn fixed<T: Copy>(ty: SqlType, values: &[T]) -> ColumnDesc {
         errors: 0,
         error_count: 0,
         symbols: 0,
+        slice_pages: 0,
+        slice_pages_count: 0,
     }
 }
 

@@ -100,6 +100,14 @@ pub struct DecodeContext {
     pub(crate) prefetch_last_cols_hash: u64,
     /// Reusable scratch buffer holding coalesced `[start, end)` prefetch byte ranges.
     pub(crate) prefetch_ranges_scratch: Vec<(usize, usize)>,
+    /// Previous planned `[start, end)` ranges for `(prefetch_last_file_ptr, prefetch_last_file_size,
+    /// prefetch_last_cols_hash)` so consecutive row-group lookaheads only issue `MADV_WILLNEED`
+    /// on newly uncovered byte ranges.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_prev_ranges: Vec<(usize, usize)>,
+    /// Scratch buffer holding the newly uncovered delta of `prefetch_ranges_scratch \ prefetch_prev_ranges`.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_delta_scratch: Vec<(usize, usize)>,
 }
 
 impl DecodeContext {
@@ -133,11 +141,57 @@ impl DecodeContext {
             prefetch_last_rg: u32::MAX,
             prefetch_last_cols_hash: 0,
             prefetch_ranges_scratch: Vec::new(),
+            #[cfg(any(target_os = "linux", test))]
+            prefetch_prev_ranges: Vec::new(),
+            #[cfg(any(target_os = "linux", test))]
+            prefetch_delta_scratch: Vec::new(),
         }
     }
 
+    /// Rebinds this decode context to another mapped file, explicit-IO extents, or page index while
+    /// preserving warm scratch allocations (`decompress_buffer`, `dict_decompress_buffer`,
+    /// `zstd_dctx`, `prefetch_ranges_scratch`, `missing` capacity) across partition switches.
+    pub fn rebind(
+        &mut self,
+        file_ptr: *const u8,
+        file_size: u64,
+        extents: *const FileExtents,
+        page_index: *const FilePageIndex,
+        prefetch_lookahead_rgs: u8,
+    ) {
+        self.file_ptr = file_ptr;
+        self.file_size = file_size;
+        self.extents = extents;
+        self.page_index = page_index;
+        self.progress = std::ptr::null_mut();
+        self.copies_varchar_slices = false;
+        self.allow_borrowed_data = false;
+        self.allow_unaligned_borrowed_data = false;
+        self.dict_columns_ptr = std::ptr::null();
+        self.dict_columns_words = 0;
+        self.aux_only_columns_ptr = std::ptr::null();
+        self.aux_only_columns_words = 0;
+        self.missing.clear();
+        self.varchar_slice_buf_pool.release();
+        self.varchar_slice_page_bufs_scratch.clear();
+        self.varchar_slice_dict_bufs_scratch.clear();
+        self.prefetch_lookahead_rgs = if extents.is_null() {
+            prefetch_lookahead_rgs.min(Self::MAX_PREFETCH_LOOKAHEAD_RGS)
+        } else {
+            0
+        };
+        self.prefetch_last_file_ptr = 0;
+        self.prefetch_last_file_size = 0;
+        self.prefetch_last_rg = u32::MAX;
+        self.prefetch_last_cols_hash = 0;
+        #[cfg(any(target_os = "linux", test))]
+        self.prefetch_prev_ranges.clear();
+    }
+
     /// Returns `true` and records `(file_ptr, file_size, rg, cols_hash)` when this context has
-    /// not yet prefetched this `(file, row_group, column_set)` tuple.
+    /// not yet prefetched this `(file, row_group, column_set)` tuple. Clears previously recorded
+    /// lookahead coverage whenever the file or projected column set changes.
+    #[cfg(any(target_os = "linux", test))]
     #[inline]
     pub(crate) fn should_prefetch(
         &mut self,
@@ -146,12 +200,15 @@ impl DecodeContext {
         rg: u32,
         cols_hash: u64,
     ) -> bool {
-        if self.prefetch_last_file_ptr == file_ptr
+        let same_stream = self.prefetch_last_file_ptr == file_ptr
             && self.prefetch_last_file_size == file_size
-            && self.prefetch_last_rg == rg
-            && self.prefetch_last_cols_hash == cols_hash
-        {
+            && self.prefetch_last_cols_hash == cols_hash;
+        if same_stream && self.prefetch_last_rg == rg {
             return false;
+        }
+        #[cfg(any(target_os = "linux", test))]
+        if !same_stream {
+            self.prefetch_prev_ranges.clear();
         }
         self.prefetch_last_file_ptr = file_ptr;
         self.prefetch_last_file_size = file_size;
@@ -457,6 +514,15 @@ pub struct ColumnChunkBuffers {
     /// `[header_with_len_and_flags, 0]`, `data_ptr == null`, no retained page buffers). Read
     /// from Java via `chunkIsAuxOnlyOffset`.
     pub is_aux_only: u8,
+
+    /// Address and count of `slice_pages`, refreshed with the data pointers and read from Java
+    /// via `chunkSlicePagesPtrOffset` and `chunkSlicePagesCountOffset`. Each entry is
+    /// `[page_start_addr, page_byte_len]` for a backing page referenced by `VarcharSlice` aux
+    /// entries, enabling contiguous multi-page SIMD buffer scanning in the expression engine.
+    pub slice_pages_ptr: *const [u64; 2],
+    pub slice_pages_count: usize,
+    slice_pages: Vec<[u64; 2]>,
+    slice_pages_incomplete: bool,
 }
 
 #[cfg(test)]
@@ -4051,5 +4117,64 @@ mod tests {
             result.is_err() || result.unwrap().is_empty(),
             "should error or return empty on truncated data"
         );
+    }
+
+    #[test]
+    fn decode_context_rebind_preserves_scratch_and_resets_transient_state() {
+        let mut ctx = DecodeContext::new(0x1000 as *const u8, 4096);
+        ctx.decompress_buffer.reserve(8192);
+        ctx.dict_decompress_buffer.reserve(4096);
+        ctx.prefetch_ranges_scratch.reserve(16);
+        ctx.missing.reserve(8);
+        let dec_cap = ctx.decompress_buffer.capacity();
+        let dict_cap = ctx.dict_decompress_buffer.capacity();
+        let pref_cap = ctx.prefetch_ranges_scratch.capacity();
+        let miss_cap = ctx.missing.capacity();
+
+        ctx.copies_varchar_slices = true;
+        ctx.allow_borrowed_data = true;
+        ctx.allow_unaligned_borrowed_data = true;
+        ctx.dict_columns_words = 3;
+        ctx.aux_only_columns_words = 2;
+        ctx.prefetch_last_file_ptr = 0x1000;
+        ctx.prefetch_last_file_size = 4096;
+        ctx.prefetch_last_rg = 7;
+        ctx.prefetch_last_cols_hash = 99;
+        ctx.prefetch_prev_ranges.push((0, 4096));
+
+        // Rebind to another mmap file with clamped lookahead.
+        ctx.rebind(
+            0x2000 as *const u8,
+            8192,
+            std::ptr::null(),
+            std::ptr::null(),
+            99,
+        );
+        assert_eq!(ctx.file_ptr, 0x2000 as *const u8);
+        assert_eq!(ctx.file_size, 8192);
+        assert!(ctx.extents.is_null());
+        assert!(ctx.progress.is_null());
+        assert!(!ctx.copies_varchar_slices);
+        assert!(!ctx.allow_borrowed_data);
+        assert!(!ctx.allow_unaligned_borrowed_data);
+        assert_eq!(ctx.dict_columns_words, 0);
+        assert_eq!(ctx.aux_only_columns_words, 0);
+        assert_eq!(
+            ctx.prefetch_lookahead_rgs,
+            DecodeContext::MAX_PREFETCH_LOOKAHEAD_RGS
+        );
+        assert_eq!(ctx.prefetch_last_file_ptr, 0);
+        assert_eq!(ctx.prefetch_last_rg, u32::MAX);
+        assert!(ctx.prefetch_prev_ranges.is_empty());
+        assert!(ctx.decompress_buffer.capacity() >= dec_cap);
+        assert!(ctx.dict_decompress_buffer.capacity() >= dict_cap);
+        assert!(ctx.prefetch_ranges_scratch.capacity() >= pref_cap);
+        assert!(ctx.missing.capacity() >= miss_cap);
+
+        // Rebind with non-null extents disables mmap prefetch lookahead.
+        let dummy_extents = 0x3000 as *const crate::parquet_read::column_chunk::FileExtents;
+        ctx.rebind(std::ptr::null(), 0, dummy_extents, std::ptr::null(), 2);
+        assert_eq!(ctx.extents, dummy_extents);
+        assert_eq!(ctx.prefetch_lookahead_rgs, 0);
     }
 }

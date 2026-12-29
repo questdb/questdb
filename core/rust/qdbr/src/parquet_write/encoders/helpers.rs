@@ -235,6 +235,39 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_varlen_and_array_page_sizing_and_explicit_override() {
+        use super::page_sizing::DEFAULT_VARLEN_PAGE_SIZE;
+        use qdb_core::col_type::{encode_array_type, ColumnTypeTag};
+
+        let auto_opts = WriteOptions {
+            write_statistics: true,
+            version: parquet2::write::Version::V2,
+            compression: parquet2::compression::CompressionOptions::Uncompressed,
+            row_group_size: None,
+            data_page_size: None,
+            raw_array_encoding: true,
+            bloom_filter_fpp: 0.01,
+            min_compression_ratio: 0.0,
+        };
+        assert_eq!(varlen_max_page_size(&auto_opts), DEFAULT_VARLEN_PAGE_SIZE);
+        assert_eq!(rows_per_page(&auto_opts, 8), DEFAULT_PAGE_SIZE / 8);
+        let arr_1d = encode_array_type(ColumnTypeTag::Double, 1).unwrap();
+        assert_eq!(
+            rows_per_group_page(&auto_opts, arr_1d).unwrap(),
+            DEFAULT_VARLEN_PAGE_SIZE / 8
+        );
+
+        // Explicit positive data_page_size strictly overrides all column kinds.
+        let explicit_opts = WriteOptions { data_page_size: Some(65_536), ..auto_opts };
+        assert_eq!(varlen_max_page_size(&explicit_opts), 65_536);
+        assert_eq!(rows_per_page(&explicit_opts, 8), 65_536 / 8);
+        assert_eq!(
+            rows_per_group_page(&explicit_opts, arr_1d).unwrap(),
+            65_536 / 8
+        );
+    }
+
+    #[test]
     fn rows_per_page_lower_bound() {
         // bytes_per_row > data_page_size returns 1 (never 0).
         let opts = WriteOptions {

@@ -126,6 +126,21 @@ public interface PageFrameMemory {
     }
 
     /**
+     * Address of the contiguous {@code [page_start_addr, page_byte_len]} backing page spans for a
+     * decoded {@code VARCHAR_SLICE} column, or {@code 0} when unavailable.
+     */
+    default long getSlicePagesAddress(int columnIndex) {
+        return 0;
+    }
+
+    /**
+     * Number of {@code [page_start_addr, page_byte_len]} entries at {@link #getSlicePagesAddress(int)}.
+     */
+    default long getSlicePagesCount(int columnIndex) {
+        return 0;
+    }
+
+    /**
      * Returns the decoded byte size of this frame when it holds a full-projection,
      * full-window, non-row-filtered decode, or {@code -1} otherwise.
      */

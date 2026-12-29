@@ -67,6 +67,9 @@ const HEADER_BYTES: usize = 4096;
 #[derive(Default)]
 pub struct DecodeProgress {
     chunks: Vec<ChunkProgress>,
+    /// Bounded pool of warm `Vec<u8>` page buffers recycled from dropped unique [`SharedPage`]s
+    /// across windows and row groups of this driver.
+    pub(crate) spare_pages: SharedPagePool,
     generation: u64,
     is_descending: bool,
     /// Whether a window keeps no page for the next one, see [`Self::keep_no_pages`].
@@ -77,6 +80,15 @@ pub struct DecodeProgress {
 
 impl DecodeProgress {
     pub fn chunk(&mut self, column: ParquetColumnIndex) -> &mut ChunkProgress {
+        self.chunk_and_pool(column).0
+    }
+
+    /// Returns the per-column progress alongside the driver's shared-page buffer pool as disjoint
+    /// borrows.
+    pub(crate) fn chunk_and_pool(
+        &mut self,
+        column: ParquetColumnIndex,
+    ) -> (&mut ChunkProgress, &mut SharedPagePool) {
         let column = column.max(0) as usize;
         if self.chunks.len() <= column {
             self.chunks.resize_with(column + 1, ChunkProgress::default);
@@ -85,21 +97,52 @@ impl DecodeProgress {
         chunk.generation = self.generation;
         chunk.is_descending = self.is_descending;
         chunk.is_frugal = self.is_frugal || self.is_last;
-        chunk
+        (chunk, &mut self.spare_pages)
+    }
+
+    /// Releases `pages`, recycling unique decompressed page buffers into `self.spare_pages` unless
+    /// frugal mode is active.
+    pub(crate) fn recycle_window_pages(
+        &mut self,
+        pages: &mut WindowPages,
+        allocator: &QdbAllocator,
+    ) {
+        if self.is_frugal {
+            pages.release();
+        } else {
+            pages.release_into(&mut self.spare_pages, allocator);
+        }
+    }
+
+    /// Drops all warm spare page buffers and credits their tracked capacity immediately.
+    pub fn release_spare_pages(&mut self) {
+        self.spare_pages.release();
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn is_descending(&self) -> bool {
         self.is_descending
     }
 
-    /// Forgets where the decodes stand, as [`Self::forget`] does, for windows that ascend, or
-    /// descend when `is_descending`.
+    /// Forgets where the decodes stand, for windows that ascend, or descend when `is_descending`.
+    /// Recycles unique decompressed page buffers from the prior row group into `spare_pages` so
+    /// the next row group reuses faulted physical pages without re-allocating.
     pub fn begin(&mut self, is_descending: bool) {
-        self.forget();
+        self.generation = self.generation.wrapping_add(1);
+        if self.is_frugal {
+            for chunk in self.chunks.iter_mut() {
+                chunk.discard();
+            }
+            self.spare_pages.release();
+        } else {
+            for chunk in self.chunks.iter_mut() {
+                chunk.discard_into(&mut self.spare_pages);
+            }
+        }
         self.is_descending = is_descending;
         self.is_frugal = false;
     }
@@ -124,12 +167,31 @@ impl DecodeProgress {
         self.chunks.iter().map(|c| c.decompressed_pages).sum()
     }
 
-    /// Forgets where the decodes stand and lets go of the pages kept for them, keeping the
-    /// counter: the next decode of each chunk starts at its first page.
+    /// Forgets where the decodes stand and lets go of the pages kept for them (and any pooled
+    /// spare buffers), keeping the counter: the next decode of each chunk starts at its first page.
     pub fn forget(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         for chunk in self.chunks.iter_mut() {
             chunk.discard();
+        }
+        self.spare_pages.release();
+    }
+
+    /// Forgets the per-morsel page directories and kept boundary pages at the end of a morsel,
+    /// recycling any unique decompressed page buffers into `spare_pages` so the driver's next
+    /// morsel reuses warm faulted pages instead of releasing them to the OS. Under frugal mode,
+    /// drops `spare_pages` as [`Self::forget`] does.
+    pub fn forget_morsel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.is_frugal {
+            for chunk in self.chunks.iter_mut() {
+                chunk.discard();
+            }
+            self.spare_pages.release();
+        } else {
+            for chunk in self.chunks.iter_mut() {
+                chunk.discard_into(&mut self.spare_pages);
+            }
         }
     }
 
@@ -164,6 +226,23 @@ impl ChunkProgress {
     /// Forgets where the decode of the chunk stands and lets go of its kept pages.
     pub(crate) fn discard(&mut self) {
         self.state = None;
+    }
+
+    /// Like [`Self::discard`], recycling any unique kept decompressed page buffers into `pool`.
+    pub(crate) fn discard_into(&mut self, pool: &mut SharedPagePool) {
+        if let Some(mut state) = self.state.take() {
+            for dict in state.dicts.iter_mut() {
+                if let Some(page) = dict.shared.take() {
+                    pool.park_page_same_allocator(page);
+                }
+                dict.dict_aux = None;
+            }
+            for at in std::mem::take(&mut state.kept) {
+                if let Some(page) = state.pages[at].shared.take() {
+                    pool.park_page_same_allocator(page);
+                }
+            }
+        }
     }
 
     /// Begins the decode of a window of `chunk`: it resumes with the directory of the chunk's
@@ -440,13 +519,26 @@ pub(crate) fn keep_page(kept: &mut Range<usize>, at: usize) {
 impl ChunkState {
     /// Lets go of the pages that stay decompressed, but for those whose rows are `ahead`.
     pub(crate) fn release_pages(&mut self, is_ahead: impl Fn(Range<usize>) -> bool) {
+        self.release_pages_into(is_ahead, None);
+    }
+
+    /// Like [`Self::release_pages`], recycling any unique decompressed page buffers into `pool`.
+    pub(crate) fn release_pages_into(
+        &mut self,
+        is_ahead: impl Fn(Range<usize>) -> bool,
+        mut pool: Option<&mut SharedPagePool>,
+    ) {
         for at in std::mem::take(&mut self.kept) {
             let page = &mut self.pages[at];
             if page.shared.is_some() {
                 if is_ahead(page.rows()) {
                     keep_page(&mut self.kept, at);
                 } else {
-                    page.shared = None;
+                    if let Some(shared) = page.shared.take() {
+                        if let Some(pool) = pool.as_deref_mut() {
+                            pool.park_page_same_allocator(shared);
+                        }
+                    }
                     page.is_partial = false;
                 }
             }
@@ -1337,8 +1429,9 @@ impl Dictionary {
         allocator: &QdbAllocator,
         decompressed_pages: &mut u64,
         zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+        pool: Option<&mut SharedPagePool>,
     ) -> ParquetResult<()> {
-        self.decompress_for_dict_codes(chunk, allocator, decompressed_pages, true, zstd_dctx)
+        self.decompress_for_dict_codes(chunk, allocator, decompressed_pages, true, zstd_dctx, pool)
     }
 
     /// Ensures the dictionary page bytes live in an owned [`SharedPage`] whenever compressed, or
@@ -1350,6 +1443,7 @@ impl Dictionary {
         decompressed_pages: &mut u64,
         allow_borrowed_dict: bool,
         zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+        pool: Option<&mut SharedPagePool>,
     ) -> ParquetResult<()> {
         if self.shared.is_some() {
             return Ok(());
@@ -1358,13 +1452,16 @@ impl Dictionary {
         if chunk.compression != Compression::Uncompressed {
             *decompressed_pages += 1;
             let size = self.bytes;
-            self.shared = Some(SharedPage::fill(size, allocator, |buf| {
+            self.shared = Some(SharedPage::fill_reusing(size, allocator, pool, |buf| {
                 decompress_page(chunk.compression, &[], stored, size, buf, zstd_dctx)
             })?);
         } else if !allow_borrowed_dict {
-            self.shared = Some(SharedPage::fill(stored.len(), allocator, |buf| {
-                copy_page(stored, buf)
-            })?);
+            self.shared = Some(SharedPage::fill_reusing(
+                stored.len(),
+                allocator,
+                pool,
+                |buf| copy_page(stored, buf),
+            )?);
         }
         Ok(())
     }
@@ -1611,9 +1708,10 @@ impl PageEntry {
         chunk: &ColumnChunk<'_>,
         allocator: &QdbAllocator,
         zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+        pool: Option<&mut SharedPagePool>,
     ) -> ParquetResult<()> {
         let page = self.stored(chunk)?;
-        let shared = SharedPage::fill(page.uncompressed_size, allocator, |buf| {
+        let shared = SharedPage::fill_reusing(page.uncompressed_size, allocator, pool, |buf| {
             decompress_stored_into(&page, buf, zstd_dctx)
         })?;
         self.shared = Some(shared);
@@ -1629,16 +1727,169 @@ impl PageEntry {
         allocator: &QdbAllocator,
         scratch: &mut Vec<u8>,
         zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+        pool: Option<&mut SharedPagePool>,
     ) -> ParquetResult<()> {
         let stored = self.stored(chunk)?;
         let (data, full_uncompressed_size) =
             decompress_stored_aux_only(&stored, scratch, zstd_dctx)?;
         let bytes = data.buffer;
         let is_partial = bytes.len() < full_uncompressed_size;
-        let shared = SharedPage::fill(bytes.len(), allocator, |buf| copy_page(bytes, buf))?;
+        let shared =
+            SharedPage::fill_reusing(bytes.len(), allocator, pool, |buf| copy_page(bytes, buf))?;
         self.shared = Some(shared);
         self.is_partial = is_partial;
         Ok(())
+    }
+}
+
+/// Bounded pool of warm `Vec<u8>` page buffers recycled from dropped unique [`SharedPage`]s
+/// across windows and row groups of a single driver's [`DecodeProgress`].
+///
+/// Every parked buffer retains its `QdbAllocator` tracked charge while pooled, so reuse never
+/// bypasses `MemoryTracker` limits and [`Self::release`] / `Drop` credits every byte back.
+#[derive(Default)]
+pub(crate) struct SharedPagePool {
+    allocator: Option<QdbAllocator>,
+    bufs: Vec<Vec<u8>>,
+    charged: usize,
+}
+
+impl SharedPagePool {
+    /// Default upper bound on pooled warm page capacity per driver (matches the 16 MiB decode
+    /// window slot budget).
+    const DEFAULT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+    #[inline]
+    fn budget(allocator: &QdbAllocator) -> usize {
+        match allocator.query_limit() {
+            Some(limit) => (limit / 16).min(Self::DEFAULT_BUDGET_BYTES),
+            None => Self::DEFAULT_BUDGET_BYTES,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.bufs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn charged_bytes(&self) -> usize {
+        self.charged
+    }
+
+    /// Recycles `page`'s backing byte vector into this pool if `page` is uniquely owned and its
+    /// allocator matches `target_allocator`, staying within the per-driver budget.
+    pub(crate) fn park_page(&mut self, page: Arc<SharedPage>, target_allocator: &QdbAllocator) {
+        let Ok(mut shared) = Arc::try_unwrap(page) else {
+            return;
+        };
+        if !shared.allocator.shares_accounts(target_allocator) {
+            return;
+        }
+        self.park_unique_shared(&mut shared);
+    }
+
+    /// Recycles `page`'s backing byte vector under `page`'s own allocator if `page` is uniquely
+    /// owned and fits the pool budget.
+    pub(crate) fn park_page_same_allocator(&mut self, page: Arc<SharedPage>) {
+        let Ok(mut shared) = Arc::try_unwrap(page) else {
+            return;
+        };
+        self.park_unique_shared(&mut shared);
+    }
+
+    fn park_unique_shared(&mut self, shared: &mut SharedPage) {
+        let cap = match &shared.payload {
+            SharedPayload::Bytes(buf) => buf.capacity(),
+            SharedPayload::DictAux(_) => 0,
+        };
+        if cap == 0 {
+            return;
+        }
+        if self
+            .allocator
+            .as_ref()
+            .is_some_and(|a| !a.shares_accounts(&shared.allocator))
+        {
+            self.release();
+        }
+        let budget = Self::budget(&shared.allocator);
+        if self.charged.saturating_add(cap) > budget {
+            return;
+        }
+        let SharedPayload::Bytes(buf) =
+            std::mem::replace(&mut shared.payload, SharedPayload::Bytes(Vec::new()))
+        else {
+            unreachable!();
+        };
+        let mut buf = buf;
+        buf.clear();
+        if self.allocator.is_none() {
+            self.allocator = Some(shared.allocator.clone());
+        }
+        self.charged += cap;
+        self.bufs.push(buf);
+    }
+
+    /// Pops a warm buffer suited for `min_size` bytes whose tracked charge transfers to the
+    /// caller, preferring the tightest fit with `capacity >= min_size` and falling back to the
+    /// largest buffer with `capacity >= min_size / 2` for in-place `realloc`.
+    pub(crate) fn take(&mut self, allocator: &QdbAllocator, min_size: usize) -> Option<Vec<u8>> {
+        if min_size == 0 || self.bufs.is_empty() {
+            return None;
+        }
+        if self
+            .allocator
+            .as_ref()
+            .is_some_and(|a| !a.shares_accounts(allocator))
+        {
+            self.release();
+            return None;
+        }
+        let max_cap = if allocator.query_limit().is_some() {
+            min_size.saturating_add(min_size >> 2).saturating_add(4096)
+        } else {
+            min_size
+                .saturating_mul(2)
+                .max(min_size.saturating_add(64 * 1024))
+        };
+        let mut best_fit: Option<(usize, usize)> = None;
+        let mut best_grow: Option<(usize, usize)> = None;
+        let min_grow_cap = min_size / 2;
+        for (idx, buf) in self.bufs.iter().enumerate() {
+            let cap = buf.capacity();
+            if cap >= min_size && cap <= max_cap {
+                if best_fit.is_none_or(|(_, best_cap)| cap < best_cap) {
+                    best_fit = Some((idx, cap));
+                }
+            } else if cap < min_size && cap >= min_grow_cap {
+                if best_grow.is_none_or(|(_, best_cap)| cap > best_cap) {
+                    best_grow = Some((idx, cap));
+                }
+            }
+        }
+        let (idx, cap) = best_fit.or(best_grow)?;
+        let buf = self.bufs.swap_remove(idx);
+        debug_assert!(self.charged >= cap);
+        self.charged -= cap;
+        if self.bufs.is_empty() {
+            self.allocator = None;
+        }
+        Some(buf)
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.bufs.clear();
+        if let Some(allocator) = self.allocator.take() {
+            allocator.credit_tracked(self.charged);
+        }
+        self.charged = 0;
+    }
+}
+
+impl Drop for SharedPagePool {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -1657,39 +1908,72 @@ pub struct SharedPage {
 
 impl SharedPage {
     /// Reserves `size` bytes against the query of `allocator` and fills a page of them with
-    /// `fill`; a failed fill cancels the reservation.
-    pub(crate) fn fill(
+    /// `fill`, reusing a warm faulted buffer from `pool` when available so repeated page
+    /// decompressions across windows and row groups avoid OS page-fault and `madvise` churn.
+    /// A failed fill cancels the reservation.
+    pub(crate) fn fill_reusing(
         size: usize,
         allocator: &QdbAllocator,
+        mut pool: Option<&mut SharedPagePool>,
         fill: impl FnOnce(&mut Vec<u8>) -> ParquetResult<()>,
     ) -> ParquetResult<Arc<SharedPage>> {
-        allocator.charge_tracked(size)?;
-        let mut bytes = Vec::new();
-        let filled = bytes
-            .try_reserve_exact(size)
-            .map_err(|_| {
+        let mut bytes = pool
+            .as_deref_mut()
+            .and_then(|p| p.take(allocator, size))
+            .unwrap_or_default();
+        bytes.clear();
+        let mut charged = bytes.capacity();
+        if size > charged {
+            let extra = size - charged;
+            if let Err(err) = allocator.charge_tracked(extra) {
+                if let Some(p) = pool.as_deref_mut() {
+                    if p.charged > 0 {
+                        p.release();
+                        if let Err(err2) = allocator.charge_tracked(extra) {
+                            drop(bytes);
+                            allocator.credit_tracked(charged);
+                            return Err(err2.into());
+                        }
+                    } else {
+                        drop(bytes);
+                        allocator.credit_tracked(charged);
+                        return Err(err.into());
+                    }
+                } else {
+                    drop(bytes);
+                    allocator.credit_tracked(charged);
+                    return Err(err.into());
+                }
+            }
+            charged += extra;
+        }
+        let reserve_res = if bytes.capacity() < size {
+            bytes.try_reserve_exact(size - bytes.len()).map_err(|_| {
                 fmt_err!(
                     OutOfMemory(None),
                     "cannot allocate {} bytes for a decompressed page",
                     size
                 )
             })
-            .and_then(|_| fill(&mut bytes));
+        } else {
+            Ok(())
+        };
+        let filled = reserve_res.and_then(|_| fill(&mut bytes));
         // the reservation covers the capacity the fill ends with
         let capacity = bytes.capacity();
         if let Err(error) = filled {
             drop(bytes);
-            allocator.credit_tracked(size);
+            allocator.credit_tracked(charged);
             return Err(error);
         }
-        if capacity > size {
-            if let Err(error) = allocator.charge_tracked(capacity - size) {
+        if capacity > charged {
+            if let Err(error) = allocator.charge_tracked(capacity - charged) {
                 drop(bytes);
-                allocator.credit_tracked(size);
+                allocator.credit_tracked(charged);
                 return Err(error.into());
             }
-        } else {
-            allocator.credit_tracked(size - capacity);
+        } else if charged > capacity {
+            allocator.credit_tracked(charged - capacity);
         }
         Ok(Arc::new(SharedPage {
             allocator: allocator.clone(),
@@ -1813,6 +2097,14 @@ impl WindowPages {
         self.row_bytes = 0;
     }
 
+    /// Like [`Self::release`], recycling unique page byte buffers into `pool` under `allocator`.
+    pub(crate) fn release_into(&mut self, pool: &mut SharedPagePool, allocator: &QdbAllocator) {
+        for page in self.pages.drain(..) {
+            pool.park_page(page, allocator);
+        }
+        self.row_bytes = 0;
+    }
+
     pub(crate) fn row_bytes(&self) -> usize {
         self.row_bytes
     }
@@ -1822,11 +2114,24 @@ impl WindowPages {
     }
 }
 
-/// The progress through which a decode reads a window of a chunk, and the pages the chunk keeps
-/// for the window.
+/// The progress through which a decode reads a window of a chunk, the pages the chunk keeps for
+/// the window, and the driver's warm shared-page buffer pool.
 pub struct WindowDecode<'a> {
     pub progress: &'a mut ChunkProgress,
     pub pages: &'a mut WindowPages,
+    pub(crate) pool: &'a mut SharedPagePool,
+}
+
+#[cfg(test)]
+impl<'a> WindowDecode<'a> {
+    pub(crate) fn of(
+        progress: &'a mut DecodeProgress,
+        column: ParquetColumnIndex,
+        pages: &'a mut WindowPages,
+    ) -> Self {
+        let (chunk, pool) = progress.chunk_and_pool(column);
+        Self { progress: chunk, pages, pool }
+    }
 }
 
 #[cfg(test)]
@@ -4513,9 +4818,13 @@ mod tests {
                             row_group_index: 0,
                             reset_bufs: true,
                             records_top_rows: false,
-                            window: is_windowed.then(|| WindowDecode {
-                                progress: progress.chunk(0),
-                                pages: &mut window_pages,
+                            window: is_windowed.then(|| {
+                                let (chunk_progress, pool) = progress.chunk_and_pool(0);
+                                WindowDecode {
+                                    progress: chunk_progress,
+                                    pages: &mut window_pages,
+                                    pool,
+                                }
                             }),
                             offset_index: offset_index.as_ref().filter(|_| has_index),
                             page_index: None,
@@ -4699,10 +5008,14 @@ mod tests {
                 row_group_index: 0,
                 reset_bufs: true,
                 records_top_rows: false,
-                window: Some(WindowDecode {
-                    progress: progress.chunk(0),
-                    pages: &mut window_pages,
-                }),
+                window: {
+                    let (chunk_progress, pool) = progress.chunk_and_pool(0);
+                    Some(WindowDecode {
+                        progress: chunk_progress,
+                        pages: &mut window_pages,
+                        pool,
+                    })
+                },
                 offset_index: None,
                 page_index: None,
                 col_index: 0,
@@ -4781,10 +5094,14 @@ mod tests {
                 row_group_index: 0,
                 reset_bufs: true,
                 records_top_rows: false,
-                window: Some(WindowDecode {
-                    progress: progress.chunk(0),
-                    pages: &mut window_pages,
-                }),
+                window: {
+                    let (chunk_progress, pool) = progress.chunk_and_pool(0);
+                    Some(WindowDecode {
+                        progress: chunk_progress,
+                        pages: &mut window_pages,
+                        pool,
+                    })
+                },
                 offset_index: None,
                 page_index: None,
                 col_index: 0,
@@ -4798,6 +5115,166 @@ mod tests {
         )?;
         assert_eq!(bufs.is_aux_only, 0);
         assert_eq!(values[800..1_600].to_vec(), read_varchars(&bufs));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_page_pool_recycles_across_windows_and_morsels_with_exact_tracking(
+    ) -> ParquetResult<()> {
+        let file = File::write_pages(
+            WriterVersion::PARQUET_2_0,
+            Compression::LZ4_RAW,
+            Some(Encoding::DELTA_LENGTH_BYTE_ARRAY),
+            false,
+            PAGE_ROWS,
+        );
+        let reader = ParquetMetaReader::from_file_size(&file.parquet_meta, file.parquet_meta_size)?;
+        let cols = columns();
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let mut progress = DecodeProgress::default();
+        let mut ctx = DecodeContext::new(file.parquet.as_ptr(), file.parquet.len() as u64);
+        let mut bufs = RowGroupBuffers::new(tas.allocator());
+
+        // Decode morsel 1 in windows, then recycle via reset_with_progress + forget_morsel.
+        progress.begin(false);
+        ctx.progress = &mut progress as *mut DecodeProgress;
+        for (lo, hi) in windows(250) {
+            decode_row_group(
+                &mut ctx,
+                &mut bufs,
+                ColumnChunkSource::File(&file.parquet),
+                &reader,
+                &cols,
+                0,
+                lo,
+                hi,
+            )?;
+            file.check(&[(lo, hi)], std::slice::from_ref(&bufs));
+        }
+        bufs.reset_with_progress(Some(&mut progress));
+        progress.forget_morsel();
+        assert!(
+            progress.spare_pages.len() > 0 && progress.spare_pages.charged_bytes() > 0,
+            "unique decompressed pages should be pooled across morsels"
+        );
+        let pooled_before = progress.spare_pages.charged_bytes();
+        let used_with_pool = tas.tracker_used();
+        assert!(used_with_pool >= pooled_before);
+
+        // Next morsel begins and reuses the pooled buffers cleanly.
+        progress.begin(false);
+        assert_eq!(progress.spare_pages.charged_bytes(), pooled_before);
+        for (lo, hi) in windows(250) {
+            decode_row_group(
+                &mut ctx,
+                &mut bufs,
+                ColumnChunkSource::File(&file.parquet),
+                &reader,
+                &cols,
+                0,
+                lo,
+                hi,
+            )?;
+            file.check(&[(lo, hi)], std::slice::from_ref(&bufs));
+        }
+
+        // Frugal mode drops all spares and keeps none on subsequent recycle/forget_morsel/begin.
+        bufs.reset_with_progress(Some(&mut progress));
+        progress.keep_no_pages();
+        assert_eq!(progress.spare_pages.len(), 0);
+        assert_eq!(progress.spare_pages.charged_bytes(), 0);
+        progress.forget_morsel();
+        assert_eq!(progress.spare_pages.len(), 0);
+
+        // Full cleanup returns tracked usage to exact 0.
+        drop(bufs);
+        progress.forget();
+        assert_eq!(tas.tracker_used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_page_pool_handles_sizing_oom_drain_and_allocator_isolation() -> ParquetResult<()> {
+        use super::SharedPagePool;
+
+        let tas1 = TestAllocatorState::new().with_memory_tracker();
+        let a1 = tas1.allocator();
+        let tas2 = TestAllocatorState::new().with_memory_tracker();
+        let a2 = tas2.allocator();
+        let mut pool = SharedPagePool::default();
+
+        // Park 16 KiB and 64 KiB unique pages into pool.
+        let p16 = SharedPage::fill_reusing(16_384, &a1, None, |b| {
+            b.resize(16_384, 0x11);
+            Ok(())
+        })?;
+        let p64 = SharedPage::fill_reusing(65_536, &a1, None, |b| {
+            b.resize(65_536, 0x22);
+            Ok(())
+        })?;
+        let p16_ptr = p16.bytes().as_ptr() as usize;
+        let p64_ptr = p64.bytes().as_ptr() as usize;
+        pool.park_page(p16, &a1);
+        pool.park_page(p64, &a1);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(tas1.tracker_used(), pool.charged_bytes());
+
+        // Zero-byte request does not take a buffer.
+        assert!(pool.take(&a1, 0).is_none());
+        // Tiny 256-byte request does not take a 64 KiB buffer, nor 16 KiB if > max_cap?
+        // With no limit, max_cap = max(512, 256 + 64 KiB) so 16 KiB fits, while a 200 KiB buffer
+        // would not; request 16_000 gets tightest fit (16 KiB, not 64 KiB!).
+        let reused_16 = SharedPage::fill_reusing(16_000, &a1, Some(&mut pool), |b| {
+            b.resize(16_000, 0x33);
+            Ok(())
+        })?;
+        assert_eq!(reused_16.bytes().as_ptr() as usize, p16_ptr);
+        assert_eq!(pool.len(), 1);
+        drop(reused_16);
+
+        // Request slightly larger than 64 KiB (65_600) grows the 64 KiB buffer and tracks exact cap.
+        let grown = SharedPage::fill_reusing(65_600, &a1, Some(&mut pool), |b| {
+            b.resize(65_600, 0x44);
+            Ok(())
+        })?;
+        assert!(grown.capacity() >= 65_600);
+        assert_eq!(pool.len(), 0);
+        assert_eq!(tas1.tracker_used(), grown.capacity());
+        let _ = p64_ptr;
+        pool.park_page(grown, &a1);
+        assert_eq!(pool.len(), 1);
+
+        // Allocator isolation: taking with a2 releases a1's pooled buffer and credits tas1 to 0.
+        assert!(pool.take(&a2, 65_600).is_none());
+        assert_eq!(tas1.tracker_used(), 0);
+        assert_eq!(tas2.tracker_used(), 0);
+
+        // OOM drain: under a tight limit, fill_reusing drains mismatched spares to succeed,
+        // and rolls back to exact 0 on true OOM.
+        tas1.set_tracker_limit(100_000);
+        let p50 = SharedPage::fill_reusing(4_096, &a1, None, |b| {
+            b.resize(4_096, 0x55);
+            Ok(())
+        })?;
+        pool.park_page(p50, &a1);
+        assert_eq!(pool.len(), 1);
+        // Request 98_000 bytes (> 100_000 - 4_096): must drain the 4_096 spare to succeed!
+        let p98 = SharedPage::fill_reusing(98_000, &a1, Some(&mut pool), |b| {
+            b.resize(98_000, 0x66);
+            Ok(())
+        })?;
+        assert_eq!(pool.len(), 0);
+        assert_eq!(tas1.tracker_used(), p98.capacity());
+        drop(p98);
+        assert_eq!(tas1.tracker_used(), 0);
+
+        // True OOM (> limit) fails cleanly with 0 leaked bytes.
+        let err = SharedPage::fill_reusing(200_000, &a1, Some(&mut pool), |b| {
+            b.resize(200_000, 0x77);
+            Ok(())
+        });
+        assert!(err.is_err());
+        assert_eq!(tas1.tracker_used(), 0);
         Ok(())
     }
 }

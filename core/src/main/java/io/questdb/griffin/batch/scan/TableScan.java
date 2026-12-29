@@ -164,6 +164,7 @@ public final class TableScan extends AbstractTableScan {
     private @Nullable DynamicIntervalModel dynamicIntervalModel;
     private @Nullable SqlExecutionContext openContext;
     private @Nullable PartitionFrameCursor origPartitionFrameCursor;
+    private boolean isAllLocalOpen;
     private boolean isAllNativeOpen;
     private volatile boolean isBriefDemand;
     private boolean isIndexOpen;
@@ -394,7 +395,7 @@ public final class TableScan extends AbstractTableScan {
         if (canDeferSmallNativePartitions(target) && peekHasSmallNativePartition()) {
             return true;
         }
-        return isAllNativeOpen && tailCursor == null && origPartitionFrameCursor == null && !openCursor.hasActivePushdownFilter();
+        return isAllLocalOpen && tailCursor == null && origPartitionFrameCursor == null && !openCursor.hasActivePushdownFilter();
     }
 
     @Override
@@ -449,6 +450,7 @@ public final class TableScan extends AbstractTableScan {
     public void open(SqlExecutionContext executionContext) throws SqlException {
         resetScanPrefilter();
         admittingClaimedRows = 0;
+        isAllLocalOpen = false;
         isAllNativeOpen = false;
         isBriefDemand = false;
         isIndexOpen = false;
@@ -501,7 +503,8 @@ public final class TableScan extends AbstractTableScan {
         resetBounds();
         frameSerial = 0;
         isSingleFrameBound = false;
-        isAllNativeOpen = canClaimOpenNativeFrame();
+        isAllLocalOpen = canClaimOpenLocalFrame();
+        isAllNativeOpen = isAllLocalOpen && canClaimOpenNativeFrame();
         resetClaims();
     }
 
@@ -732,6 +735,7 @@ public final class TableScan extends AbstractTableScan {
         if (index != null) {
             index.release();
         }
+        isAllLocalOpen = false;
         isAllNativeOpen = false;
         isBriefDemand = false;
         isIndexOpen = false;
@@ -1619,6 +1623,17 @@ public final class TableScan extends AbstractTableScan {
                 boundTracker = tracker;
             }
         }
+    }
+
+    private boolean canClaimOpenLocalFrame() {
+        if (index != null || frames != null || liveView != null || retainer != null) {
+            return false;
+        }
+        if (!(openCursor instanceof TablePageFrameCursor table) || table.isExternal() || table.hasActivePushdownFilter()) {
+            return false;
+        }
+        final TableReader reader = table.getTableReader();
+        return reader != null && reader.hasAllLocalPartitionsOpen();
     }
 
     private boolean canClaimOpenNativeFrame() {

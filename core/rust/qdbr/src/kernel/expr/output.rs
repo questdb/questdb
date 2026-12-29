@@ -128,6 +128,8 @@ impl OutputDesc {
             errors: self.errors,
             error_count: self.error_count,
             symbols: self.symbols,
+            slice_pages: 0,
+            slice_pages_count: 0,
         }
     }
 }

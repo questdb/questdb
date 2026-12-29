@@ -77,6 +77,15 @@ public final class ParquetDecodeProgress implements QuietCloseable {
     }
 
     /**
+     * Forgets the current morsel's directories and kept pages while retaining recycled page buffers in the warm spare
+     * pool for the driver's next morsel.
+     */
+    public void forgetMorsel() {
+        isNextLast = false;
+        forgetMorsel(ptr);
+    }
+
+    /**
      * The data and dictionary pages the decodes through this progress have decompressed.
      */
     public long getDecompressedPageCount() {
@@ -90,6 +99,20 @@ public final class ParquetDecodeProgress implements QuietCloseable {
      */
     public void keepNoPages() {
         keepNoPages(ptr);
+    }
+
+    /**
+     * Drops any warm recycled page buffers held by this progress immediately, crediting their
+     * tracked capacity back to the query's memory tracker.
+     */
+    public void releaseSparePages() {
+        if (ptr != 0) {
+            releaseSparePages(ptr);
+        }
+    }
+
+    public long ptr() {
+        return ptr;
     }
 
     /**
@@ -117,6 +140,10 @@ public final class ParquetDecodeProgress implements QuietCloseable {
     private static native void destroy(long ptr);
 
     private static native void forget(long ptr);
+
+    private static native void forgetMorsel(long ptr);
+
+    private static native void releaseSparePages(long ptr);
 
     private static native void keepNoPages(long ptr);
 

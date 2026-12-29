@@ -3594,7 +3594,14 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
     public void testMemoryFloorParquetLocalDriversWaitForThePagesOfOthers() throws Exception {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute(MEMORY_FLOOR_PAGES_TABLE, context);
-            engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+            // Adaptive varlen page sizing defaults to 256 KiB pages; pin 8 MiB explicitly so s stays a single ~5.5 MiB
+            // page exceeding half of the 10 MiB query limit, exercising cross-driver page-wait contention.
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 8 << 20);
+            try {
+                engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+            } finally {
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 0);
+            }
             // the first row a driver aggregates holds it, and the page of its window, until another driver waits for
             // that page, so the pages of the drivers overlap whichever drivers the runtime runs at once
             final AtomicReference<PlanAnalysis> runningMetrics = new AtomicReference<>();

@@ -163,6 +163,16 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
     }
 
     @Override
+    public long getSlicePagesAddress(int columnIndex) {
+        return hasDecode ? buffers.getSlicePagesAddress(columnIndex) : 0;
+    }
+
+    @Override
+    public long getSlicePagesCount(int columnIndex) {
+        return hasDecode ? buffers.getSlicePagesCount(columnIndex) : 0;
+    }
+
+    @Override
     public boolean isAuxOnly(int columnIndex) {
         return hasDecode && buffers.isAuxOnly(columnIndex);
     }
@@ -462,13 +472,17 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
      * forgot, 0 without one.
      */
     long park() {
+        return park(null);
+    }
+
+    long park(@Nullable ParquetDecodeProgress progress) {
         forget();
         final boolean hadDecode = hasDecode;
         hasDecode = false;
         if (!isOpen) {
             return 0;
         }
-        buffers.park();
+        buffers.park(progress);
         return hadDecode ? buffers.getRetainedCapacity(true) : 0;
     }
 

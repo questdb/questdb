@@ -416,6 +416,24 @@ final class DecodeWindows {
         }
     }
 
+    void forgetMorselPages() {
+        progressRowGroup = -1;
+        isProgressBegun = false;
+        if (progress != null) {
+            progress.forgetMorsel();
+        }
+    }
+
+    @Nullable ParquetDecodeProgress getProgress() {
+        return progress;
+    }
+
+    void releaseSparePages() {
+        if (progress != null) {
+            progress.releaseSparePages();
+        }
+    }
+
     /**
      * Resolves the columns of the frames of the source for whatever the storages do not decode.
      */

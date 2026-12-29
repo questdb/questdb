@@ -205,6 +205,7 @@ pub fn copy_varchar_slices(bufs: &mut ColumnChunkBuffers) -> ParquetResult<usize
     unsafe { bufs.data_vec.set_len(held_len + written) };
     bufs.page_buffers.clear();
     bufs.borrowed_varchar_bytes = false;
+    bufs.clear_slice_pages();
     bufs.refresh_ptrs()?;
     Ok(copied)
 }

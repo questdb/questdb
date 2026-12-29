@@ -1042,17 +1042,21 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
             return;
         }
         final int type = metadata.getColumnType(scanCol);
+        final boolean isVarchar = ColumnType.tagOf(type) == ColumnType.VARCHAR;
         // Delta window materialization emits zero-copy VARCHAR_SLICE when requested.
         bindColumnView(
                 view,
                 scanCol,
-                ColumnType.tagOf(type) == ColumnType.VARCHAR,
+                isVarchar,
                 dataAddr,
                 buffers.getChunkDataSize(slot),
                 auxAddr,
                 buffers.getChunkAuxSize(slot),
                 owner
         );
+        if (isVarchar) {
+            view.setSlicePages(buffers.getChunkSlicePagesPtr(slot), buffers.getChunkSlicePagesCount(slot));
+        }
     }
 
     private boolean bindBaseViewByColId(

@@ -86,6 +86,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     private long fileId;
     private @Nullable LongList handedLocalResources;
     private @Nullable ObjList<MemoryTracker> handedLocalTrackers;
+    private boolean isDecodeContextStale;
     private boolean isLocalDirectIo;
     private @Nullable DirectLongList localChunks;
     private @Nullable LongList localExtentAddrs;
@@ -1108,6 +1109,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     }
 
     protected void ensureDecodeContext() {
+        final long pageIndexPtr = parquetMetaReader.getPageIndexPtr();
         if (decodeContextPtr == 0) {
             decodeContextPtr = ParquetFileDecoder.createDecodeContext(parquetAddr, parquetSize);
             if (extentsAddr != 0) {
@@ -1115,10 +1117,23 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             } else if (prefetchLookaheadRgs != DEFAULT_PREFETCH_LOOKAHEAD_RGS) {
                 setPrefetchLookaheadRgs(decodeContextPtr, prefetchLookaheadRgs);
             }
-            boundPageIndexPtr = 0;
-        }
-        final long pageIndexPtr = parquetMetaReader.getPageIndexPtr();
-        if (pageIndexPtr != boundPageIndexPtr) {
+            if (pageIndexPtr != 0) {
+                setPageIndex(decodeContextPtr, pageIndexPtr);
+            }
+            boundPageIndexPtr = pageIndexPtr;
+            isDecodeContextStale = false;
+        } else if (isDecodeContextStale) {
+            ParquetFileDecoder.rebindDecodeContext(
+                    decodeContextPtr,
+                    parquetAddr,
+                    parquetSize,
+                    extentsAddr,
+                    pageIndexPtr,
+                    prefetchLookaheadRgs
+            );
+            boundPageIndexPtr = pageIndexPtr;
+            isDecodeContextStale = false;
+        } else if (pageIndexPtr != boundPageIndexPtr) {
             setPageIndex(decodeContextPtr, pageIndexPtr);
             boundPageIndexPtr = pageIndexPtr;
         }
@@ -1331,7 +1346,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         }
         if (prefetchLookaheadRgs != maxLookaheadRgs) {
             prefetchLookaheadRgs = maxLookaheadRgs;
-            if (decodeContextPtr != 0) {
+            if (decodeContextPtr != 0 && !isDecodeContextStale) {
                 setPrefetchLookaheadRgs(decodeContextPtr, maxLookaheadRgs);
             }
         }
@@ -1419,6 +1434,10 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     }
 
     private void resetForRebind() {
+        resetForRebind(false);
+    }
+
+    private void resetForRebind(boolean isDestroying) {
         onBeforeRebind();
         clearPendingLocalResource();
         if (localFd != -1 && localFilesFacade != null) {
@@ -1431,8 +1450,13 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         localFilesFacade = null;
         isLocalDirectIo = false;
         if (decodeContextPtr != 0) {
-            ParquetFileDecoder.destroyDecodeContext(decodeContextPtr);
-            decodeContextPtr = 0;
+            if (isDestroying) {
+                ParquetFileDecoder.destroyDecodeContext(decodeContextPtr);
+                decodeContextPtr = 0;
+                isDecodeContextStale = false;
+            } else {
+                isDecodeContextStale = true;
+            }
         }
         boundPageIndexPtr = 0;
         parquetMetaReader.clear();
@@ -1446,7 +1470,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     }
 
     private void destroy() {
-        resetForRebind();
+        resetForRebind(true);
         if (localChunks != null) {
             localChunks = Misc.free(localChunks);
         }

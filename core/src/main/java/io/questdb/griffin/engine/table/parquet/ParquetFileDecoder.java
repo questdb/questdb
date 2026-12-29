@@ -66,6 +66,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     private long fileAddr; // mmapped parquet file's address
     private long fileId;
     private long fileSize; // parquet file's size
+    private boolean isDecodeContextStale;
     private boolean owned;
     private int prefetchLookaheadRgs = ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
     private long ptr;
@@ -74,6 +75,15 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     public static native long createDecodeContext(long addr, long fileSize);
 
     public static native void destroyDecodeContext(long decodeContextPtr);
+
+    public static native void rebindDecodeContext(
+            long decodeContextPtr,
+            long fileAddr,
+            long fileSize,
+            long extentsAddr,
+            long pageIndexPtr,
+            int prefetchLookaheadRgs
+    );
 
     public boolean areRowGroupsInTimestampOrder(int timestampColumnIndex) {
         assert ptr != 0;
@@ -663,7 +673,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         }
         if (prefetchLookaheadRgs != maxLookaheadRgs) {
             prefetchLookaheadRgs = maxLookaheadRgs;
-            if (decodeContextPtr != 0) {
+            if (decodeContextPtr != 0 && !isDecodeContextStale) {
                 ParquetPartitionDecoder.setPrefetchLookaheadRgs(decodeContextPtr, maxLookaheadRgs);
             }
         }
@@ -816,7 +826,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     public void ofExtents(ParquetFileDecoder source, long extentsAddr, long fileId) {
         assert source.ptr != 0;
         assert extentsAddr != 0;
-        destroy();
+        resetForRebind();
         this.owned = false;
         this.fileAddr = 0;
         this.fileSize = source.fileSize;
@@ -846,7 +856,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
      * @param other the source decoder whose metadata will be shared (must remain valid)
      */
     public void of(ParquetFileDecoder other) {
-        destroy();
+        resetForRebind();
         this.extentsAddr = other.extentsAddr;
         this.fileAddr = other.fileAddr;
         this.fileId = other.fileId;
@@ -1089,11 +1099,15 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             } else if (prefetchLookaheadRgs != ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS) {
                 ParquetPartitionDecoder.setPrefetchLookaheadRgs(decodeContextPtr, prefetchLookaheadRgs);
             }
+            isDecodeContextStale = false;
+        } else if (isDecodeContextStale) {
+            rebindDecodeContext(decodeContextPtr, fileAddr, fileSize, extentsAddr, 0, prefetchLookaheadRgs);
+            isDecodeContextStale = false;
         }
         return decodeContextPtr;
     }
 
-    private void destroy() {
+    private void resetForRebind() {
         if (owned && ptr != 0) {
             destroy(ptr);
         }
@@ -1101,10 +1115,16 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         columnsPtr = 0;
         rowGroupSizesPtr = 0;
         owned = false;
+        isDecodeContextStale = decodeContextPtr != 0;
+    }
+
+    private void destroy() {
+        resetForRebind();
         if (decodeContextPtr != 0) {
             destroyDecodeContext(decodeContextPtr);
             decodeContextPtr = 0;
         }
+        isDecodeContextStale = false;
     }
 
     /**

@@ -2782,6 +2782,8 @@ fn direct_pred_fixed_widths_varchar_null_modes_and_fallbacks() {
             identity_step: 1,
             errors: 0,
             error_count: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         };
         let absent_desc = ColumnDesc {
             ty: T::VARCHAR.code(),
@@ -2796,6 +2798,8 @@ fn direct_pred_fixed_widths_varchar_null_modes_and_fallbacks() {
             identity_step: 1,
             errors: 0,
             error_count: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
         };
         let backward_desc = ColumnDesc {
             identity_start: (n - 1) as i32,

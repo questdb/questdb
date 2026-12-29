@@ -93,7 +93,7 @@ impl ColumnChunkBuffers {
             page_buffers: Vec::new(),
             top_rows_ptr: ptr::null(),
             top_rows_count: 0,
-            top_rows: AcVec::new_in(allocator),
+            top_rows: AcVec::new_in(allocator.clone()),
             page_buffers_capacity: 0,
             page_buffers_charged: 0,
             page_buffers_counted: 0,
@@ -105,6 +105,10 @@ impl ColumnChunkBuffers {
             borrowed_dict_bytes: false,
             borrowed_varchar_bytes: false,
             is_aux_only: 0,
+            slice_pages_ptr: ptr::null(),
+            slice_pages_count: 0,
+            slice_pages: Vec::new(),
+            slice_pages_incomplete: false,
         }
     }
 
@@ -188,6 +192,7 @@ impl ColumnChunkBuffers {
             self.aux_ptr = self.aux_vec.as_mut_ptr();
         }
         self.refresh_top_rows_ptr();
+        self.refresh_slice_pages_ptr();
 
         // Sum of decompressed page/dict buffer bytes referenced by VarcharSlice aux entries.
         // Appends only grow page_buffers (a multi-row-group decode concatenates into the same
@@ -334,6 +339,55 @@ impl ColumnChunkBuffers {
         self.page_buffers_counted = 0;
         self.top_rows.clear();
         self.refresh_top_rows_ptr();
+        self.clear_slice_pages();
+    }
+
+    /// Records a backing page `[ptr, len]` that decoded `VarcharSlice` aux entries point into so
+    /// downstream SIMD substring/regex scans can sweep contiguous byte runs within each page.
+    /// Pure performance hint: capped at `MAX_SLICE_PAGES` and drops cleanly on cap or allocation
+    /// failure, leaving SIMD to fall back to per-row evaluation without affecting correctness or
+    /// `QdbAllocator` buffer budgets.
+    #[inline]
+    pub(crate) fn record_slice_page(&mut self, bytes: &[u8]) {
+        const MAX_SLICE_PAGES: usize = 1024;
+        if self.slice_pages_incomplete || bytes.is_empty() {
+            return;
+        }
+        let span = [bytes.as_ptr() as u64, bytes.len() as u64];
+        if self.slice_pages.last() == Some(&span) {
+            return;
+        }
+        if self.slice_pages.len() >= MAX_SLICE_PAGES || self.slice_pages.try_reserve(1).is_err() {
+            self.slice_pages.clear();
+            self.slice_pages_incomplete = true;
+            self.refresh_slice_pages_ptr();
+            return;
+        }
+        self.slice_pages.push(span);
+    }
+
+    /// Clears recorded `VarcharSlice` backing page spans (for example after copying slices into
+    /// `data_vec` or resetting the chunk).
+    #[inline]
+    pub(crate) fn clear_slice_pages(&mut self) {
+        self.slice_pages.clear();
+        self.slice_pages_incomplete = false;
+        self.refresh_slice_pages_ptr();
+    }
+
+    #[inline]
+    fn refresh_slice_pages_ptr(&mut self) {
+        if self.slice_pages_incomplete
+            || self.slice_pages.is_empty()
+            || self.is_aux_only != 0
+            || self.dict_id != 0
+        {
+            self.slice_pages_ptr = ptr::null();
+            self.slice_pages_count = 0;
+        } else {
+            self.slice_pages_ptr = self.slice_pages.as_ptr();
+            self.slice_pages_count = self.slice_pages.len();
+        }
     }
 
     /// The column-top rows of the decoded chunk, see the `top_rows` field.

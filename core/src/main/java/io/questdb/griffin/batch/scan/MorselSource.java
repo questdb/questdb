@@ -272,7 +272,10 @@ public final class MorselSource extends MorselReaderBase {
         final boolean isWindowed = windows.end();
         CairoException.rethrowCleanupFailure(releaseCandidates(windows.releasePayload(null)));
         if (isStoragesOpen) {
-            storages.finish(isWindowed || selection instanceof StreamedRowsSelection || selection instanceof CoveredSelection);
+            storages.finish(
+                    isWindowed || selection instanceof StreamedRowsSelection || selection instanceof CoveredSelection,
+                    windows.getProgress()
+            );
         }
     }
 
@@ -282,7 +285,7 @@ public final class MorselSource extends MorselReaderBase {
      */
     @Override
     public void forgetPages() {
-        windows.forgetPages();
+        windows.forgetMorselPages();
     }
 
     @Override
@@ -541,6 +544,7 @@ public final class MorselSource extends MorselReaderBase {
      * Frees the memory the source keeps for its next decodes, see {@link FrameStorages#freeSpareMemory()}.
      */
     void freeSpareMemory() {
+        windows.releaseSparePages();
         if (isStoragesOpen) {
             storages.freeSpareMemory();
         }
@@ -548,6 +552,7 @@ public final class MorselSource extends MorselReaderBase {
 
     @Override
     public void freeWarmStorages() {
+        windows.releaseSparePages();
         if (isStoragesOpen) {
             storages.freeWarmStorages();
         }
@@ -564,6 +569,7 @@ public final class MorselSource extends MorselReaderBase {
      */
     @Override
     public void releaseSpareMemory() {
+        windows.releaseSparePages();
         if (isStoragesOpen) {
             storages.releaseSpareMemory();
         }

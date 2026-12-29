@@ -62,6 +62,8 @@ public class ParquetFrameBuffers implements QuietCloseable {
     private final DirectLongList pageSizes;
     private final ParquetColumnResolver resolver;
     private final RowGroupBuffers rowGroupBuffers;
+    // Per query column, 2 longs: [slicePagesPtr, slicePagesCount] for VARCHAR_SLICE SIMD buffer scans.
+    private final DirectLongList slicePages;
     private long decodedBytes;
     // decoded window bounds (row group coordinates); a cached buffer serves a
     // request only when its window covers the requested [lo, hi)
@@ -84,6 +86,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         DirectLongList pageAddresses = null;
         DirectLongList decodeResources = null;
         DirectLongList pageSizes = null;
+        DirectLongList slicePages = null;
         RowGroupBuffers rowGroupBuffers;
         try {
             auxOnlyFlags = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
@@ -93,6 +96,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
             dictIds = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
             pageAddresses = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
             pageSizes = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
+            slicePages = new DirectLongList(32, MemoryTag.NATIVE_DEFAULT);
             // keepClosed: defer the native buffer allocation to the first
             // reopen(), which binds the owner's per-query tracker before
             // RowGroupBuffers.create() captures the native allocator. The other
@@ -108,6 +112,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
             Misc.free(pageAddresses);
             Misc.free(decodeResources);
             Misc.free(pageSizes);
+            Misc.free(slicePages);
             throw th;
         }
         this.auxOnlyFlags = auxOnlyFlags;
@@ -117,6 +122,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         this.dictIds = dictIds;
         this.pageAddresses = pageAddresses;
         this.pageSizes = pageSizes;
+        this.slicePages = slicePages;
         this.rowGroupBuffers = rowGroupBuffers;
         this.decodeResources = decodeResources;
         this.resolver = resolver;
@@ -133,6 +139,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         Misc.free(auxOnlyFlags);
         Misc.free(columnTopRows);
         Misc.free(dictIds);
+        Misc.free(slicePages);
         Misc.free(rowGroupBuffers);
         forgetDecode();
     }
@@ -445,6 +452,16 @@ public class ParquetFrameBuffers implements QuietCloseable {
         return dictIds.size() > columnIndex ? dictIds.get(columnIndex) : 0;
     }
 
+    public long getSlicePagesAddress(int columnIndex) {
+        final long base = (long) columnIndex << 1;
+        return slicePages.size() > base + 1 ? slicePages.get(base) : 0;
+    }
+
+    public long getSlicePagesCount(int columnIndex) {
+        final long base = (long) columnIndex << 1;
+        return slicePages.size() > base + 1 ? slicePages.get(base + 1) : 0;
+    }
+
     public boolean isAuxOnly(int columnIndex) {
         return auxOnlyFlags.size() > columnIndex && auxOnlyFlags.get(columnIndex) != 0;
     }
@@ -489,9 +506,17 @@ public class ParquetFrameBuffers implements QuietCloseable {
      * Forgets the frame like {@link #close()}, keeping the native memory of the buffers for the next frame.
      */
     public void park() {
+        park(null);
+    }
+
+    /**
+     * Like {@link #park()}, recycling unique decompressed page buffers into {@code progress}'s warm pool when
+     * {@code progress} is non-null.
+     */
+    public void park(@Nullable ParquetDecodeProgress progress) {
         releaseDecodeResources();
         clearAddresses();
-        rowGroupBuffers.reset();
+        rowGroupBuffers.reset(progress);
         forgetDecode();
     }
 
@@ -507,6 +532,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         auxOnlyFlags.reopen();
         columnTopRows.reopen();
         dictIds.reopen();
+        slicePages.reopen();
         // Bind the per-query tracker before the lazy create() inside
         // reopen() captures the native allocator into the Rust struct.
         rowGroupBuffers.setMemoryTracker(memoryTracker);
@@ -576,6 +602,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         auxOnlyFlags.clear();
         columnTopRows.clear();
         dictIds.clear();
+        slicePages.clear();
     }
 
     private void ensureCapacityAndZero(DirectLongList list, int size) {
@@ -623,6 +650,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         ensureCapacityAndZero(auxOnlyFlags, columnCount);
         ensureCapacityAndZero(columnTopRows, PageFrameMemory.COLUMN_TOP_ROWS_STRIDE * columnCount);
         ensureCapacityAndZero(dictIds, columnCount);
+        ensureCapacityAndZero(slicePages, 2 * columnCount);
 
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() == 0) {
@@ -681,6 +709,11 @@ public class ParquetFrameBuffers implements QuietCloseable {
                 }
                 auxPageAddresses.set(q, auxAddr);
                 auxPageSizes.set(q, auxSize);
+                if (!isAuxOnly && ColumnType.tagOf(decodeType) == ColumnType.VARCHAR_SLICE) {
+                    final long base = (long) q << 1;
+                    slicePages.set(base, rowGroupBuffers.getChunkSlicePagesPtr(slot));
+                    slicePages.set(base + 1, rowGroupBuffers.getChunkSlicePagesCount(slot));
+                }
             } else if (frameRowLo > 0 && dataAddr != 0) {
                 final long dataShift = (long) frameRowLo << ColumnType.pow2SizeOf(decodeType);
                 dataAddr -= dataShift;
@@ -718,6 +751,14 @@ public class ParquetFrameBuffers implements QuietCloseable {
             if (dictId != 0 || ColumnType.isVarSize(decodeType)) {
                 auxPageAddresses.set(q, rowGroupBuffers.getChunkAuxPtr(columnOffset + slot));
                 auxPageSizes.set(q, rowGroupBuffers.getChunkAuxSize(columnOffset + slot));
+                final long base = (long) q << 1;
+                if (dictId == 0 && !isAuxOnly && ColumnType.tagOf(decodeType) == ColumnType.VARCHAR_SLICE) {
+                    slicePages.set(base, rowGroupBuffers.getChunkSlicePagesPtr(columnOffset + slot));
+                    slicePages.set(base + 1, rowGroupBuffers.getChunkSlicePagesCount(columnOffset + slot));
+                } else {
+                    slicePages.set(base, 0);
+                    slicePages.set(base + 1, 0);
+                }
             }
         }
     }
