@@ -1573,10 +1573,10 @@ pub(crate) unsafe fn scatter_arg_columns(
 }
 
 /// Fused 4-way unrolled scatter for `KeyForm::Word32` + 0 arg columns (writes low 4 bytes of each
-/// key word into its row).
+/// key word zero-extended to 8 bytes so trailing padding bytes `4..8` are initialized).
 ///
 /// # Safety
-/// Every address in `rows` has at least 4 writable bytes and `words.len() >= rows.len()`.
+/// Every address in `rows` has at least 8 writable bytes and `words.len() >= rows.len()`.
 pub(crate) unsafe fn scatter_word32_0(tier: Tier, words: &[u64], rows: &[u64]) {
     struct Task<'a> {
         words: &'a [u64],
@@ -1594,15 +1594,15 @@ pub(crate) unsafe fn scatter_word32_0(tier: Tier, words: &[u64], rows: &[u64]) {
             for (&[w0, w1, w2, w3], &[r0, r1, r2, r3]) in w_chunks.iter().zip(r_chunks) {
                 // SAFETY: forwarded from caller.
                 unsafe {
-                    (r0 as *mut u32).write_unaligned(w0 as u32);
-                    (r1 as *mut u32).write_unaligned(w1 as u32);
-                    (r2 as *mut u32).write_unaligned(w2 as u32);
-                    (r3 as *mut u32).write_unaligned(w3 as u32);
+                    (r0 as *mut u64).write_unaligned(w0 as u32 as u64);
+                    (r1 as *mut u64).write_unaligned(w1 as u32 as u64);
+                    (r2 as *mut u64).write_unaligned(w2 as u32 as u64);
+                    (r3 as *mut u64).write_unaligned(w3 as u32 as u64);
                 }
             }
             for (&w, &r) in w_rem.iter().zip(r_rem) {
                 // SAFETY: forwarded from caller.
-                unsafe { (r as *mut u32).write_unaligned(w as u32) };
+                unsafe { (r as *mut u64).write_unaligned(w as u32 as u64) };
             }
         }
     }
@@ -1832,10 +1832,11 @@ pub(crate) unsafe fn scatter_word64_packed8(
 }
 
 /// Fused single-pass scatter for `KeyForm::Hash` pair keys (`[hash: 8B, pair: 16B]`) with 0 arg
-/// columns, writing all 24 bytes in one store per row.
+/// columns, writing all 32 bytes (`[hash, pair0, pair1, 0]`) in one store per row so trailing
+/// padding bytes `24..32` are initialized.
 ///
 /// # Safety
-/// Every address in `rows` has at least 24 writable bytes and `hashes.len(), pairs.len() >= rows.len()`.
+/// Every address in `rows` has at least 32 writable bytes and `hashes.len(), pairs.len() >= rows.len()`.
 pub(crate) unsafe fn scatter_pair_0(tier: Tier, hashes: &[u64], pairs: &[[u64; 2]], rows: &[u64]) {
     struct Task<'a> {
         hashes: &'a [u64],
@@ -1861,14 +1862,14 @@ pub(crate) unsafe fn scatter_pair_0(tier: Tier, hashes: &[u64], pairs: &[[u64; 2
                     let p1 = *self.pairs.get_unchecked(i + 1);
                     let p2 = *self.pairs.get_unchecked(i + 2);
                     let p3 = *self.pairs.get_unchecked(i + 3);
-                    (*self.rows.get_unchecked(i) as *mut [u64; 3])
-                        .write_unaligned([h0, p0[0], p0[1]]);
-                    (*self.rows.get_unchecked(i + 1) as *mut [u64; 3])
-                        .write_unaligned([h1, p1[0], p1[1]]);
-                    (*self.rows.get_unchecked(i + 2) as *mut [u64; 3])
-                        .write_unaligned([h2, p2[0], p2[1]]);
-                    (*self.rows.get_unchecked(i + 3) as *mut [u64; 3])
-                        .write_unaligned([h3, p3[0], p3[1]]);
+                    (*self.rows.get_unchecked(i) as *mut [u64; 4])
+                        .write_unaligned([h0, p0[0], p0[1], 0]);
+                    (*self.rows.get_unchecked(i + 1) as *mut [u64; 4])
+                        .write_unaligned([h1, p1[0], p1[1], 0]);
+                    (*self.rows.get_unchecked(i + 2) as *mut [u64; 4])
+                        .write_unaligned([h2, p2[0], p2[1], 0]);
+                    (*self.rows.get_unchecked(i + 3) as *mut [u64; 4])
+                        .write_unaligned([h3, p3[0], p3[1], 0]);
                 }
                 i += 4;
             }
@@ -1877,7 +1878,8 @@ pub(crate) unsafe fn scatter_pair_0(tier: Tier, hashes: &[u64], pairs: &[[u64; 2
                 unsafe {
                     let h = *self.hashes.get_unchecked(i);
                     let p = *self.pairs.get_unchecked(i);
-                    (*self.rows.get_unchecked(i) as *mut [u64; 3]).write_unaligned([h, p[0], p[1]]);
+                    (*self.rows.get_unchecked(i) as *mut [u64; 4])
+                        .write_unaligned([h, p[0], p[1], 0]);
                 }
                 i += 1;
             }

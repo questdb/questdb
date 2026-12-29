@@ -203,7 +203,7 @@ const SCATTER_MAX_BITS: u32 = 8;
 
 /// Target L2 memory footprint (4 MiB total: ~2 MiB hash lines + ~2 MiB keys/states, i.e. ~64K
 /// narrow groups) for a single partition merge before triggering a second-level hash re-split
-/// into 8..16 sub-partitions.
+/// into 8..32 sub-partitions.
 const MERGE_L2_BYTES: usize = 4 << 20;
 const RESPLIT_MIN_GROUPS: usize = 32_768;
 const RESPLIT_MAX_GROUPS: usize = 65_536;

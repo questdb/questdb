@@ -174,7 +174,7 @@ impl Apart {
             }
             return Ok(());
         }
-        if keys.form() == KeyForm::Word32 && row_size >= 4 {
+        if keys.form() == KeyForm::Word32 && row_size >= 8 {
             let hash_chunks = keys.hash_chunks();
             let word_chunks = keys.chunks();
             let mut targets = [0u64; CHUNK];
@@ -190,12 +190,12 @@ impl Apart {
                 self.sample.add_dedup_runs(self.tier, &hashes.0, count);
                 let targets = targets.get_mut(..count).unwrap_or_default();
                 partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                // SAFETY: `targets` holds `count` writable rows of at least 4 bytes.
+                // SAFETY: `targets` holds `count` writable rows of at least 8 bytes.
                 unsafe { scatter_word32_0(self.tier, &words.0[..count], targets) };
             }
             return Ok(());
         }
-        if keys.form() == KeyForm::Hash && is_pair(layout) && row_size >= 24 {
+        if keys.form() == KeyForm::Hash && is_pair(layout) && row_size >= 32 {
             keys.read_pairs(layout, self.tier)?;
             let hash_chunks = keys.hash_chunks();
             let pairs = keys.pairs();
@@ -208,7 +208,7 @@ impl Apart {
                 self.sample.add_dedup_runs(self.tier, &hashes.0, count);
                 let targets = targets.get_mut(..count).unwrap_or_default();
                 partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                // SAFETY: `targets` holds `count` writable rows of at least 24 bytes.
+                // SAFETY: `targets` holds `count` writable rows of at least 32 bytes.
                 unsafe {
                     scatter_pair_0(
                         self.tier,
@@ -273,7 +273,7 @@ impl Apart {
         let layout = &spec.key()?.layout;
 
         // Fast fused Word32 + 0 arg columns path (e.g. ClickBench Q36 `ClientIP, COUNT(*)`).
-        if keys.form() == KeyForm::Word32 && fields.is_empty() && row_size >= 4 {
+        if keys.form() == KeyForm::Word32 && fields.is_empty() && row_size >= 8 {
             let mut targets = [0u64; CHUNK];
             for first in (0..rows).step_by(CHUNK) {
                 let count = CHUNK.min(rows - first);
@@ -287,7 +287,7 @@ impl Apart {
                 self.sample.add_dedup_runs(self.tier, &hashes.0, count);
                 let targets = targets.get_mut(..count).unwrap_or_default();
                 arg_partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                // SAFETY: `targets` holds `count` writable rows of at least 4 bytes.
+                // SAFETY: `targets` holds `count` writable rows of at least 8 bytes.
                 unsafe { scatter_word32_0(self.tier, &words.0[..count], targets) };
             }
             return Ok(());
@@ -429,8 +429,8 @@ impl Apart {
 
         // Fast fused Pair key (`KeyForm::Hash` with `is_pair(layout)`) paths: pack 2 key columns
         // into contiguous L1-hot `pairs` once per batch, then write `[hash, pair0, pair1, args]`
-        // in ONE single 24-byte or 32-byte store per row (ClickBench Q33 shape).
-        if keys.form() == KeyForm::Hash && is_pair(layout) && row_size >= 24 {
+        // in ONE single 32-byte store per row (ClickBench Q33 shape).
+        if keys.form() == KeyForm::Hash && is_pair(layout) && row_size >= 32 {
             if fields.is_empty() {
                 keys.read_pairs(layout, self.tier)?;
                 let hash_chunks = keys.hash_chunks();
@@ -444,7 +444,7 @@ impl Apart {
                     self.sample.add_dedup_runs(self.tier, &hashes.0, count);
                     let targets = targets.get_mut(..count).unwrap_or_default();
                     arg_partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                    // SAFETY: `targets` holds `count` writable rows of at least 24 bytes.
+                    // SAFETY: `targets` holds `count` writable rows of at least 32 bytes.
                     unsafe {
                         scatter_pair_0(
                             self.tier,

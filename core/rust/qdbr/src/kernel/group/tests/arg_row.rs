@@ -4279,3 +4279,1057 @@ fn fused_topn_direct_i64_count_scan_parity_and_renew() {
     }
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// Covers `scatter_pair_0` on both `Apart::add_keys_only` (Pair + 0 aggs, count-only & normal)
+/// and `Apart::add_arg_rows` (Pair + sole `COUNT(*)`), exercising `fill_i64_ones` (`MaybeUninit`)
+/// and `inc_count_star_by_numbers` across unique, repeated, and NULL Pair keys.
+#[test]
+fn scatter_pair_0_keys_only_and_sole_count_star_parity() {
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    {
+        let pair_keys = [(0u32, SqlType::LONG), (1u32, SqlType::IPV4)];
+        let rows = 8_192usize;
+        let mut col0 = Vec::with_capacity(rows);
+        let mut col1 = Vec::with_capacity(rows);
+        let mut oracle: HashMap<(i64, i32), i64> = HashMap::new();
+        for r in 0..rows {
+            let (k0, k1) = match r % 23 {
+                0 => (i64::MIN, 0i32),
+                1 => (i64::MIN, ((r / 23) % 40 + 1) as i32),
+                2 => (((r / 23) % 40) as i64, 0i32),
+                _ => {
+                    let g = if r < 6_000 {
+                        r as i64
+                    } else {
+                        (r - 6_000) as i64
+                    };
+                    (mix(g as u64) as i64, ((g * 19 + 3) as i32).max(1))
+                }
+            };
+            col0.push(k0);
+            col1.push(k1);
+            *oracle.entry((k0, k1)).or_insert(0) += 1;
+        }
+
+        // 1. Pair + 0 aggs (`Apart::add_keys_only` -> `scatter_pair_0`), both count-only and full read.
+        let spec0 = shared_spec(GroupSpec::new(&pair_keys, &[], alloc).unwrap(), alloc);
+        assert_eq!(spec0.arg_row_size(), None);
+        assert_eq!(spec0.row_size(), 32);
+        {
+            let mut grouping =
+                Grouping::new_count_only(Arc::clone(&spec0), 2, 0, 0, alloc).unwrap();
+            grouping.limits = aggressive_skip_limits(1 << 20);
+            let mut d0 = GroupDriver::new(Arc::clone(&spec0), alloc).unwrap();
+            let mut d1 = GroupDriver::new(Arc::clone(&spec0), alloc).unwrap();
+            for (d, driver) in [&mut d0, &mut d1].into_iter().enumerate() {
+                let lo = d * (rows / 2);
+                let hi = (d + 1) * (rows / 2);
+                for start in (lo..hi).step_by(512) {
+                    let len = 512.min(hi - start);
+                    let cols = [
+                        fixed_col(&col0[start..start + len], SqlType::LONG),
+                        fixed_col(&col1[start..start + len], SqlType::IPV4),
+                    ];
+                    unsafe {
+                        driver.push(
+                            &grouping,
+                            &GroupInput {
+                                columns: &cols,
+                                rows: len,
+                                tokens: Tokens::From(start as u64),
+                                lasting: &[],
+                            },
+                        )
+                    }
+                    .unwrap();
+                }
+            }
+            grouping.finish(&mut d0).unwrap();
+            grouping.finish(&mut d1).unwrap();
+            loop {
+                let tasks = grouping.next_round().unwrap();
+                if tasks == 0 {
+                    break;
+                }
+                for task in 0..tasks {
+                    grouping.merge(&mut d0, task).unwrap();
+                }
+            }
+            assert!(grouping.bypassed_rows() > 4_000);
+            assert_eq!(grouping.count().unwrap(), oracle.len());
+        }
+        {
+            let mut grouping = Grouping::new(Arc::clone(&spec0), 2, 0, 0, alloc).unwrap();
+            grouping.limits = aggressive_skip_limits(1 << 20);
+            let mut d0 = GroupDriver::new(Arc::clone(&spec0), alloc).unwrap();
+            let mut d1 = GroupDriver::new(Arc::clone(&spec0), alloc).unwrap();
+            for (d, driver) in [&mut d0, &mut d1].into_iter().enumerate() {
+                let lo = d * (rows / 2);
+                let hi = (d + 1) * (rows / 2);
+                for start in (lo..hi).step_by(512) {
+                    let len = 512.min(hi - start);
+                    let cols = [
+                        fixed_col(&col0[start..start + len], SqlType::LONG),
+                        fixed_col(&col1[start..start + len], SqlType::IPV4),
+                    ];
+                    unsafe {
+                        driver.push(
+                            &grouping,
+                            &GroupInput {
+                                columns: &cols,
+                                rows: len,
+                                tokens: Tokens::From(start as u64),
+                                lasting: &[],
+                            },
+                        )
+                    }
+                    .unwrap();
+                }
+            }
+            let out = finish_and_read_all(&grouping, &spec0, &mut [d0, d1], alloc);
+            assert!(grouping.bypassed_rows() > 4_000);
+            assert_eq!(out.len(), oracle.len());
+            for row in out {
+                let k0 = row[0].as_ref().map_or(i64::MIN, |b| {
+                    i64::from_le_bytes(b.as_slice().try_into().unwrap())
+                });
+                let k1 = row[1].as_ref().map_or(0i32, |b| {
+                    i32::from_le_bytes(b.as_slice().try_into().unwrap())
+                });
+                assert!(oracle.contains_key(&(k0, k1)));
+            }
+        }
+
+        // 2. Pair + sole `COUNT(*)` (`Apart::add_arg_rows` -> `scatter_pair_0` + `is_sole_count_star`).
+        let calls_cnt = [call(Function::CountStar, &[], SqlType::LONG, None, 0)];
+        let spec_cnt = shared_spec(
+            GroupSpec::new(&pair_keys, &calls_cnt, alloc).unwrap(),
+            alloc,
+        );
+        assert_eq!(spec_cnt.arg_row_size(), Some(32));
+        let mut grouping = Grouping::new(Arc::clone(&spec_cnt), 2, 0, 0, alloc).unwrap();
+        grouping.limits = aggressive_skip_limits(1 << 20);
+        let mut d0 = GroupDriver::new(Arc::clone(&spec_cnt), alloc).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&spec_cnt), alloc).unwrap();
+        for (d, driver) in [&mut d0, &mut d1].into_iter().enumerate() {
+            let lo = d * (rows / 2);
+            let hi = (d + 1) * (rows / 2);
+            for start in (lo..hi).step_by(512) {
+                let len = 512.min(hi - start);
+                let cols = [
+                    fixed_col(&col0[start..start + len], SqlType::LONG),
+                    fixed_col(&col1[start..start + len], SqlType::IPV4),
+                ];
+                unsafe {
+                    driver.push(
+                        &grouping,
+                        &GroupInput {
+                            columns: &cols,
+                            rows: len,
+                            tokens: Tokens::From(start as u64),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap();
+            }
+        }
+        let out = finish_and_read_all(&grouping, &spec_cnt, &mut [d0, d1], alloc);
+        assert!(grouping.bypassed_rows() > 4_000);
+        assert_eq!(out.len(), oracle.len());
+        for row in out {
+            let k0 = row[0].as_ref().map_or(i64::MIN, |b| {
+                i64::from_le_bytes(b.as_slice().try_into().unwrap())
+            });
+            let k1 = row[1].as_ref().map_or(0i32, |b| {
+                i32::from_le_bytes(b.as_slice().try_into().unwrap())
+            });
+            let c = i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+            assert_eq!(c, oracle[&(k0, k1)]);
+        }
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Covers `scatter_word64_packed8` and `scatter_pair_packed8` single-arg arms (`run1::<1/2/4/8>`),
+/// 3-4 arg fallback arms (`_ =>`), and negative signed + NULL values (`BYTE = -1`, `SHORT = -1`,
+/// `INT = i32::MIN`, `LONG = i64::MIN`) to prove zero bit-bleed across packed payload lanes.
+#[test]
+fn scatter_packed8_single_multi_arg_signed_and_null_parity() {
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    {
+        let rows = 4_096usize;
+        let mut k_long = Vec::with_capacity(rows);
+        let mut k_ip = Vec::with_capacity(rows);
+        let mut v_byte = Vec::with_capacity(rows);
+        let mut v_short = Vec::with_capacity(rows);
+        let mut v_int = Vec::with_capacity(rows);
+        let mut v_long = Vec::with_capacity(rows);
+        let mut v_bool = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let g = if r < 3_000 {
+                r as i64
+            } else {
+                (r - 3_000) as i64
+            };
+            k_long.push(mix(g as u64) as i64);
+            k_ip.push(((g * 7 + 1) as i32).max(1));
+            v_byte.push(match r % 5 {
+                0 => -1i8,
+                1 => i8::MIN,
+                2 => i8::MAX,
+                3 => 0i8,
+                _ => -42i8,
+            });
+            v_short.push(match r % 5 {
+                0 => -1i16,
+                1 => i16::MIN,
+                2 => i16::MAX,
+                3 => 0i16,
+                _ => -1234i16,
+            });
+            v_int.push(match r % 6 {
+                0 => i32::MIN, // INT NULL
+                1 => -1i32,
+                2 => i32::MIN + 1,
+                3 => i32::MAX,
+                4 => 0i32,
+                _ => -777i32,
+            });
+            v_long.push(match r % 6 {
+                0 => i64::MIN, // LONG NULL
+                1 => -1i64,
+                2 => -1_000_000i64,
+                3 => 1_000_000i64,
+                4 => 0i64,
+                _ => 42i64,
+            });
+            v_bool.push(u8::from(r % 3 != 0));
+        }
+
+        // Helper to push 2 drivers into Pass::Skip and return all merged rows.
+        let run_spec = |spec: &Arc<GroupSpec, QdbAllocator>,
+                        cols_for: &dyn Fn(usize, usize) -> Vec<ColumnDesc>| {
+            let mut grouping = Grouping::new(Arc::clone(spec), 2, 0, 0, alloc).unwrap();
+            grouping.limits = aggressive_skip_limits(1 << 20);
+            let mut d0 = GroupDriver::new(Arc::clone(spec), alloc).unwrap();
+            let mut d1 = GroupDriver::new(Arc::clone(spec), alloc).unwrap();
+            for (d, driver) in [&mut d0, &mut d1].into_iter().enumerate() {
+                let lo = d * (rows / 2);
+                let hi = (d + 1) * (rows / 2);
+                for start in (lo..hi).step_by(512) {
+                    let len = 512.min(hi - start);
+                    let cols = cols_for(start, len);
+                    unsafe {
+                        driver.push(
+                            &grouping,
+                            &GroupInput {
+                                columns: &cols,
+                                rows: len,
+                                tokens: Tokens::From(start as u64),
+                                lasting: &[],
+                            },
+                        )
+                    }
+                    .unwrap();
+                }
+            }
+            let out = finish_and_read_all(&grouping, spec, &mut [d0, d1], alloc);
+            assert!(grouping.bypassed_rows() > 2_000);
+            out
+        };
+
+        // --- A. Word64 single-arg arms: run1::<1>, run1::<2>, run1::<4> ---
+        let w64_key = [(0u32, SqlType::LONG)];
+        // A1: width=1 (BYTE: BitOr + BitXor + CountStar -> 16B arg row)
+        {
+            let a_b = [(1u32, SqlType::BYTE)];
+            let calls = [
+                call(Function::BitOr, &a_b, SqlType::BYTE, None, 0),
+                call(Function::BitXor, &a_b, SqlType::BYTE, None, 1),
+                call(Function::CountStar, &[], SqlType::LONG, None, 2),
+            ];
+            let spec = shared_spec(GroupSpec::new(&w64_key, &calls, alloc).unwrap(), alloc);
+            assert_eq!(spec.arg_row_size(), Some(16));
+            let mut oracle: HashMap<i64, (i8, i8, i64)> = HashMap::new();
+            for r in 0..rows {
+                let e = oracle.entry(k_long[r]).or_insert((0, 0, 0));
+                e.0 |= v_byte[r];
+                e.1 ^= v_byte[r];
+                e.2 += 1;
+            }
+            let out = run_spec(&spec, &|s, l| {
+                vec![
+                    fixed_col(&k_long[s..s + l], SqlType::LONG),
+                    fixed_col(&v_byte[s..s + l], SqlType::BYTE),
+                ]
+            });
+            assert_eq!(out.len(), oracle.len());
+            for row in out {
+                let k = i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let bo = row[1].as_ref().unwrap()[0] as i8;
+                let bx = row[2].as_ref().unwrap()[0] as i8;
+                let c = i64::from_le_bytes(row[3].as_ref().unwrap().as_slice().try_into().unwrap());
+                assert_eq!((bo, bx, c), oracle[&k]);
+            }
+        }
+        // A2: width=2 (SHORT: Sum + Avg -> 16B arg row)
+        {
+            let a_s = [(1u32, SqlType::SHORT)];
+            let calls = [
+                call(Function::Sum, &a_s, SqlType::LONG, None, 0),
+                call(Function::Avg, &a_s, SqlType::DOUBLE, None, 1),
+            ];
+            let spec = shared_spec(GroupSpec::new(&w64_key, &calls, alloc).unwrap(), alloc);
+            assert_eq!(spec.arg_row_size(), Some(16));
+            let mut oracle: HashMap<i64, (i64, i64)> = HashMap::new();
+            for r in 0..rows {
+                let e = oracle.entry(k_long[r]).or_insert((0, 0));
+                e.0 += v_short[r] as i64;
+                e.1 += 1;
+            }
+            let out = run_spec(&spec, &|s, l| {
+                vec![
+                    fixed_col(&k_long[s..s + l], SqlType::LONG),
+                    fixed_col(&v_short[s..s + l], SqlType::SHORT),
+                ]
+            });
+            assert_eq!(out.len(), oracle.len());
+            for row in out {
+                let k = i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let sum =
+                    i64::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+                let avg =
+                    f64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+                let (esum, ecnt) = oracle[&k];
+                assert_eq!(sum, esum);
+                assert!((avg - esum as f64 / ecnt as f64).abs() < 1e-9);
+            }
+        }
+        // A3: width=4 (INT with i32::MIN NULL and -1: Sum + Count(INT) + CountStar -> 16B arg row)
+        {
+            let a_i = [(1u32, SqlType::INT)];
+            let calls = [
+                call(Function::Sum, &a_i, SqlType::LONG, None, 0),
+                call(Function::Count, &a_i, SqlType::LONG, None, 1),
+                call(Function::CountStar, &[], SqlType::LONG, None, 2),
+            ];
+            let spec = shared_spec(GroupSpec::new(&w64_key, &calls, alloc).unwrap(), alloc);
+            assert_eq!(spec.arg_row_size(), Some(16));
+            let mut oracle: HashMap<i64, (Option<i64>, i64, i64)> = HashMap::new();
+            for r in 0..rows {
+                let e = oracle.entry(k_long[r]).or_insert((None, 0, 0));
+                if v_int[r] != i32::MIN {
+                    e.0 = Some(e.0.unwrap_or(0) + v_int[r] as i64);
+                    e.1 += 1;
+                }
+                e.2 += 1;
+            }
+            let out = run_spec(&spec, &|s, l| {
+                vec![
+                    fixed_col(&k_long[s..s + l], SqlType::LONG),
+                    fixed_col(&v_int[s..s + l], SqlType::INT),
+                ]
+            });
+            assert_eq!(out.len(), oracle.len());
+            for row in out {
+                let k = i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let sum = row[1]
+                    .as_ref()
+                    .map(|b| i64::from_le_bytes(b.as_slice().try_into().unwrap()))
+                    .filter(|&v| v != i64::MIN);
+                let ci =
+                    i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+                let cs =
+                    i64::from_le_bytes(row[3].as_ref().unwrap().as_slice().try_into().unwrap());
+                assert_eq!((sum, ci, cs), oracle[&k]);
+            }
+        }
+
+        // --- B. Pair single-arg arms: run1::<1>, run1::<2>, run1::<4>, run1::<8> (SUM(LONG) at offset 24) ---
+        let pair_key = [(0u32, SqlType::LONG), (1u32, SqlType::IPV4)];
+        // B1: width=8 (Pair + Sum(LONG) + CountStar -> 32B arg row, offset 24, width 8!)
+        {
+            let a_l = [(2u32, SqlType::LONG)];
+            let calls = [
+                call(Function::Sum, &a_l, SqlType::LONG, None, 0),
+                call(Function::CountStar, &[], SqlType::LONG, None, 1),
+            ];
+            let spec = shared_spec(GroupSpec::new(&pair_key, &calls, alloc).unwrap(), alloc);
+            assert_eq!(spec.arg_row_size(), Some(32));
+            let mut oracle: HashMap<(i64, i32), (Option<i64>, i64)> = HashMap::new();
+            for r in 0..rows {
+                let e = oracle.entry((k_long[r], k_ip[r])).or_insert((None, 0));
+                if v_long[r] != i64::MIN {
+                    e.0 = Some(e.0.unwrap_or(0) + v_long[r]);
+                }
+                e.1 += 1;
+            }
+            let out = run_spec(&spec, &|s, l| {
+                vec![
+                    fixed_col(&k_long[s..s + l], SqlType::LONG),
+                    fixed_col(&k_ip[s..s + l], SqlType::IPV4),
+                    fixed_col(&v_long[s..s + l], SqlType::LONG),
+                ]
+            });
+            assert_eq!(out.len(), oracle.len());
+            for row in out {
+                let k0 =
+                    i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let k1 =
+                    i32::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+                let sum = row[2]
+                    .as_ref()
+                    .map(|b| i64::from_le_bytes(b.as_slice().try_into().unwrap()))
+                    .filter(|&v| v != i64::MIN);
+                let cs =
+                    i64::from_le_bytes(row[3].as_ref().unwrap().as_slice().try_into().unwrap());
+                assert_eq!((sum, cs), oracle[&(k0, k1)]);
+            }
+        }
+        // B2: width=4 (Pair + Sum(INT) + Count(INT) -> 32B arg row, run1::<4>)
+        {
+            let a_i = [(2u32, SqlType::INT)];
+            let calls = [
+                call(Function::Sum, &a_i, SqlType::LONG, None, 0),
+                call(Function::Count, &a_i, SqlType::LONG, None, 1),
+            ];
+            let spec = shared_spec(GroupSpec::new(&pair_key, &calls, alloc).unwrap(), alloc);
+            assert_eq!(spec.arg_row_size(), Some(32));
+            let mut oracle: HashMap<(i64, i32), (Option<i64>, i64)> = HashMap::new();
+            for r in 0..rows {
+                let e = oracle.entry((k_long[r], k_ip[r])).or_insert((None, 0));
+                if v_int[r] != i32::MIN {
+                    e.0 = Some(e.0.unwrap_or(0) + v_int[r] as i64);
+                    e.1 += 1;
+                }
+            }
+            let out = run_spec(&spec, &|s, l| {
+                vec![
+                    fixed_col(&k_long[s..s + l], SqlType::LONG),
+                    fixed_col(&k_ip[s..s + l], SqlType::IPV4),
+                    fixed_col(&v_int[s..s + l], SqlType::INT),
+                ]
+            });
+            assert_eq!(out.len(), oracle.len());
+            for row in out {
+                let k0 =
+                    i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let k1 =
+                    i32::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+                let sum = row[2]
+                    .as_ref()
+                    .map(|b| i64::from_le_bytes(b.as_slice().try_into().unwrap()))
+                    .filter(|&v| v != i64::MIN);
+                let ci =
+                    i64::from_le_bytes(row[3].as_ref().unwrap().as_slice().try_into().unwrap());
+                assert_eq!((sum, ci), oracle[&(k0, k1)]);
+            }
+        }
+        // B3: width=1 (Pair + BitOr(BYTE) + BitXor(BYTE) + CountStar -> 32B arg row, run1::<1>)
+        {
+            let a_b = [(2u32, SqlType::BYTE)];
+            let calls = [
+                call(Function::BitOr, &a_b, SqlType::BYTE, None, 0),
+                call(Function::BitXor, &a_b, SqlType::BYTE, None, 1),
+                call(Function::CountStar, &[], SqlType::LONG, None, 2),
+            ];
+            let spec = shared_spec(GroupSpec::new(&pair_key, &calls, alloc).unwrap(), alloc);
+            assert_eq!(spec.arg_row_size(), Some(32));
+            let mut oracle: HashMap<(i64, i32), (i8, i8, i64)> = HashMap::new();
+            for r in 0..rows {
+                let e = oracle.entry((k_long[r], k_ip[r])).or_insert((0, 0, 0));
+                e.0 |= v_byte[r];
+                e.1 ^= v_byte[r];
+                e.2 += 1;
+            }
+            let out = run_spec(&spec, &|s, l| {
+                vec![
+                    fixed_col(&k_long[s..s + l], SqlType::LONG),
+                    fixed_col(&k_ip[s..s + l], SqlType::IPV4),
+                    fixed_col(&v_byte[s..s + l], SqlType::BYTE),
+                ]
+            });
+            assert_eq!(out.len(), oracle.len());
+            for row in out {
+                let k0 =
+                    i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let k1 =
+                    i32::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+                let bo = row[2].as_ref().unwrap()[0] as i8;
+                let bx = row[3].as_ref().unwrap()[0] as i8;
+                let c = i64::from_le_bytes(row[4].as_ref().unwrap().as_slice().try_into().unwrap());
+                assert_eq!((bo, bx, c), oracle[&(k0, k1)]);
+            }
+        }
+
+        // --- C. 4-arg fallback arm (`_ =>`) on BOTH `scatter_word64_packed8` (16B) and `scatter_pair_packed8` (32B) ---
+        // 4 narrow args: INT (4B) + SHORT (2B) + BYTE (1B) + BOOLEAN (1B) = 8B exact!
+        // Includes negative BYTE=-1, SHORT=-1, INT=i32::MIN (NULL) and -1!
+        {
+            let a_i = [(1u32, SqlType::INT)];
+            let a_s = [(2u32, SqlType::SHORT)];
+            let a_b = [(3u32, SqlType::BYTE)];
+            let a_bool = [(4u32, SqlType::BOOLEAN)];
+            let calls_w64 = [
+                call(Function::Sum, &a_i, SqlType::LONG, None, 0),
+                call(Function::Sum, &a_s, SqlType::LONG, None, 1),
+                call(Function::BitOr, &a_b, SqlType::BYTE, None, 2),
+                call(Function::BoolAnd, &a_bool, SqlType::BOOLEAN, None, 3),
+                call(Function::CountStar, &[], SqlType::LONG, None, 4),
+            ];
+            let spec_w64 = shared_spec(GroupSpec::new(&w64_key, &calls_w64, alloc).unwrap(), alloc);
+            assert_eq!(spec_w64.arg_row_size(), Some(16));
+
+            let p_i = [(2u32, SqlType::INT)];
+            let p_s = [(3u32, SqlType::SHORT)];
+            let p_b = [(4u32, SqlType::BYTE)];
+            let p_bool = [(5u32, SqlType::BOOLEAN)];
+            let calls_pair = [
+                call(Function::Sum, &p_i, SqlType::LONG, None, 0),
+                call(Function::Sum, &p_s, SqlType::LONG, None, 1),
+                call(Function::BitOr, &p_b, SqlType::BYTE, None, 2),
+                call(Function::BoolAnd, &p_bool, SqlType::BOOLEAN, None, 3),
+                call(Function::CountStar, &[], SqlType::LONG, None, 4),
+            ];
+            let spec_pair = shared_spec(
+                GroupSpec::new(&pair_key, &calls_pair, alloc).unwrap(),
+                alloc,
+            );
+            assert_eq!(spec_pair.arg_row_size(), Some(32));
+
+            type FourArgAgg = (Option<i64>, i64, i8, u8, i64);
+            let mut oracle_w64: HashMap<i64, FourArgAgg> = HashMap::new();
+            let mut oracle_pair: HashMap<(i64, i32), FourArgAgg> = HashMap::new();
+            for r in 0..rows {
+                let ew = oracle_w64.entry(k_long[r]).or_insert((None, 0, 0, 1, 0));
+                if v_int[r] != i32::MIN {
+                    ew.0 = Some(ew.0.unwrap_or(0) + v_int[r] as i64);
+                }
+                ew.1 += v_short[r] as i64;
+                ew.2 |= v_byte[r];
+                ew.3 &= v_bool[r];
+                ew.4 += 1;
+
+                let ep = oracle_pair
+                    .entry((k_long[r], k_ip[r]))
+                    .or_insert((None, 0, 0, 1, 0));
+                if v_int[r] != i32::MIN {
+                    ep.0 = Some(ep.0.unwrap_or(0) + v_int[r] as i64);
+                }
+                ep.1 += v_short[r] as i64;
+                ep.2 |= v_byte[r];
+                ep.3 &= v_bool[r];
+                ep.4 += 1;
+            }
+
+            let out_w64 = run_spec(&spec_w64, &|s, l| {
+                vec![
+                    fixed_col(&k_long[s..s + l], SqlType::LONG),
+                    fixed_col(&v_int[s..s + l], SqlType::INT),
+                    fixed_col(&v_short[s..s + l], SqlType::SHORT),
+                    fixed_col(&v_byte[s..s + l], SqlType::BYTE),
+                    fixed_col(&v_bool[s..s + l], SqlType::BOOLEAN),
+                ]
+            });
+            assert_eq!(out_w64.len(), oracle_w64.len());
+            for row in out_w64 {
+                let k = i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let si = row[1]
+                    .as_ref()
+                    .map(|b| i64::from_le_bytes(b.as_slice().try_into().unwrap()))
+                    .filter(|&v| v != i64::MIN);
+                let ss =
+                    i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+                let bo = row[3].as_ref().unwrap()[0] as i8;
+                let ba = row[4].as_ref().unwrap()[0];
+                let cs =
+                    i64::from_le_bytes(row[5].as_ref().unwrap().as_slice().try_into().unwrap());
+                assert_eq!((si, ss, bo, ba, cs), oracle_w64[&k]);
+            }
+
+            let out_pair = run_spec(&spec_pair, &|s, l| {
+                vec![
+                    fixed_col(&k_long[s..s + l], SqlType::LONG),
+                    fixed_col(&k_ip[s..s + l], SqlType::IPV4),
+                    fixed_col(&v_int[s..s + l], SqlType::INT),
+                    fixed_col(&v_short[s..s + l], SqlType::SHORT),
+                    fixed_col(&v_byte[s..s + l], SqlType::BYTE),
+                    fixed_col(&v_bool[s..s + l], SqlType::BOOLEAN),
+                ]
+            });
+            assert_eq!(out_pair.len(), oracle_pair.len());
+            for row in out_pair {
+                let k0 =
+                    i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+                let k1 =
+                    i32::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+                let si = row[2]
+                    .as_ref()
+                    .map(|b| i64::from_le_bytes(b.as_slice().try_into().unwrap()))
+                    .filter(|&v| v != i64::MIN);
+                let ss =
+                    i64::from_le_bytes(row[3].as_ref().unwrap().as_slice().try_into().unwrap());
+                let bo = row[4].as_ref().unwrap()[0] as i8;
+                let ba = row[5].as_ref().unwrap()[0];
+                let cs =
+                    i64::from_le_bytes(row[6].as_ref().unwrap().as_slice().try_into().unwrap());
+                assert_eq!((si, ss, bo, ba, cs), oracle_pair[&(k0, k1)]);
+            }
+        }
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Covers `KeyMap` degrading `IndexKind::Pair` -> `IndexKind::Hash` (`Held::Tag`) mid-merge on
+/// 32-byte packed `Pair` arg rows under a tight memory limit, confirming `StoredKeys` contiguous
+/// fallback (`compare` + `write` at `stride == 32`) produces exact results with zero memory leaks.
+#[test]
+fn pair_32b_arg_row_keymap_degrades_to_held_tag_under_tight_memory() {
+    use crate::kernel::group::table::{Groups, Merging};
+    use crate::kernel::simd::Tier;
+
+    let tas = TestAllocatorState::new().with_memory_tracker();
+    let alloc = &tas.allocator();
+    {
+        let pair_keys = [(0u32, SqlType::LONG), (1u32, SqlType::IPV4)];
+        let a_ref = [(2u32, SqlType::SHORT)];
+        let a_width = [(3u32, SqlType::SHORT)];
+        let calls = [
+            call(Function::CountStar, &[], SqlType::LONG, None, 0),
+            call(Function::Sum, &a_ref, SqlType::LONG, None, 1),
+            call(Function::Avg, &a_width, SqlType::DOUBLE, None, 2),
+        ];
+        let spec = GroupSpec::new(&pair_keys, &calls, alloc).unwrap();
+        let arg_row = spec.arg_row.as_ref().unwrap();
+        assert_eq!(arg_row.row_size, 32);
+
+        // Build 4,096 packed 32B arg rows (`[hash: u64, w: i64, ip_pad: u64, packed_args: u64]`)
+        // with repeats across chunks so `StoredKeys::compare` and `StoredKeys::write` both run
+        // after `KeyMap::make_room` degrades `IndexKind::Pair` -> `IndexKind::Hash` (`Held::Tag`).
+        let n_unique = 16_384usize;
+        let total_rows = n_unique * 2;
+        let mut raw_rows: Vec<[u64; 4]> = Vec::with_capacity(total_rows);
+        let mut oracle: HashMap<(i64, i32), (i64, i64, i64)> = HashMap::new();
+        let off0 = arg_row.fields[0].offset - 24;
+        let off1 = arg_row.fields[1].offset - 24;
+        for r in 0..total_rows {
+            let g = (r % n_unique) as i64;
+            let w = mix(g as u64 + 1) as i64;
+            let ip = ((g * 17 + 5) as i32).max(1);
+            let h = mix((w as u64) ^ (ip as u32 as u64));
+            let s0 = ((r % 7) as i16) - 3;
+            let s1 = ((r % 100) as i16) - 50;
+            let packed = ((s0 as u16 as u64) << (off0 * 8)) | ((s1 as u16 as u64) << (off1 * 8));
+            raw_rows.push([h, w as u64, ip as u32 as u64, packed]);
+            let e = oracle.entry((w, ip)).or_insert((0, 0, 0));
+            e.0 += 1;
+            e.1 += s0 as i64;
+            e.2 += s1 as i64;
+        }
+
+        // Start with unlimited budget for initial allocation, then tighten limit so `make_room`
+        // sees `is_scarce == true` during growth (`lines.size_for(keys) * 2 > headroom`) and
+        // degrades `IndexKind::Pair` -> `IndexKind::Hash` (`Held::Tag`) while still having room
+        // to complete all chunks!
+        let tier = Tier::detect();
+        let mut groups = Groups::of_partition(&spec, tier, alloc).unwrap();
+        let mut work = Merging::new(&spec, alloc);
+        let mut heaps =
+            crate::kernel::group::hash::new_heaps(spec.aggregations.len(), alloc).unwrap();
+        assert!(
+            groups.is_pair_index(),
+            "Pair Groups must start in IndexKind::Pair"
+        );
+
+        let mut degraded = false;
+        let chunk = 256usize;
+        for start in (0..total_rows).step_by(chunk) {
+            let take = chunk.min(total_rows - start);
+            // Keep headroom at 384 KiB so Pair lines growth (`size_for(keys) * 2 >= 1 MiB`) sees
+            // `is_scarce == true` and degrades `IndexKind::Pair` -> `IndexKind::Hash` (`Held::Tag`),
+            // while compact tag lines + keys/states fit comfortably within 384 KiB!
+            let cur = tas.rss_mem_used();
+            tas.set_tracker_limit(cur + 384 * 1024);
+            unsafe {
+                groups.merge_arg_chunk(
+                    &spec,
+                    arg_row,
+                    raw_rows[start..].as_ptr() as u64,
+                    take,
+                    false,
+                    &mut work,
+                    &mut heaps,
+                )
+            }
+            .unwrap();
+            if !groups.is_pair_index() {
+                degraded = true;
+            }
+        }
+        assert!(
+            degraded,
+            "tight memory limit must degrade Pair KeyMap to Held::Tag (IndexKind::Hash) mid-merge"
+        );
+        assert_eq!(groups.len(), oracle.len());
+
+        // Read every merged group via `GroupColumns` and verify bit-for-bit parity with oracle.
+        tas.set_tracker_limit(usize::MAX);
+        let run = groups.run();
+        let mut key_addrs = Vec::with_capacity(run.rows);
+        let mut state_addrs = Vec::with_capacity(run.rows);
+        for g in 0..run.rows {
+            key_addrs.push(run.key(g));
+            state_addrs.push(run.state(g));
+        }
+        let mut cols = crate::kernel::group::read::GroupColumns::new(&spec, None, alloc).unwrap();
+        let mut batch = RowBatch::new(alloc);
+        unsafe {
+            cols.write(&spec, &key_addrs, &state_addrs, false, &mut batch)
+                .unwrap();
+        }
+        batch.end(run.rows, None).unwrap();
+        for row in read(batch.columns(), batch.rows()) {
+            let w = i64::from_le_bytes(row[0].as_ref().unwrap().as_slice().try_into().unwrap());
+            let ip = i32::from_le_bytes(row[1].as_ref().unwrap().as_slice().try_into().unwrap());
+            let c = i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+            let sb = i64::from_le_bytes(row[3].as_ref().unwrap().as_slice().try_into().unwrap());
+            let avg = f64::from_le_bytes(row[4].as_ref().unwrap().as_slice().try_into().unwrap());
+            let (ec, es0, es1) = oracle[&(w, ip)];
+            assert_eq!((c, sb), (ec, es0));
+            assert!((avg - es1 as f64 / ec as f64).abs() < 1e-9);
+        }
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Covers `DirectCountTopK` edge cases:
+/// - `COUNT(expr)` with all-NULL groups returning count `0` (ASC & DESC)
+/// - `LIMIT 1` and `LIMIT 0`
+/// - `COUNT(x)` shared with `AVG(x)` (confirming `direct_i64_count_offset` returns `None`)
+/// - `park()` + `renew_topn()` after mid-execution abandonment/cancellation with zero memory leaks.
+#[test]
+fn fused_topn_direct_count_expr_nulls_limits_shared_avg_and_park_renew() {
+    let tas = TestAllocatorState::new();
+    let alloc = &tas.allocator();
+    {
+        let key_cols = [(0u32, SqlType::LONG)];
+        let arg_i = [(1u32, SqlType::INT)];
+
+        // 1. `COUNT(x)` shared with `AVG(x)`: `direct_i64_count_offset` MUST be `None`!
+        {
+            let shared_calls = [
+                call(Function::Count, &arg_i, SqlType::LONG, None, 0),
+                call(Function::Avg, &arg_i, SqlType::DOUBLE, None, 1),
+            ];
+            let shared_spec_val = GroupSpec::new(&key_cols, &shared_calls, alloc).unwrap();
+            assert_eq!(shared_spec_val.direct_i64_count_offset(1), None);
+
+            // Still produces exact Top-N parity via the standard OrderBy path!
+            let spec = shared_spec(shared_spec_val, alloc);
+            let out_cols = [
+                TypedColumn { column: 0, ty: SqlType::LONG.code() },
+                TypedColumn { column: 1, ty: SqlType::LONG.code() },
+                TypedColumn { column: 2, ty: SqlType::DOUBLE.code() },
+            ];
+            let desc_key = [KeyDesc {
+                column: 1,
+                ty: SqlType::LONG.code(),
+                flags: key_flags::DESC,
+                symbol_count: 0,
+            }];
+            let order_spec = order_by::Spec {
+                keys: &desc_key,
+                dictionaries: &[],
+                columns: &out_cols,
+                locator: None,
+                has_ids: false,
+                tie_mask: 0,
+                is_reversed: false,
+                limit: Limit { rows: 3, is_first: true, is_presorted: false },
+                skip_first: 0,
+                skip_last: 0,
+                drivers: 2,
+                expected_rows: 100,
+            };
+            let grouping =
+                unsafe { Grouping::new_topn(Arc::clone(&spec), &order_spec, &[], 2, 0, 0, alloc) }
+                    .unwrap();
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), alloc).unwrap();
+            let mut ks = Vec::new();
+            let mut vs = Vec::new();
+            for g in 1..=20i64 {
+                for _ in 0..g {
+                    ks.push(g);
+                    vs.push(if g == 1 { i32::MIN } else { (g * 10) as i32 });
+                }
+            }
+            let cols = [fixed_col(&ks, SqlType::LONG), fixed_col(&vs, SqlType::INT)];
+            unsafe {
+                d0.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &cols,
+                        rows: ks.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap();
+            grouping.finish(&mut d0).unwrap();
+            loop {
+                match grouping.next_round_step().unwrap() {
+                    RoundStep::NotDone => {}
+                    RoundStep::Tasks(0) => break,
+                    RoundStep::Tasks(tasks) => {
+                        for task in 0..tasks {
+                            assert!(grouping.merge_worker(&mut d0, task, 0).unwrap());
+                        }
+                    }
+                    RoundStep::CellFailed => panic!("unexpected cell failure"),
+                }
+            }
+            assert_eq!(grouping.topn_rows().unwrap(), 3);
+            let mut batch = RowBatch::new(alloc);
+            grouping.topn_read(0, 3, &mut batch).unwrap();
+            let got = read(batch.columns(), batch.rows());
+            let counts: Vec<i64> = got
+                .iter()
+                .map(|r| i64::from_le_bytes(r[1].as_ref().unwrap().as_slice().try_into().unwrap()))
+                .collect();
+            assert_eq!(counts, vec![20, 19, 18]);
+        }
+
+        // 2. Standalone `COUNT(expr)` (`direct_i64_count_offset == Some(0)`):
+        //    - groups 1, 2, 3 have ALL-NULL values -> count = 0
+        //    - group 4 has count 1, group 5 has count 2
+        //    - groups 100..2100 have counts 5..10, except group 9999 has count 50 (unique max)
+        let count_calls = [call(Function::Count, &arg_i, SqlType::LONG, None, 0)];
+        let spec_val = GroupSpec::new(&key_cols, &count_calls, alloc).unwrap();
+        assert_eq!(spec_val.direct_i64_count_offset(1), Some(0));
+        let spec = shared_spec(spec_val, alloc);
+
+        let mut ks = Vec::new();
+        let mut vs = Vec::new();
+        for g in 1..=3i64 {
+            for _ in 0..4 {
+                ks.push(g);
+                vs.push(i32::MIN); // all-NULL -> COUNT(x) == 0
+            }
+        }
+        ks.push(4);
+        vs.push(10); // count == 1
+        for _ in 0..2 {
+            ks.push(5);
+            vs.push(20); // count == 2
+        }
+        for g in 100..2_100i64 {
+            let n = 5 + (g % 6);
+            for j in 0..n {
+                ks.push(g);
+                vs.push(if j == 0 { i32::MIN } else { j as i32 });
+            }
+        }
+        for j in 0..50i32 {
+            ks.push(9_999);
+            vs.push(j + 1); // unique max count == 50
+        }
+
+        let out_cols = [
+            TypedColumn { column: 0, ty: SqlType::LONG.code() },
+            TypedColumn { column: 1, ty: SqlType::LONG.code() },
+        ];
+        let asc_key = [KeyDesc {
+            column: 1,
+            ty: SqlType::LONG.code(),
+            flags: 0,
+            symbol_count: 0,
+        }];
+        let desc_key = [KeyDesc {
+            column: 1,
+            ty: SqlType::LONG.code(),
+            flags: key_flags::DESC,
+            symbol_count: 0,
+        }];
+        let base_order = order_by::Spec {
+            keys: &asc_key,
+            dictionaries: &[],
+            columns: &out_cols,
+            locator: None,
+            has_ids: false,
+            tie_mask: 0,
+            is_reversed: false,
+            limit: Limit { rows: 5, is_first: true, is_presorted: false },
+            skip_first: 0,
+            skip_last: 0,
+            drivers: 2,
+            expected_rows: 2_100,
+        };
+
+        let mut grouping =
+            unsafe { Grouping::new_topn(Arc::clone(&spec), &base_order, &[], 2, 0, 0, alloc) }
+                .unwrap();
+        grouping.limits = aggressive_skip_limits(1 << 20);
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), alloc).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&spec), alloc).unwrap();
+
+        let run_topn = |grouping: &Grouping, d0: &mut GroupDriver, d1: &mut GroupDriver| {
+            let mid = ks.len() / 2;
+            for (lo, hi, driver) in [(0, mid, &mut *d0), (mid, ks.len(), &mut *d1)] {
+                for start in (lo..hi).step_by(512) {
+                    let len = 512.min(hi - start);
+                    let cols = [
+                        fixed_col(&ks[start..start + len], SqlType::LONG),
+                        fixed_col(&vs[start..start + len], SqlType::INT),
+                    ];
+                    unsafe {
+                        driver.push(
+                            grouping,
+                            &GroupInput {
+                                columns: &cols,
+                                rows: len,
+                                tokens: Tokens::From(start as u64),
+                                lasting: &[],
+                            },
+                        )
+                    }
+                    .unwrap();
+                }
+            }
+            grouping.finish(d0).unwrap();
+            grouping.finish(d1).unwrap();
+            loop {
+                match grouping.next_round_step().unwrap() {
+                    RoundStep::NotDone => {}
+                    RoundStep::Tasks(0) => break,
+                    RoundStep::Tasks(tasks) => {
+                        for task in 0..tasks {
+                            let worker = task % 2;
+                            let drv = if worker == 0 { &mut *d0 } else { &mut *d1 };
+                            assert!(grouping.merge_worker(drv, task, worker).unwrap());
+                        }
+                    }
+                    RoundStep::CellFailed => panic!("unexpected cell failure"),
+                }
+            }
+            let n = grouping.topn_rows().unwrap();
+            let mut batch = RowBatch::new(alloc);
+            if n > 0 {
+                grouping.topn_read(0, n, &mut batch).unwrap();
+            }
+            read(batch.columns(), batch.rows())
+        };
+
+        // 2a. ASC LIMIT 5: must surface the 3 all-NULL groups (count 0, 0, 0) plus counts 1, 2!
+        let got_asc = run_topn(&grouping, &mut d0, &mut d1);
+        let asc_counts: Vec<i64> = got_asc
+            .iter()
+            .map(|r| i64::from_le_bytes(r[1].as_ref().unwrap().as_slice().try_into().unwrap()))
+            .collect();
+        assert_eq!(asc_counts, vec![0, 0, 0, 1, 2]);
+
+        // 2b. Simulate mid-execution abandonment/cancellation: push partial input, run half of
+        //     merge tasks, then abandon -> call `grouping.renew` (`park()`) -> `renew_topn` to
+        //     DESC LIMIT 1!
+        let mut excess = Excess::new(0);
+        let desc_limit1 = order_by::Spec {
+            keys: &desc_key,
+            limit: Limit { rows: 1, is_first: true, is_presorted: false },
+            ..base_order
+        };
+        unsafe { grouping.renew_topn(2, &mut excess, &desc_limit1, &[]) }.unwrap();
+        d0.renew(&mut grouping, &mut excess);
+        d1.renew(&mut grouping, &mut excess);
+        grouping.limits = aggressive_skip_limits(1 << 20);
+        // Push and start merging only task 0, then cancel/abandon!
+        {
+            let cols = [
+                fixed_col(&ks[..512], SqlType::LONG),
+                fixed_col(&vs[..512], SqlType::INT),
+            ];
+            unsafe {
+                d0.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &cols,
+                        rows: 512,
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap();
+            let cols2 = [
+                fixed_col(&ks[512..1024], SqlType::LONG),
+                fixed_col(&vs[512..1024], SqlType::INT),
+            ];
+            unsafe {
+                d1.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &cols2,
+                        rows: 512,
+                        tokens: Tokens::From(512),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap();
+            grouping.finish(&mut d0).unwrap();
+            grouping.finish(&mut d1).unwrap();
+            if let RoundStep::Tasks(tasks) = grouping.next_round_step().unwrap() {
+                if tasks > 0 {
+                    assert!(grouping.merge_worker(&mut d0, 0, 0).unwrap());
+                }
+            }
+        }
+        // Park the abandoned execution via `Grouping::renew`, then re-arm with `renew_topn`!
+        let mut park_excess = Excess::new(usize::MAX);
+        grouping.renew(2, &mut park_excess);
+        d0.renew(&mut grouping, &mut park_excess);
+        d1.renew(&mut grouping, &mut park_excess);
+        let mut excess = Excess::new(0);
+        unsafe { grouping.renew_topn(2, &mut excess, &desc_limit1, &[]) }.unwrap();
+        d0.renew(&mut grouping, &mut excess);
+        d1.renew(&mut grouping, &mut excess);
+        grouping.limits = aggressive_skip_limits(1 << 20);
+
+        let got_limit1 = run_topn(&grouping, &mut d0, &mut d1);
+        assert_eq!(got_limit1.len(), 1);
+        let k_win = i64::from_le_bytes(
+            got_limit1[0][0]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        );
+        let c_win = i64::from_le_bytes(
+            got_limit1[0][1]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!((k_win, c_win), (9_999, 50));
+
+        // 2c. `LIMIT 0` via `renew_topn`: must return 0 rows cleanly!
+        let limit0 = order_by::Spec {
+            keys: &desc_key,
+            limit: Limit { rows: 0, is_first: true, is_presorted: false },
+            ..base_order
+        };
+        let mut excess = Excess::new(0);
+        unsafe { grouping.renew_topn(2, &mut excess, &limit0, &[]) }.unwrap();
+        d0.renew(&mut grouping, &mut excess);
+        d1.renew(&mut grouping, &mut excess);
+        grouping.limits = aggressive_skip_limits(1 << 20);
+        let got_limit0 = run_topn(&grouping, &mut d0, &mut d1);
+        assert!(got_limit0.is_empty());
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}

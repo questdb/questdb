@@ -509,6 +509,11 @@ impl Groups {
         &self.states
     }
 
+    #[cfg(test)]
+    pub(super) fn is_pair_index(&self) -> bool {
+        self.map.is_pair_index()
+    }
+
     /// Finds the group of each row of a batch by the code of its key, when the batches before had
     /// the same few. Returns false when some row has another key, or a failed one: then the batch
     /// is for [`Groups::find`]. The keys are those in `columns` of `spec`.
@@ -920,12 +925,15 @@ impl Groups {
             debug_assert_eq!(self.states.stride(), size_of::<i64>());
             let base = self.states.row(0) as *mut i64;
             if all_new {
-                // SAFETY: `self.states.extend(rows)` just appended `rows` contiguous `i64` counts
-                // at `prev_len..prev_len + rows`, each with count 1.
+                // SAFETY: `self.states.extend(rows)` just appended `rows` contiguous uninitialized
+                // `i64` count slots at `prev_len..prev_len + rows`.
                 unsafe {
                     fill_i64_ones(
                         self.tier,
-                        std::slice::from_raw_parts_mut(base.add(prev_len), rows),
+                        std::slice::from_raw_parts_mut(
+                            base.add(prev_len).cast::<std::mem::MaybeUninit<i64>>(),
+                            rows,
+                        ),
                     );
                 }
             } else {
@@ -1399,15 +1407,15 @@ pub(crate) fn add_empty(states: &mut RowArray, spec: &GroupSpec, count: usize) -
 
 /// Writes `1i64` to every element of `counts` via the active SIMD tier (for all-new sole
 /// `COUNT(*)` argument chunks).
-fn fill_i64_ones(tier: Tier, counts: &mut [i64]) {
-    struct Task<'a>(&'a mut [i64]);
+fn fill_i64_ones(tier: Tier, counts: &mut [std::mem::MaybeUninit<i64>]) {
+    struct Task<'a>(&'a mut [std::mem::MaybeUninit<i64>]);
 
     impl SimdTask for Task<'_> {
         type Output = ();
 
         #[inline(always)]
         fn run<S: Simd>(self, _simd: S) {
-            self.0.fill(1);
+            self.0.fill(std::mem::MaybeUninit::new(1));
         }
     }
 

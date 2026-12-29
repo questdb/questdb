@@ -1176,8 +1176,9 @@ impl StoredKeys {
     /// Reads the keys of the `rows` rows from `start` on, at most [`BATCH_ROWS`].
     ///
     /// # Safety
-    /// The rows lie `stride` bytes apart and start with a key.
+    /// The rows lie `stride` bytes apart (`stride > 0` whenever `rows > 0`) and start with a key.
     pub unsafe fn read(&mut self, start: u64, stride: usize, rows: usize) -> KernelResult<()> {
+        debug_assert!(rows == 0 || stride > 0);
         self.contig_start = start;
         self.contig_stride = stride;
         let form = self.words.form;
