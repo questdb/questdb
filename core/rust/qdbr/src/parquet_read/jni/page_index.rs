@@ -567,6 +567,280 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
 }
 
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_hasBloomFilters0(
+    _env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+) -> bool {
+    if decoder.is_null() {
+        return false;
+    }
+    unsafe { &*decoder }.has_bloom_filters()
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_planRgBloomRanges0(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    row_group_index: i32,
+    cols_ptr: *const i32,
+    cols_count: i32,
+    file_size: i64,
+    gap_bytes: i64,
+    out_ranges_ptr: *mut u64,
+    out_max_ranges: i32,
+) -> i32 {
+    if decoder.is_null() || row_group_index < 0 || cols_count <= 0 || file_size <= 0 {
+        return 0;
+    }
+    let res = (|| -> ParquetResult<i32> {
+        let decoder = unsafe { &*decoder };
+        if cols_ptr.is_null() {
+            return Err(fmt_err!(InvalidLayout, "cols pointer is null"));
+        }
+        let raw_cols = unsafe { slice::from_raw_parts(cols_ptr, cols_count as usize) };
+        let mut cols = Vec::with_capacity(raw_cols.len());
+        for &c in raw_cols {
+            if c >= 0 {
+                cols.push(c as usize);
+            }
+        }
+        if cols.is_empty() {
+            return Ok(0);
+        }
+        let mut ranges: Vec<ByteRange> = Vec::new();
+        decoder.plan_rg_bloom_ranges(
+            row_group_index as usize,
+            &cols,
+            file_size as u64,
+            gap_bytes.max(0) as u64,
+            &mut ranges,
+        );
+        let count = ranges.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let max_ranges = out_max_ranges.max(0) as usize;
+        if count > max_ranges {
+            return Ok(-(i32::try_from(count).unwrap_or(i32::MAX)));
+        }
+        if out_ranges_ptr.is_null() {
+            return Err(fmt_err!(InvalidLayout, "outRanges pointer is null"));
+        }
+        let dst = unsafe { slice::from_raw_parts_mut(out_ranges_ptr, count * 2) };
+        for (i, r) in ranges.iter().enumerate() {
+            dst[i * 2] = r.lo;
+            dst[i * 2 + 1] = r.hi;
+        }
+        Ok(count as i32)
+    })();
+    match res {
+        Ok(n) => n,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.planRgBloomRanges");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
+/// Evaluates static `filters` and dynamic single-key [`RfPageFilterDesc`] runtime filters against
+/// a Parquet file's row-group stats and Bloom filters (supporting both mmap `file_ptr` and
+/// explicit-IO `buf_meta_ptr`).
+///
+/// Returns `-2` to keep the row group, `-1` when skipped by static `filters`, or `rf_idx >= 0`
+/// when skipped by `rf_filters[rf_idx]`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_canSkipRowGroupWithRf0(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    row_group_index: u32,
+    file_ptr: *const u8,
+    file_size: u64,
+    buf_meta_ptr: *const IoBufferSlice,
+    buf_count: i32,
+    filters_ptr: *const ColumnFilterPacked,
+    filter_count: u32,
+    filter_buf_end: u64,
+    rf_filters_ptr: *const RfPageFilterDesc,
+    rf_filter_count: i32,
+) -> i32 {
+    let res = (|| -> ParquetResult<i32> {
+        if decoder.is_null() || !decoder.is_aligned() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "decoder pointer is null or misaligned"
+            ));
+        }
+        if filters_ptr.is_null() && filter_count > 0 {
+            return Err(fmt_err!(InvalidLayout, "filters pointer is null"));
+        }
+        if rf_filter_count < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "negative runtime filter count {}",
+                rf_filter_count
+            ));
+        }
+        if rf_filter_count > 0 && (rf_filters_ptr.is_null() || !rf_filters_ptr.is_aligned()) {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "rf_filters pointer is null or misaligned"
+            ));
+        }
+        let decoder = unsafe { &*decoder };
+        let filters = if filter_count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(filters_ptr, filter_count as usize) }
+        };
+        let rf_filters = if rf_filter_count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(rf_filters_ptr, rf_filter_count as usize) }
+        };
+        if !file_ptr.is_null() && file_size > 0 {
+            let len = usize::try_from(file_size).map_err(|_| {
+                fmt_err!(
+                    InvalidLayout,
+                    "file size {} exceeds addressable range",
+                    file_size
+                )
+            })?;
+            let file_slice = unsafe { slice::from_raw_parts(file_ptr, len) };
+            decoder.can_skip_row_group_with_rf(
+                row_group_index,
+                &[(0u64, file_slice)],
+                filters,
+                filter_buf_end,
+                rf_filters,
+            )
+        } else if buf_count > 0 {
+            let buffers = unsafe { decode_io_buffers(buf_meta_ptr, buf_count) }?;
+            decoder.can_skip_row_group_with_rf(
+                row_group_index,
+                &buffers,
+                filters,
+                filter_buf_end,
+                rf_filters,
+            )
+        } else {
+            decoder.can_skip_row_group_with_rf(
+                row_group_index,
+                &[],
+                filters,
+                filter_buf_end,
+                rf_filters,
+            )
+        }
+    })();
+    match res {
+        Ok(code) => code,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.canSkipRowGroupWithRf");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_pruneRowGroupPagesWithRf0(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    row_group_index: i32,
+    file_size: i64,
+    file_ptr: *const u8,
+    buf_meta_ptr: *const IoBufferSlice,
+    buf_count: i32,
+    filters_ptr: *const ColumnFilterPacked,
+    filter_count: i32,
+    filter_buf_end: u64,
+    rf_filters_ptr: *const RfPageFilterDesc,
+    rf_filter_count: i32,
+    out_rf_stats_ptr: *mut i64,
+    out_ranges_ptr: *mut i64,
+    out_max_ranges: i32,
+) -> i32 {
+    let res = (|| -> ParquetResult<i32> {
+        let (filters, rf_filters, out_rf_stats) = unsafe {
+            validate_and_zero_rf_page_prune_inputs(
+                filters_ptr,
+                filter_count,
+                rf_filters_ptr,
+                rf_filter_count,
+                out_rf_stats_ptr,
+                out_ranges_ptr,
+                out_max_ranges,
+            )?
+        };
+        if (filter_count == 0 && rf_filter_count == 0) || file_size <= 0 {
+            return Ok(-1);
+        }
+        if decoder.is_null() || !decoder.is_aligned() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "decoder pointer is null or misaligned"
+            ));
+        }
+        if row_group_index < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "negative row group index {}",
+                row_group_index
+            ));
+        }
+        let decoder = unsafe { &*decoder };
+        let result = if !file_ptr.is_null() {
+            let len = usize::try_from(file_size)
+                .map_err(|_| fmt_err!(InvalidLayout, "file size exceeds usize"))?;
+            let file_slice = unsafe { slice::from_raw_parts(file_ptr, len) };
+            decoder.prune_row_group_pages_from_buffers_with_rf(
+                row_group_index as u32,
+                file_size as u64,
+                &[(0u64, file_slice)],
+                filters,
+                filter_buf_end,
+                rf_filters,
+                out_rf_stats,
+            )?
+        } else if buf_count > 0 {
+            if buf_meta_ptr.is_null() || !buf_meta_ptr.is_aligned() {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "IO buffer metadata pointer is null or misaligned"
+                ));
+            }
+            let buffers = unsafe { decode_io_buffers(buf_meta_ptr, buf_count) }?;
+            decoder.prune_row_group_pages_from_buffers_with_rf(
+                row_group_index as u32,
+                file_size as u64,
+                &buffers,
+                filters,
+                filter_buf_end,
+                rf_filters,
+                out_rf_stats,
+            )?
+        } else {
+            RowRangeResult::All
+        };
+        unsafe { write_prune_result(result, out_ranges_ptr, out_max_ranges) }
+    })();
+    match res {
+        Ok(v) => v,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.pruneRowGroupPagesWithRf");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
+#[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_planRgIndexRanges0(
     mut env: JNIEnv,

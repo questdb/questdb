@@ -211,11 +211,19 @@ public interface TablePageFrameCursor extends PageFrameCursor {
     }
 
     /**
-     * Listener notified with per-RF page-index pruning stats after each evaluated Parquet row group.
+     * Listener notified with per-RF page-index and direct row-group pruning stats after each evaluated Parquet row group.
      */
     @FunctionalInterface
     interface DynamicPageStatsListener {
         void onDynamicPageStats(int rfIndex, long prunedPages, long totalPages);
+
+        /**
+         * Reports that a Parquet row group was evaluated directly against {@code rfPageFilters}.
+         *
+         * @param prunedRfIndex index into the dynamic RF list that pruned the row group, or {@code -1} when kept
+         */
+        default void onDynamicRowGroupByRfIndex(int prunedRfIndex) {
+        }
     }
 
     /**

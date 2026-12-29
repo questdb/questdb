@@ -59,7 +59,7 @@ use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::held::Shared;
 use crate::kernel::runtime_filter::probe::ProbeScratch;
 use crate::kernel::runtime_filter::{FilterState, RuntimeFilter};
-use crate::kernel::simd::{dispatch, RowList, Simd, SimdTask, Tier, WORD};
+use crate::kernel::simd::{dispatch, first_rows, RowList, Simd, SimdTask, Tier, WORD};
 use crate::parquet::error::{
     fmt_err, ParquetError, ParquetErrorExt, ParquetErrorReason, ParquetResult,
 };
@@ -135,6 +135,9 @@ pub struct ChunkPages<'a> {
     /// Whether Parquet column-chunk statistics prove every row in this chunk decodes to a
     /// non-null SQL value (never SQL NULL).
     has_no_nulls: bool,
+    /// Whether column-chunk metadata indicates a dictionary page may exist (`false` skips all
+    /// dictionary header/page reads immediately for PLAIN/DELTA-only chunks).
+    has_dictionary: bool,
 }
 
 impl ChunkPages<'_> {
@@ -173,6 +176,7 @@ impl<'a> FilterChunk<'a> {
                 offset_index: None,
                 page_index: None,
                 has_no_nulls: false,
+                has_dictionary: true,
             })
         } else {
             FilterChunk::Unusable
@@ -208,6 +212,7 @@ impl<'a> FilterChunk<'a> {
                 offset_index: None,
                 page_index: None,
                 has_no_nulls: false,
+                has_dictionary: true,
             })
         } else {
             FilterChunk::Unusable
@@ -254,6 +259,14 @@ impl<'a> FilterChunk<'a> {
         }
         self
     }
+
+    /// Marks whether column-chunk metadata indicates a dictionary page may exist.
+    pub fn with_has_dictionary(mut self, has_dictionary: bool) -> Self {
+        if let FilterChunk::Pages(ref mut pages) = self {
+            pages.has_dictionary = has_dictionary;
+        }
+        self
+    }
 }
 
 /// One single-key dynamic runtime filter descriptor passed to [`DictionaryFilter::apply_runtime_filters`].
@@ -290,6 +303,9 @@ pub struct Applied {
     pub proven: u64,
     /// 1 when those are all the conjuncts of the filter, 0 otherwise.
     pub is_decided: u64,
+    /// Bitmask of scan columns `< 64` that were proven, are not consumed by downstream stages,
+    /// and are not read by any unproven conjunct (safe to skip decoding even when `is_decided == 0`).
+    pub discarded_columns: u64,
 }
 
 /// The rows of a row group that a driver filters.
@@ -376,6 +392,8 @@ struct Pause {
     /// The rows that the tests before left, and the conjuncts that hold for them.
     left: usize,
     proven: u64,
+    /// Whether any test before the pause produced a decision.
+    had_effect: bool,
 }
 
 /// The rows of a claim, a bit for each. They take memory from the first test on that
@@ -438,6 +456,7 @@ impl DictionaryFilter {
                 runs: 0,
                 proven: 0,
                 is_decided: 0,
+                discarded_columns: 0,
             },
             execution: None,
             rf_signature: AcVec::new_in(allocator.clone()),
@@ -509,8 +528,23 @@ impl DictionaryFilter {
         columns: u32,
         chunk: impl FnMut(u32) -> ParquetResult<FilterChunk<'c>>,
     ) -> ParquetResult<()> {
+        self.apply_with_initial_kept(claim, chunks, columns, None, chunk)
+    }
+
+    /// Like [`DictionaryFilter::apply`], but intersects onto an optional `initial_kept` row
+    /// bitmap `(words, kept_count)` produced by an earlier dictionary-filtered stage on the same
+    /// claim. Skips data pages with zero surviving bits and sizes dictionary cutoffs by the
+    /// remaining candidate count.
+    pub fn apply_with_initial_kept<'c>(
+        &mut self,
+        claim: &mut Claim,
+        chunks: &mut Chunks,
+        columns: u32,
+        initial_kept: Option<(&[u64], usize)>,
+        chunk: impl FnMut(u32) -> ParquetResult<FilterChunk<'c>>,
+    ) -> ParquetResult<()> {
         if !self.is_off {
-            match self.test(claim, chunks, columns, chunk) {
+            match self.test(claim, chunks, columns, initial_kept, chunk) {
                 Err(error) if matches!(error.reason(), ParquetErrorReason::OutOfMemory(_)) => {
                     let _ = crate::allocator::take_last_alloc_error();
                     *self = Self::new(&self.allocator.clone());
@@ -520,12 +554,15 @@ impl DictionaryFilter {
                 result => return result,
             }
         }
+        let fallback_count =
+            initial_kept.map_or(claim.rows.len(), |(_, c)| c.min(claim.rows.len()));
         self.applied = Applied {
             kept: std::ptr::null(),
-            count: claim.rows.len() as u64,
+            count: fallback_count as u64,
             runs: 1,
             proven: 0,
             is_decided: 0,
+            discarded_columns: 0,
         };
         Ok(())
     }
@@ -559,6 +596,7 @@ impl DictionaryFilter {
             runs: 1,
             proven: 0,
             is_decided: 0,
+            discarded_columns: 0,
         };
         Ok(())
     }
@@ -568,6 +606,7 @@ impl DictionaryFilter {
         claim: &mut Claim,
         chunks: &mut Chunks,
         columns: u32,
+        initial_kept: Option<(&[u64], usize)>,
         mut chunk: impl FnMut(u32) -> ParquetResult<FilterChunk<'c>>,
     ) -> ParquetResult<()> {
         let execution = claim.state.execution();
@@ -581,17 +620,22 @@ impl DictionaryFilter {
         let paused = pause
             .take()
             .filter(|pause| pause.row_group == claim.row_group && pause.rows == claim.rows);
-        let (first, mut left, mut proven) = match &paused {
-            Some(pause) => (pause.at, pause.left, pause.proven),
+        let (first, mut left, mut proven, mut had_effect) = match &paused {
+            Some(pause) => (pause.at, pause.left, pause.proven, pause.had_effect),
             None => {
                 bits.count = claim.rows.len();
-                bits.is_begun = false;
-                bits.has_stuck_init = false;
                 for test in tests.iter_mut() {
                     test.was_tested = false;
                     test.was_idle_candidate = false;
                 }
-                (0, bits.count, 0)
+                if let Some((init_words, init_count)) = initial_kept {
+                    bits.begin_from_kept(init_words)?;
+                    (0, init_count.min(bits.count), 0, false)
+                } else {
+                    bits.is_begun = false;
+                    bits.has_stuck_init = false;
+                    (0, bits.count, 0, false)
+                }
             }
         };
         let is_only_test = tests.len() == 1
@@ -633,6 +677,7 @@ impl DictionaryFilter {
                 Told::Nothing if test.can_fail => break,
                 Told::Nothing => continue,
                 Told::All(outcome) => {
+                    had_effect = true;
                     let (count, is_proven, runs_hint) =
                         bits.apply_all(outcome, left, test.can_fail, entries.tier)?;
                     if !matches!(outcome, Outcome::Holds) || runs_hint.is_some() {
@@ -641,11 +686,13 @@ impl DictionaryFilter {
                     (count, is_proven, false)
                 }
                 Told::Rows { is_costly } => {
+                    had_effect = true;
                     cached_runs = None;
                     let (count, is_proven) = bits.keep(test.can_fail, entries.tier);
                     (count, is_proven, is_costly)
                 }
                 Told::KeptDirect { is_costly } => {
+                    had_effect = true;
                     let (count, runs) =
                         dispatch(entries.tier, CountBitsAndRuns { words: &bits.kept });
                     cached_runs = Some(runs);
@@ -653,7 +700,7 @@ impl DictionaryFilter {
                 }
                 Told::Missing => {
                     let (row_group, rows) = (claim.row_group, claim.rows.clone());
-                    *pause = Some(Pause { row_group, rows, at, left, proven });
+                    *pause = Some(Pause { row_group, rows, at, left, proven, had_effect });
                     return Ok(());
                 }
             };
@@ -665,28 +712,60 @@ impl DictionaryFilter {
             test.was_idle_candidate =
                 is_costly && test.is_light && (before - left) * WORTHWHILE < before;
         }
+        let program_conjuncts = claim.state.program().conjuncts();
         let is_proven = |conjunct: &Conjunct| conjunct.bit().is_some_and(|bit| proven & bit != 0);
-        let is_decided = claim.state.program().conjuncts().iter().all(is_proven);
+        let is_decided = program_conjuncts.iter().all(is_proven);
+        let mut unproven_mask = 0u64;
+        let mut unproven_reads_high = false;
+        if !is_decided {
+            for conjunct in program_conjuncts {
+                if !is_proven(conjunct) {
+                    unproven_mask |= conjunct.columns_mask;
+                    unproven_reads_high |= conjunct.reads_high_column;
+                }
+            }
+        }
+        let mut discarded_columns = 0u64;
         for test in tests.iter_mut() {
+            let is_test_proven = test.bits != 0 && (proven & test.bits) == test.bits;
+            let is_unneeded_by_unproven = if is_decided {
+                true
+            } else if test.column < 64 {
+                (unproven_mask & (1u64 << test.column)) == 0
+            } else {
+                !unproven_reads_high
+                    || !program_conjuncts
+                        .iter()
+                        .any(|c| !is_proven(c) && c.may_read_column(test.column))
+            };
+            let column_skipped = test.discard_column.is_some()
+                && (is_decided || (is_test_proven && is_unneeded_by_unproven));
             if test.was_tested {
-                // When the filter decides all rows and no downstream stage consumes this column,
-                // dictionary evaluation eliminates column decoding completely; never put it to
-                // sleep even when selectivity is high (e.g. `IsRefresh = 0`, `AdvEngineID <> 0`).
-                let saves_decode = is_decided && test.discard_column.is_some();
-                test.pace(test.was_idle_candidate && !saves_decode);
+                // When dictionary evaluation eliminates decoding this column (either full filter
+                // decision or partial proof of an unprojected column not read by any unproven
+                // conjunct), never put it to sleep even when selectivity is high.
+                test.pace(test.was_idle_candidate && !column_skipped);
                 test.was_tested = false;
                 test.was_idle_candidate = false;
             }
-            if is_decided {
+            if column_skipped {
                 // Filter-only columns will not be decoded for this morsel; drop their
                 // decompressed dictionary and data pages immediately so they do not stay
                 // pinned alongside the decoded payload columns.
                 if let Some(column) = test.discard_column {
                     chunks.progress.discard_pages(column);
                 }
+                if test.column < 64 {
+                    discarded_columns |= 1u64 << test.column;
+                }
             }
         }
-        if !bits.is_begun
+        let is_effective = if initial_kept.is_some() {
+            had_effect
+        } else {
+            bits.is_begun
+        };
+        if !is_effective
             && proven == 0
             && tests
                 .iter()
@@ -695,7 +774,7 @@ impl DictionaryFilter {
             self.execution = None;
             self.tests = AcVec::new_in(self.allocator.clone());
         }
-        let runs = if !bits.is_begun {
+        let runs = if !is_effective {
             1
         } else if let Some(runs) = cached_runs {
             runs
@@ -703,7 +782,7 @@ impl DictionaryFilter {
             bits.runs(entries.tier)
         };
         self.applied = Applied {
-            kept: if bits.is_begun {
+            kept: if is_effective && bits.is_begun {
                 bits.kept.as_ptr()
             } else {
                 std::ptr::null()
@@ -711,7 +790,8 @@ impl DictionaryFilter {
             count: left as u64,
             runs: runs as u64,
             proven,
-            is_decided: is_decided as u64,
+            is_decided: (is_effective && is_decided) as u64,
+            discarded_columns: if is_effective { discarded_columns } else { 0 },
         };
         Ok(())
     }
@@ -827,7 +907,14 @@ impl DictionaryFilter {
                     (count, true)
                 }
                 Told::Missing => {
-                    *pause = Some(Pause { row_group, rows, at, left, proven });
+                    *pause = Some(Pause {
+                        row_group,
+                        rows,
+                        at,
+                        left,
+                        proven,
+                        had_effect: bits.is_begun,
+                    });
                     return Ok(());
                 }
             };
@@ -846,10 +933,20 @@ impl DictionaryFilter {
             0
         };
         let is_decided = all_bits != 0 && (proven & all_bits) == all_bits;
-        if is_decided {
-            for test in tests.iter() {
-                if let Some(column) = test.discard_column {
+        let mut discarded_columns = 0u64;
+        for test in tests.iter() {
+            if let Some(column) = test.discard_column {
+                let col_fully_proven = is_decided
+                    || (test.bits != 0
+                        && (proven & test.bits) == test.bits
+                        && tests.iter().all(|other| {
+                            other.column != test.column || (proven & other.bits) == other.bits
+                        }));
+                if col_fully_proven {
                     chunks.progress.discard_pages(column);
+                    if test.column < 64 {
+                        discarded_columns |= 1u64 << test.column;
+                    }
                 }
             }
         }
@@ -879,6 +976,7 @@ impl DictionaryFilter {
             runs: runs as u64,
             proven,
             is_decided: is_decided as u64,
+            discarded_columns,
         };
         Ok(())
     }
@@ -1033,6 +1131,10 @@ impl Test {
                 self.discard_column = None;
                 return Ok(Told::All(outcome));
             }
+        }
+        if !pages.has_dictionary {
+            self.discard_column = None;
+            return Ok(Told::Nothing);
         }
         let chunk = &pages.chunk;
         let column_type = pages.col_info.column_type;
@@ -1623,6 +1725,31 @@ impl Entries {
 }
 
 impl Rows {
+    /// Initializes `kept` from an earlier stage's kept-row bitmap so subsequent tests intersect
+    /// onto its surviving rows and skip pages with zero surviving bits.
+    fn begin_from_kept(&mut self, initial: &[u64]) -> ParquetResult<()> {
+        let words = self.count.div_ceil(64);
+        if initial.len() < words {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "initial kept bitmap has {} words, need {}",
+                initial.len(),
+                words
+            ));
+        }
+        self.kept.clear();
+        self.kept.extend_from_slice(&initial[..words])?;
+        let rem = self.count % 64;
+        if rem != 0 {
+            if let Some(last) = self.kept.last_mut() {
+                *last &= first_rows(rem);
+            }
+        }
+        self.is_begun = true;
+        self.has_stuck_init = false;
+        Ok(())
+    }
+
     /// Initializes only `kept` (zeroed) for the single-test direct write fast path.
     fn begin_direct_kept(&mut self) -> ParquetResult<()> {
         let words = self.count.div_ceil(64);
@@ -4113,5 +4240,285 @@ mod tests {
             let k2 = kept(&driver.filter, 100);
             assert_eq!((k2, None), expected(&terms2, &file, 0..100));
         }
+    }
+
+    #[test]
+    fn testable_continues_past_symbol_and_stops_at_computed_column() {
+        let tas = TestAllocatorState::new();
+        // 1. SYMBOL IS NULL (scan col 0, not dict-testable) followed by LONG < 10 (scan col 1):
+        //    `testable()` MUST continue past the infallible scan-column SYMBOL conjunct!
+        let mut w = Writer::default();
+        let sym = w.column(0, SqlType::SYMBOL);
+        let null_val = w.null(SqlType::STRING);
+        let sym_is_null = w.call("EQ_SYMBOL_STR", SqlType::BOOLEAN, &[sym, null_val]);
+        let lng = w.column(1, SqlType::LONG);
+        let ten = w.long(10);
+        let cmp = w.call("LT_LONG", SqlType::BOOLEAN, &[lng, ten]);
+        let root = w.call("AND", SqlType::BOOLEAN, &[sym_is_null, cmp]);
+        w.root(root);
+        let s = state(&w, &tas);
+        let mut cols = [-1i32; 2];
+        testable_columns(s.program(), 2, &mut cols).unwrap();
+        assert_eq!(
+            cols,
+            [-1, 1],
+            "SYMBOL IS NULL must not block subsequent testable conjunct"
+        );
+
+        // 2. Single-column conjunct touching a batch-computed column (index >= columns = 2) before
+        //    a scan-column conjunct MUST stop `testable()` so row errors cannot be skipped!
+        let mut w2 = Writer::default();
+        let computed = w2.column(2, SqlType::LONG);
+        let zero = w2.long(0);
+        let comp_cmp = w2.call("LT_LONG", SqlType::BOOLEAN, &[computed, zero]);
+        let scan_b = w2.column(1, SqlType::LONG);
+        let five = w2.long(5);
+        let cmp2 = w2.call("LT_LONG", SqlType::BOOLEAN, &[scan_b, five]);
+        let root2 = w2.call("AND", SqlType::BOOLEAN, &[comp_cmp, cmp2]);
+        w2.root(root2);
+        let s2 = state(&w2, &tas);
+        let mut cols2 = [-1i32; 2];
+        testable_columns(s2.program(), 2, &mut cols2).unwrap();
+        assert_eq!(
+            cols2,
+            [-1, -1],
+            "single-column conjunct on batch-computed column >= scan columns must stop testable()"
+        );
+    }
+
+    #[test]
+    fn has_dictionary_false_skips_with_zero_missing_extents() {
+        let tas = TestAllocatorState::new();
+        let file = File::new(WriterVersion::PARQUET_1_0, Compression::SNAPPY, &[]);
+        let terms = [Term::Below(LONG, 10)];
+        let mut s = state(&conjunction(&terms), &tas);
+        let size = file.parquet.len() as u64;
+        let decoder =
+            ParquetDecoder::read(tas.allocator(), &mut Cursor::new(&file.parquet), size).unwrap();
+        let mut filter = DictionaryFilter::new(&tas.allocator());
+        let mut progress = DecodeProgress::default();
+        let mut missing = Vec::new();
+        let mut claim = Claim {
+            state: &mut s,
+            row_group: 0,
+            rows: 0..200,
+            share: 0,
+        };
+        let mut chunks = Chunks {
+            progress: &mut progress,
+            gap_bytes: 0,
+            missing: &mut missing,
+        };
+        filter
+            .apply(&mut claim, &mut chunks, COLUMNS, |column| {
+                Ok(decoder
+                    .filter_chunk(
+                        &file.parquet,
+                        column as i32,
+                        ColumnTypeTag::Long.into_type(),
+                        0,
+                        200,
+                    )?
+                    .with_has_dictionary(false))
+            })
+            .unwrap();
+        assert!(
+            missing.is_empty(),
+            "non-dict chunk must request zero missing bytes"
+        );
+        assert!(filter.applied().kept.is_null());
+        assert_eq!(filter.applied().proven, 0);
+        assert_eq!(filter.applied().is_decided, 0);
+        assert_eq!(progress.decompressed_pages(), 0);
+        drop((filter, progress, decoder, s));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn apply_with_initial_kept_chains_stages_and_handles_no_effect() {
+        let tas = TestAllocatorState::new();
+        let file = File::new(WriterVersion::PARQUET_1_0, Compression::SNAPPY, &[]);
+        let size = file.parquet.len() as u64;
+        let decoder =
+            ParquetDecoder::read(tas.allocator(), &mut Cursor::new(&file.parquet), size).unwrap();
+
+        // Stage 0 keeps rows where LONG < 25; Stage 1 keeps rows where TEXT LIKE '%3%'.
+        let stage0_terms = [Term::Below(LONG, 25)];
+        let stage1_terms = [Term::Like("%3%")];
+        let mut s0 = state(&conjunction(&stage0_terms), &tas);
+        let mut s1 = state(&conjunction(&stage1_terms), &tas);
+        let mut f0 = DictionaryFilter::new(&tas.allocator());
+        let mut f1 = DictionaryFilter::new(&tas.allocator());
+        let mut progress = DecodeProgress::default();
+        let mut missing = Vec::new();
+        let rows = 0..400usize;
+        let col_type_of = |column: u32| {
+            if column == TEXT {
+                ColumnTypeTag::Varchar.into_type()
+            } else {
+                ColumnTypeTag::Long.into_type()
+            }
+        };
+        {
+            let mut claim0 = Claim {
+                state: &mut s0,
+                row_group: 0,
+                rows: rows.clone(),
+                share: 0,
+            };
+            let mut chunks = Chunks {
+                progress: &mut progress,
+                gap_bytes: 0,
+                missing: &mut missing,
+            };
+            f0.apply(&mut claim0, &mut chunks, COLUMNS, |column| {
+                decoder.filter_chunk(
+                    &file.parquet,
+                    column as i32,
+                    col_type_of(column),
+                    0,
+                    rows.end as u32,
+                )
+            })
+            .unwrap();
+        }
+        assert_eq!(f0.applied().is_decided, 1);
+        let init_words_len = rows.len().div_ceil(64);
+        let init_words: Vec<u64> =
+            unsafe { std::slice::from_raw_parts(f0.applied().kept, init_words_len).to_vec() };
+        let init_count = f0.applied().count as usize;
+
+        // 1. Secondary with non-dict chunk (`has_dictionary = false`): must report no effect.
+        {
+            let mut claim1 = Claim {
+                state: &mut s1,
+                row_group: 0,
+                rows: rows.clone(),
+                share: 0,
+            };
+            let mut chunks = Chunks {
+                progress: &mut progress,
+                gap_bytes: 0,
+                missing: &mut missing,
+            };
+            f1.apply_with_initial_kept(
+                &mut claim1,
+                &mut chunks,
+                COLUMNS,
+                Some((&init_words, init_count)),
+                |column| {
+                    Ok(decoder
+                        .filter_chunk(
+                            &file.parquet,
+                            column as i32,
+                            col_type_of(column),
+                            0,
+                            rows.end as u32,
+                        )?
+                        .with_has_dictionary(false))
+                },
+            )
+            .unwrap();
+        }
+        assert!(f1.applied().kept.is_null());
+        assert_eq!(f1.applied().count as usize, init_count);
+        assert_eq!(f1.applied().proven, 0);
+        assert_eq!(f1.applied().is_decided, 0);
+
+        // 2. Secondary with real dictionary: intersects cleanly with Stage 0.
+        {
+            let mut claim1 = Claim {
+                state: &mut s1,
+                row_group: 0,
+                rows: rows.clone(),
+                share: 0,
+            };
+            let mut chunks = Chunks {
+                progress: &mut progress,
+                gap_bytes: 0,
+                missing: &mut missing,
+            };
+            f1.apply_with_initial_kept(
+                &mut claim1,
+                &mut chunks,
+                COLUMNS,
+                Some((&init_words, init_count)),
+                |column| {
+                    decoder.filter_chunk(
+                        &file.parquet,
+                        column as i32,
+                        col_type_of(column),
+                        0,
+                        rows.end as u32,
+                    )
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(f1.applied().is_decided, 1);
+        assert!(!f1.applied().kept.is_null());
+        let combined = kept(&f1, rows.len());
+        let combined_terms = [Term::Below(LONG, 25), Term::Like("%3%")];
+        assert_eq!((combined, None), expected(&combined_terms, &file, rows));
+
+        drop((f0, f1, progress, decoder, s0, s1));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn partial_proof_discards_unprojected_column_and_never_rests() {
+        let tas = TestAllocatorState::new();
+        let file = File::new(WriterVersion::PARQUET_1_0, Compression::SNAPPY, &[]);
+        let terms = [Term::Below(LONG, 38), Term::Less(NULL, PLAIN)];
+        let mut s = state(&conjunction(&terms), &tas);
+        let size = file.parquet.len() as u64;
+        let decoder =
+            ParquetDecoder::read(tas.allocator(), &mut Cursor::new(&file.parquet), size).unwrap();
+        let mut filter = DictionaryFilter::new(&tas.allocator());
+        let mut progress = DecodeProgress::default();
+
+        for claim_idx in 0..12 {
+            let start = (claim_idx * 80) % (ROWS - 80);
+            let rows = start..start + 80;
+            let mut missing = Vec::new();
+            let mut claim = Claim {
+                state: &mut s,
+                row_group: 0,
+                rows: rows.clone(),
+                share: 0,
+            };
+            let mut chunks = Chunks {
+                progress: &mut progress,
+                gap_bytes: 0,
+                missing: &mut missing,
+            };
+            filter
+                .apply(&mut claim, &mut chunks, COLUMNS, |column| {
+                    Ok(decoder
+                        .filter_chunk(
+                            &file.parquet,
+                            column as i32,
+                            ColumnTypeTag::Long.into_type(),
+                            0,
+                            rows.end as u32,
+                        )?
+                        .with_consumed(column != LONG))
+                })
+                .unwrap();
+            assert_eq!(filter.applied().is_decided, 0);
+            assert_eq!(
+                filter.applied().proven,
+                1,
+                "unprojected LONG conjunct rested on claim {claim_idx}"
+            );
+            assert_eq!(
+                filter.applied().discarded_columns,
+                1u64 << LONG,
+                "proven unprojected LONG column must be reported in discarded_columns"
+            );
+        }
+
+        drop((filter, progress, decoder, s));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

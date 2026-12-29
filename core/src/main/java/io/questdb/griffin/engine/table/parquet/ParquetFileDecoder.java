@@ -123,6 +123,179 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         return ptr != 0 && hasPageIndex0(ptr);
     }
 
+    public boolean hasBloomFilters() {
+        return ptr != 0 && hasBloomFilters0(ptr);
+    }
+
+    public int planRgBloomRanges(
+            int rowGroupIndex,
+            DirectIntList cols,
+            long fileSize,
+            long gapBytes,
+            DirectLongList outRanges
+    ) {
+        assert ptr != 0;
+        outRanges.clear();
+        if (fileSize <= 0 || cols.size() == 0) {
+            return 0;
+        }
+        if (outRanges.getCapacity() < 16) {
+            outRanges.ensureCapacity(16);
+        }
+        while (true) {
+            final int maxRanges = (int) (outRanges.getCapacity() >>> 1);
+            final int res = planRgBloomRanges0(
+                    ptr,
+                    rowGroupIndex,
+                    cols.getAddress(),
+                    (int) cols.size(),
+                    fileSize,
+                    gapBytes,
+                    outRanges.getAddress(),
+                    maxRanges
+            );
+            if (res < 0) {
+                final int needed = -res;
+                outRanges.ensureCapacity(2L * needed);
+                continue;
+            }
+            outRanges.setPos(2L * res);
+            return res;
+        }
+    }
+
+    /**
+     * Evaluates static {@code filters} and dynamic single-key {@code rfFilters} against row-group stats and
+     * Parquet Bloom Filters (mmap when {@code fileAddr != 0}, or explicit-IO {@code bufMeta} when provided).
+     *
+     * @return {@code -2} to keep the row group, {@code -1} when skipped by static {@code filters}, or
+     * {@code rfIndex >= 0} when skipped by {@code rfFilters[rfIndex]}
+     */
+    public int canSkipRowGroupWithRf(
+            int rowGroupIndex,
+            @Nullable DirectLongList bufMeta,
+            int bufCount,
+            @Nullable DirectLongList filters,
+            long filterBufEnd,
+            @Nullable DirectLongList rfFilters
+    ) {
+        assert ptr != 0;
+        final long filtersPtr = filters != null && filters.size() > 0 ? filters.getAddress() : 0;
+        final int filterCount = filters != null && filters.size() > 0
+                ? (int) (filters.size() / ParquetRowGroupFilter.LONGS_PER_FILTER)
+                : 0;
+        final long rfPtr = rfFilters != null && rfFilters.size() > 0 ? rfFilters.getAddress() : 0;
+        final int rfCount = rfFilters != null && rfFilters.size() > 0 ? (int) (rfFilters.size() >>> 1) : 0;
+        final long bufMetaPtr = bufMeta != null && bufCount > 0 ? bufMeta.getAddress() : 0;
+        return canSkipRowGroupWithRf0(
+                ptr,
+                rowGroupIndex,
+                fileAddr,
+                fileSize,
+                bufMetaPtr,
+                bufCount,
+                filtersPtr,
+                filterCount,
+                filterBufEnd,
+                rfPtr,
+                rfCount
+        );
+    }
+
+    public int pruneRowGroupPagesWithRf(
+            int rowGroupIndex,
+            @Nullable DirectLongList filters,
+            long filterBufEnd,
+            @Nullable DirectLongList rfFilters,
+            @Nullable DirectLongList outRfStats,
+            DirectLongList outRanges
+    ) {
+        return pruneRowGroupPagesWithRf(
+                rowGroupIndex,
+                fileSize,
+                fileAddr,
+                null,
+                0,
+                filters,
+                filterBufEnd,
+                rfFilters,
+                outRfStats,
+                outRanges
+        );
+    }
+
+    public int pruneRowGroupPagesWithRf(
+            int rowGroupIndex,
+            long fileSize,
+            long filePtr,
+            @Nullable DirectLongList bufMeta,
+            int bufCount,
+            @Nullable DirectLongList filters,
+            long filterBufEnd,
+            @Nullable DirectLongList rfFilters,
+            @Nullable DirectLongList outRfStats,
+            DirectLongList outRanges
+    ) {
+        assert ptr != 0;
+        final long filtersPtr = filters != null && filters.size() > 0 ? filters.getAddress() : 0;
+        final int filterCount = filters != null && filters.size() > 0
+                ? (int) (filters.size() / ParquetRowGroupFilter.LONGS_PER_FILTER)
+                : 0;
+        final long rfPtr = rfFilters != null && rfFilters.size() > 0 ? rfFilters.getAddress() : 0;
+        final int rfCount = rfFilters != null && rfFilters.size() > 0 ? (int) (rfFilters.size() >>> 1) : 0;
+        if ((filterCount == 0 && rfCount == 0) || fileSize <= 0 || (filePtr == 0 && bufCount <= 0)) {
+            if (outRfStats != null) {
+                outRfStats.clear();
+            }
+            return -1;
+        }
+        final long statsPtr;
+        if (outRfStats != null && rfCount > 0) {
+            outRfStats.clear();
+            outRfStats.ensureCapacity(2L * rfCount);
+            outRfStats.setPos(2L * rfCount);
+            statsPtr = outRfStats.getAddress();
+        } else {
+            if (outRfStats != null) {
+                outRfStats.clear();
+            }
+            statsPtr = 0;
+        }
+        final long bufMetaPtr = bufMeta != null && bufCount > 0 ? bufMeta.getAddress() : 0;
+        outRanges.clear();
+        if (outRanges.getCapacity() < 16) {
+            outRanges.ensureCapacity(16);
+        }
+        while (true) {
+            final int maxRanges = (int) (outRanges.getCapacity() >>> 1);
+            final int res = pruneRowGroupPagesWithRf0(
+                    ptr,
+                    rowGroupIndex,
+                    fileSize,
+                    filePtr,
+                    bufMetaPtr,
+                    bufCount,
+                    filtersPtr,
+                    filterCount,
+                    filterBufEnd,
+                    rfPtr,
+                    rfCount,
+                    statsPtr,
+                    outRanges.getAddress(),
+                    maxRanges
+            );
+            if (res < -1) {
+                final int needed = -(res + 2);
+                outRanges.ensureCapacity(2L * needed);
+                continue;
+            }
+            if (res > 0) {
+                outRanges.setPos(2L * res);
+            }
+            return res;
+        }
+    }
+
     public int planRgIndexRanges(
             int rowGroupIndex,
             @Nullable DirectLongList filters,
@@ -608,12 +781,12 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
 
     @Override
     public boolean filterByDictionaries(ParquetDictionaryFilter filter, long state, long share, int rowGroup, int rowLo, int rowHi,
-                                        ParquetDecodeProgress progress) {
+                                        ParquetDecodeProgress progress, long initialKeptAddr, int initialKeptCount) {
         assert ptr != 0;
         final long context = ensureDecodeContext();
         progress.bind(context);
         try {
-            filter.applyFile(ptr, context, state, share, rowGroup, rowLo, rowHi);
+            filter.applyFile(ptr, context, state, share, rowGroup, rowLo, rowHi, initialKeptAddr, initialKeptCount);
         } finally {
             ParquetDecodeProgress.unbind(context);
         }
@@ -924,6 +1097,50 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     ) throws CairoException;
 
     private static native boolean hasPageIndex0(long decoderPtr);
+
+    private static native boolean hasBloomFilters0(long decoderPtr);
+
+    private static native int planRgBloomRanges0(
+            long decoderPtr,
+            int rowGroupIndex,
+            long colsPtr,
+            int colsCount,
+            long fileSize,
+            long gapBytes,
+            long outRangesPtr,
+            int outMaxRanges
+    ) throws CairoException;
+
+    private static native int canSkipRowGroupWithRf0(
+            long decoderPtr,
+            int rowGroupIndex,
+            long filePtr,
+            long fileSize,
+            long bufMetaPtr,
+            int bufCount,
+            long filtersPtr,
+            int filterCount,
+            long filterBufEnd,
+            long rfFiltersPtr,
+            int rfFilterCount
+    ) throws CairoException;
+
+    private static native int pruneRowGroupPagesWithRf0(
+            long decoderPtr,
+            int rowGroupIndex,
+            long fileSize,
+            long filePtr,
+            long bufMetaPtr,
+            int bufCount,
+            long filtersPtr,
+            int filterCount,
+            long filterBufEnd,
+            long rfFiltersPtr,
+            int rfFilterCount,
+            long outRfStatsPtr,
+            long outRangesPtr,
+            int outMaxRanges
+    ) throws CairoException;
 
     private static native void loadRgOffsetIndexes0(
             long decoderPtr,

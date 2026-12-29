@@ -319,13 +319,14 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
         assertOnWorkers((engine, compiler, context, runtime) -> {
             // 1 single large row group (~20,000 rows, small 2 KiB pages -> many pages per column):
             // - k_mono ascends 1..20_000 (page min/max pruning)
-            // - k_step has constant blocks of 500 identical values (500 * 0, 500 * 1000, ..., 500 * 39000)
+            // - k_step has constant blocks of 500 identical values (500 * 0, 500 * 1000, ..., 500 * 39000);
+            //   explicit PLAIN keeps ~80 multi-page constant blocks instead of collapsing into 1 RLE-dict page
             engine.execute(
                     """
                             CREATE TABLE rf_pi_fact (
                                 id LONG,
                                 k_mono LONG,
-                                k_step LONG,
+                                k_step LONG PARQUET(PLAIN),
                                 payload VARCHAR,
                                 ts TIMESTAMP
                             ) TIMESTAMP(ts) PARTITION BY DAY""",
@@ -764,6 +765,8 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
                     context
             );
             engine.execute("INSERT INTO rf_h2_fact VALUES (999_999, 'cat_0', 0, 'tail', '2024-01-02T00:00:00.000000Z')", context);
+            // Keep k non-dictionary so the test exercises non-dict ADAPTIVE_RESTING alongside RLE-dict sym.
+            engine.execute("ALTER TABLE rf_h2_fact ALTER COLUMN k SET PARQUET(PLAIN)", context);
             engine.execute("ALTER TABLE rf_h2_fact CONVERT PARTITION TO PARQUET LIST '2024-01-01'", context);
 
             // d1 matches 1 of 4 RLE-dict symbols (triggers isRangeWithDroppedRows() / dict drops).

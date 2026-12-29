@@ -49,6 +49,13 @@ public interface MorselReader extends DriverSource {
     }
 
     /**
+     * Attaches a secondary Stage-1 dictionary filter (e.g. a static WHERE filter after a Stage-0
+     * {@code DynamicFilterOperator} or late-split early filter) whose tests chain onto Stage 0's kept bitmap.
+     */
+    default void openSecondaryDictionaries(@Nullable DictionaryConjuncts conjuncts) {
+    }
+
+    /**
      * Makes {@code filter}, the filter of the first predicate over the scan, choose the rows of the windows whose other
      * columns the reader reads after the filter's, where it reads a window in two phases, see {@link LateFilterSource};
      * its rows take memory of {@code memoryTracker}.

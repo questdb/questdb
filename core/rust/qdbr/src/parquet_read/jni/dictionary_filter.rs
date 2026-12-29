@@ -87,6 +87,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
 /// type of each column of the scan: [`ABSENT`] for one that is NULL, a smaller index for one
 /// whose pages do not tell its values.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDictionaryFilter_applyPartition(
     mut env: JNIEnv,
     _class: JClass,
@@ -104,6 +105,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
     row_lo: u32,
     row_hi: u32,
     share: i64,
+    initial_kept_ptr: *const u64,
+    initial_kept_count: i32,
 ) {
     let result = PmCall::of(
         ctx,
@@ -118,6 +121,9 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
         // SAFETY: the driver of the filter owns both, and the decode context.
         let (filter, state) = unsafe { both(filter, state) }?;
         let consumed = unsafe { consumed_slice(consumed_bits, consumed_bits_len) }?;
+        let row_count = (row_hi as usize).saturating_sub(row_lo as usize);
+        let initial_kept =
+            unsafe { initial_kept_slice(initial_kept_ptr, initial_kept_count, row_count) }?;
         let mut claim = Claim {
             state,
             row_group: row_group_index as usize,
@@ -131,46 +137,52 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
         let gap_bytes = extents.map_or(0, FileExtents::gap_bytes);
         let page_index_ptr = ctx.page_index;
         let mut chunks = chunks_of(ctx, gap_bytes)?;
-        let result = filter.apply(&mut claim, &mut chunks, column_count, |column| {
-            find(col_pairs, column, |index, ty| {
-                let row_group = row_group_index as usize;
-                let offset_index = if !page_index_ptr.is_null() {
-                    parquet_meta_reader
-                        .row_group(row_group)
-                        .ok()
-                        .and_then(|rg| {
-                            let rg_rows = rg.num_rows() as usize;
-                            let c = rg.column_chunk(index as usize).ok()?;
-                            // SAFETY: caller keeps page_index alive for this JNI call.
-                            let pi = unsafe { &*page_index_ptr };
-                            match source {
-                                ColumnChunkSource::File(file_data) => pi
-                                    .get_or_load_offset_index_from_file(
-                                        row_group,
-                                        index as usize,
-                                        file_data,
-                                        c.byte_range_start,
-                                        c.total_compressed,
-                                        rg_rows,
-                                    ),
-                                ColumnChunkSource::Extents(_) => {
-                                    pi.get_cached_offset_index(row_group, index as usize)
+        let result = filter.apply_with_initial_kept(
+            &mut claim,
+            &mut chunks,
+            column_count,
+            initial_kept,
+            |column| {
+                find(col_pairs, column, |index, ty| {
+                    let row_group = row_group_index as usize;
+                    let offset_index = if !page_index_ptr.is_null() {
+                        parquet_meta_reader
+                            .row_group(row_group)
+                            .ok()
+                            .and_then(|rg| {
+                                let rg_rows = rg.num_rows() as usize;
+                                let c = rg.column_chunk(index as usize).ok()?;
+                                // SAFETY: caller keeps page_index alive for this JNI call.
+                                let pi = unsafe { &*page_index_ptr };
+                                match source {
+                                    ColumnChunkSource::File(file_data) => pi
+                                        .get_or_load_offset_index_from_file(
+                                            row_group,
+                                            index as usize,
+                                            file_data,
+                                            c.byte_range_start,
+                                            c.total_compressed,
+                                            rg_rows,
+                                        ),
+                                    ColumnChunkSource::Extents(_) => {
+                                        pi.get_cached_offset_index(row_group, index as usize)
+                                    }
+                                    ColumnChunkSource::Buffers(_) => None,
                                 }
-                                ColumnChunkSource::Buffers(_) => None,
-                            }
-                        })
-                } else {
-                    None
-                };
-                Ok(
-                    filter_chunk(source, parquet_meta_reader, index, ty, row_group)?
-                        .with_consumed(is_column_consumed(consumed, column))
-                        .with_offset_index(offset_index)
-                        // SAFETY: caller keeps page_index alive for this JNI call.
-                        .with_borrowed_page_index(unsafe { page_index_ptr.as_ref() }),
-                )
-            })
-        });
+                            })
+                    } else {
+                        None
+                    };
+                    Ok(
+                        filter_chunk(source, parquet_meta_reader, index, ty, row_group)?
+                            .with_consumed(is_column_consumed(consumed, column))
+                            .with_offset_index(offset_index)
+                            // SAFETY: caller keeps page_index alive for this JNI call.
+                            .with_borrowed_page_index(unsafe { page_index_ptr.as_ref() }),
+                    )
+                })
+            },
+        );
         if let Some(extents) = extents {
             extents.set_missing(chunks.missing);
         }
@@ -291,6 +303,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
 
 /// As `applyPartition`, for the file of `decoder`, whose footer has the metadata.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDictionaryFilter_applyFile(
     mut env: JNIEnv,
     _class: JClass,
@@ -306,6 +319,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
     row_lo: u32,
     row_hi: u32,
     share: i64,
+    initial_kept_ptr: *const u64,
+    initial_kept_count: i32,
 ) {
     let run = || -> ParquetResult<()> {
         // SAFETY: the driver of the filter owns the three, and the decoder outlives the call.
@@ -321,6 +336,9 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
         let columns = unsafe { slice::from_raw_parts(columns, column_count as usize) };
         validate_jni_column_types(columns)?;
         let consumed = unsafe { consumed_slice(consumed_bits, consumed_bits_len) }?;
+        let row_count = (row_hi as usize).saturating_sub(row_lo as usize);
+        let initial_kept =
+            unsafe { initial_kept_slice(initial_kept_ptr, initial_kept_count, row_count) }?;
         let mut claim = Claim {
             state,
             row_group: row_group_index as usize,
@@ -334,13 +352,19 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
         };
         let gap_bytes = extents.map_or(0, FileExtents::gap_bytes);
         let mut chunks = chunks_of(ctx, gap_bytes)?;
-        let result = filter.apply(&mut claim, &mut chunks, column_count, |column| {
-            find(columns, column, |index, ty| {
-                Ok(decoder
-                    .filter_chunk_from_source(source, index, ty, row_group_index, row_hi)?
-                    .with_consumed(is_column_consumed(consumed, column)))
-            })
-        });
+        let result = filter.apply_with_initial_kept(
+            &mut claim,
+            &mut chunks,
+            column_count,
+            initial_kept,
+            |column| {
+                find(columns, column, |index, ty| {
+                    Ok(decoder
+                        .filter_chunk_from_source(source, index, ty, row_group_index, row_hi)?
+                        .with_consumed(is_column_consumed(consumed, column)))
+                })
+            },
+        );
         if let Some(extents) = extents {
             extents.set_missing(chunks.missing);
         }
@@ -409,7 +433,13 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
             |column| {
                 find(columns, column, |index, ty| {
                     Ok(decoder
-                        .filter_chunk_from_source(source, index, ty, row_group_index, row_hi)?
+                        .filter_chunk_from_source_for_rf(
+                            source,
+                            index,
+                            ty,
+                            row_group_index,
+                            row_hi,
+                        )?
                         .with_consumed(is_column_consumed(consumed, column)))
                 })
             },
@@ -486,6 +516,37 @@ unsafe fn consumed_slice<'a>(bits: *const u64, len: u32) -> ParquetResult<&'a [u
     }
     // SAFETY: forwarded to the caller.
     Ok(unsafe { slice::from_raw_parts(bits, len as usize) })
+}
+
+/// # Safety
+/// When non-null, `bits` points to `row_count.div_ceil(64)` initialized `u64` words.
+unsafe fn initial_kept_slice<'a>(
+    bits: *const u64,
+    kept_count: i32,
+    row_count: usize,
+) -> ParquetResult<Option<(&'a [u64], usize)>> {
+    if bits.is_null() {
+        return Ok(None);
+    }
+    if kept_count < 0 {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "negative initial_kept_count {}",
+            kept_count
+        ));
+    }
+    if !bits.is_aligned() {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "initial kept bits pointer is misaligned"
+        ));
+    }
+    let words = row_count.div_ceil(64);
+    // SAFETY: forwarded to the caller.
+    Ok(Some((
+        unsafe { slice::from_raw_parts(bits, words) },
+        kept_count as usize,
+    )))
 }
 
 fn is_column_consumed(consumed_bits: &[u64], column: u32) -> bool {

@@ -71,6 +71,7 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     // raised after the rows kept before the row that failed are out, as a row-at-a-time execution raises it
     private final AsyncQueryErrorState error = new AsyncQueryErrorState();
     private final boolean isDirectBackwardSymbolEq;
+    private final boolean isSecondaryDictionaries;
     private final LongList mappingKeys = new LongList();
     private final @Nullable ObjList<MissingSymbolCheck> missingSymbolChecks;
     private final @Nullable StringSink missingSymbolSink;
@@ -110,11 +111,13 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
      */
     BatchFilter(int columnCount, BatchTraits traits, BatchPredicate predicate, @Nullable IntHashSet lateColumns,
                 @Nullable IntHashSet lateAuxOnlyColumns, @Nullable DictionaryConjuncts dictionaries,
+                boolean isSecondaryDictionaries,
                 @Nullable ObjList<MissingSymbolCheck> missingSymbolChecks, boolean isDirectBackwardSymbolEq) {
         this.columnCount = columnCount;
         this.traits = traits;
         this.predicate = predicate;
         this.configuredDictionaries = dictionaries;
+        this.isSecondaryDictionaries = isSecondaryDictionaries;
         this.configuredLateRows = lateColumns != null ? new LateFilterRows(lateColumns, lateAuxOnlyColumns) : null;
         this.missingSymbolChecks = missingSymbolChecks;
         this.missingSymbolSink = missingSymbolChecks != null ? new StringSink() : null;
@@ -455,11 +458,16 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
             predicate.open(input, executionContext);
             isPredicateOpen = true;
         }
-        if (configuredDictionaries != null && input instanceof MorselReader reader
-                && !executionContext.getCairoEngine().getBatchTestHooks().isDictionaryFilterDeclined()) {
-            dictionaries = configuredDictionaries;
-            dictionaries.open(executionContext.getMemoryTracker(), PlanAnalysis.metricsOf(executionContext));
-            reader.openDictionaries(dictionaries);
+        if (configuredDictionaries != null && !executionContext.getCairoEngine().getBatchTestHooks().isDictionaryFilterDeclined()) {
+            if (input instanceof MorselReader reader) {
+                dictionaries = configuredDictionaries;
+                dictionaries.open(executionContext.getMemoryTracker(), PlanAnalysis.metricsOf(executionContext));
+                reader.openDictionaries(dictionaries);
+            } else if (isSecondaryDictionaries && batchOpen.getInputSource() instanceof MorselReader reader) {
+                dictionaries = configuredDictionaries;
+                dictionaries.open(executionContext.getMemoryTracker(), PlanAnalysis.metricsOf(executionContext));
+                reader.openSecondaryDictionaries(dictionaries);
+            }
         }
     }
 

@@ -337,12 +337,21 @@ public final class TableScan extends AbstractTableScan {
                 isRewindNeeded = true;
             }
         } else if (openCursor instanceof ReadParquetPageFrameCursor pqCursor) {
-            if (!runtimeFilters.buildLevel2(metadata, null)) {
+            if (!runtimeFilters.buildLevel2ForFile(metadata)) {
                 rowsLeft = 0;
                 return false;
             }
             if (runtimeFilters.hasDynamicConditions()) {
                 pqCursor.setDynamicPushdownConditions(runtimeFilters.getDynamicConditions(), runtimeFilters);
+                isRewindNeeded = true;
+            }
+            if (runtimeFilters.hasDynamicPageFilters()) {
+                pqCursor.setDynamicPageFilters(
+                        runtimeFilters.getRfPageWriterIndexes(),
+                        runtimeFilters.getRfPageColumnTypes(),
+                        runtimeFilters.getRfPageHandles(),
+                        runtimeFilters
+                );
                 isRewindNeeded = true;
             }
         }
@@ -756,6 +765,7 @@ public final class TableScan extends AbstractTableScan {
         }
         if (openCursor instanceof ReadParquetPageFrameCursor pqCursor) {
             pqCursor.setDynamicPushdownConditions(null, null);
+            pqCursor.setDynamicPageFilters(null, null, null, null);
         }
         runtimeFilters.clearApplied();
         openContext = null;

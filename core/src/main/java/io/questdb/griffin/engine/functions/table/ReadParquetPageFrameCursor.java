@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.functions.table;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.IndexReader;
@@ -46,6 +47,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.engine.functions.table.ParquetFooterCache.CachedParquetFile;
+import io.questdb.griffin.engine.table.ParquetFilterState;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
@@ -57,6 +59,7 @@ import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -114,6 +117,11 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private int reenterRowGroupSize;
     private long rowCount;
     private int rowGroupCount;
+    private @Nullable DirectLongList rfPageFilters;
+    private int rfPageInputCount;
+    private @Nullable IntList rfPageSourceIndexes;
+    private @Nullable DirectLongList rfPageStatsBuf;
+    private @Nullable TablePageFrameCursor.DynamicPageStatsListener rfPageStatsListener;
     private long skippedRowGroups;
     private @Nullable CachedParquetFile unreleasedPages;
 
@@ -173,6 +181,13 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
         dynamicFilterBufEnd = 0;
         isDynamicFilterListPrepared = false;
         dynamicRowGroupListener = null;
+        rfPageFilters = Misc.free(rfPageFilters);
+        rfPageStatsBuf = Misc.free(rfPageStatsBuf);
+        if (rfPageSourceIndexes != null) {
+            rfPageSourceIndexes.clear();
+        }
+        rfPageStatsListener = null;
+        rfPageInputCount = 0;
         Misc.free(pendingSlices);
         Misc.free(projectedParquetCols);
         Misc.free(tmpPruneRanges);
@@ -232,7 +247,72 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
 
     @Override
     public boolean hasActivePushdownFilter() {
-        return (pushdownFilterConditions != null && pushdownFilterConditions.size() > 0) || isDynamicFilterListPrepared;
+        return (pushdownFilterConditions != null && pushdownFilterConditions.size() > 0)
+                || isDynamicFilterListPrepared
+                || hasRfPageFilters();
+    }
+
+    private boolean hasRfPageFilters() {
+        return rfPageFilters != null && rfPageFilters.size() > 0;
+    }
+
+    public void setDynamicPageFilters(
+            @Nullable IntList scanCols,
+            @Nullable IntList columnTypes,
+            @Nullable LongList rfHandles,
+            @Nullable TablePageFrameCursor.DynamicPageStatsListener listener
+    ) {
+        if (scanCols == null || scanCols.size() == 0 || columnTypes == null || rfHandles == null) {
+            if (rfPageFilters != null) {
+                rfPageFilters.clear();
+            }
+            if (rfPageSourceIndexes != null) {
+                rfPageSourceIndexes.clear();
+            }
+            rfPageStatsListener = null;
+            rfPageInputCount = 0;
+            return;
+        }
+        final int n = scanCols.size();
+        if (rfPageFilters == null) {
+            rfPageFilters = new DirectLongList(2L * n, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        rfPageFilters.reopen();
+        rfPageFilters.clear();
+        if (rfPageStatsBuf == null) {
+            rfPageStatsBuf = new DirectLongList(2L * n, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        rfPageStatsBuf.reopen();
+        rfPageStatsBuf.clear();
+        rfPageStatsBuf.ensureCapacity(2L * n);
+        if (rfPageSourceIndexes == null) {
+            rfPageSourceIndexes = new IntList(n);
+        } else {
+            rfPageSourceIndexes.clear();
+        }
+        rfPageStatsListener = listener;
+        rfPageInputCount = n;
+        final int parquetColCount = decoder.getColumnCount();
+        for (int i = 0; i < n; i++) {
+            final int scanCol = scanCols.getQuick(i);
+            final int pqCol = scanCol >= 0 && scanCol < columnMapping.getColumnCount()
+                    ? columnMapping.getColumnIndex(scanCol)
+                    : -1;
+            if (pqCol < 0 || pqCol >= parquetColCount) {
+                continue;
+            }
+            final int scanType = ColumnType.setDesignatedTimestampBit(columnTypes.getQuick(i), false);
+            final int pqType = ColumnType.setDesignatedTimestampBit(decoder.getColumnType(pqCol), false);
+            final int effectiveType = isBinaryAsString && pqType == ColumnType.BINARY && scanType == ColumnType.VARCHAR
+                    ? ColumnType.VARCHAR
+                    : pqType;
+            if (!ParquetFilterState.isRfStatsTypeCompatible(effectiveType, scanType)) {
+                continue;
+            }
+            rfPageFilters.add((pqCol & 0xFFFF_FFFFL) | ((long) effectiveType << 32));
+            rfPageFilters.add(rfHandles.getQuick(i));
+            rfPageSourceIndexes.add(i);
+        }
     }
 
     public void setDynamicPushdownConditions(
@@ -350,7 +430,45 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             final long rgStart = currentRgStartRow;
             currentRgStartRow += rgSize;
 
-            if (isDynamicFilterListPrepared) {
+            if (hasRfPageFilters()) {
+                final DirectLongList staticList = isFilterListPrepared ? filterList : null;
+                final long staticEnd = isFilterListPrepared ? filterBufEnd : 0;
+                final int code = decoder.canSkipRowGroupWithRf(rowGroupIndex, null, 0, staticList, staticEnd, rfPageFilters);
+                if (code == -1) {
+                    skippedRowGroups++;
+                    frame.partitionHi = currentRgStartRow;
+                    continue;
+                }
+                if (code >= 0) {
+                    if (rfPageStatsListener != null && rfPageSourceIndexes != null && code < rfPageSourceIndexes.size()) {
+                        rfPageStatsListener.onDynamicRowGroupByRfIndex(rfPageSourceIndexes.getQuick(code));
+                    }
+                    skippedRowGroups++;
+                    frame.partitionHi = currentRgStartRow;
+                    continue;
+                }
+                final boolean hasUnmatchedDynamic = isDynamicFilterListPrepared
+                        && (rfPageSourceIndexes == null || rfPageSourceIndexes.size() < rfPageInputCount);
+                if (hasUnmatchedDynamic) {
+                    if (ParquetRowGroupFilter.canSkipRowGroupWithDynamic(
+                            rowGroupIndex,
+                            decoder,
+                            combinedFilterList,
+                            dynamicFilterBufEnd,
+                            dynamicStaticEntryCount,
+                            dynamicConditionIndexes,
+                            dynamicStaticConditionCount,
+                            dynamicSingleFilterScratch,
+                            dynamicRowGroupListener
+                    )) {
+                        skippedRowGroups++;
+                        frame.partitionHi = currentRgStartRow;
+                        continue;
+                    }
+                } else if (rfPageStatsListener != null) {
+                    rfPageStatsListener.onDynamicRowGroupByRfIndex(-1);
+                }
+            } else if (isDynamicFilterListPrepared) {
                 if (ParquetRowGroupFilter.canSkipRowGroupWithDynamic(
                         rowGroupIndex,
                         decoder,
@@ -440,14 +558,31 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             return false;
         }
         int pruneCount = -1;
-        final DirectLongList activeFilters = isDynamicFilterListPrepared
-                ? combinedFilterList
-                : (isFilterListPrepared ? filterList : null);
-        final long activeBufEnd = isDynamicFilterListPrepared ? dynamicFilterBufEnd : filterBufEnd;
-        if (activeFilters != null) {
-            pruneCount = decoder.pruneRowGroupPages(rowGroupIndex, activeFilters, activeBufEnd, tmpPruneRanges);
+        if (hasRfPageFilters()) {
+            final DirectLongList staticList = isFilterListPrepared ? filterList : null;
+            final long staticEnd = isFilterListPrepared ? filterBufEnd : 0;
+            pruneCount = decoder.pruneRowGroupPagesWithRf(
+                    rowGroupIndex,
+                    staticList,
+                    staticEnd,
+                    rfPageFilters,
+                    rfPageStatsBuf,
+                    tmpPruneRanges
+            );
+            reportDynamicPageStats();
             if (pruneCount == 0) {
                 return false;
+            }
+        } else {
+            final DirectLongList activeFilters = isDynamicFilterListPrepared
+                    ? combinedFilterList
+                    : (isFilterListPrepared ? filterList : null);
+            final long activeBufEnd = isDynamicFilterListPrepared ? dynamicFilterBufEnd : filterBufEnd;
+            if (activeFilters != null) {
+                pruneCount = decoder.pruneRowGroupPages(rowGroupIndex, activeFilters, activeBufEnd, tmpPruneRanges);
+                if (pruneCount == 0) {
+                    return false;
+                }
             }
         }
         final int minSlice = parquetPageIndexMinSliceRows;
@@ -464,6 +599,21 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             }
         }
         return pendingSlices.size() > 0;
+    }
+
+    private void reportDynamicPageStats() {
+        if (rfPageStatsListener != null && rfPageSourceIndexes != null && rfPageStatsBuf != null) {
+            final int m = rfPageSourceIndexes.size();
+            if (rfPageStatsBuf.size() >= 2L * m) {
+                for (int k = 0; k < m; k++) {
+                    final long pruned = rfPageStatsBuf.get(2L * k);
+                    final long total = rfPageStatsBuf.get(2L * k + 1);
+                    if (total > 0) {
+                        rfPageStatsListener.onDynamicPageStats(rfPageSourceIndexes.getQuick(k), pruned, total);
+                    }
+                }
+            }
+        }
     }
 
     private void appendBatchInterval(int rowGroupIndex, long ivLo, long ivHi, boolean canSlice, int minSlice) {
@@ -590,6 +740,14 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
         isFilterListPrepared = false;
         isDynamicFilterListPrepared = false;
         dynamicRowGroupListener = null;
+        if (rfPageFilters != null) {
+            rfPageFilters.clear();
+        }
+        if (rfPageSourceIndexes != null) {
+            rfPageSourceIndexes.clear();
+        }
+        rfPageStatsListener = null;
+        rfPageInputCount = 0;
         this.rowGroupCount = decoder.metadata().getRowGroupCount();
         if (pushdownFilterConditions != null) {
             for (int i = 0, n = pushdownFilterConditions.size(); i < n; ++i) {

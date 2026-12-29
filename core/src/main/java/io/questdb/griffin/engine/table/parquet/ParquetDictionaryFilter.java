@@ -63,6 +63,7 @@ public final class ParquetDictionaryFilter implements QuietCloseable {
     private static final long KEPT_RUN_COUNT_OFFSET = KEPT_ROW_COUNT_OFFSET + Long.BYTES;
     private static final long PROVEN_OFFSET = KEPT_RUN_COUNT_OFFSET + Long.BYTES;
     private static final long IS_DECIDED_OFFSET = PROVEN_OFFSET + Long.BYTES;
+    private static final long DISCARDED_COLUMNS_OFFSET = IS_DECIDED_OFFSET + Long.BYTES;
     // [parquet_column_index, column_type] pairs of the columns of the scan
     private final DirectIntList columns;
     // one bit per scan column: set when a stage after the filter reads the column; empty means every column
@@ -188,6 +189,14 @@ public final class ParquetDictionaryFilter implements QuietCloseable {
     }
 
     /**
+     * Scan columns (bitmask over columns 0..63) whose decompressed pages were discarded by the last test because
+     * their conjuncts were proven, no unproven conjunct reads them, and no downstream stage consumes them.
+     */
+    public long getDiscardedColumns() {
+        return Unsafe.getLong(ptr + DISCARDED_COLUMNS_OFFSET);
+    }
+
+    /**
      * Whether every conjunct of the filter holds for every row the last test left.
      */
     public boolean isDecided() {
@@ -211,9 +220,15 @@ public final class ParquetDictionaryFilter implements QuietCloseable {
      * Tests the rows of a row group of the file of {@code decoderPtr}, see {@link ParquetDecoder#filterByDictionaries}.
      */
     void applyFile(long decoderPtr, long decodeContextPtr, long state, long share, int rowGroup, int rowLo, int rowHi) {
+        applyFile(decoderPtr, decodeContextPtr, state, share, rowGroup, rowLo, rowHi, 0, -1);
+    }
+
+    void applyFile(long decoderPtr, long decodeContextPtr, long state, long share, int rowGroup, int rowLo, int rowHi,
+                   long initialKeptPtr, int initialKeptCount) {
         final int consumedLen = (int) consumedBits.size();
         applyFile(ptr, state, decoderPtr, decodeContextPtr, columns.getAddress(), (int) (columns.size() >>> 1),
-                consumedLen > 0 ? consumedBits.getAddress() : 0, consumedLen, rowGroup, rowLo, rowHi, share);
+                consumedLen > 0 ? consumedBits.getAddress() : 0, consumedLen, rowGroup, rowLo, rowHi, share,
+                initialKeptPtr, initialKeptCount);
     }
 
     /**
@@ -243,9 +258,15 @@ public final class ParquetDictionaryFilter implements QuietCloseable {
      */
     void applyPartition(long decodeContextPtr, long parquetAddr, long parquetSize, long parquetMetaPtr, long state, long share,
                         int rowGroup, int rowLo, int rowHi) {
+        applyPartition(decodeContextPtr, parquetAddr, parquetSize, parquetMetaPtr, state, share, rowGroup, rowLo, rowHi, 0, -1);
+    }
+
+    void applyPartition(long decodeContextPtr, long parquetAddr, long parquetSize, long parquetMetaPtr, long state, long share,
+                        int rowGroup, int rowLo, int rowHi, long initialKeptPtr, int initialKeptCount) {
         final int consumedLen = (int) consumedBits.size();
         applyPartition(ptr, state, decodeContextPtr, parquetAddr, parquetSize, parquetMetaPtr, columns.getAddress(), (int) (columns.size() >>> 1),
-                consumedLen > 0 ? consumedBits.getAddress() : 0, consumedLen, rowGroup, rowLo, rowHi, share);
+                consumedLen > 0 ? consumedBits.getAddress() : 0, consumedLen, rowGroup, rowLo, rowHi, share,
+                initialKeptPtr, initialKeptCount);
     }
 
     /**
@@ -285,7 +306,9 @@ public final class ParquetDictionaryFilter implements QuietCloseable {
             int rowGroup,
             int rowLo,
             int rowHi,
-            long share
+            long share,
+            long initialKeptPtr,
+            int initialKeptCount
     );
 
     private static native void applyFileRf(
@@ -317,7 +340,9 @@ public final class ParquetDictionaryFilter implements QuietCloseable {
             int rowGroup,
             int rowLo,
             int rowHi,
-            long share
+            long share,
+            long initialKeptPtr,
+            int initialKeptCount
     );
 
     private static native void applyPartitionRf(

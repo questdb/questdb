@@ -312,6 +312,11 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
      */
     default boolean filterByDictionaries(ParquetDictionaryFilter filter, long state, long share, int rowGroup, int rowLo, int rowHi,
                                          ParquetDecodeProgress progress) {
+        return filterByDictionaries(filter, state, share, rowGroup, rowLo, rowHi, progress, 0, -1);
+    }
+
+    default boolean filterByDictionaries(ParquetDictionaryFilter filter, long state, long share, int rowGroup, int rowLo, int rowHi,
+                                         ParquetDecodeProgress progress, long initialKeptAddr, int initialKeptCount) {
         return false;
     }
 

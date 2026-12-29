@@ -95,6 +95,8 @@ public final class MorselSource extends MorselReaderBase {
     int claimedSerial;
     // the conjuncts of the filter that the dictionaries of a decoded frame decide, or null
     @Nullable DictionaryConjuncts dictionaries;
+    // the conjuncts of a Stage-1 filter chained after Stage 0 on the same Parquet morsel, or null
+    @Nullable DictionaryConjuncts secondaryDictionaries;
     // the decoded window or frame of the morsel, or the mapped pages of a native frame, whose columns batches publish
     PageFrameMemory frameMemory;
     // see serveLongBatches
@@ -430,6 +432,11 @@ public final class MorselSource extends MorselReaderBase {
     }
 
     @Override
+    public void openSecondaryDictionaries(@Nullable DictionaryConjuncts conjuncts) {
+        secondaryDictionaries = conjuncts;
+    }
+
+    @Override
     public void openLateFilter(LateFilterRows filter, @Nullable MemoryTracker memoryTracker) {
         lateFilter = filter;
         filter.open(this, memoryTracker);
@@ -500,6 +507,7 @@ public final class MorselSource extends MorselReaderBase {
             isSingleFrame = false;
             isSingleFrameRead = false;
             dictionaries = null;
+            secondaryDictionaries = null;
             // tryBindSingleFrame() borrows cursor-owned symbol tables without cloning; clear without closing.
             symbolTables.clear();
             tracker = null;
@@ -511,6 +519,7 @@ public final class MorselSource extends MorselReaderBase {
         frameMemory = null;
         failure = range.release(failure);
         dictionaries = null;
+        secondaryDictionaries = null;
         selection = range;
         // the measures and the view pool let go of the decoders of the frames of the execution
         failure = windows.release(failure);

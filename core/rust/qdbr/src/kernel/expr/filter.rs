@@ -129,6 +129,12 @@ pub struct Conjunct {
     pub is_volatile: bool,
     /// The column that alone decides what the conjunct is for a row, and its type.
     pub column: Option<(u32, SqlType)>,
+    /// The highest column index read by this conjunct, if it reads any column.
+    pub max_column: Option<u32>,
+    /// Bitmask of columns with index `< 64` read by this conjunct.
+    pub columns_mask: u64,
+    /// Whether this conjunct reads any column with index `>= 64`.
+    pub reads_high_column: bool,
     bound: Option<RangeBound>,
     direct: Option<DirectPred>,
 }
@@ -139,6 +145,19 @@ impl Conjunct {
     /// The bit of the conjunct in a set of them, if it has one.
     pub fn bit(&self) -> Option<u64> {
         (self.index < MAX_NAMED).then(|| 1 << self.index)
+    }
+
+    /// Returns whether this conjunct may read `column`. Exact for all columns `< 64` and for
+    /// single-column conjuncts; conservatively `true` for multi-column conjuncts touching `>= 64`.
+    #[inline]
+    pub fn may_read_column(&self, column: u32) -> bool {
+        if column < 64 {
+            (self.columns_mask & (1u64 << column)) != 0
+        } else if let Some((c, _)) = self.column {
+            c == column
+        } else {
+            self.reads_high_column
+        }
     }
 }
 
@@ -385,7 +404,10 @@ pub fn testable<'a>(
         .iter()
         .enumerate()
         .take_while(move |&(at, conjunct)| {
-            let is_safe = !conjunct.can_fail && conjunct.column.is_none();
+            // Infallible conjuncts that are either multi-column or read only scan columns
+            // (`< columns`, e.g. SYMBOL nullability checks or conjunct index >= 64) cannot
+            // surface single-column batch-computed errors, so a later dictionary test may proceed.
+            let is_safe = !conjunct.can_fail && conjunct.column.is_none_or(|(c, _)| c < columns);
             !is_ordered && !conjunct.is_volatile && (is_safe || find((at, conjunct)).is_some())
         })
         .filter_map(find)
@@ -410,12 +432,21 @@ struct Reads {
     is_volatile: bool,
     /// See [`Conjunct::column`].
     column: Option<(u32, SqlType)>,
+    /// Highest column index read by this conjunct, if any.
+    max_column: Option<u32>,
+    /// Bitmask of columns `< 64` read by this conjunct.
+    columns_mask: u64,
+    /// Whether this conjunct reads any column `>= 64`.
+    reads_high_column: bool,
 }
 
 impl Reads {
     fn of(program: &Program, instr: u16, allocator: &QdbAllocator) -> KernelResult<Self> {
         let mut is_volatile = false;
         let mut column = None;
+        let mut max_column: Option<u32> = None;
+        let mut columns_mask = 0u64;
+        let mut reads_high_column = false;
         // a value of a table by symbol key is not that of a column
         let mut is_single = true;
         let mut open = AcVec::new_in(allocator.clone());
@@ -429,6 +460,12 @@ impl Reads {
             if let Op::Column { index } = instr.op {
                 is_single &= column.is_none_or(|(other, _)| other == index);
                 column = Some((index, instr.ty));
+                max_column = Some(max_column.map_or(index, |m| m.max(index)));
+                if index < 64 {
+                    columns_mask |= 1u64 << index;
+                } else {
+                    reads_high_column = true;
+                }
             }
             // the LET of a REF leads to the value it names
             if !matches!(instr.op, Op::Ref) {
@@ -436,7 +473,13 @@ impl Reads {
             }
         }
         let column = column.filter(|_| is_single && !is_volatile);
-        Ok(Self { is_volatile, column })
+        Ok(Self {
+            is_volatile,
+            column,
+            max_column,
+            columns_mask,
+            reads_high_column,
+        })
     }
 }
 
@@ -470,7 +513,13 @@ pub fn conjuncts(program: &Program, allocator: &QdbAllocator) -> KernelResult<Ac
         |at| is_drawing || is_site(at),
         |at| {
             let instr = program.instr(at as usize)?;
-            let Reads { is_volatile, column } = Reads::of(program, at, allocator)?;
+            let Reads {
+                is_volatile,
+                column,
+                max_column,
+                columns_mask,
+                reads_high_column,
+            } = Reads::of(program, at, allocator)?;
             let width = column
                 .map(|(_, ty)| {
                     if ty.is_variable() {
@@ -498,6 +547,9 @@ pub fn conjuncts(program: &Program, allocator: &QdbAllocator) -> KernelResult<Ac
                 can_fail: instr.can_fail,
                 is_volatile,
                 column,
+                max_column,
+                columns_mask,
+                reads_high_column,
                 bound,
                 direct,
             })?;

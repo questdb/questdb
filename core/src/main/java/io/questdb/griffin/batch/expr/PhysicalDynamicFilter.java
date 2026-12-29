@@ -150,6 +150,17 @@ public final class PhysicalDynamicFilter extends PhysicalOperator<BatchOperator>
         return lateColumns;
     }
 
+    public IntHashSet collectKeyColumns() {
+        final IntHashSet cols = new IntHashSet(bindings.size());
+        for (int i = 0, n = bindings.size(); i < n; i++) {
+            final IntList keyCols = bindings.getQuick(i).keyColumns;
+            for (int j = 0, m = keyCols.size(); j < m; j++) {
+                cols.add(keyCols.getQuick(j));
+            }
+        }
+        return cols;
+    }
+
     /**
      * Immutable binding of one {@link RuntimeFilterSpec} to the probe-side column index(es) and type(s) of this
      * operator's input batch.

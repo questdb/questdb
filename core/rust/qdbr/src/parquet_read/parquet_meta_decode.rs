@@ -870,13 +870,14 @@ pub fn filter_chunk<'a>(
         return Ok(FilterChunk::Null);
     }
     let physical_type = &prepared.descriptor.primitive_type.physical_type;
+    let chunk_meta = rg_block.column_chunk(column_idx as usize)?;
+    let has_dictionary = chunk_meta.encodings == 0 || chunk_meta.encodings().has_rle_dictionary();
     let has_no_nulls = if prepared.col_top == 0
         && crate::parquet_read::ParquetDecoder::is_null_preserving_decode(
             prepared.original_column_type,
             to_column_type,
             physical_type,
         ) {
-        let chunk_meta = rg_block.column_chunk(column_idx as usize)?;
         let stat_flags = StatFlags(chunk_meta.stat_flags);
         let null_count = if prepared.descriptor.max_def_level == 0 {
             Some(0)
@@ -885,13 +886,22 @@ pub fn filter_chunk<'a>(
         } else {
             None
         };
+        let (min_bytes, max_bytes) = crate::parquet_metadata::skip::decode_pm_chunk_min_max(
+            rg_block.out_of_line_region(),
+            chunk_meta,
+            physical_type,
+        );
+        let written_by_qdb = parquet_meta_reader
+            .footer()
+            .feature_flags()
+            .is_written_by_questdb();
         crate::parquet_read::ParquetDecoder::has_no_sql_nulls(
             to_column_type.code(),
             physical_type,
             null_count,
-            None,
-            None,
-            false,
+            min_bytes,
+            max_bytes,
+            written_by_qdb,
         )
     } else {
         false
@@ -904,7 +914,8 @@ pub fn filter_chunk<'a>(
         to_column_type,
         prepared.col_top > 0,
     )
-    .with_no_nulls(has_no_nulls))
+    .with_no_nulls(has_no_nulls)
+    .with_has_dictionary(has_dictionary))
 }
 
 /// Like [`filter_chunk`], but enables UTF-8 `SYMBOL` dictionary filtering for single-key dynamic
@@ -916,9 +927,10 @@ pub fn filter_chunk_for_rf<'a>(
     to_column_type: ColumnType,
     row_group_index: usize,
 ) -> ParquetResult<FilterChunk<'a>> {
+    let rg_block = row_group_block(parquet_meta_reader, row_group_index)?;
     let prepared = prepare_column(
         parquet_meta_reader,
-        &row_group_block(parquet_meta_reader, row_group_index)?,
+        &rg_block,
         column_idx as usize,
         to_column_type,
         parquet_meta_reader.column_count(),
@@ -926,6 +938,43 @@ pub fn filter_chunk_for_rf<'a>(
     if prepared.is_all_null {
         return Ok(FilterChunk::Null);
     }
+    let physical_type = &prepared.descriptor.primitive_type.physical_type;
+    let chunk_meta = rg_block.column_chunk(column_idx as usize)?;
+    let has_dictionary = chunk_meta.encodings == 0 || chunk_meta.encodings().has_rle_dictionary();
+    let has_no_nulls = if prepared.col_top == 0
+        && crate::parquet_read::ParquetDecoder::is_null_preserving_decode(
+            prepared.original_column_type,
+            to_column_type,
+            physical_type,
+        ) {
+        let stat_flags = StatFlags(chunk_meta.stat_flags);
+        let null_count = if prepared.descriptor.max_def_level == 0 {
+            Some(0)
+        } else if stat_flags.has_null_count() {
+            i64::try_from(chunk_meta.null_count).ok()
+        } else {
+            None
+        };
+        let (min_bytes, max_bytes) = crate::parquet_metadata::skip::decode_pm_chunk_min_max(
+            rg_block.out_of_line_region(),
+            chunk_meta,
+            physical_type,
+        );
+        let written_by_qdb = parquet_meta_reader
+            .footer()
+            .feature_flags()
+            .is_written_by_questdb();
+        crate::parquet_read::ParquetDecoder::has_no_sql_nulls(
+            to_column_type.code(),
+            physical_type,
+            null_count,
+            min_bytes,
+            max_bytes,
+            written_by_qdb,
+        )
+    } else {
+        false
+    };
     Ok(FilterChunk::new_for_rf(
         source.column_chunk(0, column_idx as usize, &prepared)?,
         column_idx,
@@ -933,7 +982,9 @@ pub fn filter_chunk_for_rf<'a>(
         prepared.original_column_type,
         to_column_type,
         prepared.col_top > 0,
-    ))
+    )
+    .with_no_nulls(has_no_nulls)
+    .with_has_dictionary(has_dictionary))
 }
 
 /// Decode a contiguous run of whole row groups [row_group_lo_idx, row_group_hi_idx]

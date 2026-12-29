@@ -63,6 +63,7 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
     private SqlExecutionContext context;
     private @Nullable IoDeltaMorselSource deltaSource;
     private @Nullable DictionaryConjuncts dictionaries;
+    private @Nullable DictionaryConjuncts secondaryDictionaries;
     private long enoughRows = Long.MAX_VALUE;
     // whether the table of the execution has Delta partitions
     private boolean isDeltaRead;
@@ -248,6 +249,12 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
         }
     }
 
+    @Override
+    public void openSecondaryDictionaries(@Nullable DictionaryConjuncts conjuncts) {
+        secondaryDictionaries = conjuncts;
+        rowGroupSource.openSecondaryDictionaries(conjuncts);
+    }
+
     /**
      * Binds the filter, whose windows the sources read in two phases when the scan is planned to read late; the filter
      * collects no rows of a window a source reads at once.
@@ -321,6 +328,7 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
         }
         context = null;
         dictionaries = null;
+        secondaryDictionaries = null;
         enoughRows = Long.MAX_VALUE;
         return failure;
     }
@@ -438,6 +446,9 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
         if (dictionaries != null) {
             dictionaries.forget();
         }
+        if (secondaryDictionaries != null) {
+            secondaryDictionaries.forget();
+        }
         deltaSource.claim(partition, state, windowIndex, baseRowOffset, intervalLo, intervalHi);
     }
 
@@ -466,6 +477,9 @@ final class IoMorselReader implements MorselReader, LateFilterSource {
         }
         if (dictionaries != null) {
             dictionaries.forget();
+        }
+        if (secondaryDictionaries != null) {
+            secondaryDictionaries.forget();
         }
         columnSource.claim(partition, lo, hi);
     }

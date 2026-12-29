@@ -385,9 +385,9 @@ public final class IoParquetFile implements ChunkSource {
                         fileSize,
                         MemoryTag.NATIVE_PARQUET_PARTITION_DECODER
                 );
-                // Retain the already-read aligned tail buffer when the file carries a Page Index
-                // and bytes preceding the footer are already present, avoiding extra index preads.
-                if (cacheHost != null && alignedLo < footerOffset && target.hasPageIndex()) {
+                // Retain the already-read aligned tail buffer when the file carries a Page Index or
+                // Bloom Filters and bytes preceding the footer are already present, avoiding extra preads.
+                if (cacheHost != null && alignedLo < footerOffset && (target.hasPageIndex() || target.hasBloomFilters())) {
                     cacheHost.freeCachedTail();
                     cacheHost.cachedTailRaw = raw;
                     cacheHost.cachedTailRawSize = rawSize;
@@ -471,6 +471,153 @@ public final class IoParquetFile implements ChunkSource {
             cachedTailAddr = 0;
             cachedTailOffset = 0;
             cachedTailLen = 0;
+        }
+    }
+
+    public boolean tryCachedTailCoverage(DirectLongList ranges, int rangeCount, DirectLongList outBufMeta) {
+        final long tailAddr = cachedTailAddr;
+        final long tailOff = cachedTailOffset;
+        final long tailLen = cachedTailLen;
+        if (tailAddr == 0 || tailLen <= 0 || rangeCount <= 0) {
+            return false;
+        }
+        final long tailHi = tailOff + tailLen;
+        for (int i = 0; i < rangeCount; i++) {
+            final long lo = ranges.get(2L * i);
+            final long hi = ranges.get(2L * i + 1);
+            if (lo < tailOff || hi > tailHi) {
+                return false;
+            }
+        }
+        outBufMeta.clear();
+        outBufMeta.add(tailOff);
+        outBufMeta.add(tailAddr);
+        outBufMeta.add(tailLen);
+        return true;
+    }
+
+    int loadRgBloomBuffers(
+            int rowGroup,
+            DirectIntList bloomCols,
+            long gapBytes,
+            DirectLongList tmpPlannedRanges,
+            PlannedRanges tmpPlannedRangesView,
+            ExtentPlan tmpPlan,
+            ReadMemory readMemory,
+            DirectLongList outBufMeta,
+            long[] outReadBytes,
+            PageIndexTask task
+    ) {
+        synchronized (task.memLock) {
+            if (task.isUntracked) {
+                return 0;
+            }
+            outBufMeta.clear();
+        }
+        if (fd < 0 || !decoder.hasBloomFilters() || bloomCols.size() == 0) {
+            return 0;
+        }
+        final int plannedCount;
+        try {
+            synchronized (task.memLock) {
+                if (task.isUntracked) {
+                    return 0;
+                }
+                plannedCount = decoder.planRgBloomRanges(
+                        rowGroup,
+                        bloomCols,
+                        fileSize,
+                        gapBytes,
+                        tmpPlannedRanges
+                );
+            }
+        } catch (CairoException e) {
+            if (e.isOutOfMemory()) {
+                task.markOom();
+                return 0;
+            }
+            throw e;
+        }
+        if (plannedCount == 0) {
+            return 0;
+        }
+        synchronized (task.memLock) {
+            if (task.isUntracked) {
+                return 0;
+            }
+            if (tryCachedTailCoverage(tmpPlannedRanges, plannedCount, outBufMeta)) {
+                return 1;
+            }
+        }
+        final long alignment = getReadAlignment();
+        tmpPlannedRangesView.of(tmpPlannedRanges, plannedCount);
+        tmpPlan.of(tmpPlannedRangesView, alignment, gapBytes);
+        final int extentCount = tmpPlan.getExtentCount();
+        if (extentCount == 0) {
+            return 0;
+        }
+        boolean keepMemory = false;
+        try {
+            long dstAddr;
+            synchronized (task.memLock) {
+                if (task.isUntracked) {
+                    return 0;
+                }
+                readMemory.allocate(tmpPlan.getReadBytes(), alignment);
+                dstAddr = readMemory.getAddress();
+            }
+            int validBufs = 0;
+            for (int i = 0; i < extentCount; i++) {
+                final long alignedLo = tmpPlan.getAlignedLo(i);
+                final long alignedHi = tmpPlan.getAlignedHi(i);
+                final long readLen = alignedHi - alignedLo;
+                final long bytesRead = ff.read(fd, dstAddr, readLen, alignedLo);
+                final long neededHi = tmpPlan.getNeededHi(i);
+                final long expectedHi = Math.max(neededHi, Math.min(alignedHi, fileSize));
+                if (bytesRead < 0 || alignedLo + bytesRead < expectedHi) {
+                    throw CairoException.critical(bytesRead < 0 ? ff.errno() : 0)
+                            .put("could not read parquet bloom filter [path=").put(path)
+                            .put(", rowGroup=").put(rowGroup)
+                            .put(", offset=").put(alignedLo)
+                            .put(", size=").put(expectedHi - alignedLo)
+                            .put(", read=").put(bytesRead)
+                            .put(']');
+                }
+                if (outReadBytes != null) {
+                    outReadBytes[0] += bytesRead;
+                }
+                final long clampedLen = Math.min(bytesRead, fileSize - alignedLo);
+                synchronized (task.memLock) {
+                    if (task.isUntracked) {
+                        return 0;
+                    }
+                    outBufMeta.add(alignedLo);
+                    outBufMeta.add(dstAddr);
+                    outBufMeta.add(clampedLen);
+                }
+                validBufs++;
+                dstAddr += readLen;
+            }
+            if (validBufs > 0) {
+                keepMemory = true;
+                return validBufs;
+            }
+            return 0;
+        } catch (Throwable th) {
+            synchronized (task.memLock) {
+                outBufMeta.clear();
+            }
+            if (th instanceof CairoException e && e.isOutOfMemory()) {
+                task.markOom();
+                return 0;
+            }
+            throw th;
+        } finally {
+            if (!keepMemory) {
+                synchronized (task.memLock) {
+                    readMemory.free();
+                }
+            }
         }
     }
 
@@ -736,6 +883,7 @@ public final class IoParquetFile implements ChunkSource {
         private @Nullable IoParquetFile file;
         private long gapBytes;
         private boolean hasOom;
+        private boolean isBloomMode;
         private boolean isHandedOff;
         private boolean isKeepingBuffersForPrune;
         private boolean isUntracked;
@@ -879,7 +1027,68 @@ public final class IoParquetFile implements ChunkSource {
                 }
                 this.rowGroup = rowGroup;
                 this.gapBytes = gapBytes;
+                this.isBloomMode = false;
                 this.isKeepingBuffersForPrune = keepBuffersForPrune;
+                this.validBufs = 0;
+                this.readBytesBuf[0] = 0;
+                this.failure = null;
+                this.hasOom = false;
+                this.queue = queue;
+                file.acquireForReads();
+                this.file = file;
+            }
+            try {
+                queue.submit(this);
+            } catch (Throwable th) {
+                synchronized (this) {
+                    this.queue = null;
+                    finish();
+                }
+                throw th;
+            }
+        }
+
+        public void submitBloom(
+                FileReadQueue queue,
+                IoParquetFile file,
+                int rowGroup,
+                DirectIntList bloomCols,
+                long gapBytes,
+                @Nullable MemoryTracker tracker
+        ) {
+            synchronized (this) {
+                assert !isPending() && !isHandedOff && this.file == null && this.queue == null : "page index task already active";
+                synchronized (memLock) {
+                    isUntracked = false;
+                    if (this.tracker != tracker) {
+                        readMemory.free();
+                        Misc.free(bufMeta);
+                        Misc.free(filterStubs);
+                        Misc.free(offsetCols);
+                        Misc.free(plannedRanges);
+                        this.tracker = tracker;
+                        readMemory.setMemoryTracker(tracker);
+                        bufMeta.setMemoryTracker(tracker);
+                        filterStubs.setMemoryTracker(tracker);
+                        offsetCols.setMemoryTracker(tracker);
+                        plannedRanges.setMemoryTracker(tracker);
+                    }
+                    bufMeta.reopen();
+                    bufMeta.clear();
+                    plannedRanges.reopen();
+                    plannedRanges.clear();
+                    filterStubs.reopen();
+                    filterStubs.clear();
+                    offsetCols.reopen();
+                    offsetCols.clear();
+                    for (long i = 0, n = bloomCols.size(); i < n; i++) {
+                        offsetCols.add(bloomCols.get(i));
+                    }
+                }
+                this.rowGroup = rowGroup;
+                this.gapBytes = gapBytes;
+                this.isBloomMode = true;
+                this.isKeepingBuffersForPrune = true;
                 this.validBufs = 0;
                 this.readBytesBuf[0] = 0;
                 this.failure = null;
@@ -926,20 +1135,35 @@ public final class IoParquetFile implements ChunkSource {
                 if (target == null) {
                     return;
                 }
-                validBufs = target.loadRgIndexBuffers(
-                        rowGroup,
-                        filterStubs.size() > 0 ? filterStubs : null,
-                        offsetCols.size() > 0 ? offsetCols : null,
-                        gapBytes,
-                        isKeepingBuffersForPrune,
-                        plannedRanges,
-                        plannedRangesView,
-                        extentPlan,
-                        readMemory,
-                        bufMeta,
-                        readBytesBuf,
-                        this
-                );
+                if (isBloomMode) {
+                    validBufs = target.loadRgBloomBuffers(
+                            rowGroup,
+                            offsetCols,
+                            gapBytes,
+                            plannedRanges,
+                            plannedRangesView,
+                            extentPlan,
+                            readMemory,
+                            bufMeta,
+                            readBytesBuf,
+                            this
+                    );
+                } else {
+                    validBufs = target.loadRgIndexBuffers(
+                            rowGroup,
+                            filterStubs.size() > 0 ? filterStubs : null,
+                            offsetCols.size() > 0 ? offsetCols : null,
+                            gapBytes,
+                            isKeepingBuffersForPrune,
+                            plannedRanges,
+                            plannedRangesView,
+                            extentPlan,
+                            readMemory,
+                            bufMeta,
+                            readBytesBuf,
+                            this
+                    );
+                }
             } catch (Throwable th) {
                 validBufs = 0;
                 synchronized (memLock) {

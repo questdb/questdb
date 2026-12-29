@@ -39,6 +39,7 @@ import io.questdb.griffin.batch.PhysicalSeriesInput;
 import io.questdb.griffin.batch.agg.GroupSpec;
 import io.questdb.griffin.batch.expr.NativeExecutionLowering;
 import io.questdb.griffin.batch.expr.NativeExpressionLowering;
+import io.questdb.griffin.batch.expr.PhysicalDynamicFilter;
 import io.questdb.griffin.batch.expr.PhysicalFilter;
 import io.questdb.griffin.batch.join.FrameTable;
 import io.questdb.griffin.batch.join.JoinScan;
@@ -282,9 +283,6 @@ final class BatchSegmentPlanner {
         PhysicalSegment segment = null;
         boolean isTaken = false;
         try {
-            if (ownedScan.isParquetRead() && !isUpdate) {
-                ownedScan.setDictColumns(computeDictColumns(leaf, output, base));
-            }
             final boolean isDemanded = residual != null && isConsumerDemanded(residual, state.demandBase, state.chain.size());
             final boolean isConsumed = fetchIndexRows || isDemanded && SqlExecutionRequirements.requiresLiveWalProgress(residual)
                     || residual != null && drawsInTurns(scan) && isSerial(residual);
@@ -311,6 +309,9 @@ final class BatchSegmentPlanner {
                 }
             }
             consumerTop = top;
+            if (ownedScan.isParquetRead() && !isUpdate) {
+                ownedScan.setDictColumns(computeDictColumns(leaf, output, driverResidual, consumerTop, base));
+            }
             segmentOutput = consumerTop < state.chain.size() - 1 ? state.chain.getQuick(consumerTop + 1).getOutput() : output;
             final boolean countFromScan = preservesScanSize && consumerTop >= base
                     && state.chain.getQuick(consumerTop) instanceof AggregatePlan aggregate && LogicalPlans.isCount(aggregate);
@@ -479,7 +480,29 @@ final class BatchSegmentPlanner {
                 rows.getStages().add(lateRf);
             }
             rfLeaf = null;
-            final PhysicalFilter.DriverReads stageFilterReads = hasEarlyLateRf ? PhysicalFilter.DriverReads.NONE : filterReads;
+            final @Nullable IntHashSet downstreamConsumed = isParquetScan && isFilterRead
+                    ? (lateFilterSplit == null
+                            ? filterReads.consumedColumns()
+                            : consumedColumnsAfterFilter(scan, output, null, consumerResidual, base))
+                    : null;
+            final PhysicalFilter.DriverReads stageFilterReads;
+            final PhysicalFilter.DriverReads lateSplitFilterReads;
+            if (hasEarlyLateRf) {
+                if (isParquetScan && isFilterRead) {
+                    final @Nullable IntHashSet rfKeyCols = lateRf instanceof PhysicalDynamicFilter pdf ? pdf.collectKeyColumns() : null;
+                    stageFilterReads = PhysicalFilter.DriverReads.secondaryParquet(downstreamConsumed, rfKeyCols, described.isRowBackward());
+                } else {
+                    stageFilterReads = PhysicalFilter.DriverReads.NONE;
+                }
+                lateSplitFilterReads = PhysicalFilter.DriverReads.NONE;
+            } else {
+                stageFilterReads = filterReads;
+                if (lateFilterSplit != null && isParquetScan && isFilterRead && isPureAndInfallible(leaf, lateFilterSplit.parallel())) {
+                    lateSplitFilterReads = PhysicalFilter.DriverReads.secondaryParquet(downstreamConsumed, filterColumns, described.isRowBackward());
+                } else {
+                    lateSplitFilterReads = PhysicalFilter.DriverReads.NONE;
+                }
+            }
             metadata = addScanStages(
                     rows,
                     scan,
@@ -490,6 +513,7 @@ final class BatchSegmentPlanner {
                     hasEarlyLateRf ? null : lateChainPredicate,
                     consumerTop,
                     stageFilterReads,
+                    lateSplitFilterReads,
                     isNativeWhereBeforeRf ? lateRf : null
             );
             rows.setRows(metadata, segmentOutput);
@@ -858,13 +882,16 @@ final class BatchSegmentPlanner {
         return new PlanRules.SplitPredicate(earlyPredicate, combineConjuncts(late, rewriter));
     }
 
+    private static boolean isPureAndInfallible(LogicalPlan leaf, BoundExpression expr) {
+        return !expr.isVolatile()
+                && !SqlExecutionRequirements.isObserved(expr)
+                && !LogicalPlans.hasSubquery(expr)
+                && !BatchFallibility.canFail(leaf, expr);
+    }
+
     private static boolean isAllPureAndInfallible(LogicalPlan leaf, ObjList<BoundExpression> conjuncts) {
         for (int i = 0, n = conjuncts.size(); i < n; i++) {
-            final BoundExpression conjunct = conjuncts.getQuick(i);
-            if (conjunct.isVolatile()
-                    || SqlExecutionRequirements.isObserved(conjunct)
-                    || LogicalPlans.hasSubquery(conjunct)
-                    || BatchFallibility.canFail(leaf, conjunct)) {
+            if (!isPureAndInfallible(leaf, conjuncts.getQuick(i))) {
                 return false;
             }
         }
@@ -1459,10 +1486,16 @@ final class BatchSegmentPlanner {
 
     /**
      * Collects pass-through VARCHAR scan column indexes feeding a GROUP BY key, COUNT(DISTINCT col) argument,
-     * DISTINCT key, or single-key relational hash-join probe column so Parquet decoding can emit dictionary codes
-     * ({@link ColumnView#LAYOUT_DICT}) directly.
+     * DISTINCT key, single-key relational hash-join probe column, or native driver-level filter predicate so Parquet
+     * decoding can emit dictionary codes ({@link ColumnView#LAYOUT_DICT}) directly.
      */
-    private @Nullable IntHashSet computeDictColumns(LogicalPlan leaf, OutputSchema scanOutput, int base) {
+    private @Nullable IntHashSet computeDictColumns(
+            LogicalPlan leaf,
+            OutputSchema scanOutput,
+            @Nullable BoundExpression driverResidual,
+            int consumerTop,
+            int base
+    ) {
         IntIntHashMap columnIdToScanCol = null;
         for (int i = 0, n = scanOutput.getColumnCount(); i < n; i++) {
             if (ColumnType.tagOf(scanOutput.getColumnType(i)) == ColumnType.VARCHAR) {
@@ -1475,8 +1508,22 @@ final class BatchSegmentPlanner {
         if (columnIdToScanCol == null) {
             return null;
         }
+        IntHashSet filterDictCols = null;
+        if (driverResidual != null && !PhysicalFilter.isByRow(driverResidual)) {
+            filterDictCols = collectReferencedDictColumns(driverResidual, columnIdToScanCol, null);
+        }
+        for (int idx = state.chain.size() - 1; idx > consumerTop; idx--) {
+            final LogicalPlan stage = state.chain.getQuick(idx);
+            if (stage instanceof FilterPlan filter && !isGate(filter.getAlgorithm()) && !PhysicalFilter.isByRow(filter.getPredicate())) {
+                filterDictCols = collectReferencedDictColumns(filter.getPredicate(), columnIdToScanCol, filterDictCols);
+            } else if (stage instanceof ProjectPlan) {
+                // Stop scanning driver filters once a projection rewrites column ids.
+                break;
+            }
+        }
         IntIntHashMap nextMap = null;
         boolean reachedBase = true;
+        IntHashSet consumerResult = null;
         for (int idx = state.chain.size() - 1; idx >= base; idx--) {
             final LogicalPlan stage = state.chain.getQuick(idx);
             if (stage instanceof FilterPlan || (stage instanceof SortPlan sort && !sort.requiresSort())) {
@@ -1500,7 +1547,7 @@ final class BatchSegmentPlanner {
                     }
                 }
                 if (nextMap.size() == 0) {
-                    return null;
+                    return filterDictCols;
                 }
                 final IntIntHashMap tmp = columnIdToScanCol;
                 columnIdToScanCol = nextMap;
@@ -1508,53 +1555,85 @@ final class BatchSegmentPlanner {
                 continue;
             }
             if (stage instanceof AggregatePlan aggregate) {
-                return collectGroupingDictColumns(aggregate, columnIdToScanCol);
+                consumerResult = collectGroupingDictColumns(aggregate, columnIdToScanCol);
+                reachedBase = false;
+                break;
             }
             if (stage instanceof SampleByPlan sample && BatchAggregatePlanner.canSample(sample)) {
-                return collectGroupingDictColumns(sample, columnIdToScanCol);
+                consumerResult = collectGroupingDictColumns(sample, columnIdToScanCol);
+                reachedBase = false;
+                break;
             }
             if (stage instanceof DistinctPlan distinct) {
                 final OutputSchema distOut = distinct.getOutput();
-                IntHashSet result = null;
                 for (int j = 0, m = distOut.getColumnCount(); j < m; j++) {
                     final int scanCol = columnIdToScanCol.get(distOut.getColumnId(j));
                     if (scanCol >= 0) {
-                        if (result == null) {
-                            result = new IntHashSet();
+                        if (consumerResult == null) {
+                            consumerResult = new IntHashSet();
                         }
-                        result.add(scanCol);
+                        consumerResult.add(scanCol);
                     }
                 }
-                return result;
+                reachedBase = false;
+                break;
             }
             reachedBase = false;
             break;
         }
         if (reachedBase && joinProbePlans.size() > 0) {
             final LogicalPlan subplanRoot = state.chain.size() > base ? state.chain.getQuick(base) : leaf;
-            IntHashSet result = null;
             for (int k = joinProbePlans.size() - 1; k >= 0; k--) {
                 if (joinProbePlans.getQuick(k) == subplanRoot) {
                     final int scanCol = columnIdToScanCol.get(joinProbeColumnIds.getQuick(k));
                     if (scanCol >= 0) {
-                        if (result == null) {
-                            result = new IntHashSet();
+                        if (consumerResult == null) {
+                            consumerResult = new IntHashSet();
                         }
-                        result.add(scanCol);
+                        consumerResult.add(scanCol);
                     }
                 }
             }
-            return result;
         }
-        return null;
+        if (filterDictCols == null) {
+            return consumerResult;
+        }
+        if (consumerResult == null) {
+            return filterDictCols;
+        }
+        consumerResult.addAll(filterDictCols);
+        return consumerResult;
+    }
+
+    private static @Nullable IntHashSet collectReferencedDictColumns(
+            BoundExpression expr,
+            IntIntHashMap columnIdToScanCol,
+            @Nullable IntHashSet target
+    ) {
+        final IntHashSet[] box = {target};
+        expr.walk(node -> {
+            if (node instanceof ColumnExpression col) {
+                final int scanCol = columnIdToScanCol.get(col.getColumnId());
+                if (scanCol >= 0) {
+                    if (box[0] == null) {
+                        box[0] = new IntHashSet();
+                    }
+                    box[0].add(scanCol);
+                }
+            }
+            return TreeWalk.CONTINUE;
+        });
+        return box[0];
     }
 
     /**
-     * Shows at {@code scanNode} the conjuncts that the first of {@code stages}, those over the scan, can test on the
-     * dictionaries of Parquet files.
+     * Shows at {@code scanNode} the conjuncts that the scan's dictionary-filtered stage can test on Parquet
+     * dictionaries.
      */
     private void explainDictionaries(ExplainNode scanNode, ObjList<PhysicalOperator<?>> stages) {
         if (stages.size() > 0 && stages.getQuick(0) instanceof PhysicalFilter filter && filter.getDictionaryConjuncts().size() > 0) {
+            scanNode.predicate("dictionary filter", generator.printer.conjunctionText(filter.getDictionaryConjuncts()));
+        } else if (stages.size() > 1 && stages.getQuick(1) instanceof PhysicalFilter filter && filter.getDictionaryConjuncts().size() > 0) {
             scanNode.predicate("dictionary filter", generator.printer.conjunctionText(filter.getDictionaryConjuncts()));
         }
     }
@@ -1572,6 +1651,17 @@ final class BatchSegmentPlanner {
         if (!described.isParquetRead()) {
             return new PhysicalFilter.DriverReads(lateColumns, lateAuxOnlyColumns, false, null, described.isRowBackward());
         }
+        final @Nullable IntHashSet consumed = consumedColumnsAfterFilter(scan, output, lateSplitResidual, consumerResidual, base);
+        return new PhysicalFilter.DriverReads(lateColumns, true, consumed, described.isRowBackward());
+    }
+
+    private @Nullable IntHashSet consumedColumnsAfterFilter(
+            @Nullable ScanPlan scan,
+            OutputSchema output,
+            @Nullable BoundExpression lateSplitResidual,
+            @Nullable BoundExpression consumerResidual,
+            int base
+    ) {
         final IntHashSet consumed = new IntHashSet();
         final PlanExpressionVisitor reads = new PlanExpressionVisitor() {
             @Override
@@ -1610,10 +1700,10 @@ final class BatchSegmentPlanner {
         }
         // an aggregate and a projection compute their output from their expressions alone
         if (at < base || !(state.chain.getQuick(at) instanceof AggregatePlan || state.chain.getQuick(at) instanceof ProjectPlan)) {
-            return new PhysicalFilter.DriverReads(lateColumns, true, null, described.isRowBackward());
+            return null;
         }
         state.chain.getQuick(at).visitReads(reads);
-        return new PhysicalFilter.DriverReads(lateColumns, true, consumed.size() < output.getColumnCount() ? consumed : null, described.isRowBackward());
+        return consumed.size() < output.getColumnCount() ? consumed : null;
     }
 
     /**
@@ -1645,7 +1735,9 @@ final class BatchSegmentPlanner {
     private RecordMetadata addScanStages(DriverRows rows, @Nullable ScanPlan scan, OutputSchema output, @Nullable BoundExpression residual,
                                          @Nullable BoundExpression lateResidual, @Nullable BoundExpression earlyChainPredicate,
                                          @Nullable BoundExpression lateChainPredicate, int top,
-                                         PhysicalFilter.DriverReads filterReads, @Nullable PhysicalOperator<?> deferredLateRf) throws SqlException {
+                                         PhysicalFilter.DriverReads filterReads,
+                                         PhysicalFilter.DriverReads lateSplitFilterReads,
+                                         @Nullable PhysicalOperator<?> deferredLateRf) throws SqlException {
         final ObjList<PhysicalOperator<?>> stages = rows.getStages();
         RecordMetadata metadata = rows.metadata();
         boolean isDeferredRfPending = deferredLateRf != null;
@@ -1653,7 +1745,7 @@ final class BatchSegmentPlanner {
             if (residual != null) {
                 addFilter(residual, null, output, metadata, stages, filterReads);
                 if (lateResidual != null) {
-                    addFilter(lateResidual, null, output, metadata, stages, PhysicalFilter.DriverReads.NONE);
+                    addFilter(lateResidual, null, output, metadata, stages, lateSplitFilterReads);
                 }
             }
             final int firstChainIdx = state.chain.size() - 1;
@@ -1672,7 +1764,7 @@ final class BatchSegmentPlanner {
                             isDeferredRfPending = false;
                         }
                         addFilter(earlyChainPredicate, filter.getAlgorithm(), filter.getChild().getOutput(), metadata, stages, filterReads);
-                        addFilter(lateChainPredicate, null, filter.getChild().getOutput(), metadata, stages, PhysicalFilter.DriverReads.NONE);
+                        addFilter(lateChainPredicate, null, filter.getChild().getOutput(), metadata, stages, lateSplitFilterReads);
                         generator.lowering.explain(filter, null, stages.getLast());
                     } else {
                         if (isDeferredRfPending && !isCheapNativeFilter(filter.getPredicate())) {
@@ -2256,7 +2348,8 @@ final class BatchSegmentPlanner {
     private void addFilter(BoundExpression predicate, @Nullable FilterPlan.Algorithm algorithm, OutputSchema input, RecordMetadata metadata,
                            ObjList<PhysicalOperator<?>> operators, PhysicalFilter.DriverReads filterReads) throws SqlException {
         operators.add(generator.describeFilter(predicate, algorithm, input, metadata, metadata,
-                operators.size() == 0 ? filterReads : PhysicalFilter.DriverReads.NONE));
+                operators.size() == 0 || (operators.size() == 1 && filterReads.isSecondaryParquet())
+                        ? filterReads : PhysicalFilter.DriverReads.NONE));
     }
 
     /**

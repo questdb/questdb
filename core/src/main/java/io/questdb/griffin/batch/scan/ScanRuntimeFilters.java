@@ -147,33 +147,50 @@ final class ScanRuntimeFilters implements TablePageFrameCursor.DynamicRowGroupLi
             return false;
         }
         if (pageIndexMeta != null) {
-            if (rfPageWriterIndexes == null) {
-                rfPageWriterIndexes = new IntList(rfCount);
-                rfPageColumnTypes = new IntList(rfCount);
-                rfPageHandles = new LongList(rfCount);
-                rfPageStats = new ObjList<>(rfCount);
-            } else {
-                clearPageFilters();
-            }
-            for (int i = 0; i < rfCount; i++) {
-                final ScanRuntimeFilter.Binding binding = bindings.getQuick(i);
-                final ScanRuntimeFilter desc = binding.descriptor;
-                final RuntimeFilter rf = binding.filter;
-                if (!desc.canPruneRowGroups() || !rf.isActive() || rf.getNativeHandle() == 0 || desc.getSpec().isComposite()) {
-                    continue;
-                }
-                final int tableColIdx = desc.getTableColumnIndex();
-                if (tableColIdx < 0 || tableColIdx >= pageIndexMeta.getColumnCount()) {
-                    continue;
-                }
-                rfPageWriterIndexes.add(pageIndexMeta.getWriterIndex(tableColIdx));
-                rfPageColumnTypes.add(pageIndexMeta.getColumnType(tableColIdx));
-                rfPageHandles.add(rf.getNativeHandle());
-                rfPageStats.add(binding.stats);
-            }
+            populateRfPageFilters(pageIndexMeta, true);
         }
         hasRows = true;
         return true;
+    }
+
+    /**
+     * Builds Level 2A pushdown conditions and direct RF row-group/page-index descriptors for external
+     * {@code read_parquet()} files (storing scan column indexes instead of table writer indexes).
+     */
+    boolean buildLevel2ForFile(RecordMetadata fileMeta) {
+        if (!buildLevel2(fileMeta, null)) {
+            return false;
+        }
+        populateRfPageFilters(fileMeta, false);
+        return true;
+    }
+
+    private void populateRfPageFilters(RecordMetadata meta, boolean useWriterIndex) {
+        final int rfCount = bindings.size();
+        if (rfPageWriterIndexes == null) {
+            rfPageWriterIndexes = new IntList(rfCount);
+            rfPageColumnTypes = new IntList(rfCount);
+            rfPageHandles = new LongList(rfCount);
+            rfPageStats = new ObjList<>(rfCount);
+        } else {
+            clearPageFilters();
+        }
+        for (int i = 0; i < rfCount; i++) {
+            final ScanRuntimeFilter.Binding binding = bindings.getQuick(i);
+            final ScanRuntimeFilter desc = binding.descriptor;
+            final RuntimeFilter rf = binding.filter;
+            if (!desc.canPruneRowGroups() || !rf.isActive() || rf.getNativeHandle() == 0 || desc.getSpec().isComposite()) {
+                continue;
+            }
+            final int tableColIdx = desc.getTableColumnIndex();
+            if (tableColIdx < 0 || tableColIdx >= meta.getColumnCount()) {
+                continue;
+            }
+            rfPageWriterIndexes.add(useWriterIndex ? meta.getWriterIndex(tableColIdx) : tableColIdx);
+            rfPageColumnTypes.add(meta.getColumnType(tableColIdx));
+            rfPageHandles.add(rf.getNativeHandle());
+            rfPageStats.add(binding.stats);
+        }
     }
 
     void clearApplied() {
@@ -234,6 +251,13 @@ final class ScanRuntimeFilters implements TablePageFrameCursor.DynamicRowGroupLi
     public void onDynamicPageStats(int rfIndex, long prunedPages, long totalPages) {
         if (rfPageStats != null && rfIndex >= 0 && rfIndex < rfPageStats.size()) {
             rfPageStats.getQuick(rfIndex).addPageStats(prunedPages, totalPages);
+        }
+    }
+
+    @Override
+    public void onDynamicRowGroupByRfIndex(int prunedRfIndex) {
+        if (rfPageStats != null) {
+            RuntimeFilterPushdown.recordDynamicRowGroup(rfPageStats, prunedRfIndex);
         }
     }
 

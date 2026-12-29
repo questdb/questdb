@@ -253,9 +253,14 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
      */
     boolean filterByDictionaries(ParquetColumnResolver resolver, ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns, MorselFrame frame,
                                  int rowLo, int rowHi, ParquetDecodeProgress progress) {
+        return filterByDictionaries(resolver, filter, consumedColumns, frame, rowLo, rowHi, progress, 0, -1);
+    }
+
+    boolean filterByDictionaries(ParquetColumnResolver resolver, ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns, MorselFrame frame,
+                                 int rowLo, int rowHi, ParquetDecodeProgress progress, long initialKeptAddr, int initialKeptCount) {
         assert isStateOpen;
         return resolver.filterByDictionaries(frame.getParquetDecoder(), filter, consumedColumns, state, execution.scratchShare(), frame.getParquetRowGroup(),
-                frame.toRowGroupRow(rowLo), frame.toRowGroupRow(rowHi), progress);
+                frame.toRowGroupRow(rowLo), frame.toRowGroupRow(rowHi), progress, initialKeptAddr, initialKeptCount);
     }
 
     /**

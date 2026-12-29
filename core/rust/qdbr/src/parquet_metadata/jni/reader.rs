@@ -36,6 +36,7 @@
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_metadata::reader::ParquetMetaReader;
 use crate::parquet_metadata::types::{SeqTxn, DEDUP_SORT_VERSION_UNSET};
+use crate::parquet_read::page_index::RfPageFilterDesc;
 use crate::parquet_read::ColumnFilterPacked;
 use jni::objects::JClass;
 use jni::sys::jboolean;
@@ -279,6 +280,84 @@ pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_canSkipRowGro
         Ok(skip) => skip,
         Err(mut err) => {
             err.add_context("error in ParquetMetaFileReader.canSkipRowGroup");
+            err.into_cairo_exception().throw(env)
+        }
+    }
+}
+
+/// Evaluates static `filters` and dynamic single-key [`RfPageFilterDesc`] runtime filters against
+/// `_pm` row-group statistics and inline Bloom filters.
+///
+/// Returns `-2` to keep the row group, `-1` when skipped by static `filters`, or `rf_idx >= 0`
+/// when skipped by `rf_filters[rf_idx]`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_canSkipRowGroupInMetaWithRf0(
+    mut env: JNIEnv,
+    _class: JClass,
+    ptr: *const JniParquetMetaReader,
+    row_group_index: u32,
+    filters_ptr: *const ColumnFilterPacked,
+    filter_count: u32,
+    filter_buf_end: u64,
+    rf_filters_ptr: *const RfPageFilterDesc,
+    rf_filter_count: i32,
+) -> i32 {
+    let env = &mut env;
+    let res = (|| -> ParquetResult<i32> {
+        if ptr.is_null() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "JniParquetMetaReader pointer is null"
+            ));
+        }
+        if filters_ptr.is_null() && filter_count > 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "filters pointer is null with non-zero filter count"
+            ));
+        }
+        if rf_filter_count < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "negative runtime filter count {}",
+                rf_filter_count
+            ));
+        }
+        if rf_filter_count > 0 && (rf_filters_ptr.is_null() || !rf_filters_ptr.is_aligned()) {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "rf_filters pointer is null or misaligned"
+            ));
+        }
+        debug_assert!(
+            (filter_count as usize) <= 1 << 24,
+            "implausible filter_count: {}",
+            filter_count
+        );
+        let jni_reader = unsafe { &*ptr };
+        let filters: &[ColumnFilterPacked] = if filter_count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(filters_ptr, filter_count as usize) }
+        };
+        let rf_filters: &[RfPageFilterDesc] = if rf_filter_count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(rf_filters_ptr, rf_filter_count as usize) }
+        };
+        crate::parquet_metadata::skip::can_skip_row_group_with_rf(
+            jni_reader.reader(),
+            row_group_index as usize,
+            filters,
+            filter_buf_end,
+            rf_filters,
+        )
+    })();
+    match res {
+        Ok(code) => code,
+        Err(mut err) => {
+            err.add_context("error in ParquetMetaFileReader.canSkipRowGroupInMetaWithRf");
             err.into_cairo_exception().throw(env)
         }
     }

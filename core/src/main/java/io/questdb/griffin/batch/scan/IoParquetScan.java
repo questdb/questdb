@@ -49,6 +49,7 @@ import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
 import io.questdb.griffin.engine.functions.table.ReadParquetRecordCursor;
+import io.questdb.griffin.engine.table.ParquetFilterState;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
@@ -125,9 +126,11 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private int frameSplitDrivers;
     private @Nullable IoParquetFile.PageIndexTask indexTask;
     private @Nullable IoParquetFile ioFile;
+    private boolean isBloomCheckedForRg;
     private boolean isDynamicFilterListPrepared;
     private boolean isEmptyByRuntimeFilter;
     private boolean isFilterListPrepared;
+    private boolean isLoadingBloom;
     private boolean isLoadingPageIndex;
     private boolean isNonBlockingReadAllowed;
     private boolean isOpen;
@@ -144,11 +147,19 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private long pendingSliceRgStart;
     private @Nullable DirectIntList projectedParquetCols;
     private volatile @Nullable FileReadQueue queue;
+    private @Nullable DirectIntList rfBloomCols;
+    private @Nullable DirectLongList rfPageFilterStubs;
+    private @Nullable DirectLongList rfPageFilters;
+    private int rfPageInputCount;
+    private @Nullable IntList rfPageSourceIndexes;
+    private @Nullable DirectLongList rfPageStatsBuf;
     private long rowCount;
     private volatile long rowGroupBytes;
     private int rowGroupCount;
     private int rowGroupCursor;
     private long skippedRowGroups;
+    private @Nullable DirectLongList tmpBloomRanges;
+    private @Nullable DirectLongList tmpCachedBloomMeta;
     private @Nullable DirectLongList tmpPruneRanges;
     private @Nullable DirectLongList tmpSliceRanges;
     private @Nullable DirectLongList topKBoundScratch;
@@ -211,13 +222,25 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         if (l1 == ScanRuntimeFilters.LEVEL1_DONE) {
             return true;
         }
-        if (!runtimeFilters.buildLevel2(metadata, null)) {
+        if (!runtimeFilters.buildLevel2ForFile(metadata)) {
             markEmptyByRuntimeFilter();
             return false;
         }
+        boolean isRewindNeeded = false;
         final ObjList<PushdownFilterCondition> dynamicConditions = runtimeFilters.getDynamicConditions();
         if (dynamicConditions != null && dynamicConditions.size() > 0 && ioFile != null) {
             prepareDynamicConditions(dynamicConditions);
+            isRewindNeeded = true;
+        }
+        if (runtimeFilters.hasDynamicPageFilters() && ioFile != null) {
+            prepareDynamicPageFilters(
+                    runtimeFilters.getRfPageWriterIndexes(),
+                    runtimeFilters.getRfPageColumnTypes(),
+                    runtimeFilters.getRfPageHandles()
+            );
+            isRewindNeeded = true;
+        }
+        if (isRewindNeeded) {
             rewind();
         }
         return true;
@@ -257,6 +280,18 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         indexTask = null;
         failure = Misc.freeBestEffort(failure, projectedParquetCols);
         projectedParquetCols = null;
+        failure = Misc.freeBestEffort(failure, rfBloomCols);
+        rfBloomCols = null;
+        failure = Misc.freeBestEffort(failure, rfPageFilters);
+        rfPageFilters = null;
+        failure = Misc.freeBestEffort(failure, rfPageFilterStubs);
+        rfPageFilterStubs = null;
+        failure = Misc.freeBestEffort(failure, rfPageStatsBuf);
+        rfPageStatsBuf = null;
+        failure = Misc.freeBestEffort(failure, tmpBloomRanges);
+        tmpBloomRanges = null;
+        failure = Misc.freeBestEffort(failure, tmpCachedBloomMeta);
+        tmpCachedBloomMeta = null;
         failure = Misc.freeBestEffort(failure, tmpPruneRanges);
         tmpPruneRanges = null;
         failure = Misc.freeBestEffort(failure, tmpSliceRanges);
@@ -529,6 +564,8 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         if (indexTask != null && !indexTask.release(false)) {
             indexTask = null;
         }
+        isLoadingBloom = false;
+        isBloomCheckedForRg = false;
         isLoadingPageIndex = false;
         pendingSlices.clear();
         pendingSliceCursor = 0;
@@ -629,27 +666,55 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             }
             final int rg = rowGroupCursor;
             final int rgSize = decoder.metadata().getRowGroupSize(rg);
-            if (!isLoadingPageIndex) {
-                if (ahead != null && aheadRowGroup < rg) {
-                    releaseAhead(target);
-                }
-                if (rgSize <= 0) {
-                    rowGroupCursor++;
-                    continue;
-                }
-                if (canSkipRowGroup(rg, decoder, true)) {
+            if (isLoadingBloom) {
+                if (!completeBloomCheck(target, decoder, rg)) {
                     skippedRowGroups++;
                     rowGroupCursor++;
                     currentRgStartRow += rgSize;
+                    isBloomCheckedForRg = false;
                     if (ahead != null && aheadRowGroup == rg) {
                         releaseAhead(target);
                     }
                     continue;
                 }
+                isBloomCheckedForRg = true;
                 if (skipLeft >= rgSize) {
                     skipLeft -= rgSize;
                     rowGroupCursor++;
                     currentRgStartRow += rgSize;
+                    isBloomCheckedForRg = false;
+                    if (ahead != null && aheadRowGroup == rg) {
+                        releaseAhead(target);
+                    }
+                    continue;
+                }
+            } else if (!isLoadingPageIndex) {
+                if (ahead != null && aheadRowGroup < rg) {
+                    releaseAhead(target);
+                }
+                if (rgSize <= 0) {
+                    rowGroupCursor++;
+                    isBloomCheckedForRg = false;
+                    continue;
+                }
+                if (!isBloomCheckedForRg) {
+                    if (canSkipRowGroupOrStartBloom(target, decoder, rg)) {
+                        skippedRowGroups++;
+                        rowGroupCursor++;
+                        currentRgStartRow += rgSize;
+                        isBloomCheckedForRg = false;
+                        if (ahead != null && aheadRowGroup == rg) {
+                            releaseAhead(target);
+                        }
+                        continue;
+                    }
+                    isBloomCheckedForRg = true;
+                }
+                if (skipLeft >= rgSize) {
+                    skipLeft -= rgSize;
+                    rowGroupCursor++;
+                    currentRgStartRow += rgSize;
+                    isBloomCheckedForRg = false;
                     if (ahead != null && aheadRowGroup == rg) {
                         releaseAhead(target);
                     }
@@ -660,7 +725,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                     ? combinedFilterList
                     : (isFilterListPrepared ? filterList : null);
             final long activeBufEnd = isDynamicFilterListPrepared ? dynamicFilterBufEnd : filterBufEnd;
-            final boolean hasFilters = activeFilters != null && activeFilters.size() > 0;
+            final boolean hasFilters = (activeFilters != null && activeFilters.size() > 0) || hasRfPageFilters();
             final boolean needsSlice = isSlicingActive && rgSize >= 2L * parquetPageIndexMinSliceRows;
             final boolean wantsPageIndex = hasFilters || isLateRead || needsSlice
                     || scanPrefilter != null
@@ -673,12 +738,14 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                     skippedRowGroups++;
                     rowGroupCursor++;
                     currentRgStartRow += rgSize;
+                    isBloomCheckedForRg = false;
                     if (ahead != null && aheadRowGroup == rg) {
                         releaseAhead(target);
                     }
                     continue;
                 }
                 rowGroupCursor++;
+                isBloomCheckedForRg = false;
                 pendingSliceRg = rg;
                 pendingSliceRgStart = currentRgStartRow;
                 currentRgStartRow += rgSize;
@@ -690,6 +757,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                 cancelRowGroupMemoryWait(target);
             }
             rowGroupCursor++;
+            isBloomCheckedForRg = false;
             final long rgStart = currentRgStartRow;
             currentRgStartRow += rgSize;
 
@@ -785,7 +853,9 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             @Nullable DirectLongList activeFilters,
             long activeBufEnd
     ) {
-        final boolean hasFilters = activeFilters != null && activeFilters.size() > 0;
+        final boolean hasRf = hasRfPageFilters();
+        final boolean hasFilters = (activeFilters != null && activeFilters.size() > 0) || hasRf;
+        final DirectLongList submitStubs = hasRf ? rfPageFilterStubs : (hasFilters ? activeFilters : null);
         if (!isLoadingPageIndex) {
             pendingSlices.clear();
             pendingSliceCursor = 0;
@@ -797,7 +867,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                         queue,
                         ioFile,
                         rg,
-                        hasFilters ? activeFilters : null,
+                        submitStubs,
                         projectedParquetCols,
                         gapBytes,
                         hasFilters,
@@ -838,15 +908,33 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                 if (tmpPruneRanges == null) {
                     tmpPruneRanges = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
                 }
-                pruneCount = decoder.pruneRowGroupPagesFromBuffers(
-                        rg,
-                        ioFile.getFileSize(),
-                        indexTask.getBufMeta(),
-                        indexTask.getValidBufs(),
-                        activeFilters,
-                        activeBufEnd,
-                        tmpPruneRanges
-                );
+                if (hasRf) {
+                    final DirectLongList staticList = isFilterListPrepared ? filterList : null;
+                    final long staticEnd = isFilterListPrepared ? filterBufEnd : 0;
+                    pruneCount = decoder.pruneRowGroupPagesWithRf(
+                            rg,
+                            ioFile.getFileSize(),
+                            0,
+                            indexTask.getBufMeta(),
+                            indexTask.getValidBufs(),
+                            staticList,
+                            staticEnd,
+                            rfPageFilters,
+                            rfPageStatsBuf,
+                            tmpPruneRanges
+                    );
+                    reportDynamicPageStats();
+                } else {
+                    pruneCount = decoder.pruneRowGroupPagesFromBuffers(
+                            rg,
+                            ioFile.getFileSize(),
+                            indexTask.getBufMeta(),
+                            indexTask.getValidBufs(),
+                            activeFilters,
+                            activeBufEnd,
+                            tmpPruneRanges
+                    );
+                }
             }
         } finally {
             indexTask.finish();
@@ -951,9 +1039,193 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         cancelRowGroupMemoryWait(target);
     }
 
+    private boolean hasRfPageFilters() {
+        return rfPageFilters != null && rfPageFilters.size() > 0;
+    }
+
+    private boolean canSkipRowGroupOrStartBloom(IoParquetMorselReader target, ParquetFileDecoder decoder, int rowGroupIndex) {
+        final boolean hasRf = hasRfPageFilters();
+        if (!hasRf && !isFilterListPrepared) {
+            return canSkipRowGroup(rowGroupIndex, decoder, true);
+        }
+        final DirectLongList staticList = isFilterListPrepared ? filterList : null;
+        final long staticEnd = isFilterListPrepared ? filterBufEnd : 0;
+        if (hasRf) {
+            final int code = decoder.canSkipRowGroupWithRf(rowGroupIndex, null, 0, staticList, staticEnd, rfPageFilters);
+            if (code == -1) {
+                return true;
+            }
+            if (code >= 0) {
+                if (rfPageSourceIndexes != null && code < rfPageSourceIndexes.size()) {
+                    runtimeFilters.onDynamicRowGroupByRfIndex(rfPageSourceIndexes.getQuick(code));
+                }
+                return true;
+            }
+        } else if (ParquetRowGroupFilter.canSkipRowGroup(rowGroupIndex, decoder, filterList, filterBufEnd)) {
+            return true;
+        }
+        if (!isPageIndexOom && decoder.hasBloomFilters() && rfBloomCols != null && rfBloomCols.size() > 0) {
+            if (tmpBloomRanges == null) {
+                tmpBloomRanges = new DirectLongList(8, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+            }
+            tmpBloomRanges.reopen();
+            tmpBloomRanges.clear();
+            final int planned = decoder.planRgBloomRanges(rowGroupIndex, rfBloomCols, ioFile.getFileSize(), gapBytes, tmpBloomRanges);
+            if (planned > 0) {
+                if (tmpCachedBloomMeta == null) {
+                    tmpCachedBloomMeta = new DirectLongList(3, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+                }
+                tmpCachedBloomMeta.reopen();
+                tmpCachedBloomMeta.clear();
+                if (ioFile.tryCachedTailCoverage(tmpBloomRanges, planned, tmpCachedBloomMeta)) {
+                    final int bloomCode = decoder.canSkipRowGroupWithRf(
+                            rowGroupIndex, tmpCachedBloomMeta, 1, staticList, staticEnd, hasRf ? rfPageFilters : null
+                    );
+                    if (bloomCode == -1) {
+                        return true;
+                    }
+                    if (bloomCode >= 0) {
+                        if (rfPageSourceIndexes != null && bloomCode < rfPageSourceIndexes.size()) {
+                            runtimeFilters.onDynamicRowGroupByRfIndex(rfPageSourceIndexes.getQuick(bloomCode));
+                        }
+                        return true;
+                    }
+                } else {
+                    if (indexTask == null) {
+                        indexTask = new IoParquetFile.PageIndexTask(this::wakeReaders);
+                    }
+                    try {
+                        indexTask.submitBloom(queue, ioFile, rowGroupIndex, rfBloomCols, gapBytes, tracker);
+                        isLoadingBloom = true;
+                    } catch (CairoException e) {
+                        if (e.isOutOfMemory()) {
+                            isPageIndexOom = true;
+                            indexTask.finish();
+                        } else {
+                            throw e;
+                        }
+                    }
+                    if (isLoadingBloom) {
+                        return !completeBloomCheck(target, decoder, rowGroupIndex);
+                    }
+                }
+            }
+        }
+        return finishRowGroupSurvivedStatsAndBloom(rowGroupIndex, decoder);
+    }
+
+    private boolean completeBloomCheck(IoParquetMorselReader target, ParquetFileDecoder decoder, int rowGroupIndex) {
+        target.observeReads();
+        if (indexTask.isInFlight()) {
+            throw target.suspend();
+        }
+        isLoadingBloom = false;
+        final boolean hasRf = hasRfPageFilters();
+        int bloomCode = -2;
+        try {
+            final long bytes = indexTask.getReadBytes();
+            if (bytes > 0) {
+                pageIndexReadBytes += bytes;
+                if (metrics != null) {
+                    metrics.addMetric(PlanAnalysis.Metric.READ_BYTES, bytes);
+                    metrics.addMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES, bytes);
+                }
+            }
+            indexTask.check();
+            if (indexTask.hasOom()) {
+                isPageIndexOom = true;
+            }
+            if (indexTask.getValidBufs() > 0) {
+                final DirectLongList staticList = isFilterListPrepared ? filterList : null;
+                final long staticEnd = isFilterListPrepared ? filterBufEnd : 0;
+                bloomCode = decoder.canSkipRowGroupWithRf(
+                        rowGroupIndex,
+                        indexTask.getBufMeta(),
+                        indexTask.getValidBufs(),
+                        staticList,
+                        staticEnd,
+                        hasRf ? rfPageFilters : null
+                );
+            }
+        } finally {
+            indexTask.finish();
+        }
+        if (bloomCode == -1) {
+            return false;
+        }
+        if (bloomCode >= 0) {
+            if (rfPageSourceIndexes != null && bloomCode < rfPageSourceIndexes.size()) {
+                runtimeFilters.onDynamicRowGroupByRfIndex(rfPageSourceIndexes.getQuick(bloomCode));
+            }
+            return false;
+        }
+        return !finishRowGroupSurvivedStatsAndBloom(rowGroupIndex, decoder);
+    }
+
+    private boolean finishRowGroupSurvivedStatsAndBloom(int rowGroupIndex, ParquetFileDecoder decoder) {
+        if (hasRfPageFilters()) {
+            final boolean hasUnmatchedDynamic = isDynamicFilterListPrepared
+                    && (rfPageSourceIndexes == null || rfPageSourceIndexes.size() < rfPageInputCount);
+            if (hasUnmatchedDynamic) {
+                if (ParquetRowGroupFilter.canSkipRowGroupWithDynamic(
+                        rowGroupIndex,
+                        decoder,
+                        combinedFilterList,
+                        dynamicFilterBufEnd,
+                        dynamicStaticEntryCount,
+                        dynamicConditionIndexes,
+                        dynamicStaticConditionCount,
+                        dynamicSingleFilterScratch,
+                        runtimeFilters
+                )) {
+                    return true;
+                }
+            } else {
+                runtimeFilters.onDynamicRowGroupByRfIndex(-1);
+            }
+        } else if (isDynamicFilterListPrepared) {
+            if (ParquetRowGroupFilter.canSkipRowGroupWithDynamic(
+                    rowGroupIndex,
+                    decoder,
+                    combinedFilterList,
+                    dynamicFilterBufEnd,
+                    dynamicStaticEntryCount,
+                    dynamicConditionIndexes,
+                    dynamicStaticConditionCount,
+                    dynamicSingleFilterScratch,
+                    runtimeFilters
+            )) {
+                return true;
+            }
+        }
+        return canSkipByTopKBar(rowGroupIndex, decoder, true);
+    }
+
+    private void reportDynamicPageStats() {
+        if (rfPageSourceIndexes != null && rfPageStatsBuf != null) {
+            final int m = rfPageSourceIndexes.size();
+            if (rfPageStatsBuf.size() >= 2L * m) {
+                for (int k = 0; k < m; k++) {
+                    final long pruned = rfPageStatsBuf.get(2L * k);
+                    final long total = rfPageStatsBuf.get(2L * k + 1);
+                    if (total > 0) {
+                        runtimeFilters.onDynamicPageStats(rfPageSourceIndexes.getQuick(k), pruned, total);
+                    }
+                }
+            }
+        }
+    }
+
     private boolean canSkipRowGroup(int rowGroupIndex, ParquetFileDecoder decoder, boolean notifyDynamicListener) {
         if (!notifyDynamicListener) {
             try {
+                if (hasRfPageFilters()) {
+                    final DirectLongList staticList = isFilterListPrepared ? filterList : null;
+                    final long staticEnd = isFilterListPrepared ? filterBufEnd : 0;
+                    if (decoder.canSkipRowGroupWithRf(rowGroupIndex, null, 0, staticList, staticEnd, rfPageFilters) != -2) {
+                        return true;
+                    }
+                }
                 if (isDynamicFilterListPrepared && decoder.canSkipRowGroup(rowGroupIndex, combinedFilterList, dynamicFilterBufEnd)) {
                     return true;
                 }
@@ -1057,8 +1329,11 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         isEmptyByRuntimeFilter = false;
         isFilterListPrepared = false;
         isDynamicFilterListPrepared = false;
+        isLoadingBloom = false;
+        isBloomCheckedForRg = false;
         isLoadingPageIndex = false;
         isPageIndexOom = false;
+        clearRfPageBuffers();
         filterBufEnd = 0;
         dynamicFilterBufEnd = 0;
         if (projectedParquetCols == null) {
@@ -1094,6 +1369,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             );
             if (isFilterListPrepared) {
                 filterBufEnd = filterValues.getAddress() + filterValues.getAppendOffset();
+                populateStaticBloomCols();
             }
         }
         runtimeFilters.resetForOpen(true);
@@ -1167,7 +1443,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         final FileReadQueue activeQueue = queue;
         if (ahead != null || ioFile == null || activeQueue == null || !activeQueue.isAsync()
                 || isSlicingActive || pendingSliceCursor < pendingSlices.size()
-                || isFilterListPrepared || isDynamicFilterListPrepared
+                || isFilterListPrepared || isDynamicFilterListPrepared || hasRfPageFilters()
                 || target.isBriefConsumer() || rowHi != Long.MAX_VALUE || skipLeft > 0
                 || isMemoryLimited() || isEmptyByRuntimeFilter || isSinkAdmitting) {
             return;
@@ -1208,6 +1484,129 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             if (failure != null) {
                 CairoException.rethrowCleanupFailure(failure);
             }
+        }
+    }
+
+    private void clearRfPageBuffers() {
+        if (rfPageFilters != null) {
+            rfPageFilters.clear();
+        }
+        if (rfPageFilterStubs != null) {
+            rfPageFilterStubs.clear();
+        }
+        if (rfPageStatsBuf != null) {
+            rfPageStatsBuf.clear();
+        }
+        if (rfPageSourceIndexes != null) {
+            rfPageSourceIndexes.clear();
+        }
+        if (rfBloomCols != null) {
+            rfBloomCols.clear();
+        }
+        rfPageInputCount = 0;
+    }
+
+    private void populateStaticBloomCols() {
+        if (!isFilterListPrepared || filterList == null || filterList.size() == 0) {
+            return;
+        }
+        final int count = (int) (filterList.size() / ParquetRowGroupFilter.LONGS_PER_FILTER);
+        if (rfBloomCols == null) {
+            rfBloomCols = new DirectIntList(Math.max(4, count), MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        rfBloomCols.reopen();
+        rfBloomCols.clear();
+        for (int i = 0; i < count; i++) {
+            final int colIdx = (int) (filterList.get((long) i * ParquetRowGroupFilter.LONGS_PER_FILTER) & 0xFFFF_FFFFL);
+            addUniqueBloomCol(colIdx);
+        }
+    }
+
+    private void addUniqueBloomCol(int pqCol) {
+        if (pqCol < 0 || rfBloomCols == null) {
+            return;
+        }
+        for (long i = 0, n = rfBloomCols.size(); i < n; i++) {
+            if (rfBloomCols.get(i) == pqCol) {
+                return;
+            }
+        }
+        rfBloomCols.add(pqCol);
+    }
+
+    private void prepareDynamicPageFilters(
+            @Nullable IntList scanCols,
+            @Nullable IntList columnTypes,
+            @Nullable LongList rfHandles
+    ) {
+        releaseAhead(null);
+        if (scanCols == null || scanCols.size() == 0 || columnTypes == null || rfHandles == null || ioFile == null) {
+            clearRfPageBuffers();
+            populateStaticBloomCols();
+            return;
+        }
+        final int n = scanCols.size();
+        if (rfPageFilters == null) {
+            rfPageFilters = new DirectLongList(2L * n, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        rfPageFilters.reopen();
+        rfPageFilters.clear();
+        if (rfPageFilterStubs == null) {
+            rfPageFilterStubs = new DirectLongList((long) (n + 4) * ParquetRowGroupFilter.LONGS_PER_FILTER, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        rfPageFilterStubs.reopen();
+        rfPageFilterStubs.clear();
+        if (rfPageStatsBuf == null) {
+            rfPageStatsBuf = new DirectLongList(2L * n, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        rfPageStatsBuf.reopen();
+        rfPageStatsBuf.clear();
+        rfPageStatsBuf.ensureCapacity(2L * n);
+        if (rfPageSourceIndexes == null) {
+            rfPageSourceIndexes = new IntList(n);
+        } else {
+            rfPageSourceIndexes.clear();
+        }
+        if (rfBloomCols == null) {
+            rfBloomCols = new DirectIntList(Math.max(4, n), MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        rfBloomCols.reopen();
+        rfBloomCols.clear();
+        if (isFilterListPrepared && filterList != null && filterList.size() > 0) {
+            for (long k = 0, len = filterList.size(); k < len; k++) {
+                rfPageFilterStubs.add(filterList.get(k));
+            }
+            final int staticCount = (int) (filterList.size() / ParquetRowGroupFilter.LONGS_PER_FILTER);
+            for (int i = 0; i < staticCount; i++) {
+                addUniqueBloomCol((int) (filterList.get((long) i * ParquetRowGroupFilter.LONGS_PER_FILTER) & 0xFFFF_FFFFL));
+            }
+        }
+        rfPageInputCount = n;
+        final ParquetFileDecoder decoder = ioFile.getDecoder();
+        final int parquetColCount = decoder.getColumnCount();
+        for (int i = 0; i < n; i++) {
+            final int scanCol = scanCols.getQuick(i);
+            final int pqCol = scanCol >= 0 && scanCol < columnMapping.getColumnCount()
+                    ? columnMapping.getColumnIndex(scanCol)
+                    : -1;
+            if (pqCol < 0 || pqCol >= parquetColCount) {
+                continue;
+            }
+            final int scanType = ColumnType.setDesignatedTimestampBit(columnTypes.getQuick(i), false);
+            final int pqType = ColumnType.setDesignatedTimestampBit(decoder.getColumnType(pqCol), false);
+            final int effectiveType = isBinaryAsString && pqType == ColumnType.BINARY && scanType == ColumnType.VARCHAR
+                    ? ColumnType.VARCHAR
+                    : pqType;
+            if (!ParquetFilterState.isRfStatsTypeCompatible(effectiveType, scanType)) {
+                continue;
+            }
+            rfPageFilters.add((pqCol & 0xFFFF_FFFFL) | ((long) effectiveType << 32));
+            rfPageFilters.add(rfHandles.getQuick(i));
+            rfPageSourceIndexes.add(i);
+            rfPageFilterStubs.add(pqCol & 0xFFFF_FFFFL);
+            rfPageFilterStubs.add(0);
+            rfPageFilterStubs.add(effectiveType);
+            addUniqueBloomCol(pqCol);
         }
     }
 
@@ -1293,8 +1692,11 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                 failure = Misc.foldCleanupFailure(failure, th);
             }
         }
+        isLoadingBloom = false;
+        isBloomCheckedForRg = false;
         isLoadingPageIndex = false;
         isPageIndexOom = false;
+        clearRfPageBuffers();
         isSlicingActive = false;
         pendingSlices.clear();
         pendingSliceCursor = 0;

@@ -17,9 +17,8 @@ use crate::parquet_read::decode_progress::{
 use crate::parquet_read::dictionary_filter::FilterChunk;
 use crate::parquet_read::page::{DataPage, DictPage};
 use crate::parquet_read::page_index::{
-    can_skip_by_stats, compute_rg_page_slices, parse_and_validate_column_index,
-    prune_row_group_pages, slice_from_buffers, ColumnPagePruneContext, FilePageIndex,
-    RowRangeResult, StatsInput, ValidatedOffsetIndex,
+    can_skip_by_stats, compute_rg_page_slices, parse_and_validate_column_index, slice_from_buffers,
+    ColumnPagePruneContext, FilePageIndex, RowRangeResult, StatsInput, ValidatedOffsetIndex,
 };
 use crate::parquet_read::{
     ColumnChunkBuffers, ColumnFilterPacked, ColumnFilterValues, ColumnMeta, DecodeContext,
@@ -2561,6 +2560,21 @@ impl ParquetDecoder {
         )
     }
 
+    fn column_chunk_has_dictionary(
+        column_metadata: &parquet2::metadata::ColumnChunkMetaData,
+    ) -> bool {
+        if column_metadata.metadata().dictionary_page_offset.is_some() {
+            return true;
+        }
+        let encodings = column_metadata.column_encoding();
+        // Empty encodings list falls back to probing the first page header conservatively.
+        encodings.is_empty()
+            || encodings.iter().any(|enc| {
+                *enc == parquet_format_safe::Encoding::RLE_DICTIONARY
+                    || *enc == parquet_format_safe::Encoding::PLAIN_DICTIONARY
+            })
+    }
+
     pub(crate) fn filter_chunk_from_source<'f>(
         &self,
         source: FileSource<'f>,
@@ -2568,6 +2582,43 @@ impl ParquetDecoder {
         to_column_type: ColumnType,
         row_group_index: u32,
         row_group_hi: u32,
+    ) -> ParquetResult<FilterChunk<'f>> {
+        self.filter_chunk_from_source_impl(
+            source,
+            column_idx,
+            to_column_type,
+            row_group_index,
+            row_group_hi,
+            false,
+        )
+    }
+
+    pub(crate) fn filter_chunk_from_source_for_rf<'f>(
+        &self,
+        source: FileSource<'f>,
+        column_idx: ParquetColumnIndex,
+        to_column_type: ColumnType,
+        row_group_index: u32,
+        row_group_hi: u32,
+    ) -> ParquetResult<FilterChunk<'f>> {
+        self.filter_chunk_from_source_impl(
+            source,
+            column_idx,
+            to_column_type,
+            row_group_index,
+            row_group_hi,
+            true,
+        )
+    }
+
+    fn filter_chunk_from_source_impl<'f>(
+        &self,
+        source: FileSource<'f>,
+        column_idx: ParquetColumnIndex,
+        to_column_type: ColumnType,
+        row_group_index: u32,
+        row_group_hi: u32,
+        is_for_rf: bool,
     ) -> ParquetResult<FilterChunk<'f>> {
         if row_group_index >= self.row_group_count {
             return Err(fmt_err!(
@@ -2595,6 +2646,7 @@ impl ParquetDecoder {
             .meta_data
             .as_ref()
             .map(|m| m.num_values);
+        let allow_symbol_all_null = is_for_rf && to_column_type.tag() == ColumnTypeTag::Symbol;
         if !has_top
             && desc.max_rep_level == 0
             && desc.max_def_level == 1
@@ -2602,10 +2654,8 @@ impl ParquetDecoder {
             && num_values == Some(rg_row_count as i64)
             && null_count == Some(rg_row_count as i64)
             && !Self::is_null_free_type(to_column_type.code())
-            && !matches!(
-                to_column_type.tag(),
-                ColumnTypeTag::Array | ColumnTypeTag::Symbol
-            )
+            && to_column_type.tag() != ColumnTypeTag::Array
+            && (to_column_type.tag() != ColumnTypeTag::Symbol || allow_symbol_all_null)
         {
             return Ok(FilterChunk::Null);
         }
@@ -2637,6 +2687,7 @@ impl ParquetDecoder {
         } else {
             false
         };
+        let has_dictionary = Self::column_chunk_has_dictionary(column_metadata);
         let page_index = self.get_or_init_page_index();
         let offset_index = self.resolve_offset_index(
             source,
@@ -2646,17 +2697,31 @@ impl ParquetDecoder {
             chunk_start,
             chunk_len,
         );
-        Ok(FilterChunk::new(
-            self.column_chunk(source, column_metadata)?,
-            column_idx,
-            col_info,
-            source_type,
-            to_column_type,
-            has_top,
-        )
-        .with_offset_index(offset_index)
-        .with_owned_page_index(page_index.cloned())
-        .with_no_nulls(has_no_nulls))
+        let chunk = self.column_chunk(source, column_metadata)?;
+        let filter_chunk = if is_for_rf {
+            FilterChunk::new_for_rf(
+                chunk,
+                column_idx,
+                col_info,
+                source_type,
+                to_column_type,
+                has_top,
+            )
+        } else {
+            FilterChunk::new(
+                chunk,
+                column_idx,
+                col_info,
+                source_type,
+                to_column_type,
+                has_top,
+            )
+        };
+        Ok(filter_chunk
+            .with_offset_index(offset_index)
+            .with_owned_page_index(page_index.cloned())
+            .with_no_nulls(has_no_nulls)
+            .with_has_dictionary(has_dictionary))
     }
 
     pub fn decode_row_group(
@@ -3489,6 +3554,40 @@ impl ParquetDecoder {
         })
     }
 
+    /// Reads a column chunk's Parquet Bloom Filter bitset from either a full-file slice or
+    /// explicit-IO `(file_offset, slice)` buffers. Returns `&[]` when absent or not covered.
+    fn read_bloom_from_buffers<'a>(
+        column_metadata: &parquet2::metadata::ColumnChunkMetaData,
+        buffers: &[(u64, &'a [u8])],
+    ) -> &'a [u8] {
+        let Some(off) = column_metadata.metadata().bloom_filter_offset else {
+            return &[];
+        };
+        let Ok(bf_off) = u64::try_from(off) else {
+            return &[];
+        };
+        let bf_len = column_metadata
+            .metadata()
+            .bloom_filter_length
+            .and_then(|l| u64::try_from(l).ok())
+            .filter(|&l| l > 0);
+        for &(buf_off, slice) in buffers {
+            let Some(buf_end) = buf_off.checked_add(slice.len() as u64) else {
+                continue;
+            };
+            if bf_off >= buf_off && bf_off < buf_end {
+                if let Some(len) = bf_len {
+                    if bf_off.checked_add(len).is_none_or(|end| end > buf_end) {
+                        continue;
+                    }
+                }
+                return parquet2::bloom_filter::read_from_slice_at_offset(bf_off - buf_off, slice)
+                    .unwrap_or(&[]);
+            }
+        }
+        &[]
+    }
+
     pub fn can_skip_row_group(
         &self,
         row_group_index: u32,
@@ -3496,6 +3595,36 @@ impl ParquetDecoder {
         filters: &[ColumnFilterPacked],
         filter_buf_end: u64,
     ) -> ParquetResult<bool> {
+        let buffers = if file_data.is_empty() {
+            &[][..]
+        } else {
+            &[(0u64, file_data)][..]
+        };
+        Ok(self.can_skip_row_group_with_rf(
+            row_group_index,
+            buffers,
+            filters,
+            filter_buf_end,
+            &[],
+        )? != -2)
+    }
+
+    /// Evaluates static `filters` and dynamic single-key [`RfPageFilterDesc`] runtime filters
+    /// against row-group min/max/null statistics and Parquet Bloom Filters (from either mmap
+    /// `[(0, file_data)]` or explicit-IO buffers).
+    ///
+    /// Return contract:
+    /// - `-2`: row group survives (keep)
+    /// - `-1`: row group eliminated by static `filters`
+    /// - `>= 0`: row group eliminated by `rf_filters[ret as usize]`
+    pub fn can_skip_row_group_with_rf(
+        &self,
+        row_group_index: u32,
+        buffers: &[(u64, &[u8])],
+        filters: &[ColumnFilterPacked],
+        filter_buf_end: u64,
+        rf_filters: &[crate::parquet_read::page_index::RfPageFilterDesc],
+    ) -> ParquetResult<i32> {
         if row_group_index >= self.row_group_count {
             return Err(fmt_err!(
                 InvalidLayout,
@@ -3532,13 +3661,12 @@ impl ParquetDecoder {
             let physical_type = column_metadata.physical_type();
             let (min_bytes, max_bytes) =
                 Self::comparable_min_max(statistics, &physical_type, qdb_column_type);
-            let bloom_bitset = if packed_filter.operation_type() == FILTER_OP_EQ
-                && !file_data.is_empty()
-            {
-                parquet2::bloom_filter::read_from_slice(column_metadata, file_data).unwrap_or(&[])
-            } else {
-                &[]
-            };
+            let bloom_bitset =
+                if packed_filter.operation_type() == FILTER_OP_EQ && !buffers.is_empty() {
+                    Self::read_bloom_from_buffers(column_metadata, buffers)
+                } else {
+                    &[]
+                };
 
             let stats = StatsInput {
                 physical_type: &physical_type,
@@ -3553,11 +3681,111 @@ impl ParquetDecoder {
                 bloom_bitset,
             };
             if can_skip_by_stats(packed_filter, filter_buf_end, &stats)? {
-                return Ok(true);
+                return Ok(-1);
             }
         }
 
-        Ok(false)
+        for (rf_idx, rf_desc) in rf_filters.iter().enumerate() {
+            if rf_desc.rf.is_null() {
+                continue;
+            }
+            // SAFETY: caller keeps every `Shared<RuntimeFilter>` alive for this call.
+            let rf = &unsafe { &*rf_desc.rf }.value;
+            let state = rf.state();
+            if state == crate::kernel::runtime_filter::FilterState::Empty {
+                return Ok(rf_idx as i32);
+            }
+            if !matches!(
+                state,
+                crate::kernel::runtime_filter::FilterState::Ready
+                    | crate::kernel::runtime_filter::FilterState::MinMaxOnly
+            ) || !rf.spec().is_single_key()
+            {
+                continue;
+            }
+            let column_idx = rf_desc.parquet_col_idx as usize;
+            if column_idx >= column_count {
+                continue;
+            }
+            let column_metadata = &columns_meta[column_idx];
+            let column_chunk_meta = column_metadata.column_chunk().meta_data.as_ref();
+            let statistics = column_chunk_meta.and_then(|m| m.statistics.as_ref());
+            let null_count = Self::chunk_null_count(column_metadata);
+            let num_values = column_chunk_meta.map(|m| m.num_values);
+            let qdb_column_type = rf_desc.qdb_col_type;
+            let physical_type = column_metadata.physical_type();
+            let (min_bytes, max_bytes) =
+                Self::comparable_min_max(statistics, &physical_type, qdb_column_type);
+            let bloom_bitset = if !buffers.is_empty() {
+                Self::read_bloom_from_buffers(column_metadata, buffers)
+            } else {
+                &[]
+            };
+            let stats = StatsInput {
+                physical_type: &physical_type,
+                qdb_column_type,
+                is_written_by_questdb: written_by_qdb,
+                is_unsigned_parquet_int: Self::is_unsigned_int_type(column_metadata),
+                null_count,
+                num_values,
+                is_all_null_page: false,
+                min_bytes,
+                max_bytes,
+                bloom_bitset,
+            };
+            if crate::parquet_read::page_index::can_skip_stats_by_rf(rf, &stats) {
+                return Ok(rf_idx as i32);
+            }
+        }
+
+        Ok(-2)
+    }
+
+    /// Returns whether any column chunk in this Parquet file carries a Bloom Filter.
+    pub fn has_bloom_filters(&self) -> bool {
+        self.metadata.row_groups.iter().any(|rg| {
+            rg.columns()
+                .iter()
+                .any(|c| c.metadata().bloom_filter_offset.is_some())
+        })
+    }
+
+    /// Plans coalesced file byte ranges for Parquet Bloom Filters of `cols` in `row_group_index`
+    /// (requires valid `bloom_filter_offset` and `bloom_filter_length` within `file_size`).
+    pub fn plan_rg_bloom_ranges(
+        &self,
+        row_group_index: usize,
+        cols: &[usize],
+        file_size: u64,
+        gap_bytes: u64,
+        out: &mut Vec<crate::parquet_read::column_chunk::ByteRange>,
+    ) {
+        out.clear();
+        let Some(rg) = self.metadata.row_groups.get(row_group_index) else {
+            return;
+        };
+        let columns_meta = rg.columns();
+        for &col in cols {
+            let Some(cm) = columns_meta.get(col) else {
+                continue;
+            };
+            let meta = cm.metadata();
+            let (Some(off), Some(len)) = (meta.bloom_filter_offset, meta.bloom_filter_length)
+            else {
+                continue;
+            };
+            if off < 0 || len <= 0 {
+                continue;
+            }
+            let lo = off as u64;
+            let Some(hi) = lo.checked_add(len as u64) else {
+                continue;
+            };
+            if hi <= file_size {
+                out.push(crate::parquet_read::column_chunk::ByteRange { lo, hi });
+            }
+        }
+        crate::parquet_read::page_index::coalesce_byte_ranges(out, gap_bytes);
     }
 
     /// Lazily initializes and returns the file's page-index cache from already-parsed `FileMetaData`.
@@ -3656,6 +3884,32 @@ impl ParquetDecoder {
         filters: &[ColumnFilterPacked],
         filter_buf_end: u64,
     ) -> ParquetResult<RowRangeResult> {
+        self.prune_row_group_pages_from_buffers_with_rf(
+            row_group_index,
+            file_size,
+            buffers,
+            filters,
+            filter_buf_end,
+            &[],
+            &mut [],
+        )
+    }
+
+    /// Evaluates static `filters` together with dynamic single-key [`RfPageFilterDesc`] runtime
+    /// filters against page-level `ColumnIndex` + `OffsetIndex` metadata over mmap or explicit-IO
+    /// `buffers`, recording per-RF `(pruned_pages, total_pages)` in `out_rf_page_stats`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prune_row_group_pages_from_buffers_with_rf(
+        &self,
+        row_group_index: u32,
+        file_size: u64,
+        buffers: &[(u64, &[u8])],
+        filters: &[ColumnFilterPacked],
+        filter_buf_end: u64,
+        rf_filters: &[crate::parquet_read::page_index::RfPageFilterDesc],
+        out_rf_page_stats: &mut [i64],
+    ) -> ParquetResult<RowRangeResult> {
+        out_rf_page_stats.fill(0);
         if row_group_index >= self.row_group_count {
             return Err(fmt_err!(
                 InvalidLayout,
@@ -3666,6 +3920,12 @@ impl ParquetDecoder {
         }
         let rg = row_group_index as usize;
         let rg_row_count = self.row_group_sizes[rg] as usize;
+        if rg_row_count == 0 {
+            return Ok(RowRangeResult::Empty);
+        }
+        if filters.is_empty() && rf_filters.is_empty() {
+            return Ok(RowRangeResult::All);
+        }
         let Some(page_index) = self.get_or_init_page_index() else {
             return Ok(RowRangeResult::All);
         };
@@ -3677,37 +3937,45 @@ impl ParquetDecoder {
         let columns_meta = self.metadata.row_groups[rg].columns();
         let written_by_qdb = is_written_by_questdb(self.metadata.created_by.as_deref());
 
-        prune_row_group_pages(rg_row_count, filters, filter_buf_end, |col_idx| {
-            let column_metadata = columns_meta.get(col_idx)?;
-            let loc = page_index.directory().get(rg, col_idx)?;
-            let col_idx_range = loc.column_index_range(file_size)?;
-            let offset_index = match page_index.get_cached_offset_index(rg, col_idx) {
-                Some(oi) => oi,
-                None => {
-                    let (chunk_start, chunk_len) = column_metadata.byte_range();
-                    page_index.load_offset_indexes_from_buffers(
-                        rg,
-                        &[col_idx],
-                        file_size,
-                        rg_row_count,
-                        buffers,
-                        |c| (c == col_idx).then_some((chunk_start, chunk_len)),
-                    );
-                    page_index.get_cached_offset_index(rg, col_idx)?
-                }
-            };
-            let ci_bytes = slice_from_buffers(buffers, col_idx_range)?;
-            let column_index = parse_and_validate_column_index(ci_bytes, offset_index.pages.len())?;
-            let descriptor = &column_metadata.descriptor().descriptor;
-            Some(ColumnPagePruneContext {
-                physical_type: column_metadata.physical_type(),
-                is_written_by_questdb: written_by_qdb,
-                is_unsigned_parquet_int: Self::is_unsigned_int_type(column_metadata),
-                is_flat: descriptor.max_rep_level == 0,
-                offset_index,
-                column_index,
-            })
-        })
+        crate::parquet_read::page_index::prune_row_group_pages_with_rf(
+            rg_row_count,
+            filters,
+            filter_buf_end,
+            rf_filters,
+            out_rf_page_stats,
+            |col_idx| {
+                let column_metadata = columns_meta.get(col_idx)?;
+                let loc = page_index.directory().get(rg, col_idx)?;
+                let col_idx_range = loc.column_index_range(file_size)?;
+                let offset_index = match page_index.get_cached_offset_index(rg, col_idx) {
+                    Some(oi) => oi,
+                    None => {
+                        let (chunk_start, chunk_len) = column_metadata.byte_range();
+                        page_index.load_offset_indexes_from_buffers(
+                            rg,
+                            &[col_idx],
+                            file_size,
+                            rg_row_count,
+                            buffers,
+                            |c| (c == col_idx).then_some((chunk_start, chunk_len)),
+                        );
+                        page_index.get_cached_offset_index(rg, col_idx)?
+                    }
+                };
+                let ci_bytes = slice_from_buffers(buffers, col_idx_range)?;
+                let column_index =
+                    parse_and_validate_column_index(ci_bytes, offset_index.pages.len())?;
+                let descriptor = &column_metadata.descriptor().descriptor;
+                Some(ColumnPagePruneContext {
+                    physical_type: column_metadata.physical_type(),
+                    is_written_by_questdb: written_by_qdb,
+                    is_unsigned_parquet_int: Self::is_unsigned_int_type(column_metadata),
+                    is_flat: descriptor.max_rep_level == 0,
+                    offset_index,
+                    column_index,
+                })
+            },
+        )
     }
 
     /// Computes page-boundary-aligned intra-row-group slices over `[row_lo, row_hi)` of
@@ -5544,7 +5812,7 @@ const DECIMAL_MAX_SIZE: usize = 32;
 
 /// Writes the big-endian two's complement `src` into `dst`, sign-extending or truncating it to
 /// `dst.len()` bytes. Returns false when the value does not fit `dst`.
-fn resize_signed_be(src: &[u8], dst: &mut [u8]) -> bool {
+pub(crate) fn resize_signed_be(src: &[u8], dst: &mut [u8]) -> bool {
     let fill = if src.first().is_some_and(|&b| (b as i8) < 0) {
         0xFF
     } else {

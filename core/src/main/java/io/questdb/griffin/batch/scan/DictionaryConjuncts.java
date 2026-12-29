@@ -56,6 +56,8 @@ import org.jetbrains.annotations.Nullable;
 public final class DictionaryConjuncts {
     // see #getDecodedColumns
     private final @Nullable IntHashSet consumedColumns;
+    // scan columns read by Stage 0 when this filter is attached to Stage 1; null for Stage 0 or unknown
+    private final @Nullable IntHashSet stage0Columns;
     // the scan columns whose Parquet dictionaries can decide a top-level conjunct, computed once from the immutable
     // expression program and used to measure dictionary bytes before testing under a memory limit
     private final IntHashSet filterColumns = new IntHashSet();
@@ -89,12 +91,17 @@ public final class DictionaryConjuncts {
      * the {@code consumedColumns} of the source, or every column when null.
      */
     public DictionaryConjuncts(NativePredicate predicate, @Nullable IntHashSet consumedColumns) {
+        this(predicate, consumedColumns, null);
+    }
+
+    public DictionaryConjuncts(NativePredicate predicate, @Nullable IntHashSet consumedColumns, @Nullable IntHashSet stage0Columns) {
         this.predicate = predicate;
         this.rfBindings = null;
         this.rfBindingDictSkipped = null;
         this.rfFilters = null;
         this.rfTestedBindingIndexes = null;
         this.consumedColumns = consumedColumns;
+        this.stage0Columns = stage0Columns;
         predicate.addTestableColumns(filterColumns);
     }
 
@@ -113,6 +120,7 @@ public final class DictionaryConjuncts {
         this.rfFilters = rfFilters;
         this.rfTestedBindingIndexes = new IntList(rfBindings.size());
         this.consumedColumns = consumedColumns;
+        this.stage0Columns = null;
         for (int i = 0, n = rfBindings.size(); i < n; i++) {
             final PhysicalDynamicFilter.Binding b = rfBindings.getQuick(i);
             if (b.keyColumns.size() == 1) {
@@ -260,6 +268,25 @@ public final class DictionaryConjuncts {
     }
 
     /**
+     * Scan columns read by Stage 0 when this filter runs on Stage 1, or null when Stage 0's columns are unknown.
+     */
+    @Nullable IntHashSet getStage0Columns() {
+        return stage0Columns;
+    }
+
+    /**
+     * Bitmask of scan columns (0..63) proven and discarded by the last test so decode can omit them even under
+     * partial proof.
+     */
+    long getDiscardedColumns() {
+        return isApplied && filter != null ? filter.getDiscardedColumns() : 0;
+    }
+
+    boolean hasDroppedRows() {
+        return isApplied && hasDroppedRows;
+    }
+
+    /**
      * The columns that the source decodes of the rows of the morsel, or null for every column: when the test decided the
      * filter, no stage reads a column that only the filter does.
      */
@@ -396,11 +423,17 @@ public final class DictionaryConjuncts {
      */
     boolean test(ParquetColumnResolver resolver, MorselFrame frame, int rowLo, int rowHi, ParquetDecodeProgress progress,
                  @Nullable ChunkReads chunks) {
-        return test(resolver, frame, rowLo, rowHi, progress, chunks, consumedColumns);
+        return test(resolver, frame, rowLo, rowHi, progress, chunks, consumedColumns, 0, -1);
     }
 
     boolean test(ParquetColumnResolver resolver, MorselFrame frame, int rowLo, int rowHi, ParquetDecodeProgress progress,
                  @Nullable ChunkReads chunks, @Nullable IntHashSet effectiveConsumedColumns) {
+        return test(resolver, frame, rowLo, rowHi, progress, chunks, effectiveConsumedColumns, 0, -1);
+    }
+
+    boolean test(ParquetColumnResolver resolver, MorselFrame frame, int rowLo, int rowHi, ParquetDecodeProgress progress,
+                 @Nullable ChunkReads chunks, @Nullable IntHashSet effectiveConsumedColumns,
+                 long initialKeptAddr, int initialKeptCount) {
         if (filter == null) {
             filter = new ParquetDictionaryFilter(tracker);
         } else if (testedFrame != frame.getFrameIndex()) {
@@ -423,7 +456,7 @@ public final class DictionaryConjuncts {
                 activeCount++;
                 if (b.keyColumns.size() == 1 && rf.getNativeHandle() != 0) {
                     final int col = b.keyColumns.getQuick(0);
-                    final int colType = b.keyTypes.getQuick(0);
+                    final int colType = ColumnType.setDesignatedTimestampBit(b.keyTypes.getQuick(0), false);
                     final int probeType = ColumnType.isSymbol(colType) ? ColumnType.VARCHAR : colType;
                     filter.addRfFilter(col, probeType, rf.getNativeHandle());
                     rfTestedBindingIndexes.add(i);
@@ -451,7 +484,8 @@ public final class DictionaryConjuncts {
                             frame.toRowGroupRow(rowHi),
                             progress
                     )
-                    : predicate.filterByDictionaries(resolver, filter, effectiveConsumedColumns, frame, rowLo, rowHi, progress);
+                    : predicate.filterByDictionaries(resolver, filter, effectiveConsumedColumns, frame, rowLo, rowHi, progress,
+                            initialKeptAddr, initialKeptCount);
             if (!ok) {
                 return false;
             }
@@ -462,8 +496,9 @@ public final class DictionaryConjuncts {
                 }
             }
         } while (chunks != null && chunks.readMissing());
+        final int inputCount = initialKeptAddr != 0 && initialKeptCount >= 0 ? initialKeptCount : (rowHi - rowLo);
         final int kept = filter.getKeptRowCount();
-        final int droppedRows = rowHi - rowLo - kept;
+        final int droppedRows = inputCount - kept;
         lastMorselDroppedRows = droppedRows;
         hasDroppedRows = droppedRows > 0;
         isApplied = hasDroppedRows || filter.getProvenConjuncts() != 0;

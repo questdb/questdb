@@ -29,16 +29,117 @@
 use std::ops::Range;
 use std::slice;
 
+use crate::kernel::runtime_filter::FilterState;
 use crate::parquet::error::{fmt_err, ParquetResult};
+use crate::parquet_metadata::column_chunk::ColumnChunkRaw;
 use crate::parquet_metadata::reader::ParquetMetaReader;
 use crate::parquet_metadata::types::{decode_stat_sizes, StatFlags};
 use crate::parquet_read::page_index::{
-    can_skip_by_stats, compute_rg_page_slices, parse_and_validate_column_index,
-    prune_row_group_pages_with_rf, slice_from_buffers, ColumnPagePruneContext, FilePageIndex,
-    RfPageFilterDesc, RowRangeResult, StatsInput,
+    can_skip_by_stats, can_skip_stats_by_rf, compute_rg_page_slices,
+    parse_and_validate_column_index, prune_row_group_pages_with_rf, slice_from_buffers,
+    ColumnPagePruneContext, FilePageIndex, RfPageFilterDesc, RowRangeResult, StatsInput,
 };
 use crate::parquet_read::{ColumnFilterPacked, FILTER_OP_EQ};
 use parquet2::schema::types::PhysicalType;
+
+/// Decodes inline or out-of-line min/max stat byte slices for a `_pm` column chunk.
+pub(crate) fn decode_pm_chunk_min_max<'a>(
+    ool: &'a [u8],
+    chunk: &'a ColumnChunkRaw,
+    physical_type: &PhysicalType,
+) -> (Option<&'a [u8]>, Option<&'a [u8]>) {
+    let stat_flags = StatFlags(chunk.stat_flags);
+    let phys_size = match physical_type {
+        PhysicalType::Boolean => 1,
+        PhysicalType::Int32 | PhysicalType::Float => 4,
+        PhysicalType::Int64 | PhysicalType::Double => 8,
+        PhysicalType::Int96 => 0, // not inlined
+        PhysicalType::ByteArray => 0,
+        PhysicalType::FixedLenByteArray(len) => *len,
+    };
+
+    let (min_stat_sz, max_stat_sz) = decode_stat_sizes(chunk.stat_sizes);
+    let min_inline_size = if phys_size > 0 {
+        phys_size.min(8)
+    } else {
+        (min_stat_sz as usize).min(8)
+    };
+    let max_inline_size = if phys_size > 0 {
+        phys_size.min(8)
+    } else {
+        (max_stat_sz as usize).min(8)
+    };
+
+    let decode_ool = |encoded: u64| -> Option<&'a [u8]> {
+        let ool_off = (encoded >> 16) as usize;
+        let ool_len = (encoded & 0xFFFF) as usize;
+        if ool_len == 0 {
+            return None;
+        }
+        ool.get(ool_off..ool_off + ool_len)
+    };
+
+    let min_bytes: Option<&'a [u8]> = if stat_flags.has_min_stat() {
+        if stat_flags.is_min_inlined() && min_inline_size > 0 {
+            Some(unsafe {
+                slice::from_raw_parts(&chunk.min_stat as *const u64 as *const u8, min_inline_size)
+            })
+        } else if !stat_flags.is_min_inlined() {
+            decode_ool(chunk.min_stat)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let max_bytes: Option<&'a [u8]> = if stat_flags.has_max_stat() {
+        if stat_flags.is_max_inlined() && max_inline_size > 0 {
+            Some(unsafe {
+                slice::from_raw_parts(&chunk.max_stat as *const u64 as *const u8, max_inline_size)
+            })
+        } else if !stat_flags.is_max_inlined() {
+            decode_ool(chunk.max_stat)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    (min_bytes, max_bytes)
+}
+
+/// Returns the inline `_pm` bloom filter bitset slice for `(row_group_index, column_idx)`, or
+/// `&[]` when absent, external, or malformed.
+pub(crate) fn decode_pm_bloom_bitset<'a>(
+    reader: &'a ParquetMetaReader<'_>,
+    row_group_index: usize,
+    column_idx: usize,
+) -> &'a [u8] {
+    if !reader.has_bloom_filters() || reader.has_bloom_filters_external() {
+        return &[];
+    }
+    let Some(pos) = reader.bloom_filter_position(column_idx as u32) else {
+        return &[];
+    };
+    let off = reader
+        .bloom_filter_offset_in_pm(row_group_index, pos)
+        .unwrap_or(0);
+    if off > 0 && (off as usize) + 4 <= reader.data().len() {
+        let bf_data = &reader.data()[off as usize..];
+        let bf_len_raw = i32::from_le_bytes(bf_data[..4].try_into().unwrap_or_default());
+        // Reject misaligned or short bitsets before `is_in_set` indexes a 32-byte block.
+        match usize::try_from(bf_len_raw) {
+            Ok(bf_len) if bf_len >= 32 && bf_len.is_multiple_of(32) => {
+                bf_data.get(4..4 + bf_len).unwrap_or(&[])
+            }
+            _ => &[],
+        }
+    } else {
+        &[]
+    }
+}
 
 /// Row group filter pushdown using `_pm` metadata for both statistics and
 /// bloom filters. Bloom filter bitsets are stored inline in the `_pm`
@@ -50,6 +151,23 @@ pub fn can_skip_row_group(
     filters: &[ColumnFilterPacked],
     filter_buf_end: u64,
 ) -> ParquetResult<bool> {
+    Ok(can_skip_row_group_with_rf(reader, row_group_index, filters, filter_buf_end, &[])? != -2)
+}
+
+/// Evaluates static `filters` and dynamic single-key [`RfPageFilterDesc`] runtime filters against
+/// `_pm` row-group min/max/null statistics and inline Bloom filters.
+///
+/// Return contract:
+/// - `-2`: row group survives (keep)
+/// - `-1`: row group eliminated by static `filters`
+/// - `>= 0`: row group eliminated by `rf_filters[ret as usize]`
+pub fn can_skip_row_group_with_rf(
+    reader: &ParquetMetaReader<'_>,
+    row_group_index: usize,
+    filters: &[ColumnFilterPacked],
+    filter_buf_end: u64,
+    rf_filters: &[RfPageFilterDesc],
+) -> ParquetResult<i32> {
     if row_group_index >= reader.row_group_count() as usize {
         return Err(fmt_err!(
             InvalidType,
@@ -62,6 +180,7 @@ pub fn can_skip_row_group(
     let rg_block = reader.row_group(row_group_index)?;
     let col_count = reader.column_count() as usize;
     let written_by_qdb = reader.footer().feature_flags().is_written_by_questdb();
+    let ool = rg_block.out_of_line_region();
 
     for packed_filter in filters {
         let count = packed_filter.count();
@@ -80,11 +199,6 @@ pub fn can_skip_row_group(
 
         let chunk = rg_block.column_chunk(column_idx)?;
         let stat_flags = StatFlags(chunk.stat_flags);
-        // `_pm` records the null count unsigned. A corrupt one past i64::MAX must read as "no
-        // information" rather than wrap to a negative count, which has_nulls below would then
-        // report as null-free and let a NULL-sentinel filter prune a row group holding nulls. The
-        // parquet-file path drops a negative count for the same reason - see
-        // ParquetDecoder::can_skip_row_group.
         let null_count = if stat_flags.has_null_count() {
             i64::try_from(chunk.null_count).ok()
         } else {
@@ -104,113 +218,14 @@ pub fn can_skip_row_group(
                 )
                 && matches!((null_count, num_values), (Some(nc), Some(nv)) if nc == nv)
             {
-                return Ok(true);
+                return Ok(-1);
             }
             continue;
         };
 
-        // Inline stats hold parquet bytes verbatim at parquet physical type
-        // width: the convert path writes them this way and the comparison
-        // helpers below decode them as parquet-native LE values (i32 for
-        // INT32, i64 for INT64, etc., with parquet-aware overlays like
-        // is_date * MILLIS_PER_DAY).
-        let phys_size = match physical_type {
-            PhysicalType::Boolean => 1,
-            PhysicalType::Int32 | PhysicalType::Float => 4,
-            PhysicalType::Int64 | PhysicalType::Double => 8,
-            PhysicalType::Int96 => 0, // not inlined
-            PhysicalType::ByteArray => 0,
-            PhysicalType::FixedLenByteArray(len) => len,
-        };
-
-        let ool = rg_block.out_of_line_region();
-
-        // Inline size: for types with known physical width (Int32, Int64, etc.),
-        // use phys_size clamped to 8. For ByteArray (phys_size=0), use stat_sizes
-        // nibble since the value width varies (e.g., Symbol stores short strings inline).
-        let (min_stat_sz, max_stat_sz) = decode_stat_sizes(chunk.stat_sizes);
-        let min_inline_size = if phys_size > 0 {
-            phys_size.min(8)
-        } else {
-            (min_stat_sz as usize).min(8)
-        };
-        let max_inline_size = if phys_size > 0 {
-            phys_size.min(8)
-        } else {
-            (max_stat_sz as usize).min(8)
-        };
-
-        // Decode an OOL stat reference: `(offset << 16) | length`
-        // (offset = high 48 bits, length = low 16 bits).
-        let decode_ool = |encoded: u64| -> Option<&[u8]> {
-            let ool_off = (encoded >> 16) as usize;
-            let ool_len = (encoded & 0xFFFF) as usize;
-            if ool_len == 0 {
-                return None;
-            }
-            ool.get(ool_off..ool_off + ool_len)
-        };
-
-        let min_bytes: Option<&[u8]> = if stat_flags.has_min_stat() {
-            if stat_flags.is_min_inlined() && min_inline_size > 0 {
-                Some(unsafe {
-                    slice::from_raw_parts(
-                        &chunk.min_stat as *const u64 as *const u8,
-                        min_inline_size,
-                    )
-                })
-            } else if !stat_flags.is_min_inlined() {
-                decode_ool(chunk.min_stat)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let max_bytes: Option<&[u8]> = if stat_flags.has_max_stat() {
-            if stat_flags.is_max_inlined() && max_inline_size > 0 {
-                Some(unsafe {
-                    slice::from_raw_parts(
-                        &chunk.max_stat as *const u64 as *const u8,
-                        max_inline_size,
-                    )
-                })
-            } else if !stat_flags.is_max_inlined() {
-                decode_ool(chunk.max_stat)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let bloom_bitset: &[u8] = if op == FILTER_OP_EQ && reader.has_bloom_filters() {
-            if let Some(pos) = reader.bloom_filter_position(column_idx as u32) {
-                if reader.has_bloom_filters_external() {
-                    &[]
-                } else {
-                    let off = reader
-                        .bloom_filter_offset_in_pm(row_group_index, pos)
-                        .unwrap_or(0);
-                    if off > 0 && (off as usize) + 4 <= reader.data().len() {
-                        let bf_data = &reader.data()[off as usize..];
-                        let bf_len_raw =
-                            i32::from_le_bytes(bf_data[..4].try_into().unwrap_or_default());
-                        // Reject misaligned or short bitsets before `is_in_set` indexes a 32-byte block.
-                        match usize::try_from(bf_len_raw) {
-                            Ok(bf_len) if bf_len >= 32 && bf_len.is_multiple_of(32) => {
-                                bf_data.get(4..4 + bf_len).unwrap_or(&[])
-                            }
-                            _ => &[],
-                        }
-                    } else {
-                        &[]
-                    }
-                }
-            } else {
-                &[]
-            }
+        let (min_bytes, max_bytes) = decode_pm_chunk_min_max(ool, chunk, &physical_type);
+        let bloom_bitset = if op == FILTER_OP_EQ {
+            decode_pm_bloom_bitset(reader, row_group_index, column_idx)
         } else {
             &[]
         };
@@ -228,11 +243,63 @@ pub fn can_skip_row_group(
             bloom_bitset,
         };
         if can_skip_by_stats(packed_filter, filter_buf_end, &stats)? {
-            return Ok(true);
+            return Ok(-1);
         }
     }
 
-    Ok(false)
+    for (rf_idx, rf_desc) in rf_filters.iter().enumerate() {
+        if rf_desc.rf.is_null() {
+            continue;
+        }
+        // SAFETY: caller keeps every `Shared<RuntimeFilter>` alive for this call.
+        let rf = &unsafe { &*rf_desc.rf }.value;
+        let state = rf.state();
+        if state == FilterState::Empty {
+            return Ok(rf_idx as i32);
+        }
+        if !matches!(state, FilterState::Ready | FilterState::MinMaxOnly)
+            || !rf.spec().is_single_key()
+        {
+            continue;
+        }
+        let column_idx = rf_desc.parquet_col_idx as usize;
+        if column_idx >= col_count {
+            continue;
+        }
+        let chunk = rg_block.column_chunk(column_idx)?;
+        let stat_flags = StatFlags(chunk.stat_flags);
+        let null_count = if stat_flags.has_null_count() {
+            i64::try_from(chunk.null_count).ok()
+        } else {
+            None
+        };
+        let num_values = Some(chunk.num_values as i64);
+        let col_desc = reader.column_descriptor(column_idx)?;
+        let Some(physical_type) =
+            decode_pm_physical_type(col_desc.physical_type, col_desc.fixed_byte_len)
+        else {
+            continue;
+        };
+        let (min_bytes, max_bytes) = decode_pm_chunk_min_max(ool, chunk, &physical_type);
+        let bloom_bitset = decode_pm_bloom_bitset(reader, row_group_index, column_idx);
+        let stats = StatsInput {
+            physical_type: &physical_type,
+            qdb_column_type: rf_desc.qdb_col_type,
+            is_written_by_questdb: written_by_qdb,
+            is_unsigned_parquet_int: col_desc.flags().is_unsigned_int(),
+            null_count,
+            num_values,
+            is_all_null_page: false,
+            min_bytes,
+            max_bytes,
+            bloom_bitset,
+        };
+        if can_skip_stats_by_rf(rf, &stats) {
+            return Ok(rf_idx as i32);
+        }
+    }
+
+    Ok(-2)
 }
 
 #[inline]
@@ -1650,6 +1717,180 @@ mod tests {
                 "inverted bounds in legacy _pm must decline op {op}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn can_skip_row_group_with_rf_singleton_bloom_and_attribution() -> ParquetResult<()> {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::types::SqlType;
+        use crate::kernel::held::{shared, Held, Shared};
+        use crate::kernel::row_store::{Field, RowRun};
+        use crate::kernel::runtime_filter::{
+            RuntimeFilter, RuntimeFilterKeySpec, RuntimeFilterSpec,
+        };
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        // Build RF with 100 even keys (0, 2, 4, ..., 198): exceeds MAX_EXACT_VALUES (64),
+        // so only ExactBitset + MinMax [0, 198] are active (no OP_EQ pushdown!).
+        let even_keys: Vec<i64> = (0..100).map(|i| i * 2).collect();
+        let spec = RuntimeFilterSpec::new(
+            &[RuntimeFilterKeySpec { ty: SqlType::LONG, is_null_equal: false }],
+            &alloc,
+        )
+        .unwrap();
+        let rf_many = Held::new_for_test(
+            shared(RuntimeFilter::new(spec, &alloc), &alloc).unwrap(),
+            alloc.clone(),
+        );
+        rf_many.value.begin_join_build(even_keys.len(), None);
+        let run = RowRun {
+            start: even_keys.as_ptr() as *const u8,
+            rows: even_keys.len(),
+        };
+        let field = Field { offset: 0, width: 8, ty: SqlType::LONG };
+        unsafe {
+            rf_many
+                .value
+                .ingest_join_run(run, 8, &[field], &[None])
+                .unwrap();
+        }
+        rf_many.value.finish_join_build();
+
+        // Build small RF with 2 keys {15, 25} for inline bloom test.
+        let small_keys = [15i64, 25i64];
+        let spec2 = RuntimeFilterSpec::new(
+            &[RuntimeFilterKeySpec { ty: SqlType::LONG, is_null_equal: false }],
+            &alloc,
+        )
+        .unwrap();
+        let rf_small = Held::new_for_test(
+            shared(RuntimeFilter::new(spec2, &alloc), &alloc).unwrap(),
+            alloc.clone(),
+        );
+        rf_small.value.begin_join_build(small_keys.len(), None);
+        let run2 = RowRun {
+            start: small_keys.as_ptr() as *const u8,
+            rows: small_keys.len(),
+        };
+        unsafe {
+            rf_small
+                .value
+                .ingest_join_run(run2, 8, &[field], &[None])
+                .unwrap();
+        }
+        rf_small.value.finish_join_build();
+
+        // Build `_pm` with 4 RGs:
+        // RG0: singleton [51, 51] (odd, inside [0, 198] -> skipped by rf_many ExactBitset!)
+        // RG1: singleton [50, 50] (even, inside [0, 198] -> kept by rf_many!)
+        // RG2: range [10, 30] with inline bloom containing only {10, 20, 30} -> skipped by rf_small Bloom!
+        // RG3: all-null RG -> skipped by non-null-equal RF!
+        let mut writer = ParquetMetaWriter::new();
+        writer
+            .designated_timestamp(-1)
+            .add_column(
+                "k",
+                0,
+                ColumnTypeTag::Long as i32,
+                ColumnFlags::new().with_repetition(FieldRepetition::Optional),
+                0,
+                PHYS_INT64,
+                0,
+                1,
+            )
+            .parquet_footer(0, 0);
+
+        let add_rg = |writer: &mut ParquetMetaWriter,
+                      num_rows: u64,
+                      null_count: u64,
+                      min: Option<i64>,
+                      max: Option<i64>,
+                      bloom_vals: Option<&[i64]>|
+         -> ParquetResult<()> {
+            let mut rg = RowGroupBlockBuilder::new(1);
+            rg.set_num_rows(num_rows);
+            let mut chunk = ColumnChunkRaw::zeroed();
+            chunk.codec = Codec::Uncompressed as u8;
+            chunk.num_values = num_rows;
+            chunk.null_count = null_count;
+            let mut sf = StatFlags::new().with_null_count();
+            if let (Some(lo), Some(hi)) = (min, max) {
+                sf = sf.with_min(true, true).with_max(true, true);
+                chunk.stat_sizes = encode_stat_sizes(8, 8);
+                chunk.min_stat = lo as u64;
+                chunk.max_stat = hi as u64;
+            }
+            chunk.stat_flags = sf.0;
+            rg.set_column_chunk(0, chunk)?;
+            writer.add_row_group(rg);
+            if let Some(vals) = bloom_vals {
+                let mut bitset = vec![0u8; 256];
+                for &v in vals {
+                    parquet2::bloom_filter::insert(
+                        &mut bitset,
+                        parquet2::bloom_filter::hash_native(v),
+                    );
+                }
+                writer.add_bloom_filter_to_last_row_group(0, &bitset)?;
+            }
+            Ok(())
+        };
+
+        add_rg(&mut writer, 100, 0, Some(51), Some(51), None)?;
+        add_rg(&mut writer, 100, 0, Some(50), Some(50), None)?;
+        add_rg(&mut writer, 100, 0, Some(10), Some(30), Some(&[10, 20, 30]))?;
+        add_rg(&mut writer, 100, 100, None, None, None)?;
+
+        let (pm, fo) = writer.finish()?;
+        let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+
+        let rf_many_desc = RfPageFilterDesc {
+            parquet_col_idx: 0,
+            qdb_col_type: SqlType::LONG.code(),
+            rf: &rf_many as *const Shared<RuntimeFilter>,
+        };
+        let rf_small_desc = RfPageFilterDesc {
+            parquet_col_idx: 0,
+            qdb_col_type: SqlType::LONG.code(),
+            rf: &rf_small as *const Shared<RuntimeFilter>,
+        };
+
+        // RG0 skipped by rf_many (index 0) via singleton ExactBitset even though 51 is in [0, 198].
+        assert_eq!(
+            can_skip_row_group_with_rf(&reader, 0, &[], 0, &[rf_many_desc])?,
+            0
+        );
+        // RG1 survives rf_many (-2), but static filter k > 100 skips it with -1!
+        assert_eq!(
+            can_skip_row_group_with_rf(&reader, 1, &[], 0, &[rf_many_desc])?,
+            -2
+        );
+        let static_val = 100i64;
+        let static_end = unsafe { (&static_val as *const i64).add(1) } as u64;
+        let static_gt = make_filter(
+            0,
+            1,
+            FILTER_OP_GT,
+            &static_val as *const i64 as u64,
+            ColumnTypeTag::Long as i32,
+        );
+        assert_eq!(
+            can_skip_row_group_with_rf(&reader, 1, &[static_gt], static_end, &[rf_many_desc])?,
+            -1
+        );
+        // RG2 survives rf_many (index 0), skipped by rf_small (index 1) via inline `_pm` Bloom!
+        assert_eq!(
+            can_skip_row_group_with_rf(&reader, 2, &[], 0, &[rf_many_desc, rf_small_desc])?,
+            1
+        );
+        // RG3 (all-null) skipped by non-null-equal rf_many (index 0).
+        assert_eq!(
+            can_skip_row_group_with_rf(&reader, 3, &[], 0, &[rf_many_desc])?,
+            0
+        );
         Ok(())
     }
 }

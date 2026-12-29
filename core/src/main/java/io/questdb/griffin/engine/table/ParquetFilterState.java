@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
@@ -126,20 +127,50 @@ public final class ParquetFilterState implements QuietCloseable {
     }
 
     public boolean canSkipRowGroup(int partitionIndex, int rowGroup, ParquetMetaFileReader metadata) {
-        if (filterBufEnd == -1) {
+        if (filterBufEnd == -1 && !hasRfPageFilters()) {
             return false;
         }
-        final boolean isNewDynamicRg = dynamicRowGroupListener != null
+        final boolean isNewDynamicRg = (dynamicRowGroupListener != null || rfPageStatsListener != null)
                 && (partitionIndex != lastDynamicCountedPartition || rowGroup != lastDynamicCountedRowGroup);
         if (isNewDynamicRg) {
             lastDynamicCountedPartition = partitionIndex;
             lastDynamicCountedRowGroup = rowGroup;
         }
-        final boolean isSkipped = isNewDynamicRg
-                ? ParquetRowGroupFilter.canSkipRowGroupWithDynamic(rowGroup, metadata, filterList, filterBufEnd,
-                        dynamicStaticEntryCount, dynamicConditionIndexes, dynamicStaticConditionCount,
-                        dynamicSingleFilterScratch, dynamicRowGroupListener)
-                : ParquetRowGroupFilter.canSkipRowGroup(rowGroup, metadata, filterList, filterBufEnd);
+        boolean isSkipped;
+        if (hasRfPageFilters()) {
+            final int code = evalRowGroupWithRf(rowGroup, metadata);
+            if (code == -1) {
+                isSkipped = true;
+            } else if (code >= 0) {
+                if (isNewDynamicRg && rfPageStatsListener != null && rfPageSourceIndexes != null && code < rfPageSourceIndexes.size()) {
+                    rfPageStatsListener.onDynamicRowGroupByRfIndex(rfPageSourceIndexes.getQuick(code));
+                }
+                isSkipped = true;
+            } else {
+                final boolean hasUnmatchedDynamic = filterBufEnd != -1
+                        && dynamicConditions != null && dynamicConditions.size() > 0
+                        && rfPageWriterIndexes != null
+                        && (rfPageSourceIndexes == null || rfPageSourceIndexes.size() < rfPageWriterIndexes.size());
+                if (hasUnmatchedDynamic) {
+                    isSkipped = isNewDynamicRg
+                            ? ParquetRowGroupFilter.canSkipRowGroupWithDynamic(rowGroup, metadata, filterList, filterBufEnd,
+                                    dynamicStaticEntryCount, dynamicConditionIndexes, dynamicStaticConditionCount,
+                                    dynamicSingleFilterScratch, dynamicRowGroupListener)
+                            : ParquetRowGroupFilter.canSkipRowGroup(rowGroup, metadata, filterList, filterBufEnd);
+                } else {
+                    if (isNewDynamicRg && rfPageStatsListener != null) {
+                        rfPageStatsListener.onDynamicRowGroupByRfIndex(-1);
+                    }
+                    isSkipped = false;
+                }
+            }
+        } else {
+            isSkipped = isNewDynamicRg
+                    ? ParquetRowGroupFilter.canSkipRowGroupWithDynamic(rowGroup, metadata, filterList, filterBufEnd,
+                            dynamicStaticEntryCount, dynamicConditionIndexes, dynamicStaticConditionCount,
+                            dynamicSingleFilterScratch, dynamicRowGroupListener)
+                    : ParquetRowGroupFilter.canSkipRowGroup(rowGroup, metadata, filterList, filterBufEnd);
+        }
         if (isSkipped) {
             if (partitionIndex != lastSkippedPartition || rowGroup != lastSkippedRowGroup) {
                 lastSkippedPartition = partitionIndex;
@@ -152,7 +183,47 @@ public final class ParquetFilterState implements QuietCloseable {
     }
 
     public boolean canSkipRowGroupStateless(int rowGroup, ParquetMetaFileReader metadata) {
+        if (hasRfPageFilters()) {
+            if (evalRowGroupWithRf(rowGroup, metadata) != -2) {
+                return true;
+            }
+        }
         return filterBufEnd != -1 && ParquetRowGroupFilter.canSkipRowGroup(rowGroup, metadata, filterList, filterBufEnd);
+    }
+
+    public static boolean isRfStatsTypeCompatible(int parquetType, int tableType) {
+        final int p = ColumnType.setDesignatedTimestampBit(parquetType, false);
+        final int t = ColumnType.setDesignatedTimestampBit(tableType, false);
+        if (p == t) {
+            return true;
+        }
+        return switch (p) {
+            case ColumnType.BYTE -> t == ColumnType.SHORT || t == ColumnType.INT || t == ColumnType.LONG;
+            case ColumnType.SHORT -> t == ColumnType.INT || t == ColumnType.LONG;
+            case ColumnType.INT -> t == ColumnType.LONG;
+            case ColumnType.DATE, ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO ->
+                    t == ColumnType.DATE || t == ColumnType.TIMESTAMP_MICRO || t == ColumnType.TIMESTAMP_NANO;
+            case ColumnType.SYMBOL, ColumnType.VARCHAR, ColumnType.STRING ->
+                    t == ColumnType.SYMBOL || t == ColumnType.VARCHAR || t == ColumnType.STRING;
+            default -> false;
+        };
+    }
+
+    private int evalRowGroupWithRf(int rowGroup, ParquetMetaFileReader metadata) {
+        final boolean hasStatic = hasStaticEntries();
+        final long savedPos = filterList != null ? filterList.size() : 0;
+        if (hasStatic) {
+            filterList.setPos((long) dynamicStaticEntryCount * ParquetRowGroupFilter.LONGS_PER_FILTER);
+        }
+        try {
+            final DirectLongList staticList = hasStatic ? filterList : null;
+            final long staticEnd = hasStatic ? filterBufEnd : 0;
+            return metadata.canSkipRowGroupWithRf(rowGroup, staticList, staticEnd, rfPageFilters);
+        } finally {
+            if (hasStatic) {
+                filterList.setPos(savedPos);
+            }
+        }
     }
 
     public void clearPendingSlices() {
@@ -318,17 +389,18 @@ public final class ParquetFilterState implements QuietCloseable {
                     if (parquetColIdx < 0) {
                         continue;
                     }
-                    final int colType = rfPageColumnTypes.getQuick(idx);
-                    if (metadata.getColumnType(parquetColIdx) != colType) {
+                    final int colType = ColumnType.setDesignatedTimestampBit(rfPageColumnTypes.getQuick(idx), false);
+                    final int parquetColType = ColumnType.setDesignatedTimestampBit(metadata.getColumnType(parquetColIdx), false);
+                    if (!isRfStatsTypeCompatible(parquetColType, colType)) {
                         continue;
                     }
-                    rfPageFilters.add((parquetColIdx & 0xFFFF_FFFFL) | ((long) colType << 32));
+                    rfPageFilters.add((parquetColIdx & 0xFFFF_FFFFL) | ((long) parquetColType << 32));
                     rfPageFilters.add(rfPageHandles.getQuick(idx));
                     rfPageSourceIndexes.add(idx);
                     if (hasStubs) {
                         rfPageFilterStubs.add(parquetColIdx & 0xFFFF_FFFFL);
                         rfPageFilterStubs.add(0);
-                        rfPageFilterStubs.add(colType);
+                        rfPageFilterStubs.add(parquetColType);
                     }
                 }
             } catch (CairoException e) {

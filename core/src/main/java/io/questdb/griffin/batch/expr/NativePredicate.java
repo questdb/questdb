@@ -201,7 +201,12 @@ public final class NativePredicate implements BatchPredicate {
     /** Tests the rows of {@code frame} on its dictionaries, see {@link NativeExpressionState#filterByDictionaries}. */
     public boolean filterByDictionaries(ParquetColumnResolver resolver, ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns, MorselFrame frame,
                                  int rowLo, int rowHi, ParquetDecodeProgress progress) {
-        return state.filterByDictionaries(resolver, filter, consumedColumns, frame, rowLo, rowHi, progress);
+        return state.filterByDictionaries(resolver, filter, consumedColumns, frame, rowLo, rowHi, progress, 0, -1);
+    }
+
+    public boolean filterByDictionaries(ParquetColumnResolver resolver, ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns, MorselFrame frame,
+                                 int rowLo, int rowHi, ParquetDecodeProgress progress, long initialKeptAddr, int initialKeptCount) {
+        return state.filterByDictionaries(resolver, filter, consumedColumns, frame, rowLo, rowHi, progress, initialKeptAddr, initialKeptCount);
     }
 
     /**

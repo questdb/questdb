@@ -379,6 +379,36 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         );
     }
 
+    /**
+     * Evaluates static {@code filters} and dynamic single-key runtime filters ({@code rfFilters}) against
+     * {@code _pm} row-group statistics and inline Bloom filters.
+     *
+     * @return {@code -2} to keep the row group, {@code -1} when skipped by static {@code filters}, or
+     * {@code rfIndex >= 0} when skipped by {@code rfFilters[rfIndex]}
+     */
+    public int canSkipRowGroupWithRf(
+            int rowGroupIndex,
+            @Nullable DirectLongList filters,
+            long filterBufEnd,
+            @Nullable DirectLongList rfFilters
+    ) {
+        final long filtersPtr = filters != null && filters.size() > 0 ? filters.getAddress() : 0;
+        final int filterCount = filters != null && filters.size() > 0
+                ? (int) (filters.size() / ParquetRowGroupFilter.LONGS_PER_FILTER)
+                : 0;
+        final long rfPtr = rfFilters != null && rfFilters.size() > 0 ? rfFilters.getAddress() : 0;
+        final int rfCount = rfFilters != null && rfFilters.size() > 0 ? (int) (rfFilters.size() >>> 1) : 0;
+        return canSkipRowGroupInMetaWithRf0(
+                getOrCreateNativeReaderPtr(),
+                rowGroupIndex,
+                filtersPtr,
+                filterCount,
+                filterBufEnd,
+                rfPtr,
+                rfCount
+        );
+    }
+
     public void clear() {
         synchronized (this) {
             if (nativeReaderPtr != 0) {
@@ -1515,6 +1545,16 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     );
 
     private static native void readPartitionMeta0(long ptr, long destAddr);
+
+    private static native int canSkipRowGroupInMetaWithRf0(
+            long ptr,
+            int rowGroupIndex,
+            long filtersPtr,
+            int filterCount,
+            long filterBufEnd,
+            long rfFiltersPtr,
+            int rfFilterCount
+    );
 
     /**
      * Returns the {@code seqTxn} of the footer the cached native reader is

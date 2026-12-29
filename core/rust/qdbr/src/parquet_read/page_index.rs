@@ -50,13 +50,17 @@ use crate::kernel::runtime_filter::minmax::{
 use crate::kernel::runtime_filter::{are_key_types_compatible, FilterState, RuntimeFilter};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_chunk::ByteRange;
-use crate::parquet_read::row_groups::ParquetDecoder;
+use crate::parquet_read::row_groups::{resize_signed_be, ParquetDecoder};
 use crate::parquet_read::{
     ColumnFilterPacked, ColumnFilterValues, FILTER_OP_BETWEEN, FILTER_OP_EQ, FILTER_OP_GE,
     FILTER_OP_GT, FILTER_OP_IS_NOT_NULL, FILTER_OP_IS_NULL, FILTER_OP_LE, FILTER_OP_LT,
 };
 
 const MILLIS_PER_DAY: i64 = 86_400_000;
+const MIN_MILLI_FOR_MICRO: i64 = i64::MIN / 1_000;
+const MAX_MILLI_FOR_MICRO: i64 = i64::MAX / 1_000;
+const MIN_MILLI_FOR_NANO: i64 = i64::MIN / 1_000_000;
+const MAX_MILLI_FOR_NANO: i64 = i64::MAX / 1_000_000;
 
 /// Single-key runtime filter descriptor passed to Parquet page-index pruning (`ColumnIndex` +
 /// `OffsetIndex`), supporting min/max range disjointness, null-page elimination, small exact-set
@@ -1646,7 +1650,7 @@ pub fn prune_row_group_pages_with_rf(
                 max_bytes,
                 bloom_bitset: &[],
             };
-            if can_skip_page_by_rf(rf, &stats) {
+            if can_skip_stats_by_rf(rf, &stats) {
                 pruned_pages += 1;
                 continue;
             }
@@ -1697,11 +1701,46 @@ pub fn prune_row_group_pages_with_rf(
     }
 }
 
-/// Evaluates whether a single Parquet data page can be skipped unconditionally using a published
-/// single-key [`RuntimeFilter`] (null-page elimination, small exact-set range pruning, typed
-/// min/max disjointness, and constant-page `ExactBitset`/`SplitBloom` lookup). Zero false
-/// negatives.
-pub(crate) fn can_skip_page_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) -> bool {
+#[inline]
+fn is_date_timestamp_pair(a: SqlType, b: SqlType) -> bool {
+    (a.tag() == sql_tag::DATE && b.tag() == sql_tag::TIMESTAMP)
+        || (a.tag() == sql_tag::TIMESTAMP && b.tag() == sql_tag::DATE)
+}
+
+#[inline]
+fn decode_signed_be_i64(bytes: &[u8]) -> i64 {
+    let sign = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+    let mut buf = [sign; 8];
+    buf[8 - bytes.len()..].copy_from_slice(bytes);
+    i64::from_be_bytes(buf)
+}
+
+#[inline]
+fn decode_signed_be_i128(bytes: &[u8]) -> i128 {
+    let sign = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+    let mut buf = [sign; 16];
+    buf[16 - bytes.len()..].copy_from_slice(bytes);
+    i128::from_be_bytes(buf)
+}
+
+#[inline]
+fn decode_signed_be_256(bytes: &[u8]) -> [u64; 4] {
+    let sign = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+    let mut buf = [sign; 32];
+    buf[32 - bytes.len()..].copy_from_slice(bytes);
+    [
+        u64::from_be_bytes(buf[0..8].try_into().unwrap()),
+        u64::from_be_bytes(buf[8..16].try_into().unwrap()),
+        u64::from_be_bytes(buf[16..24].try_into().unwrap()),
+        u64::from_be_bytes(buf[24..32].try_into().unwrap()),
+    ]
+}
+
+/// Evaluates whether a single Parquet row group or data page can be skipped unconditionally using
+/// a published single-key [`RuntimeFilter`] (null elimination, small exact-set range pruning,
+/// typed min/max disjointness, constant-chunk/page `ExactBitset`/`WordBloom` lookup, and
+/// row-group Parquet Bloom Filter probing). Zero false negatives.
+pub(crate) fn can_skip_stats_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) -> bool {
     let state = rf.state();
     if state == FilterState::Empty {
         return true;
@@ -1714,7 +1753,9 @@ pub(crate) fn can_skip_page_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) ->
     let qdb_column_type = stats.qdb_column_type;
     let filter_ty = rf.spec().primary_type();
     let probe_ty = SqlType::of(qdb_column_type);
-    if !are_key_types_compatible(filter_ty, probe_ty) {
+    if !are_key_types_compatible(filter_ty, probe_ty)
+        && !is_date_timestamp_pair(filter_ty, probe_ty)
+    {
         return false;
     }
     let col_type_tag = qdb_column_type & 0xFF;
@@ -1733,6 +1774,10 @@ pub(crate) fn can_skip_page_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) ->
     let is_third_party_unsigned = !is_qdb_unsigned && stats.is_unsigned_parquet_int;
 
     if is_all_null {
+        if col_type_tag == ColumnTypeTag::Boolean as i32 {
+            // Def-level-0 column top on BOOLEAN decodes to `false` (0).
+            return !rf.has_non_null() || !rf.contains_int_word(0);
+        }
         if ParquetDecoder::has_matchable_zero_nulls(qdb_column_type, true) {
             if is_char && passes_null {
                 return false;
@@ -1763,7 +1808,7 @@ pub(crate) fn can_skip_page_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) ->
         return false;
     }
     if !rf.has_non_null() {
-        // Null-only build: skip any page proven to hold zero SQL NULLs.
+        // Null-only build: skip any page/group proven to hold zero SQL NULLs.
         return has_no_sql_nulls;
     }
     if is_third_party_unsigned {
@@ -1785,316 +1830,881 @@ pub(crate) fn can_skip_page_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) ->
     } else {
         (stats.min_bytes, stats.max_bytes)
     };
-    let (Some(min_b), Some(max_b)) = (min_bytes, max_bytes) else {
-        return false;
-    };
 
-    let is_constant = min_b == max_b && !min_b.is_empty();
-
-    match stats.physical_type {
-        PhysicalType::Int32 if is_ipv4 || is_char => {
-            if min_b.len() < 4 || max_b.len() < 4 {
-                return false;
-            }
-            let raw_min = i32::from_le_bytes(min_b[..4].try_into().unwrap());
-            let raw_max = i32::from_le_bytes(max_b[..4].try_into().unwrap());
-            if is_char && !stats.is_written_by_questdb && (raw_min < 0 || raw_max > u16::MAX as i32)
-            {
-                return false;
-            }
-            let p_min = raw_min as u32;
-            let p_max = raw_max as u32;
-            if p_min > p_max {
-                return false;
-            }
-            if let Some((_, MinMax::Unsigned32 { min, max })) = rf.minmax() {
-                if p_max < *min || p_min > *max {
-                    return true;
+    if let (Some(min_b), Some(max_b)) = (min_bytes, max_bytes) {
+        let is_constant = min_b == max_b && !min_b.is_empty();
+        let skipped_by_minmax = match stats.physical_type {
+            PhysicalType::Boolean => {
+                if min_b.is_empty() || max_b.is_empty() || filter_ty.tag() != sql_tag::BOOLEAN {
+                    false
+                } else {
+                    let raw_min = i64::from(min_b[0] != 0);
+                    let raw_max = i64::from(max_b[0] != 0);
+                    if raw_min > raw_max {
+                        false
+                    } else {
+                        // Def-level-0 column top rows on BOOLEAN decode to `false` (0).
+                        let p_min = if has_parquet_nulls { 0 } else { raw_min };
+                        let p_max = raw_max;
+                        can_skip_signed64_page(rf, probe_ty, p_min, p_max, p_min == p_max)
+                    }
                 }
             }
-            if let Some(exact) = rf.exact_values() {
-                if exact.value_width() == 4 || exact.value_width() == 2 {
-                    let mut any_in = false;
-                    for chunk in exact.data().chunks_exact(exact.value_width()) {
-                        let v = if exact.value_width() == 4 {
-                            u32::from_le_bytes(chunk.try_into().unwrap())
+            PhysicalType::Int32 if is_ipv4 || is_char => {
+                if min_b.len() < 4 || max_b.len() < 4 {
+                    false
+                } else {
+                    let raw_min = i32::from_le_bytes(min_b[..4].try_into().unwrap());
+                    let raw_max = i32::from_le_bytes(max_b[..4].try_into().unwrap());
+                    if is_char
+                        && !stats.is_written_by_questdb
+                        && (raw_min < 0 || raw_max > u16::MAX as i32)
+                    {
+                        false
+                    } else {
+                        let p_min = raw_min as u32;
+                        let p_max = raw_max as u32;
+                        if p_min > p_max {
+                            false
                         } else {
-                            u16::from_le_bytes(chunk.try_into().unwrap()) as u32
+                            let mut skip = false;
+                            if let Some((_, MinMax::Unsigned32 { min, max })) = rf.minmax() {
+                                if p_max < *min || p_min > *max {
+                                    skip = true;
+                                }
+                            }
+                            if !skip {
+                                if let Some(exact) = rf.exact_values() {
+                                    if exact.value_width() == 4 || exact.value_width() == 2 {
+                                        let mut any_in = false;
+                                        for chunk in exact.data().chunks_exact(exact.value_width())
+                                        {
+                                            let v = if exact.value_width() == 4 {
+                                                u32::from_le_bytes(chunk.try_into().unwrap())
+                                            } else {
+                                                u16::from_le_bytes(chunk.try_into().unwrap()) as u32
+                                            };
+                                            if v >= p_min && v <= p_max {
+                                                any_in = true;
+                                                break;
+                                            }
+                                        }
+                                        if !any_in {
+                                            skip = true;
+                                        }
+                                    }
+                                }
+                            }
+                            skip || (is_constant && !rf.contains_int_word(p_min as u64))
+                        }
+                    }
+                }
+            }
+            PhysicalType::Int32 => {
+                if min_b.len() < 4 || max_b.len() < 4 {
+                    false
+                } else {
+                    let raw_min = i32::from_le_bytes(min_b[..4].try_into().unwrap());
+                    let raw_max = i32::from_le_bytes(max_b[..4].try_into().unwrap());
+                    let invalid_narrow = !stats.is_written_by_questdb
+                        && match probe_ty.tag() {
+                            sql_tag::BYTE => raw_min < i8::MIN as i32 || raw_max > i8::MAX as i32,
+                            sql_tag::SHORT => {
+                                raw_min < i16::MIN as i32 || raw_max > i16::MAX as i32
+                            }
+                            _ => false,
                         };
-                        if v >= p_min && v <= p_max {
-                            any_in = true;
-                            break;
+                    if raw_min > raw_max || invalid_narrow {
+                        false
+                    } else if probe_ty.tag() == sql_tag::DATE {
+                        match (
+                            (raw_min as i64).checked_mul(MILLIS_PER_DAY),
+                            (raw_max as i64).checked_mul(MILLIS_PER_DAY),
+                        ) {
+                            (Some(lo), Some(hi)) => {
+                                can_skip_signed64_page(rf, probe_ty, lo, hi, is_constant)
+                            }
+                            _ => false,
                         }
-                    }
-                    if !any_in {
-                        return true;
-                    }
-                }
-            }
-            is_constant && !rf.contains_int_word(p_min as u64)
-        }
-        PhysicalType::Int32 => {
-            if min_b.len() < 4 || max_b.len() < 4 {
-                return false;
-            }
-            let raw_min = i32::from_le_bytes(min_b[..4].try_into().unwrap());
-            let raw_max = i32::from_le_bytes(max_b[..4].try_into().unwrap());
-            if raw_min > raw_max {
-                return false;
-            }
-            if !stats.is_written_by_questdb {
-                match probe_ty.tag() {
-                    sql_tag::BYTE if raw_min < i8::MIN as i32 || raw_max > i8::MAX as i32 => {
-                        return false;
-                    }
-                    sql_tag::SHORT if raw_min < i16::MIN as i32 || raw_max > i16::MAX as i32 => {
-                        return false;
-                    }
-                    _ => {}
-                }
-            }
-            let (p_min, p_max) = if probe_ty.tag() == sql_tag::DATE {
-                let (Some(lo), Some(hi)) = (
-                    (raw_min as i64).checked_mul(MILLIS_PER_DAY),
-                    (raw_max as i64).checked_mul(MILLIS_PER_DAY),
-                ) else {
-                    return false;
-                };
-                (lo, hi)
-            } else {
-                (raw_min as i64, raw_max as i64)
-            };
-            can_skip_signed64_page(rf, probe_ty, p_min, p_max, is_constant)
-        }
-        PhysicalType::Int64 => {
-            if min_b.len() < 8 || max_b.len() < 8 {
-                return false;
-            }
-            let p_min = i64::from_le_bytes(min_b[..8].try_into().unwrap());
-            let p_max = i64::from_le_bytes(max_b[..8].try_into().unwrap());
-            if p_min > p_max {
-                return false;
-            }
-            can_skip_signed64_page(rf, probe_ty, p_min, p_max, is_constant)
-        }
-        PhysicalType::Float => {
-            if min_b.len() < 4 || max_b.len() < 4 || filter_ty.tag() != sql_tag::FLOAT {
-                return false;
-            }
-            let p_min = f32::from_le_bytes(min_b[..4].try_into().unwrap());
-            let p_max = f32::from_le_bytes(max_b[..4].try_into().unwrap());
-            if p_min.is_nan() || p_max.is_nan() || p_min > p_max {
-                return false;
-            }
-            if let Some((_, MinMax::Float64 { min, max, has_finite, has_neg_inf, has_pos_inf })) =
-                rf.minmax()
-            {
-                let lo = p_min as f64;
-                let hi = p_max as f64;
-                let hits_finite = *has_finite && hi >= *min && lo <= *max;
-                let hits_neg_inf = *has_neg_inf && lo == f64::NEG_INFINITY;
-                let hits_pos_inf = *has_pos_inf && hi == f64::INFINITY;
-                if !hits_finite && !hits_neg_inf && !hits_pos_inf {
-                    return true;
-                }
-            }
-            if is_constant {
-                let bits = p_min.to_bits() as u64;
-                if p_min == 0.0 {
-                    if !rf.contains_float_bits(0.0f32.to_bits() as u64)
-                        && !rf.contains_float_bits((-0.0f32).to_bits() as u64)
-                    {
-                        return true;
-                    }
-                } else if !rf.contains_float_bits(bits) {
-                    return true;
-                }
-            }
-            false
-        }
-        PhysicalType::Double => {
-            if min_b.len() < 8 || max_b.len() < 8 || filter_ty.tag() != sql_tag::DOUBLE {
-                return false;
-            }
-            let p_min = f64::from_le_bytes(min_b[..8].try_into().unwrap());
-            let p_max = f64::from_le_bytes(max_b[..8].try_into().unwrap());
-            if p_min.is_nan() || p_max.is_nan() || p_min > p_max {
-                return false;
-            }
-            if let Some((_, MinMax::Float64 { min, max, has_finite, has_neg_inf, has_pos_inf })) =
-                rf.minmax()
-            {
-                let hits_finite = *has_finite && p_max >= *min && p_min <= *max;
-                let hits_neg_inf = *has_neg_inf && p_min == f64::NEG_INFINITY;
-                let hits_pos_inf = *has_pos_inf && p_max == f64::INFINITY;
-                if !hits_finite && !hits_neg_inf && !hits_pos_inf {
-                    return true;
-                }
-            }
-            if is_constant {
-                if p_min == 0.0 {
-                    if !rf.contains_float_bits(0.0f64.to_bits())
-                        && !rf.contains_float_bits((-0.0f64).to_bits())
-                    {
-                        return true;
-                    }
-                } else if !rf.contains_float_bits(p_min.to_bits()) {
-                    return true;
-                }
-            }
-            false
-        }
-        PhysicalType::ByteArray => {
-            if min_b > max_b || !filter_ty.is_text() {
-                return false;
-            }
-            if let Some(exact) = rf.exact_values() {
-                if exact.value_width() == 0 {
-                    let offsets = exact.offsets();
-                    let data = exact.data();
-                    let mut any_in = false;
-                    for i in 0..exact.count() {
-                        let s = offsets[i] as usize;
-                        let e = offsets[i + 1] as usize;
-                        let val = &data[s..e];
-                        if val >= min_b && val <= max_b {
-                            any_in = true;
-                            break;
-                        }
-                    }
-                    if !any_in {
-                        return true;
+                    } else {
+                        can_skip_signed64_page(
+                            rf,
+                            probe_ty,
+                            raw_min as i64,
+                            raw_max as i64,
+                            is_constant,
+                        )
                     }
                 }
             }
-            if let Some((_, MinMax::TextPrefix { min, min_len, max, max_len, max_truncated, .. })) =
-                rf.minmax()
-            {
-                let rf_min = &min[..*min_len as usize];
-                if max_b < rf_min {
-                    return true;
-                }
-                let rf_max = &max[..*max_len as usize];
-                if *max_truncated {
-                    let cmp_len = min_b.len().min(rf_max.len());
-                    if &min_b[..cmp_len] > rf_max {
-                        return true;
-                    }
-                } else if min_b > rf_max {
-                    return true;
+            PhysicalType::Int64 => {
+                if min_b.len() < 8 || max_b.len() < 8 {
+                    false
+                } else {
+                    let p_min = i64::from_le_bytes(min_b[..8].try_into().unwrap());
+                    let p_max = i64::from_le_bytes(max_b[..8].try_into().unwrap());
+                    p_min <= p_max
+                        && can_skip_signed64_page(rf, probe_ty, p_min, p_max, is_constant)
                 }
             }
-            is_constant && !rf.contains_utf8(min_b)
-        }
-        PhysicalType::FixedLenByteArray(len) => {
-            if min_b.len() != *len || max_b.len() != *len {
-                return false;
-            }
-            match (probe_ty.tag(), *len) {
-                (sql_tag::UUID, 16) if filter_ty.tag() == sql_tag::UUID => {
-                    let min_hi = u64::from_be_bytes(min_b[..8].try_into().unwrap());
-                    let min_lo = u64::from_be_bytes(min_b[8..16].try_into().unwrap());
-                    let max_hi = u64::from_be_bytes(max_b[..8].try_into().unwrap());
-                    let max_lo = u64::from_be_bytes(max_b[8..16].try_into().unwrap());
-                    if (min_hi, min_lo) > (max_hi, max_lo) {
-                        return false;
-                    }
-                    if let Some((
-                        _,
-                        MinMax::Unsigned128 {
-                            min_hi: r_min_hi,
-                            min_lo: r_min_lo,
-                            max_hi: r_max_hi,
-                            max_lo: r_max_lo,
-                        },
-                    )) = rf.minmax()
-                    {
-                        if (max_hi, max_lo) < (*r_min_hi, *r_min_lo)
-                            || (min_hi, min_lo) > (*r_max_hi, *r_max_lo)
+            PhysicalType::Float => {
+                if min_b.len() < 4 || max_b.len() < 4 || filter_ty.tag() != sql_tag::FLOAT {
+                    false
+                } else {
+                    let p_min = f32::from_le_bytes(min_b[..4].try_into().unwrap());
+                    let p_max = f32::from_le_bytes(max_b[..4].try_into().unwrap());
+                    if p_min.is_nan() || p_max.is_nan() || p_min > p_max {
+                        false
+                    } else {
+                        let mut skip = false;
+                        if let Some((
+                            _,
+                            MinMax::Float64 { min, max, has_finite, has_neg_inf, has_pos_inf },
+                        )) = rf.minmax()
                         {
-                            return true;
+                            let lo = p_min as f64;
+                            let hi = p_max as f64;
+                            let hits_finite = *has_finite && hi >= *min && lo <= *max;
+                            let hits_neg_inf = *has_neg_inf && lo == f64::NEG_INFINITY;
+                            let hits_pos_inf = *has_pos_inf && hi == f64::INFINITY;
+                            if !hits_finite && !hits_neg_inf && !hits_pos_inf {
+                                skip = true;
+                            }
                         }
-                    }
-                    is_constant && !rf.contains_pair_words([min_lo, min_hi])
-                }
-                (sql_tag::DECIMAL8, 1) => {
-                    let lo = min_b[0] as i8 as i64;
-                    let hi = max_b[0] as i8 as i64;
-                    lo <= hi && can_skip_signed64_page(rf, probe_ty, lo, hi, is_constant)
-                }
-                (sql_tag::DECIMAL16, 2) => {
-                    let lo = i16::from_be_bytes(min_b.try_into().unwrap()) as i64;
-                    let hi = i16::from_be_bytes(max_b.try_into().unwrap()) as i64;
-                    lo <= hi && can_skip_signed64_page(rf, probe_ty, lo, hi, is_constant)
-                }
-                (sql_tag::DECIMAL32, 4) => {
-                    let lo = i32::from_be_bytes(min_b.try_into().unwrap()) as i64;
-                    let hi = i32::from_be_bytes(max_b.try_into().unwrap()) as i64;
-                    lo <= hi && can_skip_signed64_page(rf, probe_ty, lo, hi, is_constant)
-                }
-                (sql_tag::DECIMAL64, 8) => {
-                    let lo = i64::from_be_bytes(min_b.try_into().unwrap());
-                    let hi = i64::from_be_bytes(max_b.try_into().unwrap());
-                    lo <= hi && can_skip_signed64_page(rf, probe_ty, lo, hi, is_constant)
-                }
-                (sql_tag::DECIMAL128, 16) => {
-                    let lo = i128::from_be_bytes(min_b.try_into().unwrap());
-                    let hi = i128::from_be_bytes(max_b.try_into().unwrap());
-                    if lo > hi {
-                        return false;
-                    }
-                    if let Some((_, MinMax::Signed128 { min, max })) = rf.minmax() {
-                        if hi < *min || lo > *max {
-                            return true;
+                        if !skip {
+                            if let Some(exact) = rf.exact_values() {
+                                if exact.value_width() == 4 {
+                                    let mut any_in = false;
+                                    for chunk in exact.data().as_chunks::<4>().0 {
+                                        let v = f32::from_le_bytes(*chunk);
+                                        if !v.is_nan() && v >= p_min && v <= p_max {
+                                            any_in = true;
+                                            break;
+                                        }
+                                    }
+                                    if !any_in {
+                                        skip = true;
+                                    }
+                                }
+                            }
                         }
+                        if !skip && is_constant {
+                            if p_min == 0.0 {
+                                if !rf.contains_float_bits(0.0f32.to_bits() as u64)
+                                    && !rf.contains_float_bits((-0.0f32).to_bits() as u64)
+                                {
+                                    skip = true;
+                                }
+                            } else if !rf.contains_float_bits(p_min.to_bits() as u64) {
+                                skip = true;
+                            }
+                        }
+                        skip
                     }
+                }
+            }
+            PhysicalType::Double => {
+                if min_b.len() < 8 || max_b.len() < 8 || filter_ty.tag() != sql_tag::DOUBLE {
+                    false
+                } else {
+                    let p_min = f64::from_le_bytes(min_b[..8].try_into().unwrap());
+                    let p_max = f64::from_le_bytes(max_b[..8].try_into().unwrap());
+                    if p_min.is_nan() || p_max.is_nan() || p_min > p_max {
+                        false
+                    } else {
+                        let mut skip = false;
+                        if let Some((
+                            _,
+                            MinMax::Float64 { min, max, has_finite, has_neg_inf, has_pos_inf },
+                        )) = rf.minmax()
+                        {
+                            let hits_finite = *has_finite && p_max >= *min && p_min <= *max;
+                            let hits_neg_inf = *has_neg_inf && p_min == f64::NEG_INFINITY;
+                            let hits_pos_inf = *has_pos_inf && p_max == f64::INFINITY;
+                            if !hits_finite && !hits_neg_inf && !hits_pos_inf {
+                                skip = true;
+                            }
+                        }
+                        if !skip {
+                            if let Some(exact) = rf.exact_values() {
+                                if exact.value_width() == 8 {
+                                    let mut any_in = false;
+                                    for chunk in exact.data().as_chunks::<8>().0 {
+                                        let v = f64::from_le_bytes(*chunk);
+                                        if !v.is_nan() && v >= p_min && v <= p_max {
+                                            any_in = true;
+                                            break;
+                                        }
+                                    }
+                                    if !any_in {
+                                        skip = true;
+                                    }
+                                }
+                            }
+                        }
+                        if !skip && is_constant {
+                            if p_min == 0.0 {
+                                if !rf.contains_float_bits(0.0f64.to_bits())
+                                    && !rf.contains_float_bits((-0.0f64).to_bits())
+                                {
+                                    skip = true;
+                                }
+                            } else if !rf.contains_float_bits(p_min.to_bits()) {
+                                skip = true;
+                            }
+                        }
+                        skip
+                    }
+                }
+            }
+            PhysicalType::ByteArray => {
+                if min_b > max_b || !filter_ty.is_text() {
+                    false
+                } else {
+                    let mut skip = false;
                     if let Some(exact) = rf.exact_values() {
-                        if exact.value_width() == 16 {
+                        if exact.value_width() == 0 {
+                            let offsets = exact.offsets();
+                            let data = exact.data();
                             let mut any_in = false;
-                            for chunk in exact.data().as_chunks::<16>().0 {
-                                let w0 = u64::from_le_bytes(chunk[..8].try_into().unwrap());
-                                let w1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
-                                let v = decimal128_to_i128([w0, w1]);
-                                if v >= lo && v <= hi {
+                            for i in 0..exact.count() {
+                                let s = offsets[i] as usize;
+                                let e = offsets[i + 1] as usize;
+                                let val = &data[s..e];
+                                if val >= min_b && val <= max_b {
                                     any_in = true;
                                     break;
                                 }
                             }
                             if !any_in {
-                                return true;
+                                skip = true;
                             }
                         }
                     }
-                    is_constant && !rf.contains_pair_words(i128_to_decimal128(lo))
-                }
-                (sql_tag::DECIMAL256, 32) => {
-                    let lo = [
-                        u64::from_be_bytes(min_b[0..8].try_into().unwrap()),
-                        u64::from_be_bytes(min_b[8..16].try_into().unwrap()),
-                        u64::from_be_bytes(min_b[16..24].try_into().unwrap()),
-                        u64::from_be_bytes(min_b[24..32].try_into().unwrap()),
-                    ];
-                    let hi = [
-                        u64::from_be_bytes(max_b[0..8].try_into().unwrap()),
-                        u64::from_be_bytes(max_b[8..16].try_into().unwrap()),
-                        u64::from_be_bytes(max_b[16..24].try_into().unwrap()),
-                        u64::from_be_bytes(max_b[24..32].try_into().unwrap()),
-                    ];
-                    if cmp_decimal256(lo, hi).is_gt() {
-                        return false;
-                    }
-                    if let Some((_, MinMax::Signed256 { min, max })) = rf.minmax() {
-                        if cmp_decimal256(hi, *min).is_lt() || cmp_decimal256(lo, *max).is_gt() {
-                            return true;
+                    if !skip {
+                        if let Some((
+                            _,
+                            MinMax::TextPrefix {
+                                min, min_len, max, max_len, max_truncated, ..
+                            },
+                        )) = rf.minmax()
+                        {
+                            let rf_min = &min[..*min_len as usize];
+                            let rf_max = &max[..*max_len as usize];
+                            if max_b < rf_min {
+                                skip = true;
+                            } else if *max_truncated {
+                                let cmp_len = min_b.len().min(rf_max.len());
+                                if &min_b[..cmp_len] > rf_max {
+                                    skip = true;
+                                }
+                            } else if min_b > rf_max {
+                                skip = true;
+                            }
                         }
                     }
-                    is_constant && !rf.contains_quad_words(lo)
+                    skip || (is_constant && !rf.contains_utf8(min_b))
+                }
+            }
+            PhysicalType::FixedLenByteArray(len) => {
+                if min_b.len() != *len || max_b.len() != *len {
+                    false
+                } else {
+                    match (probe_ty.tag(), *len) {
+                        (sql_tag::UUID, 16) if filter_ty.tag() == sql_tag::UUID => {
+                            let min_hi = u64::from_be_bytes(min_b[..8].try_into().unwrap());
+                            let min_lo = u64::from_be_bytes(min_b[8..16].try_into().unwrap());
+                            let max_hi = u64::from_be_bytes(max_b[..8].try_into().unwrap());
+                            let max_lo = u64::from_be_bytes(max_b[8..16].try_into().unwrap());
+                            if (min_hi, min_lo) > (max_hi, max_lo) {
+                                false
+                            } else {
+                                let mut skip = false;
+                                if let Some((
+                                    _,
+                                    MinMax::Unsigned128 {
+                                        min_hi: r_min_hi,
+                                        min_lo: r_min_lo,
+                                        max_hi: r_max_hi,
+                                        max_lo: r_max_lo,
+                                    },
+                                )) = rf.minmax()
+                                {
+                                    if (max_hi, max_lo) < (*r_min_hi, *r_min_lo)
+                                        || (min_hi, min_lo) > (*r_max_hi, *r_max_lo)
+                                    {
+                                        skip = true;
+                                    }
+                                }
+                                if !skip {
+                                    if let Some(exact) = rf.exact_values() {
+                                        if exact.value_width() == 16 {
+                                            let mut any_in = false;
+                                            for chunk in exact.data().as_chunks::<16>().0 {
+                                                let lo = u64::from_le_bytes(
+                                                    chunk[..8].try_into().unwrap(),
+                                                );
+                                                let hi = u64::from_le_bytes(
+                                                    chunk[8..16].try_into().unwrap(),
+                                                );
+                                                if (hi, lo) >= (min_hi, min_lo)
+                                                    && (hi, lo) <= (max_hi, max_lo)
+                                                {
+                                                    any_in = true;
+                                                    break;
+                                                }
+                                            }
+                                            if !any_in {
+                                                skip = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                skip || (is_constant && !rf.contains_pair_words([min_lo, min_hi]))
+                            }
+                        }
+                        (
+                            sql_tag::DECIMAL8
+                            | sql_tag::DECIMAL16
+                            | sql_tag::DECIMAL32
+                            | sql_tag::DECIMAL64,
+                            1..=8,
+                        ) => {
+                            let lo = decode_signed_be_i64(min_b);
+                            let hi = decode_signed_be_i64(max_b);
+                            lo <= hi && can_skip_signed64_page(rf, probe_ty, lo, hi, is_constant)
+                        }
+                        (sql_tag::DECIMAL128, 1..=16) => {
+                            let lo = decode_signed_be_i128(min_b);
+                            let hi = decode_signed_be_i128(max_b);
+                            if lo > hi {
+                                false
+                            } else {
+                                let mut skip = false;
+                                if let Some((_, MinMax::Signed128 { min, max })) = rf.minmax() {
+                                    if hi < *min || lo > *max {
+                                        skip = true;
+                                    }
+                                }
+                                if !skip {
+                                    if let Some(exact) = rf.exact_values() {
+                                        if exact.value_width() == 16 {
+                                            let mut any_in = false;
+                                            for chunk in exact.data().as_chunks::<16>().0 {
+                                                let w0 = u64::from_le_bytes(
+                                                    chunk[..8].try_into().unwrap(),
+                                                );
+                                                let w1 = u64::from_le_bytes(
+                                                    chunk[8..16].try_into().unwrap(),
+                                                );
+                                                let v = decimal128_to_i128([w0, w1]);
+                                                if v >= lo && v <= hi {
+                                                    any_in = true;
+                                                    break;
+                                                }
+                                            }
+                                            if !any_in {
+                                                skip = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                skip || (is_constant
+                                    && !rf.contains_pair_words(i128_to_decimal128(lo)))
+                            }
+                        }
+                        (sql_tag::DECIMAL256, 1..=32) => {
+                            let lo = decode_signed_be_256(min_b);
+                            let hi = decode_signed_be_256(max_b);
+                            if cmp_decimal256(lo, hi).is_gt() {
+                                false
+                            } else {
+                                let mut skip = false;
+                                if let Some((_, MinMax::Signed256 { min, max })) = rf.minmax() {
+                                    if cmp_decimal256(hi, *min).is_lt()
+                                        || cmp_decimal256(lo, *max).is_gt()
+                                    {
+                                        skip = true;
+                                    }
+                                }
+                                if !skip {
+                                    if let Some(exact) = rf.exact_values() {
+                                        if exact.value_width() == 32 {
+                                            let mut any_in = false;
+                                            for chunk in exact.data().as_chunks::<32>().0 {
+                                                let v = [
+                                                    u64::from_le_bytes(
+                                                        chunk[0..8].try_into().unwrap(),
+                                                    ),
+                                                    u64::from_le_bytes(
+                                                        chunk[8..16].try_into().unwrap(),
+                                                    ),
+                                                    u64::from_le_bytes(
+                                                        chunk[16..24].try_into().unwrap(),
+                                                    ),
+                                                    u64::from_le_bytes(
+                                                        chunk[24..32].try_into().unwrap(),
+                                                    ),
+                                                ];
+                                                if !cmp_decimal256(v, lo).is_lt()
+                                                    && !cmp_decimal256(v, hi).is_gt()
+                                                {
+                                                    any_in = true;
+                                                    break;
+                                                }
+                                            }
+                                            if !any_in {
+                                                skip = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                skip || (is_constant && !rf.contains_quad_words(lo))
+                            }
+                        }
+                        _ => false,
+                    }
+                }
+            }
+            _ => false,
+        };
+        if skipped_by_minmax {
+            return true;
+        }
+    }
+
+    can_skip_bloom_by_rf(rf, stats, has_implicit_zeros)
+}
+
+#[cfg(test)]
+pub(crate) fn can_skip_page_by_rf(rf: &RuntimeFilter, stats: &StatsInput<'_>) -> bool {
+    can_skip_stats_by_rf(rf, stats)
+}
+
+/// Probes a row-group Parquet Bloom Filter bitset with a single-key [`RuntimeFilter`]'s small
+/// exact value set (`<= 64` distinct keys) or singleton min/max (`min == max`). Returns `true`
+/// iff every candidate key in `rf` is proven absent from `stats.bloom_bitset`.
+fn can_skip_bloom_by_rf(
+    rf: &RuntimeFilter,
+    stats: &StatsInput<'_>,
+    has_implicit_zeros: bool,
+) -> bool {
+    let bitset = stats.bloom_bitset;
+    if bitset.len() < 32 || !bitset.len().is_multiple_of(32) {
+        return false;
+    }
+    if has_implicit_zeros && rf.contains_int_word(0) {
+        // Def-level-0 column-top rows decode to 0 and were never hashed into the Parquet bloom set.
+        return false;
+    }
+
+    let filter_ty = rf.spec().primary_type();
+    let probe_ty = SqlType::of(stats.qdb_column_type);
+    let phys = stats.physical_type;
+    let is_decimal = ParquetDecoder::decimal_filter_size(stats.qdb_column_type).is_some();
+
+    let probe_signed64 = |v_filter: i64| -> Option<bool> {
+        let v_probe =
+            if filter_ty == SqlType::TIMESTAMP_MICRO && probe_ty == SqlType::TIMESTAMP_NANO {
+                match micro_to_exact_nano(v_filter) {
+                    Some(n) => n,
+                    None => return Some(false),
+                }
+            } else if filter_ty == SqlType::TIMESTAMP_NANO && probe_ty == SqlType::TIMESTAMP_MICRO {
+                match nano_to_exact_micro(v_filter) {
+                    Some(m) => m,
+                    None => return Some(false),
+                }
+            } else if filter_ty.tag() == sql_tag::DATE && probe_ty == SqlType::TIMESTAMP_MICRO {
+                if !(MIN_MILLI_FOR_MICRO..=MAX_MILLI_FOR_MICRO).contains(&v_filter) {
+                    return Some(false);
+                }
+                v_filter * 1_000
+            } else if filter_ty.tag() == sql_tag::DATE && probe_ty == SqlType::TIMESTAMP_NANO {
+                if !(MIN_MILLI_FOR_NANO..=MAX_MILLI_FOR_NANO).contains(&v_filter) {
+                    return Some(false);
+                }
+                v_filter * 1_000_000
+            } else if filter_ty == SqlType::TIMESTAMP_MICRO && probe_ty.tag() == sql_tag::DATE {
+                if v_filter.rem_euclid(1_000) != 0 {
+                    return Some(false);
+                }
+                v_filter.div_euclid(1_000)
+            } else if filter_ty == SqlType::TIMESTAMP_NANO && probe_ty.tag() == sql_tag::DATE {
+                if v_filter.rem_euclid(1_000_000) != 0 {
+                    return Some(false);
+                }
+                v_filter.div_euclid(1_000_000)
+            } else {
+                v_filter
+            };
+
+        if probe_ty.tag() == sql_tag::DATE && matches!(phys, PhysicalType::Int32) {
+            if v_probe.rem_euclid(MILLIS_PER_DAY) != 0 {
+                return Some(false);
+            }
+            let Ok(days) = i32::try_from(v_probe.div_euclid(MILLIS_PER_DAY)) else {
+                return Some(false);
+            };
+            return Some(parquet2::bloom_filter::is_in_set(
+                bitset,
+                parquet2::bloom_filter::hash_native(days),
+            ));
+        }
+
+        match phys {
+            PhysicalType::Int32 => {
+                let Ok(v32) = i32::try_from(v_probe) else {
+                    return Some(false);
+                };
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_native(v32),
+                ))
+            }
+            PhysicalType::Int64 => Some(parquet2::bloom_filter::is_in_set(
+                bitset,
+                parquet2::bloom_filter::hash_native(v_probe),
+            )),
+            PhysicalType::FixedLenByteArray(len) if is_decimal && (1..=32).contains(len) => {
+                let be = v_probe.to_be_bytes();
+                let mut buf = [0u8; 32];
+                if !resize_signed_be(&be, &mut buf[..*len]) {
+                    return Some(false);
+                }
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_byte(&buf[..*len]),
+                ))
+            }
+            _ => None,
+        }
+    };
+
+    let probe_u32 = |v: u32| -> Option<bool> {
+        match phys {
+            PhysicalType::Int32 => Some(parquet2::bloom_filter::is_in_set(
+                bitset,
+                parquet2::bloom_filter::hash_native(v as i32),
+            )),
+            _ => None,
+        }
+    };
+
+    let probe_f32 = |v: f32| -> Option<bool> {
+        match phys {
+            PhysicalType::Float => {
+                let norm = if v == 0.0 { 0.0f32 } else { v };
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_native(norm),
+                ))
+            }
+            _ => None,
+        }
+    };
+
+    let probe_f64 = |v: f64| -> Option<bool> {
+        match phys {
+            PhysicalType::Double => {
+                let norm = if v == 0.0 { 0.0f64 } else { v };
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_native(norm),
+                ))
+            }
+            _ => None,
+        }
+    };
+
+    let probe_utf8 = |bytes: &[u8]| -> Option<bool> {
+        match phys {
+            PhysicalType::ByteArray => Some(parquet2::bloom_filter::is_in_set(
+                bitset,
+                parquet2::bloom_filter::hash_byte(bytes),
+            )),
+            _ => None,
+        }
+    };
+
+    let probe_uuid = |lo: u64, hi: u64| -> Option<bool> {
+        match phys {
+            PhysicalType::FixedLenByteArray(16) if probe_ty.tag() == sql_tag::UUID => {
+                let mut be = [0u8; 16];
+                be[..8].copy_from_slice(&hi.to_be_bytes());
+                be[8..].copy_from_slice(&lo.to_be_bytes());
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_byte(be),
+                ))
+            }
+            _ => None,
+        }
+    };
+
+    let probe_dec128 = |v: i128| -> Option<bool> {
+        let be = v.to_be_bytes();
+        match phys {
+            PhysicalType::Int32 => {
+                let Ok(v32) = i32::try_from(v) else {
+                    return Some(false);
+                };
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_native(v32),
+                ))
+            }
+            PhysicalType::Int64 => {
+                let Ok(v64) = i64::try_from(v) else {
+                    return Some(false);
+                };
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_native(v64),
+                ))
+            }
+            PhysicalType::FixedLenByteArray(len) if is_decimal && (1..=32).contains(len) => {
+                let mut buf = [0u8; 32];
+                if !resize_signed_be(&be, &mut buf[..*len]) {
+                    return Some(false);
+                }
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_byte(&buf[..*len]),
+                ))
+            }
+            _ => None,
+        }
+    };
+
+    let probe_dec256 = |w: [u64; 4]| -> Option<bool> {
+        let mut be = [0u8; 32];
+        be[0..8].copy_from_slice(&w[0].to_be_bytes());
+        be[8..16].copy_from_slice(&w[1].to_be_bytes());
+        be[16..24].copy_from_slice(&w[2].to_be_bytes());
+        be[24..32].copy_from_slice(&w[3].to_be_bytes());
+        match phys {
+            PhysicalType::FixedLenByteArray(len) if is_decimal && (1..=32).contains(len) => {
+                let mut buf = [0u8; 32];
+                if !resize_signed_be(&be, &mut buf[..*len]) {
+                    return Some(false);
+                }
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_byte(&buf[..*len]),
+                ))
+            }
+            PhysicalType::Int32 => {
+                let mut buf = [0u8; 4];
+                if !resize_signed_be(&be, &mut buf) {
+                    return Some(false);
+                }
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_native(i32::from_be_bytes(buf)),
+                ))
+            }
+            PhysicalType::Int64 => {
+                let mut buf = [0u8; 8];
+                if !resize_signed_be(&be, &mut buf) {
+                    return Some(false);
+                }
+                Some(parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_native(i64::from_be_bytes(buf)),
+                ))
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(exact) = rf.exact_values() {
+        if exact.count() > 0 {
+            let w = exact.value_width();
+            return match filter_ty.tag() {
+                sql_tag::BYTE
+                | sql_tag::SHORT
+                | sql_tag::INT
+                | sql_tag::LONG
+                | sql_tag::DATE
+                | sql_tag::TIMESTAMP
+                | sql_tag::DECIMAL8
+                | sql_tag::DECIMAL16
+                | sql_tag::DECIMAL32
+                | sql_tag::DECIMAL64
+                | sql_tag::GEOBYTE
+                | sql_tag::GEOSHORT
+                | sql_tag::GEOINT
+                | sql_tag::GEOLONG
+                    if matches!(w, 1 | 2 | 4 | 8) =>
+                {
+                    for chunk in exact.data().chunks_exact(w) {
+                        let v = match w {
+                            1 => chunk[0] as i8 as i64,
+                            2 => i16::from_le_bytes(chunk.try_into().unwrap()) as i64,
+                            4 => i32::from_le_bytes(chunk.try_into().unwrap()) as i64,
+                            8 => i64::from_le_bytes(chunk.try_into().unwrap()),
+                            _ => unreachable!(),
+                        };
+                        match probe_signed64(v) {
+                            Some(false) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                sql_tag::CHAR | sql_tag::IPV4 if w == 2 || w == 4 => {
+                    for chunk in exact.data().chunks_exact(w) {
+                        let v = if w == 4 {
+                            u32::from_le_bytes(chunk.try_into().unwrap())
+                        } else {
+                            u16::from_le_bytes(chunk.try_into().unwrap()) as u32
+                        };
+                        match probe_u32(v) {
+                            Some(false) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                sql_tag::FLOAT if w == 4 => {
+                    for chunk in exact.data().as_chunks::<4>().0 {
+                        let v = f32::from_le_bytes(*chunk);
+                        if v.is_nan() {
+                            return false;
+                        }
+                        match probe_f32(v) {
+                            Some(false) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                sql_tag::DOUBLE if w == 8 => {
+                    for chunk in exact.data().as_chunks::<8>().0 {
+                        let v = f64::from_le_bytes(*chunk);
+                        if v.is_nan() {
+                            return false;
+                        }
+                        match probe_f64(v) {
+                            Some(false) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                sql_tag::UUID if w == 16 => {
+                    for chunk in exact.data().as_chunks::<16>().0 {
+                        let lo = u64::from_le_bytes(chunk[..8].try_into().unwrap());
+                        let hi = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                        match probe_uuid(lo, hi) {
+                            Some(false) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                sql_tag::DECIMAL128 if w == 16 => {
+                    for chunk in exact.data().as_chunks::<16>().0 {
+                        let w0 = u64::from_le_bytes(chunk[..8].try_into().unwrap());
+                        let w1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                        match probe_dec128(decimal128_to_i128([w0, w1])) {
+                            Some(false) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                sql_tag::DECIMAL256 if w == 32 => {
+                    for chunk in exact.data().as_chunks::<32>().0 {
+                        let limbs = [
+                            u64::from_le_bytes(chunk[0..8].try_into().unwrap()),
+                            u64::from_le_bytes(chunk[8..16].try_into().unwrap()),
+                            u64::from_le_bytes(chunk[16..24].try_into().unwrap()),
+                            u64::from_le_bytes(chunk[24..32].try_into().unwrap()),
+                        ];
+                        match probe_dec256(limbs) {
+                            Some(false) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                _ if filter_ty.is_text() && w == 0 => {
+                    let offsets = exact.offsets();
+                    let data = exact.data();
+                    for i in 0..exact.count() {
+                        let s = offsets[i] as usize;
+                        let e = offsets[i + 1] as usize;
+                        match probe_utf8(&data[s..e]) {
+                            Some(false) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
                 }
                 _ => false,
-            }
+            };
         }
-        _ => false,
     }
+
+    // Singleton MinMax fallback (e.g., MinMaxOnly filter built from a single distinct key).
+    if let Some((_, mm)) = rf.minmax() {
+        return match mm {
+            MinMax::Signed64 { min, max } if min == max => probe_signed64(*min) == Some(false),
+            MinMax::Unsigned32 { min, max } if min == max => probe_u32(*min) == Some(false),
+            MinMax::Float64 { min, max, has_finite, has_neg_inf, has_pos_inf } => {
+                if *has_finite && !*has_neg_inf && !*has_pos_inf && min == max {
+                    if filter_ty.tag() == sql_tag::FLOAT {
+                        let f = *min as f32;
+                        (f as f64) == *min && probe_f32(f) == Some(false)
+                    } else if filter_ty.tag() == sql_tag::DOUBLE {
+                        probe_f64(*min) == Some(false)
+                    } else {
+                        false
+                    }
+                } else if !*has_finite && *has_neg_inf && !*has_pos_inf {
+                    if filter_ty.tag() == sql_tag::FLOAT {
+                        probe_f32(f32::NEG_INFINITY) == Some(false)
+                    } else if filter_ty.tag() == sql_tag::DOUBLE {
+                        probe_f64(f64::NEG_INFINITY) == Some(false)
+                    } else {
+                        false
+                    }
+                } else if !*has_finite && !*has_neg_inf && *has_pos_inf {
+                    if filter_ty.tag() == sql_tag::FLOAT {
+                        probe_f32(f32::INFINITY) == Some(false)
+                    } else if filter_ty.tag() == sql_tag::DOUBLE {
+                        probe_f64(f64::INFINITY) == Some(false)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            MinMax::Signed128 { min, max } if min == max => probe_dec128(*min) == Some(false),
+            MinMax::Unsigned128 { min_hi, min_lo, max_hi, max_lo }
+                if (min_hi, min_lo) == (max_hi, max_lo) =>
+            {
+                probe_uuid(*min_lo, *min_hi) == Some(false)
+            }
+            MinMax::Signed256 { min, max } if min == max => probe_dec256(*min) == Some(false),
+            MinMax::TextPrefix {
+                min,
+                min_len,
+                min_truncated: false,
+                max,
+                max_len,
+                max_truncated: false,
+            } if min_len == max_len && min[..*min_len as usize] == max[..*max_len as usize] => {
+                probe_utf8(&min[..*min_len as usize]) == Some(false)
+            }
+            _ => false,
+        };
+    }
+
+    false
 }
 
 fn rf_could_contain_i64(rf: &RuntimeFilter, qdb_column_type: i32, value: i64) -> bool {
@@ -2139,11 +2749,50 @@ fn can_skip_signed64_page(
                 let hi = p_max.min(MAX_MICRO_FOR_NANO) * 1_000;
                 (lo, hi, false)
             }
-        } else if filter_ty.tag() == sql_tag::TIMESTAMP && probe_ty.tag() == sql_tag::DATE {
-            // DATE page bounds are already in millis; only handle matching precision here.
-            return false;
-        } else if filter_ty.tag() == sql_tag::DATE && probe_ty.tag() == sql_tag::TIMESTAMP {
-            return false;
+        } else if filter_ty == SqlType::TIMESTAMP_MICRO && probe_ty.tag() == sql_tag::DATE {
+            if p_max < MIN_MILLI_FOR_MICRO || p_min > MAX_MILLI_FOR_MICRO {
+                return true;
+            }
+            let lo = p_min.max(MIN_MILLI_FOR_MICRO) * 1_000;
+            let hi = p_max.min(MAX_MILLI_FOR_MICRO) * 1_000;
+            (lo, hi, is_constant)
+        } else if filter_ty == SqlType::TIMESTAMP_NANO && probe_ty.tag() == sql_tag::DATE {
+            if p_max < MIN_MILLI_FOR_NANO || p_min > MAX_MILLI_FOR_NANO {
+                return true;
+            }
+            let lo = p_min.max(MIN_MILLI_FOR_NANO) * 1_000_000;
+            let hi = p_max.min(MAX_MILLI_FOR_NANO) * 1_000_000;
+            (lo, hi, is_constant)
+        } else if filter_ty.tag() == sql_tag::DATE && probe_ty == SqlType::TIMESTAMP_MICRO {
+            if is_constant {
+                if p_min.rem_euclid(1_000) != 0 {
+                    return true;
+                }
+                let m = p_min.div_euclid(1_000);
+                (m, m, true)
+            } else {
+                let lo = p_min.div_euclid(1_000) + i64::from(p_min.rem_euclid(1_000) != 0);
+                let hi = p_max.div_euclid(1_000);
+                if lo > hi {
+                    return true;
+                }
+                (lo, hi, false)
+            }
+        } else if filter_ty.tag() == sql_tag::DATE && probe_ty == SqlType::TIMESTAMP_NANO {
+            if is_constant {
+                if p_min.rem_euclid(1_000_000) != 0 {
+                    return true;
+                }
+                let m = p_min.div_euclid(1_000_000);
+                (m, m, true)
+            } else {
+                let lo = p_min.div_euclid(1_000_000) + i64::from(p_min.rem_euclid(1_000_000) != 0);
+                let hi = p_max.div_euclid(1_000_000);
+                if lo > hi {
+                    return true;
+                }
+                (lo, hi, false)
+            }
         } else {
             (p_min, p_max, is_constant)
         };
@@ -3579,5 +4228,271 @@ pub(crate) mod tests {
             ..ext_short_overflow
         };
         assert!(can_skip_page_by_rf(&rf_short, &ext_short_in_range));
+    }
+
+    #[test]
+    fn rf_stats_bloom_and_extended_types_pruning() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::types::SqlType;
+        use crate::kernel::row_store::{Field, RowRun};
+        use crate::kernel::runtime_filter::{
+            RuntimeFilter, RuntimeFilterKeySpec, RuntimeFilterSpec,
+        };
+        use crate::kernel::simd::KeyRange;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        let make_raw_rf = |ty: SqlType, raw: &[u8], rows: usize| -> RuntimeFilter {
+            let spec = RuntimeFilterSpec::new(
+                &[RuntimeFilterKeySpec { ty, is_null_equal: false }],
+                &alloc,
+            )
+            .unwrap();
+            let rf = RuntimeFilter::new(spec, &alloc);
+            rf.begin_join_build(rows, None);
+            let width = ty.fixed_width().unwrap();
+            let run = RowRun { start: raw.as_ptr(), rows };
+            let field = Field { offset: 0, width, ty };
+            unsafe {
+                rf.ingest_join_run(run, width, &[field], &[None]).unwrap();
+            }
+            rf.finish_join_build();
+            rf
+        };
+
+        // 1. Parquet Bloom filter probing with RF exact values (keys inside [rg_min, rg_max]!).
+        let mut bloom = vec![0u8; 256];
+        for v in [10i64, 50, 90] {
+            parquet2::bloom_filter::insert(&mut bloom, parquet2::bloom_filter::hash_native(v));
+        }
+        let rf_miss_vals = [25i64, 75];
+        let rf_miss = make_raw_rf(
+            SqlType::LONG,
+            unsafe { std::slice::from_raw_parts(rf_miss_vals.as_ptr() as *const u8, 16) },
+            2,
+        );
+        let stats_with_bloom = StatsInput {
+            qdb_column_type: SqlType::LONG.code(),
+            physical_type: &PhysicalType::Int64,
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&10i64.to_le_bytes()),
+            max_bytes: Some(&90i64.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(100),
+            bloom_bitset: &bloom,
+        };
+        assert!(
+            can_skip_stats_by_rf(&rf_miss, &stats_with_bloom),
+            "bloom must prune RG when all RF exact keys are absent despite overlapping min/max"
+        );
+        // If bloom contains one of the RF keys, must NOT skip.
+        let rf_hit_vals = [25i64, 50];
+        let rf_hit = make_raw_rf(
+            SqlType::LONG,
+            unsafe { std::slice::from_raw_parts(rf_hit_vals.as_ptr() as *const u8, 16) },
+            2,
+        );
+        assert!(!can_skip_stats_by_rf(&rf_hit, &stats_with_bloom));
+
+        // 2. Singleton MinMaxOnly RF (no exact_values, min == max = 42) probes Parquet Bloom!
+        let rf_single_spec = RuntimeFilterSpec::new(
+            &[RuntimeFilterKeySpec { ty: SqlType::LONG, is_null_equal: false }],
+            &alloc,
+        )
+        .unwrap();
+        let rf_single = RuntimeFilter::new(rf_single_spec, &alloc);
+        rf_single.set_build_hints(1, crate::kernel::runtime_filter::BUILD_HINT_HAS_PRUNING);
+        let _ = rf_single.begin_join_build(
+            100,
+            Some(KeyRange { min: 42, max: 42, has_sentinel: false }),
+        );
+        assert!(can_skip_stats_by_rf(&rf_single, &stats_with_bloom));
+
+        // 3. Implicit zero safety: BYTE with nulls + RF containing 0 must NOT prune by bloom!
+        let mut bloom_i32 = vec![0u8; 256];
+        parquet2::bloom_filter::insert(&mut bloom_i32, parquet2::bloom_filter::hash_native(5i32));
+        let rf_zero = make_raw_rf(SqlType::BYTE, &[0u8], 1);
+        let stats_byte_nulls = StatsInput {
+            qdb_column_type: SqlType::BYTE.code(),
+            physical_type: &PhysicalType::Int32,
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&5i32.to_le_bytes()),
+            max_bytes: Some(&5i32.to_le_bytes()),
+            null_count: Some(10),
+            num_values: Some(100),
+            bloom_bitset: &bloom_i32,
+        };
+        assert!(!can_skip_stats_by_rf(&rf_zero, &stats_byte_nulls));
+
+        // 4. DATE <-> TIMESTAMP_MICRO / TIMESTAMP_NANO cross-unit pruning.
+        // Build = TIMESTAMP_MICRO at day 10 (10 * 86_400_000_000 micros).
+        let ts_day10 = [10i64 * MILLIS_PER_DAY * 1_000];
+        let rf_ts = make_raw_rf(
+            SqlType::TIMESTAMP_MICRO,
+            unsafe { std::slice::from_raw_parts(ts_day10.as_ptr() as *const u8, 8) },
+            1,
+        );
+        let stats_date_miss = StatsInput {
+            qdb_column_type: SqlType::DATE.code(),
+            physical_type: &PhysicalType::Int32,
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&1i32.to_le_bytes()),
+            max_bytes: Some(&9i32.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(50),
+            bloom_bitset: &[],
+        };
+        assert!(can_skip_stats_by_rf(&rf_ts, &stats_date_miss));
+        let stats_date_hit = StatsInput {
+            min_bytes: Some(&10i32.to_le_bytes()),
+            max_bytes: Some(&20i32.to_le_bytes()),
+            ..stats_date_miss
+        };
+        assert!(!can_skip_stats_by_rf(&rf_ts, &stats_date_hit));
+
+        // Sub-millisecond constant TIMESTAMP_MICRO page vs DATE RF must be skipped.
+        let date_day10 = [10i64 * MILLIS_PER_DAY];
+        let rf_date = make_raw_rf(
+            SqlType::DATE,
+            unsafe { std::slice::from_raw_parts(date_day10.as_ptr() as *const u8, 8) },
+            1,
+        );
+        let sub_ms_ts = 10i64 * MILLIS_PER_DAY * 1_000 + 500;
+        let stats_ts_subms = StatsInput {
+            qdb_column_type: SqlType::TIMESTAMP_MICRO.code(),
+            physical_type: &PhysicalType::Int64,
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&sub_ms_ts.to_le_bytes()),
+            max_bytes: Some(&sub_ms_ts.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(50),
+            bloom_bitset: &[],
+        };
+        assert!(can_skip_stats_by_rf(&rf_date, &stats_ts_subms));
+
+        // 5. BOOLEAN pruning (including all-null column top decoding to false).
+        let rf_true = make_raw_rf(SqlType::BOOLEAN, &[1u8], 1);
+        let stats_bool_false = StatsInput {
+            qdb_column_type: SqlType::BOOLEAN.code(),
+            physical_type: &PhysicalType::Boolean,
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&[0u8]),
+            max_bytes: Some(&[0u8]),
+            null_count: Some(0),
+            num_values: Some(50),
+            bloom_bitset: &[],
+        };
+        assert!(can_skip_stats_by_rf(&rf_true, &stats_bool_false));
+        let stats_bool_all_null = StatsInput {
+            is_all_null_page: true,
+            min_bytes: None,
+            max_bytes: None,
+            ..stats_bool_false
+        };
+        assert!(can_skip_stats_by_rf(&rf_true, &stats_bool_all_null));
+        let rf_false = make_raw_rf(SqlType::BOOLEAN, &[0u8], 1);
+        assert!(!can_skip_stats_by_rf(&rf_false, &stats_bool_all_null));
+
+        // 6. Float exact-set gap pruning + Double bloom pruning (-0.0 == +0.0).
+        let f_vals = [1.0f32, 100.0f32];
+        let rf_f32 = make_raw_rf(
+            SqlType::FLOAT,
+            unsafe { std::slice::from_raw_parts(f_vals.as_ptr() as *const u8, 8) },
+            2,
+        );
+        let stats_f32_gap = StatsInput {
+            qdb_column_type: SqlType::FLOAT.code(),
+            physical_type: &PhysicalType::Float,
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&10.0f32.to_le_bytes()),
+            max_bytes: Some(&20.0f32.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(50),
+            bloom_bitset: &[],
+        };
+        assert!(can_skip_stats_by_rf(&rf_f32, &stats_f32_gap));
+
+        let mut bloom_f64 = vec![0u8; 256];
+        parquet2::bloom_filter::insert(&mut bloom_f64, parquet2::bloom_filter::hash_native(0.0f64));
+        let neg_zero = [-0.0f64];
+        let rf_neg_zero = make_raw_rf(
+            SqlType::DOUBLE,
+            unsafe { std::slice::from_raw_parts(neg_zero.as_ptr() as *const u8, 8) },
+            1,
+        );
+        let stats_f64_bloom = StatsInput {
+            qdb_column_type: SqlType::DOUBLE.code(),
+            physical_type: &PhysicalType::Double,
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&(-1.0f64).to_le_bytes()),
+            max_bytes: Some(&1.0f64.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(50),
+            bloom_bitset: &bloom_f64,
+        };
+        assert!(!can_skip_stats_by_rf(&rf_neg_zero, &stats_f64_bloom));
+
+        // 7. UUID exact-set gap pruning + big-endian Bloom pruning.
+        let mut uuid_raw = [0u8; 32];
+        // UUID 1: hi=1, lo=1; UUID 2: hi=100, lo=1 (memory order: [lo, hi] LE).
+        uuid_raw[0..8].copy_from_slice(&1u64.to_le_bytes());
+        uuid_raw[8..16].copy_from_slice(&1u64.to_le_bytes());
+        uuid_raw[16..24].copy_from_slice(&1u64.to_le_bytes());
+        uuid_raw[24..32].copy_from_slice(&100u64.to_le_bytes());
+        let rf_uuid = make_raw_rf(SqlType::UUID, &uuid_raw, 2);
+        let mut uuid_min = [0u8; 16];
+        uuid_min[..8].copy_from_slice(&20u64.to_be_bytes());
+        let mut uuid_max = [0u8; 16];
+        uuid_max[..8].copy_from_slice(&50u64.to_be_bytes());
+        let stats_uuid_gap = StatsInput {
+            qdb_column_type: SqlType::UUID.code(),
+            physical_type: &PhysicalType::FixedLenByteArray(16),
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&uuid_min),
+            max_bytes: Some(&uuid_max),
+            null_count: Some(0),
+            num_values: Some(50),
+            bloom_bitset: &[],
+        };
+        assert!(can_skip_stats_by_rf(&rf_uuid, &stats_uuid_gap));
+
+        // 8. GEOHASH same-precision exact-set pruning.
+        let geo5 = SqlType::geohash(5);
+        let geo_vals = [1i8, 30i8];
+        let rf_geo = make_raw_rf(
+            geo5,
+            unsafe { std::slice::from_raw_parts(geo_vals.as_ptr() as *const u8, 2) },
+            2,
+        );
+        let stats_geo_gap = StatsInput {
+            qdb_column_type: geo5.code(),
+            physical_type: &PhysicalType::Int32,
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&5i32.to_le_bytes()),
+            max_bytes: Some(&20i32.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(50),
+            bloom_bitset: &[],
+        };
+        assert!(can_skip_stats_by_rf(&rf_geo, &stats_geo_gap));
     }
 }

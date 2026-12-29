@@ -563,7 +563,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
      */
     @Override
     public boolean filterByDictionaries(ParquetDictionaryFilter filter, long state, long share, int rowGroup, int rowLo, int rowHi,
-                                        ParquetDecodeProgress progress) {
+                                        ParquetDecodeProgress progress, long initialKeptAddr, int initialKeptCount) {
         if (!isLocal()) {
             return false;
         }
@@ -571,7 +571,8 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         final long context = decodeContextPtr;
         progress.bind(context);
         try {
-            filter.applyPartition(context, parquetAddr, parquetSize, parquetMetaReader.getOrCreateNativeReaderPtr(), state, share, rowGroup, rowLo, rowHi);
+            filter.applyPartition(context, parquetAddr, parquetSize, parquetMetaReader.getOrCreateNativeReaderPtr(),
+                    state, share, rowGroup, rowLo, rowHi, initialKeptAddr, initialKeptCount);
         } finally {
             ParquetDecodeProgress.unbind(context);
         }

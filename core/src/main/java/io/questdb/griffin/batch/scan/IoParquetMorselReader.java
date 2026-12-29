@@ -189,6 +189,11 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
     }
 
     @Override
+    public void openSecondaryDictionaries(@Nullable DictionaryConjuncts conjuncts) {
+        rowGroupSource.openSecondaryDictionaries(conjuncts);
+    }
+
+    @Override
     public void openLateFilter(LateFilterRows filter, @Nullable MemoryTracker memoryTracker) {
         if (scan.isLateRead()) {
             rowGroupSource.openLateFilter(filter, memoryTracker);

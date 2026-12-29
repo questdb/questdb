@@ -151,10 +151,15 @@ public class ParquetColumnResolver implements QuietCloseable {
      */
     public boolean filterByDictionaries(ParquetDecoder frameDecoder, ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns, long state, long share,
                                         int rowGroup, int rowLo, int rowHi, ParquetDecodeProgress progress) {
+        return filterByDictionaries(frameDecoder, filter, consumedColumns, state, share, rowGroup, rowLo, rowHi, progress, 0, -1);
+    }
+
+    public boolean filterByDictionaries(ParquetDecoder frameDecoder, ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns, long state, long share,
+                                        int rowGroup, int rowLo, int rowHi, ParquetDecodeProgress progress, long initialKeptAddr, int initialKeptCount) {
         openParquet(frameDecoder);
         populateDictionaryColumns(filter, consumedColumns);
         try {
-            return activeDecoder.filterByDictionaries(filter, state, share, rowGroup, rowLo, rowHi, progress);
+            return activeDecoder.filterByDictionaries(filter, state, share, rowGroup, rowLo, rowHi, progress, initialKeptAddr, initialKeptCount);
         } catch (Throwable th) {
             classifyReadFailure(th);
             throw th;

@@ -648,8 +648,14 @@ final class DecodeWindows {
     }
 
     boolean testDictionaries(DictionaryConjuncts conjuncts, int lo, int hi, @Nullable IntHashSet effectiveConsumedColumns) {
+        return testDictionaries(conjuncts, lo, hi, effectiveConsumedColumns, 0, -1);
+    }
+
+    boolean testDictionaries(DictionaryConjuncts conjuncts, int lo, int hi, @Nullable IntHashSet effectiveConsumedColumns,
+                             long initialKeptAddr, int initialKeptCount) {
         try {
-            return conjuncts.test(getColumnResolver(), source.morselFrame, lo, hi, progress, source.chunks, effectiveConsumedColumns);
+            return conjuncts.test(getColumnResolver(), source.morselFrame, lo, hi, progress, source.chunks,
+                    effectiveConsumedColumns, initialKeptAddr, initialKeptCount);
         } finally {
             reportedDecompressedPages = decompressedPageCount();
         }
