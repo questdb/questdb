@@ -265,6 +265,11 @@ pub(crate) fn zstd_decompress_partial(
                         break Ok(out_buf.pos());
                     }
                     if hint == 0 {
+                        if in_buf.pos < input.len()
+                            && (in_buf.pos > before_in || out_buf.pos() > before_out)
+                        {
+                            continue;
+                        }
                         let produced = out_buf.pos() - levels.len();
                         if produced < target {
                             break Err(fmt_err!(
@@ -482,5 +487,81 @@ mod tests {
         .unwrap();
         assert_eq!(zstd_after, levels.len() + 4_096);
         assert_eq!(&buf[levels.len()..zstd_after], &payload[..4_096]);
+    }
+
+    #[test]
+    fn zstd_partial_decompress_handles_skippable_and_concatenated_frames() {
+        let levels = [0x11u8, 0x22, 0x33];
+        let part1: Vec<u8> = (0..512usize)
+            .map(|i| (i.wrapping_mul(7) & 0xFF) as u8)
+            .collect();
+        let part2: Vec<u8> = (0..2_048usize)
+            .map(|i| (i.wrapping_mul(13) & 0xFF) as u8)
+            .collect();
+        let part3: Vec<u8> = (0..262_144usize)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let mut full_payload = Vec::with_capacity(part1.len() + part2.len() + part3.len());
+        full_payload.extend_from_slice(&part1);
+        full_payload.extend_from_slice(&part2);
+        full_payload.extend_from_slice(&part3);
+
+        // Prepend a valid ZSTD skippable frame (magic 0x184D2A50, 16-byte user metadata)
+        // followed by three concatenated standard ZSTD frames.
+        let mut multi_frame = Vec::new();
+        multi_frame.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        multi_frame.extend_from_slice(&16u32.to_le_bytes());
+        multi_frame.extend_from_slice(&[0xABu8; 16]);
+        multi_frame.extend_from_slice(&compressed_zstd(&part1));
+        multi_frame.extend_from_slice(&compressed_zstd(&part2));
+        multi_frame.extend_from_slice(&compressed_zstd(&part3));
+
+        let expected_size = levels.len() + full_payload.len();
+        let mut buf = Vec::new();
+        let mut zstd_dctx = None;
+        for target in [0usize, 1, 256, 512, 1_024, 2_560, 8_192, full_payload.len()] {
+            let n = zstd_decompress_partial(
+                &levels,
+                &multi_frame,
+                expected_size,
+                target,
+                &mut buf,
+                &mut zstd_dctx,
+            )
+            .unwrap();
+            assert_eq!(n, levels.len() + target);
+            assert_eq!(&buf[..levels.len()], &levels);
+            assert_eq!(&buf[levels.len()..n], &full_payload[..target]);
+        }
+
+        // Truncating the final frame mid-stream must fail cleanly when target crosses into it.
+        let truncated = &multi_frame[..multi_frame.len() - 32];
+        assert!(zstd_decompress_partial(
+            &levels,
+            truncated,
+            expected_size,
+            full_payload.len(),
+            &mut buf,
+            &mut zstd_dctx,
+        )
+        .is_err());
+        assert!(buf.is_empty());
+
+        // Concatenated frames whose total decoded size is smaller than target must fail cleanly.
+        let mut short_concat = Vec::new();
+        short_concat.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        short_concat.extend_from_slice(&4u32.to_le_bytes());
+        short_concat.extend_from_slice(&[0xCDu8; 4]);
+        short_concat.extend_from_slice(&compressed_zstd(&part1));
+        assert!(zstd_decompress_partial(
+            &levels,
+            &short_concat,
+            levels.len() + 4_096,
+            4_096,
+            &mut buf,
+            &mut zstd_dctx,
+        )
+        .is_err());
+        assert!(buf.is_empty());
     }
 }

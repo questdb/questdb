@@ -1331,15 +1331,15 @@ final class BatchSegmentPlanner {
                 && call.getArgumentCount() >= 1
                 && call.getArgumentCount() - 1 <= TEXT_SET_MAX_FEW
                 && isTrackedVarcharColumn(call.argumentAt(0), columnIdToScanCol)) {
-            boolean allAuxOnly = true;
+            boolean isAllAuxOnly = true;
             for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
                 if (!(call.argumentAt(i) instanceof ConstantExpression c)
                         || !isAuxOnlyVarcharConstant(c, allowInlinedConstants)) {
-                    allAuxOnly = false;
+                    isAllAuxOnly = false;
                     break;
                 }
             }
-            if (allAuxOnly) {
+            if (isAllAuxOnly) {
                 return;
             }
         }

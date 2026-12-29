@@ -359,7 +359,9 @@ final class DecodeWindows {
         final int partHi = partLo + partRows;
         if (source.chunks != null && !isPayloadRead) {
             final boolean isWindowRead = payloadRowBytes > 0;
-            read(columns, isWindowRead ? windowLo : partLo, isWindowRead ? windowHi : partHi);
+            final int readLo = isWindowRead && isBackward ? windowLo : partLo;
+            final int readHi = isWindowRead && !isBackward ? windowHi : partHi;
+            read(columns, readLo, readHi);
             isPayloadRead = isWindowRead;
         }
         CairoException.rethrowCleanupFailure(releasePayload(null));
@@ -422,6 +424,7 @@ final class DecodeWindows {
             columnResolver = new ParquetColumnResolver(source.configuration);
             columnResolver.of(columnMapping, columnTypes, null, source.scan.isExternal());
         }
+        columnResolver.setAuxOnlyColumns(source.storages.getAuxOnlyColumns());
         return columnResolver;
     }
 

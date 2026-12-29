@@ -988,6 +988,17 @@ impl ChunkState {
         gap_bytes: usize,
         missing: &mut Vec<ByteRange>,
     ) {
+        self.list_missing_with_mode(chunk, wanted, gap_bytes, false, missing);
+    }
+
+    pub(crate) fn list_missing_with_mode(
+        &self,
+        chunk: &ColumnChunk,
+        wanted: &WantedRows,
+        gap_bytes: usize,
+        want_aux_only: bool,
+        missing: &mut Vec<ByteRange>,
+    ) {
         let end_row = wanted.end();
         let next_row = self.next.row;
         // the pages past the directory most likely index the last dictionary too
@@ -1018,7 +1029,7 @@ impl ChunkState {
                 }
                 dicts_passed = page.dicts;
             }
-            if page.shared.is_none() {
+            if page.shared.is_none() || (page.is_partial && !want_aux_only) {
                 chunk.bytes.list_unread(page.range.clone(), missing);
             }
         });
@@ -1578,16 +1589,19 @@ impl PageEntry {
         buffer: &'a mut Vec<u8>,
         zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
     ) -> ParquetResult<(DataPage<'a>, usize)> {
-        let full_uncompressed_size = self.header()?.uncompressed_size;
         match self.shared.as_ref() {
-            Some(shared) => Ok((
-                self.with_bytes(chunk, shared.bytes())?,
-                full_uncompressed_size,
-            )),
-            None => Ok((
-                decompress_stored_aux_only(&self.stored(chunk)?, buffer, zstd_dctx)?,
-                full_uncompressed_size,
-            )),
+            Some(shared) => {
+                let full_uncompressed_size = if self.is_partial {
+                    self.header()?.uncompressed_size
+                } else {
+                    shared.bytes().len()
+                };
+                Ok((
+                    self.with_bytes(chunk, shared.bytes())?,
+                    full_uncompressed_size,
+                ))
+            }
+            None => decompress_stored_aux_only(&self.stored(chunk)?, buffer, zstd_dctx),
         }
     }
 
@@ -1617,9 +1631,10 @@ impl PageEntry {
         zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
     ) -> ParquetResult<()> {
         let stored = self.stored(chunk)?;
-        let data = decompress_stored_aux_only(&stored, scratch, zstd_dctx)?;
+        let (data, full_uncompressed_size) =
+            decompress_stored_aux_only(&stored, scratch, zstd_dctx)?;
         let bytes = data.buffer;
-        let is_partial = bytes.len() < stored.uncompressed_size;
+        let is_partial = bytes.len() < full_uncompressed_size;
         let shared = SharedPage::fill(bytes.len(), allocator, |buf| copy_page(bytes, buf))?;
         self.shared = Some(shared);
         self.is_partial = is_partial;
@@ -4555,5 +4570,234 @@ mod tests {
             .map(|code| usize::try_from(i32::from_le_bytes(*code)).ok())
             .map(|code| code.and_then(|code| read_varchar_slice(&entries[code])))
             .collect()
+    }
+
+    #[test]
+    fn partial_aux_only_then_full_decode_lists_missing_and_succeeds() -> ParquetResult<()> {
+        use parquet::basic::{Compression as P1Compression, Encoding as P1Encoding};
+
+        const ROWS: usize = 2_000;
+        let values: Vec<Option<String>> = (0..ROWS)
+            .map(|i| match i % 17 {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some(format!("utf8_é_{i}")),
+                _ => Some(format!("row_{i:05}_{}", "p".repeat(512))),
+            })
+            .collect();
+
+        let schema = Type::group_type_builder("schema")
+            .with_fields(vec![Arc::new(
+                Type::primitive_type_builder("v", PhysicalType::BYTE_ARRAY)
+                    .with_repetition(Repetition::OPTIONAL)
+                    .build()
+                    .unwrap(),
+            )])
+            .build()
+            .unwrap();
+        let props = WriterProperties::builder()
+            .set_writer_version(parquet::file::properties::WriterVersion::PARQUET_2_0)
+            .set_compression(P1Compression::LZ4_RAW)
+            .set_dictionary_enabled(false)
+            .set_encoding(P1Encoding::DELTA_LENGTH_BYTE_ARRAY)
+            .set_data_page_size_limit(4 * 1024 * 1024)
+            .set_write_batch_size(512)
+            .build();
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer =
+            SerializedFileWriter::new(&mut cursor, Arc::new(schema), Arc::new(props)).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        let mut def_levels = Vec::with_capacity(ROWS);
+        let mut batch_vals = Vec::with_capacity(ROWS);
+        for v in &values {
+            match v {
+                Some(s) => {
+                    def_levels.push(1i16);
+                    batch_vals.push(ByteArray::from(s.as_str()));
+                }
+                None => def_levels.push(0i16),
+            }
+        }
+        column
+            .typed::<ByteArrayType>()
+            .write_batch(&batch_vals, Some(&def_levels), None)
+            .unwrap();
+        column.close().unwrap();
+        let group = group.close().unwrap();
+        writer.close().unwrap();
+        let bytes = cursor.into_inner();
+        let (start, length) = group.column(0).byte_range();
+        let col_type = ColumnTypeTag::VarcharSlice.into_type();
+        let col_info = QdbMetaCol {
+            column_type: col_type,
+            column_top: 0,
+            format: None,
+            ascii: Some(false),
+            id: None,
+        };
+        fn make_chunk<'a>(
+            read: &'a ReadFile,
+            start: usize,
+            length: usize,
+        ) -> ParquetResult<ColumnChunk<'a>> {
+            Ok(ColumnChunk {
+                bytes: ChunkBytes::read(read.extents(), start, length)?,
+                compression: parquet2::compression::Compression::Lz4Raw,
+                descriptor: reconstruct_descriptor(
+                    6,
+                    0,
+                    0,
+                    1,
+                    parquet2::schema::Repetition::Optional,
+                ),
+                num_values: ROWS as i64,
+            })
+        }
+
+        let tas = TestAllocatorState::new();
+        let mut progress = DecodeProgress::default();
+        progress.begin(false);
+        let mut window_pages = WindowPages::default();
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+
+        // Phase 1: list missing + decode window 0..800 in aux-only mode (caches partial SharedPage).
+        let mut read1 = ReadFile::new(&bytes, 0);
+        loop {
+            let chunk = make_chunk(&read1, start as usize, length as usize)?;
+            let parts = progress.chunk(0).begin(
+                &chunk,
+                0,
+                col_type,
+                &tas.allocator(),
+                &mut ctx.decompress_buffer,
+                &mut ctx.zstd_dctx,
+            )?;
+            let mut missing = Vec::new();
+            parts.state.list_missing_with_mode(
+                &chunk,
+                &WantedRows::Range(0..800),
+                0,
+                true,
+                &mut missing,
+            );
+            read1.extents().set_missing(&mut missing);
+            if !read1.read_missing() {
+                break;
+            }
+        }
+        decode_column_chunk_with_options(
+            &mut ctx,
+            &mut bufs,
+            make_chunk(&read1, start as usize, length as usize)?,
+            col_info,
+            DecodeColumnOptions {
+                row_lo: 0,
+                row_hi: 800,
+                column_name: "v",
+                row_group_index: 0,
+                reset_bufs: true,
+                records_top_rows: false,
+                window: Some(WindowDecode {
+                    progress: progress.chunk(0),
+                    pages: &mut window_pages,
+                }),
+                offset_index: None,
+                page_index: None,
+                col_index: 0,
+                allow_borrowed_data: false,
+                allow_borrowed_varchar: true,
+                want_dict_codes: false,
+                want_aux_only: true,
+                defer_varchar_slice_fixup: false,
+                is_returning_chunk_rows: false,
+            },
+        )?;
+        assert_eq!(bufs.is_aux_only, 1);
+        {
+            let chunk = make_chunk(&read1, start as usize, length as usize)?;
+            let parts = progress.chunk(0).begin(
+                &chunk,
+                0,
+                col_type,
+                &tas.allocator(),
+                &mut ctx.decompress_buffer,
+                &mut ctx.zstd_dctx,
+            )?;
+            assert_eq!(parts.state.pages.len(), 1);
+            assert!(parts.state.pages[0].shared.is_some());
+            assert!(
+                parts.state.pages[0].is_partial,
+                "expected partial SharedPage cached after aux-only window 0..800"
+            );
+        }
+
+        // Phase 2: evict raw extents on the SAME ReadFile / DecodeProgress.
+        // Aux-only list_missing skips the cached partial page, whereas full list_missing MUST list it!
+        read1.evict_reads();
+        let wanted2 = WantedRows::Range(800..1_600);
+        {
+            let chunk = make_chunk(&read1, start as usize, length as usize)?;
+            let parts = progress.chunk(0).begin(
+                &chunk,
+                0,
+                col_type,
+                &tas.allocator(),
+                &mut ctx.decompress_buffer,
+                &mut ctx.zstd_dctx,
+            )?;
+            let mut missing_aux = Vec::new();
+            parts
+                .state
+                .list_missing_with_mode(&chunk, &wanted2, 0, true, &mut missing_aux);
+            assert!(
+                missing_aux.is_empty(),
+                "aux-only list_missing should reuse cached partial SharedPage"
+            );
+
+            let mut missing_full = Vec::new();
+            parts
+                .state
+                .list_missing(&chunk, &wanted2, 0, &mut missing_full);
+            assert!(
+                !missing_full.is_empty(),
+                "full list_missing must list raw bytes for a partially cached page"
+            );
+            read1.extents().set_missing(&mut missing_full);
+            assert!(read1.read_missing());
+        }
+
+        // Now full decode of window 800..1_600 succeeds cleanly and yields exact full strings!
+        decode_column_chunk_with_options(
+            &mut ctx,
+            &mut bufs,
+            make_chunk(&read1, start as usize, length as usize)?,
+            col_info,
+            DecodeColumnOptions {
+                row_lo: 800,
+                row_hi: 1_600,
+                column_name: "v",
+                row_group_index: 0,
+                reset_bufs: true,
+                records_top_rows: false,
+                window: Some(WindowDecode {
+                    progress: progress.chunk(0),
+                    pages: &mut window_pages,
+                }),
+                offset_index: None,
+                page_index: None,
+                col_index: 0,
+                allow_borrowed_data: false,
+                allow_borrowed_varchar: true,
+                want_dict_codes: false,
+                want_aux_only: false,
+                defer_varchar_slice_fixup: false,
+                is_returning_chunk_rows: false,
+            },
+        )?;
+        assert_eq!(bufs.is_aux_only, 0);
+        assert_eq!(values[800..1_600].to_vec(), read_varchars(&bufs));
+        Ok(())
     }
 }

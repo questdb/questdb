@@ -456,6 +456,282 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
+    @Test
+    public void testParquetTableIoOffsetIndexPageSkippingAndTransitions() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 32_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 32_768);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                // 1. Sparse FORMAT PARQUET table: every 32k-row RG exceeds MIN_IO_PAGE_INDEX_RG_BYTES
+                //    (128 KiB compressed) and has 1 matching row across ~16 compressed payload pages per column
+                //    so only OffsetIndex page skipping (not whole-RG skipping) cuts DECOMPRESSED_PAGES & READ_BYTES.
+                engine.execute(
+                        """
+                        CREATE TABLE pq_oi_sparse AS (
+                            SELECT
+                                CASE
+                                    WHEN x <= 1_000 THEN (x % 10)::LONG
+                                    WHEN x % 32_000 = 1_500 THEN 1L
+                                    ELSE (50_000 + x)::LONG
+                                END UserID,
+                                CASE
+                                    WHEN x <= 1_000 THEN ('seed_' || (x % 10))::VARCHAR
+                                    WHEN x % 32_000 = 1_500 THEN 'seed_1'::VARCHAR
+                                    ELSE concat(
+                                        'oi_', (x * 2_654_435_761L)::VARCHAR, '_',
+                                        ((x * 4_294_967_291L) % 999_999_937L)::VARCHAR, '_',
+                                        ((x * 6_364_136_223_846_793_005L) % 999_999_929L)::VARCHAR, '_',
+                                        rpad('', 192, 'a')
+                                    )::VARCHAR
+                                END SearchPhrase,
+                                CASE
+                                    WHEN x <= 1_000 THEN ('url_' || (x % 10))::VARCHAR
+                                    WHEN x % 32_000 = 1_500 THEN 'url_1'::VARCHAR
+                                    ELSE concat(
+                                        'https://oi.test/', ((x * 1_103_515_245L + 12_345L) % 999_999_893L)::VARCHAR, '/',
+                                        ((x * 1_664_525L + 1_013_904_223L) % 999_999_797L)::VARCHAR, '/',
+                                        rpad('', 192, 'u')
+                                    )::VARCHAR
+                                END URL,
+                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 32_000) * 86_400_000_000L + ((x - 1) % 32_000) * 1_000L)::TIMESTAMP ts
+                            FROM long_sequence(96_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                        """,
+                        context
+                );
+                // Insert a trailing day so all three 32k-row partitions are inactive and convert to Parquet.
+                engine.execute("INSERT INTO pq_oi_sparse VALUES (999_999L, 'tail', 'tail_url', '2024-01-04T00:00:00.000000Z')", context);
+                engine.execute("ALTER TABLE pq_oi_sparse CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-04'", context);
+
+                // 2. Sparse -> dense transition table: Partition 1 freezes keys 0..9 then stays 0% sparse
+                //    (isLastWindowPrefilter = true); Partitions 2..5 match 100% of rows on UserID with wide
+                //    payloads, exercising decodeFullPayload Part 2+ and prefilter -> dense window sizing.
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 8_000);
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 16_384);
+                engine.execute(
+                        """
+                        CREATE TABLE pq_transition AS (
+                            SELECT
+                                CASE
+                                    WHEN x <= 500 THEN (x % 10)::LONG
+                                    WHEN x <= 8_000 THEN (100_000 + x)::LONG
+                                    ELSE (x % 10)::LONG
+                                END UserID,
+                                CASE
+                                    WHEN x <= 500 THEN rpad(('tr_seed_' || (x % 10))::VARCHAR, 384, 't')::VARCHAR
+                                    WHEN x <= 8_000 THEN rpad(('tr_miss_' || x::VARCHAR)::VARCHAR, 384, 'm')::VARCHAR
+                                    ELSE rpad(('tr_seed_' || (x % 10))::VARCHAR, 384, 't')::VARCHAR
+                                END SearchPhrase,
+                                rpad(('https://transition.test/' || x::VARCHAR)::VARCHAR, 384, 'u')::VARCHAR URL,
+                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                            FROM long_sequence(40_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                        """,
+                        context
+                );
+                engine.execute("INSERT INTO pq_transition VALUES (999_999L, 'tail', 'tail_url', '2024-01-06T00:00:00.000000Z')", context);
+                engine.execute("ALTER TABLE pq_transition CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-06'", context);
+
+                final String oiBase = "SELECT UserID, SearchPhrase, URL, count(*) c FROM pq_oi_sparse GROUP BY UserID, SearchPhrase, URL";
+                final String trBase = "SELECT UserID, SearchPhrase, count(*) c, sum(length_bytes(URL)) ulen FROM pq_transition GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> oiRef = buildFullGroupOracle(compiler, context, oiBase, 3);
+                final HashMap<String, String> trRef = buildFullGroupOracle(compiler, context, trBase, 2);
+
+                for (ScanReadMode mode : new ScanReadMode[]{ScanReadMode.IO, ScanReadMode.DIRECT_IO}) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
+                    final PlanAnalysis uncapped = measureMetrics(compiler, context, oiBase, 3, oiRef.size(), oiRef);
+                    final PlanAnalysis capped = measureMetrics(compiler, context, oiBase + " LIMIT 10", 3, 10, oiRef);
+                    Assert.assertTrue(
+                            mode + " FORMAT PARQUET OffsetIndex: expected capped READ_BYTES ("
+                                    + capped.getMetric(PlanAnalysis.Metric.READ_BYTES)
+                                    + ") < 50% of uncapped ("
+                                    + uncapped.getMetric(PlanAnalysis.Metric.READ_BYTES) + ")",
+                            capped.getMetric(PlanAnalysis.Metric.READ_BYTES) * 2
+                                    < uncapped.getMetric(PlanAnalysis.Metric.READ_BYTES)
+                    );
+                    Assert.assertTrue(
+                            mode + " FORMAT PARQUET OffsetIndex: expected capped DECOMPRESSED_PAGES ("
+                                    + capped.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES)
+                                    + ") < 50% of uncapped ("
+                                    + uncapped.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) + ")",
+                            capped.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) * 2
+                                    < uncapped.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES)
+                    );
+                }
+
+                // Verify sparse -> dense transition across all modes under both unlimited and windowed budgets.
+                for (ScanReadMode mode : ALL_MODES) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
+                    for (long limitBytes : new long[]{0L, 8L << 20}) {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
+                        try {
+                            final PlanAnalysis m = measureMetrics(compiler, context, trBase + " LIMIT 10", 2, 10, trRef);
+                            if (limitBytes > 0L) {
+                                Assert.assertTrue(
+                                        mode + ": expected windowed prefilter->dense transition (DECODE_WINDOWS > 0)",
+                                        m.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) > 0
+                                );
+                            }
+                            assertUnorderedMatchesOracle(compiler, context, trBase + " LIMIT 10", 2, 10, trRef);
+                        } finally {
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        }
+                    }
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testParquetScanPrefilterBackwardAndNonWindowedSparseSlice() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 16_384);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                // 1. Backward scan sparse & dense Parquet tables (isBackward == true via ORDER BY ts DESC + first()).
+                engine.execute(
+                        """
+                        CREATE TABLE pq_bwd_sparse AS (
+                            SELECT
+                                CASE
+                                    WHEN x > 31_000 THEN (x % 10)::LONG
+                                    WHEN x % 200 = 0 THEN ((x / 200) % 10)::LONG
+                                    ELSE (50_000 + x)::LONG
+                                END UserID,
+                                CASE
+                                    WHEN x > 31_000 THEN rpad(('bwd_seed_' || (x % 10))::VARCHAR, 256, 'b')::VARCHAR
+                                    WHEN x % 200 = 0 THEN rpad(('bwd_seed_' || ((x / 200) % 10))::VARCHAR, 256, 'b')::VARCHAR
+                                    ELSE rpad(('bwd_miss_' || x::VARCHAR)::VARCHAR, 256, 'm')::VARCHAR
+                                END SearchPhrase,
+                                x::LONG v,
+                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                            FROM long_sequence(32_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                        """,
+                        context
+                );
+                engine.execute("ALTER TABLE pq_bwd_sparse CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
+
+                engine.execute(
+                        """
+                        CREATE TABLE pq_bwd_dense AS (
+                            SELECT
+                                7L UserID,
+                                rpad(('bwd_dense_' || (x % 10))::VARCHAR, 256, 'd')::VARCHAR SearchPhrase,
+                                x::LONG v,
+                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                            FROM long_sequence(32_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                        """,
+                        context
+                );
+                engine.execute("ALTER TABLE pq_bwd_dense CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
+
+                final String bwdSparseBase = "SELECT UserID, SearchPhrase, first(v) fv, last(v) lv, count(*) c "
+                        + "FROM (SELECT * FROM pq_bwd_sparse ORDER BY ts DESC) GROUP BY UserID, SearchPhrase";
+                final String bwdDenseBase = "SELECT UserID, SearchPhrase, first(v) fv, last(v) lv, count(*) c "
+                        + "FROM (SELECT * FROM pq_bwd_dense ORDER BY ts DESC) GROUP BY UserID, SearchPhrase";
+                // Since v = x is strictly monotonic with ts, in ORDER BY ts DESC order first(v) == max(v) and last(v) == min(v).
+                final HashMap<String, String> bwdSparseRef = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT UserID, SearchPhrase, max(v) fv, min(v) lv, count(*) c FROM pq_bwd_sparse GROUP BY UserID, SearchPhrase",
+                        2
+                );
+                final HashMap<String, String> bwdDenseRef = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT UserID, SearchPhrase, max(v) fv, min(v) lv, count(*) c FROM pq_bwd_dense GROUP BY UserID, SearchPhrase",
+                        2
+                );
+
+                // Verify EXPLAIN plans use a backward scan on the Parquet table.
+                context.setQueryEngine(QueryEngine.BATCH);
+                final StringSink explainOut = new StringSink();
+                TestUtils.printSql(compiler, context, "EXPLAIN " + bwdSparseBase + " LIMIT 10", explainOut);
+                Assert.assertTrue(
+                        "expected backward scan (order: ts desc) in EXPLAIN plan, got:\n" + explainOut,
+                        explainOut.toString().contains("order: ts desc")
+                );
+
+                for (ScanReadMode mode : ALL_MODES) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
+                    for (long limitBytes : new long[]{0L, 8L << 20}) {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
+                        try {
+                            final PlanAnalysis sparseMetrics = measureMetrics(compiler, context, bwdSparseBase + " LIMIT 10", 2, 10, bwdSparseRef);
+                            final PlanAnalysis denseMetrics = measureMetrics(compiler, context, bwdDenseBase + " LIMIT 10", 2, 10, bwdDenseRef);
+                            if (limitBytes > 0L) {
+                                Assert.assertTrue(
+                                        mode + ": expected windowed backward sparse prefilter (DECODE_WINDOWS > 0)",
+                                        sparseMetrics.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) > 0
+                                );
+                                Assert.assertTrue(
+                                        mode + ": expected windowed backward dense prefilter (DECODE_WINDOWS > 0)",
+                                        denseMetrics.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS) > 0
+                                );
+                            }
+                            assertUnorderedMatchesOracle(compiler, context, bwdSparseBase + " LIMIT 10", 2, 10, bwdSparseRef);
+                            assertUnorderedMatchesOracle(compiler, context, bwdDenseBase + " LIMIT 10", 2, 10, bwdDenseRef);
+                        } finally {
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        }
+                    }
+                }
+
+                // 2. Non-windowed sparse row > 0 slice on mmap (unlimited memory, single 100k-row RG >
+                //    ADMITTING_PARQUET_SLICE_LIMIT = 65_536 so Slice 2 has row > 0 and ~2% survival < 25%).
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 16_384);
+                engine.execute(
+                        """
+                        CREATE TABLE pq_big_single_rg AS (
+                            SELECT
+                                CASE
+                                    WHEN x <= 8_000 THEN (x % 10)::LONG
+                                    WHEN x % 50 = 0 THEN ((x / 50) % 10)::LONG
+                                    ELSE (200_000 + x)::LONG
+                                END UserID,
+                                CASE
+                                    WHEN x <= 8_000 THEN rpad(('nr_seed_' || (x % 10))::VARCHAR, 128, 'n')::VARCHAR
+                                    WHEN x % 50 = 0 THEN rpad(('nr_seed_' || ((x / 50) % 10))::VARCHAR, 128, 'n')::VARCHAR
+                                    ELSE rpad(('nr_miss_' || x::VARCHAR)::VARCHAR, 128, 'x')::VARCHAR
+                                END SearchPhrase,
+                                ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
+                            FROM long_sequence(100_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                        """,
+                        context
+                );
+                final String singleRgFile = "non_windowed_sparse_slice.parquet";
+                exportParquet(engine, "pq_big_single_rg", singleRgFile, 100_000, 16_384, ParquetCompression.COMPRESSION_LZ4_RAW, ParquetVersion.PARQUET_VERSION_V2);
+                // Insert a trailing day so the 100k-row 2024-01-01 partition is inactive and converts to Parquet.
+                engine.execute("INSERT INTO pq_big_single_rg VALUES (999_999L, 'tail', '2024-01-02T00:00:00.000000Z')", context);
+                engine.execute("ALTER TABLE pq_big_single_rg CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'", context);
+
+                final String singleTblBase = "SELECT UserID, SearchPhrase, count(*) c FROM pq_big_single_rg GROUP BY UserID, SearchPhrase";
+                final String singleExtBase = "SELECT UserID, SearchPhrase, count(*) c FROM read_parquet('" + singleRgFile + "', true) GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> singleTblRef = buildFullGroupOracle(compiler, context, singleTblBase, 2);
+                final HashMap<String, String> singleExtRef = buildFullGroupOracle(compiler, context, singleExtBase, 2);
+
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                assertUnorderedMatchesOracle(compiler, context, singleTblBase + " LIMIT 10", 2, 10, singleTblRef);
+                assertUnorderedMatchesOracle(compiler, context, singleExtBase + " LIMIT 10", 2, 10, singleExtRef);
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
     private static void assertCursorMatchesOracle(
             RecordCursorFactory factory,
             SqlExecutionContext context,

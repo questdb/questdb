@@ -2458,7 +2458,7 @@ impl ParquetDecoder {
         let page_index = self.get_or_init_page_index();
         let source = FileSource::Extents(extents);
         let result = (|| -> ParquetResult<()> {
-            for &(column_idx, to_column_type) in columns {
+            for (dest_col_idx, &(column_idx, to_column_type)) in columns.iter().enumerate() {
                 let Some((col_info, _)) = self.decode_column_info(
                     column_idx as usize,
                     to_column_type,
@@ -2504,9 +2504,15 @@ impl ParquetDecoder {
                         }
                     }
                 }
-                parts
-                    .state
-                    .list_missing(&chunk, wanted, gap_bytes, &mut missing);
+                let want_aux_only = ctx.wants_aux_only(dest_col_idx)
+                    && col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
+                parts.state.list_missing_with_mode(
+                    &chunk,
+                    wanted,
+                    gap_bytes,
+                    want_aux_only,
+                    &mut missing,
+                );
             }
             Ok(())
         })();

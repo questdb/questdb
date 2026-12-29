@@ -1116,12 +1116,12 @@ pub(crate) fn decode_column_chunk_with_options(
                                             }
                                         }
                                         if allow_aux_only {
-                                            let full_uncompressed_size = page.uncompressed_size;
-                                            let data_page = decompress_sliced_data_aux_only(
-                                                &page,
-                                                decompress_buffer,
-                                                zstd_dctx,
-                                            )?;
+                                            let (data_page, full_uncompressed_size) =
+                                                decompress_sliced_data_aux_only(
+                                                    &page,
+                                                    decompress_buffer,
+                                                    zstd_dctx,
+                                                )?;
                                             decode_aux_only_page_rows(
                                                 &data_page,
                                                 full_uncompressed_size,
@@ -1190,12 +1190,12 @@ pub(crate) fn decode_column_chunk_with_options(
                                 }
                                 None => {
                                     if allow_aux_only {
-                                        let full_uncompressed_size = page.uncompressed_size;
-                                        let data_page = decompress_sliced_data_aux_only(
-                                            &page,
-                                            decompress_buffer,
-                                            zstd_dctx,
-                                        )?;
+                                        let (data_page, full_uncompressed_size) =
+                                            decompress_sliced_data_aux_only(
+                                                &page,
+                                                decompress_buffer,
+                                                zstd_dctx,
+                                            )?;
                                         let page_row_count =
                                             page_row_count(&data_page, col_info.column_type)?;
                                         if row_lo < checked_row_end(page_row, page_row_count)?
@@ -1427,8 +1427,8 @@ fn try_direct_seek_range<'a>(
     for (page, loc) in parsed_pages {
         let hdr_row_count = sliced_page_row_count(&page, col_info.column_type);
         if allow_aux_only {
-            let full_uncompressed_size = page.uncompressed_size;
-            let data_page = decompress_sliced_data_aux_only(&page, decompress_buffer, zstd_dctx)?;
+            let (data_page, full_uncompressed_size) =
+                decompress_sliced_data_aux_only(&page, decompress_buffer, zstd_dctx)?;
             if hdr_row_count.is_none()
                 && page_row_count(&data_page, col_info.column_type)? != loc.row_count
             {
@@ -1763,8 +1763,8 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
             continue;
         }
         if allow_aux_only {
-            let full_uncompressed_size = page.uncompressed_size;
-            let data_page = decompress_sliced_data_aux_only(&page, decompress_buffer, zstd_dctx)?;
+            let (data_page, full_uncompressed_size) =
+                decompress_sliced_data_aux_only(&page, decompress_buffer, zstd_dctx)?;
             if hdr_row_count.is_none()
                 && page_row_count(&data_page, col_info.column_type)? != loc.row_count
             {
@@ -2903,12 +2903,12 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                         {
                             // Skipped page decompression and retained page_buffers allocation.
                         } else if allow_aux_only {
-                            let full_uncompressed_size = page.uncompressed_size;
-                            let data_page = decompress_sliced_data_aux_only(
-                                &page,
-                                decompress_buffer,
-                                zstd_dctx,
-                            )?;
+                            let (data_page, full_uncompressed_size) =
+                                decompress_sliced_data_aux_only(
+                                    &page,
+                                    decompress_buffer,
+                                    zstd_dctx,
+                                )?;
                             decode_aux_only_filtered_page_rows::<true>(
                                 &data_page,
                                 full_uncompressed_size,
@@ -2981,12 +2981,12 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                         }
                     } else if page_filter_start < filter_idx {
                         if allow_aux_only {
-                            let full_uncompressed_size = page.uncompressed_size;
-                            let data_page = decompress_sliced_data_aux_only(
-                                &page,
-                                decompress_buffer,
-                                zstd_dctx,
-                            )?;
+                            let (data_page, full_uncompressed_size) =
+                                decompress_sliced_data_aux_only(
+                                    &page,
+                                    decompress_buffer,
+                                    zstd_dctx,
+                                )?;
                             decode_aux_only_filtered_page_rows::<false>(
                                 &data_page,
                                 full_uncompressed_size,
@@ -3066,20 +3066,22 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                         break;
                     }
 
-                    let full_uncompressed_size = page.uncompressed_size;
-                    let page = if allow_aux_only {
+                    let (page, full_uncompressed_size) = if allow_aux_only {
                         decompress_sliced_data_aux_only(&page, decompress_buffer, zstd_dctx)?
                     } else {
-                        decompress_data_page(
-                            is_varchar_slice,
-                            !allow_borrowed_varchar,
-                            &page,
-                            decompress_buffer,
-                            varchar_slice_page_bufs,
-                            varchar_slice_buf_pool,
-                            bufs,
-                            zstd_dctx,
-                        )?
+                        (
+                            decompress_data_page(
+                                is_varchar_slice,
+                                !allow_borrowed_varchar,
+                                &page,
+                                decompress_buffer,
+                                varchar_slice_page_bufs,
+                                varchar_slice_buf_pool,
+                                bufs,
+                                zstd_dctx,
+                            )?,
+                            page.uncompressed_size,
+                        )
                     };
                     let page_row_count = page_row_count(&page, col_info.column_type)?;
                     let page_end = page_row_start.checked_add(page_row_count).ok_or_else(|| {
@@ -6005,7 +6007,9 @@ mod tests {
     #[test]
     fn test_parquet_aux_only_all_codecs_encodings_windows_filters_and_savings() {
         use crate::parquet_read::decode_progress::{DecodeProgress, WindowDecode, WindowPages};
-        use crate::parquet_read::decompress::{partial_decompressed_bytes, partial_skipped_bytes};
+        use crate::parquet_read::decompress::{
+            THREAD_PARTIAL_DECOMPRESSED_BYTES, THREAD_PARTIAL_SKIPPED_BYTES,
+        };
         use parquet::basic::{
             Compression as P1Compression, Encoding as P1Encoding, Repetition as P1Repetition,
         };
@@ -6229,8 +6233,8 @@ mod tests {
             // Full non-windowed aux-only decode + partial-decompression savings assertion.
             let mut ctx = DecodeContext::new(parquet.as_ptr(), parquet.len() as u64);
             let mut bufs = ColumnChunkBuffers::new(tas.allocator());
-            let before_decomp = partial_decompressed_bytes();
-            let before_skip = partial_skipped_bytes();
+            let before_decomp = THREAD_PARTIAL_DECOMPRESSED_BYTES.get();
+            let before_skip = THREAD_PARTIAL_SKIPPED_BYTES.get();
             super::decode_column_chunk_with_options(
                 &mut ctx,
                 &mut bufs,
@@ -6256,8 +6260,8 @@ mod tests {
                 },
             )
             .unwrap();
-            let delta_decomp = partial_decompressed_bytes() - before_decomp;
-            let delta_skip = partial_skipped_bytes() - before_skip;
+            let delta_decomp = THREAD_PARTIAL_DECOMPRESSED_BYTES.get() - before_decomp;
+            let delta_skip = THREAD_PARTIAL_SKIPPED_BYTES.get() - before_skip;
             assert_eq!(bufs.is_aux_only, 1, "{name}");
             assert!(bufs.data_vec.is_empty(), "{name}: data_vec must be empty");
             assert!(
@@ -6590,6 +6594,297 @@ mod tests {
                 assert_eq!(bufs.is_aux_only, 1);
                 verify_aux_headers_match(&bufs.aux_vec, &wild_vals, true, "prefix_growth");
             }
+        }
+    }
+
+    #[test]
+    fn test_parquet_aux_only_rejects_inflated_uncompressed_page_size() {
+        use crate::parquet_read::decode_progress::{DecodeProgress, WindowDecode, WindowPages};
+        use parquet2::compression::Compression;
+        use parquet2::encoding::delta_bitpacked;
+        use parquet2::schema::Repetition;
+        use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+        use parquet_format_safe::{
+            DataPageHeader as ThriftDataPageHeader, DataPageHeaderV2 as ThriftDataPageHeaderV2,
+            Encoding as ThriftEncoding, PageHeader as ThriftPageHeader, PageType as ThriftPageType,
+        };
+
+        // Encode 64 lengths of 100 bytes each (6_400 bytes of string data expected),
+        // but supply only 32 bytes of string payload and lie in PageHeader.uncompressed_page_size.
+        let mut lengths_block = Vec::new();
+        delta_bitpacked::encode((0..64).map(|_| 100i64), &mut lengths_block);
+        let mut body = lengths_block.clone();
+        body.extend_from_slice(&[b'x'; 32]);
+        let inflated_uncompressed = (body.len() + 8_192) as i32;
+
+        let make_v1_chunk = || {
+            let mut raw = Vec::new();
+            let hdr = ThriftPageHeader {
+                type_: ThriftPageType::DATA_PAGE,
+                uncompressed_page_size: inflated_uncompressed,
+                compressed_page_size: body.len() as i32,
+                crc: None,
+                data_page_header: Some(ThriftDataPageHeader {
+                    num_values: 64,
+                    encoding: ThriftEncoding::DELTA_LENGTH_BYTE_ARRAY,
+                    definition_level_encoding: ThriftEncoding::RLE,
+                    repetition_level_encoding: ThriftEncoding::RLE,
+                    statistics: None,
+                }),
+                index_page_header: None,
+                dictionary_page_header: None,
+                data_page_header_v2: None,
+            };
+            let mut prot = TCompactOutputProtocol::new(&mut raw);
+            hdr.write_to_out_protocol(&mut prot).unwrap();
+            raw.extend_from_slice(&body);
+            raw
+        };
+
+        let make_v2_chunk = || {
+            let mut raw = Vec::new();
+            let hdr = ThriftPageHeader {
+                type_: ThriftPageType::DATA_PAGE_V2,
+                uncompressed_page_size: inflated_uncompressed,
+                compressed_page_size: body.len() as i32,
+                crc: None,
+                data_page_header: None,
+                index_page_header: None,
+                dictionary_page_header: None,
+                data_page_header_v2: Some(ThriftDataPageHeaderV2 {
+                    num_values: 64,
+                    num_nulls: 0,
+                    num_rows: 64,
+                    encoding: ThriftEncoding::DELTA_LENGTH_BYTE_ARRAY,
+                    definition_levels_byte_length: 0,
+                    repetition_levels_byte_length: 0,
+                    is_compressed: Some(false),
+                    statistics: None,
+                }),
+            };
+            let mut prot = TCompactOutputProtocol::new(&mut raw);
+            hdr.write_to_out_protocol(&mut prot).unwrap();
+            raw.extend_from_slice(&body);
+            raw
+        };
+
+        let tas = TestAllocatorState::new();
+        let info = QdbMetaCol {
+            column_type: ColumnType::new(ColumnTypeTag::VarcharSlice, 0),
+            column_top: 0,
+            format: None,
+            ascii: Some(true),
+            id: None,
+        };
+        for (label, raw) in [
+            ("v1_inflated", make_v1_chunk()),
+            ("v2_inflated", make_v2_chunk()),
+        ] {
+            let make_chunk = || ColumnChunk {
+                bytes: raw.as_slice().into(),
+                compression: Compression::Uncompressed,
+                descriptor: reconstruct_descriptor(6, 0, 0, 0, Repetition::Required),
+                num_values: 64,
+            };
+
+            // Direct non-windowed aux-only decode must reject the inflated header.
+            let mut ctx = DecodeContext::new(raw.as_ptr(), raw.len() as u64);
+            let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+            let err = super::decode_column_chunk_with_options(
+                &mut ctx,
+                &mut bufs,
+                make_chunk(),
+                info,
+                super::DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: 64,
+                    column_name: "s",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: None,
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 0,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: true,
+                    want_dict_codes: false,
+                    want_aux_only: true,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            );
+            assert!(
+                err.is_err(),
+                "{label}: direct aux-only must reject inflated uncompressed_page_size"
+            );
+
+            // Windowed DecodeProgress aux-only decode must also reject the inflated header.
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut pages = WindowPages::default();
+            let err_win = super::decode_column_chunk_with_options(
+                &mut ctx,
+                &mut bufs,
+                make_chunk(),
+                info,
+                super::DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: 64,
+                    column_name: "s",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: Some(WindowDecode { progress: progress.chunk(0), pages: &mut pages }),
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 0,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: true,
+                    want_dict_codes: false,
+                    want_aux_only: true,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            );
+            assert!(
+                err_win.is_err(),
+                "{label}: windowed aux-only must reject inflated uncompressed_page_size"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parquet_aux_only_concatenated_zstd_page() {
+        use crate::parquet_read::decompress::{
+            THREAD_PARTIAL_DECOMPRESSED_BYTES, THREAD_PARTIAL_SKIPPED_BYTES,
+        };
+        use parquet2::compression::{compress, Compression, CompressionOptions};
+        use parquet2::encoding::delta_bitpacked;
+        use parquet2::schema::Repetition;
+        use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+        use parquet_format_safe::{
+            DataPageHeaderV2 as ThriftDataPageHeaderV2, Encoding as ThriftEncoding,
+            PageHeader as ThriftPageHeader, PageType as ThriftPageType,
+        };
+
+        const ROWS: usize = 2_000;
+        let lengths: Vec<i64> = (0..ROWS)
+            .map(|i| if i % 10 == 0 { 0 } else { 512 })
+            .collect();
+        let mut uncompressed_values = Vec::new();
+        delta_bitpacked::encode(lengths.iter().copied(), &mut uncompressed_values);
+        let lengths_end = uncompressed_values.len();
+        let payload_bytes: usize = lengths.iter().map(|&l| l as usize).sum();
+        uncompressed_values.resize(lengths_end + payload_bytes, b'z');
+
+        // Build a valid ZSTD stream consisting of a skippable frame + two concatenated ZSTD frames
+        // whose first frame splits cleanly inside the delta-lengths block.
+        let split = (lengths_end / 2).max(64);
+        let mut zstd_part1 = Vec::new();
+        let mut zstd_part2 = Vec::new();
+        compress(
+            CompressionOptions::Zstd(None),
+            &uncompressed_values[..split],
+            &mut zstd_part1,
+        )
+        .unwrap();
+        compress(
+            CompressionOptions::Zstd(None),
+            &uncompressed_values[split..],
+            &mut zstd_part2,
+        )
+        .unwrap();
+
+        let mut compressed_body = Vec::new();
+        compressed_body.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        compressed_body.extend_from_slice(&8u32.to_le_bytes());
+        compressed_body.extend_from_slice(&[0x42u8; 8]);
+        compressed_body.extend_from_slice(&zstd_part1);
+        compressed_body.extend_from_slice(&zstd_part2);
+
+        let mut raw = Vec::new();
+        let hdr = ThriftPageHeader {
+            type_: ThriftPageType::DATA_PAGE_V2,
+            uncompressed_page_size: uncompressed_values.len() as i32,
+            compressed_page_size: compressed_body.len() as i32,
+            crc: None,
+            data_page_header: None,
+            index_page_header: None,
+            dictionary_page_header: None,
+            data_page_header_v2: Some(ThriftDataPageHeaderV2 {
+                num_values: ROWS as i32,
+                num_nulls: 0,
+                num_rows: ROWS as i32,
+                encoding: ThriftEncoding::DELTA_LENGTH_BYTE_ARRAY,
+                definition_levels_byte_length: 0,
+                repetition_levels_byte_length: 0,
+                is_compressed: Some(true),
+                statistics: None,
+            }),
+        };
+        let mut prot = TCompactOutputProtocol::new(&mut raw);
+        hdr.write_to_out_protocol(&mut prot).unwrap();
+        raw.extend_from_slice(&compressed_body);
+
+        let tas = TestAllocatorState::new();
+        let mut ctx = DecodeContext::new(raw.as_ptr(), raw.len() as u64);
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        let before_decomp = THREAD_PARTIAL_DECOMPRESSED_BYTES.get();
+        let before_skip = THREAD_PARTIAL_SKIPPED_BYTES.get();
+        super::decode_column_chunk_with_options(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunk {
+                bytes: raw.as_slice().into(),
+                compression: Compression::Zstd,
+                descriptor: reconstruct_descriptor(6, 0, 0, 0, Repetition::Required),
+                num_values: ROWS as i64,
+            },
+            QdbMetaCol {
+                column_type: ColumnType::new(ColumnTypeTag::VarcharSlice, 0),
+                column_top: 0,
+                format: None,
+                ascii: Some(true),
+                id: None,
+            },
+            super::DecodeColumnOptions {
+                row_lo: 0,
+                row_hi: ROWS,
+                column_name: "s",
+                row_group_index: 0,
+                reset_bufs: true,
+                records_top_rows: false,
+                window: None,
+                offset_index: None,
+                page_index: None,
+                col_index: 0,
+                allow_borrowed_data: false,
+                allow_borrowed_varchar: true,
+                want_dict_codes: false,
+                want_aux_only: true,
+                defer_varchar_slice_fixup: false,
+                is_returning_chunk_rows: false,
+            },
+        )
+        .unwrap();
+        let delta_decomp = THREAD_PARTIAL_DECOMPRESSED_BYTES.get() - before_decomp;
+        let delta_skip = THREAD_PARTIAL_SKIPPED_BYTES.get() - before_skip;
+        assert_eq!(bufs.is_aux_only, 1);
+        assert!(delta_decomp > 0 && delta_skip > 0);
+        assert!(
+            delta_decomp * 10 < delta_decomp + delta_skip,
+            "expected <10% decompressed on concatenated ZSTD page: decomp={delta_decomp}, total={}",
+            delta_decomp + delta_skip
+        );
+        assert_eq!(bufs.aux_vec.len(), ROWS * 16);
+        for (i, &expected_len) in lengths.iter().enumerate() {
+            let base = i * 16;
+            let h = u32::from_le_bytes(bufs.aux_vec[base..base + 4].try_into().unwrap());
+            let ptr = u64::from_le_bytes(bufs.aux_vec[base + 8..base + 16].try_into().unwrap());
+            assert_eq!(ptr, 0);
+            assert_eq!(h & 4, 0);
+            assert_eq!((h >> 4) as i64, expected_len);
         }
     }
 }

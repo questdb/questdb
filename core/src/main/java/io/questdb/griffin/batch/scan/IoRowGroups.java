@@ -291,6 +291,7 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
             final boolean hasRfPages = filterState.hasRfPageFilters();
             final boolean hasFilters = filterState.hasFilterList();
             final boolean wantsIndex = hasFilters || hasRfPages || scan.isLateRead()
+                    || scan.getScanPrefilter() != null
                     || rgLocalLo > 0 || rgLocalHi < getRowGroupRows();
             final boolean needsPageIndex = needsSlice || (wantsIndex
                     && (metadata.getPageIndexPtr() != 0 || filterState.projectedRowGroupBytes(metadata, rowGroup) >= MIN_IO_PAGE_INDEX_RG_BYTES));

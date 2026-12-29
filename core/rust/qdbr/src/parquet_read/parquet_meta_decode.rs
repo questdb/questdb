@@ -639,7 +639,7 @@ pub fn window_page_bytes(
         parquet_meta_reader,
         col_pairs,
         row_group_index,
-        |col_idx, chunk, col_type, state, buffer, zstd_dctx, decompressed_pages| {
+        |col_idx, chunk, col_type, _want_aux_only, state, buffer, zstd_dctx, decompressed_pages| {
             let was_oi = state.has_offset_index;
             let wb = state.window_bytes(
                 chunk,
@@ -687,7 +687,7 @@ pub(crate) fn list_missing(
         parquet_meta_reader,
         col_pairs,
         row_group_index,
-        |col_idx, chunk, col_type, state, buffer, zstd_dctx, decompressed_pages| {
+        |col_idx, chunk, col_type, want_aux_only, state, buffer, zstd_dctx, decompressed_pages| {
             if state.has_offset_index {
                 let intact = state.validate_ready_wanted_headers(
                     chunk,
@@ -704,7 +704,7 @@ pub(crate) fn list_missing(
                     }
                 }
             }
-            state.list_missing(chunk, wanted, gap_bytes, &mut missing);
+            state.list_missing_with_mode(chunk, wanted, gap_bytes, want_aux_only, &mut missing);
             Ok(())
         },
     );
@@ -752,6 +752,7 @@ fn begin_chunks(
         usize,
         &ColumnChunk,
         ColumnType,
+        bool,
         &mut ChunkState,
         &mut Vec<u8>,
         &mut Option<zstd::zstd_safe::DCtx<'static>>,
@@ -786,6 +787,8 @@ fn begin_chunks(
             rg_row_count,
         );
         let chunk = source.column_chunk(dest_col_idx, column_idx as usize, &prepared)?;
+        let want_aux_only = ctx.wants_aux_only(dest_col_idx)
+            && prepared.col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
         let parts = progress.chunk(column_idx).begin_with_offset_index(
             &chunk,
             row_group_index,
@@ -799,6 +802,7 @@ fn begin_chunks(
             column_idx as usize,
             &chunk,
             prepared.col_info.column_type,
+            want_aux_only,
             parts.state,
             &mut ctx.decompress_buffer,
             &mut ctx.zstd_dctx,

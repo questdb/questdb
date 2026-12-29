@@ -403,6 +403,13 @@ pub(crate) mod tests {
             &self.extents
         }
 
+        pub(crate) fn evict_reads(&mut self) {
+            self.reads.clear();
+            self.memory.fill(0xEE);
+            self.extents.reads = std::ptr::null();
+            self.extents.read_count = 0;
+        }
+
         pub(crate) fn is_referenced(&self) -> bool {
             self.extents.is_referenced.get() != 0
         }

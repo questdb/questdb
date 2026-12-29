@@ -105,6 +105,10 @@ final class FrameStorages {
         CairoException.rethrowCleanupFailure(isWindowed ? storage.park(null) : storage.clear(null));
     }
 
+    @Nullable IntHashSet getAuxOnlyColumns() {
+        return auxOnlyColumns;
+    }
+
     /**
      * Keeps the memory of the storages back from their batches for the next decodes, until
      * {@link #releaseSpareMemory()}.

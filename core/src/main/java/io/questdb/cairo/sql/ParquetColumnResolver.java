@@ -269,12 +269,20 @@ public class ParquetColumnResolver implements QuietCloseable {
         if (activeDecoder == null) {
             throw CairoException.critical(0).put("missing parquet decoder for explicit read");
         }
+        final DirectLongList auxOnlyWords = getAuxOnlyColumnWords();
+        if (auxOnlyWords != null) {
+            activeDecoder.setAuxOnlyColumns(auxOnlyWords);
+        }
         try {
             activeDecoder.listMissing(Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, memoryTracker), parquetColumns,
                     rowGroup, rowLo, rowHi, rowsAddr, rowCount, progress);
         } catch (Throwable th) {
             classifyReadFailure(th);
             throw th;
+        } finally {
+            if (auxOnlyWords != null) {
+                activeDecoder.setAuxOnlyColumns(null);
+            }
         }
     }
 
@@ -582,21 +590,42 @@ public class ParquetColumnResolver implements QuietCloseable {
             return;
         }
         // If two query columns alias the same parquet slot and one needs full text, decode the slot in full.
-        for (int q = 0, n = queryToSlot.size(); q < n; q++) {
-            final int slot = queryToSlot.getQuick(q);
-            if (slot >= 0 && (!auxOnlyColumns.contains(q) || sourceColumnTypes.getQuick(q) != -1)) {
+        // Scan all projected query columns (even those outside a subset openParquet call) so a partial prefix
+        // cached in DecodeProgress cannot collide with a full-text alias in another phase.
+        final IntHashSet projection = this.projection;
+        for (int q = 0, n = columnMapping.getColumnCount(); q < n; q++) {
+            if (projection != null && !projection.contains(q)) {
+                continue;
+            }
+            int slot = queryToSlot.getQuick(q);
+            if (slot < 0) {
+                final int writerIndex = columnMapping.getWriterIndex(q);
+                int parquetIdx = columnIdToParquetIdx.get(writerIndex);
+                if (parquetIdx < 0) {
+                    final int origWriterIndex = columnMapping.getOriginalWriterIndex(q);
+                    if (origWriterIndex >= 0 && origWriterIndex != writerIndex) {
+                        parquetIdx = columnIdToParquetIdx.get(origWriterIndex);
+                    }
+                }
+                if (parquetIdx >= 0) {
+                    slot = parquetIdxToDecodeSlot.get(parquetIdx);
+                }
+            }
+            if (slot >= 0 && (!auxOnlyColumns.contains(q)
+                    || sourceColumnTypes.getQuick(q) != -1
+                    || ColumnType.tagOf(columnTypes.getQuick(q)) != ColumnType.VARCHAR)) {
                 final int wordIdx = slot >>> 6;
                 auxOnlyColumnWords.set(wordIdx, auxOnlyColumnWords.get(wordIdx) & ~(1L << (slot & 63)));
             }
         }
-        boolean anyLeft = false;
+        boolean hasAnyLeft = false;
         for (int w = 0; w < words; w++) {
             if (auxOnlyColumnWords.get(w) != 0) {
-                anyLeft = true;
+                hasAnyLeft = true;
                 break;
             }
         }
-        if (!anyLeft) {
+        if (!hasAnyLeft) {
             auxOnlyColumnWords.clear();
         }
     }

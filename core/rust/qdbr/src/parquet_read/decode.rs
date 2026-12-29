@@ -4301,7 +4301,7 @@ pub(crate) fn decompress_sliced_data_aux_only<'a>(
     page: &'a SlicedDataPage<'a>,
     decompress_buffer: &'a mut Vec<u8>,
     zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
-) -> ParquetResult<DataPage<'a>> {
+) -> ParquetResult<(DataPage<'a>, usize)> {
     decompress_stored_aux_only(&page.into(), decompress_buffer, zstd_dctx)
 }
 
@@ -4374,7 +4374,7 @@ pub(super) fn decompress_stored_aux_only<'a>(
     page: &StoredPage<'a>,
     decompress_buffer: &'a mut Vec<u8>,
     zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
-) -> ParquetResult<DataPage<'a>> {
+) -> ParquetResult<(DataPage<'a>, usize)> {
     if !page.is_compressed() {
         if page.compression != Compression::Uncompressed
             && page.uncompressed_size != page.page.buffer.len()
@@ -4384,13 +4384,19 @@ pub(super) fn decompress_stored_aux_only<'a>(
                 "V2 Page Header reported incorrect decompressed size"
             ));
         }
-        return Ok(DataPage { buffer: page.page.buffer, ..page.page });
+        return Ok((
+            DataPage { buffer: page.page.buffer, ..page.page },
+            page.page.buffer.len(),
+        ));
     }
     if page.page.encoding() != Encoding::DeltaLengthByteArray
         || !matches!(page.compression, Compression::Lz4Raw | Compression::Zstd)
         || page.page.descriptor.max_rep_level != 0
     {
-        return decompress_stored(page, decompress_buffer, zstd_dctx);
+        return Ok((
+            decompress_stored(page, decompress_buffer, zstd_dctx)?,
+            page.uncompressed_size,
+        ));
     }
     let (levels_size, num_values) = match page.page.header {
         DataPageHeader::V1(header) => (0usize, usize::try_from(header.num_values).unwrap_or(0)),
@@ -4414,7 +4420,10 @@ pub(super) fn decompress_stored_aux_only<'a>(
             decompress_buffer,
             zstd_dctx,
         )?;
-        return Ok(DataPage { buffer: decompress_buffer.as_slice(), ..page.page });
+        return Ok((
+            DataPage { buffer: decompress_buffer.as_slice(), ..page.page },
+            page.uncompressed_size,
+        ));
     }
     let mut target = initial_est.min(expected_values);
     loop {
@@ -4427,7 +4436,10 @@ pub(super) fn decompress_stored_aux_only<'a>(
                 decompress_buffer,
                 zstd_dctx,
             )?;
-            return Ok(DataPage { buffer: decompress_buffer.as_slice(), ..page.page });
+            return Ok((
+                DataPage { buffer: decompress_buffer.as_slice(), ..page.page },
+                page.uncompressed_size,
+            ));
         }
         let total_len = match page.compression {
             Compression::Lz4Raw => lz4_decompress_partial(
@@ -4460,10 +4472,13 @@ pub(super) fn decompress_stored_aux_only<'a>(
                 let values_decompressed = total_len - levels_size;
                 let skipped = expected_values.saturating_sub(values_decompressed);
                 record_partial_decompress(values_decompressed, skipped);
-                return Ok(DataPage {
-                    buffer: &decompress_buffer[..total_len],
-                    ..page.page
-                });
+                return Ok((
+                    DataPage {
+                        buffer: &decompress_buffer[..total_len],
+                        ..page.page
+                    },
+                    page.uncompressed_size,
+                ));
             }
             DeltaLengthPrefixStatus::NeedAtLeast(min_needed) => {
                 let doubled = target.saturating_mul(2);

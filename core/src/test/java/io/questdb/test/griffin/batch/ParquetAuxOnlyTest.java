@@ -27,9 +27,16 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.read.ScanReadMode;
+import io.questdb.cairo.sql.ColumnMapping;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.ParquetColumnResolver;
+import io.questdb.cairo.sql.ParquetFrameBuffers;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -39,13 +46,17 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -339,6 +350,101 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
             }
         }, configuration, LOG));
+    }
+
+    @Test
+    public void testParquetColumnResolverSubsetAliasedAuxOnly() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 2 * 1024 * 1024);
+        assertMemoryLeak(() -> {
+            execute(
+                    """
+                    CREATE TABLE pq_alias_src AS (
+                        SELECT
+                            x::INT id,
+                            concat('alias_payload_', x::VARCHAR, '_', lpad(x::VARCHAR, 400, 'a'))::VARCHAR url,
+                            ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """
+            );
+            // Insert a newer partition so 2024-01-01 is inactive and converts to Parquet.
+            execute("INSERT INTO pq_alias_src VALUES (9999, 'tail', '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE pq_alias_src CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+
+            // Query columns q1 and q2 both alias parquet column 1 (url): q1 is aux-only, q2 needs full text.
+            final ColumnMapping mapping = new ColumnMapping();
+            mapping.addColumn(0, 0, 0);
+            mapping.addColumn(1, 1, 1);
+            mapping.addColumn(2, 1, 1);
+            final IntList types = new IntList();
+            types.add(ColumnType.INT);
+            types.add(ColumnType.VARCHAR);
+            types.add(ColumnType.VARCHAR);
+
+            final IntHashSet subsetQ1 = new IntHashSet();
+            subsetQ1.add(1);
+            final IntHashSet subsetQ2 = new IntHashSet();
+            subsetQ2.add(2);
+            final IntHashSet auxOnlyQ1 = new IntHashSet();
+            auxOnlyQ1.add(1);
+            final IntHashSet auxOnlyQ1Q2 = new IntHashSet();
+            auxOnlyQ1Q2.add(1);
+            auxOnlyQ1Q2.add(2);
+            final IntHashSet projWithoutQ2 = new IntHashSet();
+            projWithoutQ2.add(0);
+            projWithoutQ2.add(1);
+
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try (
+                    RecordCursorFactory factory = select("SELECT * FROM pq_alias_src WHERE ts IN '2024-01-01'");
+                    PageFrameCursor pfc = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                    ParquetColumnResolver resolver = new ParquetColumnResolver(configuration);
+                    ParquetFrameBuffers buffers = new ParquetFrameBuffers(resolver);
+                    ParquetDecodeProgress progress = new ParquetDecodeProgress()
+            ) {
+                final PageFrame frame = pfc.next();
+                Assert.assertNotNull(frame);
+                final ParquetPartitionDecoder decoder = (ParquetPartitionDecoder) frame.getParquetDecoder();
+                Assert.assertNotNull(decoder);
+                buffers.reopen(null);
+
+                // 1. Subset openParquet({q1}) with q2 outside the subset but projected and NOT aux-only:
+                //    must disable aux-only on the shared parquet slot so q1 + subsequent q2 decode full text.
+                progress.begin(false);
+                resolver.of(mapping, types, null, false);
+                resolver.setAuxOnlyColumns(auxOnlyQ1);
+                resolver.openParquet(decoder, subsetQ1);
+                buffers.decode(0, 0, 800, 0, progress, false);
+                Assert.assertFalse("shared slot aliased by non-aux-only q2 must decode full text", buffers.isAuxOnly(1));
+
+                resolver.openParquet(decoder, subsetQ2);
+                buffers.decode(0, 800, 1_600, 0, progress, false);
+                Assert.assertFalse("q2 must decode full text", buffers.isAuxOnly(2));
+                final long q2Aux = buffers.getAuxPageAddresses().get(2);
+                Assert.assertNotEquals(0L, q2Aux);
+                final int row800Header = Unsafe.getUnsafe().getInt(q2Aux);
+                final long row800Ptr = Unsafe.getUnsafe().getLong(q2Aux + 8);
+                Assert.assertEquals(0, row800Header & 4);
+                Assert.assertNotEquals("full text pointer must be non-zero for row 800", 0L, row800Ptr);
+
+                // 2. When q2 is excluded from projection, q1 can safely decode aux-only.
+                progress.begin(false);
+                resolver.of(mapping, types, projWithoutQ2, false);
+                resolver.setAuxOnlyColumns(auxOnlyQ1);
+                resolver.openParquet(decoder, subsetQ1);
+                buffers.decode(0, 0, 800, 0, progress, false);
+                Assert.assertTrue("unprojected alias q2 must not block aux-only for q1", buffers.isAuxOnly(1));
+
+                // 3. When both q1 and q2 are aux-only, subset openParquet({q1}) stays aux-only.
+                progress.begin(false);
+                resolver.of(mapping, types, null, false);
+                resolver.setAuxOnlyColumns(auxOnlyQ1Q2);
+                resolver.openParquet(decoder, subsetQ1);
+                buffers.decode(0, 0, 800, 0, progress, false);
+                Assert.assertTrue("when all aliases are aux-only, shared slot stays aux-only", buffers.isAuxOnly(1));
+            }
+        });
     }
 
     private static void assertExactMatchesLegacy(

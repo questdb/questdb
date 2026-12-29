@@ -93,6 +93,8 @@ final class RangeSelection extends RowSelection {
     private boolean isFilterSampled;
     // whether it kept few of the rows of the last window it sampled, or has sampled none
     private boolean isFilterSelective = true;
+    // whether the last decoded window in windows held only prefilterColumns
+    private boolean isLastWindowPrefilter;
     // whether the source reads the listed rows of the morsel, which row and rowHi then are places of
     private boolean isListed;
     // whether high prefilter hit rate or column mismatch fell back to single-phase all-column decoding
@@ -300,6 +302,7 @@ final class RangeSelection extends RowSelection {
         rowHi = source.claimedRowHi;
         isListed = false;
         isTested = false;
+        isLastWindowPrefilter = false;
         resetPrefilterWindow();
         if (source.dictionaries != null) {
             source.dictionaries.forget();
@@ -574,7 +577,7 @@ final class RangeSelection extends RowSelection {
     }
 
     private boolean canUsePrefilter() {
-        if (!source.isDecoded || source.lateFilter != null || isListed || isPrefilterDense) {
+        if (!source.isDecoded || source.lateFilter != null || source.dictionaries != null || isListed || isPrefilterDense) {
             return false;
         }
         if (activePrefilter == null) {
@@ -676,6 +679,7 @@ final class RangeSelection extends RowSelection {
         readWindow(lo, hi, prefilterColumns, true);
         CairoException.rethrowCleanupFailure(windows.releasePayload(null));
         source.frameMemory = windows.decode(prefilterColumns, lo, hi);
+        isLastWindowPrefilter = true;
         final int matched = scanPrefilterWindow(lo, hi);
         if (matched == 0) {
             updatePrefilterFraction(0.0);
@@ -894,6 +898,7 @@ final class RangeSelection extends RowSelection {
         activePrefilter = null;
         prefilterCol = -1;
         isPrefilterDense = false;
+        isLastWindowPrefilter = false;
         prefilterHitFraction = -1.0;
         prefilterWindows = 0;
         resetPrefilterWindow();
@@ -953,6 +958,7 @@ final class RangeSelection extends RowSelection {
         }
         source.frameMemory = isListed ? windows.decodePackedColumns(listedRows, lo, lo + rows, columns, rows == rowHi - row)
                 : windows.decode(columns, lo, lo + rows);
+        isLastWindowPrefilter = false;
     }
 
     /**
@@ -1028,7 +1034,7 @@ final class RangeSelection extends RowSelection {
     private int sizeNextWindow() {
         final @Nullable IntHashSet exclude = isCollecting()
                 ? source.lateFilter.columns
-                : canUsePrefilter()
+                : isLastWindowPrefilter
                 ? prefilterColumns
                 : isDecided()
                 ? decodedColumns()
