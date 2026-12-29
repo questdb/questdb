@@ -71,6 +71,8 @@ public final class NativeGroups {
     public static final int SPEC_SIZE = 48;
     /** Return value of {@link #mergeWorker} when a fused consumer recorded a cell error. */
     public static final int MERGE_FAILED_CELL = 1;
+    /** Return value of {@link #mergeWorker} when a bounded merge or fused-finish quantum yielded for cancellation checks. */
+    public static final int MERGE_NOT_DONE = 2;
     /** Return value of {@link #nextRoundStep} when a fused consumer recorded a cell error. */
     public static final int ROUND_FAILED_CELL = -2;
     /** Return value of {@link #nextRoundStep} when a bounded merge quantum yielded for cancellation checks. */
@@ -115,6 +117,8 @@ public final class NativeGroups {
     private static final MethodHandle RENEW_TOPN = NativeCalls.bind("qdb_group_renew_topn", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SET_ADMISSION_CAP = NativeCalls.bind("qdb_group_set_admission_cap", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SET_EXPECTED_ROWS = NativeCalls.bind("qdb_group_set_expected_rows", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle SET_EXPECTED_ROWS_FILTERED = NativeCalls.bind("qdb_group_set_expected_rows_filtered", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle SET_KEY_CARDINALITY_BOUND = NativeCalls.bind("qdb_group_set_key_cardinality_bound", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle TEXT_BYTES = NativeCalls.bindGetter("qdb_group_text_bytes", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle TOPN_READ = NativeCalls.bind("qdb_group_topn_read", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle TOPN_ROWS = NativeCalls.bindGetter("qdb_group_topn_rows", JAVA_LONG);
@@ -381,8 +385,9 @@ public final class NativeGroups {
     }
 
     /**
-     * Runs a task of the round on worker slot {@code workerId}, with a driver that no other thread uses.
-     * Returns 0 when ok, or {@link #MERGE_FAILED_CELL} when a fused consumer recorded a cell error.
+     * Runs one cooperative step of a task of the round on worker slot {@code workerId}, with a driver that no other
+     * thread uses. Returns 0 when done, {@link #MERGE_FAILED_CELL} when a fused consumer recorded a cell error, or
+     * {@link #MERGE_NOT_DONE} when a bounded merge or fused-finish quantum yielded for cancellation checks.
      */
     public static int mergeWorker(long grouping, long driver, long task, int workerId) {
         try {
@@ -550,6 +555,30 @@ public final class NativeGroups {
     public static void setExpectedRows(long grouping, long expectedRows) {
         try {
             NativeCalls.check((long) SET_EXPECTED_ROWS.invokeExact(grouping, expectedRows));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Supplies the estimated total input rows across all drivers and notes whether {@code expectedRows} is an
+     * unfiltered scan bound above a filter stage so drivers scale it by observed filter selectivity.
+     */
+    public static void setExpectedRowsFiltered(long grouping, long expectedRows, boolean isFiltered) {
+        try {
+            NativeCalls.check((long) SET_EXPECTED_ROWS_FILTERED.invokeExact(grouping, expectedRows, isFiltered ? 1 : 0));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Supplies a known upper bound on distinct group keys (for example, a static {@code SYMBOL} dictionary size plus
+     * one for {@code NULL}), or 0 when unknown.
+     */
+    public static void setKeyCardinalityBound(long grouping, long bound) {
+        try {
+            NativeCalls.check((long) SET_KEY_CARDINALITY_BOUND.invokeExact(grouping, bound));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

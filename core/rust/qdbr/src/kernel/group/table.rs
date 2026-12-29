@@ -25,7 +25,7 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::heap::Heap;
-use crate::kernel::agg::{SharedStates, States};
+use crate::kernel::agg::{MergeStep, SharedState, SharedStates, State, States};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::input::{ColumnDesc, DictInput};
@@ -66,6 +66,19 @@ pub(super) fn arg_merge_chunk_rows(spec: &GroupSpec) -> usize {
 /// The most bytes that the texts of the groups of a partition take ahead. The last chunk of each is
 /// half empty, so chunks that went on growing would leave a fifth of the memory unused.
 const TEXTS_AHEAD: usize = 1 << 16;
+
+/// Resumable state for a cooperative bounded [`Groups::merge_step`] call.
+pub(super) struct GroupMergeState {
+    from: usize,
+    in_chunk: Option<ChunkMergeState>,
+}
+
+struct ChunkMergeState {
+    merged: usize,
+    next_agg: usize,
+    next_row: usize,
+    resume: Option<Box<dyn MergeStep, QdbAllocator>>,
+}
 
 /// Groups back to back in memory: the key and the states of the group `i` lie `i` strides
 /// after the first ones.
@@ -698,6 +711,139 @@ impl Groups {
         Ok(())
     }
 
+    /// Cooperative bounded version of [`Groups::merge`]. Returns `Ok(true)` once all groups in
+    /// `run` have merged into `self`, or `Ok(false)` when a heavy growing-state merge quantum
+    /// yielded so the caller can check cancellation and resume with the exact same arguments.
+    ///
+    /// # Safety
+    /// As for [`Groups::merge`], and between calls returning `Ok(false)` the caller must not
+    /// modify `self`, `run`, `work`, or `heaps`.
+    pub unsafe fn merge_step(
+        &mut self,
+        spec: &GroupSpec,
+        run: &GroupRun,
+        keeps_texts: bool,
+        work: &mut Merging,
+        heaps: &mut [Heap],
+        state: &mut Option<GroupMergeState>,
+    ) -> KernelResult<bool> {
+        if !spec.has_growing_aggs {
+            // SAFETY: forwarded to the caller.
+            unsafe { self.merge(spec, run, keeps_texts, work, heaps) }?;
+            *state = None;
+            return Ok(true);
+        }
+        let st = state.get_or_insert(GroupMergeState { from: 0, in_chunk: None });
+        if st.in_chunk.is_none() {
+            let rows = run.rows.min(BATCH_ROWS);
+            room_for(rows, &mut work.addresses)?;
+            room_for(rows, &mut work.sources)?;
+        }
+        while st.from < run.rows {
+            if st.in_chunk.is_none() {
+                let rows = BATCH_ROWS.min(run.rows - st.from);
+                let sources = work.sources.get_mut(..rows).unwrap_or_default();
+                address_run(run.state(st.from), run.state_stride, sources);
+                let numbers = room_for(rows, &mut work.numbers)?;
+                let added = (|| -> KernelResult<()> {
+                    // SAFETY: the rows start with a key, whose texts last (caller).
+                    unsafe {
+                        work.keys.read(run.key(st.from), run.key_stride, rows)?;
+                        self.map.number(&mut work.keys, numbers)?;
+                    }
+                    if keeps_texts {
+                        self.map.keep_added()?;
+                    }
+                    self.states.extend(self.map.added().len())
+                })();
+                if let Err(error) = added {
+                    // Keep `map.len() == states.len()` on OOM so later drops/inspections never diverge.
+                    self.states.clear();
+                    self.map.clear();
+                    if let Some(cache) = &mut self.dict_cache {
+                        cache.invalidate();
+                    }
+                    *state = None;
+                    return Err(error);
+                }
+                let merged = work.take_new(spec, self.tier, self.map.added(), &self.states);
+                if merged == 0 {
+                    st.from += rows;
+                    if st.from < run.rows {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                st.in_chunk =
+                    Some(ChunkMergeState { merged, next_agg: 0, next_row: 0, resume: None });
+            }
+            let Some(chunk) = st.in_chunk.as_mut() else {
+                *state = None;
+                return Err(KernelError::invalid("missing chunk merge state"));
+            };
+            let into = work.addresses.get(..chunk.merged).unwrap_or_default();
+            let from = work.sources.get(..chunk.merged).unwrap_or_default();
+            while chunk.next_agg < spec.aggregations.len() {
+                let agg_idx = chunk.next_agg;
+                let aggregation = &spec.aggregations[agg_idx];
+                let Some(heap) = heaps.get_mut(agg_idx) else {
+                    *state = None;
+                    return Err(KernelError::invalid("an aggregate without a heap"));
+                };
+                if !aggregation.is_stepped_merge {
+                    // SAFETY: forwarded to the caller.
+                    let merged = unsafe {
+                        let into_states = States::new(into, aggregation.offset);
+                        let from_states = SharedStates::new(from, aggregation.offset);
+                        aggregation.aggregate.merge(into_states, from_states, heap)
+                    };
+                    if let Err(error) = aggregation.located(merged) {
+                        *state = None;
+                        return Err(error);
+                    }
+                    chunk.next_agg += 1;
+                    chunk.next_row = 0;
+                    continue;
+                }
+                while chunk.next_row < chunk.merged {
+                    let row = chunk.next_row;
+                    // SAFETY: `into[row]` and `from[row]` are valid group states of `spec`.
+                    let into_state =
+                        unsafe { State::at((into[row] + aggregation.offset) as *mut u8) };
+                    let from_state = SharedState::from(unsafe {
+                        State::at((from[row] + aggregation.offset) as *mut u8)
+                    });
+                    let done = match aggregation.located(aggregation.aggregate.merge_step(
+                        into_state,
+                        from_state,
+                        heap,
+                        &mut chunk.resume,
+                    )) {
+                        Ok(done) => done,
+                        Err(error) => {
+                            *state = None;
+                            return Err(error);
+                        }
+                    };
+                    if !done {
+                        return Ok(false);
+                    }
+                    chunk.next_row += 1;
+                }
+                chunk.next_agg += 1;
+                chunk.next_row = 0;
+            }
+            let rows = BATCH_ROWS.min(run.rows - st.from);
+            st.from += rows;
+            st.in_chunk = None;
+            if st.from < run.rows {
+                return Ok(false);
+            }
+        }
+        *state = None;
+        Ok(true)
+    }
+
     /// Merges a contiguous chunk of `rows` (`<= BATCH_ROWS`) compact argument rows starting at
     /// `start` (stride `arg_row.row_size`) into `self`, initializing empty states only once per
     /// newly created group, SIMD-gathering deduplicated fixed-width argument and condition columns
@@ -907,6 +1053,12 @@ impl Groups {
         }
     }
 
+    /// Frees the hash/array index while retaining keys, states, and key texts for sequential reads.
+    pub fn free_index(&mut self) {
+        self.map.free_index();
+        self.dict_cache = None;
+    }
+
     /// Frees all but the texts, once the table spread its groups for the last time.
     pub fn free_table(&mut self) {
         self.map.free_keys();
@@ -974,6 +1126,11 @@ impl Groups {
         let keys = RowArray::new(self.map.keys().stride(), self.numbers.allocator())?;
         let states = RowArray::new(self.states.stride(), self.numbers.allocator())?;
         self.take_with(keys, states)
+    }
+
+    /// Whether the map currently uses an integer array index.
+    pub fn is_array(&self) -> bool {
+        self.map.is_array()
     }
 
     /// Whether the map currently uses an integer array or can promote to one for `estimated_groups`.

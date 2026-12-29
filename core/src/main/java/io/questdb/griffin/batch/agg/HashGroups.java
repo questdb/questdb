@@ -39,6 +39,8 @@ import io.questdb.griffin.batch.join.JoinBuild;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.StaticSymbolTable;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -105,6 +107,8 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
     private boolean isKept;
     // whether the groups are those of the numbers. The build is the same for every driver that asks.
     private volatile boolean isNumbered;
+    // query memory limit active when sets were created or last renewed
+    private long lastMemoryLimit;
     private @Nullable Runnable nativeStepObserver;
     // of all sets, once their groups are complete
     private int partCount;
@@ -276,7 +280,11 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
         final KeyedGroups groups = sets.getQuick(set);
         final Driver own = drivers.getQuick(driver);
         own.open();
-        if (NativeGroups.mergeWorker(groups.address, own.handles.getQuick(set), part - groups.firstPart, driver) == NativeGroups.MERGE_FAILED_CELL) {
+        int status;
+        while ((status = NativeGroups.mergeWorker(groups.address, own.handles.getQuick(set), part - groups.firstPart, driver)) == NativeGroups.MERGE_NOT_DONE) {
+            checkCancelled();
+        }
+        if (status == NativeGroups.MERGE_FAILED_CELL) {
             throw NativeExpressions.cellError(NativeGroups.fusedFailure(groups.address));
         }
         return true;
@@ -568,12 +576,15 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             isKept = true;
         }
         final long rowHint = Math.max(0L, expectedRows);
+        final boolean isFilteredHint = rowHint > 0 && input instanceof BatchSource source && source.reportedSize() < 0;
+        final long memoryLimit = tracker != null ? tracker.getEffectiveLimit() : 0L;
         if (fusedConsumer != null) {
             assert sets.size() == 1 && input != null;
             fusedConsumer.open(input, driverCount, rowHint, tracker, context);
             final KeyedGroups set = sets.getQuick(0);
             set.address = fusedConsumer.createOrRenew(set.address, set.spec, allocator(), driverCount);
-            NativeGroups.setExpectedRows(set.address, rowHint);
+            NativeGroups.setExpectedRowsFiltered(set.address, rowHint, isFilteredHint);
+            NativeGroups.setKeyCardinalityBound(set.address, keyCardinalityBound(0, input));
         } else {
             long admissionCap = 0;
             if (admissionLimit != null) {
@@ -592,10 +603,11 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
                     set.address = spec.isCountOnly()
                             ? NativeGroups.createCountOnly(set.spec, allocator(), driverCount, 0, 0)
                             : NativeGroups.create(set.spec, allocator(), driverCount, 0, 0);
-                } else if (driverCount != this.driverCount) {
+                } else if (driverCount != this.driverCount || memoryLimit != this.lastMemoryLimit) {
                     NativeGroups.renew(set.address, driverCount, 0);
                 }
-                NativeGroups.setExpectedRows(set.address, rowHint);
+                NativeGroups.setExpectedRowsFiltered(set.address, rowHint, isFilteredHint);
+                NativeGroups.setKeyCardinalityBound(set.address, keyCardinalityBound(i, input));
             }
             if (admissionLimit != null) {
                 final long addr = sets.getQuick(0).address;
@@ -607,6 +619,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             }
         }
         this.driverCount = driverCount;
+        this.lastMemoryLimit = memoryLimit;
     }
 
     /**
@@ -739,12 +752,33 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
         isAdmissionCapped = false;
         isComplete = false;
         isEmptyLimit = false;
+        lastMemoryLimit = 0;
         partCount = 0;
         groupCount = 0;
         if (isKept) {
             memory.remove(this);
             isKept = false;
         }
+    }
+
+    private long keyCardinalityBound(int set, @Nullable SymbolTableSource input) {
+        if (input == null) {
+            return 0;
+        }
+        final int col = spec.getSoleStaticSymbolKeyColumn(set);
+        if (col < 0) {
+            return 0;
+        }
+        final SymbolTable table = input.getSymbolTable(col);
+        final StaticSymbolTable staticTable = table != null ? table.getStaticSymbolTable() : null;
+        if (staticTable != null) {
+            final int count = staticTable.getSymbolCount();
+            if (count >= 0) {
+                // +1 accounts for a possible NULL symbol key in addition to 0..count-1.
+                return count + 1L;
+            }
+        }
+        return 0;
     }
 
     private long allocator() {

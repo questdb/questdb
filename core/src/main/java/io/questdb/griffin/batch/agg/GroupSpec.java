@@ -606,6 +606,23 @@ public final class GroupSpec {
     }
 
     /**
+     * Returns the input column index when grouping set {@code set} has a single static {@code SYMBOL} key column
+     * passed straight through from the input, or -1 otherwise.
+     */
+    int getSoleStaticSymbolKeyColumn(int set) {
+        final IntList keyColumns = sets.getQuick(set).keyColumns;
+        if (keyColumns.size() != 1) {
+            return -1;
+        }
+        final int col = keyColumns.getQuick(0);
+        return col >= 0
+                && col < input.getColumnCount()
+                && ColumnType.isSymbol(input.getColumnType(col))
+                && input.isSymbolTableStatic(col)
+                ? col : -1;
+    }
+
+    /**
      * The columns of the rows with the keys, in the order of the plan.
      */
     public IntList getTupleColumns() {

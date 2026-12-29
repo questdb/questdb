@@ -33,7 +33,8 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{CellError, CellErrors};
-use crate::kernel::expr::input::ColumnDesc;
+use crate::kernel::expr::input::{layout, ColumnDesc};
+use crate::kernel::expr::types::SqlType;
 use crate::kernel::group::hash::{GroupDriver, Grouping, RoundStep};
 use crate::kernel::group::inputs::GroupInput;
 use crate::kernel::group::read::{GroupColumns, GroupReader};
@@ -45,6 +46,8 @@ use crate::kernel::order_by::{self, OrderBy};
 use crate::kernel::progress::Progress;
 use crate::kernel::rounds::lock;
 use crate::kernel::row_store::RowBatch;
+use crate::kernel::sort::driver::Limit;
+use crate::kernel::sort::keys::KeyDesc;
 use crate::kernel::tokens::Tokens;
 use crate::kernel::BATCH_ROWS;
 use std::sync::{Arc, Mutex};
@@ -64,9 +67,93 @@ const EMPTY_COLUMN_DESC: ColumnDesc = ColumnDesc {
     symbols: 0,
 };
 
+/// Synthetic identity sequence `0, 1, 2, ...` used with `id_base` to pass group indices into the
+/// worker-local key-only Top-N pruner without allocating a locator column.
+const COUNTING_IDS: ColumnDesc = ColumnDesc {
+    layout: layout::FIXED,
+    ty: SqlType::LONG.code(),
+    data: 0,
+    data_size: 0,
+    aux: 0,
+    aux_size: 0,
+    index: 0,
+    identity_start: 0,
+    identity_step: 1,
+    errors: 0,
+    error_count: 0,
+    symbols: 0,
+};
+
 /// L1/L2-hot chunk width for small-LIMIT Top-N streaming so per-worker staging buffers stay tiny.
 const TOPN_SMALL_CHUNK_ROWS: usize = 1_024;
 const TOPN_SMALL_LIMIT_THRESHOLD: u64 = 256;
+/// Maximum `LIMIT` rows eligible for two-stage sort-key pruning inside [`FusedTopN`].
+const TOPN_TWO_STAGE_MAX_LIMIT: u64 = 4_096;
+/// Minimum partition group count and pruning ratio for two-stage pruning on cheap (non-costly)
+/// wide output columns.
+const TOPN_CHEAP_PRUNE_MIN_GROUPS: usize = 256;
+const TOPN_CHEAP_PRUNE_RATIO: usize = 4;
+
+/// Progress returned by [`FusedConsumer::consume_slice_step`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ConsumeStep {
+    /// A cooperative bounded aggregate-finish quantum yielded for cancellation checks.
+    NotDone,
+    /// The entire slice was consumed cleanly.
+    Done,
+    /// A cell error was recorded in the grouping's failure slot.
+    CellFailed,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum ConsumeStage {
+    Single {
+        offset: usize,
+        in_chunk: bool,
+    },
+    TwoStageKeys {
+        offset: usize,
+        in_chunk: bool,
+    },
+    TwoStagePayload {
+        kept: usize,
+        offset: usize,
+        in_chunk: bool,
+    },
+}
+
+/// Resumable progress cursor for [`FusedConsumer::consume_slice_step`].
+///
+/// Owns per-task staging scratch (`ChunkReader`, two-stage local `OrderBy`, and surviving
+/// locators) while a slice is active so concurrent or interleaved tasks mapped to the same worker
+/// slot never corrupt one another across [`ConsumeStep::NotDone`] yields. Scratch is checked out
+/// from the worker slot when a slice starts and returned on completion, preserving zero-allocation
+/// reuse in the uncontended case and automatic cleanup on drop/cancellation.
+pub(super) struct ConsumeCursor {
+    slot: Option<usize>,
+    stage: ConsumeStage,
+    full: Option<Box<ChunkReader, QdbAllocator>>,
+    keys: Option<Box<ChunkReader, QdbAllocator>>,
+    local_order: Option<Box<OrderBy, QdbAllocator>>,
+    locators: Option<AcVec<u64>>,
+}
+
+// SAFETY: `ConsumeCursor` exclusively owns its staging buffers; raw pointers inside `ChunkReader`
+// only reference the live `GroupRun` owned by the task's active merge state.
+unsafe impl Send for ConsumeCursor {}
+
+impl ConsumeCursor {
+    pub(super) const fn new() -> Self {
+        Self {
+            slot: None,
+            stage: ConsumeStage::Single { offset: 0, in_chunk: false },
+            full: None,
+            keys: None,
+            local_order: None,
+            locators: None,
+        }
+    }
+}
 
 /// Progress returned by [`FusedConsumer::finish_step`].
 pub(super) enum FinishProgress {
@@ -133,33 +220,35 @@ impl FusedConsumer {
         }
     }
 
-    /// Streams `groups` groups from `run` starting at `from` into worker slot `worker_id`.
-    /// Returns `Ok(true)` when streaming succeeded or `Ok(false)` after recording a [`CellError`]
-    /// into `failure`.
+    /// Cooperative bounded version of slice streaming: advances `cursor` over
+    /// `run[from..from + groups]` into worker slot `worker_id` and returns [`ConsumeStep::NotDone`]
+    /// when a heavy aggregate finalizer yields for cancellation checks.
     ///
     /// # Safety
-    /// The groups in `run[from..from + groups]` belong to `spec`, stay valid for the call, and
-    /// any dictionaries registered on the consumer stay live for the call.
-    pub(super) unsafe fn consume_slice(
+    /// The groups in `run[from..from + groups]` belong to `spec`, stay valid while `cursor` is
+    /// active, and any dictionaries registered on the consumer stay live for the call.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn consume_slice_step(
         &self,
         spec: &GroupSpec,
         run: GroupRun,
         from: usize,
         groups: usize,
         worker_id: usize,
+        cursor: &mut ConsumeCursor,
         failure: &Mutex<CellErrors>,
-    ) -> KernelResult<bool> {
+    ) -> KernelResult<ConsumeStep> {
         if groups == 0 {
-            return Ok(true);
+            return Ok(ConsumeStep::Done);
         }
         match self {
             Self::TopN(topn) => unsafe {
-                topn.consume_slice(spec, run, from, groups, worker_id, failure)
+                topn.consume_slice_step(spec, run, from, groups, worker_id, cursor, failure)
             },
             Self::OuterAgg(outer) => unsafe {
-                outer.consume_slice(spec, run, from, groups, worker_id, failure)
+                outer.consume_slice_step(spec, run, from, groups, worker_id, cursor, failure)
             },
-            Self::None | Self::CountOnly => Ok(true),
+            Self::None | Self::CountOnly => Ok(ConsumeStep::Done),
         }
     }
 
@@ -317,14 +406,13 @@ impl ChunkReader {
         })
     }
 
-    /// Writes `len` groups starting at `first` in `run` into `self.batch` and optionally patches
-    /// static `SYMBOL` dictionary addresses and/or remaps pruned column positions into `self.patched`.
-    /// Aggregate finalization errors travel on per-column `ColumnDesc.errors` rather than
-    /// `self.batch.failure()`.
+    /// Cooperative bounded chunk materializer for `len` contiguous groups starting at `first` in
+    /// `run`. Returns `Ok(None)` when a heavy aggregate finalizer (such as `mode()`) yielded so
+    /// the caller can check cancellation and call again with the exact same arguments.
     ///
     /// # Safety
-    /// The groups in `run[first..first + len]` belong to `spec` and stay valid for the call.
-    unsafe fn write_chunk(
+    /// The groups in `run[first..first + len]` belong to `spec` and stay valid until completion.
+    unsafe fn write_chunk_step(
         &mut self,
         spec: &GroupSpec,
         plan: &ChunkPlan,
@@ -332,26 +420,96 @@ impl ChunkReader {
         first: usize,
         len: usize,
         col_dicts: &[u64],
-    ) -> KernelResult<&[ColumnDesc]> {
+    ) -> KernelResult<Option<&[ColumnDesc]>> {
         if plan.picked.is_empty() {
-            return Ok(&[]);
+            return Ok(Some(&[]));
         }
-        if spec.keys.is_some() && !self.columns.has_no_keys() {
-            self.keys.resize(len, 0)?;
-            address_run(run.key(first), run.key_stride, &mut self.keys);
+        if !self.columns.is_write_in_progress() {
+            if spec.keys.is_some() && !self.columns.has_no_keys() {
+                self.keys.resize(len, 0)?;
+                address_run(run.key(first), run.key_stride, &mut self.keys);
+            }
+            if !self.columns.has_no_calls() {
+                self.states.resize(len, 0)?;
+                address_run(run.state(first), run.state_stride, &mut self.states);
+            }
+            self.batch.clear();
         }
-        if !self.columns.has_no_calls() {
-            self.states.resize(len, 0)?;
-            address_run(run.state(first), run.state_stride, &mut self.states);
-        }
-        self.batch.clear();
         // SAFETY: forwarded to the caller.
-        unsafe {
+        let done = match unsafe {
             self.columns
-                .write(spec, &self.keys, &self.states, false, &mut self.batch)
-        }?;
+                .write_step(spec, &self.keys, &self.states, false, &mut self.batch)
+        } {
+            Ok(done) => done,
+            Err(err) => {
+                self.columns.reset_write_progress();
+                return Err(err);
+            }
+        };
+        if !done {
+            return Ok(None);
+        }
         self.batch.end(len, None)?;
         debug_assert!(self.batch.failure().is_none());
+        Ok(Some(self.patch_columns(plan, col_dicts)?))
+    }
+
+    /// Cooperative bounded materializer for arbitrary selected group indices `indices` inside
+    /// `run`. Returns `Ok(None)` when a heavy aggregate finalizer yielded for cancellation checks.
+    ///
+    /// # Safety
+    /// Every index in `indices` is `< run.rows`, and `run` stays valid until completion.
+    unsafe fn write_selected_step(
+        &mut self,
+        spec: &GroupSpec,
+        plan: &ChunkPlan,
+        run: GroupRun,
+        indices: &[u64],
+        col_dicts: &[u64],
+    ) -> KernelResult<Option<&[ColumnDesc]>> {
+        if plan.picked.is_empty() {
+            return Ok(Some(&[]));
+        }
+        let len = indices.len();
+        if !self.columns.is_write_in_progress() {
+            if spec.keys.is_some() && !self.columns.has_no_keys() {
+                self.keys.resize(len, 0)?;
+                for (dst, &idx) in self.keys.iter_mut().zip(indices.iter()) {
+                    *dst = run.key(idx as usize);
+                }
+            }
+            if !self.columns.has_no_calls() {
+                self.states.resize(len, 0)?;
+                for (dst, &idx) in self.states.iter_mut().zip(indices.iter()) {
+                    *dst = run.state(idx as usize);
+                }
+            }
+            self.batch.clear();
+        }
+        // SAFETY: forwarded to the caller.
+        let done = match unsafe {
+            self.columns
+                .write_step(spec, &self.keys, &self.states, true, &mut self.batch)
+        } {
+            Ok(done) => done,
+            Err(err) => {
+                self.columns.reset_write_progress();
+                return Err(err);
+            }
+        };
+        if !done {
+            return Ok(None);
+        }
+        self.batch.end(len, None)?;
+        debug_assert!(self.batch.failure().is_none());
+        Ok(Some(self.patch_columns(plan, col_dicts)?))
+    }
+
+    fn patch_columns(
+        &mut self,
+        plan: &ChunkPlan,
+        col_dicts: &[u64],
+    ) -> KernelResult<&[ColumnDesc]> {
         let raw = self.batch.columns();
         let has_dicts = col_dicts.iter().any(|&addr| addr != 0);
         if plan.is_identity && !has_dicts {
@@ -383,6 +541,12 @@ impl ChunkReader {
         self.batch.clear();
         self.columns.clear_heaps();
     }
+
+    fn reset_chunk(&mut self) {
+        self.batch.clear();
+        self.columns.reset_write_progress();
+        self.columns.clear_heaps();
+    }
 }
 
 impl Renew for ChunkReader {
@@ -407,20 +571,90 @@ enum TopNFinishStage {
     Done,
 }
 
+struct TopNWorker {
+    full: Option<Box<ChunkReader, QdbAllocator>>,
+    keys: Option<Box<ChunkReader, QdbAllocator>>,
+    local_order: Option<Box<OrderBy, QdbAllocator>>,
+    locators: Option<AcVec<u64>>,
+}
+
+impl TopNWorker {
+    fn new() -> Self {
+        Self {
+            full: None,
+            keys: None,
+            local_order: None,
+            locators: None,
+        }
+    }
+
+    fn clear_chunks(&mut self) {
+        if let Some(full) = self.full.as_mut() {
+            full.reset_chunk();
+        }
+        if let Some(keys) = self.keys.as_mut() {
+            keys.reset_chunk();
+        }
+        self.local_order = None;
+        if let Some(locators) = self.locators.as_mut() {
+            locators.clear();
+        }
+    }
+
+    fn drop_all(&mut self) {
+        self.full = None;
+        self.keys = None;
+        self.local_order = None;
+        self.locators = None;
+    }
+
+    fn renew(&mut self, excess: &mut Excess) {
+        self.local_order = None;
+        if let Some(locators) = self.locators.as_mut() {
+            locators.renew(excess);
+            if excess.has_more() {
+                self.locators = None;
+            }
+        }
+        if let Some(full) = self.full.as_mut() {
+            full.renew(excess);
+            if excess.has_more() {
+                self.full = None;
+            }
+        }
+        if let Some(keys) = self.keys.as_mut() {
+            keys.renew(excess);
+            if excess.has_more() {
+                self.keys = None;
+            }
+        }
+    }
+}
+
 /// Fused per-partition `Merge -> OrderBy(Top-N) -> Destroy` consumer.
 pub(super) struct FusedTopN {
     plan: ChunkPlan,
+    key_plan: ChunkPlan,
+    inner_cols: usize,
+    sort_keys: AcVec<KeyDesc>,
+    limit: Limit,
+    tie_mask: u64,
+    extra_cols: usize,
+    has_costly_extra: bool,
+    has_costly_keys: bool,
+    has_costly_any: bool,
+    can_two_stage: bool,
     order_by: OrderBy,
     chunk_rows: usize,
     key_dictionaries: AcVec<u64>,
     column_dictionaries: AcVec<u64>,
-    workers: AcVec<Mutex<Option<ChunkReader>>>,
+    workers: AcVec<Mutex<TopNWorker>>,
     finish_stage: TopNFinishStage,
     rows: usize,
     is_parked: bool,
 }
 
-// SAFETY: `OrderBy` and `Mutex<Option<ChunkReader>>` are thread-safe under the Rounds protocol;
+// SAFETY: `OrderBy` and `Mutex<TopNWorker>` are thread-safe under the Rounds protocol;
 // raw dictionary addresses are read-only and guaranteed live by Java for the duration of the execution.
 unsafe impl Send for FusedTopN {}
 // SAFETY: as above.
@@ -447,6 +681,99 @@ impl FusedTopN {
             used.push(idx)?;
         }
         ChunkPlan::from_used_outer(inner_column_count(inner_spec), &used, &[], allocator)
+    }
+
+    fn build_key_plan(
+        inner_spec: &GroupSpec,
+        order_spec: &order_by::Spec,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<ChunkPlan> {
+        let mut used: AcVec<u32> =
+            AcVec::with_capacity_in(order_spec.keys.len(), allocator.clone())?;
+        for key in order_spec.keys {
+            let col = u32::try_from(key.column)
+                .map_err(|_| KernelError::invalid("fused Top-N key column is negative"))?;
+            used.push(col)?;
+        }
+        ChunkPlan::from_used_outer(inner_column_count(inner_spec), &used, &[], allocator)
+    }
+
+    fn compute_can_two_stage(
+        extra_cols: usize,
+        sort_keys_len: usize,
+        limit: Limit,
+        tie_mask: u64,
+    ) -> bool {
+        extra_cols > 0
+            && sort_keys_len > 0
+            && limit.rows > 0
+            && limit.rows <= TOPN_TWO_STAGE_MAX_LIMIT
+            && !limit.is_presorted
+            && tie_mask == 0
+    }
+
+    fn should_two_stage(&self, groups: usize) -> bool {
+        if !self.can_two_stage {
+            return false;
+        }
+        let limit = self.limit.rows as usize;
+        if groups <= limit {
+            return false;
+        }
+        if self.has_costly_extra {
+            return true;
+        }
+        self.extra_cols >= 2
+            && groups
+                >= limit
+                    .saturating_mul(TOPN_CHEAP_PRUNE_RATIO)
+                    .max(TOPN_CHEAP_PRUNE_MIN_GROUPS)
+    }
+
+    fn fill_column_dictionaries(
+        inner_cols: usize,
+        sort_keys: &[KeyDesc],
+        key_dictionaries: &[u64],
+        column_dictionaries: &[u64],
+        out: &mut AcVec<u64>,
+    ) -> KernelResult<()> {
+        let len = column_dictionaries.len().max(inner_cols);
+        out.clear();
+        out.resize(len, 0)?;
+        out[..column_dictionaries.len()].copy_from_slice(column_dictionaries);
+        for (idx, key) in sort_keys.iter().enumerate() {
+            if let Some(&dict) = key_dictionaries.get(idx) {
+                if dict != 0 {
+                    if let Some(slot) = out.get_mut(key.column as usize) {
+                        if *slot == 0 {
+                            *slot = dict;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn local_order_spec(&self, groups: usize) -> order_by::Spec<'_> {
+        order_by::Spec {
+            keys: &self.sort_keys,
+            dictionaries: &self.key_dictionaries,
+            columns: &[],
+            locator: Some(0),
+            has_ids: true,
+            tie_mask: 0,
+            is_reversed: false,
+            limit: Limit {
+                rows: self.limit.rows,
+                is_first: self.limit.is_first,
+                is_presorted: false,
+            },
+            skip_first: 0,
+            skip_last: 0,
+            drivers: 1,
+            expected_rows: groups as u64,
+        }
     }
 
     fn chunk_rows_for(limit_rows: u64) -> usize {
@@ -495,7 +822,27 @@ impl FusedTopN {
         }
         let worker_count = drivers.max(1);
         let chunk_rows = Self::chunk_rows_for(order_spec.limit.rows);
+        let inner_cols = inner_column_count(&inner_spec);
         let plan = Self::build_plan(&inner_spec, order_spec, allocator)?;
+        let key_plan = Self::build_key_plan(&inner_spec, order_spec, allocator)?;
+        let extra_cols = plan.picked.len().saturating_sub(key_plan.picked.len());
+        let has_costly_extra = plan.picked.iter().any(|&col| {
+            key_plan.picked.binary_search(&col).is_err()
+                && inner_spec.is_output_costly(col as usize)
+        });
+        let has_costly_keys = key_plan
+            .picked
+            .iter()
+            .any(|&col| inner_spec.is_output_costly(col as usize));
+        let has_costly_any = has_costly_extra || has_costly_keys;
+        let can_two_stage = Self::compute_can_two_stage(
+            extra_cols,
+            order_spec.keys.len(),
+            order_spec.limit,
+            order_spec.tie_mask,
+        );
+        let mut sort_keys = AcVec::with_capacity_in(order_spec.keys.len(), allocator.clone())?;
+        sort_keys.extend_from_slice(order_spec.keys)?;
         let adjusted_spec = order_by::Spec {
             keys: order_spec.keys,
             dictionaries: order_spec.dictionaries,
@@ -515,15 +862,31 @@ impl FusedTopN {
         let mut key_dictionaries =
             AcVec::with_capacity_in(order_spec.dictionaries.len(), allocator.clone())?;
         key_dictionaries.extend_from_slice(order_spec.dictionaries)?;
-        let mut col_dicts = AcVec::with_capacity_in(column_dictionaries.len(), allocator.clone())?;
-        col_dicts.extend_from_slice(column_dictionaries)?;
+        let mut col_dicts = AcVec::new_in(allocator.clone());
+        Self::fill_column_dictionaries(
+            inner_cols,
+            &sort_keys,
+            &key_dictionaries,
+            column_dictionaries,
+            &mut col_dicts,
+        )?;
         let mut workers = AcVec::with_capacity_in(worker_count, allocator.clone())?;
         for _ in 0..worker_count {
-            workers.push(Mutex::new(None))?;
+            workers.push(Mutex::new(TopNWorker::new()))?;
         }
         Ok(Box::try_new_in(
             Self {
                 plan,
+                key_plan,
+                inner_cols,
+                sort_keys,
+                limit: order_spec.limit,
+                tie_mask: order_spec.tie_mask,
+                extra_cols,
+                has_costly_extra,
+                has_costly_keys,
+                has_costly_any,
+                can_two_stage,
                 order_by,
                 chunk_rows,
                 key_dictionaries,
@@ -557,6 +920,16 @@ impl FusedTopN {
         let worker_count = drivers.max(1);
         let chunk_rows = Self::chunk_rows_for(order_spec.limit.rows);
         self.chunk_rows = chunk_rows;
+        self.limit = order_spec.limit;
+        self.tie_mask = order_spec.tie_mask;
+        self.sort_keys.clear();
+        self.sort_keys.extend_from_slice(order_spec.keys)?;
+        self.can_two_stage = Self::compute_can_two_stage(
+            self.extra_cols,
+            order_spec.keys.len(),
+            order_spec.limit,
+            order_spec.tie_mask,
+        );
         let adjusted_spec = order_by::Spec {
             keys: order_spec.keys,
             dictionaries: order_spec.dictionaries,
@@ -576,22 +949,24 @@ impl FusedTopN {
         self.key_dictionaries.clear();
         self.key_dictionaries
             .extend_from_slice(order_spec.dictionaries)?;
-        self.column_dictionaries.clear();
-        self.column_dictionaries
-            .extend_from_slice(column_dictionaries)?;
+        Self::fill_column_dictionaries(
+            self.inner_cols,
+            &self.sort_keys,
+            &self.key_dictionaries,
+            column_dictionaries,
+            &mut self.column_dictionaries,
+        )?;
         for (idx, worker) in self.workers.iter_mut().enumerate() {
             if let Ok(slot) = worker.get_mut() {
                 if idx == 0 {
-                    if let Some(chunk) = slot.as_mut() {
-                        chunk.renew(excess);
-                    }
+                    slot.renew(excess);
                 } else {
-                    *slot = None;
+                    slot.drop_all();
                 }
             }
         }
         while self.workers.len() < worker_count {
-            self.workers.push(Mutex::new(None))?;
+            self.workers.push(Mutex::new(TopNWorker::new()))?;
         }
         self.workers.truncate(worker_count);
         self.finish_stage = TopNFinishStage::FinishWorkers;
@@ -607,14 +982,9 @@ impl FusedTopN {
         for (idx, worker) in self.workers.iter_mut().enumerate() {
             if let Ok(slot) = worker.get_mut() {
                 if idx == 0 {
-                    if let Some(chunk) = slot.as_mut() {
-                        chunk.renew(excess);
-                        if excess.has_more() {
-                            *slot = None;
-                        }
-                    }
+                    slot.renew(excess);
                 } else {
-                    *slot = None;
+                    slot.drop_all();
                 }
             }
         }
@@ -623,82 +993,377 @@ impl FusedTopN {
         self.is_parked = true;
     }
 
-    unsafe fn consume_slice(
+    fn return_scratch(&self, slot: usize, cursor: &mut ConsumeCursor, drop_local_order: bool) {
+        if let Some(full) = cursor.full.as_mut() {
+            full.reset_chunk();
+        }
+        if let Some(keys) = cursor.keys.as_mut() {
+            keys.reset_chunk();
+        }
+        if let Some(locators) = cursor.locators.as_mut() {
+            locators.clear();
+        }
+        if drop_local_order {
+            cursor.local_order = None;
+        }
+        if let Ok(mut worker) = self.workers[slot].lock() {
+            if worker.full.is_none() {
+                worker.full = cursor.full.take();
+            }
+            if worker.keys.is_none() {
+                worker.keys = cursor.keys.take();
+            }
+            if !drop_local_order && worker.local_order.is_none() {
+                worker.local_order = cursor.local_order.take();
+            }
+            if worker.locators.is_none() {
+                worker.locators = cursor.locators.take();
+            }
+        }
+        cursor.full = None;
+        cursor.keys = None;
+        cursor.local_order = None;
+        cursor.locators = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn consume_slice_step(
         &self,
         spec: &GroupSpec,
         run: GroupRun,
         from: usize,
         groups: usize,
         worker_id: usize,
+        cursor: &mut ConsumeCursor,
         failure: &Mutex<CellErrors>,
-    ) -> KernelResult<bool> {
+    ) -> KernelResult<ConsumeStep> {
         if self.is_parked {
             return Err(KernelError::invalid(
                 "fused Top-N must be renewed with fresh order spec before reuse",
             ));
         }
         if self.order_by.is_limit_zero() || groups == 0 {
-            return Ok(true);
+            return Ok(ConsumeStep::Done);
         }
-        let slot = worker_id % self.workers.len();
-        let mut guard = lock(&self.workers[slot])?;
-        let reader = match guard.as_mut() {
-            Some(reader) => reader,
-            None => guard.insert(ChunkReader::new(
-                spec,
-                &self.plan,
-                self.workers.allocator(),
-            )?),
-        };
-        let mut offset = 0usize;
-        while offset < groups {
-            let len = self.chunk_rows.min(groups - offset);
-            // SAFETY: forwarded to the caller.
-            let cols = unsafe {
-                reader.write_chunk(
-                    spec,
-                    &self.plan,
-                    run,
-                    from + offset,
-                    len,
-                    &self.column_dictionaries,
-                )
-            }?;
-            let batch = order_by::Batch { columns: cols, rows: len, ids: None, id_base: 0 };
-            // SAFETY: `slot` is guarded by `self.workers[slot]` so no concurrent `push` uses the
-            // same OrderBy driver; `cols` stay live until `clear_chunk()`.
-            let progress = unsafe { self.order_by.push(slot, slot as u64, &batch) }?;
-            match progress {
-                Progress::NeedsInput => {
-                    reader.clear_chunk();
+        let allocator = self.workers.allocator();
+        let is_fresh = cursor.slot.is_none();
+        let slot = *cursor.slot.get_or_insert(worker_id % self.workers.len());
+        if is_fresh {
+            if self.should_two_stage(groups) {
+                {
+                    let mut worker = lock(&self.workers[slot])?;
+                    cursor.keys = worker.keys.take();
+                    cursor.local_order = worker.local_order.take();
+                    cursor.locators = worker.locators.take();
+                    cursor.full = worker.full.take();
                 }
-                Progress::DoneEarly => {
-                    reader.clear_chunk();
-                    break;
-                }
-                Progress::Failed => {
-                    // SAFETY: `self.workers[slot]` is held so no concurrent call uses OrderBy driver `slot`.
-                    let err = unsafe { self.order_by.failure(slot)? };
-                    if let Some(error) = err {
-                        record_fused_failure(failure, error)?;
-                        reader.clear_chunk();
-                        return Ok(false);
+                let local_spec = self.local_order_spec(groups);
+                match cursor.local_order.as_mut() {
+                    Some(local) => {
+                        // SAFETY: `self.key_dictionaries` stay live until execution completes or parks.
+                        unsafe { local.renew(&local_spec) }?;
                     }
-                    reader.clear_chunk();
-                    return Err(KernelError::invalid(
-                        "fused Top-N push failed without cell error",
-                    ));
+                    None => {
+                        // SAFETY: `self.key_dictionaries` stay live until execution completes or parks.
+                        let local = unsafe { OrderBy::new(&local_spec, allocator) }?;
+                        cursor.local_order = Some(Box::try_new_in(local, allocator.clone())?);
+                    }
                 }
-                _ => {
-                    reader.clear_chunk();
-                    return Err(KernelError::invalid(
-                        "unexpected progress from fused Top-N push",
-                    ));
+                if let Some(keys_reader) = cursor.keys.as_mut() {
+                    keys_reader.reset_chunk();
+                }
+                if let Some(full_reader) = cursor.full.as_mut() {
+                    full_reader.reset_chunk();
+                }
+                if let Some(locators) = cursor.locators.as_mut() {
+                    locators.clear();
+                }
+                cursor.stage = ConsumeStage::TwoStageKeys { offset: 0, in_chunk: false };
+            } else {
+                {
+                    let mut worker = lock(&self.workers[slot])?;
+                    cursor.full = worker.full.take();
+                }
+                if let Some(full_reader) = cursor.full.as_mut() {
+                    full_reader.reset_chunk();
+                }
+                cursor.stage = ConsumeStage::Single { offset: 0, in_chunk: false };
+            }
+        }
+
+        loop {
+            match cursor.stage {
+                ConsumeStage::Single { mut offset, mut in_chunk } => {
+                    let reader = match cursor.full.as_deref_mut() {
+                        Some(reader) => reader,
+                        None => cursor.full.insert(Box::try_new_in(
+                            ChunkReader::new(spec, &self.plan, allocator)?,
+                            allocator.clone(),
+                        )?),
+                    };
+                    while offset < groups {
+                        let len = self.chunk_rows.min(groups - offset);
+                        if !in_chunk {
+                            reader.reset_chunk();
+                        }
+                        // SAFETY: forwarded to the caller.
+                        let cols = match unsafe {
+                            reader.write_chunk_step(
+                                spec,
+                                &self.plan,
+                                run,
+                                from + offset,
+                                len,
+                                &self.column_dictionaries,
+                            )
+                        }? {
+                            Some(cols) => cols,
+                            None => {
+                                cursor.stage = ConsumeStage::Single { offset, in_chunk: true };
+                                return Ok(ConsumeStep::NotDone);
+                            }
+                        };
+                        let batch =
+                            order_by::Batch { columns: cols, rows: len, ids: None, id_base: 0 };
+                        let push_outcome = {
+                            let _guard = lock(&self.workers[slot])?;
+                            // SAFETY: `slot` is guarded by `self.workers[slot]` so no concurrent
+                            // `push` uses the same OrderBy driver; `cols` stay live until `clear_chunk()`.
+                            let progress =
+                                unsafe { self.order_by.push(slot, slot as u64, &batch) }?;
+                            match progress {
+                                Progress::NeedsInput => Ok(None),
+                                Progress::DoneEarly => Ok(Some(ConsumeStep::Done)),
+                                Progress::Failed => {
+                                    // SAFETY: `self.workers[slot]` is held exclusively.
+                                    let err = unsafe { self.order_by.failure(slot)? };
+                                    if let Some(error) = err {
+                                        record_fused_failure(failure, error)?;
+                                        Ok(Some(ConsumeStep::CellFailed))
+                                    } else {
+                                        Err(KernelError::invalid(
+                                            "fused Top-N push failed without cell error",
+                                        ))
+                                    }
+                                }
+                                _ => Err(KernelError::invalid(
+                                    "unexpected progress from fused Top-N push",
+                                )),
+                            }
+                        };
+                        reader.clear_chunk();
+                        if let Some(done_step) = push_outcome? {
+                            self.return_scratch(slot, cursor, done_step == ConsumeStep::CellFailed);
+                            return Ok(done_step);
+                        }
+                        offset += len;
+                        in_chunk = false;
+                        if offset < groups && self.has_costly_any {
+                            cursor.stage = ConsumeStage::Single { offset, in_chunk: false };
+                            return Ok(ConsumeStep::NotDone);
+                        }
+                    }
+                    self.return_scratch(slot, cursor, false);
+                    return Ok(ConsumeStep::Done);
+                }
+                ConsumeStage::TwoStageKeys { mut offset, mut in_chunk } => {
+                    if cursor.keys.is_none() {
+                        cursor.keys = Some(Box::try_new_in(
+                            ChunkReader::new(spec, &self.key_plan, allocator)?,
+                            allocator.clone(),
+                        )?);
+                    }
+                    let (Some(keys_reader), Some(local_order)) = (
+                        cursor.keys.as_deref_mut(),
+                        cursor.local_order.as_deref_mut(),
+                    ) else {
+                        return Err(KernelError::invalid(
+                            "fused Top-N two-stage cursor not initialized",
+                        ));
+                    };
+                    while offset < groups {
+                        let len = self.chunk_rows.min(groups - offset);
+                        if !in_chunk {
+                            keys_reader.reset_chunk();
+                        }
+                        // SAFETY: forwarded to the caller.
+                        let cols = match unsafe {
+                            keys_reader.write_chunk_step(
+                                spec,
+                                &self.key_plan,
+                                run,
+                                from + offset,
+                                len,
+                                &self.column_dictionaries,
+                            )
+                        }? {
+                            Some(cols) => cols,
+                            None => {
+                                cursor.stage =
+                                    ConsumeStage::TwoStageKeys { offset, in_chunk: true };
+                                return Ok(ConsumeStep::NotDone);
+                            }
+                        };
+                        let batch = order_by::Batch {
+                            columns: cols,
+                            rows: len,
+                            ids: Some(&COUNTING_IDS),
+                            id_base: (from + offset) as u64,
+                        };
+                        // SAFETY: `local_order` is exclusively owned by `cursor`; `cols` stay live
+                        // until `clear_chunk()`.
+                        let progress = unsafe { local_order.push(0, 0, &batch) }?;
+                        match progress {
+                            Progress::NeedsInput => {
+                                keys_reader.clear_chunk();
+                            }
+                            Progress::DoneEarly => {
+                                keys_reader.clear_chunk();
+                                break;
+                            }
+                            Progress::Failed => {
+                                // SAFETY: `local_order` is exclusively owned by `cursor`.
+                                let err = unsafe { local_order.failure(0)? };
+                                if let Some(error) = err {
+                                    record_fused_failure(failure, error)?;
+                                    keys_reader.clear_chunk();
+                                    self.return_scratch(slot, cursor, true);
+                                    return Ok(ConsumeStep::CellFailed);
+                                }
+                                keys_reader.clear_chunk();
+                                cursor.local_order = None;
+                                return Err(KernelError::invalid(
+                                    "fused Top-N key prune push failed without cell error",
+                                ));
+                            }
+                            _ => {
+                                keys_reader.clear_chunk();
+                                cursor.local_order = None;
+                                return Err(KernelError::invalid(
+                                    "unexpected progress from fused Top-N key prune push",
+                                ));
+                            }
+                        }
+                        offset += len;
+                        in_chunk = false;
+                        if offset < groups && self.has_costly_keys {
+                            cursor.stage = ConsumeStage::TwoStageKeys { offset, in_chunk: false };
+                            return Ok(ConsumeStep::NotDone);
+                        }
+                    }
+                    // Finalize cursor-owned key-only Top-N and read the <= K surviving group indices.
+                    // SAFETY: `local_order` is exclusively owned by `cursor` and `self.key_dictionaries`
+                    // remain live until execution completes or parks.
+                    unsafe {
+                        local_order.finish(0)?;
+                        loop {
+                            let parts = local_order.next_round(&self.key_dictionaries)?;
+                            if parts == 0 {
+                                break;
+                            }
+                            for p in 0..parts {
+                                local_order.merge(p)?;
+                            }
+                        }
+                    }
+                    let kept = local_order.rows();
+                    let locators = cursor
+                        .locators
+                        .get_or_insert_with(|| AcVec::new_in(allocator.clone()));
+                    locators.resize(kept, 0)?;
+                    if kept > 0 {
+                        local_order.read_locators(0, &mut locators[..kept])?;
+                    }
+                    cursor.stage =
+                        ConsumeStage::TwoStagePayload { kept, offset: 0, in_chunk: false };
+                }
+                ConsumeStage::TwoStagePayload { kept, mut offset, mut in_chunk } => {
+                    if kept == 0 {
+                        self.return_scratch(slot, cursor, false);
+                        return Ok(ConsumeStep::Done);
+                    }
+                    if cursor.full.is_none() {
+                        cursor.full = Some(Box::try_new_in(
+                            ChunkReader::new(spec, &self.plan, allocator)?,
+                            allocator.clone(),
+                        )?);
+                    }
+                    let (Some(full_reader), Some(locators)) =
+                        (cursor.full.as_deref_mut(), cursor.locators.as_ref())
+                    else {
+                        return Err(KernelError::invalid(
+                            "fused Top-N payload cursor not initialized",
+                        ));
+                    };
+                    while offset < kept {
+                        let len = BATCH_ROWS.min(kept - offset);
+                        if !in_chunk {
+                            full_reader.reset_chunk();
+                        }
+                        // SAFETY: every locator in `locators[..kept]` is a valid group index in
+                        // `run[from..from + groups]`.
+                        let cols = match unsafe {
+                            full_reader.write_selected_step(
+                                spec,
+                                &self.plan,
+                                run,
+                                &locators[offset..offset + len],
+                                &self.column_dictionaries,
+                            )
+                        }? {
+                            Some(cols) => cols,
+                            None => {
+                                cursor.stage =
+                                    ConsumeStage::TwoStagePayload { kept, offset, in_chunk: true };
+                                return Ok(ConsumeStep::NotDone);
+                            }
+                        };
+                        let batch =
+                            order_by::Batch { columns: cols, rows: len, ids: None, id_base: 0 };
+                        let push_outcome = {
+                            let _guard = lock(&self.workers[slot])?;
+                            // SAFETY: `slot` is guarded by `self.workers[slot]`; `cols` stay live
+                            // until `clear_chunk()`.
+                            let progress =
+                                unsafe { self.order_by.push(slot, slot as u64, &batch) }?;
+                            match progress {
+                                Progress::NeedsInput => Ok(None),
+                                Progress::DoneEarly => Ok(Some(ConsumeStep::Done)),
+                                Progress::Failed => {
+                                    // SAFETY: `self.workers[slot]` is held exclusively.
+                                    let err = unsafe { self.order_by.failure(slot)? };
+                                    if let Some(error) = err {
+                                        record_fused_failure(failure, error)?;
+                                        Ok(Some(ConsumeStep::CellFailed))
+                                    } else {
+                                        Err(KernelError::invalid(
+                                            "fused Top-N payload push failed without cell error",
+                                        ))
+                                    }
+                                }
+                                _ => Err(KernelError::invalid(
+                                    "unexpected progress from fused Top-N payload push",
+                                )),
+                            }
+                        };
+                        full_reader.clear_chunk();
+                        if let Some(done_step) = push_outcome? {
+                            self.return_scratch(slot, cursor, done_step == ConsumeStep::CellFailed);
+                            return Ok(done_step);
+                        }
+                        offset += len;
+                        in_chunk = false;
+                        if offset < kept && self.has_costly_any {
+                            cursor.stage =
+                                ConsumeStage::TwoStagePayload { kept, offset, in_chunk: false };
+                            return Ok(ConsumeStep::NotDone);
+                        }
+                    }
+                    self.return_scratch(slot, cursor, false);
+                    return Ok(ConsumeStep::Done);
                 }
             }
-            offset += len;
         }
-        Ok(true)
     }
 
     unsafe fn finish_step(&mut self) -> KernelResult<FinishProgress> {
@@ -711,11 +1376,9 @@ impl FusedTopN {
             for (idx, worker) in self.workers.iter_mut().enumerate() {
                 if let Ok(slot) = worker.get_mut() {
                     if idx == 0 {
-                        if let Some(chunk) = slot.as_mut() {
-                            chunk.clear_chunk();
-                        }
+                        slot.clear_chunks();
                     } else {
-                        *slot = None;
+                        slot.drop_all();
                     }
                 }
             }
@@ -757,7 +1420,7 @@ impl FusedTopN {
 }
 
 struct OuterWorker {
-    chunk: Option<ChunkReader>,
+    chunk: Option<Box<ChunkReader, QdbAllocator>>,
     driver: Option<GroupDriver>,
 }
 
@@ -929,42 +1592,70 @@ impl FusedOuterAgg {
         self.is_parked = true;
     }
 
-    unsafe fn consume_slice(
+    fn return_scratch(&self, slot: usize, cursor: &mut ConsumeCursor) {
+        if let Some(chunk) = cursor.full.as_mut() {
+            chunk.reset_chunk();
+        }
+        if let Ok(mut worker) = self.workers[slot].lock() {
+            if worker.chunk.is_none() {
+                worker.chunk = cursor.full.take();
+            }
+        }
+        cursor.full = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn consume_slice_step(
         &self,
         spec: &GroupSpec,
         run: GroupRun,
         from: usize,
         groups: usize,
         worker_id: usize,
+        cursor: &mut ConsumeCursor,
         failure: &Mutex<CellErrors>,
-    ) -> KernelResult<bool> {
+    ) -> KernelResult<ConsumeStep> {
         if self.is_parked {
             return Err(KernelError::invalid(
                 "fused outer aggregate must be renewed before reuse",
             ));
         }
         if groups == 0 {
-            return Ok(true);
+            return Ok(ConsumeStep::Done);
         }
-        let slot = worker_id % self.workers.len();
-        let mut worker = lock(&self.workers[slot])?;
         let allocator = self.workers.allocator();
-        if worker.chunk.is_none() {
-            worker.chunk = Some(ChunkReader::new(spec, &self.plan, allocator)?);
+        let is_fresh = cursor.slot.is_none();
+        let slot = *cursor.slot.get_or_insert(worker_id % self.workers.len());
+        if is_fresh {
+            {
+                let mut worker = lock(&self.workers[slot])?;
+                cursor.full = worker.chunk.take();
+            }
+            if let Some(chunk) = cursor.full.as_mut() {
+                chunk.reset_chunk();
+            }
+            cursor.stage = ConsumeStage::Single { offset: 0, in_chunk: false };
         }
-        if worker.driver.is_none() {
-            worker.driver = Some(GroupDriver::new(Arc::clone(&self.outer_spec), allocator)?);
-        }
-        let OuterWorker { chunk, driver } = &mut *worker;
-        let (Some(chunk), Some(driver)) = (chunk.as_mut(), driver.as_mut()) else {
-            return Err(KernelError::invalid("fused outer worker not initialized"));
+        let ConsumeStage::Single { mut offset, mut in_chunk } = cursor.stage else {
+            return Err(KernelError::invalid(
+                "invalid consume stage for fused outer aggregate",
+            ));
         };
-        let mut offset = 0usize;
+        let chunk = match cursor.full.as_deref_mut() {
+            Some(chunk) => chunk,
+            None => cursor.full.insert(Box::try_new_in(
+                ChunkReader::new(spec, &self.plan, allocator)?,
+                allocator.clone(),
+            )?),
+        };
         while offset < groups {
             let len = BATCH_ROWS.min(groups - offset);
+            if !in_chunk {
+                chunk.reset_chunk();
+            }
             // SAFETY: forwarded to the caller.
-            let cols = unsafe {
-                chunk.write_chunk(
+            let cols = match unsafe {
+                chunk.write_chunk_step(
                     spec,
                     &self.plan,
                     run,
@@ -972,41 +1663,61 @@ impl FusedOuterAgg {
                     len,
                     &self.column_dictionaries,
                 )
-            }?;
+            }? {
+                Some(cols) => cols,
+                None => {
+                    cursor.stage = ConsumeStage::Single { offset, in_chunk: true };
+                    return Ok(ConsumeStep::NotDone);
+                }
+            };
             let input = GroupInput {
                 columns: cols,
                 rows: len,
                 tokens: Tokens::From(0),
                 lasting: &[],
             };
-            // SAFETY: `cols` stay live until `clear_chunk()`, and `lasting` is empty so all
-            // variable-width values retained by `min`/`max` are copied into `outer`'s own heap.
-            let progress = unsafe { driver.push(&self.outer, &input) }?;
-            match progress {
-                Progress::NeedsInput => {
-                    chunk.clear_chunk();
-                }
-                Progress::Failed => {
-                    if let Some(error) = driver.failure() {
-                        record_fused_failure(failure, error)?;
-                        chunk.clear_chunk();
-                        return Ok(false);
+            let push_outcome = {
+                let mut worker = lock(&self.workers[slot])?;
+                let driver = match worker.driver.as_mut() {
+                    Some(driver) => driver,
+                    None => worker
+                        .driver
+                        .insert(GroupDriver::new(Arc::clone(&self.outer_spec), allocator)?),
+                };
+                // SAFETY: `cols` stay live until `clear_chunk()`, and `lasting` is empty so all
+                // variable-width values retained by `min`/`max` are copied into `outer`'s own heap.
+                let progress = unsafe { driver.push(&self.outer, &input) }?;
+                match progress {
+                    Progress::NeedsInput => Ok(None),
+                    Progress::Failed => {
+                        if let Some(error) = driver.failure() {
+                            record_fused_failure(failure, error)?;
+                            Ok(Some(ConsumeStep::CellFailed))
+                        } else {
+                            Err(KernelError::invalid(
+                                "fused outer aggregate push failed without cell error",
+                            ))
+                        }
                     }
-                    chunk.clear_chunk();
-                    return Err(KernelError::invalid(
-                        "fused outer aggregate push failed without cell error",
-                    ));
-                }
-                _ => {
-                    chunk.clear_chunk();
-                    return Err(KernelError::invalid(
+                    _ => Err(KernelError::invalid(
                         "unexpected progress from fused outer aggregate push",
-                    ));
+                    )),
                 }
+            };
+            chunk.clear_chunk();
+            if let Some(done_step) = push_outcome? {
+                self.return_scratch(slot, cursor);
+                return Ok(done_step);
             }
             offset += len;
+            in_chunk = false;
+            if offset < groups && spec.has_growing_aggs {
+                cursor.stage = ConsumeStage::Single { offset, in_chunk: false };
+                return Ok(ConsumeStep::NotDone);
+            }
         }
-        Ok(true)
+        self.return_scratch(slot, cursor);
+        Ok(ConsumeStep::Done)
     }
 
     fn finish_step(&mut self) -> KernelResult<FinishProgress> {
@@ -1022,7 +1733,7 @@ impl FusedOuterAgg {
                     .map_err(|_| KernelError::invalid("fused outer worker poisoned"))?;
                 if idx == 0 {
                     if let Some(chunk) = worker.chunk.as_mut() {
-                        chunk.clear_chunk();
+                        chunk.reset_chunk();
                     }
                 } else {
                     worker.chunk = None;
@@ -1085,8 +1796,13 @@ mod tests {
     use crate::allocator::TestAllocatorState;
     use crate::kernel::agg::create::Function;
     use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::expr::tests::layouts::utf16;
     use crate::kernel::expr::types::SqlType;
     use crate::kernel::fixtures::{self, Relation};
+
+    fn int_cell(v: i32) -> Option<Vec<u8>> {
+        Some(v.to_le_bytes().to_vec())
+    }
     use crate::kernel::group::spec::AggregateCall;
     use crate::kernel::held::TypedColumn;
     use crate::kernel::sort::driver::Limit;
@@ -1676,6 +2392,1190 @@ mod tests {
         assert_eq!(out.rows(), 1);
 
         drop((out, driver, outer, outer_spec, inner_spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn fused_topn_two_stage_prunes_costly_mode_and_yields_bounded_steps() {
+        use crate::kernel::group::hash::MergeTaskStep;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut rng = StdRng::seed_from_u64(0x53_0001);
+
+        // Inner GROUP BY: key `k` (INT), aggregates `mode(mv)` (costly), `count()` (cheap).
+        let inner_spec = Arc::try_new_in(
+            GroupSpec::new(
+                &[(0, SqlType::INT)],
+                &[
+                    AggregateCall {
+                        function: Function::Mode,
+                        args: &[(1, SqlType::LONG)],
+                        result: SqlType::LONG,
+                        params: &[0.5f64.to_bits() as i64, 0],
+                        condition: None,
+                        position: 10,
+                    },
+                    AggregateCall {
+                        function: Function::CountStar,
+                        args: &[],
+                        result: SqlType::LONG,
+                        params: &[],
+                        condition: None,
+                        position: 20,
+                    },
+                ],
+                &alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+
+        // 1) Two-stage pruning correctness with offset and negative LIMIT over 2,000 groups:
+        //    group k gets (k % 11) + 2 rows; value `k * 100 + 7` appears twice so it is the
+        //    unique mode of group k, while remaining values are distinct.
+        let n_groups = 2_000usize;
+        let mut rows_data = Vec::new();
+        for k in 0..n_groups as i32 {
+            let winner = (k as i64) * 100 + 7;
+            rows_data.push(vec![int_cell(k), fixtures::long(winner)]);
+            rows_data.push(vec![int_cell(k), fixtures::long(winner)]);
+            let extra = (k as usize) % 11;
+            for j in 0..extra {
+                rows_data.push(vec![
+                    int_cell(k),
+                    fixtures::long(10_000_000 + (k as i64) * 100 + j as i64),
+                ]);
+            }
+        }
+        let rel = Relation::new(
+            vec![SqlType::INT, SqlType::LONG],
+            rows_data.clone(),
+            1,
+            &mut rng,
+        );
+
+        // ORDER BY count() DESC, k ASC LIMIT 3, 7 (limit=10, skip_first=3) -> mode() is NOT a sort key!
+        let sort_keys = [
+            KeyDesc {
+                column: 2,
+                ty: SqlType::LONG.code(),
+                flags: key_flags::DESC | key_flags::HAS_NULL_ORDER,
+                symbol_count: 0,
+            },
+            KeyDesc {
+                column: 0,
+                ty: SqlType::INT.code(),
+                flags: key_flags::HAS_NULL_ORDER,
+                symbol_count: 0,
+            },
+        ];
+        let dicts = [0u64; 2];
+        let out_cols = [
+            TypedColumn { column: 0, ty: SqlType::INT.code() },
+            TypedColumn { column: 1, ty: SqlType::LONG.code() },
+            TypedColumn { column: 2, ty: SqlType::LONG.code() },
+        ];
+        let order_spec = order_by::Spec {
+            keys: &sort_keys,
+            dictionaries: &dicts,
+            columns: &out_cols,
+            locator: None,
+            has_ids: false,
+            tie_mask: 0,
+            is_reversed: false,
+            limit: Limit { rows: 10, is_first: true, is_presorted: false },
+            skip_first: 3,
+            skip_last: 0,
+            drivers: 4,
+            expected_rows: 0,
+        };
+        let mut grouping = unsafe {
+            Grouping::new_topn(
+                Arc::clone(&inner_spec),
+                &order_spec,
+                &[0, 0, 0],
+                4,
+                0,
+                0,
+                &alloc,
+            )
+        }
+        .unwrap();
+        let mut drivers: Vec<GroupDriver> = (0..4)
+            .map(|_| GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap())
+            .collect();
+        let chunk_sz = rows_data.len().div_ceil(4);
+        for (d, driver) in drivers.iter_mut().enumerate() {
+            let lo = d * chunk_sz;
+            let hi = ((d + 1) * chunk_sz).min(rows_data.len());
+            if lo < hi {
+                let batch = rel.batch(&rows_data[lo..hi], &mut rng);
+                let input = GroupInput {
+                    columns: &batch.descs,
+                    rows: hi - lo,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                unsafe { driver.push(&grouping, &input) }.unwrap();
+                batch.end();
+            }
+            grouping.finish(driver).unwrap();
+        }
+        run_rounds(&grouping, &inner_spec, &alloc, 4);
+        assert_eq!(grouping.topn_rows().unwrap(), 7);
+        let mut out = RowBatch::new(&alloc);
+        grouping.topn_read(0, 7, &mut out).unwrap();
+        let decoded = fixtures::read(out.columns(), out.rows());
+        // Highest count is 12 (for k % 11 == 10: k = 10, 21, 32, 43, 54, 65, 76, 87, 98, 109...).
+        // Skipping first 3 gives k = 43, 54, 65, 76, 87, 98, 109.
+        for (idx, row) in decoded.iter().enumerate() {
+            let k = 43i32 + (idx as i32) * 11;
+            assert_eq!(row[0], int_cell(k));
+            assert_eq!(row[1], fixtures::long((k as i64) * 100 + 7));
+            assert_eq!(row[2], fixtures::long(12));
+        }
+
+        // Test negative LIMIT (-5, is_first = false) via renew_topn on the same grouping.
+        let neg_spec = order_by::Spec {
+            limit: Limit { rows: 5, is_first: false, is_presorted: false },
+            skip_first: 0,
+            skip_last: 0,
+            ..order_spec
+        };
+        let mut excess = Excess::new(0);
+        unsafe { grouping.renew_topn(4, &mut excess, &neg_spec, &[0, 0, 0]) }.unwrap();
+        for (d, driver) in drivers.iter_mut().enumerate() {
+            driver.renew(&mut grouping, &mut excess);
+            let lo = d * chunk_sz;
+            let hi = ((d + 1) * chunk_sz).min(rows_data.len());
+            if lo < hi {
+                let batch = rel.batch(&rows_data[lo..hi], &mut rng);
+                let input = GroupInput {
+                    columns: &batch.descs,
+                    rows: hi - lo,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                unsafe { driver.push(&grouping, &input) }.unwrap();
+                batch.end();
+            }
+            grouping.finish(driver).unwrap();
+        }
+        run_rounds(&grouping, &inner_spec, &alloc, 4);
+        assert_eq!(grouping.topn_rows().unwrap(), 5);
+        grouping.topn_read(0, 5, &mut out).unwrap();
+        let neg_decoded = fixtures::read(out.columns(), out.rows());
+        // Smallest count is 2 (k % 11 == 0), largest k values: 1947, 1958, 1969, 1980, 1991.
+        for (idx, row) in neg_decoded.iter().enumerate() {
+            let k = 1947i32 + (idx as i32) * 11;
+            assert_eq!(row[0], int_cell(k));
+            assert_eq!(row[1], fixtures::long((k as i64) * 100 + 7));
+            assert_eq!(row[2], fixtures::long(2));
+        }
+        drop((out, drivers, grouping));
+
+        // 2) F5 bounded cooperative step test: heavy mode() in 3 groups across 2 drivers
+        //    must yield NotDone repeatedly during merge_worker_step AND drop cleanly mid-step.
+        let per_group = 25_000usize;
+        let total_rows = per_group * 3;
+        let mut ks = Vec::with_capacity(total_rows);
+        let mut vs = Vec::with_capacity(total_rows);
+        for i in 0..total_rows {
+            let g = (i % 3) as i32;
+            ks.push(g);
+            // Winner value 42 repeats 5 times in each group; all others are unique.
+            vs.push(if i < 15 { 42i64 } else { 1_000 + i as i64 });
+        }
+        let key_sort = [KeyDesc {
+            column: 0,
+            ty: SqlType::INT.code(),
+            flags: key_flags::HAS_NULL_ORDER,
+            symbol_count: 0,
+        }];
+        let key_dicts = [0u64; 1];
+        let heavy_spec = order_by::Spec {
+            keys: &key_sort,
+            dictionaries: &key_dicts,
+            columns: &out_cols,
+            locator: None,
+            has_ids: false,
+            tie_mask: 0,
+            is_reversed: false,
+            limit: Limit { rows: 2, is_first: true, is_presorted: false },
+            skip_first: 0,
+            skip_last: 0,
+            drivers: 2,
+            expected_rows: 0,
+        };
+
+        for abort_early in [false, true] {
+            let grouping = unsafe {
+                Grouping::new_topn(
+                    Arc::clone(&inner_spec),
+                    &heavy_spec,
+                    &[0, 0, 0],
+                    2,
+                    0,
+                    0,
+                    &alloc,
+                )
+            }
+            .unwrap();
+            let mut d0 = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
+            let mut d1 = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
+            let half = total_rows / 2;
+            for (driver, range) in [(&mut d0, 0..half), (&mut d1, half..total_rows)] {
+                let len = range.len();
+                let cols = [
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::INT.code(),
+                        data: ks[range.start..].as_ptr() as u64,
+                        data_size: (len * 4) as u64,
+                        identity_step: 1,
+                        ..EMPTY_COLUMN_DESC
+                    },
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: vs[range.start..].as_ptr() as u64,
+                        data_size: (len * 8) as u64,
+                        identity_step: 1,
+                        ..EMPTY_COLUMN_DESC
+                    },
+                ];
+                let input = GroupInput {
+                    columns: &cols,
+                    rows: len,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                unsafe { driver.push(&grouping, &input) }.unwrap();
+                grouping.finish(driver).unwrap();
+            }
+
+            let mut round_not_done = 0usize;
+            let mut task_not_done = 0usize;
+            let mut aborted = false;
+            loop {
+                match grouping.next_round_step().unwrap() {
+                    RoundStep::NotDone => {
+                        round_not_done += 1;
+                        if abort_early {
+                            break;
+                        }
+                    }
+                    RoundStep::Tasks(0) => break,
+                    RoundStep::Tasks(tasks) => {
+                        for task in 0..tasks {
+                            loop {
+                                match grouping.merge_worker_step(&mut d0, task, 0).unwrap() {
+                                    MergeTaskStep::NotDone => {
+                                        task_not_done += 1;
+                                        if abort_early {
+                                            aborted = true;
+                                            break;
+                                        }
+                                    }
+                                    MergeTaskStep::Done => break,
+                                    MergeTaskStep::CellFailed => {
+                                        panic!("unexpected cell error in heavy mode test")
+                                    }
+                                }
+                            }
+                            if aborted {
+                                break;
+                            }
+                        }
+                        if aborted {
+                            break;
+                        }
+                    }
+                    RoundStep::CellFailed => panic!("unexpected cell error"),
+                }
+            }
+            assert!(
+                round_not_done + task_not_done > 0,
+                "expected bounded NotDone yields during heavy mode() merge/finish"
+            );
+            if !abort_early {
+                assert_eq!(grouping.topn_rows().unwrap(), 2);
+                let mut out = RowBatch::new(&alloc);
+                grouping.topn_read(0, 2, &mut out).unwrap();
+                let res = fixtures::read(out.columns(), out.rows());
+                assert_eq!(
+                    res,
+                    vec![
+                        vec![
+                            int_cell(0),
+                            fixtures::long(42),
+                            fixtures::long(per_group as i64)
+                        ],
+                        vec![
+                            int_cell(1),
+                            fixtures::long(42),
+                            fixtures::long(per_group as i64)
+                        ],
+                    ]
+                );
+            }
+        }
+
+        drop(inner_spec);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    /// Finding #3 & S3: Two-stage `FusedTopN` with a `SYMBOL` sort key must sort by symbol text
+    /// (both ranked small-dictionary and unranked large-dictionary fallback paths) even when the
+    /// dictionary is passed solely via `order_spec.dictionaries` with zero `column_dictionaries`,
+    /// including NULL symbols and pruned costly `mode()`.
+    #[test]
+    fn fused_topn_two_stage_symbol_sort_key_uses_order_spec_dictionary_and_handles_nulls() {
+        use crate::kernel::expr::symbols::SymbolsDesc;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let inner_spec = Arc::try_new_in(
+            GroupSpec::new(
+                &[(0, SqlType::SYMBOL)],
+                &[
+                    AggregateCall {
+                        function: Function::Mode,
+                        args: &[(1, SqlType::LONG)],
+                        result: SqlType::LONG,
+                        params: &[0.5f64.to_bits() as i64, 0],
+                        condition: None,
+                        position: 10,
+                    },
+                    AggregateCall {
+                        function: Function::CountStar,
+                        args: &[],
+                        result: SqlType::LONG,
+                        params: &[],
+                        condition: None,
+                        position: 20,
+                    },
+                ],
+                &alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+
+        // Test both small dictionary (pre-ranked `IS_RANKED`) and large dictionary (unranked
+        // text fallback via `ColumnDesc.symbols` when `dict_len * 4 > groups`).
+        for (dict_len, present_syms) in [(40usize, 40usize), (600usize, 40usize)] {
+            // Assign symbol text in REVERSE order of symbol id so sorting by raw integer key
+            // produces the exact opposite order from lexicographic text order!
+            let texts: Vec<Vec<u8>> = (0..dict_len)
+                .map(|id| utf16(&format!("sym_{:04}", dict_len - 1 - id)))
+                .collect();
+            let dict = fixtures::Dictionary::new(texts, 100 + dict_len as i64);
+            let dict_addr = (&*dict.desc as *const SymbolsDesc) as u64;
+
+            let mut syms = Vec::new();
+            let mut vals = Vec::new();
+            // Include NULL symbol (`i32::MIN`) with mode 999.
+            for _ in 0..3 {
+                syms.push(i32::MIN);
+                vals.push(999i64);
+            }
+            for id in 0..present_syms as i32 {
+                let winner = (id as i64) * 10 + 3;
+                syms.push(id);
+                vals.push(winner);
+                syms.push(id);
+                vals.push(winner);
+                syms.push(id);
+                vals.push(1_000_000 + id as i64);
+            }
+
+            let out_cols = [
+                TypedColumn { column: 0, ty: SqlType::SYMBOL.code() },
+                TypedColumn { column: 1, ty: SqlType::LONG.code() },
+                TypedColumn { column: 2, ty: SqlType::LONG.code() },
+            ];
+            for is_desc in [false, true] {
+                let sort_keys = [KeyDesc {
+                    column: 0,
+                    ty: SqlType::SYMBOL.code(),
+                    flags: key_flags::HAS_NULL_ORDER
+                        | if is_desc {
+                            key_flags::DESC
+                        } else {
+                            key_flags::NULLS_FIRST
+                        },
+                    symbol_count: 0,
+                }];
+                let key_dicts = [dict_addr];
+                let order_spec = order_by::Spec {
+                    keys: &sort_keys,
+                    dictionaries: &key_dicts,
+                    columns: &out_cols,
+                    locator: None,
+                    has_ids: false,
+                    tie_mask: 0,
+                    is_reversed: false,
+                    limit: Limit { rows: 5, is_first: true, is_presorted: false },
+                    skip_first: 0,
+                    skip_last: 0,
+                    drivers: 2,
+                    expected_rows: 0,
+                };
+                // Intentionally pass all-zero `column_dictionaries` so two-stage pruning MUST
+                // obtain the symbol dictionary from `order_spec.dictionaries`!
+                let grouping = unsafe {
+                    Grouping::new_topn(
+                        Arc::clone(&inner_spec),
+                        &order_spec,
+                        &[0, 0, 0],
+                        2,
+                        0,
+                        0,
+                        &alloc,
+                    )
+                }
+                .unwrap();
+                let mut d0 = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
+                let mut d1 = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
+                let half = syms.len() / 2;
+                for (driver, range) in [(&mut d0, 0..half), (&mut d1, half..syms.len())] {
+                    let len = range.len();
+                    let cols = [
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::SYMBOL.code(),
+                            data: syms[range.start..].as_ptr() as u64,
+                            data_size: (len * 4) as u64,
+                            identity_step: 1,
+                            symbols: dict_addr,
+                            ..EMPTY_COLUMN_DESC
+                        },
+                        ColumnDesc {
+                            layout: layout::FIXED,
+                            ty: SqlType::LONG.code(),
+                            data: vals[range.start..].as_ptr() as u64,
+                            data_size: (len * 8) as u64,
+                            identity_step: 1,
+                            ..EMPTY_COLUMN_DESC
+                        },
+                    ];
+                    let input = GroupInput {
+                        columns: &cols,
+                        rows: len,
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    };
+                    unsafe { driver.push(&grouping, &input) }.unwrap();
+                    grouping.finish(driver).unwrap();
+                }
+                run_rounds(&grouping, &inner_spec, &alloc, 2);
+                assert_eq!(grouping.topn_rows().unwrap(), 5);
+                let mut out = RowBatch::new(&alloc);
+                grouping.topn_read(0, 5, &mut out).unwrap();
+                let res_ids = unsafe {
+                    std::slice::from_raw_parts(out.columns()[0].data as *const i32, out.rows())
+                };
+                let res_modes = unsafe {
+                    std::slice::from_raw_parts(out.columns()[1].data as *const i64, out.rows())
+                };
+                let res_cnts = unsafe {
+                    std::slice::from_raw_parts(out.columns()[2].data as *const i64, out.rows())
+                };
+                if !is_desc {
+                    // ASC NULLS FIRST: NULL first, then smallest text = highest present symbol id!
+                    assert_eq!(res_ids[0], i32::MIN);
+                    assert_eq!(res_modes[0], 999);
+                    assert_eq!(res_cnts[0], 3);
+                    for i in 0..4 {
+                        let expected_id = (present_syms - 1 - i) as i32;
+                        assert_eq!(
+                            res_ids[i + 1],
+                            expected_id,
+                            "dict_len={dict_len} ASC row {i}"
+                        );
+                        assert_eq!(res_modes[i + 1], (expected_id as i64) * 10 + 3);
+                        assert_eq!(res_cnts[i + 1], 3);
+                    }
+                } else {
+                    // DESC NULLS LAST: largest text = lowest symbol id (0, 1, 2, 3, 4)!
+                    for i in 0..5 {
+                        let expected_id = i as i32;
+                        assert_eq!(res_ids[i], expected_id, "dict_len={dict_len} DESC row {i}");
+                        assert_eq!(res_modes[i], (expected_id as i64) * 10 + 3);
+                        assert_eq!(res_cnts[i], 3);
+                    }
+                }
+            }
+        }
+        drop(inner_spec);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    /// S3: Two-stage `FusedTopN` with inline + heap `VARCHAR`/`STRING` keys, `NULL`s, `ORDER BY`
+    /// on aggregate vs key, and `CellError` checks proving pruned groups do not finalize their
+    /// non-sort aggregates while surviving payload and sort-key `CellError`s still propagate.
+    #[test]
+    fn fused_topn_two_stage_varchar_string_order_modes_and_pruned_cell_error() {
+        use crate::kernel::expr::errors::ErrorKind;
+        use crate::kernel::expr::tests::decimal::Paper;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut rng = StdRng::seed_from_u64(0x53_0002);
+
+        // 1) Inline (<=9B) + heap (>40B) VARCHAR and STRING keys + NULLs, ORDER BY agg vs key.
+        for key_ty in [SqlType::VARCHAR, SqlType::STRING] {
+            let spec = Arc::try_new_in(
+                GroupSpec::new(
+                    &[(0, key_ty)],
+                    &[
+                        AggregateCall {
+                            function: Function::Mode,
+                            args: &[(1, SqlType::LONG)],
+                            result: SqlType::LONG,
+                            params: &[0.5f64.to_bits() as i64, 0],
+                            condition: None,
+                            position: 10,
+                        },
+                        AggregateCall {
+                            function: Function::CountStar,
+                            args: &[],
+                            result: SqlType::LONG,
+                            params: &[],
+                            condition: None,
+                            position: 20,
+                        },
+                    ],
+                    &alloc,
+                )
+                .unwrap(),
+                alloc.clone(),
+            )
+            .unwrap();
+            let make_key = |idx: usize| -> Option<Vec<u8>> {
+                if idx == 0 {
+                    return None;
+                }
+                let s = if idx.is_multiple_of(2) {
+                    format!("s{idx:03}")
+                } else {
+                    format!("heap_key_prefix_for_two_stage_topn_{idx:04}_tail_payload")
+                };
+                Some(if key_ty == SqlType::VARCHAR {
+                    s.into_bytes()
+                } else {
+                    utf16(&s)
+                })
+            };
+            let mut rows_data = Vec::new();
+            for g in 0..40usize {
+                let cell = make_key(g);
+                let repeats = if g == 0 { 10 } else { (g % 7) + 2 };
+                let winner = (g as i64) * 100 + 5;
+                rows_data.push(vec![cell.clone(), fixtures::long(winner)]);
+                rows_data.push(vec![cell.clone(), fixtures::long(winner)]);
+                for extra in 2..repeats {
+                    rows_data.push(vec![cell.clone(), fixtures::long(500_000 + extra as i64)]);
+                }
+            }
+            let rel = Relation::new(vec![key_ty, SqlType::LONG], rows_data.clone(), 1, &mut rng);
+            let out_cols = [
+                TypedColumn { column: 0, ty: key_ty.code() },
+                TypedColumn { column: 1, ty: SqlType::LONG.code() },
+                TypedColumn { column: 2, ty: SqlType::LONG.code() },
+            ];
+            for order_by_agg in [false, true] {
+                let sort_keys = if order_by_agg {
+                    vec![
+                        KeyDesc {
+                            column: 2,
+                            ty: SqlType::LONG.code(),
+                            flags: key_flags::DESC | key_flags::HAS_NULL_ORDER,
+                            symbol_count: 0,
+                        },
+                        KeyDesc {
+                            column: 0,
+                            ty: key_ty.code(),
+                            flags: key_flags::HAS_NULL_ORDER | key_flags::NULLS_FIRST,
+                            symbol_count: 0,
+                        },
+                    ]
+                } else {
+                    vec![KeyDesc {
+                        column: 0,
+                        ty: key_ty.code(),
+                        flags: key_flags::HAS_NULL_ORDER | key_flags::NULLS_FIRST,
+                        symbol_count: 0,
+                    }]
+                };
+                let dicts = vec![0u64; sort_keys.len()];
+                let order_spec = order_by::Spec {
+                    keys: &sort_keys,
+                    dictionaries: &dicts,
+                    columns: &out_cols,
+                    locator: None,
+                    has_ids: false,
+                    tie_mask: 0,
+                    is_reversed: false,
+                    limit: Limit { rows: 4, is_first: true, is_presorted: false },
+                    skip_first: 0,
+                    skip_last: 0,
+                    drivers: 2,
+                    expected_rows: 0,
+                };
+                let grouping = unsafe {
+                    Grouping::new_topn(Arc::clone(&spec), &order_spec, &[0, 0, 0], 2, 0, 0, &alloc)
+                }
+                .unwrap();
+                let mut d0 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+                let mut d1 = GroupDriver::new(Arc::clone(&spec), &alloc).unwrap();
+                let half = rows_data.len() / 2;
+                for (driver, slice) in
+                    [(&mut d0, &rows_data[..half]), (&mut d1, &rows_data[half..])]
+                {
+                    let batch = rel.batch(slice, &mut rng);
+                    let input = GroupInput {
+                        columns: &batch.descs,
+                        rows: slice.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    };
+                    unsafe { driver.push(&grouping, &input) }.unwrap();
+                    batch.end();
+                    grouping.finish(driver).unwrap();
+                }
+                run_rounds(&grouping, &spec, &alloc, 2);
+                assert_eq!(grouping.topn_rows().unwrap(), 4);
+                let mut out = RowBatch::new(&alloc);
+                grouping.topn_read(0, 4, &mut out).unwrap();
+                let decoded = fixtures::read(out.columns(), out.rows());
+                // NULL group (g=0) has count=10 (highest) AND is NULLS FIRST in both orderings!
+                assert_eq!(decoded[0][0], None);
+                assert_eq!(decoded[0][1], fixtures::long(5));
+                assert_eq!(decoded[0][2], fixtures::long(10));
+                if !order_by_agg {
+                    // Lexicographically after NULL come heap_key_..._0001, 0003, 0005.
+                    assert_eq!(decoded[1][0], make_key(1));
+                    assert_eq!(decoded[1][1], fixtures::long(105));
+                    assert_eq!(decoded[2][0], make_key(3));
+                    assert_eq!(decoded[2][1], fixtures::long(305));
+                    assert_eq!(decoded[3][0], make_key(5));
+                    assert_eq!(decoded[3][1], fixtures::long(505));
+                } else {
+                    // Next highest count is 8 (g % 7 == 6: g = 6, 13, 20, 27, 34);
+                    // lexicographically heap keys ("heap_...") precede inline ("s..."), so 13, 27, 20 or 6:
+                    // g=13 -> "heap_...0013", g=27 -> "heap_...0027", g=6 -> "s006".
+                    assert_eq!(decoded[1][0], make_key(13));
+                    assert_eq!(decoded[1][2], fixtures::long(8));
+                    assert_eq!(decoded[2][0], make_key(27));
+                    assert_eq!(decoded[2][2], fixtures::long(8));
+                    assert_eq!(decoded[3][0], make_key(6));
+                    assert_eq!(decoded[3][2], fixtures::long(8));
+                }
+            }
+        }
+
+        // 2) Proof of pruning via DECIMAL(76, 0) sum() finalization CellError:
+        //    Query: GROUP BY k (INT), mode(mv) (costly extra -> enables two-stage), sum(dec256) (extra).
+        let dec256 = SqlType::decimal(76, 0);
+        let err_pos = 77i32;
+        let dec_spec = Arc::try_new_in(
+            GroupSpec::new(
+                &[(0, SqlType::INT)],
+                &[
+                    AggregateCall {
+                        function: Function::Mode,
+                        args: &[(1, SqlType::LONG)],
+                        result: SqlType::LONG,
+                        params: &[0.5f64.to_bits() as i64, 0],
+                        condition: None,
+                        position: 11,
+                    },
+                    AggregateCall {
+                        function: Function::Sum,
+                        args: &[(2, dec256)],
+                        result: dec256,
+                        params: &[err_pos as i64],
+                        condition: None,
+                        position: err_pos,
+                    },
+                ],
+                &alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+        let largest = Paper::power(76).minus(&Paper::of(1)).words();
+        let one = Paper::of(1).words();
+        let out_cols = [
+            TypedColumn { column: 0, ty: SqlType::INT.code() },
+            TypedColumn { column: 1, ty: SqlType::LONG.code() },
+            TypedColumn { column: 2, ty: dec256.code() },
+        ];
+        let run_dec_case = |overflow_group: i32, sort_on_sum: bool| -> KernelResult<(bool, u64)> {
+            let mut ks = Vec::new();
+            let mut mvs = Vec::new();
+            let mut decs: Vec<[u64; 4]> = Vec::new();
+            for g in 0..8i32 {
+                let d = if g == overflow_group { largest } else { one };
+                for _ in 0..2 {
+                    ks.push(g);
+                    mvs.push((g as i64) * 10);
+                    decs.push(d);
+                }
+            }
+            let sort_keys = if sort_on_sum {
+                [KeyDesc {
+                    column: 2,
+                    ty: dec256.code(),
+                    flags: key_flags::DESC | key_flags::HAS_NULL_ORDER,
+                    symbol_count: 0,
+                }]
+            } else {
+                [KeyDesc {
+                    column: 0,
+                    ty: SqlType::INT.code(),
+                    flags: key_flags::HAS_NULL_ORDER,
+                    symbol_count: 0,
+                }]
+            };
+            let dicts = [0u64];
+            let order_spec = order_by::Spec {
+                keys: &sort_keys,
+                dictionaries: &dicts,
+                columns: &out_cols,
+                locator: None,
+                has_ids: false,
+                tie_mask: 0,
+                is_reversed: false,
+                limit: Limit { rows: 2, is_first: true, is_presorted: false },
+                skip_first: 0,
+                skip_last: 0,
+                drivers: 1,
+                expected_rows: 0,
+            };
+            // Verify both cases (sorting on `k` and sorting on `sum(dec256)`) activate two-stage
+            // pruning because `mode(mv)` is a costly non-sort extra column.
+            let probe_topn = unsafe {
+                FusedTopN::new(Arc::clone(&dec_spec), &order_spec, &[0, 0, 0], 1, &alloc)
+            }?;
+            assert!(probe_topn.should_two_stage(8));
+            drop(probe_topn);
+
+            let grouping = unsafe {
+                Grouping::new_topn(
+                    Arc::clone(&dec_spec),
+                    &order_spec,
+                    &[0, 0, 0],
+                    1,
+                    0,
+                    0,
+                    &alloc,
+                )
+            }?;
+            let mut driver = GroupDriver::new(Arc::clone(&dec_spec), &alloc)?;
+            let cols = [
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::INT.code(),
+                    data: ks.as_ptr() as u64,
+                    data_size: (ks.len() * 4) as u64,
+                    identity_step: 1,
+                    ..EMPTY_COLUMN_DESC
+                },
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::LONG.code(),
+                    data: mvs.as_ptr() as u64,
+                    data_size: (mvs.len() * 8) as u64,
+                    identity_step: 1,
+                    ..EMPTY_COLUMN_DESC
+                },
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: dec256.code(),
+                    data: decs.as_ptr() as u64,
+                    data_size: (decs.len() * 32) as u64,
+                    identity_step: 1,
+                    ..EMPTY_COLUMN_DESC
+                },
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: ks.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { driver.push(&grouping, &input) }?;
+            grouping.finish(&mut driver)?;
+            loop {
+                match grouping.next_round_step()? {
+                    RoundStep::NotDone => {}
+                    RoundStep::Tasks(0) => {
+                        assert_eq!(grouping.topn_rows()?, 2);
+                        let mut out = RowBatch::new(&alloc);
+                        grouping.topn_read(0, 2, &mut out)?;
+                        let err_count = out.columns()[2].error_count;
+                        if err_count > 0 {
+                            let err = unsafe { *(out.columns()[2].errors as *const CellError) };
+                            assert_eq!(err.kind, ErrorKind::Message as u16);
+                            assert_eq!(err.position, err_pos);
+                        }
+                        return Ok((false, err_count));
+                    }
+                    RoundStep::Tasks(tasks) => {
+                        for task in 0..tasks {
+                            if !grouping.merge_worker(&mut driver, task, 0)? {
+                                let err = unsafe { *grouping.fused_failure()?.unwrap() };
+                                assert_eq!(err.kind, ErrorKind::Message as u16);
+                                assert_eq!(err.position, err_pos);
+                                return Ok((true, 0));
+                            }
+                        }
+                    }
+                    RoundStep::CellFailed => {
+                        let err = unsafe { *grouping.fused_failure()?.unwrap() };
+                        assert_eq!(err.kind, ErrorKind::Message as u16);
+                        assert_eq!(err.position, err_pos);
+                        return Ok((true, 0));
+                    }
+                }
+            }
+        };
+        // Case A: overflow ONLY in pruned group k=5 under ORDER BY k ASC LIMIT 2 -> NOT finalized!
+        assert_eq!(
+            run_dec_case(5, false).unwrap(),
+            (false, 0),
+            "pruned group aggregate must not be finalized or emit CellError"
+        );
+        // Case B: overflow in surviving group k=1 payload -> carried in output ColumnDesc.errors!
+        assert_eq!(
+            run_dec_case(1, false).unwrap(),
+            (false, 1),
+            "surviving payload overflow must carry CellError on output column"
+        );
+        // Case C: overflow in sort key ORDER BY sum(dec256) DESC LIMIT 2 -> CellFailed!
+        assert_eq!(
+            run_dec_case(5, true).unwrap(),
+            (true, 0),
+            "sort key overflow must abort with RoundStep::CellFailed"
+        );
+
+        drop(dec_spec);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    /// Finding #1 & F5: Interleaving multiple `merge_worker_step` tasks that collide on the exact
+    /// same worker slot (`worker_id % workers.len() == 0`) across `ConsumeStep::NotDone` yields
+    /// must never corrupt scratch buffers in `FusedTopN` (two-stage and single-stage) or
+    /// `FusedOuterAgg`, must produce exact results, and must leak 0 bytes on mid-yield abort/drop.
+    #[test]
+    fn fused_topn_and_outer_agg_interleaved_slot_collision_yields_and_cancel() {
+        use crate::kernel::group::hash::MergeTaskStep;
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        let inner_spec = Arc::try_new_in(
+            GroupSpec::new(
+                &[(0, SqlType::INT)],
+                &[
+                    AggregateCall {
+                        function: Function::Mode,
+                        args: &[(1, SqlType::LONG)],
+                        result: SqlType::LONG,
+                        params: &[0.5f64.to_bits() as i64, 0],
+                        condition: None,
+                        position: 10,
+                    },
+                    AggregateCall {
+                        function: Function::CountStar,
+                        args: &[],
+                        result: SqlType::LONG,
+                        params: &[],
+                        condition: None,
+                        position: 20,
+                    },
+                ],
+                &alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+        let outer_spec = Arc::try_new_in(
+            GroupSpec::new(
+                &[],
+                &[
+                    AggregateCall {
+                        function: Function::CountStar,
+                        args: &[],
+                        result: SqlType::LONG,
+                        params: &[],
+                        condition: None,
+                        position: 0,
+                    },
+                    AggregateCall {
+                        function: Function::Sum,
+                        args: &[(1, SqlType::LONG)],
+                        result: SqlType::LONG,
+                        params: &[],
+                        condition: None,
+                        position: 0,
+                    },
+                    AggregateCall {
+                        function: Function::Sum,
+                        args: &[(2, SqlType::LONG)],
+                        result: SqlType::LONG,
+                        params: &[],
+                        condition: None,
+                        position: 0,
+                    },
+                ],
+                &alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+
+        // 24 groups across 4 partitions (`partitioning.bits = 2`), each with 16,000 rows and a
+        // unique mode `(g + 1) * 10` so each partition has > LIMIT (2) groups (triggering two-stage
+        // pruning in `FusedTopN`) AND yields multiple `NotDone` quanta per partition task.
+        let n_groups = 24usize;
+        let per_group = 16_000usize;
+        let total_rows = n_groups * per_group;
+        let mut ks = Vec::with_capacity(total_rows);
+        let mut vs = Vec::with_capacity(total_rows);
+        for g in 0..n_groups as i32 {
+            let winner = ((g as i64) + 1) * 10;
+            for r in 0..per_group {
+                ks.push(g);
+                vs.push(if r < 4 {
+                    winner
+                } else {
+                    1_000_000 + (g as i64) * 100_000 + r as i64
+                });
+            }
+        }
+        let expected_mode_sum: i64 = (0..n_groups as i64).map(|g| (g + 1) * 10).sum();
+
+        // Step every round's tasks round-robin ONE step at a time all mapped to `worker_id = 0`
+        // (1 worker slot!) so multiple active tasks interleave across `NotDone` on slot 0.
+        let run_interleaved = |grouping: &Grouping, abort_after: Option<usize>| -> (usize, usize) {
+            let mut d0 = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
+            let mut d1 = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
+            let half = total_rows / 2;
+            for (driver, range) in [(&mut d0, 0..half), (&mut d1, half..total_rows)] {
+                let len = range.len();
+                let cols = [
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::INT.code(),
+                        data: ks[range.start..].as_ptr() as u64,
+                        data_size: (len * 4) as u64,
+                        identity_step: 1,
+                        ..EMPTY_COLUMN_DESC
+                    },
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: vs[range.start..].as_ptr() as u64,
+                        data_size: (len * 8) as u64,
+                        identity_step: 1,
+                        ..EMPTY_COLUMN_DESC
+                    },
+                ];
+                let input = GroupInput {
+                    columns: &cols,
+                    rows: len,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                unsafe { driver.push(grouping, &input) }.unwrap();
+                grouping.finish(driver).unwrap();
+            }
+
+            let mut total_not_done = 0usize;
+            let mut max_concurrent_not_done = 0usize;
+            loop {
+                match grouping.next_round_step().unwrap() {
+                    RoundStep::NotDone => {
+                        total_not_done += 1;
+                        if abort_after.is_some_and(|n| total_not_done >= n) {
+                            return (total_not_done, max_concurrent_not_done);
+                        }
+                    }
+                    RoundStep::Tasks(0) => return (total_not_done, max_concurrent_not_done),
+                    RoundStep::Tasks(tasks) => {
+                        let mut pending: Vec<(usize, GroupDriver)> = (0..tasks)
+                            .map(|t| {
+                                (
+                                    t,
+                                    GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap(),
+                                )
+                            })
+                            .collect();
+                        while !pending.is_empty() {
+                            let mut round_yielded = 0usize;
+                            let mut next_pending = Vec::with_capacity(pending.len());
+                            for (task, mut drv) in pending {
+                                // Intentionally pass colliding `worker_id = task` while `workers.len() == 1`!
+                                match grouping.merge_worker_step(&mut drv, task, task).unwrap() {
+                                    MergeTaskStep::NotDone => {
+                                        total_not_done += 1;
+                                        round_yielded += 1;
+                                        next_pending.push((task, drv));
+                                        if abort_after.is_some_and(|n| total_not_done >= n) {
+                                            max_concurrent_not_done =
+                                                max_concurrent_not_done.max(round_yielded);
+                                            return (total_not_done, max_concurrent_not_done);
+                                        }
+                                    }
+                                    MergeTaskStep::Done => {}
+                                    MergeTaskStep::CellFailed => panic!("unexpected cell error"),
+                                }
+                            }
+                            max_concurrent_not_done = max_concurrent_not_done.max(round_yielded);
+                            pending = next_pending;
+                        }
+                    }
+                    RoundStep::CellFailed => panic!("unexpected cell error"),
+                }
+            }
+        };
+
+        let out_cols = [
+            TypedColumn { column: 0, ty: SqlType::INT.code() },
+            TypedColumn { column: 1, ty: SqlType::LONG.code() },
+            TypedColumn { column: 2, ty: SqlType::LONG.code() },
+        ];
+        // A) FusedTopN two-stage (sort on k, mode pruned) + single-stage (sort on mode), workers=1
+        for sort_on_mode in [false, true] {
+            let sort_keys = if sort_on_mode {
+                vec![
+                    KeyDesc {
+                        column: 1,
+                        ty: SqlType::LONG.code(),
+                        flags: key_flags::DESC | key_flags::HAS_NULL_ORDER,
+                        symbol_count: 0,
+                    },
+                    KeyDesc {
+                        column: 0,
+                        ty: SqlType::INT.code(),
+                        flags: key_flags::HAS_NULL_ORDER,
+                        symbol_count: 0,
+                    },
+                ]
+            } else {
+                vec![KeyDesc {
+                    column: 0,
+                    ty: SqlType::INT.code(),
+                    flags: key_flags::HAS_NULL_ORDER,
+                    symbol_count: 0,
+                }]
+            };
+            let dicts = vec![0u64; sort_keys.len()];
+            let order_spec = order_by::Spec {
+                keys: &sort_keys,
+                dictionaries: &dicts,
+                columns: &out_cols,
+                locator: None,
+                has_ids: false,
+                tie_mask: 0,
+                is_reversed: false,
+                limit: Limit { rows: 2, is_first: true, is_presorted: false },
+                skip_first: 0,
+                skip_last: 0,
+                drivers: 1,
+                expected_rows: 0,
+            };
+            for abort_after in [None, Some(3)] {
+                // `drivers = 1` forces every partition task onto slot 0; `partitioning.bits = 2`
+                // creates 4 partitions (~6 groups each > limit=2) so colliding tasks interleave
+                // across `NotDone` yields on slot 0 in both two-stage and single-stage modes.
+                let mut grouping = unsafe {
+                    Grouping::new_topn(
+                        Arc::clone(&inner_spec),
+                        &order_spec,
+                        &[0, 0, 0],
+                        1,
+                        0,
+                        0,
+                        &alloc,
+                    )
+                }
+                .unwrap();
+                grouping.partitioning.bits = 2;
+                let (yields, concurrent) = run_interleaved(&grouping, abort_after);
+                assert!(
+                    yields > 0,
+                    "expected NotDone yields (sort_on_mode={sort_on_mode})"
+                );
+                if abort_after.is_none() {
+                    assert!(
+                        concurrent >= 2,
+                        "expected >= 2 colliding tasks concurrently yielded on slot 0, got {concurrent}"
+                    );
+                    assert_eq!(grouping.topn_rows().unwrap(), 2);
+                    let mut out = RowBatch::new(&alloc);
+                    grouping.topn_read(0, 2, &mut out).unwrap();
+                    let decoded = fixtures::read(out.columns(), out.rows());
+                    for (idx, row) in decoded.iter().enumerate() {
+                        let k = if sort_on_mode {
+                            (n_groups - 1 - idx) as i32
+                        } else {
+                            idx as i32
+                        };
+                        assert_eq!(row[0], int_cell(k));
+                        assert_eq!(row[1], fixtures::long(((k as i64) + 1) * 10));
+                        assert_eq!(row[2], fixtures::long(per_group as i64));
+                    }
+                }
+            }
+        }
+
+        // B) FusedOuterAgg with workers = 1 (colliding tasks interleaved on slot 0 + mid-yield abort)
+        for abort_after in [None, Some(3)] {
+            let mut grouping = unsafe {
+                Grouping::new_outer_agg(
+                    Arc::clone(&inner_spec),
+                    Arc::clone(&outer_spec),
+                    &[],
+                    &[0, 0, 0],
+                    1,
+                    0,
+                    0,
+                    &alloc,
+                )
+            }
+            .unwrap();
+            grouping.partitioning.bits = 2;
+            let (yields, concurrent) = run_interleaved(&grouping, abort_after);
+            assert!(yields > 0, "expected NotDone yields for FusedOuterAgg");
+            if abort_after.is_none() {
+                assert!(
+                    concurrent >= 2,
+                    "expected >= 2 colliding FusedOuterAgg tasks yielded on slot 0, got {concurrent}"
+                );
+                let mut out = RowBatch::new(&alloc);
+                grouping.outer_read(&mut out).unwrap();
+                assert_eq!(out.rows(), 1);
+                let c0 = unsafe { *(out.columns()[0].data as *const i64) };
+                let c1 = unsafe { *(out.columns()[1].data as *const i64) };
+                let c2 = unsafe { *(out.columns()[2].data as *const i64) };
+                assert_eq!(c0, n_groups as i64);
+                assert_eq!(c1, expected_mode_sum);
+                assert_eq!(c2, total_rows as i64);
+            }
+        }
+
+        drop((outer_spec, inner_spec));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

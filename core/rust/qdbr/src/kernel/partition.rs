@@ -588,7 +588,7 @@ unsafe fn move_rows(
             let to = unsafe {
                 let next = next.get_unchecked_mut(part as usize);
                 let to = *next;
-                *(to as *mut [u8; SIZE]) = *(from as *const [u8; SIZE]);
+                copy_row(from, to, SIZE);
                 *next = to + SIZE as u64;
                 to
             };
@@ -607,12 +607,22 @@ unsafe fn move_rows(
             32 => each::<32>(from, parts, next, moved),
             40 => each::<40>(from, parts, next, moved),
             48 => each::<48>(from, parts, next, moved),
+            56 => each::<56>(from, parts, next, moved),
+            64 => each::<64>(from, parts, next, moved),
+            72 => each::<72>(from, parts, next, moved),
+            80 => each::<80>(from, parts, next, moved),
+            88 => each::<88>(from, parts, next, moved),
+            96 => each::<96>(from, parts, next, moved),
+            104 => each::<104>(from, parts, next, moved),
+            112 => each::<112>(from, parts, next, moved),
+            120 => each::<120>(from, parts, next, moved),
+            128 => each::<128>(from, parts, next, moved),
             _ => {
                 for (at, &part) in parts.iter().enumerate() {
                     let from = from + (at * stride) as u64;
                     let next = next.get_unchecked_mut(part as usize);
                     let to = std::mem::replace(next, *next + stride as u64);
-                    std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, stride);
+                    copy_row(from, to, stride);
                     moved(from, to)?;
                 }
                 Ok(())
@@ -1206,5 +1216,89 @@ mod tests {
         }
         drop(spread);
         assert_eq!(state.rss_mem_used(), 0);
+    }
+
+    /// Exercises `move_rows` across every wide const-specialized stride (`56..=128`), inline
+    /// `copy_row` strides (`136..=256`), non-multiple-of-8 strides, and `> 256` fallback across
+    /// all available SIMD tiers.
+    #[test]
+    fn move_rows_wide_strides_exact_across_tiers() {
+        use crate::kernel::simd::Isa;
+        const PARTS: u64 = 16;
+        let rows = 317usize;
+        let strides = [
+            56usize, 57, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 192, 248, 256, 300, 304, 60,
+            100,
+        ];
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let byte_val = |row: usize, off: usize| -> u8 {
+            ((row.wrapping_mul(131) ^ off.wrapping_mul(37) ^ 0x5A) & 0xFF) as u8
+        };
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else {
+                continue;
+            };
+            for &stride in &strides {
+                let mut spread = Spread::new(&allocator);
+                let mut addresses = vec![0u64; rows];
+                spread
+                    .place(
+                        Partitioning { prior_bits: 0, bits: 0 },
+                        &[],
+                        stride,
+                        &mut addresses,
+                    )
+                    .unwrap();
+                for (row, &addr) in addresses.iter().enumerate() {
+                    // SAFETY: `addr` holds `stride` writable bytes owned by `spread`.
+                    unsafe {
+                        let dst = std::slice::from_raw_parts_mut(addr as *mut u8, stride);
+                        for (off, slot) in dst.iter_mut().enumerate() {
+                            *slot = byte_val(row, off);
+                        }
+                    }
+                }
+                let part_of = |start: u64, count: usize, parts: &mut [u64; CHUNK]| {
+                    for (at, part) in parts.iter_mut().take(count).enumerate() {
+                        let addr = start + (at * stride) as u64;
+                        let row = addresses.iter().position(|&a| a == addr).unwrap();
+                        *part = (row as u64) % PARTS;
+                    }
+                };
+                let mut targets = HashMap::new();
+                spread
+                    .split_by(PARTS as usize, stride, tier, part_of, |from, to| {
+                        assert!(targets.insert(from, to).is_none());
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(targets.len(), rows);
+                for part in 0..PARTS as usize {
+                    let mut runs = AcVec::new_in(allocator.clone());
+                    spread.parts[part].runs(stride, &mut runs).unwrap();
+                    let starts = runs.iter().flat_map(|run| {
+                        let start = run.start as u64;
+                        (0..run.rows).map(move |at| start + (at * stride) as u64)
+                    });
+                    let mut expected = (part..rows).step_by(PARTS as usize);
+                    for to in starts {
+                        let row = expected.next().unwrap();
+                        assert_eq!(targets[&addresses[row]], to);
+                        // SAFETY: `to` holds `stride` readable bytes owned by `spread`.
+                        let bytes = unsafe { std::slice::from_raw_parts(to as *const u8, stride) };
+                        for (off, &b) in bytes.iter().enumerate() {
+                            assert_eq!(
+                                b,
+                                byte_val(row, off),
+                                "tier={tier:?} stride={stride} row={row} off={off}"
+                            );
+                        }
+                    }
+                    assert_eq!(expected.next(), None);
+                }
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

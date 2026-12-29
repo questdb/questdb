@@ -963,7 +963,8 @@ fn a_driver_leaves_its_table_early_for_runs_of_new_keys() {
 }
 
 /// A driver that took keys for new ones, as each comes again only after all the others, goes back
-/// to its table once it sees them again, unless the table would not hold them.
+/// to its table once it sees them again, up to `cap` when rows are unknown and up to
+/// `min(mem_max_groups, driver_rows / min_ratio)` when `expected_rows` is supplied (S1).
 #[test]
 fn a_driver_goes_back_to_its_table_for_keys_that_come_again() {
     let mut rng = StdRng::seed_from_u64(test_seed());
@@ -978,7 +979,15 @@ fn a_driver_goes_back_to_its_table_for_keys_that_come_again() {
         compacted_rows: 1 << 20,
     };
     let rows = 60_000;
-    for (count, is_back) in [(5_000, true), (20_000, false)] {
+    // (distinct_keys, expected_rows_hint, should_recapture)
+    for (count, expected_rows, is_back) in [
+        (5_000, 0u64, true),
+        (20_000, 0u64, false),
+        // With expected_rows giving driver_rows / min_ratio >= 20_000, Sample recaptures above cap!
+        (20_000, 240_000u64, true),
+        // With expected_rows giving driver_rows / min_ratio = 10_000 < 20_000, it stays skipping.
+        (20_000, 100_000u64, false),
+    ] {
         let keys = (0..rows).map(|row| vec![long(row % count * 1_000)]);
         let calls = [(Aggregated::Rows, false)];
         let case = Case::new(&[SqlType::LONG], keys.collect(), &calls, &mut rng);
@@ -987,6 +996,9 @@ fn a_driver_goes_back_to_its_table_for_keys_that_come_again() {
         let spec = shared(spec.unwrap(), allocator).unwrap();
         let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, allocator).unwrap();
         grouping.limits = limits;
+        if expected_rows > 0 {
+            grouping.set_expected_rows(expected_rows);
+        }
         let mut driver = GroupDriver::new(spec, allocator).unwrap();
         let mut has_skipped = false;
         for rows in case.relation.rows.chunks(500) {
@@ -1002,8 +1014,12 @@ fn a_driver_goes_back_to_its_table_for_keys_that_come_again() {
             has_skipped |= driver.is_skipping();
             batch.end();
         }
-        assert!(has_skipped, "{count}");
-        assert_eq!(driver.is_skipping(), !is_back, "{count}");
+        assert!(has_skipped, "{count} expected={expected_rows}");
+        assert_eq!(
+            driver.is_skipping(),
+            !is_back,
+            "{count} expected={expected_rows}"
+        );
         let groups = grouping.finish(&mut driver).unwrap();
         if is_back {
             // each key in the first table or on its own, on its own again until the driver sees
@@ -7260,6 +7276,1113 @@ fn bounded_push_step_next_round_step_and_reader_step_yield_resume_and_drop_clean
         d0.renew(&mut grouping, &mut excess);
         d1.renew(&mut grouping, &mut excess);
         reader.renew(&mut excess);
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// P1-6 (S1): cyclic >65,536 keys (LONG, INT, lone driver, and static SYMBOL dictionary bound)
+/// stay in direct tables when `N / G >= min_ratio` and fall back cleanly under tight memory limits.
+#[test]
+fn p1_6_cyclic_100k_keys_and_symbol_bound_stay_in_direct_table() {
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+
+    // 1) 100,000 LONG keys in turn across 4 drivers: Sample recaptures above the old 65,536 cap.
+    {
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = Grouping::new(Arc::clone(&spec), 4, 0, 0, allocator).unwrap();
+        grouping.set_expected_rows(4_000_000);
+        let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let n_keys = 100_000i64;
+        let total_rows = 400_000usize;
+        let mut has_skipped = false;
+        let mut buf = vec![0i64; BATCH_ROWS];
+        for start in (0..total_rows).step_by(BATCH_ROWS) {
+            let len = BATCH_ROWS.min(total_rows - start);
+            for (i, slot) in buf[..len].iter_mut().enumerate() {
+                *slot = ((start + i) as i64 % n_keys) * 1_000_003;
+            }
+            let cols = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: buf.as_ptr() as u64,
+                data_size: (len * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            let input = GroupInput {
+                columns: &cols,
+                rows: len,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            // SAFETY: `buf` stays live for the call.
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+            has_skipped |= driver.is_skipping();
+        }
+        assert!(has_skipped, "expected initial spill before cycle repeats");
+        assert!(
+            !driver.is_skipping(),
+            "expected Sample to recapture 100K cyclic keys above 65K cap"
+        );
+        let reported = grouping.finish(&mut driver).unwrap();
+        assert!(reported < total_rows, "expected table collapse: {reported}");
+    }
+
+    // 2) Static SYMBOL key with dictionary bound 100,001: never skips or spills when it fits budget.
+    {
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::SYMBOL)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = Grouping::new(Arc::clone(&spec), 4, 0, 0, allocator).unwrap();
+        grouping.set_expected_rows(2_000_000);
+        grouping.set_key_cardinality_bound(100_001);
+        let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut has_skipped = false;
+        let mut buf = vec![0i32; BATCH_ROWS];
+        for start in (0..220_000usize).step_by(BATCH_ROWS) {
+            let len = BATCH_ROWS.min(220_000 - start);
+            for (i, slot) in buf[..len].iter_mut().enumerate() {
+                *slot = ((start + i) % 100_000) as i32;
+            }
+            let cols = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::SYMBOL.code(),
+                data: buf.as_ptr() as u64,
+                data_size: (len * 4) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            let input = GroupInput {
+                columns: &cols,
+                rows: len,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            // SAFETY: `buf` stays live for the call.
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+            has_skipped |= driver.is_skipping();
+        }
+        assert!(
+            !has_skipped,
+            "SYMBOL key within dictionary bound must never spill to Pass::Skip"
+        );
+        assert_eq!(grouping.finish(&mut driver).unwrap(), 100_000);
+    }
+
+    // 3) Lone driver with `expected_rows > 0` starts Sample and recaptures cyclic keys above watched_groups.
+    {
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 1, 0, 0, allocator).unwrap();
+        grouping.limits = Limits {
+            run_groups: 500,
+            watched_groups: 2_000,
+            max_groups: usize::MAX,
+            watched_rows: 1_000,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1 << 20,
+        };
+        grouping.set_expected_rows(200_000);
+        let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut has_skipped = false;
+        let mut buf = vec![0i64; 500];
+        for start in (0..40_000usize).step_by(500) {
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = ((start + i) % 10_000) as i64 * 1_000;
+            }
+            let cols = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: buf.as_ptr() as u64,
+                data_size: (buf.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            let input = GroupInput {
+                columns: &cols,
+                rows: buf.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            // SAFETY: `buf` stays live for the call.
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+            has_skipped |= driver.is_skipping();
+        }
+        assert!(has_skipped);
+        assert!(
+            !driver.is_skipping(),
+            "lone driver with expected_rows > 0 must recapture cyclic keys"
+        );
+    }
+
+    // 4) Static SYMBOL key bound when `driver_rows < known_bound * min_ratio` MUST still spill.
+    {
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::SYMBOL)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = Grouping::new(Arc::clone(&spec), 4, 0, 0, allocator).unwrap();
+        // 4 drivers, 300K total -> 75K/driver < 100_001 * 2 (array min_ratio = 2) -> must spill!
+        grouping.set_expected_rows(300_000);
+        grouping.set_key_cardinality_bound(100_001);
+        let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut has_skipped = false;
+        let mut buf = vec![0i32; BATCH_ROWS];
+        for start in (0..90_000usize).step_by(BATCH_ROWS) {
+            let len = BATCH_ROWS.min(90_000 - start);
+            for (i, slot) in buf[..len].iter_mut().enumerate() {
+                *slot = (start + i) as i32;
+            }
+            let cols = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::SYMBOL.code(),
+                data: buf.as_ptr() as u64,
+                data_size: (len * 4) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            let input = GroupInput {
+                columns: &cols,
+                rows: len,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            // SAFETY: `buf` stays live for the call.
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+            has_skipped |= driver.is_skipping();
+        }
+        assert!(
+            has_skipped,
+            "SYMBOL key with N/G < min_ratio must spill instead of holding huge table"
+        );
+    }
+
+    // 5) High-cardinality ClickBench Q32/Q33 shape (mostly unique keys) spills and stays in Pass::Skip.
+    {
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = Grouping::new(Arc::clone(&spec), 4, 0, 0, allocator).unwrap();
+        grouping.set_expected_rows(4_000_000);
+        let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut buf = vec![0i64; BATCH_ROWS];
+        for start in (0..260_000usize).step_by(BATCH_ROWS) {
+            let len = BATCH_ROWS.min(260_000 - start);
+            for (i, slot) in buf[..len].iter_mut().enumerate() {
+                *slot = ((start + i) as i64) * 1_000_003;
+            }
+            let cols = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: buf.as_ptr() as u64,
+                data_size: (len * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            let input = GroupInput {
+                columns: &cols,
+                rows: len,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            // SAFETY: `buf` stays live for the call.
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+        }
+        assert!(
+            driver.is_skipping(),
+            "high-cardinality unique stream must remain in Pass::Skip"
+        );
+    }
+
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// P1-14 (M1): `Limits::for_row_size_with_limit` scales `compacted_rows` / `skipped_rows` by the
+/// query memory limit (with safe floors on tiny limits), `compact_step` handles an empty partition
+/// 0 under a query memory limit without stalling (Finding #4), `Grouping::renew` refreshes limits
+/// and partitioning bits when the query limit changes with the same driver count (Finding #5), and
+/// 100K-key GROUP BY succeeds under tight limits with zero leaks.
+#[test]
+fn p1_14_memory_limit_scales_compaction_and_succeeds_tight() {
+    // 1) Exhaustive `Limits::for_row_size_with_limit` edge matrix.
+    for query_limit in [
+        None,
+        Some(0),
+        Some(1),
+        Some(1_024),
+        Some(16 << 20),
+        Some(usize::MAX),
+    ] {
+        for drivers in [0usize, 1, 2, 4] {
+            for row_size in [0usize, 8, 16, 256] {
+                let lim = Limits::for_row_size_with_limit(drivers, row_size, query_limit);
+                assert!(
+                    (256..=(1 << 20)).contains(&lim.compacted_rows),
+                    "out of range compacted_rows for limit={query_limit:?} d={drivers} r={row_size}: {}",
+                    lim.compacted_rows
+                );
+                assert_eq!(lim.skipped_rows, 1 << 20);
+                assert!(lim.run_groups <= lim.watched_groups);
+                assert!(lim.watched_groups <= lim.max_groups);
+                if query_limit.is_none() || query_limit == Some(usize::MAX) {
+                    assert_eq!(lim.compacted_rows, 1 << 20);
+                }
+                if matches!(query_limit, Some(0) | Some(1)) {
+                    assert_eq!(lim.compacted_rows, 256);
+                }
+            }
+        }
+    }
+    let lim16 = Limits::for_row_size_with_limit(3, 16, Some(16 << 20));
+    assert!(
+        lim16.compacted_rows < 100_000 && lim16.compacted_rows >= 32_000,
+        "unexpected compacted_rows: {}",
+        lim16.compacted_rows
+    );
+
+    // 2) Finding #4: `compact_step` under a query memory limit with EMPTY partition 0 must NOT
+    //    abort compaction on `0 >= 0`; it must compact partitions 1..P-1.
+    {
+        use crate::kernel::key_columns::hash_rows;
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        tas.set_tracker_limit(16 << 20);
+        let allocator = &tas.allocator();
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, allocator).unwrap();
+        let partitioning = grouping.partitioning;
+        assert!(partitioning.bits >= 4, "expected partitioned grouping");
+        // Small limits so spill and compaction trigger quickly.
+        grouping.limits = Limits {
+            run_groups: 64,
+            watched_groups: 128,
+            max_groups: 128,
+            watched_rows: 256,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1_024,
+        };
+        // Collect 600 keys whose hash strictly avoids partition 0!
+        let mut non_p0_keys: Vec<i64> = Vec::with_capacity(600);
+        let mut cand = 1i64;
+        while non_p0_keys.len() < 600 {
+            let mut h = [0u64; crate::kernel::simd::CHUNK];
+            // SAFETY: `cand` is a single 8-byte key word matching `spec.form()`.
+            unsafe {
+                hash_rows(
+                    spec.form(),
+                    Tier::detect(),
+                    (&cand as *const i64) as u64,
+                    8,
+                    1,
+                    &mut h,
+                );
+            }
+            if partitioning.of(h[0]) != 0 {
+                non_p0_keys.push(cand);
+            }
+            cand += 1;
+        }
+        let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        // Phase 1: push 400 unique non-p0 keys in 100-row batches so `adapt()` transitions
+        // Group -> Watch -> Skip (spilling to partitions).
+        for chunk in non_p0_keys[..400].chunks(100) {
+            let cols = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: chunk.as_ptr() as u64,
+                data_size: (chunk.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            let input = GroupInput {
+                columns: &cols,
+                rows: chunk.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+        }
+        assert!(
+            driver.is_skipping(),
+            "driver should be spilling to partitions"
+        );
+        // Phase 2: repeat 100 non-p0 keys 30 times (3,000 rows >> compacted_rows=1,024), all with
+        // partition 0 completely empty! Compaction must actually run on partitions 1..P-1.
+        let repeated: Vec<i64> = (0..3_000).map(|i| non_p0_keys[400 + (i % 100)]).collect();
+        {
+            let cols = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: repeated.as_ptr() as u64,
+                data_size: (repeated.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            let input = GroupInput {
+                columns: &cols,
+                rows: repeated.len(),
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+        }
+        assert!(
+            driver.merged_rows() >= 1_024,
+            "compact_step must compact partitions 1..P-1 even when partition 0 is empty, merged_rows={}",
+            driver.merged_rows()
+        );
+        grouping.finish(&mut driver).unwrap();
+        loop {
+            let tasks = grouping.next_round().unwrap();
+            if tasks == 0 {
+                break;
+            }
+            for task in 0..tasks {
+                grouping.merge(&mut driver, task).unwrap();
+            }
+        }
+        assert_eq!(grouping.count().unwrap(), 500);
+        drop((driver, grouping, spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    // 3) Finding #5: `Grouping::renew` with the SAME driver count refreshes `limits` and
+    //    `partitioning.bits` when the tracker's query memory limit changes.
+    {
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let allocator = &tas.allocator();
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 4, 0, 0, allocator).unwrap();
+        let unlimited_bits = grouping.partitioning.bits;
+        assert!(unlimited_bits > 6);
+        assert_eq!(grouping.limits.compacted_rows, 1 << 20);
+
+        let mut excess = Excess::new(0);
+        tas.set_tracker_limit(16 << 20);
+        grouping.renew(4, &mut excess);
+        assert_eq!(grouping.partitioning.bits, unlimited_bits.min(5));
+        assert!(grouping.limits.compacted_rows < 1 << 20);
+
+        tas.set_tracker_limit(48 << 20);
+        grouping.renew(4, &mut excess);
+        assert_eq!(grouping.partitioning.bits, unlimited_bits.min(6));
+        assert!(grouping.limits.compacted_rows < 1 << 20);
+
+        tas.set_tracker_limit(0);
+        grouping.renew(4, &mut excess);
+        assert_eq!(grouping.partitioning.bits, unlimited_bits);
+        assert_eq!(grouping.limits.compacted_rows, 1 << 20);
+        drop((grouping, spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    // 4) 3 drivers, 100K cyclic keys, 450K rows under a tight 16 MiB query memory limit.
+    let tas = TestAllocatorState::new().with_memory_tracker();
+    tas.set_tracker_limit(16 << 20);
+    let allocator = &tas.allocator();
+    {
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::INT)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = Grouping::new(Arc::clone(&spec), 3, 0, 0, allocator).unwrap();
+        grouping.set_expected_rows(450_000);
+        let mut drivers: Vec<_> = (0..3)
+            .map(|_| GroupDriver::new(Arc::clone(&spec), allocator).unwrap())
+            .collect();
+        let mut buf = vec![0i32; BATCH_ROWS];
+        for (d, driver) in drivers.iter_mut().enumerate() {
+            for start in (0..150_000usize).step_by(BATCH_ROWS) {
+                let len = BATCH_ROWS.min(150_000 - start);
+                for (i, slot) in buf[..len].iter_mut().enumerate() {
+                    *slot = ((d * 150_000 + start + i) % 100_000) as i32;
+                }
+                let cols = [ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::INT.code(),
+                    data: buf.as_ptr() as u64,
+                    data_size: (len * 4) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                }];
+                let input = GroupInput {
+                    columns: &cols,
+                    rows: len,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                // SAFETY: `buf` stays live for the call.
+                unsafe { driver.push(&grouping, &input) }.unwrap();
+            }
+            grouping.finish(driver).unwrap();
+        }
+        loop {
+            let tasks = grouping.next_round().unwrap();
+            if tasks == 0 {
+                break;
+            }
+            for task in 0..tasks {
+                grouping.merge(&mut drivers[0], task).unwrap();
+            }
+        }
+        assert_eq!(grouping.count().unwrap(), 100_000);
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// S2: `monotonic_index_span` and `GroupDriver` filter-span observation scale `expected_rows` by
+/// observed filter selectivity while ignoring scattered non-monotonic join build indices.
+#[test]
+fn s2_filtered_expected_rows_scales_by_monotonic_index_span() {
+    use crate::kernel::group::hash::monotonic_index_span;
+
+    assert_eq!(monotonic_index_span(&[]), None);
+    assert_eq!(monotonic_index_span(&[5]), None);
+    assert_eq!(monotonic_index_span(&[5, 5, 5]), None);
+    // Ascending 1-in-8 filter selection
+    let asc8: Vec<u32> = (0..1_024u32).map(|i| i * 8 + 3).collect();
+    assert_eq!(monotonic_index_span(&asc8), Some(8_192));
+    // Descending 1-in-16 filter selection (backward scan)
+    let desc16: Vec<u32> = (0..512u32).rev().map(|i| i * 16 + 1).collect();
+    assert_eq!(monotonic_index_span(&desc16), Some(8_192));
+    // Scattered join build indices (non-monotonic)
+    let scattered: Vec<u32> = (0..128u32).map(|i| (i * 37) % 100).collect();
+    assert_eq!(monotonic_index_span(&scattered), None);
+
+    // End-to-end GroupDriver: 1-in-16 filtered hint scales driver_rows down so a 20K-key cyclic
+    // stream does NOT falsely grow past cap when filtered rows only have 1x per key.
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    {
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, allocator).unwrap();
+        grouping.limits = Limits {
+            run_groups: 500,
+            watched_groups: 4_000,
+            max_groups: 4_000,
+            watched_rows: 1_000,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1 << 20,
+        };
+        // Pre-filter scan had 1,600,000 rows, but filter keeps 1 in 16 -> ~100,000 post-filter rows
+        // (50,000/driver -> driver_rows / 5 = 10,000 < 20,000 keys -> stays skipping!).
+        grouping.set_expected_rows_filtered(1_600_000, true);
+        let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut backing = vec![0i64; 500 * 16];
+        let indices: Vec<u32> = (0..500u32).map(|i| i * 16).collect();
+        for chunk in 0..100usize {
+            for (i, &idx) in indices.iter().enumerate() {
+                backing[idx as usize] = ((chunk * 500 + i) % 20_000) as i64 * 1_000;
+            }
+            let cols = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: backing.as_ptr() as u64,
+                data_size: (backing.len() * 8) as u64,
+                index: indices.as_ptr() as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            let input = GroupInput {
+                columns: &cols,
+                rows: 500,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            // SAFETY: `backing` and `indices` stay live for the call.
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+        }
+        assert!(
+            driver.scanned_rows() >= 750_000 && driver.scanned_rows() <= 850_000,
+            "expected ~800K scanned rows, got {}",
+            driver.scanned_rows()
+        );
+        assert!(
+            driver.is_skipping(),
+            "filtered 1/16 hint must not falsely recapture 20K keys"
+        );
+    }
+
+    // Finding #2: `observe_filter_span` must ignore `layout::ABSENT` key columns and skipped
+    // filtered `spec.inputs` (even when their `index` carries a non-null dangling address), while
+    // reading the monotonic span from a valid non-ABSENT key column at 1/8 selectivity.
+    {
+        let calls = [AggregateCall {
+            function: Function::Sum,
+            args: &[(2, SqlType::LONG)],
+            result: SqlType::LONG,
+            params: &[],
+            condition: Some(3),
+            position: 0,
+        }];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::INT), (1, SqlType::LONG)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, allocator).unwrap();
+        grouping.limits = Limits {
+            run_groups: 500,
+            watched_groups: 4_000,
+            max_groups: 4_000,
+            watched_rows: 1_000,
+            skipped_rows: 1 << 20,
+            compacted_rows: 1 << 20,
+        };
+        // Pre-filter scan had 800,000 rows; 1/8 selectivity -> ~100,000 rows (50,000/driver ->
+        // driver_rows / 5 = 10,000 < 20,000 keys -> stays skipping).
+        grouping.set_expected_rows_filtered(800_000, true);
+        let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut key_backing = vec![0i64; 500 * 8];
+        let key_indices: Vec<u32> = (0..500u32).map(|i| i * 8).collect();
+        let false_cond = vec![0u8; 500];
+        let agg_backing = [1i64; 1];
+        for chunk in 0..80usize {
+            for (i, &idx) in key_indices.iter().enumerate() {
+                key_backing[idx as usize] = ((chunk * 500 + i) % 20_000) as i64 * 1_000;
+            }
+            let cols = [
+                // Key col 0: `layout::ABSENT` with a bogus non-null 4-byte-aligned index address!
+                ColumnDesc {
+                    layout: layout::ABSENT,
+                    ty: SqlType::INT.code(),
+                    index: 0xDEAD_BEE0,
+                    ..ColumnDesc::default()
+                },
+                // Key col 1: valid 1-in-8 monotonic selection index.
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::LONG.code(),
+                    data: key_backing.as_ptr() as u64,
+                    data_size: (key_backing.len() * 8) as u64,
+                    index: key_indices.as_ptr() as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+                // Filtered aggregate input col 2: skipped because condition col 3 is all-false,
+                // carrying a bogus non-null index address that must NOT be dereferenced!
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::LONG.code(),
+                    data: agg_backing.as_ptr() as u64,
+                    data_size: 8,
+                    index: 0xBAD0_0000,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+                // Condition col 3: all-false boolean mask.
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::BOOLEAN.code(),
+                    data: false_cond.as_ptr() as u64,
+                    data_size: false_cond.len() as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: 500,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            // SAFETY: valid columns stay live; ABSENT key col 0 and skipped filtered col 2 are
+            // never dereferenced.
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+        }
+        assert!(
+            driver.scanned_rows() >= 300_000 && driver.scanned_rows() <= 340_000,
+            "expected ~320K scanned rows at 1/8 selectivity, got {}",
+            driver.scanned_rows()
+        );
+        assert!(
+            driver.is_skipping(),
+            "1/8 filtered hint must scale driver_rows down and avoid false recapture"
+        );
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// F5: heavy `mode()` merge in non-streaming parallel `Grouping::merge_worker_step` yields
+/// `MergeTaskStep::NotDone` cooperatively, completes with exact parity, and leaks 0 bytes on abort.
+#[test]
+fn f5_heavy_mode_non_streaming_merge_worker_step_yields_and_aborts_cleanly() {
+    use crate::kernel::group::hash::MergeTaskStep;
+
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let calls = [
+        AggregateCall {
+            function: Function::Mode,
+            args: &[(1, SqlType::LONG)],
+            result: SqlType::LONG,
+            params: &[0.5f64.to_bits() as i64, 0],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+    ];
+    let spec = shared(
+        GroupSpec::new(&[(0, SqlType::INT)], &calls, allocator).unwrap(),
+        allocator,
+    )
+    .unwrap();
+    let per_group = 25_000usize;
+    let total_rows = per_group * 3;
+    let mut ks = Vec::with_capacity(total_rows);
+    let mut vs = Vec::with_capacity(total_rows);
+    for i in 0..total_rows {
+        ks.push((i % 3) as i32);
+        vs.push(if i < 15 { 77i64 } else { 10_000 + i as i64 });
+    }
+
+    for abort_early in [false, true] {
+        let grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, allocator).unwrap();
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+        let half = total_rows / 2;
+        for (driver, range) in [(&mut d0, 0..half), (&mut d1, half..total_rows)] {
+            let len = range.len();
+            let cols = [
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::INT.code(),
+                    data: ks[range.start..].as_ptr() as u64,
+                    data_size: (len * 4) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::LONG.code(),
+                    data: vs[range.start..].as_ptr() as u64,
+                    data_size: (len * 8) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: len,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            // SAFETY: slices live for push.
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+            grouping.finish(driver).unwrap();
+        }
+        let mut not_done_count = 0usize;
+        let mut aborted = false;
+        loop {
+            match grouping.next_round_step().unwrap() {
+                crate::kernel::group::RoundStep::NotDone => {
+                    not_done_count += 1;
+                    if abort_early {
+                        break;
+                    }
+                }
+                crate::kernel::group::RoundStep::Tasks(0) => break,
+                crate::kernel::group::RoundStep::Tasks(tasks) => {
+                    for task in 0..tasks {
+                        loop {
+                            match grouping.merge_worker_step(&mut d0, task, 0).unwrap() {
+                                MergeTaskStep::NotDone => {
+                                    not_done_count += 1;
+                                    if abort_early {
+                                        aborted = true;
+                                        break;
+                                    }
+                                }
+                                MergeTaskStep::Done => break,
+                                MergeTaskStep::CellFailed => panic!("unexpected cell error"),
+                            }
+                        }
+                        if aborted {
+                            break;
+                        }
+                    }
+                    if aborted {
+                        break;
+                    }
+                }
+                crate::kernel::group::RoundStep::CellFailed => panic!("unexpected cell error"),
+            }
+        }
+        assert!(not_done_count > 0, "expected bounded NotDone steps");
+        if !abort_early {
+            assert_eq!(grouping.count().unwrap(), 3);
+        }
+    }
+    drop(spec);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// F5 & Finding #7: `Grouped::merge_tables_step` (`bits == 0`) with multiple drivers and heavy
+/// `mode()` states yields multiple `RoundStep::NotDone` quanta across `groups.merge_step`, preserves
+/// `first_known` accurately across resumes, produces exact mode/count results, and leaks 0 bytes on
+/// mid-yield abort.
+#[test]
+fn f5_merge_tables_step_yields_multiple_not_done_and_preserves_first_known() {
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let calls = [
+        AggregateCall {
+            function: Function::Mode,
+            args: &[(1, SqlType::LONG)],
+            result: SqlType::LONG,
+            params: &[0.5f64.to_bits() as i64, 0],
+            condition: None,
+            position: 0,
+        },
+        AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        },
+    ];
+    let spec = shared(
+        GroupSpec::new(&[(0, SqlType::INT)], &calls, allocator).unwrap(),
+        allocator,
+    )
+    .unwrap();
+    // 3 drivers, 4 groups total (2 overlapping across all 3 drivers, 2 disjoint so `groups.len()`
+    // grows during the first `other` merge!), each driver adding 10,000 values per group so
+    // `groups.merge_step` yields multiple `RoundStep::NotDone` steps on `bits == 0`.
+    let per_driver_per_group = 10_000usize;
+    for abort_after in [None, Some(2usize)] {
+        let grouping = Grouping::new(Arc::clone(&spec), 3, 0, 0, allocator).unwrap();
+        let mut drivers: Vec<_> = (0..3)
+            .map(|_| GroupDriver::new(Arc::clone(&spec), allocator).unwrap())
+            .collect();
+        for (d, driver) in drivers.iter_mut().enumerate() {
+            let group_ids: &[i32] = match d {
+                0 => &[0, 1],
+                1 => &[0, 1, 2],
+                _ => &[0, 1, 3],
+            };
+            let total = group_ids.len() * per_driver_per_group;
+            let mut ks = Vec::with_capacity(total);
+            let mut vs = Vec::with_capacity(total);
+            for &g in group_ids {
+                let winner = (g as i64 + 1) * 100;
+                for r in 0..per_driver_per_group {
+                    ks.push(g);
+                    vs.push(if r < 5 {
+                        winner
+                    } else {
+                        1_000_000 + (d as i64) * 100_000 + (g as i64) * 20_000 + r as i64
+                    });
+                }
+            }
+            let cols = [
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::INT.code(),
+                    data: ks.as_ptr() as u64,
+                    data_size: (total * 4) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::LONG.code(),
+                    data: vs.as_ptr() as u64,
+                    data_size: (total * 8) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+            ];
+            let input = GroupInput {
+                columns: &cols,
+                rows: total,
+                tokens: Tokens::From(0),
+                lasting: &[],
+            };
+            // SAFETY: `ks` and `vs` stay live for the push.
+            unsafe { driver.push(&grouping, &input) }.unwrap();
+            grouping.finish(driver).unwrap();
+        }
+        let mut not_done = 0usize;
+        let mut aborted = false;
+        loop {
+            match grouping.next_round_step().unwrap() {
+                crate::kernel::group::RoundStep::NotDone => {
+                    not_done += 1;
+                    if abort_after.is_some_and(|lim| not_done >= lim) {
+                        aborted = true;
+                        break;
+                    }
+                }
+                crate::kernel::group::RoundStep::Tasks(0) => break,
+                crate::kernel::group::RoundStep::Tasks(tasks) => {
+                    for task in 0..tasks {
+                        grouping.merge(&mut drivers[0], task).unwrap();
+                    }
+                }
+                crate::kernel::group::RoundStep::CellFailed => panic!("unexpected cell error"),
+            }
+        }
+        assert!(
+            not_done >= 2,
+            "expected multiple NotDone yields in merge_tables_step, got {not_done}"
+        );
+        if !aborted {
+            assert_eq!(grouping.count().unwrap(), 4);
+            let mut reader = GroupReader::new(Arc::clone(&spec), None, allocator).unwrap();
+            let mut out = RowBatch::new(allocator);
+            let mut by_key = HashMap::new();
+            for p in 0..grouping.parts().unwrap() {
+                reader.begin(p);
+                loop {
+                    let prog = unsafe { reader.next(&grouping, &mut out) }.unwrap();
+                    if out.rows() > 0 {
+                        for row in read(out.columns(), out.rows()) {
+                            let k = i32::from_le_bytes(
+                                row[0].as_ref().unwrap().as_slice().try_into().unwrap(),
+                            );
+                            let m = i64::from_le_bytes(
+                                row[1].as_ref().unwrap().as_slice().try_into().unwrap(),
+                            );
+                            let c = i64::from_le_bytes(
+                                row[2].as_ref().unwrap().as_slice().try_into().unwrap(),
+                            );
+                            by_key.insert(k, (m, c));
+                        }
+                    }
+                    if prog == Progress::NeedsInput {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(by_key[&0], (100, (3 * per_driver_per_group) as i64));
+            assert_eq!(by_key[&1], (200, (3 * per_driver_per_group) as i64));
+            assert_eq!(by_key[&2], (300, per_driver_per_group as i64));
+            assert_eq!(by_key[&3], (400, per_driver_per_group as i64));
+        }
+    }
+    drop(spec);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+/// Section 4: 4 drivers with 25K dense INT keys and >= 2x per-driver reduction merge directly into
+/// the largest warm `Array` table (`bits == 0`, zero `Spread` rounds) with exact sums and counts.
+#[test]
+fn section4_dense_array_high_reduction_merges_directly_without_spread() {
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    {
+        let calls = [
+            AggregateCall {
+                function: Function::CountStar,
+                args: &[],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            },
+            AggregateCall {
+                function: Function::Sum,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            },
+        ];
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::INT)], &calls, allocator).unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = Grouping::new(Arc::clone(&spec), 4, 0, 0, allocator).unwrap();
+        let n_keys = 25_000usize;
+        let rows_per_driver = 75_000usize; // 3x reduction per driver -> 12x total
+        use rand::seq::SliceRandom;
+        let mut rng = StdRng::seed_from_u64(0x54_0004);
+        let mut order: Vec<i32> = (0..rows_per_driver).map(|i| (i % n_keys) as i32).collect();
+        let mut ks = vec![0i32; BATCH_ROWS];
+        let mut vs = vec![0i64; BATCH_ROWS];
+        for d in 0..4usize {
+            order.shuffle(&mut rng);
+            let mut driver = GroupDriver::new(Arc::clone(&spec), allocator).unwrap();
+            for start in (0..rows_per_driver).step_by(BATCH_ROWS) {
+                let len = BATCH_ROWS.min(rows_per_driver - start);
+                for i in 0..len {
+                    let k = order[start + i];
+                    ks[i] = k;
+                    vs[i] = (d as i64 + 1) * (k as i64 + 1);
+                }
+                let cols = [
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::INT.code(),
+                        data: ks.as_ptr() as u64,
+                        data_size: (len * 4) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: vs.as_ptr() as u64,
+                        data_size: (len * 8) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                ];
+                let input = GroupInput {
+                    columns: &cols,
+                    rows: len,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                };
+                // SAFETY: `ks` and `vs` stay live for the call.
+                unsafe { driver.push(&grouping, &input) }.unwrap();
+            }
+            grouping.finish(&mut driver).unwrap();
+        }
+        // Direct Array MergeTables needs 0 parallel Spread/Merge rounds!
+        assert_eq!(grouping.next_round().unwrap(), 0);
+        assert_eq!(grouping.count().unwrap(), n_keys);
+        assert_eq!(grouping.parts().unwrap(), 1);
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, allocator).unwrap();
+        let mut out = RowBatch::new(allocator);
+        reader.begin(0);
+        let mut seen = 0usize;
+        let mut total_count = 0i64;
+        let mut total_sum = 0i64;
+        loop {
+            let prog = unsafe { reader.next(&grouping, &mut out) }.unwrap();
+            if out.rows() > 0 {
+                let decoded = read(out.columns(), out.rows());
+                seen += decoded.len();
+                for r in decoded {
+                    let c =
+                        i64::from_le_bytes(r[1].as_ref().unwrap().as_slice().try_into().unwrap());
+                    let s =
+                        i64::from_le_bytes(r[2].as_ref().unwrap().as_slice().try_into().unwrap());
+                    assert_eq!(c, 12);
+                    total_count += c;
+                    total_sum += s;
+                }
+            }
+            if prog == Progress::NeedsInput {
+                break;
+            }
+        }
+        assert_eq!(seen, n_keys);
+        assert_eq!(total_count, (4 * rows_per_driver) as i64);
+        // Each key k appears 3 times per driver with value (d+1)*(k+1):
+        // sum over d=0..4 of (d+1) = 10 -> per key sum = 30 * (k+1).
+        let expected_sum: i64 = (0..n_keys as i64).map(|k| 30 * (k + 1)).sum();
+        assert_eq!(total_sum, expected_sum);
     }
     assert_eq!(tas.rss_mem_used(), 0);
 }

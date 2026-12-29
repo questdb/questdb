@@ -52,6 +52,7 @@ use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::state::State;
 use crate::kernel::expr::types::SqlType;
+use crate::kernel::group::hash::MergeTaskStep;
 use crate::kernel::group::{
     AggregateCall, Distinct, GroupDriver, GroupInput, GroupReader, GroupSpec, Grouping, RoundStep,
     StreamDriver, StreamGrouping, StreamSpec,
@@ -445,6 +446,43 @@ pub extern "C" fn qdb_group_set_expected_rows(
     call(CONTEXT, run)
 }
 
+/// Supplies the estimated total input rows across all drivers and notes whether `expected_rows`
+/// is an unfiltered scan bound above a filter stage, see [`Grouping::set_expected_rows_filtered`].
+#[no_mangle]
+pub extern "C" fn qdb_group_set_expected_rows_filtered(
+    grouping: *const Held<Grouping>,
+    expected_rows: i64,
+    is_filtered: i32,
+) -> i64 {
+    // SAFETY: Java passes a live grouping.
+    let run = || unsafe {
+        let rows = non_negative(expected_rows, "expected rows")?;
+        live(grouping, "grouping")?
+            .value
+            .set_expected_rows_filtered(rows, is_filtered != 0);
+        Ok(())
+    };
+    call(CONTEXT, run)
+}
+
+/// Supplies a known upper bound on distinct group keys (e.g., static `SYMBOL` dictionary size
+/// plus one for `NULL`), see [`Grouping::set_key_cardinality_bound`].
+#[no_mangle]
+pub extern "C" fn qdb_group_set_key_cardinality_bound(
+    grouping: *const Held<Grouping>,
+    bound: i64,
+) -> i64 {
+    // SAFETY: Java passes a live grouping.
+    let run = || unsafe {
+        let bound = non_negative(bound, "key cardinality bound")?;
+        live(grouping, "grouping")?
+            .value
+            .set_key_cardinality_bound(bound);
+        Ok(())
+    };
+    call(CONTEXT, run)
+}
+
 /// Configures the probe-only admission cap (`0` disables, `1..=4_096` enables), see
 /// [`Grouping::set_admission_cap`].
 #[no_mangle]
@@ -618,9 +656,10 @@ pub extern "C" fn qdb_group_merge(
     call(CONTEXT, run)
 }
 
-/// Runs a task of the round to its end on worker slot `worker_id`, with the memory of a driver
-/// that no other thread uses. Returns `0` when ok or `1` when a fused consumer recorded a
-/// [`CellError`] (see [`qdb_group_fused_failure`]).
+/// Runs one cooperative step of a task of the round on worker slot `worker_id`, with the memory
+/// of a driver that no other thread uses. Returns `0` when done, `1` when a fused consumer
+/// recorded a [`CellError`] (see [`qdb_group_fused_failure`]), or `2` when a bounded merge or
+/// fused-finish quantum yielded for cancellation checks.
 #[no_mangle]
 pub extern "C" fn qdb_group_merge_worker(
     grouping: *const Held<Grouping>,
@@ -631,12 +670,16 @@ pub extern "C" fn qdb_group_merge_worker(
     // SAFETY: the thread owns the driver.
     let run = || unsafe {
         let driver = &mut live_mut(driver, "driver")?.value;
-        let is_ok = live(grouping, "grouping")?.value.merge_worker(
+        let step = live(grouping, "grouping")?.value.merge_worker_step(
             driver,
             size(task, "task")?,
             size(worker_id as i64, "worker id")?,
         )?;
-        Ok(if is_ok { 0i64 } else { 1i64 })
+        Ok(match step {
+            MergeTaskStep::Done => 0i64,
+            MergeTaskStep::CellFailed => 1i64,
+            MergeTaskStep::NotDone => 2i64,
+        })
     };
     call(CONTEXT, run)
 }

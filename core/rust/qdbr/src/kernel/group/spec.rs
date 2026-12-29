@@ -76,6 +76,8 @@ pub(super) struct Aggregation {
     pub has_variable_value: bool,
     /// Whether this aggregation is an exact `COUNT(DISTINCT)` (`Function::CountDistinct`).
     pub is_count_distinct: bool,
+    /// Whether this aggregation supports cooperative bounded `merge_step` (e.g., `mode()`).
+    pub is_stepped_merge: bool,
     /// The condition, by its place in [`GroupSpec::conditions`].
     pub condition: Option<u32>,
     pub offset: u64,
@@ -299,6 +301,8 @@ pub struct GroupSpec {
     pub(super) arg_row: Option<ArgRowSpec>,
     /// Whether any aggregate enforces a text-size limit (`string_agg` / `string_distinct_agg`).
     pub(super) has_text_limits: bool,
+    /// Whether any aggregate allocates per-group heap state (`aggregate.grows()`).
+    pub(super) has_growing_aggs: bool,
 }
 
 impl GroupSpec {
@@ -342,9 +346,11 @@ impl GroupSpec {
             can_fail_update: false,
             arg_row: None,
             has_text_limits: false,
+            has_growing_aggs: false,
         };
         if let Some(aggregate) = own {
             spec.state_size = aggregate.state_size();
+            spec.has_growing_aggs |= aggregate.grows();
             spec.aggregations.push(Aggregation {
                 aggregate,
                 args: AcVec::new_in(allocator.clone()),
@@ -353,6 +359,7 @@ impl GroupSpec {
                 end: None,
                 has_variable_value: false,
                 is_count_distinct: false,
+                is_stepped_merge: false,
                 condition: None,
                 offset: 0,
                 position: 0,
@@ -470,6 +477,8 @@ impl GroupSpec {
         self.state_size = offset + size;
         self.merges_in_order |= kernel.merges_in_order();
         self.can_fail_update |= aggregate.can_fail_update();
+        let grows = aggregate.grows();
+        self.has_growing_aggs |= grows;
         self.has_text_limits |= matches!(
             call.function,
             Function::StringAgg | Function::StringDistinctAgg
@@ -482,6 +491,7 @@ impl GroupSpec {
             end: kernel.end(),
             has_variable_value: call.args.first().is_some_and(|(_, ty)| ty.is_variable()),
             is_count_distinct: states == Function::CountDistinct,
+            is_stepped_merge: grows && states == Function::Mode,
             condition,
             offset: offset as u64,
             position: call.position,
@@ -533,5 +543,22 @@ impl GroupSpec {
     /// Whether it reads more of the rows than their number.
     pub(super) fn reads_columns(&self) -> bool {
         self.keys.is_some() || !self.inputs.is_empty() || !self.conditions.is_empty()
+    }
+
+    /// Whether finalizing output column `inner_col` is costly (an aggregate that grows per-group
+    /// heap state such as `mode`, `percentile_cont`, `string_distinct_agg`, `count_distinct`, or
+    /// produces variable-width output).
+    pub(super) fn is_output_costly(&self, inner_col: usize) -> bool {
+        let key_cols = self.keys.as_ref().map_or(0, |key| key.fields.len());
+        let Some(res_idx) = inner_col.checked_sub(key_cols) else {
+            return false;
+        };
+        let Some(results) = self.results.get(res_idx) else {
+            return false;
+        };
+        let Some(aggregation) = self.aggregations.get(results.aggregation as usize) else {
+            return false;
+        };
+        aggregation.aggregate.grows() || results.ty.is_variable()
     }
 }
