@@ -140,7 +140,7 @@ impl Writer {
     }
 
     /// The NULL constant of a type whose values vary in size.
-    fn null(&mut self, ty: SqlType) -> u16 {
+    pub(crate) fn null(&mut self, ty: SqlType) -> u16 {
         self.instr("CONSTANT", flags::CONSTANT, ty, &[], &[0, -1])
     }
 

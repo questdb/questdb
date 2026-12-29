@@ -95,6 +95,7 @@ final class IoRetainedRows implements RetainedRows {
     private final String dbRoot;
     private final PartitionFrameSource deltaSource = new PartitionFrameSource();
     private final @Nullable IntHashSet earlyColumns;
+    private final @Nullable IntHashSet decidedEarlyColumns;
     // an open or a read wakes them on another thread, also while the consumer takes one more
     private final CopyOnWriteArrayList<IoRowFetch> fetches = new CopyOnWriteArrayList<>();
     private final FilesFacade ff;
@@ -138,9 +139,10 @@ final class IoRetainedRows implements RetainedRows {
      * when null; see {@link RowRetention#retainRows} for {@code earlyColumns} and {@code isScanOrder}.
      */
     IoRetainedRows(IoTableScan scan, CairoConfiguration configuration, @Nullable IntList columns, @Nullable IntHashSet earlyColumns,
-                   boolean isScanOrder) {
+                   @Nullable IntHashSet decidedEarlyColumns, boolean isScanOrder) {
         this.scan = scan;
         this.earlyColumns = earlyColumns;
+        this.decidedEarlyColumns = decidedEarlyColumns;
         this.metadata = scan.getMetadata();
         this.ff = configuration.getFilesFacade();
         this.dbRoot = configuration.getDbRoot();
@@ -151,6 +153,11 @@ final class IoRetainedRows implements RetainedRows {
         for (int i = 0, n = columns != null ? columns.size() : metadata.getColumnCount(); i < n; i++) {
             final int scanColumn = columns != null ? columns.getQuick(i) : i;
             this.columns.add(scanColumn);
+            if (scanColumn < 0) {
+                candidates.add(0);
+                isEveryColumnLocated = false;
+                continue;
+            }
             final int type = metadata.getColumnType(scanColumn);
             final boolean isVarSize = ColumnType.isVarSize(type);
             final boolean isUnconditionallyLocated = isScanOrder || (!isVarSize && ColumnType.sizeOf(type) >= LOCATED_MIN_WIDTH);
@@ -177,6 +184,10 @@ final class IoRetainedRows implements RetainedRows {
     @Override
     public @Nullable IntHashSet getEarlyColumns() {
         return earlyColumns;
+    }
+
+    @Nullable IntHashSet getDecidedEarlyColumns() {
+        return decidedEarlyColumns != null ? decidedEarlyColumns : earlyColumns;
     }
 
     /**
@@ -284,6 +295,10 @@ final class IoRetainedRows implements RetainedRows {
         }
         for (int i = 0, n = columns.size(); i < n; i++) {
             final int scanColumn = columns.getQuick(i);
+            if (scanColumn < 0) {
+                locatedColumns.add(-1);
+                continue;
+            }
             int readerColumn = locatedScanColumns.indexOf(scanColumn, 0, locatedScanColumns.size());
             final long bytes = valueBytes.getQuick(scanColumn);
             if (readerColumn < 0 && isLocating && candidates.getQuick(i) != 0 && (bytes < 0 || bytes >= LOCATED_MIN_WIDTH)) {
@@ -447,8 +462,9 @@ final class IoRetainedRows implements RetainedRows {
     private void measureValueBytes(TableReader tableReader, boolean isLocating) {
         valueRows.setAll(metadata.getColumnCount(), 0);
         for (int i = 0, n = columns.size(); i < n; i++) {
-            if (candidates.getQuick(i) != 0 && ColumnType.isVarSize(metadata.getColumnType(columns.getQuick(i)))) {
-                valueBytes.setQuick(columns.getQuick(i), 0);
+            final int scanColumn = columns.getQuick(i);
+            if (scanColumn >= 0 && candidates.getQuick(i) != 0 && ColumnType.isVarSize(metadata.getColumnType(scanColumn))) {
+                valueBytes.setQuick(scanColumn, 0);
             }
         }
         boolean hasUnsampledDelta = false;

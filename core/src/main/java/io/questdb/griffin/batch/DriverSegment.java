@@ -28,6 +28,7 @@ import io.questdb.griffin.batch.expr.NativeRun;
 import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.batch.scan.IndexScan;
+import io.questdb.griffin.batch.scan.IoParquetScan;
 import io.questdb.griffin.batch.scan.MorselReader;
 import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.griffin.batch.scan.MorselSource;
@@ -1833,6 +1834,41 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     /**
+     * Maps output column {@code outputColumn} to the underlying {@link TableScan} column index when the segment reads
+     * a non-indexed {@link TableScan} through stream stages that can evaluate ahead (no row errors or side effects) and
+     * preserve the column's exact bit value and order, or returns -1 otherwise.
+     */
+    public int mapTopKPruneScanColumn(int outputColumn) {
+        if ((!(scan instanceof TableScan) && !(scan instanceof IoParquetScan)) || scan.isIndexed() || !canReadAhead || !rows.getTraits().isStream()
+                || rows.hasSecondInput() || hasPhases || handedInput != null) {
+            return -1;
+        }
+        return drivers.getQuick(0).getPipeline().mapIdentityOrderScanColumn(outputColumn);
+    }
+
+    public int getTopKPruneScanColumnType(int scanColumn) {
+        return scan instanceof TableScan tableScan
+                ? tableScan.getColumnType(scanColumn)
+                : ((IoParquetScan) scan).getColumnType(scanColumn);
+    }
+
+    public void setTopKPruner(long orderBy, int scanColumn, int scanColumnType) {
+        if (scan instanceof TableScan tableScan) {
+            tableScan.setTopKPruner(orderBy, scanColumn, scanColumnType);
+        } else if (scan instanceof IoParquetScan ioParquetScan) {
+            ioParquetScan.setTopKPruner(orderBy, scanColumn, scanColumnType);
+        }
+    }
+
+    public void clearTopKPruner() {
+        if (scan instanceof TableScan tableScan) {
+            tableScan.clearTopKPruner();
+        } else if (scan instanceof IoParquetScan ioParquetScan) {
+            ioParquetScan.clearTopKPruner();
+        }
+    }
+
+    /**
      * Keeps the rows of the segment's input as {@link #retainScanRows} does for every output column, with output columns
      * {@code earlyColumns} read first: those of a scan that no index selects, or groups, see {@code RetainedGroups}.
      */
@@ -1845,7 +1881,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * whose values the consumer decodes from its sort entries rather than storing or locating.
      */
     public @Nullable RetainedRows retainRows(IntHashSet earlyColumns, RowRetention.Publishing publishing, @Nullable IntHashSet toldColumns) {
-        return scan == null || !scan.isIndexed() ? retainRows(null, earlyColumns, publishing, toldColumns) : null;
+        return scan == null || !scan.isIndexed() ? retainRows(null, earlyColumns, publishing, toldColumns, true) : null;
     }
 
     /**
@@ -2103,11 +2139,11 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     private @Nullable RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, RowRetention.Publishing publishing) {
-        return retainRows(columns, earlyColumns, publishing, null);
+        return retainRows(columns, earlyColumns, publishing, null, false);
     }
 
     private @Nullable RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, RowRetention.Publishing publishing,
-                                            @Nullable IntHashSet toldColumns) {
+                                            @Nullable IntHashSet toldColumns, boolean allowsComputed) {
         final RowRetention retention = rows.getInput().rowRetention();
         if (retention == null) {
             return null;
@@ -2117,7 +2153,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             mapping.add(i);
         }
         final IntHashSet early = new IntHashSet();
-        if (!drivers.getQuick(0).getPipeline().mapScanColumns(mapping, early)) {
+        final IntHashSet decidedEarly = earlyColumns != null ? new IntHashSet() : null;
+        if (!drivers.getQuick(0).getPipeline().mapScanColumns(mapping, early, decidedEarly)) {
             return null;
         }
         final IntList scanColumns;
@@ -2130,7 +2167,21 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             scanColumns = mapping;
         }
         if (scanColumns.contains(BatchTraits.COMPUTED)) {
-            return null;
+            if (!allowsComputed || !retention.supportsComputedColumns()) {
+                return null;
+            }
+            boolean hasLateScanColumn = false;
+            for (int i = 0, n = scanColumns.size(); i < n; i++) {
+                if (scanColumns.getQuick(i) >= 0
+                        && (toldColumns == null || !toldColumns.contains(i))
+                        && (earlyColumns == null || !earlyColumns.contains(i))) {
+                    hasLateScanColumn = true;
+                    break;
+                }
+            }
+            if (!hasLateScanColumn) {
+                return null;
+            }
         }
         if (earlyColumns == null) {
             return retention.retainRows(scanColumns, null, publishing, toldColumns);
@@ -2139,9 +2190,11 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             final int column = mapping.getQuick(earlyColumns.get(i));
             if (column >= 0) {
                 early.add(column);
+                decidedEarly.add(column);
             }
         }
-        return retention.retainRows(scanColumns, early, publishing, toldColumns);
+        final @Nullable IntHashSet effectiveDecidedEarly = decidedEarly.size() < early.size() ? decidedEarly : null;
+        return retention.retainRows(scanColumns, early, effectiveDecidedEarly, publishing, toldColumns);
     }
 
     /**
@@ -2527,6 +2580,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     public void demand(long rows, long enoughRows) {
         if (enoughRows != this.enoughRows) {
             this.enoughRows = enoughRows;
+            if (scan instanceof TableScan tableScan) {
+                tableScan.setBriefDemand(enoughRows <= TableScan.MORSEL_ROW_LIMIT);
+            }
         }
     }
 

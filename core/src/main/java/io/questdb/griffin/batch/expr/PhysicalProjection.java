@@ -62,12 +62,15 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
     private final IntList computedTypes;
     private final @Nullable BitSet compactRoots;
     private final OutputSchema input;
+    // optional per-output input index for bit-identical order-preserving casts (or null when none exist)
+    private final @Nullable IntList identityOrderInputs;
     // the input column each output column passes on, -1 for a computed column
     private final IntList inputIndexes;
     private final RecordMetadata metadata;
 
     private PhysicalProjection(ExpressionPlanData planData, BatchTraits traits, boolean canFailMergeOrder, ObjList<BoundExpression> computed,
-                                 IntList computedTypes, @Nullable BitSet compactRoots, OutputSchema input, RecordMetadata metadata, IntList inputIndexes) {
+                                 IntList computedTypes, @Nullable BitSet compactRoots, OutputSchema input, RecordMetadata metadata,
+                                 IntList inputIndexes, @Nullable IntList identityOrderInputs) {
         super(planData, traits);
         this.canFailMergeOrder = canFailMergeOrder;
         this.computed = computed;
@@ -76,6 +79,7 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
         this.input = input;
         this.metadata = metadata;
         this.inputIndexes = inputIndexes;
+        this.identityOrderInputs = identityOrderInputs;
     }
 
     /**
@@ -246,16 +250,30 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
         final ObjList<BoundExpression> computed = new ObjList<>();
         final IntList computedTypes = new IntList();
         BitSet textColumns = null;
+        IntList identityOrderInputs = null;
         for (int i = 0, n = expressions.size(); i < n; i++) {
-            if (inputIndexes.getQuick(i) < 0) {
+            final int passThrough = inputIndexes.getQuick(i);
+            if (passThrough < 0) {
                 final int type = metadata.getColumnType(i);
-                computed.add(expressions.getQuick(i));
+                final BoundExpression expr = expressions.getQuick(i);
+                computed.add(expr);
                 if (isTextResult && ColumnType.isSymbol(type)) {
                     textColumns = textColumns != null ? textColumns : new BitSet();
                     textColumns.set(i);
                     computedTypes.add(ColumnType.STRING);
                 } else {
                     computedTypes.add(type);
+                }
+                final int identityInput = identityOrderCastInput(expr, input, type);
+                if (identityInput >= 0) {
+                    if (identityOrderInputs == null) {
+                        identityOrderInputs = new IntList(n);
+                        for (int j = 0; j < n; j++) {
+                            final int prev = inputIndexes.getQuick(j);
+                            identityOrderInputs.add(prev >= 0 ? prev : BatchTraits.COMPUTED);
+                        }
+                    }
+                    identityOrderInputs.setQuick(i, identityInput);
                 }
             }
         }
@@ -272,11 +290,39 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
                 canFailMergeOrder = program.canFailRows();
             }
             return new PhysicalProjection(planData, BatchProjection.traits(metadata, inputIndexes, evaluation, textColumns), canFailMergeOrder,
-                    computed, computedTypes, compactRoots, input, metadata, inputIndexes);
+                    computed, computedTypes, compactRoots, input, metadata, inputIndexes, identityOrderInputs);
         } catch (Throwable th) {
             Misc.free(planData, th);
             throw th;
         }
+    }
+
+    /**
+     * Returns the input column index when {@code expr} is a bit-identical 64-bit cast ({@code LONG <-> TIMESTAMP},
+     * {@code LONG <-> DATE}, or same-type cast) over a direct input column, or {@link BatchTraits#COMPUTED}.
+     */
+    private static int identityOrderCastInput(BoundExpression expr, OutputSchema input, int outputType) {
+        if (expr instanceof FunctionExpression call
+                && call.isCast()
+                && call.getArgumentCount() == 2
+                && call.argumentAt(0) instanceof ColumnExpression col) {
+            final int inputIdx = input.getColumnIndexById(col.getColumnId());
+            if (inputIdx < 0) {
+                return BatchTraits.COMPUTED;
+            }
+            final int inputType = input.getColumnType(inputIdx);
+            if (ColumnType.setDesignatedTimestampBit(inputType, false) == ColumnType.setDesignatedTimestampBit(outputType, false)) {
+                return inputIdx;
+            }
+            final int inputTag = ColumnType.tagOf(inputType);
+            final int outputTag = ColumnType.tagOf(outputType);
+            final boolean isBitIdentical64 = (inputTag == ColumnType.LONG && (outputTag == ColumnType.TIMESTAMP || outputTag == ColumnType.DATE))
+                    || ((inputTag == ColumnType.TIMESTAMP || inputTag == ColumnType.DATE) && outputTag == ColumnType.LONG);
+            if (isBitIdentical64) {
+                return inputIdx;
+            }
+        }
+        return BatchTraits.COMPUTED;
     }
 
     /**
@@ -338,6 +384,6 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
         }
         final NativeExpressionState state = NativeExpression.newState(computed, computedTypes, compactRoots, input, scope.getFunctionInstantiator(),
                 scope.getExecutionContext(), scope.getDriverMemory());
-        return new NativeProjection(inputIndexes, state, traits());
+        return new NativeProjection(inputIndexes, identityOrderInputs, state, traits());
     }
 }

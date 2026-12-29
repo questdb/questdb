@@ -2560,6 +2560,50 @@ impl ParquetDecoder {
         let row_group_index = row_group_index as usize;
         let column_metadata = &self.metadata.row_groups[row_group_index].columns()[column];
         let (chunk_start, chunk_len) = column_metadata.byte_range();
+        let rg_row_count = self.row_group_sizes[row_group_index] as usize;
+        let has_top = col_info.column_top > self.row_group_sizes_acc[row_group_index];
+        let null_count = Self::chunk_null_count(column_metadata);
+        let max_def_level = column_metadata.descriptor().descriptor.max_def_level;
+        if !has_top
+            && max_def_level == 1
+            && rg_row_count > 0
+            && null_count == Some(rg_row_count as i64)
+            && !Self::is_null_free_type(to_column_type.code())
+            && !matches!(
+                to_column_type.tag(),
+                ColumnTypeTag::Array | ColumnTypeTag::Symbol
+            )
+        {
+            return Ok(FilterChunk::Null);
+        }
+        let effective_null_count = if max_def_level == 0 {
+            Some(0)
+        } else {
+            null_count
+        };
+        let physical_type = column_metadata.physical_type();
+        let has_no_nulls = if !has_top
+            && Self::is_null_preserving_decode(source_type, to_column_type, &physical_type)
+        {
+            let statistics = column_metadata
+                .column_chunk()
+                .meta_data
+                .as_ref()
+                .and_then(|m| m.statistics.as_ref());
+            let (min_bytes, max_bytes) =
+                Self::comparable_min_max(statistics, &physical_type, to_column_type.code());
+            let written_by_qdb = is_written_by_questdb(self.metadata.created_by.as_deref());
+            Self::has_no_sql_nulls(
+                to_column_type.code(),
+                &physical_type,
+                effective_null_count,
+                min_bytes,
+                max_bytes,
+                written_by_qdb,
+            )
+        } else {
+            false
+        };
         let page_index = self.get_or_init_page_index();
         let offset_index = self.resolve_offset_index(
             source,
@@ -2575,10 +2619,11 @@ impl ParquetDecoder {
             col_info,
             source_type,
             to_column_type,
-            col_info.column_top > self.row_group_sizes_acc[row_group_index],
+            has_top,
         )
         .with_offset_index(offset_index)
-        .with_owned_page_index(page_index.cloned()))
+        .with_owned_page_index(page_index.cloned())
+        .with_no_nulls(has_no_nulls))
     }
 
     pub fn decode_row_group(
@@ -2614,13 +2659,42 @@ impl ParquetDecoder {
         row_group_bufs.mmap_referenced = false;
 
         let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
-        if row_group_lo == 0 && (row_group_hi as usize).saturating_mul(2) >= rg_row_count {
+        let is_descending = progress.as_deref().is_some_and(|p| p.is_descending());
+        let is_rg_start = if is_descending {
+            row_group_hi as usize >= rg_row_count
+        } else {
+            row_group_lo == 0
+        };
+        let is_scan_decode = progress.is_some()
+            || (row_group_hi > row_group_lo + 1
+                && (row_group_hi.saturating_sub(row_group_lo) as usize).saturating_mul(2)
+                    >= rg_row_count);
+        if is_rg_start && is_scan_decode && !columns.is_empty() {
             if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
-                Self::prefetch_row_group_chunks(
-                    file_data,
-                    self.metadata.row_groups[row_group_index as usize].columns(),
-                    columns,
-                );
+                if file_data.len() >= PREFETCH_MIN_FILE_BYTES {
+                    let cols_hash = hash_prefetch_columns(columns);
+                    let file_ptr = file_data.as_ptr() as usize;
+                    let file_len = file_data.len();
+                    if ctx.should_prefetch(file_ptr, file_len as u64, row_group_index, cols_hash) {
+                        plan_mmap_prefetch_ranges(
+                            file_len,
+                            prefetch_page_size(),
+                            row_group_index as usize,
+                            self.row_group_count as usize,
+                            ctx.prefetch_lookahead_rgs,
+                            is_descending,
+                            columns,
+                            |rg, col| {
+                                self.metadata.row_groups[rg]
+                                    .columns()
+                                    .get(col)
+                                    .map(|m| m.byte_range())
+                            },
+                            &mut ctx.prefetch_ranges_scratch,
+                        );
+                        issue_madvise_willneed(file_data, &ctx.prefetch_ranges_scratch);
+                    }
+                }
             }
         }
 
@@ -2728,82 +2802,8 @@ impl ParquetDecoder {
         Ok(decoded)
     }
 
-    #[cfg(target_os = "linux")]
-    fn prefetch_row_group_chunks(
-        file_data: &[u8],
-        rg_columns: &[parquet2::metadata::ColumnChunkMetaData],
-        columns: &[(ParquetColumnIndex, ColumnType)],
-    ) {
-        // Skip small files (unit tests, tiny exports) and tiny chunks (< 32 KiB) where MADV_RANDOM
-        // already faults only the 1-8 pages needed with zero readahead spill and zero syscall cost.
-        const MIN_FILE_BYTES: usize = 1024 * 1024;
-        const MIN_CHUNK_BYTES: usize = 32 * 1024;
-        if file_data.len() < MIN_FILE_BYTES {
-            return;
-        }
-        static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
-        let page_size = *PAGE_SIZE.get_or_init(|| {
-            // SAFETY: sysconf(_SC_PAGESIZE) is a standard POSIX query with no pointer arguments.
-            let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if sz > 0 && (sz as usize).is_power_of_two() {
-                sz as usize
-            } else {
-                4096
-            }
-        });
-        let page_mask = !(page_size - 1);
-        let file_start = file_data.as_ptr() as usize;
-        let file_end = file_start.saturating_add(file_data.len());
-        for &(column, _) in columns {
-            let Ok(col_idx) = usize::try_from(column) else {
-                continue;
-            };
-            if col_idx >= rg_columns.len() {
-                continue;
-            }
-            let (chunk_start, chunk_len) = rg_columns[col_idx].byte_range();
-            let Ok(offset) = usize::try_from(chunk_start) else {
-                continue;
-            };
-            let Ok(len) = usize::try_from(chunk_len) else {
-                continue;
-            };
-            if len < MIN_CHUNK_BYTES {
-                continue;
-            }
-            let Some(end_offset) = offset.checked_add(len) else {
-                continue;
-            };
-            if end_offset > file_data.len() {
-                continue;
-            }
-            let chunk_ptr = file_start + offset;
-            let aligned_start = (chunk_ptr & page_mask).max(file_start);
-            let chunk_end = (file_start + end_offset).min(file_end);
-            if chunk_end <= aligned_start {
-                continue;
-            }
-            // SAFETY: [aligned_start, chunk_end) lies inside the live `file_data` mapping and
-            // `aligned_start` is page-aligned (or equals `file_start`). MADV_WILLNEED is an
-            // advisory read-ahead hint whose return value does not affect memory safety.
-            unsafe {
-                libc::madvise(
-                    aligned_start as *mut libc::c_void,
-                    chunk_end - aligned_start,
-                    libc::MADV_WILLNEED,
-                );
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[inline(always)]
-    fn prefetch_row_group_chunks(
-        _file_data: &[u8],
-        _rg_columns: &[parquet2::metadata::ColumnChunkMetaData],
-        _columns: &[(ParquetColumnIndex, ColumnType)],
-    ) {
-    }
+    // Prefetch helpers moved to crate-visible free functions below so `parquet_meta_decode` shares
+    // the exact same coalescing, byte-budgeting, and bounds checks.
 
     /// Decode only specific rows from a row group.
     /// The `rows_filter` contains the row indices (relative to the row group) to decode.
@@ -2874,13 +2874,34 @@ impl ParquetDecoder {
         if row_group_lo == 0
             && (row_group_hi as usize).saturating_mul(2) >= rg_row_count
             && rows_filter.len().saturating_mul(16) >= rg_row_count
+            && !columns.is_empty()
         {
             if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
-                Self::prefetch_row_group_chunks(
-                    file_data,
-                    self.metadata.row_groups[row_group_index as usize].columns(),
-                    columns,
-                );
+                if file_data.len() >= PREFETCH_MIN_FILE_BYTES {
+                    let cols_hash = hash_prefetch_columns(columns);
+                    let file_ptr = file_data.as_ptr() as usize;
+                    let file_len = file_data.len();
+                    if ctx.should_prefetch(file_ptr, file_len as u64, row_group_index, cols_hash) {
+                        // Filtered/sparse decodes never look ahead into subsequent row groups.
+                        plan_mmap_prefetch_ranges(
+                            file_len,
+                            prefetch_page_size(),
+                            row_group_index as usize,
+                            self.row_group_count as usize,
+                            0,
+                            false,
+                            columns,
+                            |rg, col| {
+                                self.metadata.row_groups[rg]
+                                    .columns()
+                                    .get(col)
+                                    .map(|m| m.byte_range())
+                            },
+                            &mut ctx.prefetch_ranges_scratch,
+                        );
+                        issue_madvise_willneed(file_data, &ctx.prefetch_ranges_scratch);
+                    }
+                }
             }
         }
 
@@ -4577,6 +4598,27 @@ impl ParquetDecoder {
             || tag == ColumnTypeTag::Short as i32
     }
 
+    /// Returns whether decoding `source_type` into `to_type` preserves non-null SQL values
+    /// without mapping any defined Parquet value to SQL NULL.
+    pub(crate) fn is_null_preserving_decode(
+        source_type: ColumnType,
+        to_type: ColumnType,
+        physical_type: &PhysicalType,
+    ) -> bool {
+        source_type == to_type
+            || (matches!(physical_type, PhysicalType::ByteArray)
+                && matches!(
+                    (source_type.tag(), to_type.tag()),
+                    (
+                        ColumnTypeTag::Varchar
+                            | ColumnTypeTag::VarcharSlice
+                            | ColumnTypeTag::Binary
+                            | ColumnTypeTag::String,
+                        ColumnTypeTag::Varchar | ColumnTypeTag::VarcharSlice,
+                    )
+                ))
+    }
+
     /// Reports whether a column chunk's statistics prove it holds no SQL NULL, the condition
     /// `IS NULL`, null-matching filters, and NULL-sentinel equality probes need to prune. Both
     /// read paths call it: the parquet footer supplies the statistics and the `created_by` here,
@@ -4629,7 +4671,13 @@ impl ParquetDecoder {
         };
         let tag = column_type.tag();
         match (tag, physical_type) {
-            (ColumnTypeTag::Varchar | ColumnTypeTag::String | ColumnTypeTag::Symbol, _) => true,
+            (
+                ColumnTypeTag::Varchar
+                | ColumnTypeTag::VarcharSlice
+                | ColumnTypeTag::String
+                | ColumnTypeTag::Symbol,
+                _,
+            ) => true,
             (ColumnTypeTag::Int, PhysicalType::Int32) => {
                 is_written_by_questdb
                     || matches!(stat_bounds::<i32>(min, max), Some((lo, hi)) if lo != nulls::INT && lo <= hi)
@@ -5549,6 +5597,236 @@ fn compare_signed_be_varlen(a: &[u8], b: &[u8]) -> cmp::Ordering {
     }
     cmp::Ordering::Equal
 }
+
+/// Minimum file size (1 MiB) before `MADV_WILLNEED` prefetching activates on `mmap` scans.
+pub(crate) const PREFETCH_MIN_FILE_BYTES: usize = 1024 * 1024;
+/// Minimum compressed column-chunk size (16 KiB) worth a `MADV_WILLNEED` hint.
+pub(crate) const PREFETCH_MIN_CHUNK_BYTES: usize = 16 * 1024;
+/// Upper bound on bytes prefetched for the current row group in a single call.
+pub(crate) const PREFETCH_MAX_CURRENT_RG_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on cumulative lookahead bytes across upcoming row groups in a single call.
+pub(crate) const PREFETCH_MAX_LOOKAHEAD_BYTES: usize = 16 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn hash_prefetch_columns(columns: &[(ParquetColumnIndex, ColumnType)]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (columns.len() as u64);
+    for &(col, _) in columns {
+        hash ^= (col as u32) as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(unix)]
+#[inline]
+pub(crate) fn prefetch_page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: sysconf(_SC_PAGESIZE) is a standard POSIX query with no pointer arguments.
+        let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if sz > 0 && (sz as usize).is_power_of_two() {
+            sz as usize
+        } else {
+            4096
+        }
+    })
+}
+
+#[cfg(not(unix))]
+#[inline]
+pub(crate) fn prefetch_page_size() -> usize {
+    4096
+}
+
+fn coalesce_sorted_ranges(ranges: &mut Vec<(usize, usize)>, from: usize) {
+    if ranges.len().saturating_sub(from) <= 1 {
+        return;
+    }
+    ranges[from..].sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut write = from;
+    let mut cur = ranges[from];
+    for read in (from + 1)..ranges.len() {
+        let (next_start, next_end) = ranges[read];
+        // Merge only overlapping or strictly page-adjacent ranges; never bridge gaps over
+        // unprojected columns.
+        if next_start <= cur.1 {
+            cur.1 = cur.1.max(next_end);
+        } else {
+            ranges[write] = cur;
+            write += 1;
+            cur = (next_start, next_end);
+        }
+    }
+    ranges[write] = cur;
+    ranges.truncate(write + 1);
+}
+
+/// Appends page-aligned `[start, end)` byte ranges strictly inside `[0, file_len)` for the given
+/// projected column chunks, coalescing overlapping/adjacent ranges and capping cumulative bytes at
+/// `max_bytes`. Returns total bytes appended.
+pub(crate) fn collect_coalesced_prefetch_ranges(
+    file_len: usize,
+    page_size: usize,
+    chunks: impl Iterator<Item = (u64, u64)>,
+    max_bytes: usize,
+    out: &mut Vec<(usize, usize)>,
+) -> usize {
+    if file_len < PREFETCH_MIN_FILE_BYTES
+        || max_bytes == 0
+        || page_size == 0
+        || !page_size.is_power_of_two()
+    {
+        return 0;
+    }
+    let page_mask = !(page_size - 1);
+    let start_len = out.len();
+    for (chunk_start, chunk_len) in chunks {
+        let Ok(offset) = usize::try_from(chunk_start) else {
+            continue;
+        };
+        let Ok(len) = usize::try_from(chunk_len) else {
+            continue;
+        };
+        if len < PREFETCH_MIN_CHUNK_BYTES {
+            continue;
+        }
+        let Some(end_offset) = offset.checked_add(len) else {
+            continue;
+        };
+        if end_offset > file_len {
+            continue;
+        }
+        let aligned_start = offset & page_mask;
+        let end = end_offset.min(file_len);
+        if end <= aligned_start {
+            continue;
+        }
+        out.push((aligned_start, end));
+    }
+    coalesce_sorted_ranges(out, start_len);
+    let mut added = 0usize;
+    let mut keep = start_len;
+    for i in start_len..out.len() {
+        let (s, e) = out[i];
+        let span = e - s;
+        let room = max_bytes.saturating_sub(added);
+        if room == 0 {
+            break;
+        }
+        if span <= room {
+            out[keep] = (s, e);
+            keep += 1;
+            added += span;
+        } else {
+            out[keep] = (s, s + room);
+            keep += 1;
+            added += room;
+            break;
+        }
+    }
+    out.truncate(keep);
+    added
+}
+
+/// Plans bounded `MADV_WILLNEED` byte ranges for `row_group_index` plus up to `lookahead_rgs`
+/// upcoming row groups in scan direction (`is_descending`), touching ONLY `columns` and clamping
+/// strictly inside `[0, file_len)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_mmap_prefetch_ranges(
+    file_len: usize,
+    page_size: usize,
+    row_group_index: usize,
+    row_group_count: usize,
+    lookahead_rgs: u8,
+    is_descending: bool,
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    get_rg_chunk: impl Fn(usize, usize) -> Option<(u64, u64)>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    if file_len < PREFETCH_MIN_FILE_BYTES
+        || columns.is_empty()
+        || row_group_index >= row_group_count
+    {
+        return;
+    }
+    collect_coalesced_prefetch_ranges(
+        file_len,
+        page_size,
+        columns.iter().filter_map(|&(col, _)| {
+            usize::try_from(col)
+                .ok()
+                .and_then(|c| get_rg_chunk(row_group_index, c))
+        }),
+        PREFETCH_MAX_CURRENT_RG_BYTES,
+        out,
+    );
+    if lookahead_rgs > 0 && row_group_count > 1 {
+        let mut remaining = PREFETCH_MAX_LOOKAHEAD_BYTES;
+        for step in 1..=(lookahead_rgs as usize) {
+            if remaining == 0 {
+                break;
+            }
+            let next_rg = if is_descending {
+                row_group_index.checked_sub(step)
+            } else {
+                row_group_index
+                    .checked_add(step)
+                    .filter(|&rg| rg < row_group_count)
+            };
+            let Some(next_rg) = next_rg else {
+                break;
+            };
+            let added = collect_coalesced_prefetch_ranges(
+                file_len,
+                page_size,
+                columns.iter().filter_map(|&(col, _)| {
+                    usize::try_from(col)
+                        .ok()
+                        .and_then(|c| get_rg_chunk(next_rg, c))
+                }),
+                remaining,
+                out,
+            );
+            remaining = remaining.saturating_sub(added);
+        }
+    }
+    coalesce_sorted_ranges(out, 0);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn issue_madvise_willneed(file_data: &[u8], ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || file_data.is_empty() {
+        return;
+    }
+    let page_mask = !(prefetch_page_size() - 1);
+    let file_start = file_data.as_ptr() as usize;
+    let file_end = file_start.saturating_add(file_data.len());
+    for &(start, end) in ranges {
+        if start >= end || end > file_data.len() {
+            continue;
+        }
+        let aligned_start = ((file_start + start) & page_mask).max(file_start);
+        let chunk_end = (file_start + end).min(file_end);
+        if chunk_end <= aligned_start {
+            continue;
+        }
+        // SAFETY: [aligned_start, chunk_end) lies inside the live `file_data` mapping and
+        // `aligned_start` is page-aligned (or equals `file_start`). MADV_WILLNEED is an
+        // advisory read-ahead hint whose return value does not affect memory safety.
+        unsafe {
+            libc::madvise(
+                aligned_start as *mut libc::c_void,
+                chunk_end - aligned_start,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline(always)]
+pub(crate) fn issue_madvise_willneed(_file_data: &[u8], _ranges: &[(usize, usize)]) {}
 
 #[cfg(test)]
 mod multi_dict_tests {
@@ -8903,5 +9181,190 @@ mod range_bounds_tests {
             filter.list_rows(0, false, &mut listed);
             assert_eq!(listed, expected_rows);
         }
+    }
+
+    #[test]
+    fn mmap_prefetch_projects_only_requested_columns_without_bridging_gaps() {
+        let long_ty = ColumnType::new(ColumnTypeTag::Long, 0);
+        let file_len = 10 * 1024 * 1024;
+        let page_size = 4096;
+        // col 0: [4096, 69632), col 1 (unprojected gap): [69632, 593920), col 2: [593920, 659456)
+        let chunks: [(u64, u64); 3] = [
+            (4096, 64 * 1024),
+            (4096 + 64 * 1024, 512 * 1024),
+            (4096 + 576 * 1024, 64 * 1024),
+        ];
+        let mut out = Vec::new();
+        let projected = [(0, long_ty), (2, long_ty)];
+        plan_mmap_prefetch_ranges(
+            file_len,
+            page_size,
+            0,
+            1,
+            2,
+            false,
+            &projected,
+            |_rg, col| chunks.get(col).copied(),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                (4096, 4096 + 64 * 1024),
+                (4096 + 576 * 1024, 4096 + 640 * 1024)
+            ],
+            "unprojected column gap must never be bridged"
+        );
+
+        // Adjacent projected columns [0, 1] coalesce into a single range.
+        let adjacent = [(1, long_ty), (0, long_ty)];
+        plan_mmap_prefetch_ranges(
+            file_len,
+            page_size,
+            0,
+            1,
+            2,
+            false,
+            &adjacent,
+            |_rg, col| chunks.get(col).copied(),
+            &mut out,
+        );
+        assert_eq!(out, vec![(4096, 4096 + 576 * 1024)]);
+    }
+
+    #[test]
+    fn mmap_prefetch_clamps_invalid_oob_and_tiny_chunks_and_caps_budgets() {
+        let long_ty = ColumnType::new(ColumnTypeTag::Long, 0);
+        let page_size = 4096;
+        let cols = [(0, long_ty)];
+        let mut out = Vec::new();
+
+        // Files smaller than PREFETCH_MIN_FILE_BYTES emit nothing.
+        plan_mmap_prefetch_ranges(
+            PREFETCH_MIN_FILE_BYTES - 1,
+            page_size,
+            0,
+            2,
+            2,
+            false,
+            &cols,
+            |rg, _| Some(((rg as u64) * 65_536, 65_536)),
+            &mut out,
+        );
+        assert!(out.is_empty());
+
+        // Chunks below PREFETCH_MIN_CHUNK_BYTES or out-of-bounds/overflowing are ignored.
+        let file_len = 2 * 1024 * 1024;
+        let bad_chunks: [(u64, u64); 4] = [
+            (4096, (PREFETCH_MIN_CHUNK_BYTES - 1) as u64), // too tiny
+            (file_len as u64 - 4096, 64 * 1024),           // past EOF
+            (u64::MAX - 16, 64 * 1024),                    // overflow
+            (128 * 1024 + 123, 32 * 1024),                 // valid, unaligned start
+        ];
+        let added = collect_coalesced_prefetch_ranges(
+            file_len,
+            page_size,
+            bad_chunks.into_iter(),
+            PREFETCH_MAX_CURRENT_RG_BYTES,
+            &mut out,
+        );
+        assert_eq!(out, vec![(128 * 1024, 128 * 1024 + 123 + 32 * 1024)]);
+        assert_eq!(added, 123 + 32 * 1024);
+
+        // Current RG cap (64 MiB) and lookahead cap (16 MiB) are enforced strictly.
+        let huge_file = 256 * 1024 * 1024;
+        plan_mmap_prefetch_ranges(
+            huge_file,
+            page_size,
+            0,
+            4,
+            2,
+            false,
+            &cols,
+            |rg, _| match rg {
+                0 => Some((0, 80 * 1024 * 1024)),
+                1 => Some((90 * 1024 * 1024, 12 * 1024 * 1024)),
+                2 => Some((110 * 1024 * 1024, 12 * 1024 * 1024)),
+                _ => None,
+            },
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                (0, PREFETCH_MAX_CURRENT_RG_BYTES),
+                (90 * 1024 * 1024, 102 * 1024 * 1024),
+                (110 * 1024 * 1024, 114 * 1024 * 1024),
+            ]
+        );
+        let lookahead_bytes: usize = out[1..].iter().map(|&(s, e)| e - s).sum();
+        assert_eq!(lookahead_bytes, PREFETCH_MAX_LOOKAHEAD_BYTES);
+        for &(s, e) in &out {
+            assert!(s < e && e <= huge_file && s % page_size == 0);
+        }
+    }
+
+    #[test]
+    fn mmap_prefetch_lookahead_direction_zero_and_dedup() {
+        let long_ty = ColumnType::new(ColumnTypeTag::Long, 0);
+        let file_len = 20 * 1024 * 1024;
+        let page_size = 4096;
+        let cols = [(0, long_ty)];
+        let rg_chunk = |rg: usize, _col: usize| -> Option<(u64, u64)> {
+            Some(((rg as u64) * 2 * 1024 * 1024, 1024 * 1024))
+        };
+        let mut out = Vec::new();
+
+        // lookahead_rgs = 0 (brief/small-LIMIT scan): ONLY current RG, never next RG.
+        plan_mmap_prefetch_ranges(
+            file_len, page_size, 1, 5, 0, false, &cols, rg_chunk, &mut out,
+        );
+        assert_eq!(out, vec![(2 * 1024 * 1024, 3 * 1024 * 1024)]);
+
+        // Forward lookahead 2 from rg 1 -> rgs 1, 2, 3.
+        plan_mmap_prefetch_ranges(
+            file_len, page_size, 1, 5, 2, false, &cols, rg_chunk, &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                (2 * 1024 * 1024, 3 * 1024 * 1024),
+                (4 * 1024 * 1024, 5 * 1024 * 1024),
+                (6 * 1024 * 1024, 7 * 1024 * 1024),
+            ]
+        );
+
+        // Descending lookahead 2 from rg 3 -> rgs 1, 2, 3 (sorted ascending).
+        plan_mmap_prefetch_ranges(
+            file_len, page_size, 3, 5, 2, true, &cols, rg_chunk, &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                (2 * 1024 * 1024, 3 * 1024 * 1024),
+                (4 * 1024 * 1024, 5 * 1024 * 1024),
+                (6 * 1024 * 1024, 7 * 1024 * 1024),
+            ]
+        );
+
+        // Boundary RGs: last RG forward and first RG descending emit only current RG.
+        plan_mmap_prefetch_ranges(
+            file_len, page_size, 4, 5, 2, false, &cols, rg_chunk, &mut out,
+        );
+        assert_eq!(out, vec![(8 * 1024 * 1024, 9 * 1024 * 1024)]);
+        plan_mmap_prefetch_ranges(
+            file_len, page_size, 0, 5, 2, true, &cols, rg_chunk, &mut out,
+        );
+        assert_eq!(out, vec![(0, 1024 * 1024)]);
+
+        // DecodeContext deduplication across windows of the same RG and invalidation on change.
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        let h1 = hash_prefetch_columns(&cols);
+        let h2 = hash_prefetch_columns(&[(1, long_ty)]);
+        assert!(ctx.should_prefetch(0x1000, file_len as u64, 0, h1));
+        assert!(!ctx.should_prefetch(0x1000, file_len as u64, 0, h1));
+        assert!(ctx.should_prefetch(0x1000, file_len as u64, 1, h1));
+        assert!(ctx.should_prefetch(0x1000, file_len as u64, 1, h2));
+        assert!(ctx.should_prefetch(0x2000, file_len as u64, 1, h2));
     }
 }

@@ -1148,7 +1148,7 @@ public final class MorselSource extends MorselReaderBase {
         final long genBefore = decoder.getGeneration();
         final BufferOwner pages = backingPages();
         final boolean allowBorrowed = chunks == null && pages != null;
-        final PageFrameMemory memory = decoder.decode(morselFrame, columns, lo, hi, null, allowBorrowed);
+        final PageFrameMemory memory = decoder.decode(morselFrame, columns, lo, hi, null, allowBorrowed, scan.isBriefScan());
         if (decoder.getGeneration() != genBefore) {
             storage.retainPages(pages != null && decoder.isMmapReferenced() ? pages : null);
         }

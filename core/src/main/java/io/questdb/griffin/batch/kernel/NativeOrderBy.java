@@ -79,6 +79,7 @@ public final class NativeOrderBy {
     public static final int FLAG_IS_REVERSED = 16;
     // the LIMIT keeps the last rows rather than the first
     public static final int FLAG_KEEPS_LAST = 1;
+    private static final MethodHandle BAR_BOUND = NativeCalls.bindGetter("qdb_order_by_bar_bound", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle CREATE = NativeCalls.bind("qdb_order_by_create", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle DESTROY = NativeCalls.bind("qdb_order_by_destroy", null, JAVA_LONG);
     private static final MethodHandle FAILURE = NativeCalls.bindGetter("qdb_order_by_failure", JAVA_LONG, JAVA_LONG);
@@ -98,6 +99,19 @@ public final class NativeOrderBy {
     private static final MethodHandle TRIM_IDLE = NativeCalls.bind("qdb_order_by_trim_idle", JAVA_LONG, JAVA_LONG);
 
     private NativeOrderBy() {
+    }
+
+    /**
+     * Reads the current atomic Top-K bar on the first sort key into {@code outBound} as two longs
+     * ({@code [opFlags, boundBits]}) for Parquet row-group pruning, or returns {@code false} when no driver has
+     * tightened the bar yet or the first key cannot be pruned via min/max statistics.
+     */
+    public static boolean barBound(long orderBy, long outBound) {
+        try {
+            return (long) BAR_BOUND.invokeExact(orderBy, outBound) != 0;
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
     }
 
     /**

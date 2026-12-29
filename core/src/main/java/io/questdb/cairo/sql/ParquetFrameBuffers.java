@@ -27,6 +27,7 @@ package io.questdb.cairo.sql;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
@@ -160,6 +161,19 @@ public class ParquetFrameBuffers implements QuietCloseable {
             boolean allowBorrowedData,
             boolean allowUnalignedBorrowedData
     ) {
+        decode(rowGroup, rowLo, rowHi, frameRowLo, progress, allowBorrowedData, allowUnalignedBorrowedData, false);
+    }
+
+    public void decode(
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            int frameRowLo,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            boolean allowUnalignedBorrowedData,
+            boolean isBriefScan
+    ) {
         // This buffer is being repurposed for a new frame; drop the prior frame's pins.
         releaseDecodeResources();
         clearAddresses();
@@ -170,6 +184,9 @@ public class ParquetFrameBuffers implements QuietCloseable {
             if (dictWords != null) {
                 decoder.setDictColumns(dictWords);
             }
+            if (isBriefScan) {
+                decoder.setPrefetchLookaheadRgs(0);
+            }
             try {
                 if (allowBorrowedData) {
                     decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi, progress, true, allowUnalignedBorrowedData);
@@ -179,6 +196,9 @@ public class ParquetFrameBuffers implements QuietCloseable {
                     decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi);
                 }
             } finally {
+                if (isBriefScan) {
+                    decoder.setPrefetchLookaheadRgs(ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS);
+                }
                 if (dictWords != null) {
                     decoder.setDictColumns(null);
                 }

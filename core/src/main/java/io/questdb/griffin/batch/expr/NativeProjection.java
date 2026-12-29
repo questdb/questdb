@@ -49,17 +49,24 @@ final class NativeProjection implements BatchOperator, LiveViewWalInput.ScratchR
     private final AsyncQueryErrorState error = new AsyncQueryErrorState();
     // the expression of each computed column, -1 for a column passed on
     private final IntList expressions;
+    // optional per-output input index for bit-identical order-preserving casts (or null when none exist)
+    private final @Nullable IntList identityOrderInputs;
     // the input column each output column passes on, or -1 for a computed column
     private final IntList inputIndexes;
     private final NativeExpressionState state;
     private final BatchTraits traits;
     private SymbolTableSource input;
 
+    NativeProjection(IntList inputIndexes, NativeExpressionState state, BatchTraits traits) {
+        this(inputIndexes, null, state, traits);
+    }
+
     /**
      * {@code state}: the expressions of the computed columns, in the order of the columns, which the projection owns.
      */
-    NativeProjection(IntList inputIndexes, NativeExpressionState state, BatchTraits traits) {
+    NativeProjection(IntList inputIndexes, @Nullable IntList identityOrderInputs, NativeExpressionState state, BatchTraits traits) {
         this.inputIndexes = inputIndexes;
+        this.identityOrderInputs = identityOrderInputs;
         this.expressions = new IntList(inputIndexes.size());
         int computed = 0;
         for (int i = 0, n = inputIndexes.size(); i < n; i++) {
@@ -139,6 +146,15 @@ final class NativeProjection implements BatchOperator, LiveViewWalInput.ScratchR
     public @Nullable SymbolTable getSymbolTable(int columnIndex) {
         final int inputIndex = inputIndexes.getQuick(columnIndex);
         return inputIndex >= 0 ? input.getSymbolTable(inputIndex) : state.getSymbolTable(expressions.getQuick(columnIndex));
+    }
+
+    @Override
+    public int identityOrderInputColumn(int outputColumn) {
+        final int inputIndex = inputIndexes.getQuick(outputColumn);
+        if (inputIndex >= 0) {
+            return inputIndex;
+        }
+        return identityOrderInputs != null ? identityOrderInputs.getQuick(outputColumn) : BatchTraits.COMPUTED;
     }
 
     @Override

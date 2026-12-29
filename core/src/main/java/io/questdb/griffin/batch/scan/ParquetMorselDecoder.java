@@ -236,6 +236,31 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
     }
 
     /**
+     * Decodes only {@code includedColumns} (which must be disjoint from {@code filterColumnIndexes}) for rows
+     * {@code filteredRows} of the decode, beside the filter columns it holds.
+     */
+    void populateIncludedColumns(IntHashSet filterColumnIndexes, IntHashSet includedColumns, DirectLongList filteredRows, boolean fillWithNulls) {
+        assert hasDecode;
+        assert filteredRows.size() > 0 : "a source decodes the included payload columns only when the filter kept a row";
+        assert includedColumns.size() > 0 : "included payload column set must be non-empty";
+        claim = -1;
+        try {
+            resolver.openParquet(frameDecoder, includedColumns, true, false);
+            snapshotTypes();
+            buffers.decodeRemainingColumns(filterColumnIndexes, rowGroup, rowGroupLo, rowGroupHi, filteredRows, fillWithNulls, isBorrowedDataAllowed);
+        } catch (Throwable th) {
+            fail(th);
+            throw th;
+        }
+        generation++;
+        for (int i = 0, n = columnGenerations.size(); i < n; i++) {
+            if (includedColumns.contains(i)) {
+                columnGenerations.setQuick(i, generation);
+            }
+        }
+    }
+
+    /**
      * Frees the buffers and forgets the decode.
      */
     void clear() {
@@ -262,6 +287,18 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
      * uncompressed fixed-width PLAIN pages when {@code allowBorrowedData} is true and the caller pins the backing pages.
      */
     PageFrameMemory decode(MorselFrame frame, @Nullable IntHashSet columns, int frameRowLo, int frameRowHi, @Nullable ParquetDecodeProgress progress, boolean allowBorrowedData) {
+        return decode(frame, columns, frameRowLo, frameRowHi, progress, allowBorrowedData, false);
+    }
+
+    PageFrameMemory decode(
+            MorselFrame frame,
+            @Nullable IntHashSet columns,
+            int frameRowLo,
+            int frameRowHi,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            boolean isBriefScan
+    ) {
         final int decodeLo = frame.toRowGroupRow(frameRowLo);
         final int decodeHi = frame.toRowGroupRow(frameRowHi);
         assert decodeLo < decodeHi;
@@ -273,7 +310,7 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
         try {
             resolver.openParquet(frame.getParquetDecoder(), columns);
             openBuffers();
-            buffers.decode(frame.getParquetRowGroup(), decodeLo, decodeHi, decodeLo - frame.getParquetRowGroupLo(), progress, allowBorrowedData, allowBorrowedData);
+            buffers.decode(frame.getParquetRowGroup(), decodeLo, decodeHi, decodeLo - frame.getParquetRowGroupLo(), progress, allowBorrowedData, allowBorrowedData, isBriefScan);
         } catch (Throwable th) {
             fail(th);
             throw th;

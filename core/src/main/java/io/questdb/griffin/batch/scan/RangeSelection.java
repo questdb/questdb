@@ -29,6 +29,7 @@ import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
@@ -62,6 +63,10 @@ final class RangeSelection extends RowSelection {
     private static final int ROWS_PER_COLLECTED_ROW = 5;
     // the batches of the first window of an execution, which tells what the late filter keeps
     private static final int SAMPLE_BATCHES = 4;
+    // reusable set holding earlyColumns \ filterColumns for two-phase late filtering when earlyColumns != null
+    private final IntHashSet filterPayloadColumns = new IntHashSet();
+    // reusable set holding decidedEarlyColumns intersect consumedColumns when dictionaries decide the filter
+    private final IntHashSet decidedColumns = new IntHashSet();
     // the frame rows the dictionaries left, in scan order, while isListed
     private final DirectIntList listedRows = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
     // the rows the late filter examined and kept of the window it samples, or of the frame that decodes whole
@@ -167,7 +172,7 @@ final class RangeSelection extends RowSelection {
         }
         final MorselSource source = this.source;
         final DictionaryConjuncts dictionaries = source.dictionaries;
-        if (dictionaries == null || source.scan.earlyColumns() != null || !source.isWindowedMorsel()) {
+        if (dictionaries == null || !source.isWindowedMorsel()) {
             return 0;
         }
         final int lo = source.claimedRowLo;
@@ -206,8 +211,8 @@ final class RangeSelection extends RowSelection {
             lo = Math.min(first, last);
             hi = Math.max(first, last) + 1;
         }
-        // a window that decodes the columns of a filter first decodes the others for the rows it keeps
-        return windows.pageBytes(isFilterFirst ? null : decodedColumns(), lo, hi);
+        // a window that decodes the columns of a filter first decodes the remaining early/payload columns for kept rows
+        return windows.pageBytes(isFilterFirst ? source.decodedColumns() : decodedColumns(), lo, hi);
     }
 
     @Override
@@ -251,12 +256,19 @@ final class RangeSelection extends RowSelection {
     int emitFilterRows(BatchView output, DirectLongList keptRows, int offset) {
         final MorselSource source = this.source;
         final IntHashSet filterColumns = source.lateFilter.columns;
+        final @Nullable IntHashSet early = source.isDecoded ? source.scan.earlyColumns() : null;
         final boolean isBackward = source.scan.isBackward();
         final int size = (int) keptRows.size();
         final boolean isWindowed = windows.isOpen();
         if (isWindowed && offset == windows.getPayloadHi()) {
             // the filter has read the batches of the window
-            windows.decodePayload(keptRows, offset, isBackward, isListed, filterColumns, row == rowHi);
+            if (early != null) {
+                final IntHashSet payloadCols = payloadColumns(early);
+                assert payloadCols != null;
+                windows.decodePayload(keptRows, offset, isBackward, isListed, payloadCols, true, row == rowHi);
+            } else {
+                windows.decodePayload(keptRows, offset, isBackward, isListed, filterColumns, false, row == rowHi);
+            }
         }
         final int count = Math.min(Math.min(size - offset, source.batchRows), isWindowed ? windows.getPayloadHi() - offset : Integer.MAX_VALUE);
         final int first = isBackward ? size - 1 - offset : offset;
@@ -270,7 +282,7 @@ final class RangeSelection extends RowSelection {
         final FrameStorages.FrameStorage payloadStorage = windows.getPayloadStorage();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final ColumnView view = output.getColumn(i);
-            if (!filterColumns.contains(i)) {
+            if (!filterColumns.contains(i) && (early == null || early.contains(i))) {
                 if (isWindowed) {
                     source.publish(i, windows.getPayloadHi() - windows.getPayloadLo(), view, payload, payloadStorage, payloadStorage);
                     view.mapIdentity(first - partFirst, step);
@@ -280,7 +292,7 @@ final class RangeSelection extends RowSelection {
                 }
             }
         }
-        source.clearUnreadColumns(output, source.scan.earlyColumns());
+        source.clearUnreadColumns(output, early);
         final ColumnView ids = source.setRowIds(output, source.morselFrame.getRowIdOffset());
         if (ids != null) {
             // the rows of the window, as the filter columns map them, are frame rows unless it packs listed ones
@@ -324,7 +336,14 @@ final class RangeSelection extends RowSelection {
      */
     void readFilterPayload(DirectLongList keptRows) {
         if (!windows.isOpen()) {
-            source.frameMemory.populateRemainingColumns(source.lateFilter.columns, keptRows, false);
+            final @Nullable IntHashSet early = source.isDecoded ? source.scan.earlyColumns() : null;
+            if (early != null && source.frameMemory instanceof ParquetMorselDecoder parquetDecoder) {
+                final IntHashSet payloadCols = payloadColumns(early);
+                assert payloadCols != null;
+                parquetDecoder.populateIncludedColumns(source.lateFilter.columns, payloadCols, keptRows, false);
+            } else {
+                source.frameMemory.populateRemainingColumns(source.lateFilter.columns, keptRows, false);
+            }
             source.retainDecodedPages();
             return;
         }
@@ -399,11 +418,80 @@ final class RangeSelection extends RowSelection {
     }
 
     /**
-     * Whether the late filter may read its columns first: a scan whose consumer reads its early columns first reads those
-     * first, and a filter that the dictionaries decided reads no column.
+     * Whether the late filter may read its columns first: a filter that the dictionaries decided reads no column,
+     * and when the consumer limits the scan to {@code earlyColumns} two-phase decode applies when
+     * {@code earlyColumns \ filterColumns} is worth a second pass (multiple columns, a wide/variable-size column,
+     * or a variable-size filter column such as {@code VARCHAR LIKE}).
      */
     private boolean canCollect() {
-        return source.scan.earlyColumns() == null && !isDecided();
+        if (isDecided()) {
+            return false;
+        }
+        final @Nullable IntHashSet early = source.scan.earlyColumns();
+        if (early == null) {
+            return true;
+        }
+        final @Nullable IntHashSet payload = payloadColumns(early);
+        if (payload == null) {
+            return false;
+        }
+        if (payload.size() > 1) {
+            return true;
+        }
+        final int payloadType = source.metadata.getColumnType(payload.get(0));
+        if (ColumnType.isVarSize(payloadType) || ColumnType.sizeOf(payloadType) > Long.BYTES) {
+            return true;
+        }
+        final IntHashSet filterCols = source.lateFilter.columns;
+        for (int i = 0, n = filterCols.size(); i < n; i++) {
+            if (ColumnType.isVarSize(source.metadata.getColumnType(filterCols.get(i)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Computes {@code early \ source.lateFilter.columns} into {@link #filterPayloadColumns}, returning it when
+     * non-empty or null when every early column is already read by the filter.
+     */
+    private @Nullable IntHashSet payloadColumns(IntHashSet early) {
+        final LateFilterRows filter = source.lateFilter;
+        if (filter == null) {
+            return null;
+        }
+        final IntHashSet filterCols = filter.columns;
+        filterPayloadColumns.clear();
+        for (int i = 0, n = early.size(); i < n; i++) {
+            final int col = early.get(i);
+            if (!filterCols.contains(col)) {
+                filterPayloadColumns.add(col);
+            }
+        }
+        return filterPayloadColumns.size() > 0 ? filterPayloadColumns : null;
+    }
+
+    /**
+     * Computes the scan columns needed when dictionaries decide the filter: the intersection of
+     * {@code decidedEarlyColumns} and the filter's {@code consumedColumns}, or null when every column is needed.
+     */
+    private @Nullable IntHashSet decidedConsumedColumns() {
+        final @Nullable IntHashSet early = source.isDecoded ? source.scan.decidedEarlyColumns() : null;
+        final @Nullable IntHashSet consumed = source.dictionaries != null ? source.dictionaries.getConsumedColumns() : null;
+        if (early == null) {
+            return consumed;
+        }
+        if (consumed == null) {
+            return early;
+        }
+        decidedColumns.clear();
+        for (int i = 0, n = early.size(); i < n; i++) {
+            final int col = early.get(i);
+            if (consumed.contains(col)) {
+                decidedColumns.add(col);
+            }
+        }
+        return decidedColumns;
     }
 
     /**
@@ -441,7 +529,7 @@ final class RangeSelection extends RowSelection {
      * The columns a window decodes for the rows of the morsel that a filter does not collect, or null for every column.
      */
     private @Nullable IntHashSet decodedColumns() {
-        return isDecided() ? source.dictionaries.getDecodedColumns() : source.decodedColumns();
+        return isDecided() ? decidedConsumedColumns() : source.decodedColumns();
     }
 
     /**
@@ -554,7 +642,7 @@ final class RangeSelection extends RowSelection {
         }
         final MorselSource source = this.source;
         final DictionaryConjuncts dictionaries = source.dictionaries;
-        if (dictionaries == null || source.scan.earlyColumns() != null || !source.isWindowedMorsel()) {
+        if (dictionaries == null || !source.isWindowedMorsel()) {
             isTested = true;
             return;
         }
@@ -562,7 +650,7 @@ final class RangeSelection extends RowSelection {
         final int rows = source.claimedRowHi - rowLo;
         windows.beginProgress(source.scan.isBackward());
         // a wait for the pages of the dictionaries leaves the test for later
-        final boolean isApplied = windows.testDictionaries(dictionaries, rowLo, source.claimedRowHi);
+        final boolean isApplied = windows.testDictionaries(dictionaries, rowLo, source.claimedRowHi, decidedConsumedColumns());
         isTested = true;
         if (isApplied
                 && dictionaries.getKeptRowCount() * 100L <= rows * (long) MAX_LISTED_PERCENT

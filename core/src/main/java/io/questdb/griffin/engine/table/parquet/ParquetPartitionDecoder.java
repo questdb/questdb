@@ -65,6 +65,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
      * explicit-IO resources that subclasses delegate to {@link #releaseDecodeResource(long)}.
      */
     public static final long LOCAL_RESOURCE_TAG = Long.MIN_VALUE;
+    public static final int DEFAULT_PREFETCH_LOOKAHEAD_RGS = 2;
     private static final long LOCAL_READ_GAP_BYTES = 64L * 1024;
     private static final long LOCAL_RESOURCE_HEADER_BYTES = 16;
     // 4 KiB-aligned < 2 GiB cap matching Files_read on POSIX/Windows so O_DIRECT stays aligned.
@@ -95,6 +96,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     private @Nullable LocalRangesView localRangesView;
     private long pendingLocalResource;
     private @Nullable MemoryTracker pendingLocalTracker;
+    private int prefetchLookaheadRgs = DEFAULT_PREFETCH_LOOKAHEAD_RGS;
 
     public static boolean decodeNoNeedToDecodeFlag(long encodedIndex) {
         return (encodedIndex & 1) == 1;
@@ -1110,6 +1112,9 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             if (extentsAddr != 0) {
                 setExtents(decodeContextPtr, extentsAddr);
             }
+            if (prefetchLookaheadRgs != DEFAULT_PREFETCH_LOOKAHEAD_RGS) {
+                setPrefetchLookaheadRgs(decodeContextPtr, prefetchLookaheadRgs);
+            }
             boundPageIndexPtr = 0;
         }
         final long pageIndexPtr = parquetMetaReader.getPageIndexPtr();
@@ -1309,11 +1314,23 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         }
     }
 
+    @Override
+    public void setPrefetchLookaheadRgs(int maxLookaheadRgs) {
+        if (prefetchLookaheadRgs != maxLookaheadRgs) {
+            prefetchLookaheadRgs = maxLookaheadRgs;
+            if (decodeContextPtr != 0) {
+                setPrefetchLookaheadRgs(decodeContextPtr, maxLookaheadRgs);
+            }
+        }
+    }
+
     public static native void setAllowBorrowedData(long decodeContextPtr, boolean allow);
 
     public static native void setAllowUnalignedBorrowedData(long decodeContextPtr, boolean allow);
 
     public static native void setDictColumns(long decodeContextPtr, long wordsAddr, int wordCount);
+
+    public static native void setPrefetchLookaheadRgs(long decodeContextPtr, int maxLookaheadRgs);
 
     static native void setCopiesVarcharSlices(long decodeContextPtr, boolean isCopying);
 
@@ -1404,6 +1421,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         parquetSize = 0;
         extentsAddr = 0;
         fileId = 0;
+        prefetchLookaheadRgs = DEFAULT_PREFETCH_LOOKAHEAD_RGS;
     }
 
     private void destroy() {

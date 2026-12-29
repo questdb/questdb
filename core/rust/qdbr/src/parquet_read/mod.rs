@@ -82,9 +82,24 @@ pub struct DecodeContext {
     /// Lazily created ZSTD decompression context reused across the ZSTD pages this context
     /// decodes. Remains `None` until the first ZSTD page.
     pub(crate) zstd_dctx: Option<zstd::zstd_safe::DCtx<'static>>,
+    /// Maximum number of upcoming row groups to prefetch ahead via `MADV_WILLNEED` on `mmap`
+    /// scans (strictly bounded by byte budget and projected columns). Set to `0` on brief or
+    /// small-`LIMIT` early-stop scans to avoid reading past the first row group.
+    pub prefetch_lookahead_rgs: u8,
+    /// Per-context deduplication state so windowed row-group decodes issue `MADV_WILLNEED` once
+    /// per `(file, row_group, projected_columns)` rather than repeating on every window.
+    pub(crate) prefetch_last_file_ptr: usize,
+    pub(crate) prefetch_last_file_size: u64,
+    pub(crate) prefetch_last_rg: u32,
+    pub(crate) prefetch_last_cols_hash: u64,
+    /// Reusable scratch buffer holding coalesced `[start, end)` prefetch byte ranges.
+    pub(crate) prefetch_ranges_scratch: Vec<(usize, usize)>,
 }
 
 impl DecodeContext {
+    pub const DEFAULT_PREFETCH_LOOKAHEAD_RGS: u8 = 2;
+    pub const MAX_PREFETCH_LOOKAHEAD_RGS: u8 = 4;
+
     pub fn new(file_ptr: *const u8, file_size: u64) -> Self {
         Self {
             file_ptr,
@@ -104,7 +119,37 @@ impl DecodeContext {
             dict_columns_ptr: std::ptr::null(),
             dict_columns_words: 0,
             zstd_dctx: None,
+            prefetch_lookahead_rgs: Self::DEFAULT_PREFETCH_LOOKAHEAD_RGS,
+            prefetch_last_file_ptr: 0,
+            prefetch_last_file_size: 0,
+            prefetch_last_rg: u32::MAX,
+            prefetch_last_cols_hash: 0,
+            prefetch_ranges_scratch: Vec::new(),
         }
+    }
+
+    /// Returns `true` and records `(file_ptr, file_size, rg, cols_hash)` when this context has
+    /// not yet prefetched this `(file, row_group, column_set)` tuple.
+    #[inline]
+    pub(crate) fn should_prefetch(
+        &mut self,
+        file_ptr: usize,
+        file_size: u64,
+        rg: u32,
+        cols_hash: u64,
+    ) -> bool {
+        if self.prefetch_last_file_ptr == file_ptr
+            && self.prefetch_last_file_size == file_size
+            && self.prefetch_last_rg == rg
+            && self.prefetch_last_cols_hash == cols_hash
+        {
+            return false;
+        }
+        self.prefetch_last_file_ptr = file_ptr;
+        self.prefetch_last_file_size = file_size;
+        self.prefetch_last_rg = rg;
+        self.prefetch_last_cols_hash = cols_hash;
+        true
     }
 
     #[inline]

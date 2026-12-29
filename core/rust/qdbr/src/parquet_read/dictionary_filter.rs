@@ -131,6 +131,9 @@ pub struct ChunkPages<'a> {
     offset_index: Option<Arc<ValidatedOffsetIndex>>,
     /// Optional owning/borrowed `FilePageIndex` to mark corrupt `OffsetIndex` absent on fallback.
     page_index: Option<PageIndexHandle<'a>>,
+    /// Whether Parquet column-chunk statistics prove every row in this chunk decodes to a
+    /// non-null SQL value (never SQL NULL).
+    has_no_nulls: bool,
 }
 
 impl ChunkPages<'_> {
@@ -168,6 +171,7 @@ impl<'a> FilterChunk<'a> {
                 is_consumed: true,
                 offset_index: None,
                 page_index: None,
+                has_no_nulls: false,
             })
         } else {
             FilterChunk::Unusable
@@ -202,6 +206,7 @@ impl<'a> FilterChunk<'a> {
                 is_consumed: true,
                 offset_index: None,
                 page_index: None,
+                has_no_nulls: false,
             })
         } else {
             FilterChunk::Unusable
@@ -237,6 +242,14 @@ impl<'a> FilterChunk<'a> {
     pub fn with_owned_page_index(mut self, page_index: Option<Arc<FilePageIndex>>) -> Self {
         if let FilterChunk::Pages(ref mut pages) = self {
             pages.page_index = page_index.map(PageIndexHandle::Owned);
+        }
+        self
+    }
+
+    /// Marks whether Parquet chunk statistics prove this chunk contains no SQL NULL values.
+    pub fn with_no_nulls(mut self, has_no_nulls: bool) -> Self {
+        if let FilterChunk::Pages(ref mut pages) = self {
+            pages.has_no_nulls = has_no_nulls;
         }
         self
     }
@@ -314,6 +327,9 @@ struct Test {
     /// Non-null when this test evaluates a published single-key [`RuntimeFilter`] instead of a
     /// static expression [`State`].
     rf: Option<*const Shared<RuntimeFilter>>,
+    /// Outcome guaranteed for every non-null SQL value when all conjuncts of this test are pure
+    /// nullability checks (`IS NOT NULL` -> `Holds`, any `IS NULL` -> `Drops`), or `None`.
+    non_null: Option<Outcome>,
     /// What they are for a NULL, once known.
     null: Option<Outcome>,
     /// The chunk that the rest is about.
@@ -631,6 +647,7 @@ impl DictionaryFilter {
             }
         }
         if !bits.is_begun
+            && proven == 0
             && tests
                 .iter()
                 .all(|t| !t.is_judged && t.seen == 0 && t.pause == 0 && t.rest == 0)
@@ -688,6 +705,7 @@ impl DictionaryFilter {
                     can_fail: false,
                     is_light: false,
                     rf: Some(desc.rf),
+                    non_null: None,
                     null: None,
                     chunk: None,
                     discard_column: None,
@@ -772,6 +790,7 @@ impl DictionaryFilter {
             }
         }
         if !bits.is_begun
+            && proven == 0
             && tests
                 .iter()
                 .all(|t| !t.is_judged && t.seen == 0 && t.pause == 0 && t.rest == 0)
@@ -807,6 +826,20 @@ fn tests_of(
     for testable in testable(state.program(), state.program().conjuncts(), columns) {
         let Testable { conjunct, at, bit, column, ty } = testable;
         let is_light = !conjunct.traits.is_narrowing;
+        let instr_flags = state
+            .program()
+            .instrs()
+            .get(conjunct.instr as usize)
+            .map_or(0, |instr| instr.flags);
+        let non_null = if conjunct.can_fail {
+            None
+        } else if instr_flags & crate::kernel::expr::program::flags::IS_NULL_CHECK != 0 {
+            Some(Outcome::Drops)
+        } else if instr_flags & crate::kernel::expr::program::flags::IS_NOT_NULL_CHECK != 0 {
+            Some(Outcome::Holds)
+        } else {
+            None
+        };
         if conjunct.can_fail {
             first = tests.len() + 1;
         } else if let Some(test) = tests
@@ -816,6 +849,11 @@ fn tests_of(
             test.members |= 1 << at;
             test.bits |= bit;
             test.is_light &= is_light;
+            test.non_null = match (test.non_null, non_null) {
+                (Some(Outcome::Drops), _) | (_, Some(Outcome::Drops)) => Some(Outcome::Drops),
+                (Some(Outcome::Holds), Some(Outcome::Holds)) => Some(Outcome::Holds),
+                _ => None,
+            };
             continue;
         }
         tests.push(Test {
@@ -826,6 +864,7 @@ fn tests_of(
             can_fail: conjunct.can_fail,
             is_light,
             rf: None,
+            non_null,
             null: None,
             chunk: None,
             discard_column: None,
@@ -916,6 +955,12 @@ impl Test {
                 return Ok(Told::Nothing);
             }
         };
+        if pages.has_no_nulls {
+            if let Some(outcome) = self.non_null {
+                self.discard_column = None;
+                return Ok(Told::All(outcome));
+            }
+        }
         let chunk = &pages.chunk;
         let column_type = pages.col_info.column_type;
         let identity =
@@ -3253,6 +3298,228 @@ mod tests {
             filter, filter2, progress, progress2, rf_sh_0_3, rf_sh_3, rf_hole, rf_with0,
             rf_mm_hole, rf_mm_pos, rf_int0, alloc,
         ));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn metadata_only_is_not_null_and_is_null_proof() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let vs_type = ColumnTypeTag::VarcharSlice.into_type();
+        let long_type = ColumnTypeTag::Long.into_type();
+
+        // Build a Snappy-compressed PLAIN-encoded (no dictionary!) 3-row-group Parquet file:
+        //   RG 0: 100 non-null rows (null_count = 0)
+        //   RG 1: 100 rows with alternating non-null and NULL (null_count = 50)
+        //   RG 2: 100 all-NULL rows (null_count = 100)
+        let s_field = Type::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
+            .with_id(Some(0))
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let n_field = Type::primitive_type_builder("n", PhysicalType::INT64)
+            .with_id(Some(1))
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let schema = Type::group_type_builder("schema")
+            .with_fields(vec![Arc::new(s_field), Arc::new(n_field)])
+            .build()
+            .unwrap();
+        let props = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_compression(Compression::SNAPPY)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer =
+            SerializedFileWriter::new(&mut cursor, Arc::new(schema), Arc::new(props)).unwrap();
+        let rg_rows = 100usize;
+        for rg_idx in 0..3 {
+            let mut rg = writer.next_row_group().unwrap();
+            {
+                let mut col = rg.next_column().unwrap().unwrap();
+                let mut vals = Vec::new();
+                let mut defs = Vec::with_capacity(rg_rows);
+                for r in 0..rg_rows {
+                    let is_def = match rg_idx {
+                        0 => true,
+                        1 => r % 2 == 0,
+                        _ => false,
+                    };
+                    defs.push(is_def as i16);
+                    if is_def {
+                        vals.push(ByteArray::from(format!("phrase_{rg_idx}_{r}").as_str()));
+                    }
+                }
+                col.typed::<ByteArrayType>()
+                    .write_batch(&vals, Some(&defs), None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+            {
+                let mut col = rg.next_column().unwrap().unwrap();
+                let mut vals = Vec::new();
+                let mut defs = Vec::with_capacity(rg_rows);
+                for r in 0..rg_rows {
+                    let is_def = match rg_idx {
+                        0 => true,
+                        1 => r % 2 == 0,
+                        _ => false,
+                    };
+                    defs.push(is_def as i16);
+                    if is_def {
+                        vals.push((rg_idx * 1000 + r) as i64);
+                    }
+                }
+                col.typed::<Int64Type>()
+                    .write_batch(&vals, Some(&defs), None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+            rg.close().unwrap();
+        }
+        writer.close().unwrap();
+        let pq_bytes = cursor.into_inner();
+        let decoder = ParquetDecoder::read(
+            alloc.clone(),
+            &mut Cursor::new(&pq_bytes),
+            pq_bytes.len() as u64,
+        )
+        .unwrap();
+
+        let make_varchar_null_filter = |is_not_null: bool, is_bare_null: bool| {
+            let mut w = Writer::default();
+            let col = w.column(0, SqlType::VARCHAR);
+            let nul = if is_bare_null {
+                w.constant(SqlType::NULL, &[0])
+            } else {
+                w.null(SqlType::VARCHAR)
+            };
+            let cmp = if is_not_null {
+                w.call_flags("EQ_VARCHAR", flags::NEGATED, SqlType::BOOLEAN, &[col, nul])
+            } else {
+                w.call("EQ_VARCHAR", SqlType::BOOLEAN, &[col, nul])
+            };
+            w.root(cmp);
+            state(&w, &tas)
+        };
+        let make_long_not_null_filter = || {
+            let mut w = Writer::default();
+            let col = w.column(1, SqlType::LONG);
+            let nul = w.long(i64::MIN);
+            let cmp = w.call_flags("EQ_LONG", flags::NEGATED, SqlType::BOOLEAN, &[col, nul]);
+            w.root(cmp);
+            state(&w, &tas)
+        };
+
+        // 1. VARCHAR (VarcharSlice) IS NOT NULL on PLAIN Snappy chunks (both typed VARCHAR NULL and bare NULL):
+        //    - RG 0 (0 nulls): proves ALL rows pass with ZERO decompressed pages!
+        //    - RG 1 (50 nulls): plain-encoded chunk with nulls -> cannot decide via dict/metadata.
+        //    - RG 2 (100 nulls): FilterChunk::Null proves ALL rows drop with ZERO decompressed pages!
+        for is_bare_null in [false, true] {
+            let mut eval_state = make_varchar_null_filter(true, is_bare_null);
+            let mut filter = DictionaryFilter::new(&alloc);
+            let mut progress = DecodeProgress::default();
+            let mut missing = Vec::new();
+            for rg_idx in 0..3u32 {
+                progress.begin(false);
+                let mut claim = Claim {
+                    state: &mut eval_state,
+                    row_group: rg_idx as usize,
+                    rows: 0..rg_rows,
+                    share: 1 << 20,
+                };
+                let mut chunks = Chunks {
+                    progress: &mut progress,
+                    gap_bytes: 0,
+                    missing: &mut missing,
+                };
+                filter
+                    .apply(&mut claim, &mut chunks, 2, |_| {
+                        decoder.filter_chunk(&pq_bytes, 0, vs_type, rg_idx, rg_rows as u32)
+                    })
+                    .unwrap();
+                let applied = filter.applied();
+                match rg_idx {
+                    0 => {
+                        assert_eq!(applied.is_decided, 1);
+                        assert_eq!(applied.count, rg_rows as u64);
+                        assert_eq!(progress.decompressed_pages(), 0);
+                    }
+                    1 => {
+                        assert_eq!(applied.is_decided, 0);
+                    }
+                    _ => {
+                        assert_eq!(applied.is_decided, 1);
+                        assert_eq!(applied.count, 0);
+                        assert_eq!(progress.decompressed_pages(), 0);
+                    }
+                }
+            }
+        }
+
+        // 2. VARCHAR (VarcharSlice) IS NULL on PLAIN Snappy chunks:
+        //    - RG 0 (0 nulls): drops ALL rows with ZERO decompressed pages!
+        //    - RG 2 (100 nulls): keeps ALL rows with ZERO decompressed pages!
+        {
+            let mut eval_state = make_varchar_null_filter(false, true);
+            let mut filter = DictionaryFilter::new(&alloc);
+            let mut progress = DecodeProgress::default();
+            let mut missing = Vec::new();
+            for (rg_idx, expected_count) in [(0u32, 0u64), (2u32, rg_rows as u64)] {
+                progress.begin(false);
+                let mut claim = Claim {
+                    state: &mut eval_state,
+                    row_group: rg_idx as usize,
+                    rows: 0..rg_rows,
+                    share: 1 << 20,
+                };
+                let mut chunks = Chunks {
+                    progress: &mut progress,
+                    gap_bytes: 0,
+                    missing: &mut missing,
+                };
+                filter
+                    .apply(&mut claim, &mut chunks, 2, |_| {
+                        decoder.filter_chunk(&pq_bytes, 0, vs_type, rg_idx, rg_rows as u32)
+                    })
+                    .unwrap();
+                assert_eq!(filter.applied().is_decided, 1);
+                assert_eq!(filter.applied().count, expected_count);
+                assert_eq!(progress.decompressed_pages(), 0);
+            }
+        }
+
+        // 3. LONG IS NOT NULL on PLAIN Snappy RG 0 (0 nulls, min=0 != i64::MIN): 0 pages decompressed!
+        {
+            let mut eval_state = make_long_not_null_filter();
+            let mut filter = DictionaryFilter::new(&alloc);
+            let mut progress = DecodeProgress::default();
+            let mut missing = Vec::new();
+            progress.begin(false);
+            let mut claim = Claim {
+                state: &mut eval_state,
+                row_group: 0,
+                rows: 0..rg_rows,
+                share: 1 << 20,
+            };
+            let mut chunks = Chunks {
+                progress: &mut progress,
+                gap_bytes: 0,
+                missing: &mut missing,
+            };
+            filter
+                .apply(&mut claim, &mut chunks, 2, |_| {
+                    decoder.filter_chunk(&pq_bytes, 1, long_type, 0, rg_rows as u32)
+                })
+                .unwrap();
+            assert_eq!(filter.applied().is_decided, 1);
+            assert_eq!(filter.applied().count, rg_rows as u64);
+            assert_eq!(progress.decompressed_pages(), 0);
+        }
+
+        drop((decoder, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

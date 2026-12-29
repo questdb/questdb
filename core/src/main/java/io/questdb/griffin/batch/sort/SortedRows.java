@@ -107,6 +107,9 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
     // the segment that puts the rows out, or null for another source
     private final @Nullable DriverSegment segment;
     private final PhysicalSortedInput.TieOrder ties;
+    // scan column index for dynamic Top-K bar Parquet row-group pruning, or -1 when ineligible
+    private final int topKScanColumn;
+    private final int topKScanColumnType;
     // what the execution measures as EXPLAIN ANALYZE runs it, or null
     private @Nullable PlanAnalysis analysis;
     // the LIMIT of the open execution ends an input in the order of the first key
@@ -156,8 +159,46 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         this.ties = ties;
         this.rowBytes = BatchCopier.forExecution(metadata).fixedRowBytes();
         this.bounds = bounds;
+        int pruneCol = -1;
+        int pruneColType = ColumnType.UNDEFINED;
+        if (bounds != null && keys.size() > 0 && segment != null && !ties.isMirrored()) {
+            final int firstKeyCol = keyColumn(0);
+            final int scanCol = segment.mapTopKPruneScanColumn(firstKeyCol);
+            if (scanCol >= 0) {
+                final int scanType = segment.getTopKPruneScanColumnType(scanCol);
+                if (isTopKPrunableKey(metadata.getColumnType(firstKeyCol), scanType)) {
+                    pruneCol = scanCol;
+                    pruneColType = scanType;
+                }
+            }
+        }
+        this.topKScanColumn = pruneCol;
+        this.topKScanColumnType = pruneColType;
         this.memory = memory;
         this.description = new KeptBlock(memory);
+    }
+
+    private static boolean isTopKPrunableKey(int keyType, int scanType) {
+        final int keyTag = ColumnType.tagOf(keyType);
+        final boolean isSupportedTag = switch (keyTag) {
+            case ColumnType.LONG,
+                 ColumnType.TIMESTAMP,
+                 ColumnType.DATE,
+                 ColumnType.INT,
+                 ColumnType.SHORT,
+                 ColumnType.BYTE,
+                 ColumnType.IPv4 -> true;
+            default -> false;
+        };
+        if (!isSupportedTag) {
+            return false;
+        }
+        if (ColumnType.setDesignatedTimestampBit(keyType, false) == ColumnType.setDesignatedTimestampBit(scanType, false)) {
+            return true;
+        }
+        final int scanTag = ColumnType.tagOf(scanType);
+        return (scanTag == ColumnType.LONG && (keyTag == ColumnType.TIMESTAMP || keyTag == ColumnType.DATE))
+                || ((scanTag == ColumnType.TIMESTAMP || scanTag == ColumnType.DATE) && keyTag == ColumnType.LONG);
     }
 
     /**
@@ -438,6 +479,9 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         } else {
             NativeOrderBy.renew(orderBy, description);
         }
+        if (topKScanColumn >= 0 && limit > 0 && orderBy != 0 && segment != null) {
+            segment.setTopKPruner(orderBy, topKScanColumn, topKScanColumnType);
+        }
         needsInput = true;
     }
 
@@ -529,6 +573,9 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
      * Plans the next round of the drivers, and completes the order when none follows, see {@link PipelineSink#combine}.
      */
     private int nextRound() {
+        if (segment != null && topKScanColumn >= 0) {
+            segment.clearTopKPruner();
+        }
         if (isComplete) {
             // the drivers freed the rows that the LIMIT left out
             return 0;
@@ -651,6 +698,9 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
     }
 
     @Nullable Throwable release(@Nullable Throwable failure) {
+        if (segment != null && topKScanColumn >= 0) {
+            segment.clearTopKPruner();
+        }
         metrics = null;
         if (memory == null || !isComplete || failure != null) {
             // the operator may have stopped half way

@@ -91,6 +91,10 @@ impl DecodeProgress {
         self.generation
     }
 
+    pub(crate) fn is_descending(&self) -> bool {
+        self.is_descending
+    }
+
     /// Forgets where the decodes stand, as [`Self::forget`] does, for windows that ascend, or
     /// descend when `is_descending`.
     pub fn begin(&mut self, is_descending: bool) {

@@ -99,6 +99,22 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Whether this operator attaches Parquet dictionary conjuncts to the scan source, so when dictionaries decide its
+     * filter predicate this stage reads no columns from the decoded batch.
+     */
+    default boolean hasDictionaryFilter() {
+        return false;
+    }
+
+    /**
+     * Returns the input column whose raw value and ordering equal output column {@code outputColumn}
+     * (including bit-identical casts such as {@code LONG <-> TIMESTAMP/DATE}), or {@link BatchTraits#COMPUTED}.
+     */
+    default int identityOrderInputColumn(int outputColumn) {
+        return traits().inputColumn(outputColumn);
+    }
+
+    /**
      * Whether a {@link #isNative native} operator takes the batch that the source of its chain just delivered by itself, as
      * it does with it what the Rust engine does not.
      */

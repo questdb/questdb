@@ -132,7 +132,7 @@ impl Bar {
     }
 
     /// The word, or `None` when no driver has as many rows as the sort keeps.
-    fn word(&self, limit: &Limit) -> Option<u64> {
+    pub(crate) fn word(&self, limit: &Limit) -> Option<u64> {
         // the word tells all by itself, and an old one only drops fewer rows
         let word = self.word.load(Relaxed);
         (word != limit.open_word()).then_some(word)

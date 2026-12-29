@@ -196,6 +196,11 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
     }
 
     @Override
+    public boolean hasDictionaryFilter() {
+        return configuredDictionaries != null;
+    }
+
+    @Override
     public boolean addReadColumns(IntHashSet columns) {
         if (configuredLateRows != null) {
             configuredLateRows.addColumns(columns);

@@ -256,6 +256,11 @@ impl Sort {
         self.phases.renew(limit, expected_rows);
     }
 
+    /// The current atomic Top-K bar word, or `None` when no driver has compacted `limit` rows yet.
+    pub fn bar_word(&self) -> Option<u64> {
+        self.phases.bar_word()
+    }
+
     /// The rows the drivers hold.
     pub fn row_count(&mut self) -> usize {
         self.phases.row_count()
@@ -453,6 +458,7 @@ trait Phases {
     fn renew(&mut self, limit: Limit, expected_rows: u64);
     fn peers(&mut self) -> &mut Peers;
     fn row_count(&mut self) -> usize;
+    fn bar_word(&self) -> Option<u64>;
     unsafe fn push(
         &self,
         keys: &SortKeys,
@@ -914,6 +920,10 @@ impl<E: Assemble + Peer> Phases for Sorter<E> {
     fn row_count(&mut self) -> usize {
         let drivers = self.drivers.iter_mut();
         drivers.map(|(_, driver)| driver.row_count()).sum()
+    }
+
+    fn bar_word(&self) -> Option<u64> {
+        self.bar.word(&self.limit)
     }
 
     unsafe fn push(

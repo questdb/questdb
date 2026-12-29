@@ -61,6 +61,24 @@ public interface RowRetention {
     }
 
     /**
+     * As {@link #retainRows(IntList, IntHashSet, Publishing, IntHashSet)}, where {@code decidedEarlyColumns} lists the
+     * scan columns needed when a dictionary filter decides the segment's filter predicate (omitting columns read only by
+     * that filter), or null to use {@code earlyColumns}.
+     */
+    default RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, @Nullable IntHashSet decidedEarlyColumns,
+                                    Publishing publishing, @Nullable IntHashSet toldColumns) {
+        return retainRows(columns, earlyColumns, publishing, toldColumns);
+    }
+
+    /**
+     * Whether {@link #retainRows} accepts {@link BatchTraits#COMPUTED} entries in {@code columns}, locating only
+     * pass-through scan columns while the consumer copies computed ones.
+     */
+    default boolean supportsComputedColumns() {
+        return false;
+    }
+
+    /**
      * How a consumer publishes the rows that it keeps.
      */
     enum Publishing {

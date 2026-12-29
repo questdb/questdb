@@ -26,6 +26,7 @@ package io.questdb.griffin.batch.scan;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReaderSnapshot;
 import io.questdb.cairo.read.FileReadPool;
 import io.questdb.cairo.read.FileReadQueue;
@@ -150,6 +151,11 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private long skippedRowGroups;
     private @Nullable DirectLongList tmpPruneRanges;
     private @Nullable DirectLongList tmpSliceRanges;
+    private @Nullable DirectLongList topKBoundScratch;
+    private @Nullable DirectLongList topKFilterList;
+    private volatile long topKOrderBy;
+    private int topKScanColumn = -1;
+    private int topKScanColumnType;
     private volatile @Nullable MemoryTracker tracker;
 
     public IoParquetScan(
@@ -255,6 +261,10 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         tmpPruneRanges = null;
         failure = Misc.freeBestEffort(failure, tmpSliceRanges);
         tmpSliceRanges = null;
+        failure = Misc.freeBestEffort(failure, topKBoundScratch);
+        topKBoundScratch = null;
+        failure = Misc.freeBestEffort(failure, topKFilterList);
+        topKFilterList = null;
         failure = Misc.freeObjListBestEffort(failure, conditions);
         failure = Misc.freeBestEffort(failure, factory);
         CairoException.rethrowCleanupFailure(failure);
@@ -276,6 +286,22 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     @Override
     public ColumnMapping getColumnMapping() {
         return columnMapping;
+    }
+
+    public int getColumnType(int columnIndex) {
+        return metadata.getColumnType(columnIndex);
+    }
+
+    public void setTopKPruner(long orderBy, int scanColumn, int scanColumnType) {
+        topKScanColumn = scanColumn;
+        topKScanColumnType = scanColumnType;
+        topKOrderBy = orderBy;
+    }
+
+    public void clearTopKPruner() {
+        topKOrderBy = 0;
+        topKScanColumn = -1;
+        topKScanColumnType = ColumnType.UNDEFINED;
     }
 
     @Override
@@ -412,6 +438,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         try {
             openWait.endPending();
             if (!isOpening) {
+                clearTopKPruner();
                 final SqlExecutionCircuitBreaker breaker = executionContext.getCircuitBreaker();
                 breaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 circuitBreaker = breaker;
@@ -909,19 +936,19 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private boolean canSkipRowGroup(int rowGroupIndex, ParquetFileDecoder decoder, boolean notifyDynamicListener) {
         if (!notifyDynamicListener) {
             try {
-                if (isDynamicFilterListPrepared) {
-                    return decoder.canSkipRowGroup(rowGroupIndex, combinedFilterList, dynamicFilterBufEnd);
+                if (isDynamicFilterListPrepared && decoder.canSkipRowGroup(rowGroupIndex, combinedFilterList, dynamicFilterBufEnd)) {
+                    return true;
                 }
-                if (isFilterListPrepared) {
-                    return decoder.canSkipRowGroup(rowGroupIndex, filterList, filterBufEnd);
+                if (isFilterListPrepared && decoder.canSkipRowGroup(rowGroupIndex, filterList, filterBufEnd)) {
+                    return true;
                 }
             } catch (CairoException ignored) {
                 return false;
             }
-            return false;
+            return canSkipByTopKBar(rowGroupIndex, decoder, false);
         }
         if (isDynamicFilterListPrepared) {
-            return ParquetRowGroupFilter.canSkipRowGroupWithDynamic(
+            if (ParquetRowGroupFilter.canSkipRowGroupWithDynamic(
                     rowGroupIndex,
                     decoder,
                     combinedFilterList,
@@ -931,12 +958,47 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                     dynamicStaticConditionCount,
                     dynamicSingleFilterScratch,
                     runtimeFilters
-            );
+            )) {
+                return true;
+            }
+            return canSkipByTopKBar(rowGroupIndex, decoder, true);
         }
         if (isFilterListPrepared) {
-            return ParquetRowGroupFilter.canSkipRowGroup(rowGroupIndex, decoder, filterList, filterBufEnd);
+            if (ParquetRowGroupFilter.canSkipRowGroup(rowGroupIndex, decoder, filterList, filterBufEnd)) {
+                return true;
+            }
         }
-        return false;
+        return canSkipByTopKBar(rowGroupIndex, decoder, true);
+    }
+
+    private boolean canSkipByTopKBar(int rowGroupIndex, ParquetFileDecoder decoder, boolean isCounted) {
+        final long orderBy = topKOrderBy;
+        if (orderBy == 0 || skipLeft != 0 || rowLo != 0 || rowHi != Long.MAX_VALUE
+                || rowGroupIndex < 0 || rowGroupIndex >= decoder.metadata().getRowGroupCount()) {
+            return false;
+        }
+        final int colIdx = columnMapping.getColumnIndex(topKScanColumn);
+        if (colIdx < 0 || colIdx >= decoder.getColumnCount()) {
+            return false;
+        }
+        if (ColumnType.setDesignatedTimestampBit(decoder.getColumnType(colIdx), false)
+                != ColumnType.setDesignatedTimestampBit(topKScanColumnType, false)) {
+            return false;
+        }
+        try {
+            if (topKBoundScratch == null) {
+                topKBoundScratch = new DirectLongList(2, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+            }
+            topKBoundScratch.reopen();
+            topKBoundScratch.setPos(2);
+            if (topKFilterList == null) {
+                topKFilterList = new DirectLongList(ParquetRowGroupFilter.LONGS_PER_FILTER, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+            }
+            topKFilterList.reopen();
+        } catch (CairoException ignored) {
+            return false;
+        }
+        return TableScan.evalTopKBarSkip(orderBy, colIdx, topKScanColumnType, rowGroupIndex, decoder, topKBoundScratch, topKFilterList, isCounted);
     }
 
     private int copyPrefetchColumns(IntHashSet target) {
@@ -1239,6 +1301,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         isDynamicFilterListPrepared = false;
         isFilterListPrepared = false;
         isEmptyByRuntimeFilter = false;
+        clearTopKPruner();
         filterBufEnd = 0;
         dynamicFilterBufEnd = 0;
         footerReadBytes = 0;

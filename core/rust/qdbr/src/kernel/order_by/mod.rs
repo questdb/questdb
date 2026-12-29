@@ -93,7 +93,7 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::symbols::{Symbols, SymbolsDesc};
-use crate::kernel::expr::types::SqlType;
+use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::held::TypedColumn;
 use crate::kernel::lists::Excess;
 use crate::kernel::order_by::rows::{Places, Shape, StoredRows};
@@ -102,10 +102,13 @@ use crate::kernel::progress::Progress;
 use crate::kernel::row_store::RowBatch;
 use crate::kernel::simd::Tier;
 use crate::kernel::sort::driver::{Limit, Refs};
-use crate::kernel::sort::encode::Input;
-use crate::kernel::sort::keys::{flags, KeyDesc, SortKeys, GROWING};
+use crate::kernel::sort::encode::{Direction, Input};
+use crate::kernel::sort::keys::{flags, KeyDesc, Kind, SortKeys, GROWING};
 use crate::kernel::sort::{Output, Sort};
 use crate::kernel::BATCH_ROWS;
+use crate::parquet_read::{
+    FILTER_OP_GE, FILTER_OP_IS_NULL, FILTER_OP_LE, FILTER_OP_NULL_MATCHING_FLAG,
+};
 use std::mem::{replace, MaybeUninit};
 use std::ops::Range;
 use std::slice;
@@ -625,6 +628,71 @@ impl OrderBy {
         // the rows it drops stay where they are, as the others keep their numbers
         // SAFETY: forwarded to the caller.
         unsafe { self.sort.compact(&self.keys, driver, None) }
+    }
+
+    /// Returns `(op_flags, bound_bits)` describing the current atomic Top-K bar on the first sort
+    /// key for Parquet row-group pruning, or `None` when no driver has tightened the bar yet or
+    /// the first key type cannot be pruned safely via min/max statistics.
+    ///
+    /// Pruning is strictly conservative: ties equal to `bound_bits` are always retained (`<=`/`>=`),
+    /// and SQL NULL placement (`NULLS FIRST` / `NULLS LAST`, `ASC` / `DESC`, positive / negative
+    /// `LIMIT`) is respected via `FILTER_OP_NULL_MATCHING_FLAG` and `FILTER_OP_IS_NULL`.
+    pub fn bar_bound(&self) -> Option<(u8, u64)> {
+        if self.is_reversed || self.limit.rows == u64::MAX || self.limit.rows == 0 {
+            return None;
+        }
+        let word = self.sort.bar_word()?;
+        let key = self.keys.keys().first()?;
+        if key.offset != 0 {
+            return None;
+        }
+        let is_first = self.limit.is_first;
+        let nulls_go_first = !key.is_desc ^ key.is_null_moved;
+        let keep_le = key.is_desc != is_first;
+        let nulls_survive = nulls_go_first == is_first;
+        let range_op = |with_nulls: bool| {
+            (if keep_le { FILTER_OP_LE } else { FILTER_OP_GE })
+                | if with_nulls {
+                    FILTER_OP_NULL_MATCHING_FLAG
+                } else {
+                    0
+                }
+        };
+        match (key.kind, key.ty.tag()) {
+            (Kind::Signed, tag::LONG | tag::TIMESTAMP | tag::DATE) => {
+                let raw = Direction::of(key, 64, 1 << 63).value(word) as i64;
+                if raw == i64::MIN {
+                    nulls_survive.then_some((FILTER_OP_IS_NULL, 0))
+                } else {
+                    Some((range_op(nulls_survive), raw as u64))
+                }
+            }
+            (Kind::Signed, tag::INT) => {
+                let raw = Direction::of(key, 32, 1 << 31).value(word >> 32) as i32;
+                if raw == i32::MIN {
+                    nulls_survive.then_some((FILTER_OP_IS_NULL, 0))
+                } else {
+                    Some((range_op(nulls_survive), raw as u32 as u64))
+                }
+            }
+            (Kind::Signed, tag::SHORT) => {
+                let raw = Direction::of(key, 16, 1 << 15).value(word >> 48) as i16 as i32;
+                Some((range_op(false), raw as u32 as u64))
+            }
+            (Kind::Signed, tag::BYTE) => {
+                let raw = Direction::of(key, 8, 1 << 7).value(word >> 56) as i8 as i32;
+                Some((range_op(false), raw as u32 as u64))
+            }
+            (Kind::Unsigned, tag::IPV4) => {
+                let raw = Direction::of(key, 32, 0).value(word >> 32) as i32;
+                if raw == 0 {
+                    nulls_survive.then_some((FILTER_OP_IS_NULL, 0))
+                } else {
+                    Some((range_op(nulls_survive), raw as u32 as u64))
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Whether the order may need a row of the morsel `morsel`, or of a later one, that no driver

@@ -475,9 +475,33 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
      * Maps each output column in {@code mapping} to the column of the scan it reads unchanged, or to
      * {@link BatchTraits#COMPUTED}, and adds the columns of the scan that the operators read themselves, those that they
      * compute columns from among them, to {@code readColumns}; false when an operator does not pass its rows on in order,
-     * or cannot tell what it reads.
+     * or cannot tell what it reads. When {@code decidedReadColumns} is non-null, it receives the subset of
+     * {@code readColumns} read by stages other than the dictionary-filtered stage.
      */
     final boolean mapScanColumns(IntList mapping, IntHashSet readColumns) {
+        return mapScanColumns(mapping, readColumns, null);
+    }
+
+    /**
+     * Maps output column {@code outputColumn} backward through identity-order stream stages to its scan column index,
+     * or returns {@link BatchTraits#COMPUTED} when an operator is not a stream or alters the column's values or order.
+     */
+    final int mapIdentityOrderScanColumn(int outputColumn) {
+        int column = outputColumn;
+        for (int i = operators.size() - 1; i >= 0; i--) {
+            final BatchOperator operator = operators.getQuick(i);
+            if (!operator.traits().isStream()) {
+                return BatchTraits.COMPUTED;
+            }
+            column = operator.identityOrderInputColumn(column);
+            if (column < 0) {
+                return BatchTraits.COMPUTED;
+            }
+        }
+        return column;
+    }
+
+    final boolean mapScanColumns(IntList mapping, IntHashSet readColumns, @Nullable IntHashSet decidedReadColumns) {
         final IntHashSet columns = new IntHashSet();
         for (int i = operators.size() - 1; i >= 0; i--) {
             final BatchOperator operator = operators.getQuick(i);
@@ -489,11 +513,15 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 final int column = mapping.getQuick(k);
                 mapping.setQuick(k, column < 0 ? BatchTraits.COMPUTED : traits.inputColumn(column));
             }
+            final boolean isDecidedStage = decidedReadColumns != null && operator.hasDictionaryFilter();
             for (int k = 0, n = columns.size(); k < n; k++) {
                 final int column = scanColumn(columns.get(k), i);
                 // what an operator below computes the others from is among the columns it reads
                 if (column >= 0) {
                     readColumns.add(column);
+                    if (decidedReadColumns != null && !isDecidedStage) {
+                        decidedReadColumns.add(column);
+                    }
                 }
             }
             columns.clear();

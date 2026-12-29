@@ -131,6 +131,11 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     }
 
     @Override
+    public boolean hasDictionaryFilter() {
+        return configuredDictionaries != null;
+    }
+
+    @Override
     public BatchTraits traits() {
         return traits;
     }

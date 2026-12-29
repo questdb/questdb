@@ -103,6 +103,10 @@ pub mod flags {
     pub const LOOKED_UP: u16 = 1 << 9;
     /// Every reader of this root takes compact 64-bit decimals, see [`layout::COMPACT`](crate::kernel::expr::input::layout::COMPACT).
     pub const COMPACT: u16 = 1 << 10;
+    /// Internal compile-time tag: instruction is a non-failing `col = NULL` / `col IS NULL` check on a direct column.
+    pub const IS_NULL_CHECK: u16 = 1 << 11;
+    /// Internal compile-time tag: instruction is a non-failing `col != NULL` / `col IS NOT NULL` check on a direct column.
+    pub const IS_NOT_NULL_CHECK: u16 = 1 << 12;
 }
 
 /// The most instructions a program holds, so that an index fits in a u16.
@@ -1124,12 +1128,13 @@ impl Builder {
             // a comparison of keys
             work = 1;
         }
+        let null_check_flag = self.null_check_flag(raw, &self.converted, can_fail);
         let instr = self.push(
             Instr {
                 op,
                 ty: raw.ty,
                 declared: raw.declared,
-                flags: raw.flags,
+                flags: raw.flags | null_check_flag,
                 position: raw.position,
                 first_arg,
                 first_imm,
@@ -1150,6 +1155,103 @@ impl Builder {
         )?;
         self.prepare(op, instr, setup_scope, raw.name)?;
         Ok(instr)
+    }
+
+    /// Returns [`flags::IS_NULL_CHECK`] or [`flags::IS_NOT_NULL_CHECK`] when `raw` is a
+    /// non-failing direct-column equality check against a compile-time NULL constant, or `0`.
+    fn null_check_flag(&self, raw: &RawInstr, converted: &[u16], can_fail: bool) -> u16 {
+        if can_fail || raw.ty.tag() != tag::BOOLEAN {
+            return 0;
+        }
+        if raw.name == "NOT" && converted.len() == 1 {
+            if let Some(arg) = self.instrs.get(converted[0] as usize) {
+                if arg.flags & flags::IS_NULL_CHECK != 0 {
+                    return flags::IS_NOT_NULL_CHECK;
+                }
+                if arg.flags & flags::IS_NOT_NULL_CHECK != 0 {
+                    return flags::IS_NULL_CHECK;
+                }
+            }
+            return 0;
+        }
+        if converted.len() != 2 {
+            return 0;
+        }
+        if !matches!(
+            raw.name,
+            "EQ_VARCHAR"
+                | "EQ_STR"
+                | "EQ_VARCHAR_STR"
+                | "EQ_BINARY"
+                | "EQ_INT"
+                | "EQ_LONG"
+                | "EQ_DATE"
+                | "EQ_TIMESTAMP"
+                | "EQ_IPV4"
+                | "EQ_FLOAT"
+                | "EQ_DOUBLE"
+                | "EQ_UUID"
+                | "EQ_LONG128"
+                | "EQ_LONG256"
+                | "EQ_GEOHASH"
+                | "EQ_DECIMAL"
+        ) {
+            return 0;
+        }
+        for (col_at, null_at) in [(0, 1), (1, 0)] {
+            let Some(col_instr) = self.instrs.get(converted[col_at] as usize) else {
+                continue;
+            };
+            if !matches!(col_instr.op, Op::Column { .. }) {
+                continue;
+            }
+            if self.is_constant_null_instr(converted[null_at])
+                || raw
+                    .args
+                    .get(null_at)
+                    .is_some_and(|&arg| self.is_constant_null_instr(arg))
+            {
+                return if raw.flags & flags::NEGATED != 0 {
+                    flags::IS_NOT_NULL_CHECK
+                } else {
+                    flags::IS_NULL_CHECK
+                };
+            }
+        }
+        0
+    }
+
+    fn is_constant_null_instr(&self, index: u16) -> bool {
+        let Some(instr) = self.instrs.get(index as usize) else {
+            return false;
+        };
+        let Op::Constant { at } = instr.op else {
+            return false;
+        };
+        if !instr.is_leaf() {
+            return false;
+        }
+        match instr.ty.tag() {
+            tag::NULL => return true,
+            tag::BOOLEAN | tag::BYTE | tag::SHORT | tag::CHAR => return false,
+            _ => {}
+        }
+        let Some(width) = instr.ty.vector_width() else {
+            return false;
+        };
+        let Some(constant) = self.constants.borrow().get(at as usize).copied() else {
+            return false;
+        };
+        let mut bytes = [0u8; MAX_WIDTH];
+        for (dst, word) in bytes.as_chunks_mut().0.iter_mut().zip(constant) {
+            *dst = word.to_le_bytes();
+        }
+        match instr.ty.tag() {
+            tag::FLOAT => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).is_nan(),
+            tag::DOUBLE => f64::from_le_bytes(bytes[..8].try_into().unwrap()).is_nan(),
+            _ => crate::kernel::expr::types::null_bytes(instr.ty)
+                .is_some_and(|null| bytes.get(..width) == null.get(..width)),
+        }
     }
 
     /// Records the kernel that instruction `instr`, a call of `name`, prepares, if it does,

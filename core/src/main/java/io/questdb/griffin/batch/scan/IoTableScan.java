@@ -586,11 +586,22 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
      */
     @Override
     public RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, Publishing publishing) {
+        return retainRows(columns, earlyColumns, null, publishing, null);
+    }
+
+    @Override
+    public RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, @Nullable IntHashSet decidedEarlyColumns,
+                                   Publishing publishing, @Nullable IntHashSet toldColumns) {
         if (retainer != null) {
             throw new IllegalStateException("table scan rows are retained already");
         }
-        retainer = new IoRetainedRows(this, configuration, columns, earlyColumns, publishing == Publishing.SCAN_ORDER);
+        retainer = new IoRetainedRows(this, configuration, columns, earlyColumns, decidedEarlyColumns, publishing == Publishing.SCAN_ORDER);
         return retainer;
+    }
+
+    @Override
+    public boolean supportsComputedColumns() {
+        return true;
     }
 
     @Override

@@ -62,6 +62,14 @@ interface MorselFrames {
     @Nullable IntHashSet earlyColumns();
 
     /**
+     * The subset of {@link #earlyColumns()} needed when a dictionary filter decides the segment's filter predicate
+     * (omitting columns read only by that filter), or {@link #earlyColumns()} when no narrower set applies.
+     */
+    default @Nullable IntHashSet decidedEarlyColumns() {
+        return earlyColumns();
+    }
+
+    /**
      * The columns of the scan in the table.
      */
     ColumnMapping getColumnMapping();
@@ -91,6 +99,14 @@ interface MorselFrames {
     long getUpdateTxn();
 
     boolean isBackward();
+
+    /**
+     * Whether the scan has a small row bound or brief consumer demand so cross-row-group {@code mmap} lookahead should
+     * be suppressed to avoid prefetching past early-stop limits.
+     */
+    default boolean isBriefScan() {
+        return false;
+    }
 
     default boolean isExternal() {
         return false;

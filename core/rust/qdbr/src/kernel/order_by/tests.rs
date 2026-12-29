@@ -2517,3 +2517,222 @@ fn trim_extra_drivers_drops_non_zero_drivers_and_allows_renew() {
     drop(order_by);
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn bar_bound_covers_types_orders_nulls_limits_and_multi_key() {
+    use crate::parquet_read::{
+        FILTER_OP_GE, FILTER_OP_IS_NULL, FILTER_OP_LE, FILTER_OP_NULL_MATCHING_FLAG,
+    };
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0xB4B0_0D51);
+
+    // 1. Unlimited sort never exposes a bar bound.
+    {
+        let rows: Vec<Row> = (0..100i64).map(|i| vec![long(i)]).collect();
+        let rel = Relation::new(vec![SqlType::LONG], rows, 1, &mut rng);
+        let q_unlim = Query::new(rel, vec![(0, Order::default())], vec![0]);
+        let ob = q_unlim.operator(1, &alloc).unwrap();
+        q_unlim.push(&ob, 0, 0, 0..100, &mut rng).unwrap();
+        assert_eq!(ob.bar_bound(), None);
+    }
+
+    // 2. Before compaction (< 2 * limit rows), bar_bound is None; after compaction it activates.
+    {
+        let rows: Vec<Row> = (0..50i64).map(|i| vec![long(100 - i)]).collect();
+        let rel = Relation::new(vec![SqlType::LONG], rows, 1, &mut rng);
+        let mut q = Query::new(rel, vec![(0, Order::default())], vec![0]);
+        q.limit = Limit { rows: 10, is_first: true, is_presorted: false };
+        let ob = q.operator(1, &alloc).unwrap();
+        q.push(&ob, 0, 0, 0..15, &mut rng).unwrap();
+        assert_eq!(ob.bar_bound(), None);
+        q.push(&ob, 0, 1, 15..50, &mut rng).unwrap();
+        assert_eq!(
+            ob.bar_bound(),
+            Some((FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG, 60u64))
+        );
+    }
+
+    // 3. All 4 (ASC/DESC) x (NULLS FIRST/LAST) x (is_first true/false) combinations on LONG with NULLs.
+    let orders = [
+        Order { is_desc: false, nulls_first: Some(true) },
+        Order { is_desc: false, nulls_first: Some(false) },
+        Order { is_desc: true, nulls_first: Some(true) },
+        Order { is_desc: true, nulls_first: Some(false) },
+    ];
+    for &order in &orders {
+        for is_first in [true, false] {
+            let mut rows: Vec<Row> =
+                vec![vec![null_of(SqlType::LONG)], vec![null_of(SqlType::LONG)]];
+            for i in 1..=30i64 {
+                rows.push(vec![long(i * 10)]);
+            }
+            let rel = Relation::new(vec![SqlType::LONG], rows, 1, &mut rng);
+            let mut q = Query::new(rel, vec![(0, order)], vec![0]);
+            q.limit = Limit { rows: 5, is_first, is_presorted: false };
+            let ob = q.operator(1, &alloc).unwrap();
+            q.push(&ob, 0, 0, 0..32, &mut rng).unwrap();
+
+            let nulls_go_first = order.nulls_first.unwrap();
+            let keep_le = order.is_desc != is_first;
+            let nulls_survive = nulls_go_first == is_first;
+            let expected_val: i64 = match (keep_le, nulls_survive) {
+                (true, true) => 30,
+                (true, false) => 50,
+                (false, true) => 280,
+                (false, false) => 260,
+            };
+            let expected_op = (if keep_le { FILTER_OP_LE } else { FILTER_OP_GE })
+                | if nulls_survive {
+                    FILTER_OP_NULL_MATCHING_FLAG
+                } else {
+                    0
+                };
+            assert_eq!(
+                ob.bar_bound(),
+                Some((expected_op, expected_val as u64)),
+                "order={order:?}, is_first={is_first}"
+            );
+
+            // All-NULL winning bar: 20 NULLs + 10 non-NULLs -> limit 5 puts bar on NULL.
+            let mut null_heavy: Vec<Row> = (0..20).map(|_| vec![null_of(SqlType::LONG)]).collect();
+            for i in 1..=10i64 {
+                null_heavy.push(vec![long(i * 10)]);
+            }
+            let rel_n = Relation::new(vec![SqlType::LONG], null_heavy, 1, &mut rng);
+            let mut q_n = Query::new(rel_n, vec![(0, order)], vec![0]);
+            q_n.limit = Limit { rows: 5, is_first, is_presorted: false };
+            let ob_n = q_n.operator(1, &alloc).unwrap();
+            q_n.push(&ob_n, 0, 0, 0..30, &mut rng).unwrap();
+            if nulls_survive {
+                assert_eq!(
+                    ob_n.bar_bound(),
+                    Some((FILTER_OP_IS_NULL, 0)),
+                    "NULL bar at winning end: order={order:?}, is_first={is_first}"
+                );
+            } else {
+                assert!(ob_n.bar_bound().is_some());
+            }
+        }
+    }
+
+    // 4. All supported scalar types: TIMESTAMP, DATE, INT, SHORT, BYTE, IPV4.
+    {
+        let cases: &[(SqlType, Vec<Row>, u8, u64)] = &[
+            (
+                SqlType::of(tag::TIMESTAMP as i32),
+                (1..=30i64)
+                    .map(|i| vec![Some((i * 100).to_le_bytes().to_vec())])
+                    .collect(),
+                FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG,
+                500u64,
+            ),
+            (
+                SqlType::TIMESTAMP_NANO,
+                (1..=30i64)
+                    .map(|i| vec![Some((i * 100).to_le_bytes().to_vec())])
+                    .collect(),
+                FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG,
+                500u64,
+            ),
+            (
+                SqlType::DATE,
+                (1..=30i64)
+                    .map(|i| vec![Some((i * 1000).to_le_bytes().to_vec())])
+                    .collect(),
+                FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG,
+                5000u64,
+            ),
+            (
+                SqlType::INT,
+                (-15..15i32)
+                    .map(|i| vec![Some(i.to_le_bytes().to_vec())])
+                    .collect(),
+                FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG,
+                (-11i32) as u32 as u64,
+            ),
+            (
+                SqlType::SHORT,
+                (-15..15i16)
+                    .map(|i| vec![Some(i.to_le_bytes().to_vec())])
+                    .collect(),
+                FILTER_OP_LE,
+                (-11i32) as u32 as u64,
+            ),
+            (
+                SqlType::BYTE,
+                (-15..15i8)
+                    .map(|i| vec![Some(i.to_le_bytes().to_vec())])
+                    .collect(),
+                FILTER_OP_LE,
+                (-11i32) as u32 as u64,
+            ),
+            (
+                SqlType::IPV4,
+                (1..=30u32)
+                    .map(|i| vec![Some((0x0A00_0000u32 + i).to_le_bytes().to_vec())])
+                    .collect(),
+                FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG,
+                0x0A00_0005u64,
+            ),
+        ];
+        for (ty, rows, expected_op, expected_bits) in cases {
+            let rel = Relation::new(vec![*ty], rows.clone(), 1, &mut rng);
+            let mut q = Query::new(rel, vec![(0, Order::default())], vec![0]);
+            q.limit = Limit { rows: 5, is_first: true, is_presorted: false };
+            let ob = q.operator(1, &alloc).unwrap();
+            q.push(&ob, 0, 0, 0..rows.len(), &mut rng).unwrap();
+            assert_eq!(
+                ob.bar_bound(),
+                Some((*expected_op, *expected_bits)),
+                "type={ty}"
+            );
+        }
+    }
+
+    // 5. Multi-key sorts: Fixed (INT + LONG packed into word 0) and Variable (LONG + VARCHAR, Q26 shape).
+    {
+        let rows: Vec<Row> = (0..40i32)
+            .map(|i| vec![Some((i / 4).to_le_bytes().to_vec()), long((40 - i) as i64)])
+            .collect();
+        let rel = Relation::new(vec![SqlType::INT, SqlType::LONG], rows, 1, &mut rng);
+        let mut q = Query::new(
+            rel,
+            vec![(0, Order::default()), (1, Order::default())],
+            vec![0, 1],
+        );
+        q.limit = Limit { rows: 6, is_first: true, is_presorted: false };
+        let ob = q.operator(1, &alloc).unwrap();
+        q.push(&ob, 0, 0, 0..40, &mut rng).unwrap();
+        assert_eq!(
+            ob.bar_bound(),
+            Some((FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG, 1u64))
+        );
+
+        let rows_q26: Vec<Row> = (0..50i64)
+            .map(|i| {
+                vec![
+                    long(1000 + (i / 3)),
+                    Some(format!("search_phrase_{:02}", 50 - i).into_bytes()),
+                ]
+            })
+            .collect();
+        let rel_q26 = Relation::new(vec![SqlType::LONG, SqlType::VARCHAR], rows_q26, 1, &mut rng);
+        let mut q26 = Query::new(
+            rel_q26,
+            vec![(0, Order::default()), (1, Order::default())],
+            vec![0, 1],
+        );
+        q26.limit = Limit { rows: 10, is_first: true, is_presorted: false };
+        let ob26 = q26.operator(1, &alloc).unwrap();
+        q26.push(&ob26, 0, 0, 0..50, &mut rng).unwrap();
+        assert_eq!(
+            ob26.bar_bound(),
+            Some((FILTER_OP_LE | FILTER_OP_NULL_MATCHING_FLAG, 1003u64))
+        );
+    }
+
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

@@ -31,6 +31,7 @@ import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
+import io.questdb.griffin.batch.kernel.NativeOrderBy;
 import io.questdb.cairo.AbstractFullPartitionFrameCursor;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
@@ -70,13 +71,17 @@ import io.questdb.griffin.engine.lv.LiveViewPageFrameCursor;
 import io.questdb.griffin.engine.lv.LiveViewRouting;
 import io.questdb.griffin.engine.table.BwdTableReaderPageFrameCursor;
 import io.questdb.griffin.engine.table.FwdTableReaderPageFrameCursor;
+import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.griffin.engine.table.parquet.ParquetRowGroupSkipper;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -157,8 +162,16 @@ public final class TableScan extends AbstractTableScan {
     private @Nullable SqlExecutionContext openContext;
     private @Nullable PartitionFrameCursor origPartitionFrameCursor;
     private boolean isAllNativeOpen;
+    private volatile boolean isBriefDemand;
     private boolean isIndexOpen;
     private boolean isSamplingIndex;
+    private int lastTopKSkippedPartition = -1;
+    private int lastTopKSkippedRowGroup = -1;
+    private @Nullable DirectLongList topKBoundScratch;
+    private @Nullable DirectLongList topKFilterList;
+    private long topKOrderBy;
+    private int topKScanColumn = -1;
+    private int topKScanColumnType;
 
     /**
      * The scan of the frames of a table that {@code readPath} keeps on them, see {@link ReadPathPolicy}. Owns
@@ -237,6 +250,8 @@ public final class TableScan extends AbstractTableScan {
         Misc.free(frames);
         Misc.free(index);
         retainer = Misc.free(retainer);
+        topKBoundScratch = Misc.free(topKBoundScratch);
+        topKFilterList = Misc.free(topKFilterList);
     }
 
     @Override
@@ -344,6 +359,10 @@ public final class TableScan extends AbstractTableScan {
         return metadata.getColumnCount();
     }
 
+    public int getColumnType(int columnIndex) {
+        return metadata.getColumnType(columnIndex);
+    }
+
     @Override
     public @Nullable int[] getCoveringMapping() {
         return index != null ? index.getCoveringMapping() : null;
@@ -426,7 +445,9 @@ public final class TableScan extends AbstractTableScan {
     @Override
     public void open(SqlExecutionContext executionContext) throws SqlException {
         isAllNativeOpen = false;
+        isBriefDemand = false;
         isIndexOpen = false;
+        clearTopKPruner();
         origPartitionFrameCursor = null;
         openContext = runtimeFilters.hasFilters() ? executionContext : null;
         runtimeFilters.resetForOpen(!isSamplingIndex);
@@ -606,12 +627,23 @@ public final class TableScan extends AbstractTableScan {
      */
     @Override
     public ScanRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, Publishing publishing) {
-        return retain(new ScanRows(this, columns, earlyColumns, publishing, false, null));
+        return retain(new ScanRows(this, columns, earlyColumns, null, publishing, false, null));
     }
 
     @Override
     public ScanRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, Publishing publishing, @Nullable IntHashSet toldColumns) {
-        return retain(new ScanRows(this, columns, earlyColumns, publishing, false, toldColumns));
+        return retain(new ScanRows(this, columns, earlyColumns, null, publishing, false, toldColumns));
+    }
+
+    @Override
+    public ScanRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, @Nullable IntHashSet decidedEarlyColumns,
+                               Publishing publishing, @Nullable IntHashSet toldColumns) {
+        return retain(new ScanRows(this, columns, earlyColumns, decidedEarlyColumns, publishing, false, toldColumns));
+    }
+
+    @Override
+    public boolean supportsComputedColumns() {
+        return true;
     }
 
     /**
@@ -629,7 +661,7 @@ public final class TableScan extends AbstractTableScan {
      */
     ScanRows retainIndexRows() {
         assert index != null;
-        return retain(new ScanRows(this, null, null, Publishing.ANY_ORDER, true, null));
+        return retain(new ScanRows(this, null, null, null, Publishing.ANY_ORDER, true, null));
     }
 
     /**
@@ -650,6 +682,11 @@ public final class TableScan extends AbstractTableScan {
     @Override
     public @Nullable IntHashSet earlyColumns() {
         return retainer != null ? retainer.getEarlyColumns() : null;
+    }
+
+    @Override
+    public @Nullable IntHashSet decidedEarlyColumns() {
+        return retainer != null ? retainer.getDecidedEarlyColumns() : null;
     }
 
     /**
@@ -691,7 +728,9 @@ public final class TableScan extends AbstractTableScan {
             index.release();
         }
         isAllNativeOpen = false;
+        isBriefDemand = false;
         isIndexOpen = false;
+        clearTopKPruner();
         Throwable failure = null;
         if (origPartitionFrameCursor != null && pageFrameCursor != null) {
             pageFrameCursor.swapPartitionFrameCursor(origPartitionFrameCursor);
@@ -811,6 +850,31 @@ public final class TableScan extends AbstractTableScan {
     @Override
     public ColumnMapping getColumnMapping() {
         return openCursor.getColumnMapping();
+    }
+
+    @Override
+    public boolean isBriefScan() {
+        return isBriefDemand || (rowHi - rowLo) <= MORSEL_ROW_LIMIT;
+    }
+
+    public void setBriefDemand(boolean isBrief) {
+        isBriefDemand = isBrief;
+    }
+
+    public void setTopKPruner(long orderBy, int scanColumn, int scanColumnType) {
+        topKOrderBy = orderBy;
+        topKScanColumn = scanColumn;
+        topKScanColumnType = scanColumnType;
+        lastTopKSkippedPartition = -1;
+        lastTopKSkippedRowGroup = -1;
+    }
+
+    public void clearTopKPruner() {
+        topKOrderBy = 0;
+        topKScanColumn = -1;
+        topKScanColumnType = ColumnType.UNDEFINED;
+        lastTopKSkippedPartition = -1;
+        lastTopKSkippedRowGroup = -1;
     }
 
     @Override
@@ -1589,6 +1653,9 @@ public final class TableScan extends AbstractTableScan {
                 skipLeft -= rowCount;
                 continue;
             }
+            if (topKOrderBy != 0 && next.getFormat() == PartitionFormat.PARQUET && canSkipByTopKBar(next)) {
+                continue;
+            }
             frame = next;
             boolean hasRows = true;
             if (index != null) {
@@ -1630,6 +1697,136 @@ public final class TableScan extends AbstractTableScan {
         analyzedLastParquetPartition = -1;
         analyzedLastParquetRowGroup = -1;
         analyzedLastFrameSerial = -1;
+        lastTopKSkippedPartition = -1;
+        lastTopKSkippedRowGroup = -1;
+    }
+
+    private boolean canSkipByTopKBar(PageFrame next) {
+        if (tailCursor != null || index != null || skipLeft != 0 || rowLo != 0 || rowHi != Long.MAX_VALUE
+                || requestedRowIds == RowIds.ORDINAL || next.getPartitionFrameState() != 0) {
+            return false;
+        }
+        final int rg = next.getParquetRowGroup();
+        if (rg < 0) {
+            return false;
+        }
+        final int partIdx = next.getPartitionIndex();
+        if (partIdx == lastTopKSkippedPartition && rg == lastTopKSkippedRowGroup) {
+            return true;
+        }
+        final ParquetDecoder decoder = next.getParquetDecoder();
+        final ParquetRowGroupSkipper skipper;
+        final int pqColIdx;
+        final int pqColType;
+        if (decoder instanceof ParquetFileDecoder fileDecoder) {
+            if (rg >= fileDecoder.metadata().getRowGroupCount()) {
+                return false;
+            }
+            final int colIdx = openCursor.getColumnMapping().getColumnIndex(topKScanColumn);
+            if (colIdx < 0 || colIdx >= fileDecoder.getColumnCount()) {
+                return false;
+            }
+            skipper = fileDecoder;
+            pqColIdx = colIdx;
+            pqColType = fileDecoder.getColumnType(colIdx);
+        } else if (decoder instanceof ParquetPartitionDecoder partDecoder) {
+            final ParquetMetaFileReader meta = partDecoder.metadata();
+            if (rg >= meta.getRowGroupCount()) {
+                return false;
+            }
+            final ColumnMapping mapping = openCursor.getColumnMapping();
+            final int writerIdx = mapping.getWriterIndex(topKScanColumn);
+            final int origIdx = mapping.getOriginalWriterIndex(topKScanColumn);
+            int found = -1;
+            for (int f = 0, metaCols = meta.getColumnCount(); f < metaCols; f++) {
+                final int colId = meta.getColumnId(f);
+                if (colId == writerIdx || (origIdx >= 0 && colId == origIdx)) {
+                    found = f;
+                    break;
+                }
+            }
+            if (found < 0) {
+                return false;
+            }
+            skipper = meta;
+            pqColIdx = found;
+            pqColType = meta.getColumnType(found);
+        } else {
+            return false;
+        }
+        if (ColumnType.setDesignatedTimestampBit(pqColType, false) != ColumnType.setDesignatedTimestampBit(topKScanColumnType, false)) {
+            return false;
+        }
+        try {
+            if (topKBoundScratch == null) {
+                topKBoundScratch = new DirectLongList(2, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+            }
+            topKBoundScratch.reopen();
+            topKBoundScratch.setPos(2);
+            if (topKFilterList == null) {
+                topKFilterList = new DirectLongList(ParquetRowGroupFilter.LONGS_PER_FILTER, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+            }
+            topKFilterList.reopen();
+        } catch (CairoException ignored) {
+            return false;
+        }
+        final boolean isSkipped = evalTopKBarSkip(
+                topKOrderBy,
+                pqColIdx,
+                topKScanColumnType,
+                rg,
+                skipper,
+                topKBoundScratch,
+                topKFilterList,
+                true
+        );
+        if (isSkipped) {
+            lastTopKSkippedPartition = partIdx;
+            lastTopKSkippedRowGroup = rg;
+            if (analysis != null) {
+                analyzedSkippedRowGroups++;
+            }
+        }
+        return isSkipped;
+    }
+
+    static boolean evalTopKBarSkip(
+            long orderBy,
+            int pqColIdx,
+            int scanColumnType,
+            int rg,
+            ParquetRowGroupSkipper skipper,
+            DirectLongList boundScratch,
+            DirectLongList filterList,
+            boolean isCounted
+    ) {
+        final long scratchAddr = boundScratch.getAddress();
+        if (!NativeOrderBy.barBound(orderBy, scratchAddr)) {
+            return false;
+        }
+        final int opFlags = (int) Unsafe.getLong(scratchAddr);
+        final int baseOp = opFlags & ~ParquetRowGroupFilter.NULL_MATCHING_OP_FLAG;
+        final int count = baseOp == PushdownFilterCondition.OP_IS_NULL ? 0 : 1;
+        final long valuesPtr = count == 0 ? 0 : scratchAddr + Long.BYTES;
+        final long bufEnd = count == 0 ? 0 : scratchAddr + 2L * Long.BYTES;
+        if (count > 0) {
+            final int tag = ColumnType.tagOf(scanColumnType);
+            if (tag == ColumnType.INT || tag == ColumnType.SHORT || tag == ColumnType.BYTE || tag == ColumnType.IPv4) {
+                Unsafe.putInt(valuesPtr, (int) Unsafe.getLong(valuesPtr));
+            }
+        }
+        filterList.clear();
+        filterList.add(ParquetRowGroupFilter.encodeColumnCountAndOp(pqColIdx, count, opFlags));
+        filterList.add(valuesPtr);
+        filterList.add(scanColumnType);
+        if (isCounted) {
+            return ParquetRowGroupFilter.canSkipRowGroup(rg, skipper, filterList, bufEnd);
+        }
+        try {
+            return skipper.canSkipRowGroup(rg, filterList, bufEnd);
+        } catch (CairoException ignored) {
+            return false;
+        }
     }
 
     @Override

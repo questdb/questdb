@@ -129,6 +129,22 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
     }
 }
 
+/// Sets the maximum number of upcoming row groups to prefetch ahead via `MADV_WILLNEED` on
+/// `mmap` scans through `ctx`, see `DecodeContext::prefetch_lookahead_rgs`. Set to `0` on brief
+/// or small-`LIMIT` early-stop scans.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_setPrefetchLookaheadRgs(
+    _env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    max_lookahead_rgs: jni::sys::jint,
+) {
+    if let Some(ctx) = unsafe { ctx.as_mut() } {
+        ctx.prefetch_lookahead_rgs =
+            max_lookahead_rgs.clamp(0, DecodeContext::MAX_PREFETCH_LOOKAHEAD_RGS as i32) as u8;
+    }
+}
+
 /// Sets the per-slot bitset of columns requesting `LAYOUT_DICT` dictionary-code output
 /// for the next decode call through `ctx`, or clears it when `words_ptr` is null or
 /// `word_count <= 0`, see `DecodeContext::dict_columns_ptr`.

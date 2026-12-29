@@ -83,6 +83,10 @@ final class ScanRows implements RetainedRows {
     private final ObjList<DecodedFrames> decodedFrames = new ObjList<>(0);
     // the columns of a decoded frame the scan decodes first, the others decoding as the consumer publishes, or null
     private final @Nullable IntHashSet earlyColumns;
+    // the subset of earlyColumns needed when a dictionary filter decides the segment's filter predicate, or null
+    private final @Nullable IntHashSet decidedEarlyColumns;
+    // the subset of decidedEarlyColumns plus copied narrow columns when isNarrowCopied is true
+    private final IntHashSet decidedReadColumns = new IntHashSet();
     private final ObjList<Fetch> fetches = new ObjList<>(0);
     private final PageFrameAddressCache frames = new PageFrameAddressCache();
     private final KeptLists frameLists = new KeptLists() {
@@ -108,8 +112,12 @@ final class ScanRows implements RetainedRows {
     };
     // the deferred rows of an index read, which a scan records only over Parquet partitions, see #bind
     private final boolean isIndexRows;
-    // the columns a Parquet frame decodes for a consumer that publishes its rows in scan order, null for every column
-    private final @Nullable IntHashSet projection;
+    // whether the consumer publishes its rows in scan order (one fetch per frame, unsynchronized)
+    private final boolean isScanOrder;
+    // the located scan columns decoded during late fetch when fewer than all scan columns are located
+    private final IntHashSet locatedProjection = new IntHashSet();
+    // the projection passed to PageFrameMemoryPool for the open execution, or null for every column
+    private @Nullable IntHashSet fetchProjection;
     private final RowRetention.Publishing publishing;
     // the columns that the open scan decodes first where the consumer copies its narrow ones
     private final IntHashSet readColumns = new IntHashSet();
@@ -140,22 +148,30 @@ final class ScanRows implements RetainedRows {
      * {@code earlyColumns}: those that the consumer reads to choose and order its rows. For a consumer that publishes its
      * rows in scan order, a Parquet frame decodes only the published columns, one frame at a time.
      */
-    ScanRows(TableScan scan, @Nullable IntList columns, @Nullable IntHashSet earlyColumns, RowRetention.Publishing publishing,
-             boolean isIndexRows, @Nullable IntHashSet toldColumns) {
+    ScanRows(TableScan scan, @Nullable IntList columns, @Nullable IntHashSet earlyColumns, @Nullable IntHashSet decidedEarlyColumns,
+             RowRetention.Publishing publishing, boolean isIndexRows, @Nullable IntHashSet toldColumns) {
         assert publishing != RowRetention.Publishing.SCAN_ORDER || columns != null;
         this.scan = scan;
         this.columns = columns;
         this.earlyColumns = earlyColumns;
+        this.decidedEarlyColumns = decidedEarlyColumns;
         this.isIndexRows = isIndexRows;
+        this.isScanOrder = publishing == RowRetention.Publishing.SCAN_ORDER;
         this.publishing = publishing;
         this.toldColumns = toldColumns;
         final int count = columnCount();
-        this.isToldUsed = count > 0 && toldCount(count) == count;
-        if (publishing == RowRetention.Publishing.SCAN_ORDER) {
-            projection = new IntHashSet();
-            projection.addAll(columns);
+        final int scanColCount = scanColumnCount(count);
+        this.isToldUsed = scanColCount > 0 && toldCount(count) == scanColCount;
+        if (isScanOrder) {
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                final int source = columns.getQuick(i);
+                if (source >= 0) {
+                    locatedProjection.add(source);
+                }
+            }
+            fetchProjection = locatedProjection.size() < scan.getMetadata().getColumnCount() ? locatedProjection : null;
         } else {
-            projection = null;
+            fetchProjection = null;
         }
     }
 
@@ -177,14 +193,22 @@ final class ScanRows implements RetainedRows {
         return isNarrowCopied ? readColumns : earlyColumns;
     }
 
+    @Nullable IntHashSet getDecidedEarlyColumns() {
+        if (decidedEarlyColumns == null) {
+            return getEarlyColumns();
+        }
+        return isNarrowCopied ? decidedReadColumns : decidedEarlyColumns;
+    }
+
     /**
-     * Every column, but over the Parquet frames of an index read, which decodes the rows it selects alone: a publish
-     * would decode a frame again. Of rows that leave sorted, the wide ones alone where it pays to copy the others, see
-     * {@link #copiesNarrow}. Known once the open scan reads its frames.
+     * Every pass-through scan column, but over the Parquet frames of an index read, which decodes the rows it selects
+     * alone: a publish would decode a frame again. Of rows that leave sorted, the wide ones alone where it pays to copy
+     * the others, see {@link #copiesNarrow}. Computed columns ({@code scanColumn(column) < 0}) are never located.
+     * Known once the open scan reads its frames.
      */
     @Override
     public boolean isLocated(int column) {
-        return (isNative || !scan.isIndexed()) && !isTold(column) && !(isNarrowCopied && isNarrow(column));
+        return scanColumn(column) >= 0 && (isNative || !scan.isIndexed()) && !isTold(column) && !(isNarrowCopied && isNarrow(column));
     }
 
     /**
@@ -197,7 +221,7 @@ final class ScanRows implements RetainedRows {
 
     @Override
     public RowFetch newFetch(boolean isAppending, @Nullable ExecutionMemory memory) {
-        if (projection != null || decodedFrames.size() == 0) {
+        if (isScanOrder || decodedFrames.size() == 0) {
             decodedFrames.add(new DecodedFrames());
         }
         final Fetch fetch = new Fetch(decodedFrames.getLast(), isAppending, memory);
@@ -257,7 +281,7 @@ final class ScanRows implements RetainedRows {
      */
     @Override
     public void revisit(long maxCachedBytes) {
-        assert projection == null : "rows in scan order return to no frame";
+        assert !isScanOrder : "rows in scan order return to no frame";
         isRevisiting = true;
         this.maxCachedBytes = maxCachedBytes;
     }
@@ -281,38 +305,46 @@ final class ScanRows implements RetainedRows {
         final MemoryTracker tracker = executionContext.getMemoryTracker();
         isNative = cursor instanceof TablePageFrameCursor table && !table.getTableReader().hasParquetPartitions();
         final int n = columnCount();
+        final int scanColCount = scanColumnCount(n);
         final int toldCount = toldCount(n);
-        final boolean isAllTold = n > 0 && toldCount == n;
+        final boolean isAllTold = scanColCount > 0 && toldCount == scanColCount;
         // Decoding told keys keeps full sort entries alive through emission (Output::WithKeys) instead
         // of releasing them into an 8-byte locator array (Output::Anywhere). Keep it whenever every
-        // column is told (eliminating frame recording and late reads) or on scattered full sorts where
-        // late reads cost random cache misses and memory permits.
+        // pass-through column is told (eliminating frame recording and late reads) or on scattered full
+        // sorts where late reads cost random cache misses and memory permits.
         isToldUsed = toldCount > 0 && (isAllTold || publishing == RowRetention.Publishing.SORTED && hasRoomForTold(tracker));
         isNarrowCopied = publishing == RowRetention.Publishing.SORTED && copiesNarrow(tracker);
-        boolean hasLocated = false;
         if (isNarrowCopied) {
             readColumns.clear();
             if (earlyColumns != null) {
                 readColumns.addAll(earlyColumns);
             }
+            if (decidedEarlyColumns != null) {
+                decidedReadColumns.clear();
+                decidedReadColumns.addAll(decidedEarlyColumns);
+            }
             for (int i = 0; i < n; i++) {
-                if (isTold(i)) {
+                final int source = scanColumn(i);
+                if (source < 0 || isTold(i)) {
                     continue;
                 }
                 if (isNarrow(i)) {
-                    readColumns.add(scanColumn(i));
-                } else {
-                    hasLocated = true;
-                }
-            }
-        } else {
-            for (int i = 0; i < n; i++) {
-                if (!isTold(i)) {
-                    hasLocated = true;
-                    break;
+                    readColumns.add(source);
+                    if (decidedEarlyColumns != null) {
+                        decidedReadColumns.add(source);
+                    }
                 }
             }
         }
+        boolean hasLocated = false;
+        locatedProjection.clear();
+        for (int i = 0; i < n; i++) {
+            if (isLocated(i)) {
+                hasLocated = true;
+                locatedProjection.add(scanColumn(i));
+            }
+        }
+        fetchProjection = isIndexRows || locatedProjection.size() >= metadata.getColumnCount() ? null : locatedProjection;
         isRecording = (!isIndexRows || !isNative) && (isIndexRows || hasLocated);
         if (isRecording) {
             frameLists.open(ExecutionMemory.of(executionContext), tracker);
@@ -365,9 +397,14 @@ final class ScanRows implements RetainedRows {
     private boolean copiesNarrow(@Nullable MemoryTracker tracker) {
         int copied = 0;
         int told = 0;
+        int scanColCount = 0;
         long bytes = 0;
         final int columnCount = columnCount();
         for (int i = 0; i < columnCount; i++) {
+            if (scanColumn(i) < 0) {
+                continue;
+            }
+            scanColCount++;
             if (isTold(i)) {
                 told++;
             } else if (isNarrow(i)) {
@@ -378,7 +415,7 @@ final class ScanRows implements RetainedRows {
         if (copied == 0) {
             return false;
         }
-        if (copied + told < columnCount) {
+        if (copied + told < scanColCount) {
             bytes += Long.BYTES;
         }
         final long lines = (bytes + Misc.CACHE_LINE_SIZE - 1) / Misc.CACHE_LINE_SIZE;
@@ -413,7 +450,11 @@ final class ScanRows implements RetainedRows {
     }
 
     private boolean isNarrow(int column) {
-        final int size = ColumnType.sizeOf(columnType(column));
+        final int source = scanColumn(column);
+        if (source < 0) {
+            return false;
+        }
+        final int size = ColumnType.sizeOf(scan.getMetadata().getColumnType(source));
         return size > 0 && size <= RANDOM_READ_BYTES;
     }
 
@@ -425,13 +466,26 @@ final class ScanRows implements RetainedRows {
         return columns != null ? columns.getQuick(column) : column;
     }
 
+    private int scanColumnCount(int columnCount) {
+        if (columns == null) {
+            return columnCount;
+        }
+        int count = 0;
+        for (int i = 0; i < columnCount; i++) {
+            if (columns.getQuick(i) >= 0) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     private int toldCount(int columnCount) {
         if (toldColumns == null || toldColumns.size() == 0) {
             return 0;
         }
         int count = 0;
         for (int i = 0; i < columnCount; i++) {
-            if (toldColumns.contains(i)) {
+            if (scanColumn(i) >= 0 && toldColumns.contains(i)) {
                 count++;
             }
         }
@@ -452,8 +506,8 @@ final class ScanRows implements RetainedRows {
                     pool.releaseUnreadFrames();
                 }
                 pool.setMemoryTracker(tracker);
-                pool.of(frames, ParquetDecodeHint.MONOTONIC, projection);
-                if (projection != null) {
+                pool.of(frames, ParquetDecodeHint.MONOTONIC, fetchProjection);
+                if (isScanOrder) {
                     // the rows leave in scan order, so only the current frame needs a decode buffer
                     pool.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC, 0);
                 }
@@ -524,7 +578,7 @@ final class ScanRows implements RetainedRows {
             rows.setOutput(output);
             if (isMapped()) {
                 rows.readPages(frames, nativePages);
-            } else if (projection != null) {
+            } else if (isScanOrder) {
                 readFrames();
             } else {
                 // the fetches share the decoded frames, and the scan's drivers may still add others
@@ -572,7 +626,7 @@ final class ScanRows implements RetainedRows {
             frameRows.close();
             selected.close();
             final Throwable releaseFailure;
-            if (projection != null) {
+            if (isScanOrder) {
                 releaseFailure = decoded.release(null);
             } else {
                 synchronized (frames) {
@@ -692,7 +746,7 @@ final class ScanRows implements RetainedRows {
             final PageFrameMemory memory;
             if (isRevisiting || isMapped) {
                 memory = pool.navigateTo(frame);
-            } else if (count > 1 && rowHi - rowLo <= 2L * count) {
+            } else if (rowHi - rowLo <= 2L * count) {
                 memory = pool.navigateTo(frame, rowLo, rowHi);
             } else {
                 rows.take(placeLo, placeHi, 0, rowHi, selected);

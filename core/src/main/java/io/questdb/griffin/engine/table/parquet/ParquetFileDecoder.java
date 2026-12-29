@@ -67,6 +67,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     private long fileId;
     private long fileSize; // parquet file's size
     private boolean owned;
+    private int prefetchLookaheadRgs = ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
     private long ptr;
     private long rowGroupSizesPtr;
 
@@ -645,6 +646,19 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     }
 
     @Override
+    public void setPrefetchLookaheadRgs(int maxLookaheadRgs) {
+        if (extentsAddr != 0) {
+            return;
+        }
+        if (prefetchLookaheadRgs != maxLookaheadRgs) {
+            prefetchLookaheadRgs = maxLookaheadRgs;
+            if (decodeContextPtr != 0) {
+                ParquetPartitionDecoder.setPrefetchLookaheadRgs(decodeContextPtr, maxLookaheadRgs);
+            }
+        }
+    }
+
+    @Override
     public int getColumnCount() {
         return metadata.getColumnCount();
     }
@@ -741,6 +755,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         destroy();
         this.owned = true;
         this.extentsAddr = 0;
+        this.prefetchLookaheadRgs = ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
         this.fileAddr = addr;
         this.fileId = 0;
         this.fileSize = fileSize;
@@ -772,6 +787,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         destroy();
         this.owned = true;
         this.extentsAddr = 0;
+        this.prefetchLookaheadRgs = 0;
         this.fileAddr = 0;
         this.fileId = 0;
         this.fileSize = fileSize;
@@ -794,6 +810,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         this.fileAddr = 0;
         this.fileSize = source.fileSize;
         this.extentsAddr = extentsAddr;
+        this.prefetchLookaheadRgs = 0;
         this.fileId = fileId;
         this.ptr = source.ptr;
         this.columnsPtr = source.columnsPtr;
@@ -827,6 +844,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         this.columnsPtr = other.columnsPtr;
         this.rowGroupSizesPtr = other.rowGroupSizesPtr;
         this.metadata.of(other.metadata);
+        this.prefetchLookaheadRgs = other.extentsAddr != 0 ? 0 : ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
         owned = false;
     }
 
@@ -1057,6 +1075,8 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             decodeContextPtr = createDecodeContext(fileAddr, fileSize);
             if (extentsAddr != 0) {
                 ParquetPartitionDecoder.setExtents(decodeContextPtr, extentsAddr);
+            } else if (prefetchLookaheadRgs != ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS) {
+                ParquetPartitionDecoder.setPrefetchLookaheadRgs(decodeContextPtr, prefetchLookaheadRgs);
             }
         }
         return decodeContextPtr;

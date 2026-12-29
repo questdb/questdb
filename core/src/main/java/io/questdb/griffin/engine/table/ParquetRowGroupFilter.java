@@ -830,7 +830,7 @@ public final class ParquetRowGroupFilter {
         return reading == TemporalReading.CEIL ? driver.ceilOf(value, timestamp, valueType) : driver.floorFrom(timestamp, valueType);
     }
 
-    private static long encodeColumnCountAndOp(int columnIndex, int count, int op) {
+    public static long encodeColumnCountAndOp(int columnIndex, int count, int op) {
         return (columnIndex & 0xFFFFFFFFL) | ((long) (count & 0x00FFFFFF) << 32) | ((long) (op & 0xFF) << 56);
     }
 

@@ -14,7 +14,9 @@ use crate::parquet_read::decode_progress::{ChunkState, WantedRows, WindowDecode}
 use crate::parquet_read::dictionary_filter::FilterChunk;
 use crate::parquet_read::page_index::ValidatedOffsetIndex;
 use crate::parquet_read::row_groups::{
-    decode_records_top_rows, has_no_null_sentinel, plan_decode_conversion, post_convert, DecodeAs,
+    decode_records_top_rows, has_no_null_sentinel, hash_prefetch_columns, issue_madvise_willneed,
+    plan_decode_conversion, plan_mmap_prefetch_ranges, post_convert, prefetch_page_size, DecodeAs,
+    PREFETCH_MIN_FILE_BYTES,
 };
 use crate::parquet_read::{DecodeContext, RowGroupBuffers, VarcharSliceBufGuard};
 use parquet2::compression::Compression;
@@ -444,6 +446,45 @@ pub fn decode_row_group(
     row_group_bufs.reset_trailing_slots(col_pairs.len());
     row_group_bufs.mmap_referenced = false;
 
+    if let ColumnChunkSource::File(file_data) = source {
+        let is_descending = progress.as_deref().is_some_and(|p| p.is_descending());
+        let is_rg_start = if is_descending {
+            row_group_hi >= rg_row_count
+        } else {
+            row_group_lo == 0
+        };
+        let is_scan_decode = progress.is_some()
+            || (row_group_hi > row_group_lo + 1
+                && row_group_hi.saturating_sub(row_group_lo).saturating_mul(2) >= rg_row_count);
+        if is_rg_start
+            && is_scan_decode
+            && !col_pairs.is_empty()
+            && file_data.len() >= PREFETCH_MIN_FILE_BYTES
+        {
+            let cols_hash = hash_prefetch_columns(col_pairs);
+            let file_ptr = file_data.as_ptr() as usize;
+            let file_len = file_data.len();
+            if ctx.should_prefetch(file_ptr, file_len as u64, row_group_index as u32, cols_hash) {
+                plan_mmap_prefetch_ranges(
+                    file_len,
+                    prefetch_page_size(),
+                    row_group_index,
+                    parquet_meta_reader.row_group_count() as usize,
+                    ctx.prefetch_lookahead_rgs,
+                    is_descending,
+                    col_pairs,
+                    |rg, col| {
+                        let block = parquet_meta_reader.row_group(rg).ok()?;
+                        let meta = block.column_chunk(col).ok()?;
+                        Some((meta.byte_range_start, meta.total_compressed))
+                    },
+                    &mut ctx.prefetch_ranges_scratch,
+                );
+                issue_madvise_willneed(file_data, &ctx.prefetch_ranges_scratch);
+            }
+        }
+    }
+
     let mut decoded = 0usize;
     for (dest_col_idx, &(column_idx, to_column_type)) in col_pairs.iter().enumerate() {
         let prepared = prepare_column(
@@ -782,9 +823,10 @@ pub fn filter_chunk<'a>(
     to_column_type: ColumnType,
     row_group_index: usize,
 ) -> ParquetResult<FilterChunk<'a>> {
+    let rg_block = row_group_block(parquet_meta_reader, row_group_index)?;
     let prepared = prepare_column(
         parquet_meta_reader,
-        &row_group_block(parquet_meta_reader, row_group_index)?,
+        &rg_block,
         column_idx as usize,
         to_column_type,
         parquet_meta_reader.column_count(),
@@ -792,6 +834,33 @@ pub fn filter_chunk<'a>(
     if prepared.is_all_null {
         return Ok(FilterChunk::Null);
     }
+    let physical_type = &prepared.descriptor.primitive_type.physical_type;
+    let has_no_nulls = if prepared.col_top == 0
+        && crate::parquet_read::ParquetDecoder::is_null_preserving_decode(
+            prepared.original_column_type,
+            to_column_type,
+            physical_type,
+        ) {
+        let chunk_meta = rg_block.column_chunk(column_idx as usize)?;
+        let stat_flags = StatFlags(chunk_meta.stat_flags);
+        let null_count = if prepared.descriptor.max_def_level == 0 {
+            Some(0)
+        } else if stat_flags.has_null_count() {
+            i64::try_from(chunk_meta.null_count).ok()
+        } else {
+            None
+        };
+        crate::parquet_read::ParquetDecoder::has_no_sql_nulls(
+            to_column_type.code(),
+            physical_type,
+            null_count,
+            None,
+            None,
+            false,
+        )
+    } else {
+        false
+    };
     Ok(FilterChunk::new(
         source.column_chunk(0, column_idx as usize, &prepared)?,
         column_idx,
@@ -799,7 +868,8 @@ pub fn filter_chunk<'a>(
         prepared.original_column_type,
         to_column_type,
         prepared.col_top > 0,
-    ))
+    )
+    .with_no_nulls(has_no_nulls))
 }
 
 /// Like [`filter_chunk`], but enables UTF-8 `SYMBOL` dictionary filtering for single-key dynamic

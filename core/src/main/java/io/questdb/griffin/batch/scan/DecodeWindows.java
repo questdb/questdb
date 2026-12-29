@@ -207,14 +207,15 @@ final class DecodeWindows {
         final ParquetMorselDecoder decoder = storage.decoder();
         final long genBefore = decoder.getGeneration();
         final boolean allowBorrowed = source.chunks != null || source.backingPages() != null;
+        final boolean isBrief = source.scan.isBriefScan();
         beginDecode();
         PageFrameMemory memory;
         try {
-            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed);
+            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, isBrief);
         } catch (CairoException e) {
             forgetPagesOver(e);
             beginDecode();
-            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed);
+            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, isBrief);
         }
         if (decoder.getGeneration() != genBefore) {
             retainPages(storage);
@@ -233,7 +234,7 @@ final class DecodeWindows {
         final long genBefore = decoder.getGeneration();
         final boolean allowBorrowed = source.chunks != null || source.backingPages() != null;
         beginDecode();
-        final PageFrameMemory memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed);
+        final PageFrameMemory memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, source.scan.isBriefScan());
         if (decoder.getGeneration() != genBefore) {
             retainPages(storage);
         }
@@ -293,13 +294,13 @@ final class DecodeWindows {
      * the later ones those of all rows that the window keeps. {@code keptRows} are places in the storage of a window that
      * {@code isPacked}, and frame rows otherwise. {@code isLastWindow} tells that the morsel has no window after this one.
      */
-    void decodePayload(DirectLongList keptRows, int offset, boolean isBackward, boolean isPacked, IntHashSet filterColumns, boolean isLastWindow) {
+    void decodePayload(DirectLongList keptRows, int offset, boolean isBackward, boolean isPacked, IntHashSet columns, boolean isInclude, boolean isLastWindow) {
         final int size = (int) keptRows.size();
         final int partRows = Math.min(size - offset, payloadPartRows());
         if (source.chunks != null && !isPayloadRead) {
             final boolean isWindowRead = payloadRowBytes > 0;
             final int count = isWindowRead ? size - offset : partRows;
-            readRows(filterColumns, false, payloadRows(keptRows, offset, count, isBackward, isPacked), count);
+            readRows(columns, isInclude, payloadRows(keptRows, offset, count, isBackward, isPacked), count);
             isPayloadRead = isWindowRead;
         }
         final long rows = payloadRows(keptRows, offset, partRows, isBackward, isPacked);
@@ -312,11 +313,11 @@ final class DecodeWindows {
         endProgress(isLastWindow && offset + partRows == size);
         try {
             try {
-                payloadMemory = packed.decoder().decodePacked(source.morselFrame, filterColumns, false, rows, partRows, isSparsePayload, progress, allowBorrowed);
+                payloadMemory = packed.decoder().decodePacked(source.morselFrame, columns, isInclude, rows, partRows, isSparsePayload, progress, allowBorrowed);
             } catch (CairoException e) {
                 forgetPagesOver(e);
                 beginDecode();
-                payloadMemory = packed.decoder().decodePacked(source.morselFrame, filterColumns, false, rows, partRows, isSparsePayload, progress, allowBorrowed);
+                payloadMemory = packed.decoder().decodePacked(source.morselFrame, columns, isInclude, rows, partRows, isSparsePayload, progress, allowBorrowed);
             }
             retainPages(packed);
         } catch (Throwable th) {
@@ -566,8 +567,12 @@ final class DecodeWindows {
      * the progress of the morsel, whose windows find the pages the test read.
      */
     boolean testDictionaries(DictionaryConjuncts conjuncts, int lo, int hi) {
+        return testDictionaries(conjuncts, lo, hi, conjuncts.getConsumedColumns());
+    }
+
+    boolean testDictionaries(DictionaryConjuncts conjuncts, int lo, int hi, @Nullable IntHashSet effectiveConsumedColumns) {
         try {
-            return conjuncts.test(getColumnResolver(), source.morselFrame, lo, hi, progress, source.chunks);
+            return conjuncts.test(getColumnResolver(), source.morselFrame, lo, hi, progress, source.chunks, effectiveConsumedColumns);
         } finally {
             reportedDecompressedPages = decompressedPageCount();
         }

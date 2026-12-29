@@ -253,6 +253,13 @@ public final class DictionaryConjuncts {
     }
 
     /**
+     * The scan columns read by stages after the filter, or null for every column.
+     */
+    @Nullable IntHashSet getConsumedColumns() {
+        return consumedColumns;
+    }
+
+    /**
      * The columns that the source decodes of the rows of the morsel, or null for every column: when the test decided the
      * filter, no stage reads a column that only the filter does.
      */
@@ -381,6 +388,11 @@ public final class DictionaryConjuncts {
      */
     boolean test(ParquetColumnResolver resolver, MorselFrame frame, int rowLo, int rowHi, ParquetDecodeProgress progress,
                  @Nullable ChunkReads chunks) {
+        return test(resolver, frame, rowLo, rowHi, progress, chunks, consumedColumns);
+    }
+
+    boolean test(ParquetColumnResolver resolver, MorselFrame frame, int rowLo, int rowHi, ParquetDecodeProgress progress,
+                 @Nullable ChunkReads chunks, @Nullable IntHashSet effectiveConsumedColumns) {
         if (filter == null) {
             filter = new ParquetDictionaryFilter(tracker);
         } else if (testedFrame != frame.getFrameIndex()) {
@@ -425,13 +437,13 @@ public final class DictionaryConjuncts {
                     ? resolver.filterByDictionariesRf(
                             frame.getParquetDecoder(),
                             filter,
-                            consumedColumns,
+                            effectiveConsumedColumns,
                             frame.getParquetRowGroup(),
                             frame.toRowGroupRow(rowLo),
                             frame.toRowGroupRow(rowHi),
                             progress
                     )
-                    : predicate.filterByDictionaries(resolver, filter, consumedColumns, frame, rowLo, rowHi, progress);
+                    : predicate.filterByDictionaries(resolver, filter, effectiveConsumedColumns, frame, rowLo, rowHi, progress);
             if (!ok) {
                 return false;
             }

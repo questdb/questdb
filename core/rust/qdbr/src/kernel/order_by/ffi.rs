@@ -267,6 +267,23 @@ extern "C" fn qdb_order_by_read_locators(
     })
 }
 
+/// Writes `[op_flags, bound_bits]` into `out_bound` (2 x u64) when the atomic Top-K bar yields a
+/// safe Parquet row-group pruning bound on the first key, returning 1; returns 0 otherwise.
+#[no_mangle]
+extern "C" fn qdb_order_by_bar_bound(order_by: *const Operator, out_bound: *mut u64) -> i64 {
+    // SAFETY: Java passes a live operator (reading atomic Bar lock-free while drivers push)
+    // and an aligned 2-u64 output buffer.
+    read(CONTEXT, || unsafe {
+        let out = slice_at_mut(out_bound, 2, "bar bound")?;
+        let Some((op_flags, bound_bits)) = operator(order_by)?.bar_bound() else {
+            return Ok(0i64);
+        };
+        out[0] = op_flags as u64;
+        out[1] = bound_bits;
+        Ok(1i64)
+    })
+}
+
 /// Returns 1 for true, see [`OrderBy::needs`].
 #[no_mangle]
 extern "C" fn qdb_order_by_needs(order_by: *const Operator, morsel: i64) -> i64 {

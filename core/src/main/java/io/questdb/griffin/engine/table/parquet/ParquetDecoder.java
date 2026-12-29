@@ -422,6 +422,14 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     }
 
     /**
+     * Hints the maximum number of upcoming row groups to prefetch ahead via {@code MADV_WILLNEED} on
+     * {@code mmap}-backed sequential scans. Passing {@code 0} disables cross-row-group lookahead for brief or
+     * small-LIMIT early-stop scans.
+     */
+    default void setPrefetchLookaheadRgs(int maxLookaheadRgs) {
+    }
+
+    /**
      * Returns and clears any native resource the most recent {@code decodeRowGroup*}
      * call acquired and that must outlive the decoded buffers. Decoders whose decoded
      * buffers reference bytes the decoder itself keeps mapped (the mmap-backed paths)
