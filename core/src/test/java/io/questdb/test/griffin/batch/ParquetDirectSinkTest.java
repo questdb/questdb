@@ -59,6 +59,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.ParquetPartitionSink;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
 import io.questdb.std.BitSet;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -73,6 +74,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LimitedMemoryTracker;
+import io.questdb.test.tools.ParquetTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -100,6 +102,73 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
         TableWriter.setAfterDirectParquetCommitBeforePostDepViewCheckHookForTesting(null);
         ParquetPartitionSink.setEnabledForTesting(true);
         ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
+    }
+
+    @Test
+    public void testAdaptiveDeltaAndByteStreamSplitDirectSink() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+            execute("""
+                    CREATE TABLE ds_adapt_src AS (
+                        SELECT
+                            (1_000_000L + x * 11L) AS id,
+                            cast(100.0 + x * 0.0025 as DOUBLE) AS smooth_dbl,
+                            cast(50.0 + x * 0.01 as FLOAT) AS smooth_flt,
+                            rnd_double(0) * 1e12 AS rand_dbl,
+                            cast(100.0 + x * 0.0025 as DOUBLE) AS explicit_plain_dbl,
+                            rnd_double(0) * 1e6 AS explicit_bss_dbl,
+                            timestamp_sequence('2024-08-01T00:00:00.000000Z', 1_000_000L) AS ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            execute("""
+                    CREATE TABLE ds_adapt_ref (
+                        id LONG,
+                        smooth_dbl DOUBLE,
+                        smooth_flt FLOAT,
+                        rand_dbl DOUBLE,
+                        explicit_plain_dbl DOUBLE PARQUET(PLAIN),
+                        explicit_bss_dbl DOUBLE PARQUET(BYTE_STREAM_SPLIT),
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""");
+            execute("""
+                    CREATE TABLE ds_adapt_direct (
+                        id LONG,
+                        smooth_dbl DOUBLE,
+                        smooth_flt FLOAT,
+                        rand_dbl DOUBLE,
+                        explicit_plain_dbl DOUBLE PARQUET(PLAIN),
+                        explicit_bss_dbl DOUBLE PARQUET(BYTE_STREAM_SPLIT),
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""");
+
+            TestUtils.assertEquals(
+                    dumpQuery(QueryEngine.LEGACY, "SELECT \"column\", type FROM table_columns('ds_adapt_direct')"),
+                    dumpQuery(QueryEngine.LEGACY, "SELECT \"column\", type FROM table_columns('ds_adapt_src')")
+            );
+
+            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO ds_adapt_ref SELECT * FROM ds_adapt_src");
+            drainWalQueue();
+            executeWithEngine(QueryEngine.BATCH, "INSERT INTO ds_adapt_direct SELECT * FROM ds_adapt_src");
+
+            assertZeroWalTransactions("ds_adapt_direct");
+            assertAllPartitionsParquet("ds_adapt_direct", 1);
+            assertTableParityBothEngines("ds_adapt_ref", "ds_adapt_direct");
+
+            final TableToken token = engine.verifyTableName("ds_adapt_direct");
+            final java.nio.file.Path tableDir = java.nio.file.Path.of(root.toString(), token.getDirName());
+            final java.nio.file.Path pqFile;
+            try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(tableDir)) {
+                pqFile = walk.filter(p -> p.getFileName().toString().equals("data.parquet"))
+                        .findFirst()
+                        .orElseThrow();
+            }
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            ParquetTestUtils.assertColumnsUseEncoding(pqFile.toString(), ff, ParquetEncoding.ENCODING_DELTA_BINARY_PACKED, 0, 6);
+            ParquetTestUtils.assertColumnsUseEncoding(pqFile.toString(), ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 1, 2, 5);
+            ParquetTestUtils.assertColumnsUseEncoding(pqFile.toString(), ff, ParquetEncoding.ENCODING_PLAIN, 3, 4);
+        });
     }
 
     @Test

@@ -50,7 +50,6 @@ fn encode_impl<I: Iterator<Item = i64>, const WRAP32: bool>(mut iterator: I, buf
     while length != 0 {
         let mut min_delta = i64::MAX;
         let mut max_delta = i64::MIN;
-        let mut num_bits = 0;
         for (i, integer) in (0..128).zip(&mut iterator) {
             let delta = if WRAP32 {
                 ((integer as i32).wrapping_sub(prev as i32)) as i64
@@ -60,17 +59,22 @@ fn encode_impl<I: Iterator<Item = i64>, const WRAP32: bool>(mut iterator: I, buf
             min_delta = min_delta.min(delta);
             max_delta = max_delta.max(delta);
 
-            num_bits = 64 - (max_delta.wrapping_sub(min_delta)).leading_zeros();
             values[i] = delta;
             prev = integer;
         }
         let consumed = std::cmp::min(length - iterator.size_hint().1.unwrap(), 128);
         length = iterator.size_hint().1.unwrap();
+        let num_bits = if consumed == 0 {
+            0
+        } else {
+            64 - (max_delta.wrapping_sub(min_delta)).leading_zeros()
+        };
         let values = &values[..consumed];
 
         values.iter().zip(deltas.iter_mut()).for_each(|(v, delta)| {
             *delta = (v.wrapping_sub(min_delta)) as u64;
         });
+        deltas[consumed..].fill(0);
 
         // <min delta> <list of bitwidths of miniblocks> <miniblocks>
         let (container, encoded_len) = zigzag_leb128::encode(min_delta);

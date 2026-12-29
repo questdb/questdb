@@ -38,6 +38,7 @@ pub enum Encoding {
     DeltaBinaryPacked,
     DeltaLengthByteArray,
     DeltaByteArray,
+    ByteStreamSplit,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -392,6 +393,9 @@ fn qdb_props_with_json_compressed(
         Encoding::DeltaByteArray => props
             .set_dictionary_enabled(false)
             .set_encoding(ParquetEncoding::DELTA_BYTE_ARRAY),
+        Encoding::ByteStreamSplit => props
+            .set_dictionary_enabled(false)
+            .set_encoding(ParquetEncoding::BYTE_STREAM_SPLIT),
         Encoding::RleDictionary => props.set_dictionary_enabled(true),
     }
     .build()

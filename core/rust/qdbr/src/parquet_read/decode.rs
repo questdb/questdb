@@ -1599,6 +1599,18 @@ fn decode_int32_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             )?;
             Ok(true)
         }
+        (Encoding::DeltaBinaryPacked, _, ColumnTypeTag::Float) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut DeltaBinaryPackedDecoder::<f32, i32>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::FLOAT,
+                )?,
+            )?;
+            Ok(true)
+        }
         (
             Encoding::RleDictionary | Encoding::PlainDictionary,
             Some(dict_page),
@@ -1926,6 +1938,18 @@ fn decode_int64_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             )?;
             Ok(true)
         }
+        (Encoding::DeltaBinaryPacked, _, ColumnTypeTag::Double) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut DeltaBinaryPackedDecoder::<f64, i64>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::DOUBLE,
+                )?,
+            )?;
+            Ok(true)
+        }
         (
             Encoding::RleDictionary | Encoding::PlainDictionary,
             Some(dict_page),
@@ -1954,6 +1978,18 @@ fn decode_int64_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
                 page,
                 mode,
                 &mut PlainPrimitiveDecoder::<i64, f32>::new(values_buffer, bufs, nulls::FLOAT),
+            )?;
+            Ok(true)
+        }
+        (Encoding::DeltaBinaryPacked, _, ColumnTypeTag::Float) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut DeltaBinaryPackedDecoder::<f32, i64>::try_new(
+                    values_buffer,
+                    bufs,
+                    nulls::FLOAT,
+                )?,
             )?;
             Ok(true)
         }

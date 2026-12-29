@@ -19,6 +19,7 @@ pub const PLAIN_CONFIG: i32 = 1 | (1 << 24);
 pub const RLE_DICT_CONFIG: i32 = 2 | (1 << 24);
 pub const DELTA_LENGTH_BYTE_ARRAY_CONFIG: i32 = 3 | (1 << 24);
 pub const DELTA_BINARY_PACKED_CONFIG: i32 = 4 | (1 << 24);
+pub const BYTE_STREAM_SPLIT_CONFIG: i32 = 5 | (1 << 24);
 pub const ALL_BLOOM_FILTER_STATES: [bool; 2] = [false, true];
 
 impl Encoding {
@@ -28,6 +29,7 @@ impl Encoding {
             Encoding::RleDictionary => RLE_DICT_CONFIG,
             Encoding::DeltaBinaryPacked => DELTA_BINARY_PACKED_CONFIG,
             Encoding::DeltaLengthByteArray => DELTA_LENGTH_BYTE_ARRAY_CONFIG,
+            Encoding::ByteStreamSplit => BYTE_STREAM_SPLIT_CONFIG,
             _ => panic!("unsupported encoding for config: {self:?}"),
         }
     }

@@ -475,10 +475,9 @@ fn round_trip_all_null<T: PrimitiveType>(encoding: Encoding) {
     let out = data_out.as_ptr().cast::<T::T>();
     for i in 0..row_count {
         let v = unsafe { std::ptr::read_unaligned(out.add(i)) };
-        assert_eq!(
-            v,
-            T::NULL,
-            "row {i} should decode as null for {}",
+        assert!(
+            T::eq(v, T::NULL),
+            "row {i} should decode as null for {} (got {v:?})",
             std::any::type_name::<T>()
         );
     }
@@ -525,4 +524,14 @@ fn all_null_geo_int_delta_round_trips_through_qdb_reader() {
 #[test]
 fn all_null_geo_long_delta_round_trips_through_qdb_reader() {
     round_trip_all_null::<GeoLong>(Encoding::DeltaBinaryPacked);
+}
+
+#[test]
+fn all_null_float_bss_round_trips_through_qdb_reader() {
+    round_trip_all_null::<Float>(Encoding::ByteStreamSplit);
+}
+
+#[test]
+fn all_null_double_bss_round_trips_through_qdb_reader() {
+    round_trip_all_null::<Double>(Encoding::ByteStreamSplit);
 }

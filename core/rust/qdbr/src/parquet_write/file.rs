@@ -548,11 +548,17 @@ pub fn create_row_group_from_partitions(
             column_compression(per_column_compressions, options.compression, col_idx);
 
         // Designated timestamp columns force statistics on regardless of the
-        // global write_statistics flag.
+        // global write_statistics flag. Propagate effective per-column compression
+        // into `col_options` so page headers and adaptive encoding selection see the
+        // exact codec that will compress this column's pages.
         let col_options = if first_partition_column.designated_timestamp {
-            WriteOptions { write_statistics: true, ..options }
+            WriteOptions {
+                write_statistics: true,
+                compression: col_compression,
+                ..options
+            }
         } else {
-            options
+            WriteOptions { compression: col_compression, ..options }
         };
 
         // Build the per-partition Column slice for this column index.

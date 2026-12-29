@@ -14,9 +14,10 @@ use parquet2::encoding::{uleb128, zigzag_leb128};
 
 use crate::kernel::simd::{Isa, Tier};
 use crate::parquet::error::{fmt_err, ParquetResult};
-use crate::parquet_read::column_sink::Pushable;
+use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
 use crate::parquet_read::decode::make_room;
 use crate::parquet_read::decoders::simd_unpack::{LaneShuffle, NarrowPlan, WidePlan};
+use crate::parquet_read::decoders::spread::{can_spread, spread};
 use crate::parquet_read::decoders::unpack::{unpack32, unpack64};
 use crate::parquet_read::decoders::{Converter, PrimitiveConverter};
 use crate::parquet_read::page::ValuePosition;
@@ -3464,6 +3465,8 @@ where
     i64: AsPrimitive<U>,
     C: Converter<U, T>,
 {
+    const SPREADS: bool = can_spread::<T>();
+
     #[inline]
     fn push(&mut self) -> ParquetResult<()> {
         if self.value_index == PACK {
@@ -3530,6 +3533,42 @@ where
             self.buffers_offset += values.len();
             self.value_index += values.len();
             count -= values.len();
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_sparse(&mut self, rows: SparseRows<'_>, values: Values<'_>) -> ParquetResult<()> {
+        let pad = rows.len.checked_sub(rows.values).ok_or_else(|| {
+            fmt_err!(
+                Layout,
+                "DELTA_BINARY_PACKED sparse rows {} fewer than values {}",
+                rows.len,
+                rows.values
+            )
+        })?;
+        if values.count() != rows.values {
+            return Err(fmt_err!(
+                Layout,
+                "DELTA_BINARY_PACKED sparse value count {} does not match mask count {}",
+                values.count(),
+                rows.values
+            ));
+        }
+        let saved_buf_offset = self.buffers_offset;
+        let tail_offset = saved_buf_offset
+            .checked_add(pad)
+            .ok_or_else(|| fmt_err!(Layout, "DELTA_BINARY_PACKED buffer offset overflow"))?;
+        self.buffers_offset = tail_offset;
+        if let Err(err) = self.push_values(values) {
+            self.buffers_offset = saved_buf_offset;
+            return Err(err);
+        }
+        // SAFETY: `reserve()` made room for `rows.len` entries starting at `saved_buf_offset`, and
+        // `push_values` wrote `rows.values` entries at `tail_offset` before `spread` moves them.
+        unsafe {
+            let out = self.buffers_ptr.add(saved_buf_offset);
+            spread(out, &rows, self.null_value);
         }
         Ok(())
     }

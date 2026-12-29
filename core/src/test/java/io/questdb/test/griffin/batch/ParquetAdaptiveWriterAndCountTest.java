@@ -73,6 +73,115 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
     }
 
     @Test
+    public void testAdaptiveDeltaAndByteStreamSplitAcrossReadModesVersionsAndPaths() throws Exception {
+        for (int pqVersion : new int[]{1, 2}) {
+            for (String readMode : new String[]{"mmap", "io", "direct_io"}) {
+                runParallel(2, (engine, compiler, context) -> {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_VERSION, pqVersion);
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 4_096);
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+
+                    final String tbl = "adapt_dbss_v" + pqVersion + "_" + readMode;
+                    engine.execute("CREATE TABLE " + tbl + " ("
+                            + "ts TIMESTAMP, "
+                            + "mono_id LONG, "
+                            + "mono_int INT, "
+                            + "rand_long LONG, "
+                            + "smooth_dbl DOUBLE, "
+                            + "smooth_flt FLOAT, "
+                            + "rand_dbl DOUBLE, "
+                            + "uncomp_dbl DOUBLE PARQUET(default, UNCOMPRESSED), "
+                            + "ovr_plain_id LONG PARQUET(PLAIN), "
+                            + "ovr_plain_dbl DOUBLE PARQUET(PLAIN), "
+                            + "ovr_bss_rand_dbl DOUBLE PARQUET(BYTE_STREAM_SPLIT), "
+                            + "all_null_long LONG, "
+                            + "all_null_dbl DOUBLE, "
+                            + "pre_epoch_ts TIMESTAMP"
+                            + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+
+                    engine.execute("INSERT INTO " + tbl + " "
+                            + "SELECT "
+                            + "  ('2024-07-01'::TIMESTAMP + (x - 1) * 500_000L)::TIMESTAMP, "
+                            + "  CASE WHEN x % 13 = 0 THEN NULL ELSE 1_000_000L + x * 7L END, "
+                            + "  CASE WHEN x % 2 = 0 THEN NULL ELSE (-5_000 + x * 3)::INT END, "
+                            + "  rnd_long(-9_000_000_000_000_000L, 9_000_000_000_000_000L, 0), "
+                            + "  CASE WHEN x = 1 THEN -0.0 WHEN x = 2 THEN 0.0 WHEN x % 11 = 0 THEN NULL ELSE 1000.0 + x * 0.00125 END, "
+                            + "  CASE WHEN x = 1 THEN -0.0::FLOAT WHEN x % 9 = 0 THEN NULL ELSE (50.0 + x * 0.01)::FLOAT END, "
+                            + "  rnd_double(0) * 1e12 - 5e11, "
+                            + "  1000.0 + x * 0.00125, "
+                            + "  1_000_000L + x * 7L, "
+                            + "  1000.0 + x * 0.00125, "
+                            + "  rnd_double(0) * 1e9, "
+                            + "  NULL::LONG, "
+                            + "  NULL::DOUBLE, "
+                            + "  ('1969-12-31T23:50:00.000000Z'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP "
+                            + "FROM long_sequence(6_000)", context);
+                    engine.execute("INSERT INTO " + tbl + " VALUES ('2024-07-02T00:00:00.000000Z', 1, 1, 1, 1.0, 1.0, 1.0, 1.0, 1, 1.0, 1.0, NULL, NULL, '1970-01-01T00:00:00.000000Z')", context);
+                    engine.execute("ALTER TABLE " + tbl + " CONVERT PARTITION TO PARQUET LIST '2024-07-01'", context);
+
+                    final String pqPath = findParquetFile(engine, tbl).toString();
+                    final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+
+                    // Verify adaptive DELTA_BINARY_PACKED on ts(0), mono_id(1), mono_int(2), pre_epoch_ts(13).
+                    ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_DELTA_BINARY_PACKED, 0, 1, 2, 13);
+                    // Verify adaptive BYTE_STREAM_SPLIT on smooth_dbl(4), smooth_flt(5) + explicit override ovr_bss_rand_dbl(10).
+                    ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 4, 5, 10);
+                    // Verify PLAIN on random cols (3, 6), per-column UNCOMPRESSED (7), explicit PLAIN overrides (8, 9), all-NULL (11, 12).
+                    ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_PLAIN, 3, 6, 7, 8, 9, 11, 12);
+
+                    // Full scan + aggregates + NULL counts.
+                    assertMatchesLegacyWithMetrics(
+                            compiler, context,
+                            "SELECT count(), count(mono_id), sum(mono_id), count(mono_int), sum(mono_int), "
+                                    + "sum(rand_long), count(smooth_dbl), round(sum(smooth_dbl), 4), "
+                                    + "count(smooth_flt), round(sum(smooth_flt), 2), count(rand_dbl), "
+                                    + "count(uncomp_dbl), sum(ovr_plain_id), count(ovr_plain_dbl), "
+                                    + "count(ovr_bss_rand_dbl), count(all_null_long), count(all_null_dbl), "
+                                    + "min(pre_epoch_ts), max(pre_epoch_ts) "
+                                    + "FROM " + tbl + " WHERE ts IN '2024-07-01'"
+                    );
+
+                    // ScanPrefilter + selective filter over DELTA_BINARY_PACKED & BYTE_STREAM_SPLIT.
+                    assertMatchesLegacyWithMetrics(
+                            compiler, context,
+                            "SELECT count(), sum(mono_id), round(sum(smooth_dbl), 4), round(sum(smooth_flt), 2) "
+                                    + "FROM " + tbl + " WHERE ts IN '2024-07-01' AND mono_int > 5000 AND smooth_dbl < 1005.0"
+                    );
+
+                    // Top-K late materialization (DecodeWindows) pulling BSS & Delta columns on surviving rows.
+                    assertMatchesLegacyWithMetrics(
+                            compiler, context,
+                            "SELECT ts, mono_id, smooth_dbl, smooth_flt, pre_epoch_ts "
+                                    + "FROM " + tbl + " WHERE ts IN '2024-07-01' AND mono_id IS NOT NULL "
+                                    + "ORDER BY rand_dbl DESC LIMIT 15"
+                    );
+
+                    // Sliced row group boundaries (mid-RG0 through mid-RG2).
+                    assertMatchesLegacyWithMetrics(
+                            compiler, context,
+                            "SELECT count(), sum(mono_int), round(sum(smooth_dbl), 4) "
+                                    + "FROM " + tbl
+                                    + " WHERE ts BETWEEN '2024-07-01T00:10:00.000000Z' AND '2024-07-01T00:40:00.000000Z'"
+                    );
+
+                    // Column-type conversion on DELTA_BINARY_PACKED (INT -> FLOAT, LONG -> DOUBLE) & BYTE_STREAM_SPLIT (FLOAT -> DOUBLE).
+                    engine.execute("ALTER TABLE " + tbl + " ALTER COLUMN mono_int TYPE FLOAT", context);
+                    engine.execute("ALTER TABLE " + tbl + " ALTER COLUMN mono_id TYPE DOUBLE", context);
+                    engine.execute("ALTER TABLE " + tbl + " ALTER COLUMN smooth_flt TYPE DOUBLE", context);
+                    assertMatchesLegacyWithMetrics(
+                            compiler, context,
+                            "SELECT count(mono_int), round(sum(mono_int), 1), count(mono_id), round(sum(mono_id), 1), "
+                                    + "count(smooth_flt), round(sum(smooth_flt), 2) "
+                                    + "FROM " + tbl + " WHERE ts IN '2024-07-01'"
+                    );
+                });
+            }
+        }
+    }
+
+    @Test
     public void testAdaptiveDictionaryEncodingsPageSizingAndExplicitOverrides() throws Exception {
         runParallel(2, (engine, compiler, context) -> {
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
@@ -140,8 +249,10 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
 
             // High-card / skewed / >16-val BYTE / explicit PLAIN / explicit DLBA / designated ts / BOOLEAN stay non-dict:
             ParquetTestUtils.assertColumnsDoNotUseDictionaryEncoding(pqPath, ff, 0, 9, 10, 11, 12, 13, 14, 17);
-            ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_DELTA_BINARY_PACKED, 0);
-            ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_PLAIN, 9, 11, 12, 13);
+            // Designated ts, constant-stride watch_id, mostly-monotonic skewed_id, and sawtooth wide_byte adaptively select DELTA_BINARY_PACKED:
+            ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_DELTA_BINARY_PACKED, 0, 9, 11, 12);
+            // Explicit PLAIN stays PLAIN:
+            ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_PLAIN, 13);
             ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_DELTA_LENGTH_BYTE_ARRAY, 10, 14);
 
             // Verify exact BATCH vs LEGACY round-trip across all columns.

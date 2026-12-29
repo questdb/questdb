@@ -36,8 +36,8 @@ use crate::parquet_write::decimal::{
     Decimal128, Decimal16, Decimal256, Decimal32, Decimal64, Decimal8,
 };
 use crate::parquet_write::encoders::{
-    delta_binary_packed, delta_length_array, helpers::column_chunk_row_count, plain,
-    rle_dictionary, symbol,
+    adaptive, byte_stream_split, delta_binary_packed, delta_length_array,
+    helpers::column_chunk_row_count, plain, rle_dictionary, symbol,
 };
 use crate::parquet_write::file::WriteOptions;
 use crate::parquet_write::schema::Column;
@@ -149,6 +149,8 @@ fn encode_column_chunk_inner(
 
     let column_tag = columns[0].data_type.tag();
 
+    let mut encoding = encoding;
+
     if adaptive {
         if let ParquetType::PrimitiveType(pt) = parquet_type {
             let total_rows =
@@ -167,6 +169,17 @@ fn encode_column_chunk_inner(
                     limits,
                 )? {
                     return Ok(result);
+                }
+                if let Some(selected) = adaptive::select_non_dict_encoding(
+                    pt,
+                    column_tag,
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    total_rows,
+                    options.compression,
+                ) {
+                    encoding = selected;
                 }
             }
         }
@@ -1210,6 +1223,14 @@ fn encode_float_dispatch(
             options,
             bloom_set,
         ),
+        (Encoding::ByteStreamSplit, Float) => byte_stream_split::encode_simd::<f32>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+        ),
         (Encoding::RleDictionary, Float) => rle_dictionary::encode_simd::<f32, false>(
             columns,
             first_partition_start,
@@ -1236,6 +1257,14 @@ fn encode_double_dispatch(
     use ColumnTypeTag::*;
     match (encoding, column_tag) {
         (Encoding::Plain, Double) => plain::encode_simd::<f64>(
+            columns,
+            first_partition_start,
+            last_partition_end,
+            pt,
+            options,
+            bloom_set,
+        ),
+        (Encoding::ByteStreamSplit, Double) => byte_stream_split::encode_simd::<f64>(
             columns,
             first_partition_start,
             last_partition_end,

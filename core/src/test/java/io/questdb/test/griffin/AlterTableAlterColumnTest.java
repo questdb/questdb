@@ -876,12 +876,27 @@ public class AlterTableAlterColumnTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSetParquetByteStreamSplitRejectedForFloat() throws Exception {
-        assertFailure(
-                "ALTER TABLE x ALTER COLUMN e SET PARQUET(BYTE_STREAM_SPLIT)",
-                41,
-                "encoding 'BYTE_STREAM_SPLIT' is not valid for column type"
-        );
+    public void testSetParquetByteStreamSplitForFloatAndDouble() throws Exception {
+        assertMemoryLeak(() -> {
+            createX();
+
+            execute("ALTER TABLE x ALTER COLUMN e SET PARQUET(BYTE_STREAM_SPLIT)");
+            execute("ALTER TABLE x ALTER COLUMN d SET PARQUET(BYTE_STREAM_SPLIT, ZSTD(2))");
+
+            try (TableWriter writer = getWriter("x")) {
+                int floatIdx = writer.getMetadata().getColumnIndex("e");
+                int floatCfg = writer.getMetadata().getColumnMetadata(floatIdx).getParquetEncodingConfig();
+                Assert.assertTrue(TableUtils.isParquetConfigExplicit(floatCfg));
+                Assert.assertEquals(ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, TableUtils.getParquetConfigEncoding(floatCfg));
+
+                int doubleIdx = writer.getMetadata().getColumnIndex("d");
+                int doubleCfg = writer.getMetadata().getColumnMetadata(doubleIdx).getParquetEncodingConfig();
+                Assert.assertTrue(TableUtils.isParquetConfigExplicit(doubleCfg));
+                Assert.assertEquals(ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, TableUtils.getParquetConfigEncoding(doubleCfg));
+                Assert.assertEquals(ParquetCompression.COMPRESSION_ZSTD, TableUtils.getParquetConfigCompression(doubleCfg) - 1);
+                Assert.assertEquals(2, TableUtils.getParquetConfigCompressionLevel(doubleCfg) - 1);
+            }
+        });
     }
 
     @Test
@@ -1081,7 +1096,7 @@ public class AlterTableAlterColumnTest extends AbstractCairoTest {
         assertFailure(
                 "ALTER TABLE x ALTER COLUMN d SET PARQUET(INVALID_ENCODING)",
                 41,
-                "invalid parquet encoding 'INVALID_ENCODING', supported values: plain, rle_dictionary"
+                "invalid parquet encoding 'INVALID_ENCODING', supported values: plain, rle_dictionary, byte_stream_split"
         );
     }
 

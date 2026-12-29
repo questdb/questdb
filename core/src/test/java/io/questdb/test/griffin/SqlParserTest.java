@@ -6334,6 +6334,24 @@ public class SqlParserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testCreateTableParquetEncodingByteStreamSplit() throws SqlException {
+        assertCreateTable(
+                "create atomic table x (" +
+                        "a FLOAT parquet(byte_stream_split)," +
+                        " b DOUBLE parquet(byte_stream_split, zstd(2))," +
+                        " t TIMESTAMP)" +
+                        " timestamp(t)" +
+                        " partition by DAY",
+                "create table x (" +
+                        "a FLOAT PARQUET(BYTE_STREAM_SPLIT), " +
+                        "b DOUBLE PARQUET(BYTE_STREAM_SPLIT, ZSTD(2)), " +
+                        "t TIMESTAMP) " +
+                        "timestamp(t) " +
+                        "partition by DAY"
+        );
+    }
+
+    @Test
     public void testCreateTableParquetEncodingDeltaBinaryPacked() throws SqlException {
         assertCreateTable(
                 "create atomic table x (" +
@@ -6387,7 +6405,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         "timestamp(t) " +
                         "partition by DAY",
                 33,
-                "invalid parquet encoding 'INVALID_ENCODING', supported values: plain, rle_dictionary"
+                "invalid parquet encoding 'INVALID_ENCODING', supported values: plain, rle_dictionary, byte_stream_split"
         );
     }
 

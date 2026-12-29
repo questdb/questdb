@@ -390,6 +390,15 @@ pub trait SimdEncodable: NativeType {
         false // Not supported by default
     }
 
+    /// Encode data with `BYTE_STREAM_SPLIT`. Override for floating-point types.
+    fn encode_byte_stream_split(
+        _slice: &[Self],
+        _null_count: usize,
+        _buffer: &mut Vec<u8>,
+    ) -> bool {
+        false // Not supported by default
+    }
+
     /// Encode data values, dispatching to Plain or Delta based on encoding.
     fn encode_data(
         slice: &[Self],
@@ -433,6 +442,19 @@ pub trait SimdEncodable: NativeType {
                     Err(fmt_err!(
                         Unsupported,
                         "delta encoding not supported for this type"
+                    ))
+                }
+            }
+            Encoding::ByteStreamSplit => {
+                if non_null_count == 0 {
+                    return Ok(buffer);
+                }
+                if Self::encode_byte_stream_split(slice, null_count, &mut buffer) {
+                    Ok(buffer)
+                } else {
+                    Err(fmt_err!(
+                        Unsupported,
+                        "byte_stream_split encoding not supported for this type"
                     ))
                 }
             }
@@ -554,6 +576,13 @@ impl SimdEncodable for f64 {
         self.is_nan()
     }
 
+    fn encode_byte_stream_split(slice: &[Self], null_count: usize, buffer: &mut Vec<u8>) -> bool {
+        crate::parquet_write::encoders::byte_stream_split::encode_nullable_f64(
+            slice, null_count, buffer,
+        );
+        true
+    }
+
     fn min() -> Self {
         f64::MIN
     }
@@ -583,6 +612,13 @@ impl SimdEncodable for f32 {
         self.is_nan()
     }
 
+    fn encode_byte_stream_split(slice: &[Self], null_count: usize, buffer: &mut Vec<u8>) -> bool {
+        crate::parquet_write::encoders::byte_stream_split::encode_nullable_f32(
+            slice, null_count, buffer,
+        );
+        true
+    }
+
     fn min() -> Self {
         f32::MIN
     }
@@ -604,7 +640,7 @@ pub fn slice_to_page_simd<T: SimdEncodable>(
     if primitive_type.field_info.repetition != Repetition::Optional {
         return Err(fmt_err!(
             InvalidLayout,
-            "delta_binary_packed nullable encoder requires Optional repetition, got {:?} for column {}",
+            "nullable SIMD encoder requires Optional repetition, got {:?} for column {}",
             primitive_type.field_info.repetition,
             primitive_type.field_info.name
         ));
