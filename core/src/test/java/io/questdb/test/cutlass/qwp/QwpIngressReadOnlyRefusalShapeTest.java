@@ -1264,6 +1264,156 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCommitIfMaxUncommittedRowsReachedLatchesCommittedNonDedup() throws Exception {
+        // commitIfMaxUncommittedRowsReached() must latch a non-DEDUP StagedTableWriter that
+        // commits at the row cap so a later table's drop or failure in the same pass keeps
+        // hasCommittedNonDedupInLastBatch() == true; a clean pass resets the latch and a
+        // DEDUP-only staged cap commit does not trigger non-DEDUP escalation.
+        for (int mode = 0; mode < 2; mode++) {
+            final boolean preDropped = mode == 0;
+            assertMemoryLeak(() -> {
+                final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+                final LineHttpProcessorConfiguration lineConfig =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+                final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                    @Override
+                    public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                        final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                        if (tableToken.getTableName().startsWith("staged_")) {
+                            return new StagedDelegateWriter(delegate, new AtomicBoolean(false), new AtomicReference<>());
+                        }
+                        return delegate;
+                    }
+                };
+                try {
+                    fakeEngine.execute("CREATE TABLE staged_0 (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    fakeEngine.execute("CREATE TABLE wal_1 (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    fakeEngine.execute("CREATE TABLE staged_dedup (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL DEDUP UPSERT KEYS(timestamp)");
+                    fakeEngine.execute("CREATE TABLE wal_2 (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    fakeEngine.execute("CREATE TABLE staged_clean (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    fakeEngine.execute("CREATE TABLE wal_clean (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                    final SecurityContext failWal1OnCommit = new AllowAllSecurityContext() {
+                        @Override
+                        public void authorizeInsert(TableToken tableToken) {
+                            if (!preDropped && "wal_1".equals(tableToken.getTableName())) {
+                                throw EntryUnavailableException.instance("wal_1 commit busy");
+                            }
+                        }
+                    };
+
+                    // 1. Non-DEDUP staged_0 commits at cap=1 before wal_1 drops or fails -> latch stays true.
+                    try (QwpTudCache cache = new QwpTudCache(
+                            fakeEngine,
+                            true,
+                            true,
+                            new DefaultColumnTypes(lineConfig),
+                            PartitionBy.DAY,
+                            -1L,
+                            1L
+                    )) {
+                        appendOneRow(cache, failWal1OnCommit, "staged_0", 10L);
+                        final WalTableUpdateDetails wal1 = appendOneRow(cache, failWal1OnCommit, "wal_1", 20L);
+                        if (preDropped) {
+                            wal1.setIsDropped();
+                        }
+
+                        try {
+                            cache.commitIfMaxUncommittedRowsReached(null);
+                            Assert.fail("expected commitIfMaxUncommittedRowsReached failure [preDropped=" + preDropped + ']');
+                        } catch (EntryUnavailableException ex) {
+                            Assert.assertFalse("unexpected EntryUnavailableException on preDropped mode", preDropped);
+                        } catch (CairoException ce) {
+                            Assert.assertTrue("expected preDropped mode, got: " + ce, preDropped);
+                            TestUtils.assertContains(ce.getFlyweightMessage(), "dropped table discarded buffered rows, cannot acknowledge: wal_1");
+                        } catch (Throwable th) {
+                            throw new AssertionError("unexpected throwable [preDropped=" + preDropped + ']', th);
+                        }
+
+                        Assert.assertTrue(
+                                "staged_0 committed at cap before wal_1 failed [preDropped=" + preDropped + ']',
+                                cache.getCachedTableUpdateDetails(new Utf8String("staged_0")).isFirstRow()
+                        );
+                        Assert.assertTrue(
+                                "commitIfMaxUncommittedRowsReached must latch non-DEDUP cap commit [preDropped=" + preDropped + ']',
+                                cache.hasCommittedNonDedupInLastBatch()
+                        );
+                        Assert.assertEquals(
+                                "retriable failure after non-DEDUP cap commit must escalate to SCHEMA_MISMATCH [preDropped=" + preDropped + ']',
+                                QwpIngressProcessorState.Status.SCHEMA_MISMATCH,
+                                QwpIngressProcessorState.resolveCommitErrorStatus(
+                                        QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES,
+                                        false,
+                                        cache.hasCommittedNonDedupInLastBatch()
+                                )
+                        );
+                    }
+
+                    // 2. DEDUP staged_dedup commits at cap=1 before wal_2 drops -> stays retriable (latch false).
+                    try (QwpTudCache cache = new QwpTudCache(
+                            fakeEngine,
+                            true,
+                            true,
+                            new DefaultColumnTypes(lineConfig),
+                            PartitionBy.DAY,
+                            -1L,
+                            1L
+                    )) {
+                        appendOneRow(cache, "staged_dedup", 30L);
+                        final WalTableUpdateDetails wal2 = appendOneRow(cache, "wal_2", 40L);
+                        wal2.setIsDropped();
+                        try {
+                            cache.commitIfMaxUncommittedRowsReached(null);
+                            Assert.fail("expected dropped-table exception for wal_2");
+                        } catch (CairoException ce) {
+                            TestUtils.assertContains(ce.getFlyweightMessage(), "dropped table discarded buffered rows, cannot acknowledge: wal_2");
+                        } catch (Throwable th) {
+                            throw new AssertionError("unexpected throwable for wal_2", th);
+                        }
+                        Assert.assertFalse(
+                                "DEDUP-only cap commit must not latch non-DEDUP escalation",
+                                cache.hasCommittedNonDedupInLastBatch()
+                        );
+                    }
+
+                    // 3. Clean cap-commit pass must clear the latch on exit.
+                    try (QwpTudCache cache = new QwpTudCache(
+                            fakeEngine,
+                            true,
+                            true,
+                            new DefaultColumnTypes(lineConfig),
+                            PartitionBy.DAY,
+                            -1L,
+                            1L
+                    )) {
+                        appendOneRow(cache, "staged_clean", 50L);
+                        appendOneRow(cache, "wal_clean", 60L);
+                        try {
+                            Assert.assertFalse("all tables committed at cap", cache.commitIfMaxUncommittedRowsReached(null));
+                        } catch (Throwable th) {
+                            throw new AssertionError("clean cap commit must succeed", th);
+                        }
+                        Assert.assertFalse(
+                                "clean commitIfMaxUncommittedRowsReached pass must reset latch",
+                                cache.hasCommittedNonDedupInLastBatch()
+                        );
+                    }
+
+                    drainWalApply(fakeEngine);
+                    assertRowCount(fakeEngine, "staged_0", 1L);
+                    assertRowCount(fakeEngine, "wal_1", 0L);
+                    assertRowCount(fakeEngine, "staged_dedup", 1L);
+                    assertRowCount(fakeEngine, "wal_2", 0L);
+                    assertRowCount(fakeEngine, "staged_clean", 1L);
+                    assertRowCount(fakeEngine, "wal_clean", 1L);
+                } finally {
+                    fakeEngine.close();
+                }
+            });
+        }
+    }
+
+    @Test
     public void testCommitPassEvictionStillLatchesCommittedNonDedup() throws Exception {
         // Evicting a dropped StagedTableWriter with hasAcceptedStagedCommit()==true inside a commit pass
         // (single-pass commitAll, multi-table commitAll via evictDroppedStagedTuds, and
@@ -1529,6 +1679,131 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
                 fakeEngine.close();
             }
         });
+    }
+
+    @Test
+    public void testStagedBatchAfterFinishLatchesPendingAcceptedNonDedupAcrossEviction() throws Exception {
+        // [staged_dedup (DEDUP), staged_1 (non-DEDUP)] via commitAllWithStagedWriters():
+        // staged_dedup accepts cleanly, then staged_1 commits and marks hasAcceptedStagedCommit()==true
+        // before throwing a non-drop error in acceptAll (entry.state stays PENDING and is NOT added to
+        // droppedTuds). stagedCommitCallback.afterFinish() must latch staged_1 via
+        // recordStagedAcceptanceIfAny() so subsequent eviction outside the commit pass
+        // (releaseIdleWriters() or evictStaleTud()) still leaves hasCommittedNonDedupInLastBatch()==true.
+        for (boolean useEvictStale : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+                final LineHttpProcessorConfiguration lineConfig =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+                final AtomicInteger stagedDedupAccepts = new AtomicInteger();
+                final AtomicBoolean staged1Accepted = new AtomicBoolean(false);
+                final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                    @Override
+                    public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                        final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                        if ("staged_dedup".equals(tableToken.getTableName())) {
+                            return new StagedDelegateWriter(delegate, new AtomicBoolean(false), new AtomicReference<>()) {
+                                @Override
+                                public void acceptAndPublishStagedCommit() {
+                                    stagedDedupAccepts.incrementAndGet();
+                                    delegate.commit();
+                                }
+                            };
+                        }
+                        if ("staged_1".equals(tableToken.getTableName())) {
+                            return new StagedDelegateWriter(delegate, staged1Accepted, new AtomicReference<>()) {
+                                @Override
+                                public void acceptAndPublishStagedCommit() {
+                                    delegate.commit();
+                                    staged1Accepted.set(true);
+                                    throw EntryUnavailableException.instance("post-accept fault");
+                                }
+                            };
+                        }
+                        return delegate;
+                    }
+                };
+                try {
+                    // Create staged_dedup first so ascending tableId order accepts it before staged_1.
+                    fakeEngine.execute("CREATE TABLE staged_dedup (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL DEDUP UPSERT KEYS(timestamp)");
+                    fakeEngine.execute("CREATE TABLE staged_1 (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                    final LowerCaseCharSequenceObjHashMap<String> failedFeedback = new LowerCaseCharSequenceObjHashMap<>();
+                    try (QwpTudCache cache = new QwpTudCache(
+                            fakeEngine,
+                            false,
+                            false,
+                            new DefaultColumnTypes(lineConfig),
+                            PartitionBy.DAY
+                    )) {
+                        cache.setFailedSchemaFeedback(failedFeedback);
+                        appendOneRow(cache, "staged_dedup", 1L);
+                        appendOneRow(cache, "staged_1", 2L);
+
+                        try {
+                            cache.commitAll();
+                            Assert.fail("expected post-accept EntryUnavailableException [useEvictStale=" + useEvictStale + ']');
+                        } catch (EntryUnavailableException expected) {
+                            // staged_1 threw a non-drop error after crossing acceptance
+                        } catch (Throwable th) {
+                            throw new AssertionError("unexpected throwable [useEvictStale=" + useEvictStale + ']', th);
+                        }
+
+                        Assert.assertEquals("staged_dedup must accept before staged_1", 1, stagedDedupAccepts.get());
+                        Assert.assertTrue("staged_1 must report accepted staged commit", staged1Accepted.get());
+                        Assert.assertEquals("staged_1", failedFeedback.get("staged_1"));
+                        final WalTableUpdateDetails staged1Tud = cache.getCachedTableUpdateDetails(new Utf8String("staged_1"));
+                        Assert.assertNotNull("non-drop failure must keep staged_1 cached (not in droppedTuds)", staged1Tud);
+                        Assert.assertTrue("staged_1 committed its row before throwing", staged1Tud.isFirstRow());
+
+                        // Evict staged_1 outside any commit pass BEFORE reading hasCommittedNonDedupInLastBatch()
+                        // so the fallback live-cache scan cannot mask a missing afterFinish() latch.
+                        if (useEvictStale) {
+                            drainWalApply(fakeEngine);
+                            assertRowCount(fakeEngine, "staged_1", 1L);
+                            fakeEngine.execute("DROP TABLE staged_1");
+                            Assert.assertNull(
+                                    "dropped table lookup must evict stale staged_1 TUD",
+                                    cache.getTableUpdateDetails(
+                                            AllowAllSecurityContext.INSTANCE,
+                                            new Utf8String("staged_1"),
+                                            null,
+                                            null,
+                                            16
+                                    )
+                            );
+                        } else {
+                            cache.releaseIdleWriters();
+                        }
+                        Assert.assertNull(
+                                "staged_1 must be evicted before checking latch [useEvictStale=" + useEvictStale + ']',
+                                cache.getCachedTableUpdateDetails(new Utf8String("staged_1"))
+                        );
+
+                        Assert.assertTrue(
+                                "afterFinish must latch PENDING accepted non-DEDUP staged_1 across eviction [useEvictStale=" + useEvictStale + ']',
+                                cache.hasCommittedNonDedupInLastBatch()
+                        );
+                        Assert.assertEquals(
+                                "retriable post-accept failure must escalate to SCHEMA_MISMATCH [useEvictStale=" + useEvictStale + ']',
+                                QwpIngressProcessorState.Status.SCHEMA_MISMATCH,
+                                QwpIngressProcessorState.resolveCommitErrorStatus(
+                                        QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES,
+                                        false,
+                                        cache.hasCommittedNonDedupInLastBatch()
+                                )
+                        );
+                    }
+
+                    drainWalApply(fakeEngine);
+                    assertRowCount(fakeEngine, "staged_dedup", 1L);
+                    if (!useEvictStale) {
+                        assertRowCount(fakeEngine, "staged_1", 1L);
+                    }
+                } finally {
+                    fakeEngine.close();
+                }
+            });
+        }
     }
 
     private enum DropPhase {

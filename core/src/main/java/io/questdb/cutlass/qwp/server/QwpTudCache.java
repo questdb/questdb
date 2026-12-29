@@ -523,6 +523,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     if (hadBufferedRows) {
                         tud.commitIfMaxUncommittedRowsCountReached();
                         stagedCommitted = tud.getWriter() instanceof StagedTableWriter && tud.isFirstRow();
+                        if (stagedCommitted) {
+                            latchCommittedNonDedup(tud);
+                        }
                         advanceStructureCheckGate(tud);
                     }
                     reportCommittedTxn(tud, consumer);
