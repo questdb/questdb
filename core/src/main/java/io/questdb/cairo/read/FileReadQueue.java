@@ -149,12 +149,20 @@ public final class FileReadQueue implements QuietCloseable {
         }
     }
 
+    @Nullable IoFdCache getFdCache() {
+        return pool.getFdCache();
+    }
+
     @Nullable FileWindow.ReleaseObserver getReleaseObserver() {
         return pool.getReleaseObserver();
     }
 
     public @Nullable FileTask.ReleaseObserver getTaskReleaseObserver() {
         return pool.getTaskReleaseObserver();
+    }
+
+    boolean hasReleaseObservers() {
+        return pool.hasReleaseObservers();
     }
 
     boolean hasWork() {

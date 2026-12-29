@@ -56,6 +56,7 @@ public final class ParquetFile {
     private static final long SMALL_METADATA_BYTES = 64L << 10;
     private final FilesFacade ff;
     private final ParquetMetaFileReader metadata = new ParquetMetaFileReader();
+    private @Nullable IoFdCache.CachedFd cachedFd;
     private long cachedTailAddr;
     private long cachedTailLen;
     private long cachedTailOffset;
@@ -81,10 +82,21 @@ public final class ParquetFile {
         if (metadataAddress != 0) {
             metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
         }
+        final IoFdCache.CachedFd releasedCachedFd = cachedFd;
+        cachedFd = null;
         final long closed = fd;
         fd = -1;
         isDirect = false;
         openId = 0;
+        if (releasedCachedFd != null) {
+            final Throwable closeErr = releasedCachedFd.release(null);
+            if (closeErr != null) {
+                return closeErr instanceof CairoException ce
+                        ? ce
+                        : CairoException.critical(0).put("could not close parquet file [fd=").put(closed).put(']');
+            }
+            return null;
+        }
         if (closed != -1 && !ff.close(closed)) {
             return CairoException.critical(ff.errno()).put("could not close parquet file [fd=").put(closed).put(']');
         }
@@ -535,22 +547,59 @@ public final class ParquetFile {
      * with the partition when it fails, see {@link #close()}.
      */
     void open(Path path, long committedSize, boolean isDirect, int metadataSlot) {
+        open(path, committedSize, isDirect, metadataSlot, null, null, 0);
+    }
+
+    void open(
+            Path path,
+            long committedSize,
+            boolean isDirect,
+            int metadataSlot,
+            @Nullable IoFdCache fdCache,
+            @Nullable String tableDirName,
+            long statBuf
+    ) {
         final int partitionPathLen = path.size();
         final CharSequence metadataFile = metadataSlot == 0
                 ? TableUtils.PARQUET_METADATA_FILE_NAME
                 : TableUtils.PARQUET_METADATA_B_FILE_NAME;
         readMetadata(path.concat(metadataFile).$(), committedSize);
         final LPSZ file = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
+        final long size = metadata.getParquetFileSize();
+        if (fdCache != null && fdCache.isEnabled(ff)) {
+            final IoFdCache.CachedFd hit = fdCache.tryAcquire(ff, file, isDirect, statBuf);
+            if (hit != null) {
+                final long actualSize = ff.length(hit.getFd());
+                if (actualSize < 0) {
+                    final CairoException err = CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(file).put(']');
+                    CairoException.rethrowCleanupFailure(hit.release(err));
+                }
+                if (size > actualSize) {
+                    final CairoException err = CairoException.critical(0).put("parquet partition file too short [expected=").put(size)
+                            .put(", actual=").put(actualSize).put(", path=").put(file).put(']');
+                    CairoException.rethrowCleanupFailure(hit.release(err));
+                }
+                cachedFd = hit;
+                fd = hit.getFd();
+                this.isDirect = isDirect;
+                this.openId = NEXT_OPEN_ID.incrementAndGet();
+                return;
+            }
+        }
         final long actualSize = ff.length(file);
         if (actualSize < 0) {
             throw CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(file).put(']');
         }
-        final long size = metadata.getParquetFileSize();
         if (size > actualSize) {
             throw CairoException.critical(0).put("parquet partition file too short [expected=").put(size)
                     .put(", actual=").put(actualSize).put(", path=").put(file).put(']');
         }
-        fd = IoTableReader.open(ff, file, isDirect);
+        if (fdCache != null && fdCache.isEnabled(ff)) {
+            cachedFd = fdCache.openOrAcquire(ff, file, isDirect, tableDirName, statBuf);
+            fd = cachedFd.getFd();
+        } else {
+            fd = IoTableReader.open(ff, file, isDirect);
+        }
         this.isDirect = isDirect;
         this.openId = NEXT_OPEN_ID.incrementAndGet();
     }

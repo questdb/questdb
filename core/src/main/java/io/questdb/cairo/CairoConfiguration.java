@@ -146,6 +146,14 @@ public interface CairoConfiguration {
     String getAttachPartitionSuffix();
 
     /**
+     * Maximum number of read-only column and Parquet file descriptors kept in the bounded explicit-IO
+     * descriptor cache ({@link io.questdb.cairo.read.IoFdCache}); {@code 0} disables descriptor caching.
+     */
+    default int getBatchReadFdCacheSize() {
+        return io.questdb.cairo.read.IoFdCache.DEFAULT_MAX_ENTRIES;
+    }
+
+    /**
      * The share of the bytes of the payload of its windows below which a scan that reads the column files explicitly
      * reads its next window in two phases: the columns of its filter first, and the other columns of the rows the
      * filter keeps after. The share may exceed 1, where the aligned reads of the rows the filter keeps take more than

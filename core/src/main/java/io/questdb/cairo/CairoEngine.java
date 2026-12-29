@@ -76,6 +76,7 @@ import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.pool.ex.EntryLockedException;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.read.FileReadPool;
+import io.questdb.cairo.read.IoFdCache;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.Function;
@@ -335,6 +336,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final MessageBusImpl messageBus;
     private final Metrics metrics;
     private final AtomicLong nextLiveViewLifecycleIdentity = new AtomicLong(1);
+    private final IoFdCache ioFdCache;
     private final ParquetFooterCache parquetFooterCache = new ParquetFooterCache();
     private final PartitionCompactionRequestQueue partitionCompactionRequestQueue = new PartitionCompactionRequestQueue(PARTITION_COMPACTION_REQUEST_QUEUE_CAPACITY);
     private final PartitionOverwriteControl partitionOverwriteControl = new PartitionOverwriteControl();
@@ -488,6 +490,7 @@ public class CairoEngine implements Closeable, WriterSource {
             this.ffCache = new FunctionFactoryCache(configuration, getFunctionFactories());
             this.tableFlagResolver = newTableFlagResolver(configuration);
             this.configuration = configuration;
+            this.ioFdCache = new IoFdCache(configuration.getBatchReadFdCacheSize());
             this.consoleActivity = new ConsoleActivity(configuration.getMicrosecondClock());
             LIVE_ENGINES.add(this);
             this.copyImportContext = new CopyImportContext(this, configuration);
@@ -1504,6 +1507,7 @@ public class CairoEngine implements Closeable, WriterSource {
         // The close completes the reads in flight, which free the windows released before they completed and return
         // the trackers that charge them, see ColumnWindow.release.
         closeFileReadPool(false);
+        ioFdCache.clear();
         // Drain the per-workload memory-tracker pool so a tracker acquired in
         // a previous test does not survive as a retained native block and
         // trip the test infrastructure's leak checker.
@@ -1591,6 +1595,7 @@ public class CairoEngine implements Closeable, WriterSource {
             failure = Misc.freeBestEffort(failure, settingsStore);
             failure = Misc.freeBestEffort(failure, frameFactory);
             failure = Misc.freeBestEffort(failure, parquetFooterCache);
+            failure = Misc.freeBestEffort(failure, ioFdCache);
             failure = Misc.freeBestEffort(failure, walLocker);
             failure = Misc.freeBestEffort(failure, memoryTrackerProvider);
         } finally {
@@ -2395,6 +2400,7 @@ public class CairoEngine implements Closeable, WriterSource {
         verifyTableToken(tableToken);
         if (tableToken.isWal()) {
             if (notifyDropped(tableToken)) {
+                ioFdCache.evictTable(tableToken.getDirName());
                 durableAckRegistry.onTableDropped(tableToken);
                 // Both-trees pre-externalization fire-point: fire the role-switch mint observer here,
                 // immediately before tableSequencerAPI.dropTable mints the replicated drop. A WAL DROP
@@ -2619,6 +2625,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public FrameFactory getFrameFactory() {
         return frameFactory;
+    }
+
+    public IoFdCache getIoFdCache() {
+        return ioFdCache;
     }
 
     public ParquetFooterCache getParquetFooterCache() {
@@ -3789,6 +3799,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 if (lockedReason == null) {
                     // not locked
                     if (readerPool.lock(tableToken)) {
+                        ioFdCache.evictTable(tableToken.getDirName());
                         LOG.info().$("locked [table=").$(tableToken)
                                 .$(", thread=").$(Thread.currentThread().threadId())
                                 .I$();
@@ -3824,6 +3835,7 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             final long compileRunActivity = viewStateStore.getCompileRunActivity();
             if (readerPool.lock(tableToken)) {
+                ioFdCache.evictTable(tableToken.getDirName());
                 return true;
             }
             timeoutStartMs = awaitViewCompiles(tableToken, readerPool, null, compileRunActivity, timeoutStartMs);
@@ -3840,6 +3852,7 @@ public class CairoEngine implements Closeable, WriterSource {
         }
         if (readerPool.lock(tableToken)) {
             if (tableMetadataPool.lock(tableToken)) {
+                ioFdCache.evictTable(tableToken.getDirName());
                 return true;
             } else {
                 readerPool.unlock(tableToken);
@@ -3853,7 +3866,11 @@ public class CairoEngine implements Closeable, WriterSource {
             // prevent reader locking before checkpoint is released
             return false;
         }
-        return readerPool.lock(tableToken);
+        if (readerPool.lock(tableToken)) {
+            ioFdCache.evictTable(tableToken.getDirName());
+            return true;
+        }
+        return false;
     }
 
     public boolean lockTableCreate(TableToken tableToken) {
@@ -4226,6 +4243,7 @@ public class CairoEngine implements Closeable, WriterSource {
         useful |= viewWalWriterPool.releaseInactive();
         useful |= scoreboardPool.releaseInactive();
         useful |= parquetFooterCache.releaseInactive();
+        useful |= ioFdCache.releaseInactive();
         return useful;
     }
 
@@ -6264,7 +6282,11 @@ public class CairoEngine implements Closeable, WriterSource {
 
     private synchronized FileReadPool openFileReadPool() {
         if (fileReadPool == null) {
-            fileReadPool = new FileReadPool(configuration.getFilesFacade(), isFileReadPoolClosed ? 0 : configuration.getBatchReadWorkerCount());
+            fileReadPool = new FileReadPool(
+                    configuration.getFilesFacade(),
+                    isFileReadPoolClosed ? 0 : configuration.getBatchReadWorkerCount(),
+                    ioFdCache
+            );
         }
         return fileReadPool;
     }

@@ -57,8 +57,10 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class ParquetFooterCache implements QuietCloseable {
     public static final int DEFAULT_MAX_ENTRIES = 64;
-    private static final int STAT_BUF_LONGS = 7;
-    private static final long STAT_BUF_BYTES = STAT_BUF_LONGS * Long.BYTES;
+    public static final int FILE_IDENTITY_LONGS = 7;
+    public static final long FILE_IDENTITY_BYTES = FILE_IDENTITY_LONGS * Long.BYTES;
+    private static final int STAT_BUF_LONGS = FILE_IDENTITY_LONGS;
+    private static final long STAT_BUF_BYTES = FILE_IDENTITY_BYTES;
     private final Utf8SequenceObjHashMap<Entry> entries = new Utf8SequenceObjHashMap<>();
     private final int maxEntries;
     private final Object statLock = new Object();
@@ -240,6 +242,22 @@ public final class ParquetFooterCache implements QuietCloseable {
      */
     public boolean releaseInactive() {
         return evictAll(false);
+    }
+
+    /**
+     * Populates {@code outPtr} with {@code [dev, ino, size, mtimeSec, mtimeNsec, ctimeSec, ctimeNsec]}
+     * for an already-open OS file descriptor via {@code fstat(2)}. Returns {@code 0} on success.
+     */
+    public static int fstatFileIdentity(int osFd, long outPtr) {
+        return fstatFileIdentity0(osFd, outPtr);
+    }
+
+    /**
+     * Populates {@code outPtr} with {@code [dev, ino, size, mtimeSec, mtimeNsec, ctimeSec, ctimeNsec]}
+     * for the NUL-terminated path at {@code pathPtr} via {@code stat(2)}. Returns {@code 0} on success.
+     */
+    public static int statFileIdentity(long pathPtr, long outPtr) {
+        return statFileIdentity0(pathPtr, outPtr);
     }
 
     private static native int fstatFileIdentity0(int osFd, long outPtr);

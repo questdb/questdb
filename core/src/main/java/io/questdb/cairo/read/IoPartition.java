@@ -53,6 +53,7 @@ import org.jetbrains.annotations.Nullable;
  * it completes. No thread waits for the open but the readers of the files, with saved state.
  */
 public final class IoPartition implements ChunkSource {
+    private final ObjList<IoFdCache.CachedFd> auxCachedFds = new ObjList<>();
     private final LongList auxFds = new LongList();
     // per column, whether the open opens only the aux (.i) file and leaves the data (.d) file closed
     private final BoolList auxOnlyColumns = new BoolList();
@@ -61,6 +62,7 @@ public final class IoPartition implements ChunkSource {
     private final ObjList<String> columnNames = new ObjList<>();
     private final LongList columnTxns = new LongList();
     private final IntList columnTypes = new IntList();
+    private final ObjList<IoFdCache.CachedFd> dataCachedFds = new ObjList<>();
     private final LongList dataFds = new LongList();
     private final FilesFacade ff;
     private final Open open = new Open();
@@ -73,6 +75,8 @@ public final class IoPartition implements ChunkSource {
     private long deltaState;
     // what failed the open of the files, which closed those it had opened; null when they opened
     private @Nullable Throwable failure;
+    // snapshotted FD cache for this partition's open so handed-off async opens read no mutable IoTableReader fields
+    private @Nullable IoFdCache fdCache;
     private long fileRowCount;
     private @Nullable PartitionGeometry geometry;
     private boolean isDeltaOnly;
@@ -321,8 +325,21 @@ public final class IoPartition implements ChunkSource {
             open.execute();
             open.complete();
         } else {
-            openQueue = queue;
-            queue.submit(open);
+            try {
+                if (!owner.tryOpenFilesFromCache(this, queue)) {
+                    openQueue = queue;
+                    queue.submit(open);
+                }
+            } catch (Throwable th) {
+                references = 0;
+                openQueue = null;
+                try {
+                    closeFiles();
+                } catch (Throwable closeFailure) {
+                    Misc.foldCleanupFailure(th, closeFailure);
+                }
+                throw th;
+            }
         }
         return true;
     }
@@ -347,6 +364,8 @@ public final class IoPartition implements ChunkSource {
         columnTxns.add(txn);
         dataFds.add(-1);
         auxFds.add(-1);
+        dataCachedFds.add(null);
+        auxCachedFds.add(null);
     }
 
     IntList getColumnIndexes() {
@@ -363,6 +382,10 @@ public final class IoPartition implements ChunkSource {
 
     int getColumnType(int columnIndex) {
         return columnTypes.getQuick(columnIndex);
+    }
+
+    @Nullable IoFdCache getFdCache() {
+        return fdCache;
     }
 
     String getDirName() {
@@ -475,8 +498,8 @@ public final class IoPartition implements ChunkSource {
     /**
      * Opens the file of the Parquet partition, whose directory is {@code path}, see {@link ParquetFile#open}.
      */
-    void openParquetFile(Path path) {
-        getParquetFile().open(path, parquetFileSize, isDirect, parquetMetadataSlot);
+    void openParquetFile(Path path, @Nullable IoFdCache fdCache, long statBuf) {
+        getParquetFile().open(path, parquetFileSize, isDirect, parquetMetadataSlot, fdCache, dirName, statBuf);
     }
 
     @Override
@@ -486,14 +509,28 @@ public final class IoPartition implements ChunkSource {
         release();
     }
 
+    void setAuxFile(int columnIndex, long auxFd, @Nullable IoFdCache.CachedFd auxCached) {
+        auxFds.setQuick(columnIndex, auxFd);
+        auxCachedFds.setQuick(columnIndex, auxCached);
+    }
+
+    void setDataFile(int columnIndex, long dataFd, @Nullable IoFdCache.CachedFd dataCached) {
+        dataFds.setQuick(columnIndex, dataFd);
+        dataCachedFds.setQuick(columnIndex, dataCached);
+    }
+
     void setDeltaState(long state, boolean isDeltaOnly) {
         this.deltaState = state;
         this.isDeltaOnly = isDeltaOnly;
     }
 
+    void setFdCache(@Nullable IoFdCache fdCache) {
+        this.fdCache = fdCache;
+    }
+
     void setFiles(int columnIndex, long dataFd, long auxFd) {
-        dataFds.setQuick(columnIndex, dataFd);
-        auxFds.setQuick(columnIndex, auxFd);
+        setDataFile(columnIndex, dataFd, null);
+        setAuxFile(columnIndex, auxFd, null);
     }
 
     /**
@@ -531,12 +568,15 @@ public final class IoPartition implements ChunkSource {
         final CairoException failure = closeOpenedFiles();
         dataFds.clear();
         auxFds.clear();
+        dataCachedFds.clear();
+        auxCachedFds.clear();
         tops.clear();
         columnNames.clear();
         columnTypes.clear();
         columnTxns.clear();
         readColumns.clear();
         auxOnlyColumns.clear();
+        fdCache = null;
         deltaState = 0;
         isDeltaOnly = false;
         isPendingDelta = false;
@@ -553,16 +593,40 @@ public final class IoPartition implements ChunkSource {
     private @Nullable CairoException closeOpenedFiles() {
         CairoException failure = null;
         for (int i = 0, n = dataFds.size(); i < n; i++) {
-            failure = close(dataFds.getQuick(i), failure);
-            failure = close(auxFds.getQuick(i), failure);
+            final long dataFd = dataFds.getQuick(i);
+            final IoFdCache.CachedFd dataCached = dataCachedFds.getQuick(i);
             dataFds.setQuick(i, -1);
+            dataCachedFds.setQuick(i, null);
+            if (dataCached != null) {
+                failure = releaseCachedFd(dataCached, dataFd, failure);
+            } else {
+                failure = close(dataFd, failure);
+            }
+            final long auxFd = auxFds.getQuick(i);
+            final IoFdCache.CachedFd auxCached = auxCachedFds.getQuick(i);
             auxFds.setQuick(i, -1);
+            auxCachedFds.setQuick(i, null);
+            if (auxCached != null) {
+                failure = releaseCachedFd(auxCached, auxFd, failure);
+            } else {
+                failure = close(auxFd, failure);
+            }
         }
         if (parquetFile != null) {
             final CairoException parquetFailure = parquetFile.close();
             failure = failure != null ? failure : parquetFailure;
         }
         return failure;
+    }
+
+    private static @Nullable CairoException releaseCachedFd(IoFdCache.CachedFd cached, long fd, @Nullable CairoException failure) {
+        final Throwable err = cached.release(null);
+        if (err == null || failure != null) {
+            return failure;
+        }
+        return err instanceof CairoException ce
+                ? ce
+                : CairoException.critical(0).put("could not close column file [fd=").put(fd).put(']');
     }
 
     /**

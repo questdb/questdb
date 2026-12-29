@@ -56,13 +56,14 @@ import org.jetbrains.annotations.TestOnly;
 public final class FileReadPool implements QuietCloseable {
     // a worker thread's name is this prefix followed by the worker's index
     public static final String WORKER_NAME_PREFIX = "questdb-file-read-";
+    public static final long NOWAIT_EAGAIN = -2L;
+    public static final long NOWAIT_UNSUPPORTED = -3L;
     private static final long INLINE_COLD_THRESHOLD_NANOS = 500_000L;
     private static final long INLINE_WARM_MAX_BATCH_BYTES = 2L << 20;
-    private static final long NOWAIT_EAGAIN = -2L;
-    private static final long NOWAIT_UNSUPPORTED = -3L;
     private static final Log LOG = LogFactory.getLog(FileReadPool.class);
     // the queue of the reads submitted to the pool itself
     private final FileReadQueue defaultQueue;
+    private final @Nullable IoFdCache fdCache;
     private final FilesFacade ff;
     // the work of a queue the workers run at once at which the queue yields to the queues below it
     private final int inFlightLimit;
@@ -74,6 +75,8 @@ public final class FileReadPool implements QuietCloseable {
     // true on Linux until preadNowait0 reports ENOSYS/EOPNOTSUPP
     private volatile boolean isNowaitSupported = Os.isLinux();
     private boolean isQueueOpen;
+    // test hook replacing preadNowait0 to exercise Linux RWF_NOWAIT paths deterministically on any OS
+    private volatile @Nullable NowaitReader nowaitReader;
     // the queues with work waiting below the limit, in the order the workers serve them
     private FileReadQueue readyHead;
     private FileReadQueue readyTail;
@@ -92,10 +95,15 @@ public final class FileReadPool implements QuietCloseable {
     private FileReadQueue yieldingTail;
 
     public FileReadPool(FilesFacade ff, int workerCount) {
+        this(ff, workerCount, null);
+    }
+
+    public FileReadPool(FilesFacade ff, int workerCount, @Nullable IoFdCache fdCache) {
         if (workerCount < 0) {
             throw new IllegalArgumentException("workerCount must be >= 0, got " + workerCount);
         }
         this.ff = ff;
+        this.fdCache = fdCache;
         this.workers = new ObjList<>(workerCount);
         this.inFlightLimit = Math.max(1, workerCount / 2);
         this.defaultQueue = new FileReadQueue(this);
@@ -223,6 +231,17 @@ public final class FileReadPool implements QuietCloseable {
     }
 
     /**
+     * Test hook overriding Linux {@code preadv2(..., RWF_NOWAIT)} calls so tests can deterministically
+     * verify {@link #NOWAIT_EAGAIN} cold backoff, {@link #NOWAIT_UNSUPPORTED} fallback, and short EOF
+     * handling on any OS; {@code null} restores platform defaults.
+     */
+    @TestOnly
+    public void setNowaitReaderForTesting(@Nullable NowaitReader reader) {
+        nowaitReader = reader;
+        isNowaitSupported = reader != null || Os.isLinux();
+    }
+
+    /**
      * Test hook that learns of each window that reads through the pool and is released with reads in flight, see
      * {@link FileWindow#release}, and of its reads settling, so a test can tell when every such window has been
      * freed; null removes it.
@@ -273,6 +292,10 @@ public final class FileReadPool implements QuietCloseable {
         }
         task.settle();
         return true;
+    }
+
+    @Nullable IoFdCache getFdCache() {
+        return fdCache;
     }
 
     @Nullable FileWindow.ReleaseObserver getReleaseObserver() {
@@ -373,30 +396,40 @@ public final class FileReadPool implements QuietCloseable {
 
     private static native long preadNowait0(int fd, long buf, long len, long offset);
 
+    private long preadNowait(int fd, long buf, long len, long offset) {
+        final NowaitReader hook = nowaitReader;
+        return hook != null ? hook.preadNowait(fd, buf, len, offset) : preadNowait0(fd, buf, len, offset);
+    }
+
     /**
      * Attempts a single read without blocking the calling driver thread: uses Linux
      * {@code preadv2(..., RWF_NOWAIT)} when available, or a latency-guarded warm page-cache
      * read otherwise. Returns true when {@code read}'s outcome has been populated.
      */
     private boolean tryReadSingleNonBlocking(FileReadQueue queue, FileRead read) {
+        if (!queue.shouldTryInlineProbe()) {
+            return false;
+        }
         if (isNowaitSupported) {
             final long len = read.getLength();
-            final long res = preadNowait0(Files.toOsFd(read.getFd()), read.getAddress(), len, read.getOffset());
+            final long res = preadNowait(Files.toOsFd(read.getFd()), read.getAddress(), len, read.getOffset());
             if (res == len) {
                 read.setOutcome(res, 0);
                 return true;
             }
             if (res == NOWAIT_EAGAIN) {
+                queue.onColdReadDetected();
                 return false;
             }
             if (res == NOWAIT_UNSUPPORTED) {
                 isNowaitSupported = false;
             } else {
-                // Short read (EOF) or error: let the normal FilesFacade path report exact length/errno.
+                // Short read (EOF) or error: let the normal FilesFacade path report exact length/errno
+                // without marking a warm EOF read as cold.
                 return false;
             }
         }
-        if (read.getLength() > INLINE_WARM_MAX_BATCH_BYTES || !queue.shouldTryInlineProbe()) {
+        if (read.getLength() > INLINE_WARM_MAX_BATCH_BYTES) {
             return false;
         }
         final long startNs = System.nanoTime();
@@ -416,11 +449,14 @@ public final class FileReadPool implements QuietCloseable {
      * with {@code isPending == true}.
      */
     private @Nullable FileRead tryReadBatchNonBlocking(FileReadQueue queue, FileRead head, FileRead tail) {
+        if (!queue.shouldTryInlineProbe()) {
+            return head;
+        }
         if (isNowaitSupported) {
             FileRead current = head;
             while (current != null) {
                 final long len = current.getLength();
-                final long res = preadNowait0(Files.toOsFd(current.getFd()), current.getAddress(), len, current.getOffset());
+                final long res = preadNowait(Files.toOsFd(current.getFd()), current.getAddress(), len, current.getOffset());
                 if (res == len) {
                     final FileRead next = current.next;
                     current.prev = null;
@@ -440,12 +476,16 @@ public final class FileReadPool implements QuietCloseable {
                     current = next;
                     continue;
                 }
+                if (res == NOWAIT_EAGAIN) {
+                    queue.onColdReadDetected();
+                    return current;
+                }
                 if (res == NOWAIT_UNSUPPORTED) {
                     isNowaitSupported = false;
                     head = current;
                     break;
                 }
-                // EAGAIN, EINTR, short EOF read, or error: submit the remaining suffix asynchronously.
+                // Short EOF read or error: submit the remaining suffix asynchronously without marking cold.
                 return current;
             }
             if (current == null) {
@@ -458,9 +498,6 @@ public final class FileReadPool implements QuietCloseable {
             if (totalBytes > INLINE_WARM_MAX_BATCH_BYTES) {
                 return head;
             }
-        }
-        if (!queue.shouldTryInlineProbe()) {
-            return head;
         }
         final long startNs = System.nanoTime();
         FileRead current = head;
@@ -698,6 +735,12 @@ public final class FileReadPool implements QuietCloseable {
         if (!queue.hasWork()) {
             unlink(queue);
         }
+    }
+
+    @TestOnly
+    @FunctionalInterface
+    public interface NowaitReader {
+        long preadNowait(int osFd, long buf, long len, long offset);
     }
 
     /**

@@ -86,6 +86,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private static final int PREFILTER_EMIT_FULL = 2;
     private static final int PREFILTER_EMIT_SPARSE = 1;
     private static final int PREFILTER_NONE = 0;
+    // L2-friendly target window size for warm synchronous page-cache reads so copied bytes remain cache-hot
+    static final long WARM_WINDOW_TARGET_BYTES = 512L << 10;
     private final BatchView batch;
     // the window budget (minFloor = 2 so halfBudget() is >= 1 whenever bounded)
     private final WindowBudget budget;
@@ -137,6 +139,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private boolean isSamplingPayload;
     // whether high prefilter hit rate or column mismatch fell back to single-phase all-column reads
     private boolean isPrefilterDense;
+    // snapshotted per window so pendingWindowRows(), isWindowDue(), and startWindow() stay consistent
+    private boolean isWarmWindow;
     private @Nullable PlanAnalysis metrics;
     private @Nullable IoPartition partition;
     // the window of the other columns of the rows the late filter kept of the window the source serves, or null
@@ -399,7 +403,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
                 beginLateWindow();
             }
             planFollowingWindow();
-            if (ahead == null && isWindowDue && readLo < readHi && hasRoomAhead() && !scan.isSinkAdmitting()) {
+            if (ahead == null && isWindowDue && readLo < readHi && !isWarmWindow && hasRoomAhead() && !scan.isSinkAdmitting()) {
                 // the window ahead may give rows back but takes none: the rows due as the call began are still unread
                 startWindow();
             }
@@ -446,6 +450,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         windowRowBytes = 0;
         windowRowLimit = 0;
         windowByteGrant = 0;
+        isWarmWindow = false;
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             if (isVariableWidth(i)) {
                 columnRowBytes.setQuick(i, 0);
@@ -707,6 +712,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             // the windows of the morsel may read columns that those before them found absent
             windowRowBytes = measuredRowBytes();
         }
+        isWarmWindow = isWarmL2WindowActive();
     }
 
     /**
@@ -910,6 +916,20 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         return Math.min(batches, budget.halfBudget() / fixedRowBytes / batchRows) * batchRows;
     }
 
+    private long effectiveHalfBudget() {
+        final long halfBudget = budget.halfBudget();
+        if (isWarmWindow) {
+            return halfBudget == 0 ? WARM_WINDOW_TARGET_BYTES : Math.min(halfBudget, WARM_WINDOW_TARGET_BYTES);
+        }
+        return halfBudget;
+    }
+
+    private boolean isWarmL2WindowActive() {
+        return !scan.isDirectIo()
+                && lateFilter == null
+                && scan.getQueue().isWarmNonBlocking();
+    }
+
     private boolean isMemoryLimited() {
         return tracker != null && tracker.getEffectiveLimit() > 0;
     }
@@ -972,7 +992,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private boolean isWindowDue() {
         return readLo < readHi
                 && (current == null || served == current.window.getRowCount()
-                || (ahead == null && hasRoomAhead() && !scan.isSinkAdmitting()));
+                || (ahead == null && !isWarmWindow && hasRoomAhead() && !scan.isSinkAdmitting()));
     }
 
     /**
@@ -1053,8 +1073,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
      * The bytes the next window takes at most, but for a batch: half the window budget, as the window the source serves
      * and the one it reads ahead share it, or the grant of the admission of the driver when that is less; 0 for any.
      */
-    private long nextWindowBytes() {
-        final long halfBudget = budget.halfBudget();
+    private long nextWindowBytes(int rows) {
+        final long halfBudget = isWarmWindow && rows >= 2 * batchRows ? effectiveHalfBudget() : budget.halfBudget();
         return windowByteGrant > 0 && (halfBudget == 0 || windowByteGrant < halfBudget) ? windowByteGrant : halfBudget;
     }
 
@@ -1071,16 +1091,16 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         if (scan.isSinkAdmitting()) {
             return (int) Math.min(unread, batchRows);
         }
+        final long halfBudget = effectiveHalfBudget();
         int rows = batchRows;
         if (rowBytes > 0 && budget.isLimited()) {
-            rows = budget.alignedHalfRows(rowBytes, batchRows);
+            rows = WindowBudget.alignedRows(halfBudget, rowBytes, batchRows);
         } else if (fixedRowBytes > 0 && batchRows == batchRowCount) {
             rows = (int) Math.max(batchRows, firstWindowRows());
         }
         if (rowLimit > 0) {
             rows = Math.min(rows, rowLimit);
         }
-        final long halfBudget = budget.halfBudget();
         final boolean isRestSmall = unread - rows < batchRows && (unread <= rows || !isMemoryLimited() || halfBudget == 0
                 || unread * (rowBytes > 0 ? rowBytes : fixedRowBytes) <= halfBudget);
         return (int) (isRestSmall ? unread : rows);
@@ -1096,6 +1116,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private void planFollowingWindow() {
         isFollowingLate = isNextWindowLate();
         followingRowBytes = plannedRowBytes(windowRowBytes);
+        isWarmWindow = isWarmL2WindowActive();
     }
 
     /**
@@ -1245,7 +1266,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         final boolean isPrefilter = ahead != null && ahead.isPrefilter && isNextWindowPrefiltered();
         assert ahead != null && ahead2 == null && (fixedRowBytes > 0 || isPrefilter);
         final int rows = isPrefilter ? nextPrefilterWindowRows() : nextWindowRows(nextPlannedRowBytes(), 0);
-        final long byteLimit = nextWindowBytes();
+        final long byteLimit = nextWindowBytes(isPrefilter ? 0 : rows);
         final WindowStorage storage = takeStorage(byteLimit);
         ahead2 = storage;
         final long lo;
@@ -1267,7 +1288,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private void startWindow() {
         final boolean isPrefilter = isNextWindowPrefiltered();
         final int rows = isPrefilter ? nextPrefilterWindowRows() : nextWindowRows(nextPlannedRowBytes(), windowRowLimit);
-        final long byteLimit = nextWindowBytes();
+        final long byteLimit = nextWindowBytes(isPrefilter ? 0 : rows);
         final boolean isLate = !isPrefilter && (current != null ? isFollowingLate : isNextWindowLate());
         ColumnWindow before = current != null ? current.window : null;
         if (before != null && served == before.getRowCount() && !hasRoomAhead()) {
