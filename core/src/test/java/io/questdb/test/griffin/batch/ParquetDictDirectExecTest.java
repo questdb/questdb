@@ -289,8 +289,9 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                     // Selective filters with v in predicate (non-late-mat) forcing LAYOUT_DICT through WindowCopier!
                     "SELECT v, count() FROM dict_exec WHERE k % 17 = 0 AND (v IS NULL OR length(v) >= 0) GROUP BY v ORDER BY v",
                     "SELECT v, v2, count() FROM dict_exec WHERE k % 13 = 0 AND (v IS NULL OR length(v) >= 0) AND (v2 IS NULL OR length(v2) >= 0) GROUP BY v, v2 ORDER BY v, v2",
-                    // Quarter-window selective filter forcing WindowCopier to copy LAYOUT_DICT batches out of PooledStorage!
-                    "SELECT v, v2, count() FROM dict_exec WHERE (k % 500 = 0 OR k % 500 = 1) AND (v IS NULL OR length(v) >= 0) AND (v2 IS NULL OR length(v2) >= 0) GROUP BY v, v2 ORDER BY v, v2",
+                    // Quarter-window selective filter (single indivisible disjunct touching k, v, v2 so it stays
+                    // non-late-mat even with Parquet late-filter splitting) forcing WindowCopier to copy LAYOUT_DICT batches!
+                    "SELECT v, v2, count() FROM dict_exec WHERE ((k % 500 = 0 OR k % 500 = 1) OR (v IS NULL AND v2 IS NULL AND k < 0)) GROUP BY v, v2 ORDER BY v, v2",
                     // CTE self-join driving LAYOUT_DICT through BatchCopier / StoredRows
                     "WITH d AS (SELECT DISTINCT v FROM dict_exec) SELECT a.v, b.v AS b_v FROM d a JOIN d b ON a.v = b.v ORDER BY a.v",
                     "WITH g AS (SELECT v, count() c FROM dict_exec GROUP BY v) SELECT a.v, a.c + b.c AS total FROM g a JOIN g b ON a.v = b.v ORDER BY a.v",
@@ -325,6 +326,12 @@ public class ParquetDictDirectExecTest extends AbstractCairoTest {
                     compiler,
                     context,
                     "SELECT v, count() FROM dict_exec WHERE k % 17 = 0 GROUP BY v ORDER BY v",
+                    false
+            );
+            assertMatchesLegacyWithDict(
+                    compiler,
+                    context,
+                    "SELECT v, v2, count() FROM dict_exec WHERE (k % 500 = 0 OR k % 500 = 1) AND (v IS NULL OR length(v) >= 0) AND (v2 IS NULL OR length(v2) >= 0) GROUP BY v, v2 ORDER BY v, v2",
                     false
             );
             assertMatchesLegacyWithDict(
