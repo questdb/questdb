@@ -150,6 +150,7 @@ public class TelemetryTest extends AbstractCairoTest {
                     Assert.fail("expected CairoException from getTelemetries()");
                 } catch (CairoException expected) {
                     TestUtils.assertContains(expected.getFlyweightMessage(), "injected getTelemetries failure");
+                    Assert.assertEquals("close() must not attach NPE when telemetries is null", 0, expected.getSuppressed().length);
                 }
             }
         });
@@ -159,14 +160,14 @@ public class TelemetryTest extends AbstractCairoTest {
         // CairoError (must promote CairoError with suppressed SqlException).
         for (boolean isCloseError : new boolean[]{false, true}) {
             assertMemoryLeak(() -> {
-                final AtomicBoolean clearCalled = new AtomicBoolean();
-                final AtomicBoolean shouldFailClear = new AtomicBoolean(true);
+                final AtomicBoolean isClearCalled = new AtomicBoolean();
+                final AtomicBoolean isClearFailing = new AtomicBoolean(true);
                 final Telemetry<TelemetryTask> failingTelemetry = new Telemetry<>(TelemetryTask.TELEMETRY, configuration) {
                     @Override
                     public void clear() {
-                        clearCalled.set(true);
+                        isClearCalled.set(true);
                         super.clear();
-                        if (shouldFailClear.get()) {
+                        if (isClearFailing.get()) {
                             if (isCloseError) {
                                 throw new CairoError("injected telemetry ctor close Error");
                             }
@@ -211,9 +212,9 @@ public class TelemetryTest extends AbstractCairoTest {
                                     "injected telemetry ctor close non-error");
                         }
                     }
-                    Assert.assertTrue("Telemetry.clear() must run during TelemetryJob.<init> rollback", clearCalled.get());
+                    Assert.assertTrue("Telemetry.clear() must run during TelemetryJob.<init> rollback", isClearCalled.get());
                 } finally {
-                    shouldFailClear.set(false);
+                    isClearFailing.set(false);
                     Misc.free(failingTelemetry);
                 }
             });

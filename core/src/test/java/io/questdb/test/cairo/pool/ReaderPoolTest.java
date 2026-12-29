@@ -388,7 +388,7 @@ public class ReaderPoolTest extends AbstractCairoTest {
             @Override
             public boolean close(long fd) {
                 final String path = openFds.remove(fd);
-                final boolean closed = super.close(fd);
+                final boolean isClosed = super.close(fd);
                 if (isCtorCloseErrorFailing.get() && path != null && path.endsWith(TableUtils.META_FILE_NAME)
                         && isCalledFrom("TableReader.closeAndFold")
                         && isCtorCloseErrorFailing.compareAndSet(true, false)) {
@@ -399,7 +399,7 @@ public class ReaderPoolTest extends AbstractCairoTest {
                         && isCtorCloseNonErrorFailing.compareAndSet(true, false)) {
                     throw CairoException.critical(0).put("injected copy constructor rollback non-error");
                 }
-                return closed;
+                return isClosed;
             }
 
             @Override
