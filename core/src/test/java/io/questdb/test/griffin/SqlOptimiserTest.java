@@ -9842,6 +9842,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                      select x.a, sum(x1.b), x.ts from x window join x x1 range between 2 second preceding and 2 second following group by x.a
                     """)
                     .fails(118, "GROUP BY cannot be used with WINDOW JOIN");
+
+            assertQuery("""
+                     select x.a, sum(x1.b), x.ts from x window join x x1 range between 2 second preceding and 2 second following having sum(x1.b) > 1
+                    """)
+                    .fails(109, "HAVING cannot be used with WINDOW JOIN");
         });
     }
 

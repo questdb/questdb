@@ -657,6 +657,20 @@ public interface TimestampDriver {
         return ceilFrom(timestamp, timestampType) == floorFrom(timestamp, timestampType);
     }
 
+    /**
+     * The longest bucket of the sampler of {@code interval} units of {@code timeUnit}, see
+     * {@link #getTimestampSampler}, saturated at {@link Long#MAX_VALUE}: a month lasts up to 31 days and a year up to 366.
+     */
+    default long maxSamplerBucket(long interval, char timeUnit) {
+        return switch (timeUnit) {
+            // a nanosecond has no size on a microsecond timestamp
+            case 'n' -> fromNanos(interval);
+            case 'M' -> Numbers.saturatedMultiplyNonNegative(interval, fromDays(31));
+            case 'y' -> Numbers.saturatedMultiplyNonNegative(interval, fromDays(366));
+            default -> Numbers.saturatedMultiplyNonNegative(interval, from(1, timeUnit));
+        };
+    }
+
     long monthsBetween(long hi, long lo);
 
     long parseAnyFormat(CharSequence token, int start, int len) throws NumericException;
