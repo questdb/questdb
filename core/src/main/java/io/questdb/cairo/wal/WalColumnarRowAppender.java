@@ -47,6 +47,7 @@ import io.questdb.cutlass.qwp.protocol.QwpParseException;
 import io.questdb.cutlass.qwp.protocol.QwpStringColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpSymbolColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpTimestampColumnCursor;
+import io.questdb.griffin.DecimalUtil;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -370,6 +371,41 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
     }
 
     @Override
+    public void putDateToTimestampColumn(
+            int columnIndex, QwpFixedWidthColumnCursor cursor, int rowCount, int columnType
+    ) {
+        checkInColumnarWrite();
+        MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
+        final boolean isNanos = columnType == ColumnType.TIMESTAMP_NANO;
+        final long multiplier = isNanos ? 1_000_000L : 1_000L;
+        final long max = Long.MAX_VALUE / multiplier;
+        final long min = Long.MIN_VALUE / multiplier;
+
+        cursor.resetRowPosition();
+        for (int row = 0; row < rowCount; row++) {
+            cursor.advanceRow();
+            if (cursor.isNull()) {
+                dataMem.putLong(Numbers.LONG_NULL);
+            } else {
+                long millis = cursor.getDate();
+                if (millis == Numbers.LONG_NULL) {
+                    dataMem.putLong(Numbers.LONG_NULL);
+                } else if (millis > max || millis < min) {
+                    throw CairoException.schemaMismatch()
+                            .put("timestamp overflow converting millis to ")
+                            .put(isNanos ? "nanos: " : "micros: ")
+                            .put(millis)
+                            .put(" [column=").put(walWriter.getMetadata().getColumnName(columnIndex))
+                            .put(']');
+                } else {
+                    dataMem.putLong(millis * multiplier);
+                }
+            }
+        }
+        walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
+    }
+
+    @Override
     public void putDecimal128Column(
             int columnIndex,
             QwpDecimalColumnCursor cursor,
@@ -391,6 +427,75 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
             int columnIndex, QwpDecimalColumnCursor cursor, int rowCount, int columnType
     ) {
         putDecimalToDecimalColumn(columnIndex, cursor, rowCount, columnType);
+    }
+
+    @Override
+    public void putDecimalToFloatColumn(
+            int columnIndex, QwpDecimalColumnCursor cursor, int rowCount, int columnType
+    ) {
+        checkInColumnarWrite();
+        MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
+        final int wireScale = cursor.getScale() & 0xFF;
+        final byte wireType = cursor.getTypeCode();
+        final boolean isDouble = ColumnType.tagOf(columnType) == ColumnType.DOUBLE;
+        if (wireScale > Decimals.MAX_PRECISION && cursor.hasValues()) {
+            throw CairoException.schemaMismatch()
+                    .put("decimal scale exceeds max precision [column=")
+                    .put(walWriter.getMetadata().getColumnName(columnIndex))
+                    .put(", scale=").put(wireScale)
+                    .put(", maxScale=").put(Decimals.MAX_PRECISION)
+                    .put(']');
+        }
+
+        cursor.resetRowPosition();
+        for (int row = 0; row < rowCount; row++) {
+            cursor.advanceRow();
+            boolean isNull = cursor.isNull();
+            if (!isNull) {
+                switch (wireType) {
+                    case TYPE_DECIMAL64 -> decimal.ofRaw(cursor.getDecimal64());
+                    case TYPE_DECIMAL128 -> decimal.ofRaw(cursor.getDecimal128Hi(), cursor.getDecimal128Lo());
+                    default -> {
+                        assert wireType == TYPE_DECIMAL256 : "unexpected decimal wire type: " + wireType;
+                        decimal.ofRaw(
+                                cursor.getDecimal256Hh(), cursor.getDecimal256Hl(),
+                                cursor.getDecimal256Lh(), cursor.getDecimal256Ll()
+                        );
+                    }
+                }
+                isNull = decimal.isNull();
+            }
+            if (isNull) {
+                if (isDouble) {
+                    dataMem.putDouble(Double.NaN);
+                } else {
+                    dataMem.putFloat(Float.NaN);
+                }
+                continue;
+            }
+            if (wireType == TYPE_DECIMAL256 && !decimal.comparePrecision(Decimals.MAX_PRECISION)) {
+                throw CairoException.schemaMismatch()
+                        .put("decimal value exceeds max precision [column=")
+                        .put(walWriter.getMetadata().getColumnName(columnIndex))
+                        .put(", maxPrecision=").put(Decimals.MAX_PRECISION)
+                        .put(']');
+            }
+            if (isDouble) {
+                dataMem.putDouble(DecimalUtil.toDouble(strSink, decimal, wireScale, Decimals.MAX_PRECISION));
+            } else {
+                float value = DecimalUtil.toFloat(strSink, decimal, wireScale, Decimals.MAX_PRECISION);
+                if (Float.isNaN(value)) {
+                    decimal.setScale(wireScale);
+                    throw CairoException.schemaMismatch()
+                            .put("decimal value ").put(decimal)
+                            .put(" is out of range for FLOAT [column=")
+                            .put(walWriter.getMetadata().getColumnName(columnIndex))
+                            .put(']');
+                }
+                dataMem.putFloat(value);
+            }
+        }
+        walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
     }
 
     @Override
@@ -1272,6 +1377,28 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
     }
 
     @Override
+    public void putStringToIPv4Column(int columnIndex, QwpStringColumnCursor cursor, int rowCount) throws QwpParseException {
+        checkInColumnarWrite();
+        MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
+
+        cursor.resetRowPosition();
+        for (int row = 0; row < rowCount; row++) {
+            cursor.advanceRow();
+            if (cursor.isNull()) {
+                dataMem.putInt(Numbers.IPv4_NULL);
+            } else {
+                DirectUtf8Sequence value = cursor.getUtf8Value();
+                int ipv4 = parseStrictIPv4(value);
+                if (ipv4 == Numbers.IPv4_NULL) {
+                    throw stringParseError("IPv4", value, columnIndex);
+                }
+                dataMem.putInt(ipv4);
+            }
+        }
+        walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
+    }
+
+    @Override
     public void putStringToLong256Column(int columnIndex, QwpStringColumnCursor cursor, int rowCount) throws QwpParseException {
         checkInColumnarWrite();
         MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
@@ -1746,6 +1873,27 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
     }
 
     @Override
+    public void putTimestampToDateColumn(
+            int columnIndex, QwpTimestampColumnCursor cursor, int rowCount, byte ilpType
+    ) {
+        checkInColumnarWrite();
+        MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
+        final long divisor = ilpType == TYPE_TIMESTAMP_NANOS ? 1_000_000L : 1_000L;
+
+        cursor.resetRowPosition();
+        for (int row = 0; row < rowCount; row++) {
+            cursor.advanceRow();
+            if (cursor.isNull()) {
+                dataMem.putLong(Numbers.LONG_NULL);
+            } else {
+                long timestamp = cursor.getTimestamp();
+                dataMem.putLong(timestamp == Numbers.LONG_NULL ? Numbers.LONG_NULL : timestamp / divisor);
+            }
+        }
+        walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
+    }
+
+    @Override
     public void putTimestampToStringColumn(int columnIndex, QwpTimestampColumnCursor cursor, int rowCount, byte ilpType) {
         checkInColumnarWrite();
         MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
@@ -1821,7 +1969,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
             case TYPE_DATE -> DateFormatUtils.appendDateTime(sink, cursor.getDate());
             case TYPE_TIMESTAMP -> MicrosFormatUtils.appendDateTime(sink, cursor.getTimestamp());
             case TYPE_TIMESTAMP_NANOS -> MicrosFormatUtils.appendDateTime(sink, cursor.getTimestamp() / 1000);
-            case TYPE_CHAR -> sink.putAscii((char) cursor.getShort());
+            case TYPE_CHAR -> sink.put((char) cursor.getShort());
             // The IPv4 NULL sentinel (bit pattern 0) is filtered upstream by
             // cursor.isNull() in the calling per-row loop (added together
             // with the IPv4 arm in isCurrentValueSentinelNull); this arm
@@ -1832,6 +1980,44 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
             default -> throw CairoException.nonCritical()
                     .put("unsupported wire type for string conversion: ").put(ilpType);
         }
+    }
+
+    private static int parseStrictIPv4(DirectUtf8Sequence value) {
+        int len = value.size();
+        if (len < 7 || len > 15) {
+            return Numbers.IPv4_NULL;
+        }
+        int ipv4 = 0;
+        int octet = 0;
+        int digits = 0;
+        int dots = 0;
+        for (int i = 0; i < len; i++) {
+            byte b = value.byteAt(i);
+            if (b >= '0' && b <= '9') {
+                if (digits == 3) {
+                    return Numbers.IPv4_NULL;
+                }
+                octet = octet * 10 + (b - '0');
+                if (octet > 255) {
+                    return Numbers.IPv4_NULL;
+                }
+                digits++;
+            } else if (b == '.') {
+                if (digits == 0 || dots == 3) {
+                    return Numbers.IPv4_NULL;
+                }
+                ipv4 = (ipv4 << 8) | octet;
+                octet = 0;
+                digits = 0;
+                dots++;
+            } else {
+                return Numbers.IPv4_NULL;
+            }
+        }
+        if (digits == 0 || dots != 3) {
+            return Numbers.IPv4_NULL;
+        }
+        return (ipv4 << 8) | octet;
     }
 
     /**

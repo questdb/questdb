@@ -655,7 +655,80 @@ public final class FunctionInstantiator implements Mutable {
         return false;
     }
 
-    private Function instantiateNew(
+    private Function instantiateCall(
+            FunctionExpression call,
+            InstantiationArguments frame,
+            OutputSchema input,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final int count = call.getArgumentCount();
+        FunctionFactoryDescriptor overload = call.getOverload();
+        final boolean hasSharedBound = hasSharedBoundArgument(call, input);
+        if (hasSharedBound) {
+            FunctionResolver.wrapRuntimeConstants(frame.functions);
+            overload = sharedBoundOverload(overload);
+        } else {
+            FunctionResolver.wrapRuntimeConstants(call, frame.functions);
+        }
+        assert FunctionResolver.isTemporalTextConverted(overload, frame.functions) : "bound call does not record the conversion of its text";
+        // The resolver empties the argument list once the factory consumes it.
+        final int timestampIndex = call.getTimestampArgumentIndex();
+        final Function timestampArgument = ParanoiaState.PLAN_PARANOIA_MODE && timestampIndex >= 0 ? frame.functions.getQuick(timestampIndex) : null;
+        final int declaredConstness = ParanoiaState.PLAN_PARANOIA_MODE ? declaredConstness(call, overload, frame.functions) : -1;
+        Function function = resolver.createFunction(overload, call.getPosition(), overload.getName(),
+                count == 0 ? null : frame.functions, count == 0 ? null : frame.positions, executionContext);
+        if (hasSharedBound) {
+            return function;
+        }
+        if (ColumnType.isArray(function.getType()) && function.isConstant()) {
+            function = resolver.functionToConstant(function, call.getPosition());
+        }
+        try {
+            // The binder may type a function whose own type is undefined, such as an empty array a CAST types
+            // without a cast node or an array function an UPDATE assignment types; the rebuilt function takes
+            // the type the binding records, as a bind variable does.
+            if (ColumnType.isUndefined(function.getType()) && !ColumnType.isUndefined(call.getDataType())) {
+                function.assignType(call.getDataType(), executionContext.getBindVariableService());
+            }
+            // Optimiser-built calls may record a weaker stability than the built function proves; the bound
+            // flags stay the conservative ones optimisations relied on. The function does not report the binding's
+            // designated timestamp and ordered input flags, nor the vector implementation the binder records, and
+            // static symbol table capability follows the final input metadata (verified against generated factories
+            // by SqlCodeGenerator.physicalPropertyMismatch).
+            final int ignored = BoundExpression.DESIGNATED_TIMESTAMP
+                    | BoundExpression.ORDERED_INPUT
+                    | BoundExpression.STATIC_SYMBOL_TABLE
+                    | BoundExpression.VECTOR_AGGREGATE;
+            final int flags = call.getFunctionFlags() & ~ignored;
+            final int actualFlags = FunctionFlags.of(function) & ~BoundExpression.STATIC_SYMBOL_TABLE;
+            if (function.getType() != call.getDataType() || ParanoiaState.PLAN_PARANOIA_MODE
+                    && (actualFlags & (flags | ~BoundExpression.STABLE_WITHIN_EXECUTION)) != flags) {
+                throw new IllegalStateException("bound function semantics have changed [sig="
+                        + overload.getFactory().getSignature()
+                        + ", type=" + ColumnType.nameOf(function.getType())
+                        + ", expectedType=" + ColumnType.nameOf(call.getDataType())
+                        + ", flags=" + actualFlags
+                        + ", expectedFlags=" + flags + ']');
+            }
+            if (ParanoiaState.PLAN_PARANOIA_MODE && !isDeclaredTimestampOrder(call, function, timestampArgument)) {
+                throw new IllegalStateException("declared timestamp order differs from the built function");
+            }
+            if (ParanoiaState.PLAN_PARANOIA_MODE && declaredConstness >= 0 && constnessOf(FunctionFlags.of(function)) != declaredConstness) {
+                throw new IllegalStateException("declared constness differs from the built function: " + overload.getFactory().getSignature());
+            }
+            if (ParanoiaState.PLAN_PARANOIA_MODE && function instanceof GroupByFunction groupBy
+                    && !(groupBy instanceof FirstGeoHashGroupByFunctionShort)
+                    && groupBy.getSampleByFlags() != overload.getFactory().getSampleByFlags()) {
+                throw new IllegalStateException("declared sample by flags differ from the built function: " + overload.getFactory().getSignature());
+            }
+            return function;
+        } catch (Throwable th) {
+            Misc.free(function, th);
+            throw th;
+        }
+    }
+
+    private Function instantiateLeaf(
             BoundExpression expression,
             OutputSchema input,
             RecordMetadata metadata,
@@ -726,8 +799,22 @@ public final class FunctionInstantiator implements Mutable {
                 throw th;
             }
         }
+        throw new IllegalStateException("unexpected bound expression");
+    }
+
+    /**
+     * Builds the function of a bound expression, its arguments first. A call nests as deep as the
+     * configured expression depth allows, so only this method recurses, and its frame stays small: the
+     * leaves and the construction of a call happen in methods off the recursion.
+     */
+    private Function instantiateNew(
+            BoundExpression expression,
+            OutputSchema input,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         if (!(expression instanceof FunctionExpression call)) {
-            throw new IllegalStateException("unexpected bound expression");
+            return instantiateLeaf(expression, input, metadata, executionContext);
         }
         final InstantiationArguments frame = instantiations.next();
         final int count = call.getArgumentCount();
@@ -741,70 +828,7 @@ public final class FunctionInstantiator implements Mutable {
                 frame.functions.setQuick(i, instantiateNew(call.argumentAt(i), input, metadata, executionContext));
                 frame.positions.setQuick(i, call.getArgumentPosition(i));
             }
-            FunctionFactoryDescriptor overload = call.getOverload();
-            final boolean hasSharedBound = hasSharedBoundArgument(call, input);
-            if (hasSharedBound) {
-                FunctionResolver.wrapRuntimeConstants(frame.functions);
-                overload = sharedBoundOverload(overload);
-            } else {
-                FunctionResolver.wrapRuntimeConstants(call, frame.functions);
-            }
-            assert FunctionResolver.isTemporalTextConverted(overload, frame.functions) : "bound call does not record the conversion of its text";
-            // The resolver empties the argument list once the factory consumes it.
-            final int timestampIndex = call.getTimestampArgumentIndex();
-            final Function timestampArgument = ParanoiaState.PLAN_PARANOIA_MODE && timestampIndex >= 0 ? frame.functions.getQuick(timestampIndex) : null;
-            final int declaredConstness = ParanoiaState.PLAN_PARANOIA_MODE ? declaredConstness(call, overload, frame.functions) : -1;
-            Function function = resolver.createFunction(overload, call.getPosition(), overload.getName(),
-                    count == 0 ? null : frame.functions, count == 0 ? null : frame.positions, executionContext);
-            if (hasSharedBound) {
-                return function;
-            }
-            if (ColumnType.isArray(function.getType()) && function.isConstant()) {
-                function = resolver.functionToConstant(function, call.getPosition());
-            }
-            try {
-                // The binder may type a function whose own type is undefined, such as an empty array a CAST types
-                // without a cast node or an array function an UPDATE assignment types; the rebuilt function takes
-                // the type the binding records, as a bind variable does.
-                if (ColumnType.isUndefined(function.getType()) && !ColumnType.isUndefined(call.getDataType())) {
-                    function.assignType(call.getDataType(), executionContext.getBindVariableService());
-                }
-                // Optimiser-built calls may record a weaker stability than the built function proves; the bound
-                // flags stay the conservative ones optimisations relied on. The function does not report the binding's
-                // designated timestamp and ordered input flags, nor the vector implementation the binder records, and
-                // static symbol table capability follows the final input metadata (verified against generated factories
-                // by SqlCodeGenerator.physicalPropertyMismatch).
-                final int ignored = BoundExpression.DESIGNATED_TIMESTAMP
-                        | BoundExpression.ORDERED_INPUT
-                        | BoundExpression.STATIC_SYMBOL_TABLE
-                        | BoundExpression.VECTOR_AGGREGATE;
-                final int flags = call.getFunctionFlags() & ~ignored;
-                final int actualFlags = FunctionFlags.of(function) & ~BoundExpression.STATIC_SYMBOL_TABLE;
-                if (function.getType() != call.getDataType() || ParanoiaState.PLAN_PARANOIA_MODE
-                        && (actualFlags & (flags | ~BoundExpression.STABLE_WITHIN_EXECUTION)) != flags) {
-                    throw new IllegalStateException("bound function semantics have changed [sig="
-                            + overload.getFactory().getSignature()
-                            + ", type=" + ColumnType.nameOf(function.getType())
-                            + ", expectedType=" + ColumnType.nameOf(call.getDataType())
-                            + ", flags=" + actualFlags
-                            + ", expectedFlags=" + flags + ']');
-                }
-                if (ParanoiaState.PLAN_PARANOIA_MODE && !isDeclaredTimestampOrder(call, function, timestampArgument)) {
-                    throw new IllegalStateException("declared timestamp order differs from the built function");
-                }
-                if (ParanoiaState.PLAN_PARANOIA_MODE && declaredConstness >= 0 && constnessOf(FunctionFlags.of(function)) != declaredConstness) {
-                    throw new IllegalStateException("declared constness differs from the built function: " + overload.getFactory().getSignature());
-                }
-                if (ParanoiaState.PLAN_PARANOIA_MODE && function instanceof GroupByFunction groupBy
-                        && !(groupBy instanceof FirstGeoHashGroupByFunctionShort)
-                        && groupBy.getSampleByFlags() != overload.getFactory().getSampleByFlags()) {
-                    throw new IllegalStateException("declared sample by flags differ from the built function: " + overload.getFactory().getSignature());
-                }
-                return function;
-            } catch (Throwable th) {
-                Misc.free(function, th);
-                throw th;
-            }
+            return instantiateCall(call, frame, input, executionContext);
         } catch (Throwable th) {
             Misc.freeObjList(frame.functions, th);
             throw th;

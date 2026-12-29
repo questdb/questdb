@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.table;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.Record;
@@ -257,6 +258,99 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                     k2\t2024-01-01T00:00:00.000000Z
                     k2\t2024-01-01T00:02:00.000000Z
                     """);
+        });
+    }
+
+    @Test
+    public void testOrderBySymbolOverListOfTimestamps() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO x VALUES
+                    ('k2', '2024-01-01T00:00:00.000000Z'),
+                    ('k1', '2024-01-01T00:01:00.000000Z'),
+                    ('k3', '2024-01-01T00:02:00.000000Z'),
+                    (NULL, '2024-01-01T00:03:00.000000Z'),
+                    ('k1', '2024-01-01T00:04:00.000000Z')""");
+            final String list = "ts IN ('2024-01-01T00:00:00.000000Z', '2024-01-01T00:03:00.000000Z', '2024-01-01T00:04:00.000000Z')";
+            for (String predicate : new String[]{
+                    list,
+                    list + " AND ts IN '2024-01-01'",
+                    "ts IN '2024-01-01' AND " + list,
+                    list + " AND ts < '2024-01-02'",
+            }) {
+                // the index would look k1, k2, k3 and NULL up at each of the timestamps
+                assertQuery("SELECT s, ts FROM x WHERE " + predicate + " ORDER BY s, ts")
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: x")
+                        .withPlanNotContaining("SortedSymbolIndex")
+                        .returns("""
+                                s\tts
+                                \t2024-01-01T00:03:00.000000Z
+                                k1\t2024-01-01T00:04:00.000000Z
+                                k2\t2024-01-01T00:00:00.000000Z
+                                """);
+            }
+            // the join would leave its rows, more than those of x, to the sort
+            assertQuery("SELECT x.s, x.ts, y.i FROM x CROSS JOIN (SELECT x i FROM long_sequence(2)) y WHERE x." + list + " ORDER BY x.s, x.ts LIMIT 3")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("SortedSymbolIndex")
+                    .returns("""
+                            s\tts\ti
+                            \t2024-01-01T00:03:00.000000Z\t1
+                            \t2024-01-01T00:03:00.000000Z\t2
+                            k1\t2024-01-01T00:04:00.000000Z\t1
+                            """);
+            // one interval that is a range keeps the index
+            assertQuery("SELECT s, ts FROM x WHERE (ts = '2024-01-01T00:00:00.000000Z' OR ts IN '2024-01-01T00:04') ORDER BY s, ts")
+                    .noLeakCheck()
+                    .withPlanContaining("SortedSymbolIndex")
+                    .returns("""
+                            s\tts
+                            k1\t2024-01-01T00:04:00.000000Z
+                            k2\t2024-01-01T00:00:00.000000Z
+                            """);
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosTimestampDriver.floor("2024-01-01T00:02:00.000000Z"));
+            for (String predicate : new String[]{"(ts = $1 OR ts = '2024-01-01T00:04:00.000000Z')", "(ts = $1 OR ts = '2024-01-01T00:04:00.000000Z') AND ts IN '2024-01'"}) {
+                assertQuery("SELECT s, ts FROM x WHERE " + predicate + " ORDER BY s, ts")
+                        .noLeakCheck()
+                        .withPlanNotContaining("SortedSymbolIndex")
+                        .returns("""
+                                s\tts
+                                k1\t2024-01-01T00:04:00.000000Z
+                                k3\t2024-01-01T00:02:00.000000Z
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testOrderBySymbolOverRepeatedTimestamps() throws Exception {
+        assertMemoryLeak(() -> {
+            // 80 rows of 2 symbols, 20 at each of 4 timestamps
+            execute("CREATE TABLE x (s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x SELECT 'k' || (2 - x % 2), ((x - 1) / 20 * 1_000_000)::TIMESTAMP FROM long_sequence(80)");
+            final String query = "SELECT s, count() c FROM (SELECT s FROM x WHERE ts IN (#) ORDER BY s) ORDER BY s";
+            final String two = "'1970-01-01T00:00:01.000000Z', '1970-01-01T00:00:03.000000Z'";
+            // 2 symbols at 2 timestamps are 4 lookups, one per 20 rows of the table
+            assertQuery("SELECT s FROM x WHERE ts IN (" + two + ") ORDER BY s")
+                    .noLeakCheck()
+                    .assertsPlanContaining("SortedSymbolIndex");
+            assertQuery(query.replace("#", two))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("s\tc\nk1\t20\nk2\t20\n");
+            // 2 more lookups cost more than the rows
+            final String three = two + ", '1970-01-01T00:00:02.000000Z'";
+            assertQuery("SELECT s FROM x WHERE ts IN (" + three + ") ORDER BY s")
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("SortedSymbolIndex");
+            assertQuery(query.replace("#", three))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("s\tc\nk1\t30\nk2\t30\n");
         });
     }
 

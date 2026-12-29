@@ -60,6 +60,11 @@ public class PlainSocket implements Socket {
     }
 
     @Override
+    public boolean isPeerClosed() {
+        return fd == -1 || nf.testConnection(fd, 0, 0);
+    }
+
+    @Override
     public boolean isTlsSessionStarted() {
         return false;
     }

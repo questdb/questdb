@@ -116,6 +116,65 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testColumnTopsOfAColumnSubset() throws Exception {
+        // A compiled filter checks the column tops of its own columns: a Parquet frame decoded for
+        // a column subset publishes address 0 for the other columns, which are not column tops.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE c (a INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO c
+                    SELECT x::INT, 'v' || x, timestamp_sequence('2020-01-01', 86_400_000L)
+                    FROM long_sequence(2_000)
+                    """);
+            // The first day predates n, so n has a column top there.
+            execute("ALTER TABLE c ADD COLUMN n DOUBLE");
+            execute("INSERT INTO c VALUES (2_001, 'w', '2020-01-02T12:00', 1.5), (2_002, 'x', '2020-01-03', 2.5)");
+            execute("ALTER TABLE c CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
+            try (RecordCursorFactory factory = select("c");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration)) {
+                loadFrames(factory, frameCursor, addressCache);
+                final int a = factory.getMetadata().getColumnIndex("a");
+                final int s = factory.getMetadata().getColumnIndex("s");
+                final int n = factory.getMetadata().getColumnIndex("n");
+                for (int frameIndex = 0; frameIndex < 2; frameIndex++) {
+                    Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(frameIndex));
+                    final boolean hasTopN = frameIndex == 0;
+
+                    // Decoded for a alone, s and n read address 0. A new query, as of() starts,
+                    // decodes the frame again for the next subset.
+                    pool.of(addressCache);
+                    PageFrameMemory frameMemory = pool.navigateTo(frameIndex, columns(a));
+                    Assert.assertTrue(frameMemory.hasColumnTops());
+                    Assert.assertTrue(frameMemory.hasColumnTops(null));
+                    Assert.assertFalse(frameMemory.hasColumnTops(columns(a)));
+                    Assert.assertTrue(frameMemory.hasColumnTops(columns(a, s)));
+
+                    // A VARCHAR column counts as a top only if both of its vectors are absent.
+                    pool.of(addressCache);
+                    frameMemory = pool.navigateTo(frameIndex, columns(a, s));
+                    Assert.assertFalse(frameMemory.hasColumnTops(columns(a, s)));
+
+                    // n has a real column top on the first day only.
+                    pool.of(addressCache);
+                    frameMemory = pool.navigateTo(frameIndex, columns(a, n));
+                    Assert.assertEquals(hasTopN, frameMemory.hasColumnTops(columns(a, n)));
+                    Assert.assertEquals(hasTopN, frameMemory.hasColumnTops(columns(n)));
+                    Assert.assertFalse(frameMemory.hasColumnTops(columns(a)));
+
+                    // Fully decoded, only n's top remains.
+                    pool.of(addressCache);
+                    frameMemory = pool.navigateTo(frameIndex);
+                    Assert.assertEquals(hasTopN, frameMemory.hasColumnTops());
+                    Assert.assertEquals(hasTopN, frameMemory.hasColumnTops(null));
+                    Assert.assertFalse(frameMemory.hasColumnTops(columns(a, s)));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testConvertedColumnSharedByTwoQueryColumns() throws Exception {
         // ALTER COLUMN TYPE leaves the Parquet days of pt with b in its old type, which the pool decodes and
         // converts on read. b and b2 read the same file column; tw is the native twin.

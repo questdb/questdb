@@ -1014,17 +1014,6 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         return floored.getDataType() == floor.getDataType() ? floored : null;
     }
 
-    /**
-     * The grouping beneath {@code project}, under the sorts, limits and fills between them; null when there is none.
-     */
-    private static GroupingPlan groupingBelow(ProjectPlan project) {
-        LogicalPlan input = project.getChild();
-        while (input instanceof SortPlan || input instanceof LimitPlan || input instanceof FillPlan) {
-            input = input.inputAt(0);
-        }
-        return input instanceof GroupingPlan grouping ? grouping : null;
-    }
-
     private static boolean isBaseTimestampColumn(
             ColumnTrace trace,
             LogicalPlan root,
@@ -1217,31 +1206,6 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                     .put("() in a materialized view requires a constant offset and time zone");
         }
         return Chars.toString(constant.getChars());
-    }
-
-    /**
-     * The timestamp_floor call that defines visible column {@code index} of {@code project}: its expression, whose
-     * arguments read the projection's input, or the key of the {@link #groupingBelow grouping beneath it} that the
-     * column reads as spelled, whose arguments read the grouping's input; null for any other column.
-     */
-    private static FunctionExpression timestampFloorCall(ProjectPlan project, int index) {
-        if (!project.getOutput().isVisible(index)) {
-            return null;
-        }
-        final BoundExpression expression = project.getExpressions().getQuick(index);
-        if (isTimestampFloor(expression)) {
-            return (FunctionExpression) expression;
-        }
-        if (!(expression instanceof ColumnExpression column) || column.isCast()) {
-            return null;
-        }
-        final GroupingPlan grouping = groupingBelow(project);
-        if (grouping == null) {
-            return null;
-        }
-        final int keyIndex = grouping.getOutput().getColumnIndexById(column.getColumnId());
-        return keyIndex >= 0 && keyIndex < grouping.getGroupingExpressions().size() && isTimestampFloor(grouping.getGroupingExpressions().getQuick(keyIndex))
-                ? (FunctionExpression) grouping.getGroupingExpressions().getQuick(keyIndex) : null;
     }
 
     /**
@@ -1628,6 +1592,8 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         private int bucketIndex = -1;
         private FunctionExpression floor;
         private int floorIndex;
+        // the plan whose columns the arguments of the floor read
+        private LogicalPlan floorInput;
         private ProjectPlan floorLevel;
         private long interval;
         private int intervalPosition;
@@ -1659,6 +1625,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
             bucketIndex = -1;
             floor = null;
             floorIndex = 0;
+            floorInput = null;
             floorLevel = null;
             interval = 0;
             intervalPosition = 0;
@@ -1773,9 +1740,6 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                 final CharSequence text = floorInterval(floor);
                 interval = TimestampSamplerFactory.parsePeriodStride(text, selectTextPosition + intervalPosition);
                 unit = text.charAt(TimestampSamplerFactory.periodUnitIndex(text));
-                final LogicalPlan floorInput = floor == floorLevel.getExpressions().getQuick(floorIndex)
-                        ? floorLevel.getChild()
-                        : groupingBelow(floorLevel).getChild();
                 final int flooredColumnId = readTimestampFloorAlignment(executionContext, floorInput, baseTableToken, selectTextPosition);
                 fitNestedBucketings(floorInput, flooredColumnId, selectTextPosition);
             } else {
@@ -1807,9 +1771,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                     if (level instanceof ProjectPlan project) {
                         for (int i = 0, n = project.getExpressions().size(); i < n && floor == null; i++) {
                             if (timestampIndex < 0 || copiesColumn(root, timestampId, project, project.getOutput().getColumnId(i))) {
-                                floor = timestampFloorCall(project, i);
-                                floorLevel = project;
-                                floorIndex = i;
+                                findFloor(project, i);
                             }
                         }
                     }
@@ -1828,6 +1790,48 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
             timeZonePosition = intervalPosition;
             timeZoneOffsetPosition = intervalPosition;
             return sampleBy != null || floor != null;
+        }
+
+        /**
+         * Finds the timestamp_floor() call that defines visible column {@code index} of {@code project}, a select
+         * level: its expression, or the grouping key that it reads as spelled, under the sorts, limits and fills of the
+         * level and under its HAVING clause, whose projection of the groups may also compute the call itself. Leaves
+         * {@link #floor} null for any other column.
+         */
+        private void findFloor(ProjectPlan project, int index) {
+            if (!project.getOutput().isVisible(index)) {
+                return;
+            }
+            BoundExpression expression = project.getExpressions().getQuick(index);
+            LogicalPlan input = project.getChild();
+            while (!isTimestampFloor(expression)) {
+                final int columnId = readColumnId(expression);
+                if (columnId < 0) {
+                    return;
+                }
+                while (input instanceof SortPlan || input instanceof LimitPlan || input instanceof FillPlan) {
+                    input = input.inputAt(0);
+                }
+                final ObjList<BoundExpression> expressions;
+                if (input instanceof FilterPlan having && having.isHaving()) {
+                    input = having.getChild();
+                    expressions = ((ProjectPlan) input).getExpressions();
+                } else if (input instanceof GroupingPlan grouping) {
+                    expressions = grouping.getGroupingExpressions();
+                } else {
+                    return;
+                }
+                final int expressionIndex = input.getOutput().getColumnIndexById(columnId);
+                if (expressionIndex < 0 || expressionIndex >= expressions.size()) {
+                    return;
+                }
+                expression = expressions.getQuick(expressionIndex);
+                input = input.inputAt(0);
+            }
+            floor = (FunctionExpression) expression;
+            floorIndex = index;
+            floorInput = input;
+            floorLevel = project;
         }
 
         /**

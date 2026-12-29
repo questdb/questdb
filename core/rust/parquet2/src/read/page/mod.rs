@@ -1,3 +1,4 @@
+mod header_skip;
 mod indexed_reader;
 mod reader;
 mod slice_reader;

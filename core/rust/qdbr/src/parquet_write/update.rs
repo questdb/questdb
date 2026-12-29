@@ -3152,16 +3152,18 @@ fn is_byte_array_chunk_ascii(
         chunk.len(),
     )?;
     let mut decompress_buffer = Vec::new();
+    let mut zstd_dctx = None;
     for page in pages {
         let is_ascii = match page? {
             // the dictionary holds every distinct value; data pages hold only keys
             SlicedPage::Dict(dict) => are_plain_byte_arrays_ascii(
-                decompress_sliced_dict(dict, &mut decompress_buffer)?.buffer,
+                decompress_sliced_dict(dict, &mut decompress_buffer, &mut zstd_dctx)?.buffer,
             ),
             SlicedPage::Data(data) => match data.encoding() {
                 Encoding::RleDictionary | Encoding::PlainDictionary => true,
                 encoding @ (Encoding::Plain | Encoding::DeltaLengthByteArray) => {
-                    let page = decompress_sliced_data(&data, &mut decompress_buffer)?;
+                    let page =
+                        decompress_sliced_data(&data, &mut decompress_buffer, &mut zstd_dctx)?;
                     let (_, _, values) = crate::parquet_read::page::split_buffer(&page)?;
                     if encoding == Encoding::Plain {
                         are_plain_byte_arrays_ascii(values)
