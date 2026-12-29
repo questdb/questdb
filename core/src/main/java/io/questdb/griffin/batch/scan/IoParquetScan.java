@@ -525,6 +525,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
 
     @Override
     public synchronized void rewind() {
+        resetScanPrefilter();
         if (indexTask != null && !indexTask.release(false)) {
             indexTask = null;
         }
@@ -550,7 +551,23 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     }
 
     @Override
+    public void setScanPrefilter(@Nullable ScanPrefilter prefilter) {
+        super.setScanPrefilter(prefilter);
+        if (prefilter != null) {
+            synchronized (prefetchColumns) {
+                prefetchColumns.clear();
+                isPrefetchAllColumns = false;
+            }
+        }
+    }
+
+    @Override
     public boolean supportsFilteredRewind() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsScanPrefilter() {
         return true;
     }
 
@@ -646,6 +663,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             final boolean hasFilters = activeFilters != null && activeFilters.size() > 0;
             final boolean needsSlice = isSlicingActive && rgSize >= 2L * parquetPageIndexMinSliceRows;
             final boolean wantsPageIndex = hasFilters || isLateRead || needsSlice
+                    || scanPrefilter != null
                     || skipLeft > 0 || rowsLeft < rgSize;
             if (!isPageIndexOom && decoder.hasPageIndex() && wantsPageIndex) {
                 if (!isLoadingPageIndex && ahead != null && aheadRowGroup != rg) {
@@ -1006,7 +1024,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private int copyPrefetchColumns(IntHashSet target) {
         synchronized (prefetchColumns) {
             if (isPrefetchAllColumns) {
-                return PREFETCH_ALL;
+                return scanPrefilter != null ? PREFETCH_NONE : PREFETCH_ALL;
             }
             if (prefetchColumns.size() > 0) {
                 target.clear();
@@ -1090,6 +1108,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             prefetchColumns.clear();
             isPrefetchAllColumns = false;
         }
+        resetScanPrefilter();
         beginAnalysis(PlanAnalysis.of(executionContext), 0);
         isOpen = true;
         resetBounds();
@@ -1150,7 +1169,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                 || isSlicingActive || pendingSliceCursor < pendingSlices.size()
                 || isFilterListPrepared || isDynamicFilterListPrepared
                 || target.isBriefConsumer() || rowHi != Long.MAX_VALUE || skipLeft > 0
-                || isMemoryLimited() || isEmptyByRuntimeFilter) {
+                || isMemoryLimited() || isEmptyByRuntimeFilter || isSinkAdmitting) {
             return;
         }
         final int prefetchMode = copyPrefetchColumns(aheadColumns);
@@ -1314,6 +1333,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         rowGroupCursor = 0;
         currentRgStartRow = 0;
         isOpen = false;
+        resetScanPrefilter();
         if (isOpening) {
             isOpening = false;
             if (ioFile != null) {

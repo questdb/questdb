@@ -346,6 +346,14 @@ public interface MorselScan extends QuietCloseable {
         return false;
     }
 
+    /**
+     * Whether this scan can evaluate a sink-pushed single-column {@link ScanPrefilter} before
+     * reading or decoding payload columns.
+     */
+    default boolean supportsScanPrefilter() {
+        return isExplicitIo();
+    }
+
     boolean supportsFilteredRewind();
 
     /**

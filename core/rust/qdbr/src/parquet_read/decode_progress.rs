@@ -49,8 +49,9 @@ use crate::kernel::expr::filter::word_at;
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_chunk::{ByteRange, ColumnChunk};
 use crate::parquet_read::decode::{
-    copy_page, decompress_page, decompress_sliced_data, decompress_stored, decompress_stored_into,
-    page_row_count, sliced_data_requires_decompression, sliced_page_row_count,
+    copy_page, decompress_page, decompress_sliced_data, decompress_stored,
+    decompress_stored_aux_only, decompress_stored_into, page_row_count,
+    sliced_data_requires_decompression, sliced_page_row_count,
 };
 use crate::parquet_read::decode_column::page_value_bytes;
 use crate::parquet_read::page::{DataPage, DictPage, PagePosition, StoredPage};
@@ -245,6 +246,7 @@ impl ChunkProgress {
                             is_dictionary: has_dict,
                             dicts: usize::from(has_dict),
                             shared: None,
+                            is_partial: false,
                             position: Cell::default(),
                         })?;
                     }
@@ -445,6 +447,7 @@ impl ChunkState {
                     keep_page(&mut self.kept, at);
                 } else {
                     page.shared = None;
+                    page.is_partial = false;
                 }
             }
         }
@@ -1085,6 +1088,7 @@ impl ChunkState {
                         is_dictionary: false,
                         dicts: self.dicts.len(),
                         shared: None,
+                        is_partial: false,
                         position: Cell::default(),
                     };
                     let is_varchar_slice = column_type.tag() == ColumnTypeTag::VarcharSlice;
@@ -1438,6 +1442,8 @@ pub(crate) struct PageEntry {
     pub(crate) dicts: usize,
     /// The page while it stays decompressed for a decode to come.
     pub(crate) shared: Option<Arc<SharedPage>>,
+    /// Whether `shared` holds only a partially decompressed prefix (aux-only `DELTA_LENGTH_BYTE_ARRAY`).
+    pub(crate) is_partial: bool,
     /// Where the last window that decoded rows of the page stopped in it.
     position: Cell<PagePosition>,
 }
@@ -1557,8 +1563,31 @@ impl PageEntry {
         zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
     ) -> ParquetResult<DataPage<'a>> {
         match self.shared.as_ref() {
-            Some(shared) => self.with_bytes(chunk, shared.bytes()),
+            Some(shared) => {
+                debug_assert!(!self.is_partial);
+                self.with_bytes(chunk, shared.bytes())
+            }
             None => decompress_stored(&self.stored(chunk)?, buffer, zstd_dctx),
+        }
+    }
+
+    /// The page decompressed for aux-only decoding together with its full uncompressed size.
+    pub(crate) fn data_aux_only<'a>(
+        &'a self,
+        chunk: &'a ColumnChunk<'_>,
+        buffer: &'a mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+    ) -> ParquetResult<(DataPage<'a>, usize)> {
+        let full_uncompressed_size = self.header()?.uncompressed_size;
+        match self.shared.as_ref() {
+            Some(shared) => Ok((
+                self.with_bytes(chunk, shared.bytes())?,
+                full_uncompressed_size,
+            )),
+            None => Ok((
+                decompress_stored_aux_only(&self.stored(chunk)?, buffer, zstd_dctx)?,
+                full_uncompressed_size,
+            )),
         }
     }
 
@@ -1574,6 +1603,26 @@ impl PageEntry {
             decompress_stored_into(&page, buf, zstd_dctx)
         })?;
         self.shared = Some(shared);
+        self.is_partial = false;
+        Ok(())
+    }
+
+    /// Partially decompresses the page for aux-only decoding and caches only the decompressed
+    /// prefix bytes in `self.shared` so subsequent windows of the same page avoid re-decompressing.
+    pub(crate) fn share_aux_only(
+        &mut self,
+        chunk: &ColumnChunk<'_>,
+        allocator: &QdbAllocator,
+        scratch: &mut Vec<u8>,
+        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+    ) -> ParquetResult<()> {
+        let stored = self.stored(chunk)?;
+        let data = decompress_stored_aux_only(&stored, scratch, zstd_dctx)?;
+        let bytes = data.buffer;
+        let is_partial = bytes.len() < stored.uncompressed_size;
+        let shared = SharedPage::fill(bytes.len(), allocator, |buf| copy_page(bytes, buf))?;
+        self.shared = Some(shared);
+        self.is_partial = is_partial;
         Ok(())
     }
 }
@@ -3977,6 +4026,7 @@ mod tests {
                 allow_borrowed_data: false,
                 allow_borrowed_varchar: false,
                 want_dict_codes: false,
+                want_aux_only: false,
                 defer_varchar_slice_fixup: false,
                 is_returning_chunk_rows: true,
             },
@@ -4458,6 +4508,7 @@ mod tests {
                             allow_borrowed_data: false,
                             allow_borrowed_varchar: true,
                             want_dict_codes,
+                            want_aux_only: false,
                             defer_varchar_slice_fixup: false,
                             is_returning_chunk_rows: false,
                         };

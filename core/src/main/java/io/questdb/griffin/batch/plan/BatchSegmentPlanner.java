@@ -428,7 +428,7 @@ final class BatchSegmentPlanner {
                                             && !GroupSpec.isMorselOrdered(aggregate)));
             if (rfLeaf != null) {
                 ownedScan.setRuntimeFilters(rfLeaf.scanFilters());
-            } else if (ownedScan.getReadPath().isExplicit() && !isUpdate && !isIndexed && scan != null) {
+            } else if ((ownedScan.getReadPath().isExplicit() || ownedScan.isParquetRead()) && !isUpdate && !isIndexed) {
                 ownedScan.setAuxOnlyColumns(computeAuxOnlyColumns(
                         scan,
                         output,
@@ -439,7 +439,8 @@ final class BatchSegmentPlanner {
                         base,
                         consumerTop,
                         latestTop,
-                        canConsumeGroupingInDrivers
+                        canConsumeGroupingInDrivers,
+                        !ownedScan.isParquetRead()
                 ));
             }
             final ExplainNode scanNode = ownedScan.show(scan == null ? sourceNode : generator.explainer.explainScan(scan,
@@ -1026,7 +1027,7 @@ final class BatchSegmentPlanner {
      * ({@code <= 9} UTF-8 byte) or NULL constants.
      */
     private @Nullable IntHashSet computeAuxOnlyColumns(
-            ScanPlan scan,
+            @Nullable ScanPlan scan,
             OutputSchema scanOutput,
             @Nullable BoundExpression gate,
             @Nullable BoundExpression driverResidual,
@@ -1035,7 +1036,8 @@ final class BatchSegmentPlanner {
             int base,
             int consumerTop,
             int latestTop,
-            boolean canConsumeGroupingInDrivers
+            boolean canConsumeGroupingInDrivers,
+            boolean allowInlinedConstants
     ) {
         IntIntHashMap columnIdToScanCol = null;
         IntList liveScanCols = null;
@@ -1071,7 +1073,7 @@ final class BatchSegmentPlanner {
                     || hasServerOrVolatileClockCall(driverResidual)) {
                 markReferencedVarcharCols(driverResidual, columnIdToScanCol, needsData);
             } else {
-                checkAuxOnlyExpression(driverResidual, columnIdToScanCol, needsData);
+                checkAuxOnlyExpression(driverResidual, columnIdToScanCol, needsData, allowInlinedConstants);
             }
         }
         IntIntHashMap nextMap = null;
@@ -1090,7 +1092,7 @@ final class BatchSegmentPlanner {
                         || hasServerOrVolatileClockCall(pred)) {
                     markReferencedVarcharCols(pred, columnIdToScanCol, needsData);
                 } else {
-                    checkAuxOnlyExpression(pred, columnIdToScanCol, needsData);
+                    checkAuxOnlyExpression(pred, columnIdToScanCol, needsData, allowInlinedConstants);
                 }
                 continue;
             }
@@ -1128,7 +1130,7 @@ final class BatchSegmentPlanner {
                             || (hasServerCall && (expr.getFunctionFlags() & BoundExpression.RANDOM) != 0)) {
                         markReferencedVarcharCols(expr, columnIdToScanCol, needsData);
                     } else {
-                        checkAuxOnlyExpression(expr, columnIdToScanCol, needsData);
+                        checkAuxOnlyExpression(expr, columnIdToScanCol, needsData, allowInlinedConstants);
                     }
                 }
                 final IntIntHashMap tmp = columnIdToScanCol;
@@ -1144,12 +1146,12 @@ final class BatchSegmentPlanner {
             }
             if (idx == latestTop && canConsumeGroupingInDrivers) {
                 if (stage instanceof AggregatePlan aggregate && BatchAggregatePlanner.canGroup(aggregate)) {
-                    checkGroupingAuxOnly(aggregate, columnIdToScanCol, needsData);
+                    checkGroupingAuxOnly(aggregate, columnIdToScanCol, needsData, allowInlinedConstants);
                     liveScanCols.clear();
                     break;
                 }
                 if (stage instanceof SampleByPlan sample && BatchAggregatePlanner.canSample(sample)) {
-                    checkGroupingAuxOnly(sample, columnIdToScanCol, needsData);
+                    checkGroupingAuxOnly(sample, columnIdToScanCol, needsData, allowInlinedConstants);
                     liveScanCols.clear();
                     break;
                 }
@@ -1175,7 +1177,8 @@ final class BatchSegmentPlanner {
     private static void checkGroupingAuxOnly(
             GroupingPlan grouping,
             IntIntHashMap columnIdToScanCol,
-            IntHashSet needsData
+            IntHashSet needsData,
+            boolean allowInlinedConstants
     ) {
         // InputProjection.isByRow() switches the entire projection to Java PreEvaluation if any sibling expression
         // is observed; NativeBindings also routes server-calling and sibling RANDOM expressions to ServerColumns.
@@ -1213,7 +1216,7 @@ final class BatchSegmentPlanner {
                     || (hasServerCall && (key.getFunctionFlags() & BoundExpression.RANDOM) != 0)) {
                 markReferencedVarcharCols(key, columnIdToScanCol, needsData);
             } else {
-                checkAuxOnlyExpression(key, columnIdToScanCol, needsData);
+                checkAuxOnlyExpression(key, columnIdToScanCol, needsData, allowInlinedConstants);
             }
         }
         for (int i = 0, n = aggregates.size(); i < n; i++) {
@@ -1233,7 +1236,7 @@ final class BatchSegmentPlanner {
                         || (hasServerCall && (filterExpr.getFunctionFlags() & BoundExpression.RANDOM) != 0)) {
                     markReferencedVarcharCols(filterExpr, columnIdToScanCol, needsData);
                 } else {
-                    checkAuxOnlyExpression(filterExpr, columnIdToScanCol, needsData);
+                    checkAuxOnlyExpression(filterExpr, columnIdToScanCol, needsData, allowInlinedConstants);
                 }
             }
             // Direct bare non-cast COUNT(col) bypasses InputProjection and reads only the aux null bit.
@@ -1253,7 +1256,7 @@ final class BatchSegmentPlanner {
                         || (hasServerCall && (arg.getFunctionFlags() & BoundExpression.RANDOM) != 0)) {
                     markReferencedVarcharCols(arg, columnIdToScanCol, needsData);
                 } else {
-                    checkAuxOnlyExpression(arg, columnIdToScanCol, needsData);
+                    checkAuxOnlyExpression(arg, columnIdToScanCol, needsData, allowInlinedConstants);
                 }
             }
         }
@@ -1263,6 +1266,15 @@ final class BatchSegmentPlanner {
             BoundExpression expression,
             IntIntHashMap columnIdToScanCol,
             IntHashSet needsData
+    ) {
+        checkAuxOnlyExpression(expression, columnIdToScanCol, needsData, true);
+    }
+
+    private static void checkAuxOnlyExpression(
+            BoundExpression expression,
+            IntIntHashMap columnIdToScanCol,
+            IntHashSet needsData,
+            boolean allowInlinedConstants
     ) {
         if (expression instanceof ColumnExpression column) {
             final int scanCol = columnIdToScanCol.get(column.getColumnId());
@@ -1285,10 +1297,12 @@ final class BatchSegmentPlanner {
                 && call.getArgumentCount() == 2) {
             final BoundExpression a0 = call.argumentAt(0);
             final BoundExpression a1 = call.argumentAt(1);
-            if (isTrackedVarcharColumn(a0, columnIdToScanCol) && a1 instanceof ConstantExpression c1 && isInlinedVarcharConstant(c1)) {
+            if (isTrackedVarcharColumn(a0, columnIdToScanCol) && a1 instanceof ConstantExpression c1
+                    && isAuxOnlyVarcharConstant(c1, allowInlinedConstants)) {
                 return;
             }
-            if (isTrackedVarcharColumn(a1, columnIdToScanCol) && a0 instanceof ConstantExpression c0 && isInlinedVarcharConstant(c0)) {
+            if (isTrackedVarcharColumn(a1, columnIdToScanCol) && a0 instanceof ConstantExpression c0
+                    && isAuxOnlyVarcharConstant(c0, allowInlinedConstants)) {
                 return;
             }
         }
@@ -1297,20 +1311,40 @@ final class BatchSegmentPlanner {
                 && call.getArgumentCount() >= 1
                 && call.getArgumentCount() - 1 <= TEXT_SET_MAX_FEW
                 && isTrackedVarcharColumn(call.argumentAt(0), columnIdToScanCol)) {
-            boolean allInlined = true;
+            boolean allAuxOnly = true;
             for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
-                if (!(call.argumentAt(i) instanceof ConstantExpression c) || !isInlinedVarcharConstant(c)) {
-                    allInlined = false;
+                if (!(call.argumentAt(i) instanceof ConstantExpression c)
+                        || !isAuxOnlyVarcharConstant(c, allowInlinedConstants)) {
+                    allAuxOnly = false;
                     break;
                 }
             }
-            if (allInlined) {
+            if (allAuxOnly) {
                 return;
             }
         }
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            checkAuxOnlyExpression(call.argumentAt(i), columnIdToScanCol, needsData);
+            checkAuxOnlyExpression(call.argumentAt(i), columnIdToScanCol, needsData, allowInlinedConstants);
         }
+    }
+
+    private static boolean isAuxOnlyVarcharConstant(ConstantExpression constant, boolean allowInlinedConstants) {
+        if (allowInlinedConstants) {
+            return isInlinedVarcharConstant(constant);
+        }
+        if (constant.isNull()) {
+            return true;
+        }
+        final int tag = ColumnType.tagOf(constant.getDataType());
+        if (tag == ColumnType.VARCHAR) {
+            final Utf8Sequence value = constant.getVarcharValue();
+            return value == null || value.size() == 0;
+        }
+        if (tag == ColumnType.STRING) {
+            final CharSequence value = constant.getStrValue();
+            return value == null || value.length() == 0;
+        }
+        return false;
     }
 
     private static boolean isTrackedVarcharColumn(BoundExpression expr, IntIntHashMap columnIdToScanCol) {

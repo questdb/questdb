@@ -57,6 +57,7 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
     private static final long CHUNK_DATA_PTR_OFFSET;
     private static final long CHUNK_DATA_SIZE_OFFSET;
     private static final long CHUNK_DICT_ID_OFFSET;
+    private static final long CHUNK_IS_AUX_ONLY_OFFSET;
     private static final long CHUNK_PAGE_BUFFERS_SIZE_OFFSET;
     private static final long CHUNK_TOP_ROWS_COUNT_OFFSET;
     private static final long CHUNK_TOP_ROWS_PTR_OFFSET;
@@ -155,6 +156,16 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
         assert chunksPtr != 0;
         return Unsafe.getLong(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_DICT_ID_OFFSET);
+    }
+
+    /**
+     * Whether the decoded chunk holds aux-only VARCHAR entries (16-byte aux headers with zeroed
+     * data pointers and no retained page buffers).
+     */
+    public boolean isChunkAuxOnly(int columnIndex) {
+        final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
+        assert chunksPtr != 0;
+        return Unsafe.getBool(chunksPtr + columnIndex * CHUNK_STRUCT_SIZE + CHUNK_IS_AUX_ONLY_OFFSET);
     }
 
     /**
@@ -335,6 +346,8 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
 
     private static native long chunkDictIdOffset();
 
+    private static native long chunkIsAuxOnlyOffset();
+
     private static native long chunkPageBuffersSizeOffset();
 
     private static native long chunkTopRowsCountOffset();
@@ -364,6 +377,7 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         CHUNK_DATA_PTR_OFFSET = chunkDataPtrOffset();
         CHUNK_DATA_SIZE_OFFSET = chunkDataSizeOffset();
         CHUNK_DICT_ID_OFFSET = chunkDictIdOffset();
+        CHUNK_IS_AUX_ONLY_OFFSET = chunkIsAuxOnlyOffset();
         CHUNK_PAGE_BUFFERS_SIZE_OFFSET = chunkPageBuffersSizeOffset();
         CHUNK_AUX_PTR_OFFSET = chunkAuxPtrOffset();
         CHUNK_AUX_SIZE_OFFSET = chunkAuxSizeOffset();

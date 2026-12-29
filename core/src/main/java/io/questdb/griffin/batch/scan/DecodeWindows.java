@@ -137,6 +137,15 @@ final class DecodeWindows {
     }
 
     /**
+     * Begins a full-range payload decode alongside an already-decoded key column window.
+     */
+    void beginFullPayload() {
+        isPayloadRead = false;
+        isSparsePayload = false;
+        payloadLo = payloadHi = 0;
+    }
+
+    /**
      * Begins the windows of the claimed morsel through the progress, descending when {@code isDescending}, unless they
      * began in that direction, as the measure of the pages of the morsel's first window begins them.
      */
@@ -336,6 +345,52 @@ final class DecodeWindows {
         payloadLo = offset;
         payloadHi = offset + partRows;
         payloadRowBytes = Math.max(1, packed.getRowBytes() / partRows);
+    }
+
+    /**
+     * Decodes the next budget-sized part of the full row range {@code [windowLo, windowHi)} of {@code columns} from
+     * {@code offset} on (in scan order) into a separate payload storage alongside the active key window storage,
+     * waiting for explicit-IO extents first when backed by {@link ChunkReads}.
+     */
+    void decodeFullPayload(int windowLo, int windowHi, int offset, boolean isBackward, IntHashSet columns, boolean isLastWindow) {
+        final int windowRows = windowHi - windowLo;
+        final int partRows = Math.min(windowRows - offset, payloadPartRows());
+        final int partLo = isBackward ? windowHi - offset - partRows : windowLo + offset;
+        final int partHi = partLo + partRows;
+        if (source.chunks != null && !isPayloadRead) {
+            final boolean isWindowRead = payloadRowBytes > 0;
+            read(columns, isWindowRead ? windowLo : partLo, isWindowRead ? windowHi : partHi);
+            isPayloadRead = isWindowRead;
+        }
+        CairoException.rethrowCleanupFailure(releasePayload(null));
+        final FrameStorages.FrameStorage full = source.storages.takeSpare(true);
+        full.isWindow = true;
+        final boolean allowBorrowed = source.chunks != null || source.backingPages() != null;
+        final boolean isBrief = source.scan.isBriefScan();
+        beginDecode();
+        endProgress(isLastWindow && offset + partRows == windowRows);
+        try {
+            try {
+                payloadMemory = full.decoder().decode(source.morselFrame, columns, partLo, partHi, progress, allowBorrowed, isBrief);
+            } catch (CairoException e) {
+                forgetPagesOver(e);
+                beginDecode();
+                payloadMemory = full.decoder().decode(source.morselFrame, columns, partLo, partHi, progress, allowBorrowed, isBrief);
+            }
+            retainPages(full);
+        } catch (Throwable th) {
+            payloadMemory = null;
+            final Throwable cleanup = full.release(null);
+            if (cleanup != null) {
+                Misc.foldCleanupFailure(th, cleanup);
+            }
+            throw th;
+        }
+        payloadStorage = full;
+        reportDecompressedPages();
+        payloadLo = offset;
+        payloadHi = offset + partRows;
+        payloadRowBytes = Math.max(1, full.getRowBytes() / partRows);
     }
 
     /**
@@ -554,7 +609,8 @@ final class DecodeWindows {
                 // a window takes the rows its budget holds were each kept; a collecting late filter also keeps 8 B/row
                 // in LateFilterRows.rows
                 final boolean isPayload = source.lateFilter != null && source.lateFilter.isCollecting;
-                rowBytes += (isPayload && payloadRowBytes > 0 ? payloadRowBytes : estimateRowBytes(columns))
+                final boolean isPrefilter = !isPayload && source.scan.getScanPrefilter() != null;
+                rowBytes += ((isPayload || isPrefilter) && payloadRowBytes > 0 ? payloadRowBytes : estimateRowBytes(columns))
                         + (isPayload ? Long.BYTES : 0);
             }
             rows = nextRows();
@@ -753,7 +809,7 @@ final class DecodeWindows {
      */
     private int nextRows() {
         final int batchRows = source.batchRows;
-        if (rowBytes == 0 && source.lateFilter == null) {
+        if (rowBytes == 0 && source.lateFilter == null && source.scan.getScanPrefilter() == null) {
             return batchRows;
         }
         return budget.alignedRows(rowBytes > 0 ? rowBytes : estimateRowBytes(null), batchRows);

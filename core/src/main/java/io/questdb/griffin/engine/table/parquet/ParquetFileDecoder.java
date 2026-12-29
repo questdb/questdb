@@ -625,6 +625,17 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     }
 
     @Override
+    public void setAuxOnlyColumns(@Nullable DirectLongList words) {
+        assert ptr != 0;
+        if (words != null && words.size() > 0) {
+            final long context = ensureDecodeContext();
+            ParquetPartitionDecoder.setAuxOnlyColumns(context, words.getAddress(), (int) words.size());
+        } else if (decodeContextPtr != 0) {
+            ParquetPartitionDecoder.setAuxOnlyColumns(decodeContextPtr, 0, 0);
+        }
+    }
+
+    @Override
     public void setDictColumns(@Nullable DirectLongList words) {
         assert ptr != 0;
         if (words != null && words.size() > 0) {

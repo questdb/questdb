@@ -451,7 +451,18 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
         buffers: &'a mut ColumnChunkBuffers,
         ascii: bool,
     ) -> ParquetResult<Self> {
-        Self::build(buffer, dict_page, buffers, ascii, None)
+        Self::build(buffer, dict_page, buffers, ascii, false, None)
+    }
+
+    /// Builds an aux-only dictionary decoder that writes `[header_with_len_and_flags, 0]`
+    /// without scanning UTF-8 bytes or retaining pointers into `dict_page`.
+    pub fn try_new_aux_only(
+        buffer: &'a [u8],
+        dict_page: &'a DictPage<'a>,
+        buffers: &'a mut ColumnChunkBuffers,
+        ascii: bool,
+    ) -> ParquetResult<Self> {
+        Self::build(buffer, dict_page, buffers, ascii, true, None)
     }
 
     #[cfg(test)]
@@ -462,7 +473,7 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
         ascii: bool,
         tier: Tier,
     ) -> ParquetResult<Self> {
-        Self::build(buffer, dict_page, buffers, ascii, Some(tier))
+        Self::build(buffer, dict_page, buffers, ascii, false, Some(tier))
     }
 
     fn build(
@@ -470,6 +481,7 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
         dict_page: &'a DictPage<'a>,
         buffers: &'a mut ColumnChunkBuffers,
         ascii: bool,
+        is_aux_only: bool,
         tier_override: Option<crate::kernel::simd::Tier>,
     ) -> ParquetResult<Self> {
         let dict_decoder = BaseVarDictDecoder::try_new(dict_page)?;
@@ -491,10 +503,17 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
                 ));
             }
             let len = value.len() as u32;
-            let is_ascii = ascii
-                || crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(value, tier);
+            let is_ascii = if is_aux_only {
+                ascii || len == 0
+            } else {
+                ascii || crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier(value, tier)
+            };
             let header: u32 = (len << 4) | if is_ascii { 3 } else { 1 };
-            let ptr = value.as_ptr() as u64;
+            let ptr = if is_aux_only {
+                0u64
+            } else {
+                value.as_ptr() as u64
+            };
             dict_aux.push([header as u64, ptr]);
         }
 

@@ -403,7 +403,7 @@ public final class MorselSource extends MorselReaderBase {
         tracker = executionContext.getMemoryTracker();
         windows.open(tracker, addressCache == null ? metrics : null);
         columnMapping.copyFrom(scan.getColumnMapping());
-        range.setMemoryTracker(tracker);
+        range.openExecution(tracker);
         if (keySelections != null) {
             keySelections.open(executionContext);
         }
@@ -638,6 +638,15 @@ public final class MorselSource extends MorselReaderBase {
                 storages.storage().forgetDecodes();
             }
             range.resetFilterSamples();
+        }
+    }
+
+    /**
+     * Checks the execution circuit breaker during internal loops that skip zero-match windows.
+     */
+    void checkCircuitBreaker() {
+        if (executionContext != null) {
+            executionContext.getCircuitBreaker().statefulThrowExceptionIfTripped();
         }
     }
 
@@ -899,6 +908,9 @@ public final class MorselSource extends MorselReaderBase {
         if (view.ofPage(memory, columnIndex, type, isDecoded, symbolTables.getQuick(columnIndex))) {
             view.isNativePage = !isDecoded;
             if (isDecoded) {
+                if (memory.isAuxOnly(columnIndex)) {
+                    view.markAuxOnly();
+                }
                 view.setDataOwner(owner);
             } else if (snapshotPages != null) {
                 view.setDataOwner(snapshotPages);
@@ -1307,7 +1319,7 @@ public final class MorselSource extends MorselReaderBase {
     private void ensureStoragesOpen() {
         if (!isStoragesOpen) {
             isStoragesOpen = true;
-            storages.open(tracker, hasStorageValues, scan.isExternal(), scan.dictColumns(), addressCache == null ? metrics : null);
+            storages.open(tracker, hasStorageValues, scan.isExternal(), scan.dictColumns(), scan.auxOnlyColumns(), addressCache == null ? metrics : null);
             if (pendingWarmByteLimit >= 0) {
                 storages.setWarmByteLimit(pendingWarmByteLimit);
             }

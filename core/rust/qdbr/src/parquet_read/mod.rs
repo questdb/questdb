@@ -79,6 +79,12 @@ pub struct DecodeContext {
     /// for the duration of the decode call; cleared by the caller in `finally`.
     pub dict_columns_ptr: *const u64,
     pub dict_columns_words: usize,
+    /// Per-slot bitset (little-endian `u64` words) indicating which slots in the
+    /// current decode call request aux-only `VARCHAR_SLICE` output (`[header, 0]` aux entries,
+    /// zero UTF-8 payload reads/retention). Non-owning pointer valid only for the duration of
+    /// the decode call; cleared by the caller in `finally`.
+    pub aux_only_columns_ptr: *const u64,
+    pub aux_only_columns_words: usize,
     /// Lazily created ZSTD decompression context reused across the ZSTD pages this context
     /// decodes. Remains `None` until the first ZSTD page.
     pub(crate) zstd_dctx: Option<zstd::zstd_safe::DCtx<'static>>,
@@ -118,6 +124,8 @@ impl DecodeContext {
             allow_unaligned_borrowed_data: false,
             dict_columns_ptr: std::ptr::null(),
             dict_columns_words: 0,
+            aux_only_columns_ptr: std::ptr::null(),
+            aux_only_columns_words: 0,
             zstd_dctx: None,
             prefetch_lookahead_rgs: Self::DEFAULT_PREFETCH_LOOKAHEAD_RGS,
             prefetch_last_file_ptr: 0,
@@ -161,6 +169,18 @@ impl DecodeContext {
         // SAFETY: caller ensures `dict_columns_ptr` points to `dict_columns_words`
         // aligned, readable `u64` words for the duration of the decode call.
         let word = unsafe { *self.dict_columns_ptr.add(word_idx) };
+        (word & (1u64 << (slot & 63))) != 0
+    }
+
+    #[inline]
+    pub(crate) fn wants_aux_only(&self, slot: usize) -> bool {
+        let word_idx = slot >> 6;
+        if self.aux_only_columns_ptr.is_null() || word_idx >= self.aux_only_columns_words {
+            return false;
+        }
+        // SAFETY: caller ensures `aux_only_columns_ptr` points to `aux_only_columns_words`
+        // aligned, readable `u64` words for the duration of the decode call.
+        let word = unsafe { *self.aux_only_columns_ptr.add(word_idx) };
         (word & (1u64 << (slot & 63))) != 0
     }
 }
@@ -432,6 +452,11 @@ pub struct ColumnChunkBuffers {
     /// page or dictionary bytes in the backing mmap or explicit-read extents (requiring
     /// `mmap_referenced` pinning).
     pub(crate) borrowed_varchar_bytes: bool,
+
+    /// Non-zero (`1`) when this chunk holds aux-only `VarcharSlice` entries (`aux_ptr` holds
+    /// `[header_with_len_and_flags, 0]`, `data_ptr == null`, no retained page buffers). Read
+    /// from Java via `chunkIsAuxOnlyOffset`.
+    pub is_aux_only: u8,
 }
 
 #[cfg(test)]

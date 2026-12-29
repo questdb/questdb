@@ -110,6 +110,14 @@ public interface PageFrameMemory {
     }
 
     /**
+     * Whether column {@code columnIndex} is decoded as an aux-only VARCHAR chunk (16-byte aux
+     * headers without payload bytes).
+     */
+    default boolean isAuxOnly(int columnIndex) {
+        return false;
+    }
+
+    /**
      * Non-zero dictionary identifier when column {@code columnIndex} is decoded directly as dictionary codes
      * ({@code LAYOUT_DICT}), or {@code 0} otherwise.
      */

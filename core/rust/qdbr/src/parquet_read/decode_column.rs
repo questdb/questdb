@@ -49,9 +49,10 @@ use crate::parquet_read::column_chunk::ColumnChunk;
 use crate::parquet_read::column_sink::rows::{push_nulls, Varchar, VarcharSlice};
 use crate::parquet_read::column_sink::var::fixup_varchar_slice_spill_pointers;
 use crate::parquet_read::decode::{
-    copy_page, decode_dict_codes_page, decode_dict_codes_page_filtered, decode_page,
-    decode_page_filtered, decompress_sliced_data, decompress_sliced_dict, make_room,
-    page_row_count, sliced_data_requires_decompression, sliced_page_row_count, TopRowsSink,
+    copy_page, decode_aux_only_page, decode_aux_only_page_filtered, decode_dict_codes_page,
+    decode_dict_codes_page_filtered, decode_page, decode_page_filtered, decompress_sliced_data,
+    decompress_sliced_data_aux_only, decompress_sliced_dict, make_room, page_row_count,
+    sliced_data_requires_decompression, sliced_page_row_count, TopRowsSink,
 };
 use crate::parquet_read::decode_progress::{
     keep_page, ChunkState, ProgressParts, SharedPage, WantedRows, WindowDecode, WindowPages,
@@ -102,6 +103,9 @@ pub(crate) struct DecodeColumnOptions<'a> {
     /// Permit direct `LAYOUT_DICT` `i32` code emission for eligible `RLE_DICTIONARY` /
     /// `PLAIN_DICTIONARY` `VarcharSlice` columns.
     pub(crate) want_dict_codes: bool,
+    /// Permit aux-only `VarcharSlice` decode (`[header_with_len_and_flags, 0]` aux entries,
+    /// partial prefix decompression on `DELTA_LENGTH_BYTE_ARRAY`, zero retained page buffers).
+    pub(crate) want_aux_only: bool,
     /// Defer `fixup_varchar_slice_spill_pointers` until the final row group of a
     /// multi-row-group range decode (`decode_row_group_range*`). Running fixup on an
     /// intermediate row group converts spill offsets into raw `data_vec` pointers that
@@ -267,6 +271,7 @@ pub fn decode_column_chunk_with_params(
             allow_borrowed_data: false,
             allow_borrowed_varchar: false,
             want_dict_codes: false,
+            want_aux_only: false,
             defer_varchar_slice_fixup: false,
             is_returning_chunk_rows: false,
         },
@@ -467,6 +472,23 @@ fn can_attempt_dict_codes(
         && !records_top_rows
         && col_info.column_type.tag() == ColumnTypeTag::VarcharSlice
         && col_info.column_top == 0
+        && chunk.descriptor.primitive_type.physical_type == PhysicalType::ByteArray
+        && chunk.descriptor.max_rep_level == 0
+        && chunk.descriptor.max_def_level >= 0
+}
+
+#[inline]
+fn can_attempt_aux_only(
+    want_aux_only: bool,
+    reset_bufs: bool,
+    records_top_rows: bool,
+    col_info: QdbMetaCol,
+    chunk: &ColumnChunk<'_>,
+) -> bool {
+    want_aux_only
+        && reset_bufs
+        && !records_top_rows
+        && col_info.column_type.tag() == ColumnTypeTag::VarcharSlice
         && chunk.descriptor.primitive_type.physical_type == PhysicalType::ByteArray
         && chunk.descriptor.max_rep_level == 0
         && chunk.descriptor.max_def_level >= 0
@@ -809,26 +831,35 @@ pub(crate) fn decode_column_chunk_with_options(
         allow_borrowed_data,
         allow_borrowed_varchar,
         want_dict_codes,
+        want_aux_only,
         defer_varchar_slice_fixup,
         is_returning_chunk_rows,
     } = opts;
-    if !reset_bufs && (bufs.borrowed_data || bufs.dict_id != 0) {
+    if !reset_bufs && (bufs.borrowed_data || bufs.dict_id != 0 || bufs.is_aux_only != 0) {
         return Err(fmt_err!(
             InvalidLayout,
-            "cannot append decoded rows into borrowed or dict-encoded column buffer"
+            "cannot append decoded rows into borrowed, dict-encoded, or aux-only column buffer"
         ));
     }
     let is_varchar_slice = col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
-    let allow_borrowed = allow_borrowed_data && reset_bufs && !records_top_rows;
-    let allow_unaligned = allow_borrowed && ctx.allow_unaligned_borrowed_data;
-    let allow_borrowed_varchar = allow_borrowed_varchar || chunk.bytes.is_extents();
-    let allow_dict_codes = can_attempt_dict_codes(
-        want_dict_codes,
+    let allow_aux_only = can_attempt_aux_only(
+        want_aux_only,
         reset_bufs,
         records_top_rows,
         col_info,
         &chunk,
     );
+    let allow_borrowed = allow_borrowed_data && reset_bufs && !records_top_rows && !allow_aux_only;
+    let allow_unaligned = allow_borrowed && ctx.allow_unaligned_borrowed_data;
+    let allow_borrowed_varchar = allow_borrowed_varchar || chunk.bytes.is_extents();
+    let allow_dict_codes = !allow_aux_only
+        && can_attempt_dict_codes(
+            want_dict_codes,
+            reset_bufs,
+            records_top_rows,
+            col_info,
+            &chunk,
+        );
 
     let DecodeContext {
         decompress_buffer,
@@ -873,6 +904,7 @@ pub(crate) fn decode_column_chunk_with_options(
             allow_unaligned,
             allow_borrowed_varchar,
             allow_dict_codes,
+            allow_aux_only,
             false,
         )?,
         None => {
@@ -916,6 +948,7 @@ pub(crate) fn decode_column_chunk_with_options(
                             allow_unaligned,
                             allow_borrowed_varchar,
                             allow_dict_codes,
+                            allow_aux_only,
                         )?
                     } else {
                         None
@@ -976,46 +1009,55 @@ pub(crate) fn decode_column_chunk_with_options(
                         SlicedPage::Dict(dict_page) => {
                             // the headers read ahead showed one dictionary
                             debug_assert!(!use_dict_codes || bufs.dict_id == 0);
-                            let is_uncompressed = dict_page.compression
-                                == parquet2::compression::Compression::Uncompressed;
-                            let copy_uncompressed_dict =
-                                is_varchar_slice && !allow_borrowed_varchar;
-                            if is_varchar_slice && is_uncompressed && !copy_uncompressed_dict {
-                                chunk.bytes.refer();
-                                if !use_dict_codes {
-                                    bufs.borrowed_varchar_bytes = true;
-                                }
-                            }
-                            let decoded_dict = if is_varchar_slice {
-                                decompress_varchar_slice_dict_with_copy(
-                                    dict_page,
-                                    copy_uncompressed_dict,
-                                    varchar_slice_dict_bufs,
-                                    varchar_slice_buf_pool,
-                                    bufs,
-                                    zstd_dctx,
-                                )?
-                            } else {
-                                decompress_sliced_dict(
+                            if allow_aux_only {
+                                let decoded_dict = decompress_sliced_dict(
                                     dict_page,
                                     dict_decompress_buffer,
                                     zstd_dctx,
-                                )?
-                            };
-                            if use_dict_codes {
-                                let allocator = bufs.data_vec.allocator().clone();
-                                let (dict_aux_page, parsed_len) = SharedPage::new_dict_aux(
-                                    &decoded_dict,
-                                    col_info.ascii.unwrap_or(false),
-                                    &allocator,
                                 )?;
-                                if is_uncompressed && !copy_uncompressed_dict {
-                                    bufs.borrowed_dict_bytes = true;
+                                dict = Some(decoded_dict);
+                            } else {
+                                let is_uncompressed = dict_page.compression
+                                    == parquet2::compression::Compression::Uncompressed;
+                                let copy_uncompressed_dict =
+                                    is_varchar_slice && !allow_borrowed_varchar;
+                                if is_varchar_slice && is_uncompressed && !copy_uncompressed_dict {
+                                    chunk.bytes.refer();
+                                    if !use_dict_codes {
+                                        bufs.borrowed_varchar_bytes = true;
+                                    }
                                 }
-                                bufs.install_dict_aux(next_dict_id(), dict_aux_page, true);
-                                dict_len = parsed_len;
+                                let decoded_dict = if is_varchar_slice {
+                                    decompress_varchar_slice_dict_with_copy(
+                                        dict_page,
+                                        copy_uncompressed_dict,
+                                        varchar_slice_dict_bufs,
+                                        varchar_slice_buf_pool,
+                                        bufs,
+                                        zstd_dctx,
+                                    )?
+                                } else {
+                                    decompress_sliced_dict(
+                                        dict_page,
+                                        dict_decompress_buffer,
+                                        zstd_dctx,
+                                    )?
+                                };
+                                if use_dict_codes {
+                                    let allocator = bufs.data_vec.allocator().clone();
+                                    let (dict_aux_page, parsed_len) = SharedPage::new_dict_aux(
+                                        &decoded_dict,
+                                        col_info.ascii.unwrap_or(false),
+                                        &allocator,
+                                    )?;
+                                    if is_uncompressed && !copy_uncompressed_dict {
+                                        bufs.borrowed_dict_bytes = true;
+                                    }
+                                    bufs.install_dict_aux(next_dict_id(), dict_aux_page, true);
+                                    dict_len = parsed_len;
+                                }
+                                dict = Some(decoded_dict);
                             }
-                            dict = Some(decoded_dict);
                             if ahead.is_empty() && row_lo > row_count {
                                 row_count += page_reader.skip_data_pages(row_lo - row_count)?;
                             }
@@ -1047,20 +1089,53 @@ pub(crate) fn decode_column_chunk_with_options(
                                         // a page that holds all rows makes room for them itself
                                         if !has_room && page_end < row_hi {
                                             has_room = true;
-                                            make_room_for_pages(
+                                            if allow_aux_only {
+                                                let chunk_rows =
+                                                    usize::try_from(chunk.num_values).unwrap_or(0);
+                                                let rows = rows_inside(
+                                                    page_row..chunk_rows,
+                                                    row_lo,
+                                                    row_hi,
+                                                );
+                                                pre_reserve_output_buffers(
+                                                    bufs, col_info, rows, false,
+                                                )?;
+                                            } else {
+                                                make_room_for_pages(
+                                                    bufs,
+                                                    col_info,
+                                                    &chunk,
+                                                    &page,
+                                                    page_row,
+                                                    &mut ahead,
+                                                    &mut page_reader,
+                                                    row_lo,
+                                                    row_hi,
+                                                    use_dict_codes,
+                                                )?;
+                                            }
+                                        }
+                                        if allow_aux_only {
+                                            let full_uncompressed_size = page.uncompressed_size;
+                                            let data_page = decompress_sliced_data_aux_only(
+                                                &page,
+                                                decompress_buffer,
+                                                zstd_dctx,
+                                            )?;
+                                            decode_aux_only_page_rows(
+                                                &data_page,
+                                                full_uncompressed_size,
+                                                dict.as_ref(),
                                                 bufs,
                                                 col_info,
-                                                &chunk,
-                                                &page,
                                                 page_row,
-                                                &mut ahead,
-                                                &mut page_reader,
+                                                page_row_count,
                                                 row_lo,
                                                 row_hi,
-                                                use_dict_codes,
+                                                column_name,
+                                                row_group_index,
                                             )?;
-                                        }
-                                        if use_dict_codes {
+                                        } else if use_dict_codes {
                                             let page = decompress_sliced_data(
                                                 &page,
                                                 decompress_buffer,
@@ -1114,44 +1189,73 @@ pub(crate) fn decode_column_chunk_with_options(
                                     page_row_count
                                 }
                                 None => {
-                                    let points_into_file = is_varchar_slice
-                                        && !sliced_data_requires_decompression(&page)
-                                        && varchar_slices_point_into(&page);
-                                    let page = decompress_data_page(
-                                        is_varchar_slice,
-                                        !allow_borrowed_varchar,
-                                        &page,
-                                        decompress_buffer,
-                                        varchar_slice_page_bufs,
-                                        varchar_slice_buf_pool,
-                                        bufs,
-                                        zstd_dctx,
-                                    )?;
-                                    let page_row_count =
-                                        page_row_count(&page, col_info.column_type)?;
-                                    if row_lo < checked_row_end(page_row, page_row_count)?
-                                        && row_hi > page_row
-                                    {
-                                        if points_into_file && allow_borrowed_varchar {
-                                            chunk.bytes.refer();
-                                            bufs.borrowed_varchar_bytes = true;
-                                        }
-                                        decode_page_rows(
+                                    if allow_aux_only {
+                                        let full_uncompressed_size = page.uncompressed_size;
+                                        let data_page = decompress_sliced_data_aux_only(
                                             &page,
-                                            dict.as_ref(),
-                                            bufs,
-                                            col_info,
-                                            page_row,
-                                            page_row_count,
-                                            row_lo,
-                                            row_hi,
-                                            top_rows.as_mut(),
-                                            column_name,
-                                            row_group_index,
-                                            None,
+                                            decompress_buffer,
+                                            zstd_dctx,
                                         )?;
+                                        let page_row_count =
+                                            page_row_count(&data_page, col_info.column_type)?;
+                                        if row_lo < checked_row_end(page_row, page_row_count)?
+                                            && row_hi > page_row
+                                        {
+                                            decode_aux_only_page_rows(
+                                                &data_page,
+                                                full_uncompressed_size,
+                                                dict.as_ref(),
+                                                bufs,
+                                                col_info,
+                                                page_row,
+                                                page_row_count,
+                                                row_lo,
+                                                row_hi,
+                                                column_name,
+                                                row_group_index,
+                                            )?;
+                                        }
+                                        page_row_count
+                                    } else {
+                                        let points_into_file = is_varchar_slice
+                                            && !sliced_data_requires_decompression(&page)
+                                            && varchar_slices_point_into(&page);
+                                        let page = decompress_data_page(
+                                            is_varchar_slice,
+                                            !allow_borrowed_varchar,
+                                            &page,
+                                            decompress_buffer,
+                                            varchar_slice_page_bufs,
+                                            varchar_slice_buf_pool,
+                                            bufs,
+                                            zstd_dctx,
+                                        )?;
+                                        let page_row_count =
+                                            page_row_count(&page, col_info.column_type)?;
+                                        if row_lo < checked_row_end(page_row, page_row_count)?
+                                            && row_hi > page_row
+                                        {
+                                            if points_into_file && allow_borrowed_varchar {
+                                                chunk.bytes.refer();
+                                                bufs.borrowed_varchar_bytes = true;
+                                            }
+                                            decode_page_rows(
+                                                &page,
+                                                dict.as_ref(),
+                                                bufs,
+                                                col_info,
+                                                page_row,
+                                                page_row_count,
+                                                row_lo,
+                                                row_hi,
+                                                top_rows.as_mut(),
+                                                column_name,
+                                                row_group_index,
+                                                None,
+                                            )?;
+                                        }
+                                        page_row_count
                                     }
-                                    page_row_count
                                 }
                             };
                             row_count = checked_row_end(page_row, page_row_count)?;
@@ -1180,6 +1284,7 @@ pub(crate) fn decode_column_chunk_with_options(
     };
     finish_chunk_decode(
         is_varchar_slice,
+        allow_aux_only,
         defer_varchar_slice_fixup,
         bufs,
         varchar_slice_page_bufs,
@@ -1216,6 +1321,7 @@ fn try_direct_seek_range<'a>(
     allow_unaligned_borrowed: bool,
     allow_borrowed_varchar: bool,
     allow_dict_codes: bool,
+    allow_aux_only: bool,
 ) -> ParquetResult<Option<usize>> {
     // Pre-validate every touched page header (and row count when available) plus any
     // dictionary page header before mutating `bufs` so a corrupt OffsetIndex never leaves
@@ -1256,44 +1362,53 @@ fn try_direct_seek_range<'a>(
     let mut use_dict_codes = false;
     let mut dict_len = 0u32;
     let dict = if let Some(dict_page) = parsed_dict {
-        let is_uncompressed =
-            dict_page.compression == parquet2::compression::Compression::Uncompressed;
-        let dict_num_values = dict_page.num_values;
-        let want_dict_here = allow_dict_codes && all_dict && is_eligible_dict_len(dict_num_values);
-        let copy_uncompressed_dict = is_varchar_slice && !allow_borrowed_varchar;
-        if is_varchar_slice && is_uncompressed && !copy_uncompressed_dict {
-            chunk.bytes.refer();
-            if !want_dict_here {
-                bufs.borrowed_varchar_bytes = true;
-            }
-        }
-        let decoded_dict = if is_varchar_slice {
-            decompress_varchar_slice_dict_with_copy(
+        if allow_aux_only {
+            Some(decompress_sliced_dict(
                 dict_page,
-                copy_uncompressed_dict,
-                varchar_slice_dict_bufs,
-                varchar_slice_buf_pool,
-                bufs,
+                dict_decompress_buffer,
                 zstd_dctx,
-            )?
+            )?)
         } else {
-            decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
-        };
-        if want_dict_here {
-            let allocator = bufs.data_vec.allocator().clone();
-            let (dict_aux_page, parsed_len) = SharedPage::new_dict_aux(
-                &decoded_dict,
-                col_info.ascii.unwrap_or(false),
-                &allocator,
-            )?;
-            if is_uncompressed && !copy_uncompressed_dict {
-                bufs.borrowed_dict_bytes = true;
+            let is_uncompressed =
+                dict_page.compression == parquet2::compression::Compression::Uncompressed;
+            let dict_num_values = dict_page.num_values;
+            let want_dict_here =
+                allow_dict_codes && all_dict && is_eligible_dict_len(dict_num_values);
+            let copy_uncompressed_dict = is_varchar_slice && !allow_borrowed_varchar;
+            if is_varchar_slice && is_uncompressed && !copy_uncompressed_dict {
+                chunk.bytes.refer();
+                if !want_dict_here {
+                    bufs.borrowed_varchar_bytes = true;
+                }
             }
-            bufs.install_dict_aux(next_dict_id(), dict_aux_page, true);
-            dict_len = parsed_len;
-            use_dict_codes = true;
+            let decoded_dict = if is_varchar_slice {
+                decompress_varchar_slice_dict_with_copy(
+                    dict_page,
+                    copy_uncompressed_dict,
+                    varchar_slice_dict_bufs,
+                    varchar_slice_buf_pool,
+                    bufs,
+                    zstd_dctx,
+                )?
+            } else {
+                decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
+            };
+            if want_dict_here {
+                let allocator = bufs.data_vec.allocator().clone();
+                let (dict_aux_page, parsed_len) = SharedPage::new_dict_aux(
+                    &decoded_dict,
+                    col_info.ascii.unwrap_or(false),
+                    &allocator,
+                )?;
+                if is_uncompressed && !copy_uncompressed_dict {
+                    bufs.borrowed_dict_bytes = true;
+                }
+                bufs.install_dict_aux(next_dict_id(), dict_aux_page, true);
+                dict_len = parsed_len;
+                use_dict_codes = true;
+            }
+            Some(decoded_dict)
         }
-        Some(decoded_dict)
     } else {
         None
     };
@@ -1302,11 +1417,38 @@ fn try_direct_seek_range<'a>(
     // a page that holds all rows makes room for them itself
     if let [(_, first), .., (_, last)] = parsed_pages.as_slice() {
         let rows = rows_inside(first.first_row_index..last.row_end(), row_lo, row_hi);
-        let pages = parsed_pages.iter().map(|(page, _)| page);
-        make_room_for_sliced(bufs, col_info, rows, pages, use_dict_codes)?;
+        if allow_aux_only {
+            pre_reserve_output_buffers(bufs, col_info, rows, false)?;
+        } else {
+            let pages = parsed_pages.iter().map(|(page, _)| page);
+            make_room_for_sliced(bufs, col_info, rows, pages, use_dict_codes)?;
+        }
     }
     for (page, loc) in parsed_pages {
         let hdr_row_count = sliced_page_row_count(&page, col_info.column_type);
+        if allow_aux_only {
+            let full_uncompressed_size = page.uncompressed_size;
+            let data_page = decompress_sliced_data_aux_only(&page, decompress_buffer, zstd_dctx)?;
+            if hdr_row_count.is_none()
+                && page_row_count(&data_page, col_info.column_type)? != loc.row_count
+            {
+                return Ok(None);
+            }
+            decode_aux_only_page_rows(
+                &data_page,
+                full_uncompressed_size,
+                dict.as_ref(),
+                bufs,
+                col_info,
+                loc.first_row_index,
+                loc.row_count,
+                row_lo,
+                row_hi,
+                column_name,
+                row_group_index,
+            )?;
+            continue;
+        }
         if allow_borrowed_data
             && !use_dict_codes
             && single_page
@@ -1407,6 +1549,7 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
     zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
     allow_borrowed_varchar: bool,
     allow_dict_codes: bool,
+    allow_aux_only: bool,
 ) -> ParquetResult<Option<usize>> {
     let filter_count = rows_filter.len();
     if row_lo >= row_hi || (!FILL_NULLS && filter_count == 0) {
@@ -1529,44 +1672,53 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
     let mut use_dict_codes = false;
     let mut dict_len = 0u32;
     let dict = if let Some(dict_page) = parsed_dict {
-        let is_uncompressed =
-            dict_page.compression == parquet2::compression::Compression::Uncompressed;
-        let dict_num_values = dict_page.num_values;
-        let want_dict_here = allow_dict_codes && all_dict && is_eligible_dict_len(dict_num_values);
-        let copy_uncompressed_dict = is_varchar_slice && !allow_borrowed_varchar;
-        if is_varchar_slice && is_uncompressed && !copy_uncompressed_dict {
-            chunk.bytes.refer();
-            if !want_dict_here {
-                bufs.borrowed_varchar_bytes = true;
-            }
-        }
-        let decoded_dict = if is_varchar_slice {
-            decompress_varchar_slice_dict_with_copy(
+        if allow_aux_only {
+            Some(decompress_sliced_dict(
                 dict_page,
-                copy_uncompressed_dict,
-                varchar_slice_dict_bufs,
-                varchar_slice_buf_pool,
-                bufs,
+                dict_decompress_buffer,
                 zstd_dctx,
-            )?
+            )?)
         } else {
-            decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
-        };
-        if want_dict_here {
-            let allocator = bufs.data_vec.allocator().clone();
-            let (dict_aux_page, parsed_len) = SharedPage::new_dict_aux(
-                &decoded_dict,
-                col_info.ascii.unwrap_or(false),
-                &allocator,
-            )?;
-            if is_uncompressed && !copy_uncompressed_dict {
-                bufs.borrowed_dict_bytes = true;
+            let is_uncompressed =
+                dict_page.compression == parquet2::compression::Compression::Uncompressed;
+            let dict_num_values = dict_page.num_values;
+            let want_dict_here =
+                allow_dict_codes && all_dict && is_eligible_dict_len(dict_num_values);
+            let copy_uncompressed_dict = is_varchar_slice && !allow_borrowed_varchar;
+            if is_varchar_slice && is_uncompressed && !copy_uncompressed_dict {
+                chunk.bytes.refer();
+                if !want_dict_here {
+                    bufs.borrowed_varchar_bytes = true;
+                }
             }
-            bufs.install_dict_aux(next_dict_id(), dict_aux_page, true);
-            dict_len = parsed_len;
-            use_dict_codes = true;
+            let decoded_dict = if is_varchar_slice {
+                decompress_varchar_slice_dict_with_copy(
+                    dict_page,
+                    copy_uncompressed_dict,
+                    varchar_slice_dict_bufs,
+                    varchar_slice_buf_pool,
+                    bufs,
+                    zstd_dctx,
+                )?
+            } else {
+                decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
+            };
+            if want_dict_here {
+                let allocator = bufs.data_vec.allocator().clone();
+                let (dict_aux_page, parsed_len) = SharedPage::new_dict_aux(
+                    &decoded_dict,
+                    col_info.ascii.unwrap_or(false),
+                    &allocator,
+                )?;
+                if is_uncompressed && !copy_uncompressed_dict {
+                    bufs.borrowed_dict_bytes = true;
+                }
+                bufs.install_dict_aux(next_dict_id(), dict_aux_page, true);
+                dict_len = parsed_len;
+                use_dict_codes = true;
+            }
+            Some(decoded_dict)
         }
-        Some(decoded_dict)
     } else {
         None
     };
@@ -1578,8 +1730,12 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
         } else {
             last_filter.end
         };
-        let pages = parsed_pages.iter().map(|(page, ..)| page);
-        make_room_for_sliced(bufs, col_info, rows, pages, use_dict_codes)?;
+        if allow_aux_only {
+            pre_reserve_output_buffers(bufs, col_info, rows, false)?;
+        } else {
+            let pages = parsed_pages.iter().map(|(page, ..)| page);
+            make_room_for_sliced(bufs, col_info, rows, pages, use_dict_codes)?;
+        }
     }
 
     for (page, loc, pf_range) in parsed_pages {
@@ -1606,7 +1762,30 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
         {
             continue;
         }
-        if use_dict_codes {
+        if allow_aux_only {
+            let full_uncompressed_size = page.uncompressed_size;
+            let data_page = decompress_sliced_data_aux_only(&page, decompress_buffer, zstd_dctx)?;
+            if hdr_row_count.is_none()
+                && page_row_count(&data_page, col_info.column_type)? != loc.row_count
+            {
+                return Ok(None);
+            }
+            decode_aux_only_filtered_page_rows::<FILL_NULLS>(
+                &data_page,
+                full_uncompressed_size,
+                dict.as_ref(),
+                bufs,
+                col_info,
+                loc.first_row_index,
+                loc.row_count,
+                row_lo,
+                lo,
+                hi,
+                page_filter,
+                column_name,
+                row_group_index,
+            )?;
+        } else if use_dict_codes {
             let data_page = decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?;
             if hdr_row_count.is_none()
                 && page_row_count(&data_page, col_info.column_type)? != loc.row_count
@@ -1681,8 +1860,10 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
 
 /// Ends the decode of a chunk into `bufs`: hands them the page buffers their VarcharSlice values
 /// point into and the column-top rows the decode recorded, and returns `row_count`.
+#[allow(clippy::too_many_arguments)]
 fn finish_chunk_decode(
     is_varchar_slice: bool,
+    is_aux_only: bool,
     defer_varchar_slice_fixup: bool,
     bufs: &mut ColumnChunkBuffers,
     varchar_slice_page_bufs: &mut Vec<Vec<u8>>,
@@ -1690,13 +1871,20 @@ fn finish_chunk_decode(
     top_rows: Option<AcVec<[u64; 2]>>,
     row_count: usize,
 ) -> ParquetResult<usize> {
-    finish_varchar_slice(
-        is_varchar_slice,
-        defer_varchar_slice_fixup,
-        bufs,
-        varchar_slice_page_bufs,
-        varchar_slice_dict_bufs,
-    );
+    if is_aux_only {
+        debug_assert!(bufs.data_vec.is_empty());
+        debug_assert!(varchar_slice_page_bufs.is_empty());
+        debug_assert!(varchar_slice_dict_bufs.is_empty());
+        bufs.is_aux_only = u8::from(!bufs.aux_vec.is_empty());
+    } else {
+        finish_varchar_slice(
+            is_varchar_slice,
+            defer_varchar_slice_fixup,
+            bufs,
+            varchar_slice_page_bufs,
+            varchar_slice_dict_bufs,
+        );
+    }
     if let Some(top_rows) = top_rows {
         bufs.restore_top_rows(top_rows);
     }
@@ -1747,6 +1935,7 @@ fn decode_window(
     allow_unaligned_borrowed: bool,
     allow_borrowed_varchar: bool,
     allow_dict_codes: bool,
+    allow_aux_only: bool,
     copies_varchars: bool,
 ) -> ParquetResult<usize> {
     let WindowDecode { progress, pages: chunk_pages } = window;
@@ -1942,7 +2131,9 @@ fn decode_window(
     }
     if let Some((window_rows, value_bytes)) = room {
         pre_reserve_output_buffers(bufs, col_info, window_rows, false)?;
-        reserve_page_values(bufs, tag, window_rows, value_bytes);
+        if !allow_aux_only {
+            reserve_page_values(bufs, tag, window_rows, value_bytes);
+        }
     }
     let single_page = window_pages.len() == 1;
     let mut dict = None;
@@ -1965,7 +2156,7 @@ fn decode_window(
         if entry.is_dictionary && entry.dicts != dicts_before {
             dicts_before = entry.dicts;
             dict = match dicts.before(dicts_before) {
-                Some(dict) if is_varchar_slice => {
+                Some(dict) if is_varchar_slice && !allow_aux_only => {
                     dict.decompress_for_dict_codes(
                         chunk,
                         &allocator,
@@ -1989,6 +2180,52 @@ fn decode_window(
                 }
                 None => None,
             };
+        }
+        if allow_aux_only {
+            if entry.shared.is_none() && entry.is_compressed() {
+                *decompressed_pages += 1;
+                if is_needed(entry.rows()) {
+                    entry.share_aux_only(chunk, &allocator, decompress_buffer, zstd_dctx)?;
+                    keep_page(kept, at);
+                }
+            }
+            let (data_page, full_uncompressed_size) =
+                entry.data_aux_only(chunk, decompress_buffer, zstd_dctx)?;
+            match page_filter {
+                None => decode_aux_only_page_rows(
+                    &data_page,
+                    full_uncompressed_size,
+                    dict.as_ref(),
+                    bufs,
+                    col_info,
+                    entry.row,
+                    entry.rows,
+                    row_lo,
+                    row_hi,
+                    column_name,
+                    row_group_index,
+                )?,
+                Some(page_filter) => decode_aux_only_filtered_page_rows::<false>(
+                    &data_page,
+                    full_uncompressed_size,
+                    dict.as_ref(),
+                    bufs,
+                    col_info,
+                    entry.row,
+                    entry.rows,
+                    row_lo,
+                    0,
+                    0,
+                    page_filter,
+                    column_name,
+                    row_group_index,
+                )?,
+            }
+            continue;
+        }
+        if entry.is_partial {
+            entry.shared = None;
+            entry.is_partial = false;
         }
         let can_borrow = allow_borrowed_data && single_page && page_filter.is_none();
         if entry.shared.is_none() {
@@ -2152,6 +2389,69 @@ fn decode_page_rows(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decode_aux_only_page_rows(
+    page: &DataPage,
+    full_uncompressed_size: usize,
+    dict: Option<&DictPage>,
+    bufs: &mut ColumnChunkBuffers,
+    col_info: QdbMetaCol,
+    page_row: usize,
+    page_row_count: usize,
+    row_lo: usize,
+    row_hi: usize,
+    column_name: &str,
+    row_group_index: usize,
+) -> ParquetResult<()> {
+    let lo = row_lo.saturating_sub(page_row);
+    let hi = cmp::min(page_row_count, row_hi - page_row);
+    decode_aux_only_page(page, full_uncompressed_size, dict, bufs, col_info, lo, hi).with_context(
+        |_| {
+            format!(
+                "could not decode aux-only page for column {:?} in row group {}",
+                column_name, row_group_index,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_aux_only_filtered_page_rows<const FILL_NULLS: bool>(
+    page: &DataPage,
+    full_uncompressed_size: usize,
+    dict: Option<&DictPage>,
+    bufs: &mut ColumnChunkBuffers,
+    col_info: QdbMetaCol,
+    page_row_start: usize,
+    page_row_count: usize,
+    row_lo: usize,
+    lo: usize,
+    hi: usize,
+    rows_filter: &[i64],
+    column_name: &str,
+    row_group_index: usize,
+) -> ParquetResult<()> {
+    decode_aux_only_page_filtered::<FILL_NULLS>(
+        page,
+        full_uncompressed_size,
+        dict,
+        bufs,
+        col_info,
+        page_row_start,
+        page_row_count,
+        row_lo,
+        lo,
+        hi,
+        rows_filter,
+    )
+    .with_context(|_| {
+        format!(
+            "could not decode aux-only page for column {:?} in row group {}",
+            column_name, row_group_index
+        )
+    })
+}
+
 /// Decodes the rows `rows_filter` of page `page` like `decode_page_filtered`, counting the page in
 /// the window's `referenced` pages as `decode_page_rows` does, for the rows the filter keeps.
 #[allow(clippy::too_many_arguments)]
@@ -2246,6 +2546,7 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
             allow_borrowed_data: false,
             allow_borrowed_varchar: false,
             want_dict_codes: false,
+            want_aux_only: false,
             defer_varchar_slice_fixup: false,
             is_returning_chunk_rows: false,
         },
@@ -2272,11 +2573,14 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
         col_index,
         allow_borrowed_varchar,
         want_dict_codes,
+        want_aux_only,
         ..
     } = opts;
     let allow_borrowed_varchar = allow_borrowed_varchar || chunk.bytes.is_extents();
-    let allow_dict_codes =
-        can_attempt_dict_codes(want_dict_codes, true, records_top_rows, col_info, &chunk);
+    let allow_aux_only =
+        can_attempt_aux_only(want_aux_only, true, records_top_rows, col_info, &chunk);
+    let allow_dict_codes = !allow_aux_only
+        && can_attempt_dict_codes(want_dict_codes, true, records_top_rows, col_info, &chunk);
     if let Some(window) = window {
         if FILL_NULLS {
             return Err(fmt_err!(
@@ -2318,10 +2622,12 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
             false,
             allow_borrowed_varchar,
             allow_dict_codes,
+            allow_aux_only,
             *copies_varchar_slices,
         )?;
         return finish_chunk_decode(
             is_varchar_slice,
+            allow_aux_only,
             false,
             bufs,
             varchar_slice_page_bufs,
@@ -2395,6 +2701,7 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                 zstd_dctx,
                 allow_borrowed_varchar,
                 allow_dict_codes,
+                allow_aux_only,
             )?
         } else {
             None
@@ -2406,6 +2713,7 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
     if let Some(rc) = direct_result {
         return finish_chunk_decode(
             is_varchar_slice,
+            allow_aux_only,
             false,
             bufs,
             varchar_slice_page_bufs,
@@ -2465,41 +2773,47 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
             SlicedPage::Dict(dict_page) => {
                 // the headers read ahead showed one dictionary
                 debug_assert!(!use_dict_codes || bufs.dict_id == 0);
-                let is_uncompressed =
-                    dict_page.compression == parquet2::compression::Compression::Uncompressed;
-                let copy_uncompressed_dict = is_varchar_slice && !allow_borrowed_varchar;
-                if is_varchar_slice && is_uncompressed && !copy_uncompressed_dict {
-                    chunk.bytes.refer();
-                    if !use_dict_codes {
-                        bufs.borrowed_varchar_bytes = true;
-                    }
-                }
-                let page = if is_varchar_slice {
-                    decompress_varchar_slice_dict_with_copy(
-                        dict_page,
-                        copy_uncompressed_dict,
-                        varchar_slice_dict_bufs,
-                        varchar_slice_buf_pool,
-                        bufs,
-                        zstd_dctx,
-                    )?
+                if allow_aux_only {
+                    let page =
+                        decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?;
+                    dict = Some(page);
                 } else {
-                    decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
-                };
-                if use_dict_codes {
-                    let allocator = bufs.data_vec.allocator().clone();
-                    let (dict_aux_page, parsed_len) = SharedPage::new_dict_aux(
-                        &page,
-                        col_info.ascii.unwrap_or(false),
-                        &allocator,
-                    )?;
-                    if is_uncompressed && !copy_uncompressed_dict {
-                        bufs.borrowed_dict_bytes = true;
+                    let is_uncompressed =
+                        dict_page.compression == parquet2::compression::Compression::Uncompressed;
+                    let copy_uncompressed_dict = is_varchar_slice && !allow_borrowed_varchar;
+                    if is_varchar_slice && is_uncompressed && !copy_uncompressed_dict {
+                        chunk.bytes.refer();
+                        if !use_dict_codes {
+                            bufs.borrowed_varchar_bytes = true;
+                        }
                     }
-                    bufs.install_dict_aux(next_dict_id(), dict_aux_page, true);
-                    dict_len = parsed_len;
+                    let page = if is_varchar_slice {
+                        decompress_varchar_slice_dict_with_copy(
+                            dict_page,
+                            copy_uncompressed_dict,
+                            varchar_slice_dict_bufs,
+                            varchar_slice_buf_pool,
+                            bufs,
+                            zstd_dctx,
+                        )?
+                    } else {
+                        decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
+                    };
+                    if use_dict_codes {
+                        let allocator = bufs.data_vec.allocator().clone();
+                        let (dict_aux_page, parsed_len) = SharedPage::new_dict_aux(
+                            &page,
+                            col_info.ascii.unwrap_or(false),
+                            &allocator,
+                        )?;
+                        if is_uncompressed && !copy_uncompressed_dict {
+                            bufs.borrowed_dict_bytes = true;
+                        }
+                        bufs.install_dict_aux(next_dict_id(), dict_aux_page, true);
+                        dict_len = parsed_len;
+                    }
+                    dict = Some(page);
                 }
-                dict = Some(page);
                 if ahead.is_empty() && row_lo > page_row_start {
                     page_row_start += page_reader.skip_data_pages(row_lo - page_row_start)?;
                 }
@@ -2531,18 +2845,24 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                     if !has_room && page_end < row_hi {
                         has_room = true;
                         if FILL_NULLS {
-                            make_room_for_pages(
-                                bufs,
-                                col_info,
-                                &chunk,
-                                &page,
-                                page_row_start,
-                                &mut ahead,
-                                &mut page_reader,
-                                row_lo,
-                                row_hi,
-                                use_dict_codes,
-                            )?;
+                            if allow_aux_only {
+                                let chunk_rows = usize::try_from(chunk.num_values).unwrap_or(0);
+                                let rows = rows_inside(page_row_start..chunk_rows, row_lo, row_hi);
+                                pre_reserve_output_buffers(bufs, col_info, rows, false)?;
+                            } else {
+                                make_room_for_pages(
+                                    bufs,
+                                    col_info,
+                                    &chunk,
+                                    &page,
+                                    page_row_start,
+                                    &mut ahead,
+                                    &mut page_reader,
+                                    row_lo,
+                                    row_hi,
+                                    use_dict_codes,
+                                )?;
+                            }
                         } else {
                             pre_reserve_output_buffers(
                                 bufs,
@@ -2582,6 +2902,28 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                             )?
                         {
                             // Skipped page decompression and retained page_buffers allocation.
+                        } else if allow_aux_only {
+                            let full_uncompressed_size = page.uncompressed_size;
+                            let data_page = decompress_sliced_data_aux_only(
+                                &page,
+                                decompress_buffer,
+                                zstd_dctx,
+                            )?;
+                            decode_aux_only_filtered_page_rows::<true>(
+                                &data_page,
+                                full_uncompressed_size,
+                                dict.as_ref(),
+                                bufs,
+                                col_info,
+                                page_row_start,
+                                page_row_count,
+                                row_lo,
+                                lo,
+                                hi,
+                                page_filter,
+                                column_name,
+                                row_group_index,
+                            )?;
                         } else {
                             if points_into_file && allow_borrowed_varchar && !page_filter.is_empty()
                             {
@@ -2638,42 +2980,16 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                             }
                         }
                     } else if page_filter_start < filter_idx {
-                        if points_into_file && allow_borrowed_varchar {
-                            chunk.bytes.refer();
-                            bufs.borrowed_varchar_bytes = true;
-                        }
-                        if use_dict_codes {
-                            let page = decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?;
-                            decode_dict_codes_page_filtered::<false>(
-                                &page,
-                                dict_len,
-                                bufs,
-                                page_row_start,
-                                page_row_count,
-                                row_lo,
-                                0,
-                                0,
-                                &rows_filter[page_filter_start..filter_idx],
-                            )
-                            .with_context(|_| {
-                                format!(
-                                    "could not decode dict codes page for column {:?} in row group {}",
-                                    column_name, row_group_index
-                                )
-                            })?;
-                        } else {
-                            let page = decompress_data_page(
-                                is_varchar_slice,
-                                !allow_borrowed_varchar,
+                        if allow_aux_only {
+                            let full_uncompressed_size = page.uncompressed_size;
+                            let data_page = decompress_sliced_data_aux_only(
                                 &page,
                                 decompress_buffer,
-                                varchar_slice_page_bufs,
-                                varchar_slice_buf_pool,
-                                bufs,
                                 zstd_dctx,
                             )?;
-                            decode_filtered_page_rows::<false>(
-                                &page,
+                            decode_aux_only_filtered_page_rows::<false>(
+                                &data_page,
+                                full_uncompressed_size,
                                 dict.as_ref(),
                                 bufs,
                                 col_info,
@@ -2683,11 +2999,62 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                                 0,
                                 0,
                                 &rows_filter[page_filter_start..filter_idx],
-                                top_rows.as_mut(),
                                 column_name,
                                 row_group_index,
-                                None,
                             )?;
+                        } else {
+                            if points_into_file && allow_borrowed_varchar {
+                                chunk.bytes.refer();
+                                bufs.borrowed_varchar_bytes = true;
+                            }
+                            if use_dict_codes {
+                                let page =
+                                    decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?;
+                                decode_dict_codes_page_filtered::<false>(
+                                    &page,
+                                    dict_len,
+                                    bufs,
+                                    page_row_start,
+                                    page_row_count,
+                                    row_lo,
+                                    0,
+                                    0,
+                                    &rows_filter[page_filter_start..filter_idx],
+                                )
+                                .with_context(|_| {
+                                    format!(
+                                        "could not decode dict codes page for column {:?} in row group {}",
+                                        column_name, row_group_index
+                                    )
+                                })?;
+                            } else {
+                                let page = decompress_data_page(
+                                    is_varchar_slice,
+                                    !allow_borrowed_varchar,
+                                    &page,
+                                    decompress_buffer,
+                                    varchar_slice_page_bufs,
+                                    varchar_slice_buf_pool,
+                                    bufs,
+                                    zstd_dctx,
+                                )?;
+                                decode_filtered_page_rows::<false>(
+                                    &page,
+                                    dict.as_ref(),
+                                    bufs,
+                                    col_info,
+                                    page_row_start,
+                                    page_row_count,
+                                    row_lo,
+                                    0,
+                                    0,
+                                    &rows_filter[page_filter_start..filter_idx],
+                                    top_rows.as_mut(),
+                                    column_name,
+                                    row_group_index,
+                                    None,
+                                )?;
+                            }
                         }
                     }
                     page_row_start = page_end;
@@ -2699,16 +3066,21 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                         break;
                     }
 
-                    let page = decompress_data_page(
-                        is_varchar_slice,
-                        !allow_borrowed_varchar,
-                        &page,
-                        decompress_buffer,
-                        varchar_slice_page_bufs,
-                        varchar_slice_buf_pool,
-                        bufs,
-                        zstd_dctx,
-                    )?;
+                    let full_uncompressed_size = page.uncompressed_size;
+                    let page = if allow_aux_only {
+                        decompress_sliced_data_aux_only(&page, decompress_buffer, zstd_dctx)?
+                    } else {
+                        decompress_data_page(
+                            is_varchar_slice,
+                            !allow_borrowed_varchar,
+                            &page,
+                            decompress_buffer,
+                            varchar_slice_page_bufs,
+                            varchar_slice_buf_pool,
+                            bufs,
+                            zstd_dctx,
+                        )?
+                    };
                     let page_row_count = page_row_count(&page, col_info.column_type)?;
                     let page_end = page_row_start.checked_add(page_row_count).ok_or_else(|| {
                         fmt_err!(
@@ -2740,52 +3112,88 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                     }
 
                     if FILL_NULLS {
-                        if points_into_file
-                            && allow_borrowed_varchar
-                            && page_filter_start < filter_idx
-                        {
-                            chunk.bytes.refer();
-                            bufs.borrowed_varchar_bytes = true;
-                        }
                         let lo = row_lo.saturating_sub(page_row_start);
                         let hi = (row_hi - page_row_start).min(page_row_count);
-                        decode_filtered_page_rows::<true>(
-                            &page,
-                            dict.as_ref(),
-                            bufs,
-                            col_info,
-                            page_row_start,
-                            page_row_count,
-                            row_lo,
-                            lo,
-                            hi,
-                            &rows_filter[page_filter_start..filter_idx],
-                            top_rows.as_mut(),
-                            column_name,
-                            row_group_index,
-                            None,
-                        )?;
-                    } else if page_filter_start < filter_idx {
-                        if points_into_file && allow_borrowed_varchar {
-                            chunk.bytes.refer();
-                            bufs.borrowed_varchar_bytes = true;
+                        if allow_aux_only {
+                            decode_aux_only_filtered_page_rows::<true>(
+                                &page,
+                                full_uncompressed_size,
+                                dict.as_ref(),
+                                bufs,
+                                col_info,
+                                page_row_start,
+                                page_row_count,
+                                row_lo,
+                                lo,
+                                hi,
+                                &rows_filter[page_filter_start..filter_idx],
+                                column_name,
+                                row_group_index,
+                            )?;
+                        } else {
+                            if points_into_file
+                                && allow_borrowed_varchar
+                                && page_filter_start < filter_idx
+                            {
+                                chunk.bytes.refer();
+                                bufs.borrowed_varchar_bytes = true;
+                            }
+                            decode_filtered_page_rows::<true>(
+                                &page,
+                                dict.as_ref(),
+                                bufs,
+                                col_info,
+                                page_row_start,
+                                page_row_count,
+                                row_lo,
+                                lo,
+                                hi,
+                                &rows_filter[page_filter_start..filter_idx],
+                                top_rows.as_mut(),
+                                column_name,
+                                row_group_index,
+                                None,
+                            )?;
                         }
-                        decode_filtered_page_rows::<false>(
-                            &page,
-                            dict.as_ref(),
-                            bufs,
-                            col_info,
-                            page_row_start,
-                            page_row_count,
-                            row_lo,
-                            0,
-                            0,
-                            &rows_filter[page_filter_start..filter_idx],
-                            top_rows.as_mut(),
-                            column_name,
-                            row_group_index,
-                            None,
-                        )?;
+                    } else if page_filter_start < filter_idx {
+                        if allow_aux_only {
+                            decode_aux_only_filtered_page_rows::<false>(
+                                &page,
+                                full_uncompressed_size,
+                                dict.as_ref(),
+                                bufs,
+                                col_info,
+                                page_row_start,
+                                page_row_count,
+                                row_lo,
+                                0,
+                                0,
+                                &rows_filter[page_filter_start..filter_idx],
+                                column_name,
+                                row_group_index,
+                            )?;
+                        } else {
+                            if points_into_file && allow_borrowed_varchar {
+                                chunk.bytes.refer();
+                                bufs.borrowed_varchar_bytes = true;
+                            }
+                            decode_filtered_page_rows::<false>(
+                                &page,
+                                dict.as_ref(),
+                                bufs,
+                                col_info,
+                                page_row_start,
+                                page_row_count,
+                                row_lo,
+                                0,
+                                0,
+                                &rows_filter[page_filter_start..filter_idx],
+                                top_rows.as_mut(),
+                                column_name,
+                                row_group_index,
+                                None,
+                            )?;
+                        }
                     }
                     page_row_start = page_end;
                     if page_row_start >= row_hi || (!FILL_NULLS && filter_idx >= filter_count) {
@@ -2798,6 +3206,7 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
 
     finish_chunk_decode(
         is_varchar_slice,
+        allow_aux_only,
         false,
         bufs,
         varchar_slice_page_bufs,
@@ -4560,6 +4969,7 @@ mod tests {
                     allow_borrowed_data: true,
                     allow_borrowed_varchar: true,
                     want_dict_codes: false,
+                    want_aux_only: false,
                     defer_varchar_slice_fixup: false,
                     is_returning_chunk_rows: true,
                 },
@@ -4617,6 +5027,7 @@ mod tests {
                     allow_borrowed_data: false,
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
+                    want_aux_only: false,
                     defer_varchar_slice_fixup: false,
                     is_returning_chunk_rows: false,
                 },
@@ -4669,6 +5080,7 @@ mod tests {
                     allow_borrowed_data: true,
                     allow_borrowed_varchar: true,
                     want_dict_codes,
+                    want_aux_only: false,
                     defer_varchar_slice_fixup: false,
                     is_returning_chunk_rows: false,
                 },
@@ -4717,6 +5129,7 @@ mod tests {
                     allow_borrowed_data: false,
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
+                    want_aux_only: false,
                     defer_varchar_slice_fixup: false,
                     is_returning_chunk_rows: false,
                 },
@@ -4754,6 +5167,7 @@ mod tests {
                     allow_borrowed_data: true,
                     allow_borrowed_varchar: true,
                     want_dict_codes: false,
+                    want_aux_only: false,
                     defer_varchar_slice_fixup: false,
                     is_returning_chunk_rows: false,
                 },
@@ -4783,6 +5197,7 @@ mod tests {
                     allow_borrowed_data: false,
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
+                    want_aux_only: false,
                     defer_varchar_slice_fixup: false,
                     is_returning_chunk_rows: false,
                 };
@@ -4843,6 +5258,7 @@ mod tests {
                     allow_borrowed_data: true,
                     allow_borrowed_varchar: true,
                     want_dict_codes: true,
+                    want_aux_only: false,
                     defer_varchar_slice_fixup: false,
                     is_returning_chunk_rows: false,
                 },
@@ -4926,6 +5342,7 @@ mod tests {
                         allow_borrowed_data: true,
                         allow_borrowed_varchar: true,
                         want_dict_codes: false,
+                        want_aux_only: false,
                         defer_varchar_slice_fixup: false,
                         is_returning_chunk_rows: false,
                     },
@@ -4959,6 +5376,7 @@ mod tests {
                             allow_borrowed_data: true,
                             allow_borrowed_varchar: true,
                             want_dict_codes: false,
+                            want_aux_only: false,
                             defer_varchar_slice_fixup: false,
                             is_returning_chunk_rows: false,
                         },
@@ -5027,6 +5445,7 @@ mod tests {
                         allow_borrowed_data: false,
                         allow_borrowed_varchar: false,
                         want_dict_codes: false,
+                        want_aux_only: false,
                         defer_varchar_slice_fixup: false,
                         is_returning_chunk_rows: false,
                     },
@@ -5065,6 +5484,7 @@ mod tests {
                         allow_borrowed_data: false,
                         allow_borrowed_varchar: false,
                         want_dict_codes: false,
+                        want_aux_only: false,
                         defer_varchar_slice_fixup: false,
                         is_returning_chunk_rows: false,
                     },
@@ -5116,6 +5536,7 @@ mod tests {
                     allow_borrowed_data: false,
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
+                    want_aux_only: false,
                     defer_varchar_slice_fixup: false,
                     is_returning_chunk_rows: false,
                 },
@@ -5547,6 +5968,7 @@ mod tests {
                 allow_borrowed_data: false,
                 allow_borrowed_varchar: false,
                 want_dict_codes: false,
+                want_aux_only: false,
                 defer_varchar_slice_fixup: false,
                 is_returning_chunk_rows: true,
             },
@@ -5572,10 +5994,602 @@ mod tests {
                 allow_borrowed_data: false,
                 allow_borrowed_varchar: false,
                 want_dict_codes: false,
+                want_aux_only: false,
                 defer_varchar_slice_fixup: false,
                 is_returning_chunk_rows: true,
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_parquet_aux_only_all_codecs_encodings_windows_filters_and_savings() {
+        use crate::parquet_read::decode_progress::{DecodeProgress, WindowDecode, WindowPages};
+        use crate::parquet_read::decompress::{partial_decompressed_bytes, partial_skipped_bytes};
+        use parquet::basic::{
+            Compression as P1Compression, Encoding as P1Encoding, Repetition as P1Repetition,
+        };
+        use parquet::data_type::{ByteArray, ByteArrayType};
+        use parquet::file::properties::{WriterProperties, WriterVersion};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::types::Type;
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        fn write_varchar_parquet(
+            values: &[Option<String>],
+            compression: P1Compression,
+            encoding: Option<P1Encoding>,
+            dict_enabled: bool,
+            version: WriterVersion,
+            page_size: usize,
+        ) -> (Vec<u8>, parquet2::metadata::FileMetaData) {
+            let field = Type::primitive_type_builder("s", parquet::basic::Type::BYTE_ARRAY)
+                .with_repetition(P1Repetition::OPTIONAL)
+                .build()
+                .unwrap();
+            let schema = Arc::new(
+                Type::group_type_builder("schema")
+                    .with_fields(vec![Arc::new(field)])
+                    .build()
+                    .unwrap(),
+            );
+            let mut builder = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(compression)
+                .set_dictionary_enabled(dict_enabled)
+                .set_data_page_size_limit(page_size)
+                .set_write_batch_size(512);
+            if let Some(enc) = encoding {
+                builder = builder.set_encoding(enc);
+            }
+            let props = Arc::new(builder.build());
+            let mut cursor = Cursor::new(Vec::new());
+            let mut writer = SerializedFileWriter::new(&mut cursor, schema, props).unwrap();
+            let mut rg = writer.next_row_group().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            let mut batch_vals = Vec::with_capacity(values.len());
+            let mut def_levels = Vec::with_capacity(values.len());
+            for v in values {
+                match v {
+                    Some(s) => {
+                        def_levels.push(1i16);
+                        batch_vals.push(ByteArray::from(s.as_str()));
+                    }
+                    None => def_levels.push(0i16),
+                }
+            }
+            col.typed::<ByteArrayType>()
+                .write_batch(&batch_vals, Some(&def_levels), None)
+                .unwrap();
+            col.close().unwrap();
+            rg.close().unwrap();
+            writer.close().unwrap();
+            let bytes = cursor.into_inner();
+            let meta =
+                read_metadata_with_size(&mut Cursor::new(&*bytes), bytes.len() as u64).unwrap();
+            (bytes, meta)
+        }
+
+        fn verify_aux_headers_match(
+            aux: &[u8],
+            expected: &[Option<String>],
+            is_ascii: bool,
+            label: &str,
+        ) {
+            assert_eq!(
+                aux.len(),
+                expected.len() * 16,
+                "{label}: aux length mismatch"
+            );
+            for (i, exp) in expected.iter().enumerate() {
+                let base = i * 16;
+                let h = u32::from_le_bytes(aux[base..base + 4].try_into().unwrap());
+                let ptr = u64::from_le_bytes(aux[base + 8..base + 16].try_into().unwrap());
+                assert_eq!(ptr, 0, "{label}: row {i} ptr must be 0 in aux-only mode");
+                match exp {
+                    None => assert_ne!(h & 4, 0, "{label}: row {i} must be NULL"),
+                    Some(s) => {
+                        assert_eq!(h & 4, 0, "{label}: row {i} must be non-null");
+                        assert_eq!((h >> 4) as usize, s.len(), "{label}: row {i} len mismatch");
+                        if is_ascii || s.is_empty() {
+                            assert_ne!(h & 2, 0, "{label}: row {i} ascii bit");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1) Large 1 MiB DELTA_LENGTH_BYTE_ARRAY pages across UNCOMPRESSED, LZ4_RAW, ZSTD, SNAPPY
+        //    (both V1 and V2) + RLE_DICTIONARY + PLAIN + DELTA_BYTE_ARRAY!
+        const ROWS: usize = 2_400;
+        let big_values: Vec<Option<String>> = (0..ROWS)
+            .map(|i| match i % 25 {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some("short".to_string()),
+                3 => Some("ééé_🚀".to_string()),
+                _ => Some(format!("row_{i:06}_{}", "a".repeat(500))),
+            })
+            .collect();
+
+        let cases = [
+            (
+                "dlba_uncompressed_v1",
+                P1Compression::UNCOMPRESSED,
+                Some(P1Encoding::DELTA_LENGTH_BYTE_ARRAY),
+                false,
+                WriterVersion::PARQUET_1_0,
+                2 * 1024 * 1024,
+                false,
+            ),
+            (
+                "dlba_uncompressed_v2",
+                P1Compression::UNCOMPRESSED,
+                Some(P1Encoding::DELTA_LENGTH_BYTE_ARRAY),
+                false,
+                WriterVersion::PARQUET_2_0,
+                2 * 1024 * 1024,
+                false,
+            ),
+            (
+                "dlba_lz4_v1",
+                P1Compression::LZ4_RAW,
+                Some(P1Encoding::DELTA_LENGTH_BYTE_ARRAY),
+                false,
+                WriterVersion::PARQUET_1_0,
+                2 * 1024 * 1024,
+                true,
+            ),
+            (
+                "dlba_lz4_v2",
+                P1Compression::LZ4_RAW,
+                Some(P1Encoding::DELTA_LENGTH_BYTE_ARRAY),
+                false,
+                WriterVersion::PARQUET_2_0,
+                2 * 1024 * 1024,
+                true,
+            ),
+            (
+                "dlba_zstd_v1",
+                P1Compression::ZSTD(Default::default()),
+                Some(P1Encoding::DELTA_LENGTH_BYTE_ARRAY),
+                false,
+                WriterVersion::PARQUET_1_0,
+                2 * 1024 * 1024,
+                true,
+            ),
+            (
+                "dlba_zstd_v2",
+                P1Compression::ZSTD(Default::default()),
+                Some(P1Encoding::DELTA_LENGTH_BYTE_ARRAY),
+                false,
+                WriterVersion::PARQUET_2_0,
+                2 * 1024 * 1024,
+                true,
+            ),
+            (
+                "dlba_snappy_v1",
+                P1Compression::SNAPPY,
+                Some(P1Encoding::DELTA_LENGTH_BYTE_ARRAY),
+                false,
+                WriterVersion::PARQUET_1_0,
+                2 * 1024 * 1024,
+                false,
+            ),
+            (
+                "plain_lz4_v1",
+                P1Compression::LZ4_RAW,
+                Some(P1Encoding::PLAIN),
+                false,
+                WriterVersion::PARQUET_1_0,
+                256 * 1024,
+                false,
+            ),
+            (
+                "delta_ba_zstd_v2",
+                P1Compression::ZSTD(Default::default()),
+                Some(P1Encoding::DELTA_BYTE_ARRAY),
+                false,
+                WriterVersion::PARQUET_2_0,
+                256 * 1024,
+                false,
+            ),
+        ];
+
+        let tas = TestAllocatorState::new();
+        for (name, codec, enc, dict, ver, page_sz, expect_partial_savings) in cases {
+            let (parquet, meta) =
+                write_varchar_parquet(&big_values, codec, enc, dict, ver, page_sz);
+            let col_meta = &meta.row_groups[0].columns()[0];
+            let (start, len) = col_meta.byte_range();
+            let raw = &parquet[start as usize..(start + len) as usize];
+            let d = &meta.schema_descr.columns()[0].descriptor;
+            let desc = reconstruct_descriptor(
+                6,
+                0,
+                d.max_rep_level as u8,
+                d.max_def_level as u8,
+                d.primitive_type.field_info.repetition,
+            );
+            let make_chunk = || ColumnChunk {
+                bytes: raw.into(),
+                compression: col_meta.compression(),
+                descriptor: desc.clone(),
+                num_values: col_meta.num_values(),
+            };
+            let info = QdbMetaCol {
+                column_type: ColumnType::new(ColumnTypeTag::VarcharSlice, 0),
+                column_top: 0,
+                format: None,
+                ascii: Some(false),
+                id: None,
+            };
+
+            // Full non-windowed aux-only decode + partial-decompression savings assertion.
+            let mut ctx = DecodeContext::new(parquet.as_ptr(), parquet.len() as u64);
+            let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+            let before_decomp = partial_decompressed_bytes();
+            let before_skip = partial_skipped_bytes();
+            super::decode_column_chunk_with_options(
+                &mut ctx,
+                &mut bufs,
+                make_chunk(),
+                info,
+                super::DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: ROWS,
+                    column_name: "s",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: None,
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 0,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: true,
+                    want_dict_codes: false,
+                    want_aux_only: true,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )
+            .unwrap();
+            let delta_decomp = partial_decompressed_bytes() - before_decomp;
+            let delta_skip = partial_skipped_bytes() - before_skip;
+            assert_eq!(bufs.is_aux_only, 1, "{name}");
+            assert!(bufs.data_vec.is_empty(), "{name}: data_vec must be empty");
+            assert!(
+                bufs.page_buffers.is_empty(),
+                "{name}: page_buffers must be empty"
+            );
+            verify_aux_headers_match(&bufs.aux_vec, &big_values, false, name);
+            if expect_partial_savings {
+                assert!(
+                    delta_decomp > 0 && delta_skip > 0,
+                    "{name}: expected partial decompression stats, got decomp={delta_decomp}, skip={delta_skip}"
+                );
+                assert!(
+                    delta_decomp * 10 < delta_decomp + delta_skip,
+                    "{name}: expected <10% of 1 MiB page decompressed, got decomp={delta_decomp}, total={}",
+                    delta_decomp + delta_skip
+                );
+            }
+
+            // Filtered aux-only decode (both packed and FILL_NULLS).
+            let filter: Vec<i64> = (0..ROWS as i64).step_by(11).collect();
+            let expected_packed: Vec<Option<String>> = filter
+                .iter()
+                .map(|&r| big_values[r as usize].clone())
+                .collect();
+            super::decode_column_chunk_filtered_with_options::<false>(
+                &mut ctx,
+                &mut bufs,
+                make_chunk(),
+                info,
+                &filter,
+                super::DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: ROWS,
+                    column_name: "s",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: None,
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 0,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: true,
+                    want_dict_codes: false,
+                    want_aux_only: true,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(bufs.is_aux_only, 1, "{name} filtered");
+            verify_aux_headers_match(
+                &bufs.aux_vec,
+                &expected_packed,
+                false,
+                &format!("{name}_packed"),
+            );
+
+            let mut expected_filled = vec![None; ROWS];
+            for &r in &filter {
+                expected_filled[r as usize] = big_values[r as usize].clone();
+            }
+            super::decode_column_chunk_filtered_with_options::<true>(
+                &mut ctx,
+                &mut bufs,
+                make_chunk(),
+                info,
+                &filter,
+                super::DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: ROWS,
+                    column_name: "s",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: None,
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 0,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: true,
+                    want_dict_codes: false,
+                    want_aux_only: true,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(bufs.is_aux_only, 1, "{name} fill_nulls");
+            verify_aux_headers_match(
+                &bufs.aux_vec,
+                &expected_filled,
+                false,
+                &format!("{name}_filled"),
+            );
+
+            // Windowed DecodeProgress across 3 windows: verifies SharedPage partial-prefix caching
+            // and exact resume without re-decompressing the full page!
+            let mut progress = DecodeProgress::default();
+            progress.begin(false);
+            let mut pages = WindowPages::default();
+            for (w_lo, w_hi) in [(0, 800), (800, 1_600), (1_600, ROWS)] {
+                super::decode_column_chunk_with_options(
+                    &mut ctx,
+                    &mut bufs,
+                    make_chunk(),
+                    info,
+                    super::DecodeColumnOptions {
+                        row_lo: w_lo,
+                        row_hi: w_hi,
+                        column_name: "s",
+                        row_group_index: 0,
+                        reset_bufs: true,
+                        records_top_rows: false,
+                        window: Some(WindowDecode {
+                            progress: progress.chunk(0),
+                            pages: &mut pages,
+                        }),
+                        offset_index: None,
+                        page_index: None,
+                        col_index: 0,
+                        allow_borrowed_data: false,
+                        allow_borrowed_varchar: true,
+                        want_dict_codes: false,
+                        want_aux_only: true,
+                        defer_varchar_slice_fixup: false,
+                        is_returning_chunk_rows: false,
+                    },
+                )
+                .unwrap();
+                assert_eq!(bufs.is_aux_only, 1, "{name} win {w_lo}..{w_hi}");
+                verify_aux_headers_match(
+                    &bufs.aux_vec,
+                    &big_values[w_lo..w_hi],
+                    false,
+                    &format!("{name}_win_{w_lo}_{w_hi}"),
+                );
+            }
+        }
+
+        // 2) RLE_DICTIONARY encoding (low-cardinality strings with leading NULL run) in aux-only mode.
+        {
+            let mut dict_vals: Vec<Option<String>> = vec![None; 17];
+            dict_vals.extend((0..1_000).map(|i| match i % 5 {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some("alpha".to_string()),
+                3 => Some("beta_longer_dict_entry_0123456789".to_string()),
+                _ => Some("γδ_🚀".to_string()),
+            }));
+            let (parquet, meta) = write_varchar_parquet(
+                &dict_vals,
+                P1Compression::LZ4_RAW,
+                None,
+                true,
+                WriterVersion::PARQUET_2_0,
+                64 * 1024,
+            );
+            let col_meta = &meta.row_groups[0].columns()[0];
+            let (start, len) = col_meta.byte_range();
+            let raw = &parquet[start as usize..(start + len) as usize];
+            let d = &meta.schema_descr.columns()[0].descriptor;
+            let desc = reconstruct_descriptor(
+                6,
+                0,
+                d.max_rep_level as u8,
+                d.max_def_level as u8,
+                d.primitive_type.field_info.repetition,
+            );
+            let info = QdbMetaCol {
+                column_type: ColumnType::new(ColumnTypeTag::VarcharSlice, 0),
+                column_top: 0,
+                format: None,
+                ascii: Some(false),
+                id: None,
+            };
+            let mut ctx = DecodeContext::new(parquet.as_ptr(), parquet.len() as u64);
+            let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+            super::decode_column_chunk_with_options(
+                &mut ctx,
+                &mut bufs,
+                ColumnChunk {
+                    bytes: raw.into(),
+                    compression: col_meta.compression(),
+                    descriptor: desc,
+                    num_values: col_meta.num_values(),
+                },
+                info,
+                super::DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: dict_vals.len(),
+                    column_name: "s",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: None,
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 0,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: true,
+                    want_dict_codes: false,
+                    want_aux_only: true,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(bufs.is_aux_only, 1);
+            assert!(bufs.page_buffers.is_empty());
+            verify_aux_headers_match(&bufs.aux_vec, &dict_vals, false, "rle_dict_coltop");
+
+            // Truncated compressed LZ4 chunk must fail cleanly in aux-only mode.
+            let trunc = &raw[..raw.len().min(32)];
+            let mut err_bufs = ColumnChunkBuffers::new(tas.allocator());
+            let mut err_ctx = DecodeContext::new(trunc.as_ptr(), trunc.len() as u64);
+            let desc2 = reconstruct_descriptor(
+                6,
+                0,
+                d.max_rep_level as u8,
+                d.max_def_level as u8,
+                d.primitive_type.field_info.repetition,
+            );
+            assert!(super::decode_column_chunk_with_options(
+                &mut err_ctx,
+                &mut err_bufs,
+                ColumnChunk {
+                    bytes: trunc.into(),
+                    compression: col_meta.compression(),
+                    descriptor: desc2,
+                    num_values: col_meta.num_values(),
+                },
+                info,
+                super::DecodeColumnOptions {
+                    row_lo: 0,
+                    row_hi: dict_vals.len(),
+                    column_name: "s",
+                    row_group_index: 0,
+                    reset_bufs: true,
+                    records_top_rows: false,
+                    window: None,
+                    offset_index: None,
+                    page_index: None,
+                    col_index: 0,
+                    allow_borrowed_data: false,
+                    allow_borrowed_varchar: true,
+                    want_dict_codes: false,
+                    want_aux_only: true,
+                    defer_varchar_slice_fixup: false,
+                    is_returning_chunk_rows: false,
+                },
+            )
+            .is_err());
+        }
+
+        // 3) Prefix-growth fallback: alternating huge (20 KiB) and 0-byte lengths force wide delta
+        //    bitwidths (~16 bits/val -> > initial 2 B/val estimate) so partial decompress grows prefix!
+        {
+            let wild_vals: Vec<Option<String>> = (0..1_200)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        Some("x".repeat(16_384 + (i % 17)))
+                    } else {
+                        Some(String::new())
+                    }
+                })
+                .collect();
+            for codec in [
+                P1Compression::LZ4_RAW,
+                P1Compression::ZSTD(Default::default()),
+            ] {
+                let (parquet, meta) = write_varchar_parquet(
+                    &wild_vals,
+                    codec,
+                    Some(P1Encoding::DELTA_LENGTH_BYTE_ARRAY),
+                    false,
+                    WriterVersion::PARQUET_2_0,
+                    16 * 1024 * 1024,
+                );
+                let col_meta = &meta.row_groups[0].columns()[0];
+                let (start, len) = col_meta.byte_range();
+                let raw = &parquet[start as usize..(start + len) as usize];
+                let d = &meta.schema_descr.columns()[0].descriptor;
+                let desc = reconstruct_descriptor(
+                    6,
+                    0,
+                    d.max_rep_level as u8,
+                    d.max_def_level as u8,
+                    d.primitive_type.field_info.repetition,
+                );
+                let mut ctx = DecodeContext::new(parquet.as_ptr(), parquet.len() as u64);
+                let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+                super::decode_column_chunk_with_options(
+                    &mut ctx,
+                    &mut bufs,
+                    ColumnChunk {
+                        bytes: raw.into(),
+                        compression: col_meta.compression(),
+                        descriptor: desc,
+                        num_values: col_meta.num_values(),
+                    },
+                    QdbMetaCol {
+                        column_type: ColumnType::new(ColumnTypeTag::VarcharSlice, 0),
+                        column_top: 0,
+                        format: None,
+                        ascii: Some(true),
+                        id: None,
+                    },
+                    super::DecodeColumnOptions {
+                        row_lo: 0,
+                        row_hi: wild_vals.len(),
+                        column_name: "s",
+                        row_group_index: 0,
+                        reset_bufs: true,
+                        records_top_rows: false,
+                        window: None,
+                        offset_index: None,
+                        page_index: None,
+                        col_index: 0,
+                        allow_borrowed_data: false,
+                        allow_borrowed_varchar: true,
+                        want_dict_codes: false,
+                        want_aux_only: true,
+                        defer_varchar_slice_fixup: false,
+                        is_returning_chunk_rows: false,
+                    },
+                )
+                .unwrap();
+                assert_eq!(bufs.is_aux_only, 1);
+                verify_aux_headers_match(&bufs.aux_vec, &wild_vals, true, "prefix_growth");
+            }
+        }
     }
 }

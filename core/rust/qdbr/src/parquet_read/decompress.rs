@@ -1,18 +1,122 @@
-//! Reusable-context ZSTD page decompression into uninitialized buffer capacity.
+//! Reusable-context ZSTD and partial-prefix page decompression into uninitialized buffer capacity.
 //!
 //! `zstd_decompress_page` binds the reusable `zstd_safe::DCtx` (~96 KiB) lifetime to
 //! `DecodeContext`, avoiding `parquet2`'s permanent per-thread TLS `DCtx` and `RefCell`
 //! borrow while enabling per-context reuse tracking, writing straight into spare buffer
 //! capacity, and rejecting any decompressed size mismatch.
+//!
+//! `lz4_decompress_partial` and `zstd_decompress_partial` stop decompression as soon as a
+//! target byte prefix has been produced, allowing aux-only `DELTA_LENGTH_BYTE_ARRAY` scans
+//! to skip decompressing 95-98% of UTF-8 string payload bytes.
 
 use crate::parquet::error::{fmt_err, ParquetResult};
+use std::ffi::{c_char, c_int};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+extern "C" {
+    fn LZ4_decompress_safe_partial(
+        src: *const c_char,
+        dst: *mut c_char,
+        compressed_size: c_int,
+        target_output_size: c_int,
+        dst_capacity: c_int,
+    ) -> c_int;
+}
+
+static PARTIAL_DECOMPRESSED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PARTIAL_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {
     /// The ZSTD decompression contexts `zstd_decompress_page` created on this thread, for tests
     /// that check a decode context creates one and reuses it.
     pub(crate) static ZSTD_DCTX_CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Thread-local partial decompression byte counters for deterministic unit tests.
+    pub(crate) static THREAD_PARTIAL_DECOMPRESSED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static THREAD_PARTIAL_SKIPPED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn record_partial_decompress(decompressed_bytes: usize, skipped_bytes: usize) {
+    PARTIAL_DECOMPRESSED_BYTES.fetch_add(decompressed_bytes as u64, Ordering::Relaxed);
+    PARTIAL_SKIPPED_BYTES.fetch_add(skipped_bytes as u64, Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        THREAD_PARTIAL_DECOMPRESSED_BYTES
+            .set(THREAD_PARTIAL_DECOMPRESSED_BYTES.get() + decompressed_bytes as u64);
+        THREAD_PARTIAL_SKIPPED_BYTES.set(THREAD_PARTIAL_SKIPPED_BYTES.get() + skipped_bytes as u64);
+    }
+}
+
+pub fn partial_decompressed_bytes() -> u64 {
+    PARTIAL_DECOMPRESSED_BYTES.load(Ordering::Relaxed)
+}
+
+pub fn partial_skipped_bytes() -> u64 {
+    PARTIAL_SKIPPED_BYTES.load(Ordering::Relaxed)
+}
+
+fn ensure_zstd_dctx<'a>(
+    zstd_dctx: &'a mut Option<zstd::zstd_safe::DCtx<'static>>,
+) -> ParquetResult<&'a mut zstd::zstd_safe::DCtx<'static>> {
+    match zstd_dctx {
+        Some(context) => Ok(context),
+        None => {
+            let created = zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
+                fmt_err!(
+                    OutOfMemory(None),
+                    "cannot allocate a ZSTD decompression context"
+                )
+            })?;
+            #[cfg(test)]
+            ZSTD_DCTX_CREATED.set(ZSTD_DCTX_CREATED.get() + 1);
+            Ok(zstd_dctx.insert(created))
+        }
+    }
+}
+
+/// Wrapper around `&mut Vec<u8>` capping the reported capacity for `zstd_safe::OutBuffer`
+/// so `ZSTD_decompressStream` stops immediately once `cap` bytes are written into `vec`,
+/// without reallocating or zeroing a reusable scratch buffer.
+struct BoundedVec<'a> {
+    vec: &'a mut Vec<u8>,
+    cap: usize,
+}
+
+// SAFETY: `cap <= vec.capacity()`, `vec.as_mut_ptr()` points to `vec.capacity()` writable
+// bytes, and `filled_until(n)` upholds `n <= cap <= vec.capacity()`.
+unsafe impl zstd::zstd_safe::WriteBuf for BoundedVec<'_> {
+    fn as_slice(&self) -> &[u8] {
+        self.vec.as_slice()
+    }
+
+    fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.vec.as_mut_ptr()
+    }
+
+    unsafe fn filled_until(&mut self, n: usize) {
+        debug_assert!(n <= self.cap && self.cap <= self.vec.capacity());
+        // SAFETY: caller guarantees `0..n` bytes have been initialized by ZSTD.
+        unsafe { self.vec.set_len(n) };
+    }
+}
+
+fn reserve_buffer(buffer: &mut Vec<u8>, size: usize) -> ParquetResult<()> {
+    if buffer.capacity() < size {
+        buffer.clear();
+        buffer.try_reserve(size).map_err(|_| {
+            fmt_err!(
+                OutOfMemory(None),
+                "cannot allocate {} bytes for a decompressed page prefix",
+                size
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Decompresses a ZSTD page into `buffer` (which already has capacity for at least `size` bytes),
@@ -29,20 +133,7 @@ pub(crate) fn zstd_decompress_page(
     debug_assert!(levels.len() <= size);
     debug_assert!(size <= buffer.capacity());
     let expected = size - levels.len();
-    let context = match zstd_dctx {
-        Some(context) => context,
-        None => {
-            let created = zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
-                fmt_err!(
-                    OutOfMemory(None),
-                    "cannot allocate a ZSTD decompression context"
-                )
-            })?;
-            #[cfg(test)]
-            ZSTD_DCTX_CREATED.set(ZSTD_DCTX_CREATED.get() + 1);
-            zstd_dctx.insert(created)
-        }
-    };
+    let context = ensure_zstd_dctx(zstd_dctx)?;
     buffer.clear();
     buffer.extend_from_slice(levels);
     // The cursor makes zstd write into spare capacity after `levels` and extend `buffer.len()`.
@@ -64,6 +155,152 @@ pub(crate) fn zstd_decompress_page(
     };
     buffer.clear();
     Err(error)
+}
+
+/// Partially decompresses the first `target_values_len` bytes of an `LZ4_RAW` page payload into
+/// `buffer` after `levels`, using `LZ4_decompress_safe_partial`. Returns the total byte length
+/// written to `buffer` (`levels.len() + target_values_len`), or a `Layout` error when the block
+/// is malformed or shorter than the requested prefix.
+pub(crate) fn lz4_decompress_partial(
+    levels: &[u8],
+    values: &[u8],
+    expected_size: usize,
+    target_values_len: usize,
+    buffer: &mut Vec<u8>,
+) -> ParquetResult<usize> {
+    debug_assert!(levels.len() <= expected_size);
+    let expected_values = expected_size - levels.len();
+    let target = target_values_len.min(expected_values);
+    let total_len = levels
+        .len()
+        .checked_add(target)
+        .ok_or_else(|| fmt_err!(Layout, "lz4 partial: target size overflow"))?;
+    reserve_buffer(buffer, total_len)?;
+    buffer.clear();
+    buffer.extend_from_slice(levels);
+    if target == 0 {
+        return Ok(levels.len());
+    }
+    let (Ok(values_size), Ok(target_i32)) = (i32::try_from(values.len()), i32::try_from(target))
+    else {
+        buffer.clear();
+        return Err(fmt_err!(
+            Layout,
+            "lz4: a page of {} bytes is too large",
+            expected_size
+        ));
+    };
+    let output = &mut buffer.spare_capacity_mut()[..target];
+    // SAFETY: bundled liblz4 1.10.0 clamps `dstCapacity = MIN(targetOutputSize, dstCapacity)`,
+    // reads strictly within `values[..values_size]`, and writes at most `target_i32` bytes into
+    // `output`.
+    let written = unsafe {
+        LZ4_decompress_safe_partial(
+            values.as_ptr().cast(),
+            output.as_mut_ptr().cast(),
+            values_size,
+            target_i32,
+            target_i32,
+        )
+    };
+    if written < 0 {
+        buffer.clear();
+        return Err(fmt_err!(
+            Layout,
+            "lz4: the block is malformed or truncated during partial decompression"
+        ));
+    }
+    let written = written as usize;
+    if written < target {
+        buffer.clear();
+        return Err(fmt_err!(
+            Layout,
+            "lz4: the page has {} bytes instead of {}",
+            written,
+            expected_values
+        ));
+    }
+    let new_len = levels.len() + written;
+    // SAFETY: `levels` plus `written` bytes (<= `target` <= spare capacity) were initialized.
+    unsafe { buffer.set_len(new_len) };
+    Ok(new_len)
+}
+
+/// Partially decompresses the first `target_values_len` bytes of a `ZSTD` page payload into
+/// `buffer` after `levels`, using streaming `DCtx::decompress_stream` and resetting the session
+/// cleanly so the context stays reusable for subsequent full or partial pages.
+pub(crate) fn zstd_decompress_partial(
+    levels: &[u8],
+    input: &[u8],
+    expected_size: usize,
+    target_values_len: usize,
+    buffer: &mut Vec<u8>,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+) -> ParquetResult<usize> {
+    debug_assert!(levels.len() <= expected_size);
+    let expected_values = expected_size - levels.len();
+    let target = target_values_len.min(expected_values);
+    let total_cap = levels
+        .len()
+        .checked_add(target)
+        .ok_or_else(|| fmt_err!(Layout, "zstd partial: target size overflow"))?;
+    reserve_buffer(buffer, total_cap)?;
+    let context = ensure_zstd_dctx(zstd_dctx)?;
+    let _ = context.reset(zstd::zstd_safe::ResetDirective::SessionOnly);
+    buffer.clear();
+    buffer.extend_from_slice(levels);
+    if target == 0 {
+        return Ok(levels.len());
+    }
+    let result = {
+        let mut in_buf = zstd::zstd_safe::InBuffer::around(input);
+        let mut bounded = BoundedVec { vec: buffer, cap: total_cap };
+        let mut out_buf = zstd::zstd_safe::OutBuffer::around_pos(&mut bounded, levels.len());
+        loop {
+            let before_out = out_buf.pos();
+            let before_in = in_buf.pos;
+            match context.decompress_stream(&mut out_buf, &mut in_buf) {
+                Ok(hint) => {
+                    if out_buf.pos() >= total_cap {
+                        break Ok(out_buf.pos());
+                    }
+                    if hint == 0 {
+                        let produced = out_buf.pos() - levels.len();
+                        if produced < target {
+                            break Err(fmt_err!(
+                                Layout,
+                                "zstd: the page has {} bytes instead of {}",
+                                produced,
+                                expected_values
+                            ));
+                        }
+                        break Ok(out_buf.pos());
+                    }
+                    if out_buf.pos() == before_out && in_buf.pos == before_in {
+                        break Err(fmt_err!(
+                            Layout,
+                            "could not decompress ZSTD page: truncated stream"
+                        ));
+                    }
+                }
+                Err(code) => {
+                    break Err(fmt_err!(
+                        Layout,
+                        "could not decompress ZSTD page: {}",
+                        zstd::zstd_safe::get_error_name(code)
+                    ));
+                }
+            }
+        }
+    };
+    let _ = context.reset(zstd::zstd_safe::ResetDirective::SessionOnly);
+    match result {
+        Ok(total_len) => Ok(total_len),
+        Err(err) => {
+            buffer.clear();
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -156,5 +393,94 @@ mod tests {
             "{error}"
         );
         assert!(out.is_empty());
+    }
+
+    fn compressed_lz4_raw(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        compress(CompressionOptions::Lz4Raw, data, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn lz4_and_zstd_partial_decompress_prefix_and_corrupt() {
+        let levels = [0xA5u8, 0x5A, 0x3C, 0xC3];
+        let payload: Vec<u8> = (0..1_048_576usize)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        let expected_size = levels.len() + payload.len();
+        let lz4_comp = compressed_lz4_raw(&payload);
+        let zstd_comp = compressed_zstd(&payload);
+
+        let mut buf = Vec::new();
+        let mut zstd_dctx = None;
+        for target in [0usize, 1, 64, 4_096, 16_384, payload.len()] {
+            let lz4_len =
+                lz4_decompress_partial(&levels, &lz4_comp, expected_size, target, &mut buf)
+                    .unwrap();
+            assert_eq!(&buf[..levels.len()], &levels);
+            assert!(lz4_len >= levels.len() + target);
+            assert!(lz4_len <= expected_size);
+            assert_eq!(
+                &buf[levels.len()..lz4_len],
+                &payload[..lz4_len - levels.len()]
+            );
+            if target < 32_768 {
+                assert!(
+                    lz4_len < expected_size / 8,
+                    "LZ4 partial should stop early: target={target}, produced={lz4_len}"
+                );
+            }
+
+            let zstd_len = zstd_decompress_partial(
+                &levels,
+                &zstd_comp,
+                expected_size,
+                target,
+                &mut buf,
+                &mut zstd_dctx,
+            )
+            .unwrap();
+            assert_eq!(&buf[..levels.len()], &levels);
+            assert_eq!(zstd_len, levels.len() + target);
+            assert_eq!(&buf[levels.len()..zstd_len], &payload[..target]);
+        }
+
+        // Corrupt / truncated streams fail cleanly and leave dctx reusable.
+        assert!(
+            lz4_decompress_partial(&levels, &[0xFFu8; 32], expected_size, 4_096, &mut buf).is_err()
+        );
+        assert!(buf.is_empty());
+        assert!(zstd_decompress_partial(
+            &levels,
+            &[0xFFu8; 32],
+            expected_size,
+            4_096,
+            &mut buf,
+            &mut zstd_dctx,
+        )
+        .is_err());
+        assert!(buf.is_empty());
+        assert!(zstd_decompress_partial(
+            &levels,
+            &zstd_comp[..zstd_comp.len().min(8)],
+            expected_size,
+            4_096,
+            &mut buf,
+            &mut zstd_dctx,
+        )
+        .is_err());
+        assert!(buf.is_empty());
+        // Reusable dctx still decodes cleanly after error.
+        let zstd_after = zstd_decompress_partial(
+            &levels,
+            &zstd_comp,
+            expected_size,
+            4_096,
+            &mut buf,
+            &mut zstd_dctx,
+        )
+        .unwrap();
+        assert_eq!(zstd_after, levels.len() + 4_096);
+        assert_eq!(&buf[levels.len()..zstd_after], &payload[..4_096]);
     }
 }

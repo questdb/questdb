@@ -1280,7 +1280,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     private boolean canPushScanPrefilter() {
         return scan != null
-                && scan.isExplicitIo()
+                && scan.supportsScanPrefilter()
                 && handedInput == null
                 && openDriverCount > 0
                 && drivers.getQuick(0).getPipeline().hasNoStages()

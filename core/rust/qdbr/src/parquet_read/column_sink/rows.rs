@@ -203,6 +203,49 @@ impl VarLayout for VarcharSlice {
     }
 }
 
+/// Aux-only `VarcharSlice`: emits `[header_with_len_and_flags, 0]` without reading UTF-8 bytes
+/// or retaining page buffers. Used by `Plain` and `DeltaByteArray` pages when downstream
+/// operators inspect only nullability or byte length.
+#[derive(Clone, Copy, Debug)]
+pub struct VarcharSliceAuxOnly {
+    /// Whether metadata guarantees all values of the column are ASCII.
+    pub is_ascii: bool,
+}
+
+impl VarLayout for VarcharSliceAuxOnly {
+    type Entry = [u64; 2];
+    const NEEDS_DATA_VEC: bool = false;
+
+    fn reserve(
+        self,
+        buffers: &mut ColumnChunkBuffers,
+        count: usize,
+        _bytes: usize,
+    ) -> ParquetResult<()> {
+        make_room(&mut buffers.aux_vec, count, size_of::<[u64; 2]>())
+    }
+
+    #[inline(always)]
+    unsafe fn push(
+        self,
+        rows: &mut VarRows<'_, [u64; 2]>,
+        _tail: &[u8],
+        size: usize,
+    ) -> ParquetResult<()> {
+        let header = VarcharSlice::header(self.is_ascii || size == 0, size)?;
+        // SAFETY: the caller counts the rows.
+        unsafe { rows.push_entry([header, 0]) };
+        Ok(())
+    }
+
+    #[inline(always)]
+    unsafe fn push_null(self, rows: &mut VarRows<'_, [u64; 2]>) -> ParquetResult<()> {
+        // SAFETY: the caller counts the rows.
+        unsafe { rows.push_entry([SLICE_NULL_HEADER as u64, 0]) };
+        Ok(())
+    }
+}
+
 /// VarcharSlice for values that the decoder puts together, and overwrites with the next one: the data
 /// of the column takes a copy. The data can move until the last page of the chunk is decoded, so an
 /// entry has the place of the value in it, marked with [`SPILL_MARKER`].

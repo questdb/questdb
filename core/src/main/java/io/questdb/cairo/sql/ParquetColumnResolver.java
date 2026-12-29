@@ -53,6 +53,9 @@ import org.jetbrains.annotations.Nullable;
  * Like the decoders it holds, the resolver is thread-unsafe.
  */
 public class ParquetColumnResolver implements QuietCloseable {
+    // Per-slot bitset telling Rust which slots in parquetColumns may decode in aux-only mode.
+    // Lazily opened only when auxOnlyColumns is non-empty.
+    private final DirectLongList auxOnlyColumnWords = new DirectLongList(1, MemoryTag.NATIVE_DEFAULT, true);
     // Maps column ID (field_id / writer index) to parquet column index.
     // Rebuilt each time openParquet() encounters a new file.
     private final IntIntHashMap columnIdToParquetIdx = new IntIntHashMap(16);
@@ -91,6 +94,9 @@ public class ParquetColumnResolver implements QuietCloseable {
     private ParquetFileDecoder legacyDecoder;
     // Created lazily on the first parquet frame so the configuration's decoder factory is fully wired.
     private ParquetPartitionDecoder parquetMetaDecoder;
+    // The query columns that may decode in aux-only mode (16-byte aux headers without payload), or null.
+    // Borrowed from the owner, never changed.
+    private @Nullable IntHashSet auxOnlyColumns;
     // The query columns that may decode directly into dictionary codes (LAYOUT_DICT), or null.
     // Borrowed from the owner, never changed.
     private @Nullable IntHashSet dictColumns;
@@ -120,7 +126,9 @@ public class ParquetColumnResolver implements QuietCloseable {
         Misc.free(legacyDecoder);
         activeDecoder = null;
         Misc.free(parquetColumns);
+        Misc.free(auxOnlyColumnWords);
         Misc.free(dictColumnWords);
+        auxOnlyColumns = null;
         dictColumns = null;
         projection = null;
     }
@@ -287,8 +295,16 @@ public class ParquetColumnResolver implements QuietCloseable {
         this.columnMapping = columnMapping;
         this.columnTypes = columnTypes;
         this.projection = projection;
+        this.auxOnlyColumns = null;
         this.dictColumns = null;
         this.isExternal = isExternal;
+    }
+
+    public void setAuxOnlyColumns(@Nullable IntHashSet auxOnlyColumns) {
+        if (this.auxOnlyColumns != auxOnlyColumns) {
+            this.auxOnlyColumns = auxOnlyColumns;
+            hasFullProjectionMap = false;
+        }
     }
 
     public void setDictColumns(@Nullable IntHashSet dictColumns) {
@@ -317,6 +333,7 @@ public class ParquetColumnResolver implements QuietCloseable {
 
         parquetColumns.reopen();
         parquetColumns.clear();
+        auxOnlyColumnWords.clear();
         dictColumnWords.clear();
         parquetIdxToDecodeSlot.clear();
 
@@ -336,6 +353,7 @@ public class ParquetColumnResolver implements QuietCloseable {
             }
         }
         assert parquetColumns.size() % 2 == 0 : "parquetColumns must hold [parquetIdx, columnType] pairs";
+        buildAuxOnlyColumnWords();
         buildDictColumnWords();
         hasFullProjectionMap = true;
     }
@@ -359,6 +377,7 @@ public class ParquetColumnResolver implements QuietCloseable {
 
         parquetColumns.reopen();
         parquetColumns.clear();
+        auxOnlyColumnWords.clear();
         dictColumnWords.clear();
         parquetIdxToDecodeSlot.clear();
 
@@ -384,6 +403,7 @@ public class ParquetColumnResolver implements QuietCloseable {
             resolveParquetColumn(i, activeDecoder);
         }
         assert parquetColumns.size() % 2 == 0 : "parquetColumns must hold [parquetIdx, columnType] pairs";
+        buildAuxOnlyColumnWords();
         buildDictColumnWords();
     }
 
@@ -420,6 +440,10 @@ public class ParquetColumnResolver implements QuietCloseable {
 
     DirectIntList getParquetColumns() {
         return parquetColumns;
+    }
+
+    @Nullable DirectLongList getAuxOnlyColumnWords() {
+        return auxOnlyColumnWords.size() > 0 ? auxOnlyColumnWords : null;
     }
 
     @Nullable DirectLongList getDictColumnWords() {
@@ -460,10 +484,12 @@ public class ParquetColumnResolver implements QuietCloseable {
         columnMapping = null;
         columnTypes = null;
         projection = null;
+        auxOnlyColumns = null;
         dictColumns = null;
         hasFullProjectionMap = false;
         hasTypeCasts = false;
         parquetColumns.clear();
+        auxOnlyColumnWords.clear();
         dictColumnWords.clear();
         parquetIdxToDecodeSlot.clear();
         columnIdToParquetIdx.clear();
@@ -525,6 +551,56 @@ public class ParquetColumnResolver implements QuietCloseable {
         return slot;
     }
 
+    private void buildAuxOnlyColumnWords() {
+        auxOnlyColumnWords.clear();
+        final IntHashSet auxOnlyColumns = this.auxOnlyColumns;
+        final int slotCount = (int) (parquetColumns.size() >>> 1);
+        if (auxOnlyColumns == null || auxOnlyColumns.size() == 0 || slotCount == 0) {
+            return;
+        }
+        final int words = (slotCount + 63) >>> 6;
+        boolean hasAny = false;
+        for (int q = 0, n = queryToSlot.size(); q < n; q++) {
+            final int slot = queryToSlot.getQuick(q);
+            if (slot < 0 || !auxOnlyColumns.contains(q) || sourceColumnTypes.getQuick(q) != -1) {
+                continue;
+            }
+            if (parquetColumns.get(2L * slot + 1) != ColumnType.VARCHAR_SLICE) {
+                continue;
+            }
+            if (!hasAny) {
+                auxOnlyColumnWords.reopen();
+                auxOnlyColumnWords.setCapacity(words);
+                auxOnlyColumnWords.zero();
+                auxOnlyColumnWords.setPos(words);
+                hasAny = true;
+            }
+            final int wordIdx = slot >>> 6;
+            auxOnlyColumnWords.set(wordIdx, auxOnlyColumnWords.get(wordIdx) | (1L << (slot & 63)));
+        }
+        if (!hasAny) {
+            return;
+        }
+        // If two query columns alias the same parquet slot and one needs full text, decode the slot in full.
+        for (int q = 0, n = queryToSlot.size(); q < n; q++) {
+            final int slot = queryToSlot.getQuick(q);
+            if (slot >= 0 && (!auxOnlyColumns.contains(q) || sourceColumnTypes.getQuick(q) != -1)) {
+                final int wordIdx = slot >>> 6;
+                auxOnlyColumnWords.set(wordIdx, auxOnlyColumnWords.get(wordIdx) & ~(1L << (slot & 63)));
+            }
+        }
+        boolean anyLeft = false;
+        for (int w = 0; w < words; w++) {
+            if (auxOnlyColumnWords.get(w) != 0) {
+                anyLeft = true;
+                break;
+            }
+        }
+        if (!anyLeft) {
+            auxOnlyColumnWords.clear();
+        }
+    }
+
     private void buildDictColumnWords() {
         dictColumnWords.clear();
         final IntHashSet dictColumns = this.dictColumns;
@@ -537,6 +613,10 @@ public class ParquetColumnResolver implements QuietCloseable {
         for (int q = 0, n = queryToSlot.size(); q < n; q++) {
             final int slot = queryToSlot.getQuick(q);
             if (slot < 0 || !dictColumns.contains(q) || sourceColumnTypes.getQuick(q) != -1) {
+                continue;
+            }
+            if (auxOnlyColumnWords.size() > (slot >>> 6)
+                    && (auxOnlyColumnWords.get(slot >>> 6) & (1L << (slot & 63))) != 0) {
                 continue;
             }
             if (parquetColumns.get(2L * slot + 1) != ColumnType.VARCHAR_SLICE) {

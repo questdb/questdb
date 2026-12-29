@@ -322,6 +322,7 @@ impl Decode {
             allow_borrowed_data: false,
             allow_borrowed_varchar: true,
             want_dict_codes,
+            want_aux_only: false,
             defer_varchar_slice_fixup: false,
             is_returning_chunk_rows: false,
         };
@@ -618,6 +619,7 @@ fn a_decode_short_of_memory_grows_page_by_page() -> ParquetResult<()> {
                     allow_borrowed_data: false,
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
+                    want_aux_only: false,
                     defer_varchar_slice_fixup: false,
                     is_returning_chunk_rows: false,
                 },

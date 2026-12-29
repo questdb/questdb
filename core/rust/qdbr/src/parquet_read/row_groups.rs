@@ -2729,7 +2729,12 @@ impl ParquetDecoder {
                 && original_column_type == to_column_type
                 && !records_top_rows
                 && column_top == 0;
-            let want_dict_codes = ctx.wants_dict_codes(dest_col_idx)
+            let want_aux_only = ctx.wants_aux_only(dest_col_idx)
+                && original_column_type == to_column_type
+                && column_type.tag() == ColumnTypeTag::VarcharSlice
+                && !records_top_rows;
+            let want_dict_codes = !want_aux_only
+                && ctx.wants_dict_codes(dest_col_idx)
                 && !ctx.copies_varchar_slices
                 && original_column_type == to_column_type
                 && column_type.tag() == ColumnTypeTag::VarcharSlice
@@ -2750,6 +2755,7 @@ impl ParquetDecoder {
                     .map(|(p, pages)| WindowDecode { progress: p.chunk(column), pages }),
                 allow_borrowed,
                 want_dict_codes,
+                want_aux_only,
             );
             if chunk_decoded.is_err() {
                 // a failed decode may have read past what the progress records: the next one starts over
@@ -2772,7 +2778,10 @@ impl ParquetDecoder {
                 }
             }
 
-            if will_copy_varchar_slices && column_chunk_bufs.dict_id == 0 {
+            if will_copy_varchar_slices
+                && column_chunk_bufs.dict_id == 0
+                && column_chunk_bufs.is_aux_only == 0
+            {
                 copy_varchar_slices(column_chunk_bufs)?;
                 if let Some(pages) = pages {
                     pages.release();
@@ -3003,7 +3012,12 @@ impl ParquetDecoder {
             let will_copy_varchar_slices = !FILL_NULLS
                 && ctx.copies_varchar_slices
                 && column_type.tag() == ColumnTypeTag::VarcharSlice;
-            let want_dict_codes = ctx.wants_dict_codes(i)
+            let want_aux_only = ctx.wants_aux_only(i)
+                && original_column_type == to_column_type
+                && column_type.tag() == ColumnTypeTag::VarcharSlice
+                && !records_top_rows;
+            let want_dict_codes = !want_aux_only
+                && ctx.wants_dict_codes(i)
                 && original_column_type == to_column_type
                 && column_type.tag() == ColumnTypeTag::VarcharSlice
                 && !records_top_rows
@@ -3055,6 +3069,7 @@ impl ParquetDecoder {
                                 allow_borrowed_data: false,
                                 allow_borrowed_varchar,
                                 want_dict_codes,
+                                want_aux_only,
                                 defer_varchar_slice_fixup: false,
                                 is_returning_chunk_rows: false,
                             },
@@ -3084,7 +3099,10 @@ impl ParquetDecoder {
                 }
             }
 
-            if will_copy_varchar_slices && column_chunk_bufs.dict_id == 0 {
+            if will_copy_varchar_slices
+                && column_chunk_bufs.dict_id == 0
+                && column_chunk_bufs.is_aux_only == 0
+            {
                 copy_varchar_slices(column_chunk_bufs)?;
                 // no value of the chunk points into the pages its window shares any more
                 if let Some(pages) = pages {
@@ -3258,6 +3276,7 @@ impl ParquetDecoder {
             window,
             false,
             false,
+            false,
         )
     }
 
@@ -3275,6 +3294,7 @@ impl ParquetDecoder {
         window: Option<WindowDecode<'_>>,
         allow_borrowed_data: bool,
         want_dict_codes: bool,
+        want_aux_only: bool,
     ) -> ParquetResult<usize> {
         match self.metadata.version {
             1 | 2 => Ok(()),
@@ -3320,6 +3340,7 @@ impl ParquetDecoder {
                 allow_borrowed_data,
                 allow_borrowed_varchar,
                 want_dict_codes,
+                want_aux_only,
                 defer_varchar_slice_fixup: false,
                 is_returning_chunk_rows: true,
             },

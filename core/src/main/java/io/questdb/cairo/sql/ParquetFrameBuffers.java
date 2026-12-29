@@ -47,6 +47,8 @@ import org.jetbrains.annotations.Nullable;
  * of the decode until the next one, {@link #park()} or {@link #close()}.
  */
 public class ParquetFrameBuffers implements QuietCloseable {
+    // Per query column, non-zero when decoded as aux-only VARCHAR_SLICE, or 0 otherwise.
+    private final DirectLongList auxOnlyFlags;
     private final DirectLongList auxPageAddresses;
     private final DirectLongList auxPageSizes;
     // Per query column, PageFrameMemory.COLUMN_TOP_ROWS_STRIDE longs: the address and count of
@@ -74,6 +76,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         // allocated so the half-built object does not leak: the caller never
         // assigns the throwing ctor to a tracked reference, so close() would
         // never reach it.
+        DirectLongList auxOnlyFlags = null;
         DirectLongList auxPageAddresses = null;
         DirectLongList auxPageSizes = null;
         DirectLongList columnTopRows = null;
@@ -83,6 +86,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         DirectLongList pageSizes = null;
         RowGroupBuffers rowGroupBuffers;
         try {
+            auxOnlyFlags = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
             auxPageAddresses = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
             auxPageSizes = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
             columnTopRows = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
@@ -96,6 +100,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
             rowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
             decodeResources = new DirectLongList(2, MemoryTag.NATIVE_DEFAULT);
         } catch (Throwable th) {
+            Misc.free(auxOnlyFlags);
             Misc.free(auxPageAddresses);
             Misc.free(auxPageSizes);
             Misc.free(columnTopRows);
@@ -105,6 +110,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
             Misc.free(pageSizes);
             throw th;
         }
+        this.auxOnlyFlags = auxOnlyFlags;
         this.auxPageAddresses = auxPageAddresses;
         this.auxPageSizes = auxPageSizes;
         this.columnTopRows = columnTopRows;
@@ -124,6 +130,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         Misc.free(pageSizes);
         Misc.free(auxPageAddresses);
         Misc.free(auxPageSizes);
+        Misc.free(auxOnlyFlags);
         Misc.free(columnTopRows);
         Misc.free(dictIds);
         Misc.free(rowGroupBuffers);
@@ -180,7 +187,11 @@ public class ParquetFrameBuffers implements QuietCloseable {
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() > 0) {
             final ParquetDecoder decoder = resolver.getActiveDecoder();
+            final DirectLongList auxOnlyWords = resolver.getAuxOnlyColumnWords();
             final DirectLongList dictWords = resolver.getDictColumnWords();
+            if (auxOnlyWords != null) {
+                decoder.setAuxOnlyColumns(auxOnlyWords);
+            }
             if (dictWords != null) {
                 decoder.setDictColumns(dictWords);
             }
@@ -201,6 +212,9 @@ public class ParquetFrameBuffers implements QuietCloseable {
                 }
                 if (dictWords != null) {
                     decoder.setDictColumns(null);
+                }
+                if (auxOnlyWords != null) {
+                    decoder.setAuxOnlyColumns(null);
                 }
             }
             retainDecodeResource(decoder);
@@ -251,7 +265,11 @@ public class ParquetFrameBuffers implements QuietCloseable {
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() > 0) {
             final ParquetDecoder decoder = resolver.getActiveDecoder();
+            final DirectLongList auxOnlyWords = resolver.getAuxOnlyColumnWords();
             final DirectLongList dictWords = resolver.getDictColumnWords();
+            if (auxOnlyWords != null) {
+                decoder.setAuxOnlyColumns(auxOnlyWords);
+            }
             if (dictWords != null) {
                 decoder.setDictColumns(dictWords);
             }
@@ -261,6 +279,9 @@ public class ParquetFrameBuffers implements QuietCloseable {
             } finally {
                 if (dictWords != null) {
                     decoder.setDictColumns(null);
+                }
+                if (auxOnlyWords != null) {
+                    decoder.setAuxOnlyColumns(null);
                 }
             }
             retainDecodeResource(decoder);
@@ -308,7 +329,11 @@ public class ParquetFrameBuffers implements QuietCloseable {
         }
         final ParquetDecoder decoder = resolver.getActiveDecoder();
         final int columnOffset = slotCount;
+        final DirectLongList auxOnlyWords = resolver.getAuxOnlyColumnWords();
         final DirectLongList dictWords = resolver.getDictColumnWords();
+        if (auxOnlyWords != null) {
+            decoder.setAuxOnlyColumns(auxOnlyWords);
+        }
         if (dictWords != null) {
             decoder.setDictColumns(dictWords);
         }
@@ -323,6 +348,9 @@ public class ParquetFrameBuffers implements QuietCloseable {
         } finally {
             if (dictWords != null) {
                 decoder.setDictColumns(null);
+            }
+            if (auxOnlyWords != null) {
+                decoder.setAuxOnlyColumns(null);
             }
         }
         final int extraSlots = (int) (parquetColumns.size() / 2);
@@ -364,7 +392,11 @@ public class ParquetFrameBuffers implements QuietCloseable {
         final DirectIntList parquetColumns = resolver.getParquetColumns();
         if (parquetColumns.size() > 0) {
             final ParquetDecoder decoder = resolver.getActiveDecoder();
+            final DirectLongList auxOnlyWords = resolver.getAuxOnlyColumnWords();
             final DirectLongList dictWords = resolver.getDictColumnWords();
+            if (auxOnlyWords != null) {
+                decoder.setAuxOnlyColumns(auxOnlyWords);
+            }
             if (dictWords != null) {
                 decoder.setDictColumns(dictWords);
             }
@@ -374,6 +406,9 @@ public class ParquetFrameBuffers implements QuietCloseable {
             } finally {
                 if (dictWords != null) {
                     decoder.setDictColumns(null);
+                }
+                if (auxOnlyWords != null) {
+                    decoder.setAuxOnlyColumns(null);
                 }
             }
             retainDecodeResource(decoder);
@@ -408,6 +443,10 @@ public class ParquetFrameBuffers implements QuietCloseable {
 
     public long getDictId(int columnIndex) {
         return dictIds.size() > columnIndex ? dictIds.get(columnIndex) : 0;
+    }
+
+    public boolean isAuxOnly(int columnIndex) {
+        return auxOnlyFlags.size() > columnIndex && auxOnlyFlags.get(columnIndex) != 0;
     }
 
     public DirectLongList getPageAddresses() {
@@ -465,6 +504,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         pageSizes.reopen();
         auxPageAddresses.reopen();
         auxPageSizes.reopen();
+        auxOnlyFlags.reopen();
         columnTopRows.reopen();
         dictIds.reopen();
         // Bind the per-query tracker before the lazy create() inside
@@ -533,6 +573,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         pageSizes.clear();
         auxPageAddresses.clear();
         auxPageSizes.clear();
+        auxOnlyFlags.clear();
         columnTopRows.clear();
         dictIds.clear();
     }
@@ -579,6 +620,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
         ensureCapacityAndZero(pageSizes, columnCount);
         ensureCapacityAndZero(auxPageAddresses, columnCount);
         ensureCapacityAndZero(auxPageSizes, columnCount);
+        ensureCapacityAndZero(auxOnlyFlags, columnCount);
         ensureCapacityAndZero(columnTopRows, PageFrameMemory.COLUMN_TOP_ROWS_STRIDE * columnCount);
         ensureCapacityAndZero(dictIds, columnCount);
 
@@ -612,6 +654,12 @@ public class ParquetFrameBuffers implements QuietCloseable {
             long dataSize = rowGroupBuffers.getChunkDataSize(slot);
             final long dictId = rowGroupBuffers.getChunkDictId(slot);
             dictIds.set(q, dictId);
+            final boolean isAuxOnly = rowGroupBuffers.isChunkAuxOnly(slot);
+            auxOnlyFlags.set(q, isAuxOnly ? 1L : 0L);
+            if (isAuxOnly) {
+                dataAddr = 0;
+                dataSize = 0;
+            }
             setColumnTopRows(q, slot, frameRowLo);
             if (dictId != 0) {
                 // LAYOUT_DICT: data holds i32 codes per row (shift by frameRowLo * 4);
@@ -661,8 +709,10 @@ public class ParquetFrameBuffers implements QuietCloseable {
             final int decodeType = parquetColumns.get(2L * slot + 1);
             final long dictId = rowGroupBuffers.getChunkDictId(columnOffset + slot);
             dictIds.set(q, dictId);
-            pageAddresses.set(q, rowGroupBuffers.getChunkDataPtr(columnOffset + slot));
-            pageSizes.set(q, rowGroupBuffers.getChunkDataSize(columnOffset + slot));
+            final boolean isAuxOnly = rowGroupBuffers.isChunkAuxOnly(columnOffset + slot);
+            auxOnlyFlags.set(q, isAuxOnly ? 1L : 0L);
+            pageAddresses.set(q, isAuxOnly ? 0 : rowGroupBuffers.getChunkDataPtr(columnOffset + slot));
+            pageSizes.set(q, isAuxOnly ? 0 : rowGroupBuffers.getChunkDataSize(columnOffset + slot));
             // A compacted column is read at the index of the filtered row, the row of its buffer.
             setColumnTopRows(q, columnOffset + slot, 0);
             if (dictId != 0 || ColumnType.isVarSize(decodeType)) {

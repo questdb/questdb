@@ -533,7 +533,13 @@ pub fn decode_row_group(
             && prepared.original_column_type == to_column_type
             && !records_top_rows
             && prepared.col_top == 0;
-        let want_dict_codes = ctx.wants_dict_codes(dest_col_idx)
+        let want_aux_only = ctx.wants_aux_only(dest_col_idx)
+            && !is_buffers
+            && prepared.original_column_type == to_column_type
+            && prepared.col_info.column_type.tag() == ColumnTypeTag::VarcharSlice
+            && !records_top_rows;
+        let want_dict_codes = !want_aux_only
+            && ctx.wants_dict_codes(dest_col_idx)
             && !ctx.copies_varchar_slices
             && !is_buffers
             && prepared.original_column_type == to_column_type
@@ -571,6 +577,7 @@ pub fn decode_row_group(
                 allow_borrowed_data: allow_borrowed,
                 allow_borrowed_varchar,
                 want_dict_codes,
+                want_aux_only,
                 defer_varchar_slice_fixup: false,
                 is_returning_chunk_rows: false,
             },
@@ -583,7 +590,10 @@ pub fn decode_row_group(
         }
         decoded = chunk_decoded?;
 
-        if will_copy_varchar_slices && column_chunk_bufs.dict_id == 0 {
+        if will_copy_varchar_slices
+            && column_chunk_bufs.dict_id == 0
+            && column_chunk_bufs.is_aux_only == 0
+        {
             copy_varchar_slices(column_chunk_bufs)?;
             if let Some(pages) = pages {
                 pages.release();
@@ -1031,6 +1041,7 @@ pub fn decode_row_group_range(
                     allow_borrowed_data: false,
                     allow_borrowed_varchar: false,
                     want_dict_codes: false,
+                    want_aux_only: false,
                     defer_varchar_slice_fixup: rg != row_group_hi_idx,
                     is_returning_chunk_rows: false,
                 },
@@ -1162,6 +1173,7 @@ pub fn decode_row_group_range_step_from_buffers(
                 allow_borrowed_data: false,
                 allow_borrowed_varchar: false,
                 want_dict_codes: false,
+                want_aux_only: false,
                 defer_varchar_slice_fixup: !is_last,
                 is_returning_chunk_rows: false,
             },
@@ -1275,7 +1287,13 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
         let will_copy_varchar_slices = !FILL_NULLS
             && ctx.copies_varchar_slices
             && prepared.col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
-        let want_dict_codes = ctx.wants_dict_codes(dest_col_idx)
+        let want_aux_only = ctx.wants_aux_only(dest_col_idx)
+            && !is_buffers
+            && prepared.original_column_type == to_column_type
+            && prepared.col_info.column_type.tag() == ColumnTypeTag::VarcharSlice
+            && !records_top_rows;
+        let want_dict_codes = !want_aux_only
+            && ctx.wants_dict_codes(dest_col_idx)
             && !is_buffers
             && prepared.original_column_type == to_column_type
             && prepared.col_info.column_type.tag() == ColumnTypeTag::VarcharSlice
@@ -1309,6 +1327,7 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
                 allow_borrowed_data: false,
                 allow_borrowed_varchar,
                 want_dict_codes,
+                want_aux_only,
                 defer_varchar_slice_fixup: false,
                 is_returning_chunk_rows: false,
             },
@@ -1321,7 +1340,10 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
         }
         decoded = chunk_decoded?;
 
-        if will_copy_varchar_slices && column_chunk_bufs.dict_id == 0 {
+        if will_copy_varchar_slices
+            && column_chunk_bufs.dict_id == 0
+            && column_chunk_bufs.is_aux_only == 0
+        {
             copy_varchar_slices(column_chunk_bufs)?;
             // no value of the chunk points into the pages its window shares any more
             if let Some(pages) = pages {

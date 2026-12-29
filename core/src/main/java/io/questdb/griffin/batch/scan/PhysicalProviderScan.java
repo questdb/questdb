@@ -126,6 +126,7 @@ public final class PhysicalProviderScan extends PhysicalTableScan {
         }
         if (scan instanceof AbstractTableScan abstractScan) {
             abstractScan.setDictColumns(getDictColumns());
+            abstractScan.setAuxOnlyColumns(getAuxOnlyColumns());
         }
         if (hasRuntimeFilters()) {
             try {

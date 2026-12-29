@@ -45,6 +45,7 @@ import io.questdb.std.Vect;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -1304,6 +1305,16 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     ) throws CairoException;
 
     @Override
+    public void setAuxOnlyColumns(@Nullable DirectLongList words) {
+        if (words != null && words.size() > 0) {
+            ensureDecodeContext();
+            setAuxOnlyColumns(decodeContextPtr, words.getAddress(), (int) words.size());
+        } else if (decodeContextPtr != 0) {
+            setAuxOnlyColumns(decodeContextPtr, 0, 0);
+        }
+    }
+
+    @Override
     public void setDictColumns(@Nullable DirectLongList words) {
         if (words != null && words.size() > 0) {
             ensureDecodeContext();
@@ -1326,9 +1337,17 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         }
     }
 
+    @TestOnly
+    public static native long getPartialDecompressedBytes();
+
+    @TestOnly
+    public static native long getPartialSkippedBytes();
+
     public static native void setAllowBorrowedData(long decodeContextPtr, boolean allow);
 
     public static native void setAllowUnalignedBorrowedData(long decodeContextPtr, boolean allow);
+
+    public static native void setAuxOnlyColumns(long decodeContextPtr, long wordsAddr, int wordCount);
 
     public static native void setDictColumns(long decodeContextPtr, long wordsAddr, int wordCount);
 

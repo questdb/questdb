@@ -48,6 +48,13 @@ interface MorselFrames {
     }
 
     /**
+     * The VARCHAR query columns that may decode in aux-only mode (16-byte aux headers without payload bytes), or null.
+     */
+    default @Nullable IntHashSet auxOnlyColumns() {
+        return null;
+    }
+
+    /**
      * The VARCHAR query columns that may decode directly into dictionary codes ({@link ColumnView#LAYOUT_DICT}) when
      * read from Parquet files, or null.
      */
@@ -89,6 +96,13 @@ interface MorselFrames {
     RecordMetadata getMetadata();
 
     /**
+     * Returns the immutable single-column prefilter pushed down from a terminal sink, or null.
+     */
+    default @Nullable ScanPrefilter getScanPrefilter() {
+        return null;
+    }
+
+    /**
      * The snapshot of the table that the scan reads, or null when it reads no table.
      */
     @Nullable TableReaderSnapshot getSnapshot();
@@ -123,6 +137,14 @@ interface MorselFrames {
      */
     default boolean isRowBackward() {
         return isBackward();
+    }
+
+    /**
+     * Whether a terminal sink is in its initial admission lead phase so scans avoid oversized
+     * upfront decodes and speculative read-ahead until admission decides.
+     */
+    default boolean isSinkAdmitting() {
+        return false;
     }
 
     SymbolTable newSymbolTable(int columnIndex);

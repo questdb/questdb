@@ -414,6 +414,14 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     }
 
     /**
+     * Configures the per-slot bitset of VARCHAR columns that may decode in aux-only mode (16-byte
+     * aux headers only, skipping payload decompression/copies), or clears it when {@code words} is
+     * null or empty. Callers must clear the bitset in a {@code finally} block after each decode call.
+     */
+    default void setAuxOnlyColumns(@Nullable DirectLongList words) {
+    }
+
+    /**
      * Configures the per-slot bitset of columns that may decode directly into dictionary codes
      * ({@code LAYOUT_DICT}), or clears it when {@code words} is null or empty. Callers must clear
      * the bitset in a {@code finally} block after each decode call.

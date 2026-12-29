@@ -163,8 +163,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     private boolean isAwaitingDeltaOpen;
     private boolean isIntervalRowsComputed;
     private boolean isNonBlockingReadAllowed;
-    private volatile boolean isSinkAdmitting;
-    private volatile @Nullable ScanPrefilter scanPrefilter;
     // the far end, in claim order, of the page frame the next morsel lies in
     private long frameEdge;
     private long frameRowLimit;
@@ -1417,20 +1415,13 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
 
     @Override
     public void setScanPrefilter(@Nullable ScanPrefilter prefilter) {
-        this.scanPrefilter = prefilter;
-    }
-
-    @Override
-    public void setSinkAdmitting(boolean admitting) {
-        this.isSinkAdmitting = admitting;
-    }
-
-    @Nullable ScanPrefilter getScanPrefilter() {
-        return scanPrefilter;
-    }
-
-    boolean isSinkAdmitting() {
-        return isSinkAdmitting;
+        super.setScanPrefilter(prefilter);
+        if (prefilter != null) {
+            synchronized (prefetchColumns) {
+                prefetchColumns.clear();
+                isPrefetchAllColumns = false;
+            }
+        }
     }
 
     @Override
@@ -1556,7 +1547,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                 return PREFETCH_NONE;
             }
             if (isPrefetchAllColumns) {
-                return PREFETCH_ALL;
+                return scanPrefilter != null ? PREFETCH_NONE : PREFETCH_ALL;
             }
             if (prefetchColumns.size() > 0) {
                 target.clear();
@@ -1769,7 +1760,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                     hasAnalyzedParquet = true;
                 }
                 target.claimRowGroup(claimed, rowGroups, lo, hi);
-                if (!target.isBriefConsumer() && !isMemoryLimited() && rowsLeft > 0 && skipLeft == 0
+                if (!target.isBriefConsumer() && !isMemoryLimited() && !isSinkAdmitting && rowsLeft > 0 && skipLeft == 0
                         && rangeLo == rangeHi && !rowGroups.hasPendingSlices()) {
                     rowGroups.prefetchNext(target);
                 }

@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.StringTypeDriver;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.Utf8SplitString;
 import org.jetbrains.annotations.Nullable;
@@ -39,15 +40,29 @@ final class BatchVariableColumnCopy {
         if (hi <= lo) {
             return;
         }
-        if (source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE || source.getLayout() == ColumnView.LAYOUT_DICT) {
-            assert varchar != null;
-            for (int row = lo; row < hi; row++) {
-                VarcharTypeDriver.appendValue(aux, data, source.varchar(row, varchar));
-            }
-            return;
-        }
         if (source.isAuxOnlyVarchar()) {
             final long sourceAux = source.getAuxAddress();
+            if (source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE) {
+                for (int row = lo; row < hi; ) {
+                    final long first = source.physicalRow(row);
+                    final int count = source.physicalRunLength(row, hi, first);
+                    final long bytes = (long) count << 4;
+                    final long target = aux.appendAddressFor(bytes);
+                    for (int i = 0; i < count; i++) {
+                        final long off = (long) i << 4;
+                        long header = Unsafe.getLong(sourceAux + ((first + i) << 4));
+                        if ((header & 4L) == 0) {
+                            // Convert VARCHAR_SLICE aux-only header to LAYOUT_VARCHAR aux-only format:
+                            // empty string -> inlined empty (0x3); non-empty -> out-of-line (clear bit 0).
+                            header = (header >>> 4) == 0 ? 3L : (header & ~1L);
+                        }
+                        Unsafe.putLong(target + off, header);
+                        Unsafe.putLong(target + off + 8, 0L);
+                    }
+                    row += count;
+                }
+                return;
+            }
             for (int row = lo; row < hi; ) {
                 final long first = source.physicalRow(row);
                 final int count = source.physicalRunLength(row, hi, first);
@@ -55,6 +70,13 @@ final class BatchVariableColumnCopy {
                 final long target = aux.appendAddressFor(bytes);
                 Vect.memcpy(target, sourceAux + (first << 4), bytes);
                 row += count;
+            }
+            return;
+        }
+        if (source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE || source.getLayout() == ColumnView.LAYOUT_DICT) {
+            assert varchar != null;
+            for (int row = lo; row < hi; row++) {
+                VarcharTypeDriver.appendValue(aux, data, source.varchar(row, varchar));
             }
             return;
         }

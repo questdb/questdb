@@ -114,6 +114,9 @@ public final class TableScan extends AbstractTableScan {
     // ample parallel morsel granularity across drivers while collapsing claim-lock overhead.
     private static final int COALESCE_MIN_PARTITIONS = 256;
     private static final int COALESCE_TARGET_MORSELS = 64;
+    // Maximum rows claimed in small slices on a mapped Parquet frame while a terminal sink is admitting.
+    private static final int ADMITTING_PARQUET_SLICE_LIMIT = 65_536;
+    private int admittingClaimedRows;
     private final ObjList<AtomicFrameSlice> atomicFrameCache = new ObjList<>(0);
     private final IntList columnSizeShifts;
     private final RecordCursor.Counter counter = new RecordCursor.Counter();
@@ -444,6 +447,8 @@ public final class TableScan extends AbstractTableScan {
 
     @Override
     public void open(SqlExecutionContext executionContext) throws SqlException {
+        resetScanPrefilter();
+        admittingClaimedRows = 0;
         isAllNativeOpen = false;
         isBriefDemand = false;
         isIndexOpen = false;
@@ -730,6 +735,8 @@ public final class TableScan extends AbstractTableScan {
         isAllNativeOpen = false;
         isBriefDemand = false;
         isIndexOpen = false;
+        resetScanPrefilter();
+        admittingClaimedRows = 0;
         clearTopKPruner();
         Throwable failure = null;
         if (origPartitionFrameCursor != null && pageFrameCursor != null) {
@@ -954,9 +961,17 @@ public final class TableScan extends AbstractTableScan {
                 return false;
             }
         }
+        final boolean isAdmittingParquetSlice = isFrameDecoded
+                && isSinkAdmitting
+                && !target.isWholeFrameRequired()
+                && index == null
+                && tailCursor == null
+                && admittingClaimedRows < ADMITTING_PARQUET_SLICE_LIMIT;
         final boolean isWholeFrame = target.isWholeFrameRequired() || index != null && index.isLatest()
-                || coveredReader == null && isFrameDecoded;
-        final long rowLimit = index == null ? maxRows : index.rowLimit(coveredReader == null ? maxRows : index.coveredRowLimit(maxRows, target.getBatchRows()));
+                || coveredReader == null && isFrameDecoded && !isAdmittingParquetSlice;
+        final long rowLimit = isAdmittingParquetSlice
+                ? Math.min(maxRows, 4L * target.getBatchRows())
+                : index == null ? maxRows : index.rowLimit(coveredReader == null ? maxRows : index.coveredRowLimit(maxRows, target.getBatchRows()));
         final boolean isTail = isRowBackward() != (tailCursor != null);
         final int lo;
         final int hi;
@@ -984,6 +999,9 @@ public final class TableScan extends AbstractTableScan {
             return true;
         }
         rowsLeft -= hi - lo;
+        if (isAdmittingParquetSlice) {
+            admittingClaimedRows += hi - lo;
+        }
         if (isTail) {
             frameRowHi = lo;
         } else {
@@ -1833,7 +1851,24 @@ public final class TableScan extends AbstractTableScan {
     }
 
     @Override
+    public boolean supportsScanPrefilter() {
+        if (index != null || isUpdate || liveView != null || retainer != null || isFrameRead || tailCursor != null) {
+            return false;
+        }
+        if (openCursor instanceof ReadParquetPageFrameCursor) {
+            return true;
+        }
+        if (openCursor instanceof TablePageFrameCursor tableCursor) {
+            final TableReader reader = tableCursor.getTableReader();
+            return reader != null && reader.hasParquetPartitions() && !reader.hasAnyDelta();
+        }
+        return false;
+    }
+
+    @Override
     public void rewind() {
+        resetScanPrefilter();
+        admittingClaimedRows = 0;
         if (analysis != null && openCursor != null) {
             analyzedSkippedRowGroups += openCursor.getSkippedRowGroups();
         }

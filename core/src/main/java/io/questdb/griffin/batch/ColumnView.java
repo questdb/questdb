@@ -194,10 +194,10 @@ public final class ColumnView {
     }
 
     /**
-     * Marks this LAYOUT_VARCHAR view as aux-only (no .d data buffer; only raw 16-byte .i aux entries are valid).
+     * Marks this LAYOUT_VARCHAR or LAYOUT_VARCHAR_SLICE view as aux-only (no data buffer; only 16-byte aux headers are valid).
      */
     public void markAuxOnly() {
-        assert layout == LAYOUT_VARCHAR && dataAddress == 0 && dataSize == 0;
+        assert (layout == LAYOUT_VARCHAR || layout == LAYOUT_VARCHAR_SLICE) && dataAddress == 0 && dataSize == 0;
         isAuxOnly = true;
     }
 

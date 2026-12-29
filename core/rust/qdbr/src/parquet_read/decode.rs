@@ -4,7 +4,7 @@ use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
 use crate::parquet_read::array_levels::LevelRuns;
 use crate::parquet_read::column_sink::rows::{
-    Binary, RawArray, SpilledVarcharSlice, Utf16, Varchar, VarcharSlice,
+    Binary, RawArray, SpilledVarcharSlice, Utf16, Varchar, VarcharSlice, VarcharSliceAuxOnly,
 };
 use crate::parquet_read::column_sink::var::VarColumnSink;
 use crate::parquet_read::column_sink::{Pushable, SparseRows, Values};
@@ -18,13 +18,16 @@ use crate::parquet_read::decoders::int96::{Int96Timestamp, Int96ToTimestampConve
 use crate::parquet_read::decoders::{
     int32::DayToMillisConverter, int32::Int32ToDoubleConverter, BasePrimitiveDictDecoder,
     BaseVarDictDecoder, ByteStreamSplitDecoder, ConvertablePrimitiveDictDecoder,
-    DeltaBinaryPackedDecoder, DeltaLAVarcharSliceDecoder, FixedDictDecoder,
-    FloatToIntRangeCheckConverter, PlainBooleanDecoder, PlainPrimitiveDecoder, PrimitiveConverter,
-    RleBooleanDecoder, RleDictCodesDecoder, RleDictVarcharSliceDecoder, RleDictionaryDecoder,
-    RleLocalIsGlobalSymbolDictDecoder, F32_MAX_SAFE_FOR_I32, F32_MAX_SAFE_FOR_I64,
-    F64_MAX_SAFE_FOR_I64,
+    DeltaBinaryPackedDecoder, DeltaLAAuxOnlyDecoder, DeltaLAVarcharSliceDecoder, DeltaPacks,
+    FixedDictDecoder, FloatToIntRangeCheckConverter, MiniblockIterator, PlainBooleanDecoder,
+    PlainPrimitiveDecoder, PrimitiveConverter, RleBooleanDecoder, RleDictCodesDecoder,
+    RleDictVarcharSliceDecoder, RleDictionaryDecoder, RleLocalIsGlobalSymbolDictDecoder,
+    F32_MAX_SAFE_FOR_I32, F32_MAX_SAFE_FOR_I64, F64_MAX_SAFE_FOR_I64,
 };
-use crate::parquet_read::decompress::zstd_decompress_page;
+use crate::parquet_read::decompress::{
+    lz4_decompress_partial, record_partial_decompress, zstd_decompress_page,
+    zstd_decompress_partial,
+};
 use crate::parquet_read::page::{
     split_buffer, DataPage, DictPage, LevelPosition, StoredPage, ValuePosition,
 };
@@ -101,6 +104,7 @@ impl ColumnChunkBuffers {
             dict_aux_owned: false,
             borrowed_dict_bytes: false,
             borrowed_varchar_bytes: false,
+            is_aux_only: 0,
         }
     }
 
@@ -163,7 +167,10 @@ impl ColumnChunkBuffers {
         // allocation and invalidating any pointer cached by an earlier refresh.
         // The vectors are the single source of truth, so recomputing every time
         // is correct and yields identical results for the single-chunk callers.
-        if !self.borrowed_data {
+        if self.is_aux_only != 0 {
+            self.data_size = 0;
+            self.data_ptr = ptr::null_mut();
+        } else if !self.borrowed_data {
             self.data_size = self.data_vec.len();
             self.data_ptr = self.data_vec.as_mut_ptr();
         }
@@ -308,6 +315,7 @@ impl ColumnChunkBuffers {
         self.borrowed_file_data = false;
         self.borrowed_dict_bytes = false;
         self.borrowed_varchar_bytes = false;
+        self.is_aux_only = 0;
         self.dict_id = 0;
         self.dict_aux = None;
         self.dict_aux_owned = false;
@@ -611,6 +619,141 @@ pub fn decode_page(
 ) -> ParquetResult<()> {
     let mode = DecodeModeContext::unfiltered(row_lo, row_hi);
     decode_page_dispatch::<false, false>(page, dict, bufs, col_info, mode, top_rows)
+}
+
+/// Decodes `[row_lo, row_hi)` of a `VARCHAR_SLICE` page in aux-only mode: emits
+/// `[header_with_len_and_flags, 0]` into `bufs.aux_vec` without copying or referencing UTF-8
+/// string bytes. `full_uncompressed_size` is the full uncompressed byte length of the page
+/// (which exceeds `page.buffer.len()` when `DELTA_LENGTH_BYTE_ARRAY` used partial decompression).
+pub(super) fn decode_aux_only_page(
+    page: &DataPage,
+    full_uncompressed_size: usize,
+    dict: Option<&DictPage>,
+    bufs: &mut ColumnChunkBuffers,
+    col_info: QdbMetaCol,
+    row_lo: usize,
+    row_hi: usize,
+) -> ParquetResult<()> {
+    let mode = DecodeModeContext::unfiltered(row_lo, row_hi);
+    decode_aux_only_page_mode::<false, false>(
+        page,
+        full_uncompressed_size,
+        dict,
+        bufs,
+        col_info,
+        mode,
+    )
+}
+
+/// Decodes filtered rows of a `VARCHAR_SLICE` page in aux-only mode.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_aux_only_page_filtered<const FILL_NULLS: bool>(
+    page: &DataPage,
+    full_uncompressed_size: usize,
+    dict: Option<&DictPage>,
+    bufs: &mut ColumnChunkBuffers,
+    col_info: QdbMetaCol,
+    page_row_start: usize,
+    page_row_count: usize,
+    row_group_lo: usize,
+    row_lo: usize,
+    row_hi: usize,
+    rows_filter: &[i64],
+) -> ParquetResult<()> {
+    let mode = DecodeModeContext::filtered(
+        row_lo,
+        row_hi,
+        FilterDecodeContext {
+            page_row_start,
+            page_row_count,
+            row_group_lo,
+            rows_filter,
+        },
+    );
+    decode_aux_only_page_mode::<true, FILL_NULLS>(
+        page,
+        full_uncompressed_size,
+        dict,
+        bufs,
+        col_info,
+        mode,
+    )
+}
+
+fn decode_aux_only_page_mode<const FILTERED: bool, const FILL_NULLS: bool>(
+    page: &DataPage,
+    full_uncompressed_size: usize,
+    dict: Option<&DictPage>,
+    bufs: &mut ColumnChunkBuffers,
+    col_info: QdbMetaCol,
+    mode: DecodeModeContext<'_>,
+) -> ParquetResult<()> {
+    let (_rep_levels, _, values_buffer) = split_buffer(page)?;
+    let values_offset = page.buffer.len() - values_buffer.len();
+    let full_values_len = full_uncompressed_size
+        .checked_sub(values_offset)
+        .ok_or_else(|| {
+            fmt_err!(
+                Layout,
+                "aux-only values offset {} exceeds uncompressed page size {}",
+                values_offset,
+                full_uncompressed_size
+            )
+        })?;
+    let is_ascii = col_info.ascii.unwrap_or(false);
+    let row_hi = mode.source_row_count();
+    let row_count = mode.sliced_row_count();
+    match (page.encoding(), dict) {
+        (Encoding::DeltaLengthByteArray, _) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut DeltaLAAuxOnlyDecoder::try_new(
+                    values_buffer,
+                    full_values_len,
+                    bufs,
+                    is_ascii,
+                )?,
+            )?;
+            Ok(())
+        }
+        (Encoding::RleDictionary | Encoding::PlainDictionary, Some(dict_page)) => {
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut RleDictVarcharSliceDecoder::try_new_aux_only(
+                    values_buffer,
+                    dict_page,
+                    bufs,
+                    is_ascii,
+                )?,
+            )?;
+            Ok(())
+        }
+        (Encoding::Plain, _) => {
+            let mut slicer = PlainVarSlicer::new(values_buffer, row_count);
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut VarColumnSink::new(&mut slicer, bufs, VarcharSliceAuxOnly { is_ascii }),
+            )?;
+            Ok(())
+        }
+        (Encoding::DeltaByteArray, _) => {
+            let mut slicer = DeltaBytesArraySlicer::try_new(values_buffer, row_hi, row_count)?;
+            decode_page0_mode::<_, FILTERED, FILL_NULLS>(
+                page,
+                mode,
+                &mut VarColumnSink::new(&mut slicer, bufs, VarcharSliceAuxOnly { is_ascii }),
+            )?;
+            Ok(())
+        }
+        (encoding, _) => Err(fmt_err!(
+            Unsupported,
+            "encoding {:?} is not supported for aux-only VARCHAR_SLICE decode",
+            encoding
+        )),
+    }
 }
 
 /// Decodes `[row_lo, row_hi)` of an `RLE_DICTIONARY` / `PLAIN_DICTIONARY` `VARCHAR_SLICE`
@@ -4152,6 +4295,182 @@ pub(crate) fn decompress_sliced_data<'a>(
     zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<DataPage<'a>> {
     decompress_stored(&page.into(), decompress_buffer, zstd_dctx)
+}
+
+pub(crate) fn decompress_sliced_data_aux_only<'a>(
+    page: &'a SlicedDataPage<'a>,
+    decompress_buffer: &'a mut Vec<u8>,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+) -> ParquetResult<DataPage<'a>> {
+    decompress_stored_aux_only(&page.into(), decompress_buffer, zstd_dctx)
+}
+
+enum DeltaLengthPrefixStatus {
+    Complete,
+    NeedAtLeast(usize),
+}
+
+fn check_delta_length_prefix(
+    header: &DataPageHeader,
+    descriptor: &parquet2::metadata::Descriptor,
+    prefix: &[u8],
+    expected_values: usize,
+    num_values: usize,
+    levels_size: usize,
+) -> DeltaLengthPrefixStatus {
+    let values = match header {
+        DataPageHeader::V1(_) => {
+            if descriptor.max_def_level > 0 {
+                if prefix.len() < 4 {
+                    return DeltaLengthPrefixStatus::NeedAtLeast(4096);
+                }
+                let def_len = u32::from_le_bytes(prefix[..4].try_into().unwrap()) as usize;
+                let values_start = 4usize.saturating_add(def_len);
+                if values_start > expected_values {
+                    // Corrupt def_len exceeds page size; grow to full page so standard decode reports the error.
+                    return DeltaLengthPrefixStatus::NeedAtLeast(expected_values);
+                }
+                if values_start > prefix.len() {
+                    return DeltaLengthPrefixStatus::NeedAtLeast(
+                        values_start.saturating_add(num_values).saturating_add(4096),
+                    );
+                }
+                &prefix[values_start..]
+            } else {
+                prefix
+            }
+        }
+        DataPageHeader::V2(_) => &prefix[levels_size..],
+    };
+    if values.is_empty() {
+        // Still inside the prefix before the end of the page: grow so empty vs truncated is exact.
+        return DeltaLengthPrefixStatus::NeedAtLeast(
+            (prefix.len() - levels_size).saturating_mul(2).max(4096),
+        );
+    }
+    match MiniblockIterator::<u32>::try_new(values) {
+        Ok((miniblocks, _)) => match DeltaPacks::new(miniblocks).end_offset() {
+            Ok(_) => DeltaLengthPrefixStatus::Complete,
+            Err(_) => DeltaLengthPrefixStatus::NeedAtLeast(
+                (prefix.len() - levels_size).saturating_mul(2).max(4096),
+            ),
+        },
+        Err(_) => DeltaLengthPrefixStatus::NeedAtLeast(
+            (prefix.len() - levels_size).saturating_mul(2).max(4096),
+        ),
+    }
+}
+
+/// Decompresses a stored page for aux-only `VarcharSlice` decoding.
+///
+/// - Uncompressed pages are sliced directly with zero copy and zero touch of trailing string bytes.
+/// - `LZ4_RAW` and `ZSTD` `DELTA_LENGTH_BYTE_ARRAY` pages progressively decompress only the
+///   leading `[def_levels + DELTA_BINARY_PACKED lengths block]` prefix, skipping 95-98% of UTF-8
+///   payload bytes and falling back cleanly to full decompression if the lengths block exceeds
+///   75% of the page.
+/// - Other codecs and encodings decompress into `decompress_buffer` normally (without retaining
+///   page buffers).
+pub(super) fn decompress_stored_aux_only<'a>(
+    page: &StoredPage<'a>,
+    decompress_buffer: &'a mut Vec<u8>,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+) -> ParquetResult<DataPage<'a>> {
+    if !page.is_compressed() {
+        if page.compression != Compression::Uncompressed
+            && page.uncompressed_size != page.page.buffer.len()
+        {
+            return Err(fmt_err!(
+                Layout,
+                "V2 Page Header reported incorrect decompressed size"
+            ));
+        }
+        return Ok(DataPage { buffer: page.page.buffer, ..page.page });
+    }
+    if page.page.encoding() != Encoding::DeltaLengthByteArray
+        || !matches!(page.compression, Compression::Lz4Raw | Compression::Zstd)
+        || page.page.descriptor.max_rep_level != 0
+    {
+        return decompress_stored(page, decompress_buffer, zstd_dctx);
+    }
+    let (levels_size, num_values) = match page.page.header {
+        DataPageHeader::V1(header) => (0usize, usize::try_from(header.num_values).unwrap_or(0)),
+        DataPageHeader::V2(header) => (
+            v2_levels_offset(header, page.uncompressed_size, page.page.buffer.len())?,
+            usize::try_from(header.num_values).unwrap_or(0),
+        ),
+    };
+    let (levels, compressed_values) = page.page.buffer.split_at(levels_size);
+    let expected_values = page.uncompressed_size - levels_size;
+    let initial_est = num_values
+        .saturating_add(num_values / 2)
+        .saturating_add(4096);
+    let full_threshold = expected_values.saturating_mul(3) / 4;
+    if expected_values <= 8192 || initial_est >= full_threshold {
+        decompress_page(
+            page.compression,
+            levels,
+            compressed_values,
+            page.uncompressed_size,
+            decompress_buffer,
+            zstd_dctx,
+        )?;
+        return Ok(DataPage { buffer: decompress_buffer.as_slice(), ..page.page });
+    }
+    let mut target = initial_est.min(expected_values);
+    loop {
+        if target >= full_threshold {
+            decompress_page(
+                page.compression,
+                levels,
+                compressed_values,
+                page.uncompressed_size,
+                decompress_buffer,
+                zstd_dctx,
+            )?;
+            return Ok(DataPage { buffer: decompress_buffer.as_slice(), ..page.page });
+        }
+        let total_len = match page.compression {
+            Compression::Lz4Raw => lz4_decompress_partial(
+                levels,
+                compressed_values,
+                page.uncompressed_size,
+                target,
+                decompress_buffer,
+            )?,
+            Compression::Zstd => zstd_decompress_partial(
+                levels,
+                compressed_values,
+                page.uncompressed_size,
+                target,
+                decompress_buffer,
+                zstd_dctx,
+            )?,
+            _ => unreachable!(),
+        };
+        let prefix = &decompress_buffer[..total_len];
+        match check_delta_length_prefix(
+            page.page.header,
+            page.page.descriptor,
+            prefix,
+            expected_values,
+            num_values,
+            levels_size,
+        ) {
+            DeltaLengthPrefixStatus::Complete => {
+                let values_decompressed = total_len - levels_size;
+                let skipped = expected_values.saturating_sub(values_decompressed);
+                record_partial_decompress(values_decompressed, skipped);
+                return Ok(DataPage {
+                    buffer: &decompress_buffer[..total_len],
+                    ..page.page
+                });
+            }
+            DeltaLengthPrefixStatus::NeedAtLeast(min_needed) => {
+                let doubled = target.saturating_mul(2);
+                target = doubled.max(min_needed).min(expected_values);
+            }
+        }
+    }
 }
 
 /// The page that a chunk stores as `page`: where it lies, or decompressed into `buffer`.

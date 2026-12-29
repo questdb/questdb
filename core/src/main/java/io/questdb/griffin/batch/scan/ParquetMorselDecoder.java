@@ -88,8 +88,21 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
     }
 
     ParquetMorselDecoder(CairoConfiguration configuration, ColumnMapping columnMapping, IntList columnTypes, @Nullable MemoryTracker tracker, boolean isExternal, @Nullable IntHashSet dictColumns) {
+        this(configuration, columnMapping, columnTypes, tracker, isExternal, dictColumns, null);
+    }
+
+    ParquetMorselDecoder(
+            CairoConfiguration configuration,
+            ColumnMapping columnMapping,
+            IntList columnTypes,
+            @Nullable MemoryTracker tracker,
+            boolean isExternal,
+            @Nullable IntHashSet dictColumns,
+            @Nullable IntHashSet auxOnlyColumns
+    ) {
         resolver = new ParquetColumnResolver(configuration);
         resolver.of(columnMapping, columnTypes, null, isExternal);
+        resolver.setAuxOnlyColumns(auxOnlyColumns);
         resolver.setDictColumns(dictColumns);
         buffers = new ParquetFrameBuffers(resolver);
         this.tracker = tracker;
@@ -147,6 +160,11 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
     @Override
     public long getDictId(int columnIndex) {
         return hasDecode ? buffers.getDictId(columnIndex) : 0;
+    }
+
+    @Override
+    public boolean isAuxOnly(int columnIndex) {
+        return hasDecode && buffers.isAuxOnly(columnIndex);
     }
 
     @Override
@@ -468,6 +486,10 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
         buffers.close();
         resolver.close();
         tracker = null;
+    }
+
+    void setAuxOnlyColumns(@Nullable IntHashSet auxOnlyColumns) {
+        resolver.setAuxOnlyColumns(auxOnlyColumns);
     }
 
     void setDictColumns(@Nullable IntHashSet dictColumns) {

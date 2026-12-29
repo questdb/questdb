@@ -57,9 +57,11 @@ abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetenti
     protected boolean hasAnalyzedNative;
     protected boolean hasAnalyzedParquet;
     protected boolean isPeekedEmpty;
+    protected volatile boolean isSinkAdmitting;
     protected long rowHi;
     protected long rowLo;
     protected long rowsLeft;
+    protected volatile @Nullable ScanPrefilter scanPrefilter;
     protected long skipLeft;
 
     AbstractTableScan(RecordMetadata metadata, @Nullable IntList columnIndexes, boolean isBackward, boolean isFrameSplitFixed) {
@@ -69,13 +71,17 @@ abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetenti
         this.isFrameSplitFixed = isFrameSplitFixed;
     }
 
-    final @Nullable IntHashSet auxOnlyColumns() { return auxOnlyColumns; }
+    @Override
+    public final @Nullable IntHashSet auxOnlyColumns() { return auxOnlyColumns; }
 
     @Override
     public final @Nullable IntHashSet dictColumns() { return dictColumns; }
 
     @Override
     public final RecordMetadata getMetadata() { return metadata; }
+
+    @Override
+    public final @Nullable ScanPrefilter getScanPrefilter() { return scanPrefilter; }
 
     @Override
     public final boolean hasRuntimeFilters() { return runtimeFilters.hasFilters(); }
@@ -87,7 +93,16 @@ abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetenti
     public final boolean isBackward() { return isBackward; }
 
     @Override
+    public final boolean isSinkAdmitting() { return isSinkAdmitting; }
+
+    @Override
     public final void setRuntimeFilters(ObjList<ScanRuntimeFilter.Binding> bindings) { runtimeFilters.setBindings(bindings); }
+
+    @Override
+    public void setScanPrefilter(@Nullable ScanPrefilter prefilter) { this.scanPrefilter = prefilter; }
+
+    @Override
+    public final void setSinkAdmitting(boolean admitting) { this.isSinkAdmitting = admitting; }
 
     final void setAuxOnlyColumns(@Nullable IntHashSet auxOnlyColumns) { this.auxOnlyColumns = auxOnlyColumns; }
 
@@ -145,6 +160,11 @@ abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetenti
     protected final void resetBounds() {
         rowLo = 0;
         rowHi = Long.MAX_VALUE;
+    }
+
+    protected final void resetScanPrefilter() {
+        isSinkAdmitting = false;
+        scanPrefilter = null;
     }
 
     protected final void resetCommonState(long initialRowsLeft) {

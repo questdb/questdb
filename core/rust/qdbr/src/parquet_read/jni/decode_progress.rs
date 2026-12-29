@@ -169,3 +169,48 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
         }
     }
 }
+
+/// Sets the per-slot bitset of columns requesting aux-only `VARCHAR_SLICE` output
+/// for the next decode call through `ctx`, or clears it when `words_ptr` is null or
+/// `word_count <= 0`, see `DecodeContext::aux_only_columns_ptr`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_setAuxOnlyColumns(
+    _env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    words_ptr: *const u64,
+    word_count: i32,
+) {
+    if let Some(ctx) = unsafe { ctx.as_mut() } {
+        if words_ptr.is_null()
+            || word_count <= 0
+            || !(words_ptr as usize).is_multiple_of(std::mem::align_of::<u64>())
+        {
+            ctx.aux_only_columns_ptr = std::ptr::null();
+            ctx.aux_only_columns_words = 0;
+        } else {
+            ctx.aux_only_columns_ptr = words_ptr;
+            ctx.aux_only_columns_words = word_count as usize;
+        }
+    }
+}
+
+/// Returns the cumulative number of bytes partially decompressed by aux-only
+/// `DELTA_LENGTH_BYTE_ARRAY` decoding across the process (for deterministic tests).
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_getPartialDecompressedBytes(
+    _env: JNIEnv,
+    _class: JClass,
+) -> i64 {
+    crate::parquet_read::decompress::partial_decompressed_bytes() as i64
+}
+
+/// Returns the cumulative number of uncompressed payload bytes skipped by aux-only
+/// partial decompression across the process (for deterministic tests).
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_getPartialSkippedBytes(
+    _env: JNIEnv,
+    _class: JClass,
+) -> i64 {
+    crate::parquet_read::decompress::partial_skipped_bytes() as i64
+}

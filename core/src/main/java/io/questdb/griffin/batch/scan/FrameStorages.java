@@ -56,6 +56,8 @@ final class FrameStorages {
     private final IntList columnTypes;
     private final CairoConfiguration configuration;
     private final MorselStoragePool<FrameStorage> pool = new MorselStoragePool<>(() -> new FrameStorage(this));
+    // the query columns that may decode in aux-only mode (16-byte aux headers without payload), or null
+    private @Nullable IntHashSet auxOnlyColumns;
     // the query columns that may decode directly into dictionary codes (LAYOUT_DICT), or null
     private @Nullable IntHashSet dictColumns;
     // whether a storage holds values apart from its decode: the covered values of an index read, or the copies of the
@@ -114,11 +116,12 @@ final class FrameStorages {
     /**
      * Opens the storages of an execution; {@code hasValues}: whether a storage holds values apart from its decode.
      */
-    void open(MemoryTracker tracker, boolean hasValues, boolean isExternal, @Nullable IntHashSet dictColumns, @Nullable PlanAnalysis metrics) {
+    void open(MemoryTracker tracker, boolean hasValues, boolean isExternal, @Nullable IntHashSet dictColumns, @Nullable IntHashSet auxOnlyColumns, @Nullable PlanAnalysis metrics) {
         this.tracker = tracker;
         this.hasValues = hasValues;
         this.isExternal = isExternal;
         this.dictColumns = dictColumns;
+        this.auxOnlyColumns = auxOnlyColumns;
         this.metrics = metrics;
         pool.open(tracker, metrics);
         openStorage();
@@ -261,7 +264,7 @@ final class FrameStorages {
          */
         ParquetMorselDecoder decoder() {
             if (decoder == null) {
-                decoder = new ParquetMorselDecoder(home.configuration, home.columnMapping, home.columnTypes, tracker, home.isExternal, home.dictColumns);
+                decoder = new ParquetMorselDecoder(home.configuration, home.columnMapping, home.columnTypes, tracker, home.isExternal, home.dictColumns, home.auxOnlyColumns);
                 if (home.metrics != null) {
                     home.metrics.addMetric(PlanAnalysis.Metric.FRAME_DECODERS, 1);
                 }
@@ -413,6 +416,7 @@ final class FrameStorages {
                 if (decoder != null) {
                     decoder.setMemoryTracker(tracker);
                     decoder.setExternal(home.isExternal);
+                    decoder.setAuxOnlyColumns(home.auxOnlyColumns);
                     decoder.setDictColumns(home.dictColumns);
                 }
                 convertedColumns.of(home.columnCount, tracker);

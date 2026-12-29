@@ -49,6 +49,54 @@ unsafe fn emit_varchar_slice_entries(
     }
 }
 
+/// Emits 16-byte aux-only `VarcharSlice` entries `[header, 0]` for `lengths` (multiple of `PACK`),
+/// skipping pointer prefix sums and UTF-8 byte touches while returning `(sum_of_lengths, bitwise_or_of_lengths)`
+/// for page-boundary and `MAX_VARCHAR_LENGTH` validation.
+///
+/// # Safety
+/// `entries` must be writable for `lengths.len()` `[u64; 2]` items.
+#[inline]
+unsafe fn emit_varchar_slice_aux_only_entries(
+    tier: Tier,
+    lengths: &[u32],
+    ascii: bool,
+    entries: *mut [u64; 2],
+) -> (u64, u32) {
+    debug_assert!(lengths.len().is_multiple_of(PACK));
+    match tier.isa() {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx512 => unsafe { simd_la_avx512::emit_aux_only_entries(lengths, ascii, entries) },
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2 => unsafe { simd_la_avx2::emit_aux_only_entries(lengths, ascii, entries) },
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon => unsafe { simd_la_neon::emit_aux_only_entries(lengths, ascii, entries) },
+        #[cfg(target_arch = "x86_64")]
+        Isa::Sse2 => unsafe { simd_la_scalar::emit_aux_only_entries(lengths, ascii, entries) },
+        #[cfg(test)]
+        Isa::Scalar => unsafe { simd_la_scalar::emit_aux_only_entries(lengths, ascii, entries) },
+    }
+}
+
+/// Fills `count` 16-byte `VarcharSlice` NULL entries `[SLICE_NULL_HEADER, 0]` using SIMD vector stores.
+///
+/// # Safety
+/// `entries` must be writable for `count` `[u64; 2]` items.
+#[inline]
+unsafe fn fill_null_entries(tier: Tier, entries: *mut [u64; 2], count: usize) {
+    match tier.isa() {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx512 => unsafe { simd_la_avx512::fill_null_entries(entries, count) },
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2 => unsafe { simd_la_avx2::fill_null_entries(entries, count) },
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon => unsafe { simd_la_neon::fill_null_entries(entries, count) },
+        #[cfg(target_arch = "x86_64")]
+        Isa::Sse2 => unsafe { simd_la_scalar::fill_null_entries(entries, count) },
+        #[cfg(test)]
+        Isa::Scalar => unsafe { simd_la_scalar::fill_null_entries(entries, count) },
+    }
+}
+
 /// Computes `(sum_of_lengths_u64, bitwise_or_of_lengths)` for `lengths` (multiple of `PACK`).
 #[inline]
 fn sum_and_or_lengths(tier: Tier, lengths: &[u32]) -> (u64, u32) {
@@ -87,6 +135,31 @@ mod simd_la_scalar {
             bits |= len;
         }
         (off, bits)
+    }
+
+    #[inline]
+    pub(super) unsafe fn emit_aux_only_entries(
+        lengths: &[u32],
+        ascii: bool,
+        entries: *mut [u64; 2],
+    ) -> (u64, u32) {
+        let mut sum = 0u64;
+        let mut bits = 0u32;
+        for (i, &len) in lengths.iter().enumerate() {
+            let header = (len << 4) | if ascii || len == 0 { 3 } else { 1 };
+            unsafe { entries.add(i).write_unaligned([header as u64, 0]) };
+            sum = sum.wrapping_add(len as u64);
+            bits |= len;
+        }
+        (sum, bits)
+    }
+
+    #[inline]
+    pub(super) unsafe fn fill_null_entries(entries: *mut [u64; 2], count: usize) {
+        let null_entry = [super::SLICE_NULL_HEADER as u64, 0u64];
+        for i in 0..count {
+            unsafe { entries.add(i).write_unaligned(null_entry) };
+        }
     }
 
     #[inline]
@@ -161,6 +234,71 @@ mod simd_la_neon {
             let p = vorr_u32(vget_low_u32(bits_or), vget_high_u32(bits_or));
             let bits = vget_lane_u32::<0>(p) | vget_lane_u32::<1>(p);
             (total, bits)
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn emit_aux_only_entries(
+        lengths: &[u32],
+        ascii: bool,
+        entries: *mut [u64; 2],
+    ) -> (u64, u32) {
+        unsafe {
+            let zero64 = vdupq_n_u64(0);
+            let v_one = vdupq_n_u32(1);
+            let v_two = vdupq_n_u32(2);
+            let v_three = vdupq_n_u32(3);
+            let mut sum0 = vdupq_n_u64(0);
+            let mut bits_or = vdupq_n_u32(0);
+            let mut src = lengths.as_ptr();
+            let mut dst = entries.cast::<u64>();
+            let n = lengths.len();
+            let mut i = 0;
+            while i < n {
+                let len4 = vld1q_u32(src);
+                bits_or = vorrq_u32(bits_or, len4);
+                sum0 = vpadalq_u32(sum0, len4);
+                let flags = if ascii {
+                    v_three
+                } else {
+                    vorrq_u32(v_one, vandq_u32(vceqzq_u32(len4), v_two))
+                };
+                let hdr4 = vorrq_u32(vshlq_n_u32::<4>(len4), flags);
+                let hdr0 = vmovl_u32(vget_low_u32(hdr4));
+                let hdr1 = vmovl_high_u32(hdr4);
+                vst2q_u64(dst, uint64x2x2_t(hdr0, zero64));
+                vst2q_u64(dst.add(4), uint64x2x2_t(hdr1, zero64));
+                src = src.add(4);
+                dst = dst.add(8);
+                i += 4;
+            }
+            let total = vaddvq_u64(sum0);
+            let p = vorr_u32(vget_low_u32(bits_or), vget_high_u32(bits_or));
+            let bits = vget_lane_u32::<0>(p) | vget_lane_u32::<1>(p);
+            (total, bits)
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn fill_null_entries(entries: *mut [u64; 2], count: usize) {
+        unsafe {
+            let null_pair = [super::SLICE_NULL_HEADER as u64, 0u64];
+            let v = vld1q_u64(null_pair.as_ptr());
+            let mut dst = entries.cast::<u64>();
+            let mut i = 0;
+            while i + 4 <= count {
+                vst1q_u64(dst, v);
+                vst1q_u64(dst.add(2), v);
+                vst1q_u64(dst.add(4), v);
+                vst1q_u64(dst.add(6), v);
+                dst = dst.add(8);
+                i += 4;
+            }
+            while i < count {
+                vst1q_u64(dst, v);
+                dst = dst.add(2);
+                i += 1;
+            }
         }
     }
 
@@ -277,6 +415,99 @@ mod simd_la_avx2 {
             let or64 = _mm_or_si128(or128, _mm_shuffle_epi32::<0x4E>(or128));
             let or32 = _mm_or_si128(or64, _mm_shuffle_epi32::<0xB1>(or64));
             (total, _mm_cvtsi128_si32(or32) as u32)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn emit_aux_only_entries(
+        lengths: &[u32],
+        ascii: bool,
+        entries: *mut [u64; 2],
+    ) -> (u64, u32) {
+        unsafe {
+            let zero = _mm256_setzero_si256();
+            let v_one = _mm256_set1_epi32(1);
+            let v_two = _mm256_set1_epi32(2);
+            let v_three = _mm256_set1_epi32(3);
+            let mut sum0 = _mm256_setzero_si256();
+            let mut sum1 = _mm256_setzero_si256();
+            let mut bits_or = _mm256_setzero_si256();
+            let mut src = lengths.as_ptr();
+            let mut dst = entries.cast::<__m256i>();
+            let n = lengths.len();
+            let mut i = 0;
+            while i < n {
+                let len8 = _mm256_loadu_si256(src.cast::<__m256i>());
+                bits_or = _mm256_or_si256(bits_or, len8);
+                sum0 = _mm256_add_epi64(sum0, _mm256_cvtepu32_epi64(_mm256_castsi256_si128(len8)));
+                sum1 = _mm256_add_epi64(
+                    sum1,
+                    _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(len8)),
+                );
+                let flags = if ascii {
+                    v_three
+                } else {
+                    _mm256_or_si256(
+                        v_one,
+                        _mm256_and_si256(_mm256_cmpeq_epi32(len8, zero), v_two),
+                    )
+                };
+                let hdr8 = _mm256_or_si256(_mm256_slli_epi32::<4>(len8), flags);
+                let hdr0 = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(hdr8));
+                let hdr1 = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(hdr8));
+
+                let lo0 = _mm256_unpacklo_epi64(hdr0, zero);
+                let hi0 = _mm256_unpackhi_epi64(hdr0, zero);
+                _mm256_storeu_si256(dst, _mm256_permute2x128_si256::<0x20>(lo0, hi0));
+                _mm256_storeu_si256(dst.add(1), _mm256_permute2x128_si256::<0x31>(lo0, hi0));
+
+                let lo1 = _mm256_unpacklo_epi64(hdr1, zero);
+                let hi1 = _mm256_unpackhi_epi64(hdr1, zero);
+                _mm256_storeu_si256(dst.add(2), _mm256_permute2x128_si256::<0x20>(lo1, hi1));
+                _mm256_storeu_si256(dst.add(3), _mm256_permute2x128_si256::<0x31>(lo1, hi1));
+
+                src = src.add(8);
+                dst = dst.add(4);
+                i += 8;
+            }
+            let s = _mm256_add_epi64(sum0, sum1);
+            let s2 = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+            let s1 = _mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2));
+            let total = _mm_cvtsi128_si64(s1) as u64;
+
+            let or128 = _mm_or_si128(
+                _mm256_castsi256_si128(bits_or),
+                _mm256_extracti128_si256::<1>(bits_or),
+            );
+            let or64 = _mm_or_si128(or128, _mm_shuffle_epi32::<0x4E>(or128));
+            let or32 = _mm_or_si128(or64, _mm_shuffle_epi32::<0xB1>(or64));
+            (total, _mm_cvtsi128_si32(or32) as u32)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn fill_null_entries(entries: *mut [u64; 2], count: usize) {
+        unsafe {
+            let hdr = super::SLICE_NULL_HEADER as i64;
+            let v = _mm256_set_epi64x(0, hdr, 0, hdr);
+            let mut dst = entries.cast::<__m256i>();
+            let mut i = 0;
+            while i + 8 <= count {
+                _mm256_storeu_si256(dst, v);
+                _mm256_storeu_si256(dst.add(1), v);
+                _mm256_storeu_si256(dst.add(2), v);
+                _mm256_storeu_si256(dst.add(3), v);
+                dst = dst.add(4);
+                i += 8;
+            }
+            while i + 2 <= count {
+                _mm256_storeu_si256(dst, v);
+                dst = dst.add(1);
+                i += 2;
+            }
+            if i < count {
+                entries.add(i).write_unaligned([hdr as u64, 0]);
+            }
         }
     }
 
@@ -400,6 +631,85 @@ mod simd_la_avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+    pub(super) unsafe fn emit_aux_only_entries(
+        lengths: &[u32],
+        ascii: bool,
+        entries: *mut [u64; 2],
+    ) -> (u64, u32) {
+        unsafe {
+            let zero = _mm512_setzero_si512();
+            let v_one = _mm512_set1_epi32(1);
+            let v_three = _mm512_set1_epi32(3);
+            let ilo = _mm512_loadu_si512(INTERLEAVE_LO.as_ptr().cast::<__m512i>());
+            let ihi = _mm512_loadu_si512(INTERLEAVE_HI.as_ptr().cast::<__m512i>());
+            let mut sum0 = _mm512_setzero_si512();
+            let mut sum1 = _mm512_setzero_si512();
+            let mut bits_or = _mm512_setzero_si512();
+            let mut src = lengths.as_ptr();
+            let mut dst = entries.cast::<__m512i>();
+            let n = lengths.len();
+            let mut i = 0;
+            while i < n {
+                let len16 = _mm512_loadu_si512(src.cast::<__m512i>());
+                bits_or = _mm512_or_si512(bits_or, len16);
+                sum0 = _mm512_add_epi64(sum0, _mm512_cvtepu32_epi64(_mm512_castsi512_si256(len16)));
+                sum1 = _mm512_add_epi64(
+                    sum1,
+                    _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64::<1>(len16)),
+                );
+                let flags = if ascii {
+                    v_three
+                } else {
+                    let is_zero = _mm512_cmpeq_epi32_mask(len16, zero);
+                    _mm512_mask_blend_epi32(is_zero, v_one, v_three)
+                };
+                let hdr16 = _mm512_or_si512(_mm512_slli_epi32::<4>(len16), flags);
+                let hdr0 = _mm512_cvtepu32_epi64(_mm512_castsi512_si256(hdr16));
+                let hdr1 = _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64::<1>(hdr16));
+
+                _mm512_storeu_si512(dst, _mm512_permutex2var_epi64(hdr0, ilo, zero));
+                _mm512_storeu_si512(dst.add(1), _mm512_permutex2var_epi64(hdr0, ihi, zero));
+                _mm512_storeu_si512(dst.add(2), _mm512_permutex2var_epi64(hdr1, ilo, zero));
+                _mm512_storeu_si512(dst.add(3), _mm512_permutex2var_epi64(hdr1, ihi, zero));
+
+                src = src.add(16);
+                dst = dst.add(4);
+                i += 16;
+            }
+            let total = _mm512_reduce_add_epi64(_mm512_add_epi64(sum0, sum1)) as u64;
+            let bits = _mm512_reduce_or_epi32(bits_or) as u32;
+            (total, bits)
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+    pub(super) unsafe fn fill_null_entries(entries: *mut [u64; 2], count: usize) {
+        unsafe {
+            let hdr = super::SLICE_NULL_HEADER as i64;
+            let v = _mm512_set_epi64(0, hdr, 0, hdr, 0, hdr, 0, hdr);
+            let mut dst = entries.cast::<__m512i>();
+            let mut i = 0;
+            while i + 16 <= count {
+                _mm512_storeu_si512(dst, v);
+                _mm512_storeu_si512(dst.add(1), v);
+                _mm512_storeu_si512(dst.add(2), v);
+                _mm512_storeu_si512(dst.add(3), v);
+                dst = dst.add(4);
+                i += 16;
+            }
+            while i + 4 <= count {
+                _mm512_storeu_si512(dst, v);
+                dst = dst.add(1);
+                i += 4;
+            }
+            while i < count {
+                entries.add(i).write_unaligned([hdr as u64, 0]);
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
     pub(super) unsafe fn sum_and_or(lengths: &[u32]) -> (u64, u32) {
         unsafe {
             let mut sum0 = _mm512_setzero_si512();
@@ -432,8 +742,12 @@ mod simd_la_avx512 {
 /// A pack that only some values are read of is kept as lengths and places in the page, all of them
 /// tested as the pack is loaded: to read a value or to skip some within the pack costs an index.
 pub(crate) struct DeltaLengthValues<'a, const MAX: u32> {
-    /// The encoded values of the page.
+    /// The encoded values of the page (or, for aux-only partial decompression, a prefix containing
+    /// the complete `DELTA_BINARY_PACKED` lengths block).
     data: &'a [u8],
+    /// Full uncompressed byte length of the values section of the page (equals `data.len()` for
+    /// full pages, or `full_uncompressed_values_len >= data.len()` for partial prefixes).
+    logical_len: usize,
     packs: DeltaPacks<'a, u32>,
     tier: Tier,
     /// The length before those of the pack.
@@ -468,7 +782,18 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
     );
 
     pub fn try_new(data: &'a [u8], tier: Tier) -> ParquetResult<Self> {
+        Self::try_new_with_logical_len(data, data.len(), tier)
+    }
+
+    pub fn try_new_with_logical_len(
+        data: &'a [u8],
+        logical_len: usize,
+        tier: Tier,
+    ) -> ParquetResult<Self> {
         let () = Self::VALID_MAX;
+        if logical_len < data.len() {
+            return Err(outside_page());
+        }
         let (miniblocks, first_length): (MiniblockIterator<u32>, _) =
             MiniblockIterator::try_new(data)?;
         let mut lengths = [0; PACK];
@@ -484,6 +809,7 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
         let left = miniblocks.value_count().saturating_add(PACK - 1).max(PACK);
         Ok(Self {
             data,
+            logical_len,
             packs: DeltaPacks::new(miniblocks),
             tier,
             before: 0,
@@ -517,7 +843,7 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
                 length <= MAX
                     && offset
                         .checked_add(length as usize)
-                        .is_some_and(|end| end <= self.data.len())
+                        .is_some_and(|end| end <= self.logical_len)
             })
             .count()
     }
@@ -570,7 +896,7 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
         self.end = end;
         self.index = 0;
         self.left = self.left.saturating_sub(PACK);
-        self.valid = if bits <= MAX && end <= self.data.len() && self.left >= PACK {
+        self.valid = if bits <= MAX && end <= self.logical_len && self.left >= PACK {
             PACK
         } else {
             self.count_valid()
@@ -691,7 +1017,7 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
             let end = usize::try_from(sum)
                 .ok()
                 .and_then(|sum| self.end.checked_add(sum));
-            let Some(end) = end.filter(|&end| end <= self.data.len() && bits <= MAX) else {
+            let Some(end) = end.filter(|&end| end <= self.logical_len && bits <= MAX) else {
                 return Err(outside_page());
             };
             self.end = end;
@@ -722,7 +1048,7 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
         self.end = usize::try_from((first + last) * count / 2)
             .ok()
             .and_then(|sum| self.end.checked_add(sum))
-            .filter(|&end| end <= self.data.len())
+            .filter(|&end| end <= self.logical_len)
             .ok_or_else(outside_page)?;
         self.lengths[PACK - 1] = last as u32;
         Ok(true)
@@ -754,7 +1080,7 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
             self.locate()?;
         }
         let start = self.offsets.get(self.index).copied().unwrap_or(self.end);
-        Ok(self.data.len().saturating_sub(start))
+        Ok(self.logical_len.saturating_sub(start))
     }
 
     /// See [`Pushable::position`].
@@ -791,7 +1117,7 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
                         at.last
                     )
                 })?;
-            if at.bytes > self.data.len() {
+            if at.bytes > self.logical_len {
                 return Err(outside_page());
             }
             self.packs.resume(at.values, at.offset)?;
@@ -989,6 +1315,148 @@ impl Pushable for DeltaLAVarcharSliceDecoder<'_> {
                     .write_unaligned([SLICE_NULL_HEADER as u64, 0])
             };
         }
+        self.add_entries(count);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_slice(&mut self, mut count: usize) -> ParquetResult<()> {
+        while count > 0 {
+            if self.values.index == PACK {
+                if count >= PACK {
+                    let n_packs = count / PACK;
+                    self.push_packs(n_packs)?;
+                    count -= n_packs * PACK;
+                    continue;
+                }
+                self.values.load_pack()?;
+            }
+            let entries = count.min(PACK - self.values.index);
+            self.write_entries(entries)?;
+            count -= entries;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn skip(&mut self, count: usize) -> ParquetResult<()> {
+        self.values.skip(count)
+    }
+
+    fn position(&self, read: usize) -> ValuePosition {
+        self.values.position(read)
+    }
+
+    fn resume(&mut self, at: ValuePosition) -> ParquetResult<()> {
+        self.values.resume(at)
+    }
+}
+
+/// Aux-only `VarcharSlice` decoder for `DELTA_LENGTH_BYTE_ARRAY` pages.
+///
+/// Decodes only the `DELTA_BINARY_PACKED` lengths block (which may come from a partially
+/// decompressed page prefix), validates every length against `MAX_VARCHAR_LENGTH` and the
+/// full uncompressed page boundary `full_values_len`, and emits `[header_with_len_and_flags, 0]`
+/// aux entries using SIMD vector stores without touching trailing UTF-8 string bytes.
+pub struct DeltaLAAuxOnlyDecoder<'a> {
+    buffers: &'a mut ColumnChunkBuffers,
+    values: DeltaLengthValues<'a, MAX_VARCHAR_LENGTH>,
+    ascii: bool,
+}
+
+impl<'a> DeltaLAAuxOnlyDecoder<'a> {
+    pub fn try_new(
+        data: &'a [u8],
+        full_values_len: usize,
+        buffers: &'a mut ColumnChunkBuffers,
+        ascii: bool,
+    ) -> ParquetResult<Self> {
+        Self::try_new_with_tier(data, full_values_len, buffers, ascii, Tier::detect())
+    }
+
+    pub(crate) fn try_new_with_tier(
+        data: &'a [u8],
+        full_values_len: usize,
+        buffers: &'a mut ColumnChunkBuffers,
+        ascii: bool,
+        tier: Tier,
+    ) -> ParquetResult<Self> {
+        let values = DeltaLengthValues::try_new_with_logical_len(data, full_values_len, tier)?;
+        Ok(Self { buffers, values, ascii })
+    }
+
+    #[inline(always)]
+    fn push_packs(&mut self, n_packs: usize) -> ParquetResult<()> {
+        let mut entries = self.entries();
+        let (tier, ascii) = (self.values.tier, self.ascii);
+        self.values.read_packs(n_packs, |lengths, _| {
+            // SAFETY: the decode paths reserve the entries upfront.
+            unsafe {
+                let res = emit_varchar_slice_aux_only_entries(tier, lengths, ascii, entries);
+                entries = entries.add(lengths.len());
+                res
+            }
+        })?;
+        self.add_entries(n_packs * PACK);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_entries(&mut self, count: usize) -> ParquetResult<()> {
+        let entries = self.entries();
+        let ascii = self.ascii;
+        let (lengths, _) = self.values.take(count)?;
+        for (i, &length) in lengths.iter().enumerate() {
+            let header = (length << 4) | if ascii || length == 0 { 3 } else { 1 };
+            // SAFETY: the decode paths reserve the entries upfront.
+            unsafe { entries.add(i).write_unaligned([header as u64, 0]) };
+        }
+        self.add_entries(count);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn entries(&mut self) -> *mut [u64; 2] {
+        let entries = &mut self.buffers.aux_vec;
+        // SAFETY: the end of the entries is in or right behind their memory.
+        unsafe { entries.as_mut_ptr().add(entries.len()) }.cast()
+    }
+
+    #[inline(always)]
+    fn add_entries(&mut self, count: usize) {
+        let entries = &mut self.buffers.aux_vec;
+        // SAFETY: the decode paths reserved the entries, and the caller wrote them.
+        unsafe { entries.set_len(entries.len() + count * AUX_ENTRY_SIZE) };
+    }
+}
+
+impl Pushable for DeltaLAAuxOnlyDecoder<'_> {
+    fn reserve(&mut self, count: usize) -> ParquetResult<()> {
+        let bytes = count
+            .checked_mul(AUX_ENTRY_SIZE)
+            .ok_or_else(|| fmt_err!(Layout, "requested reserve size exceeds usize limits"))?;
+        make_room(&mut self.buffers.aux_vec, bytes, 1)
+    }
+
+    #[inline]
+    fn push(&mut self) -> ParquetResult<()> {
+        if self.values.index == PACK {
+            self.values.load_pack()?;
+        }
+        self.write_entries(1)
+    }
+
+    #[inline]
+    fn push_null(&mut self) -> ParquetResult<()> {
+        self.push_nulls(1)
+    }
+
+    #[inline(always)]
+    fn push_nulls(&mut self, count: usize) -> ParquetResult<()> {
+        let entries = self.entries();
+        let tier = self.values.tier;
+        // SAFETY: the decode paths reserve the entries upfront.
+        unsafe { fill_null_entries(tier, entries, count) };
         self.add_entries(count);
         Ok(())
     }
@@ -2619,5 +3087,135 @@ mod tests {
                 .collect();
             assert_eq!(expected[read..], actual, "read={read}");
         }
+    }
+
+    #[test]
+    fn test_delta_la_aux_only_all_tiers_partial_prefix_and_validation() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        // 600 strings (> 2 full BATCH_PACKS=256 SIMD batches + pack tail + scalar tail) covering
+        // empty "", short (<=9B), long (>200B), and multi-byte UTF-8.
+        let owned: Vec<String> = (0..600)
+            .map(|i| match i % 7 {
+                0 => String::new(),
+                1 => format!("s{i}"),
+                2 => "123456789".to_string(),
+                3 => "ééé_🚀".to_string(),
+                _ => format!("row_{i}_").repeat(30),
+            })
+            .collect();
+        let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+        let full_page = encode_delta_length_byte_array(&refs);
+        // Find exact end of DELTA_BINARY_PACKED lengths block to construct a truncated prefix-only slice
+        // with ZERO string payload bytes present!
+        let (iter, _) = MiniblockIterator::<u32>::try_new(&full_page).unwrap();
+        let packs = DeltaPacks::new(iter);
+        let prefix_len = packs.end_offset().unwrap();
+        assert!(
+            prefix_len * 10 < full_page.len(),
+            "lengths prefix ({prefix_len}) should be < 10% of full page ({})",
+            full_page.len()
+        );
+        let prefix_only = &full_page[..prefix_len];
+
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            for is_ascii in [false, true] {
+                // 1) Full-page aux-only decode from prefix_only slice with full_values_len == full_page.len().
+                let mut bufs = create_test_buffers(&allocator);
+                let mut dec = DeltaLAAuxOnlyDecoder::try_new_with_tier(
+                    prefix_only,
+                    full_page.len(),
+                    &mut bufs,
+                    is_ascii,
+                    tier,
+                )
+                .unwrap();
+                dec.reserve(owned.len() + 65).unwrap();
+                dec.push_nulls(33).unwrap();
+                dec.push_slice(owned.len()).unwrap();
+                dec.push_nulls(32).unwrap();
+
+                let entries = read_aux_entries(&bufs);
+                assert_eq!(entries.len(), owned.len() + 65);
+                for &(h, p) in &entries[..33] {
+                    assert_eq!(h, SLICE_NULL_HEADER as u64);
+                    assert_eq!(p, 0);
+                }
+                for (i, &(h, p)) in entries[33..33 + owned.len()].iter().enumerate() {
+                    let expected_len = owned[i].len() as u64;
+                    let expected_flags = if is_ascii || expected_len == 0 {
+                        3u64
+                    } else {
+                        1u64
+                    };
+                    assert_eq!(
+                        h,
+                        (expected_len << 4) | expected_flags,
+                        "row={i} tier={tier:?}"
+                    );
+                    assert_eq!(p, 0, "aux-only entry pointer must be 0");
+                }
+                for &(h, p) in &entries[33 + owned.len()..] {
+                    assert_eq!(h, SLICE_NULL_HEADER as u64);
+                    assert_eq!(p, 0);
+                }
+                assert!(bufs.data_vec.is_empty());
+
+                // 2) Position/resume + skip across SIMD packs on prefix_only slice.
+                for split in [0usize, 1, 31, 32, 33, 256, 257, 513, 599] {
+                    let mut b1 = create_test_buffers(&allocator);
+                    let mut d1 = DeltaLAAuxOnlyDecoder::try_new_with_tier(
+                        prefix_only,
+                        full_page.len(),
+                        &mut b1,
+                        is_ascii,
+                        tier,
+                    )
+                    .unwrap();
+                    d1.reserve(split).unwrap();
+                    d1.push_slice(split).unwrap();
+                    let pos = d1.position(split);
+
+                    let mut b2 = create_test_buffers(&allocator);
+                    let mut d2 = DeltaLAAuxOnlyDecoder::try_new_with_tier(
+                        prefix_only,
+                        full_page.len(),
+                        &mut b2,
+                        is_ascii,
+                        tier,
+                    )
+                    .unwrap();
+                    d2.resume(pos).unwrap();
+                    let rest = owned.len() - split;
+                    d2.reserve(rest).unwrap();
+                    d2.skip(split - pos.values).unwrap();
+                    d2.push_slice(rest).unwrap();
+                    let rest_entries = read_aux_entries(&b2);
+                    assert_eq!(rest_entries.len(), rest);
+                    for (j, &(h, p)) in rest_entries.iter().enumerate() {
+                        let expected_len = owned[split + j].len() as u64;
+                        let expected_flags = if is_ascii || expected_len == 0 {
+                            3u64
+                        } else {
+                            1u64
+                        };
+                        assert_eq!(h, (expected_len << 4) | expected_flags);
+                        assert_eq!(p, 0);
+                    }
+                }
+            }
+        }
+
+        // 3) Hostile validation: cumulative string length sum exceeding `full_values_len` must fail cleanly!
+        let mut bad_bufs = create_test_buffers(&allocator);
+        let mut bad_dec =
+            DeltaLAAuxOnlyDecoder::try_new(prefix_only, full_page.len() - 1, &mut bad_bufs, true)
+                .unwrap();
+        bad_dec.reserve(owned.len()).unwrap();
+        assert!(
+            bad_dec.push_slice(owned.len()).is_err(),
+            "lengths sum exceeding full_values_len must fail"
+        );
     }
 }
