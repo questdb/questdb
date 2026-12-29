@@ -236,34 +236,6 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testReleaseAllThatThrowsFreesSlot() throws Exception {
-        // An idle tenant fails to close while the pool releases it: its slot must be free and empty afterwards
-        assertMemoryLeak(() -> {
-            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
-                final TestTenant t0 = pool.get(TOKEN);
-                t0.close();
-                pool.failCloseAfter(0);
-                try {
-                    pool.releaseAll();
-                    Assert.fail("the release must throw");
-                } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "tenant close failed");
-                } finally {
-                    pool.failCloseAfter(-1);
-                }
-
-                assertEverySlotFree(pool);
-                Assert.assertNull(pool.entries().get(TOKEN.getDirName()));
-                Assert.assertTrue(lockAndUnlockInThread(pool));
-                try (TestTenant t = pool.get(TOKEN)) {
-                    Assert.assertNotSame(t0, t);
-                }
-                assertCapacity(pool, 2);
-            }
-        });
-    }
-
-    @Test
     public void testReleaseAllContinuesPastCloseFailureAndDropsEmptyEntries() throws Exception {
         assertMemoryLeak(() -> {
             try (TestPool pool = new TestPool(poolConfiguration(2, 2))) {
@@ -324,6 +296,34 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
                 Assert.assertNull("emptied TOKEN entry must be dropped", pool.entries().get(TOKEN.getDirName()));
                 Assert.assertNull("left-behind tenant must be detached", leftBehind.getEntry());
                 assertEverySlotFree(pool);
+            }
+        });
+    }
+
+    @Test
+    public void testReleaseAllThatThrowsFreesSlot() throws Exception {
+        // An idle tenant fails to close while the pool releases it: its slot must be free and empty afterwards
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
+                final TestTenant t0 = pool.get(TOKEN);
+                t0.close();
+                pool.failCloseAfter(0);
+                try {
+                    pool.releaseAll();
+                    Assert.fail("the release must throw");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "tenant close failed");
+                } finally {
+                    pool.failCloseAfter(-1);
+                }
+
+                assertEverySlotFree(pool);
+                Assert.assertNull(pool.entries().get(TOKEN.getDirName()));
+                Assert.assertTrue(lockAndUnlockInThread(pool));
+                try (TestTenant t = pool.get(TOKEN)) {
+                    Assert.assertNotSame(t0, t);
+                }
+                assertCapacity(pool, 2);
             }
         });
     }

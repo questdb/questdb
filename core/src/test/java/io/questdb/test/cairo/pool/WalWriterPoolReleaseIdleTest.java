@@ -191,7 +191,7 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             @Override
             public boolean close(long fd) {
                 final String path = openFds.remove(fd);
-                final boolean closed = super.close(fd);
+                final boolean isClosed = super.close(fd);
                 if (path != null) {
                     if (failWalCloseNonFatal.get()
                             && isCalledFrom("WalWriter.doClose")
@@ -204,7 +204,7 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                         throw CairoException.critical(0).put("injected view wal close exception");
                     }
                 }
-                return closed;
+                return isClosed;
             }
 
             @Override
