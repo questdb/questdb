@@ -2305,7 +2305,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             closeError = th;
         }
         try {
-            freeIndexers(truncate && !engine.isDurabilityFailed());
+            freeIndexers(truncate && !distressed && !engine.isDurabilityFailed());
         } catch (Throwable th) {
             closeError = recordCloseFailure(closeError, th);
         }
@@ -8675,7 +8675,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         } else {
             for (int i = 0; i < columnCount; i++) {
                 boolean isPositioned = false;
-                if (!engine.isDurabilityFailed()) {
+                if (!distressed && !engine.isDurabilityFailed()) {
                     try {
                         setColumnAppendPosition(i, size, false);
                         isPositioned = true;
@@ -8683,8 +8683,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         closeError = recordCloseFailure(closeError, th);
                     }
                 }
-                // Check !engine.isDurabilityFailed() inside closeColumnBestEffort() per MemoryMA so a primary
-                // column msync EIO that poisons durability prevents truncating its paired secondary column.
+                // Check !distressed && !engine.isDurabilityFailed() inside closeColumnBestEffort() per MemoryMA so a
+                // primary column msync EIO that poisons durability prevents truncating its paired secondary column.
                 closeError = closeColumnBestEffort(closeError, getPrimaryColumn(i), isPositioned);
                 closeError = closeColumnBestEffort(closeError, getSecondaryColumn(i), isPositioned);
             }
@@ -8694,7 +8694,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // composite: same rationale as the columns[] branch above - the composite executor already
             // rewrote these columns' index files through its own writer, so a follower left open across the
             // promotion must not size-truncate them back down to its stale, pre-promotion sizes.
-            releaseIndexerWriters(!composite && !engine.isDurabilityFailed());
+            releaseIndexerWriters(!composite && !distressed && !engine.isDurabilityFailed());
         } catch (Throwable th) {
             closeError = recordCloseFailure(closeError, th);
         }
@@ -8713,7 +8713,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private @Nullable Throwable closeColumnBestEffort(@Nullable Throwable closeError, @Nullable MemoryMA mem, boolean truncate) {
         if (mem != null) {
             try {
-                mem.close(truncate && !engine.isDurabilityFailed());
+                mem.close(truncate && !distressed && !engine.isDurabilityFailed());
             } catch (Throwable th) {
                 return recordCloseFailure(closeError, th);
             }
@@ -12445,7 +12445,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // key/value sizes from before it, so a size-truncating close would cut the composite
                     // executor's rewrite back down to them.
                     try {
-                        if (truncate && !engine.isDurabilityFailed()) {
+                        if (truncate && !distressed && !engine.isDurabilityFailed()) {
                             indexer.releaseIndexWriter();
                         } else {
                             indexer.releaseIndexWriterNoTruncate();

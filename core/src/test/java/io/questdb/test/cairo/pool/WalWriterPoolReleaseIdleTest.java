@@ -179,6 +179,7 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
         final AtomicBoolean failWalCloseNonFatal = new AtomicBoolean();
         final AtomicBoolean failViewWalCloseNonFatal = new AtomicBoolean();
         final AtomicBoolean failWalCtorOpenSync = new AtomicBoolean();
+        final AtomicBoolean failWalRollbackError = new AtomicBoolean();
         final AtomicBoolean isTrackingPostPoisonTruncate = new AtomicBoolean();
         final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
         final CopyOnWriteArrayList<String> postPoisonTruncatedPaths = new CopyOnWriteArrayList<>();
@@ -226,6 +227,10 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                 if (!async && failWalCtorOpenSync.get() && isCalledFrom("WalWriter.openNewSegment")
                         && failWalCtorOpenSync.compareAndSet(true, false)) {
                     throw CairoException.dataSyncFailure(this, 5, "msync", "injected wal ctor open fsync EIO");
+                }
+                if (!async && failWalRollbackError.get() && isCalledFrom("WalWriter.rollback0")
+                        && failWalRollbackError.compareAndSet(true, false)) {
+                    throw new CairoError("injected wal rollback0 Error");
                 }
                 if (!async
                         && (isCalledFrom("WalWriter.doClose") || isCalledFrom("ViewWalWriter.doClose"))
@@ -614,6 +619,37 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                 failWalCloseNonFatal.set(false);
                 engine.resetDurabilityFailure();
             }
+
+            // 8. Checked-out WalWriterTenant.close() (pool != null && entry != null) where cleanupBeforeClose()
+            // throws an Error and super.close() -> doClose(false) throws a non-Error CairoException must preserve
+            // the Error, attach doClose()'s exception as suppressed, release the WAL lock, and expel the slot.
+            execute("CREATE TABLE t_wal_expel (s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken walExpelToken = engine.verifyTableName("t_wal_expel");
+            final String pageCrossingStr = "y".repeat((int) configuration.getDataAppendPageSize() + 1024);
+            final int[] expelWalId = {-1};
+            try {
+                try (WalWriter writer = engine.getWalWriter(walExpelToken)) {
+                    expelWalId[0] = writer.getWalId();
+                    final TableWriter.Row row = writer.newRow(TS_1);
+                    row.putStr(0, pageCrossingStr);
+                    row.append();
+                    // Leave row uncommitted so close() -> cleanupBeforeClose() -> rollback0() rewinds across pages.
+                    failWalRollbackError.set(true);
+                    failWalCloseNonFatal.set(true);
+                }
+                Assert.fail("expected CairoError from checked-out WalWriterTenant.close()");
+            } catch (CairoError expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected wal rollback0 Error");
+                Assert.assertEquals("doClose(false) non-Error must be suppressed under cleanupBeforeClose Error", 1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected wal close non-error exception");
+            } finally {
+                failWalRollbackError.set(false);
+                failWalCloseNonFatal.set(false);
+                engine.resetDurabilityFailure();
+            }
+            Assert.assertTrue(expelWalId[0] > 0);
+            Assert.assertFalse("expelled WalWriter WAL lock must be released", walLocker.isWalLocked(walExpelToken, expelWalId[0]));
+            engine.releaseAllWalWriters();
         });
     }
 

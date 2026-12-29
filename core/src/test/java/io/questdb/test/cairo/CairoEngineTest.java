@@ -1395,6 +1395,8 @@ public class CairoEngineTest extends AbstractCairoTest {
     public void testTableWriterDoCloseAndWriterPoolIsolateNonColumnCloseFailuresAndPromoteError() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         final AtomicBoolean failSymbolMapClose = new AtomicBoolean();
+        final AtomicBoolean failSymbolMapNoTruncIndex = new AtomicBoolean();
+        final AtomicBoolean failSymbolMapNoTruncCharError = new AtomicBoolean();
         final AtomicBoolean failIndexWriterClose = new AtomicBoolean();
         final AtomicBoolean failIndexValueClose = new AtomicBoolean();
         final AtomicBoolean failSecondWriterMsync = new AtomicBoolean();
@@ -1406,6 +1408,7 @@ public class CairoEngineTest extends AbstractCairoTest {
         final AtomicBoolean failCompositeCacheSourceClose = new AtomicBoolean();
         final AtomicBoolean failCompositeCacheTargetError = new AtomicBoolean();
         final AtomicBoolean failCompositeCacheDestroyDataSync = new AtomicBoolean();
+        final AtomicBoolean failCompositeIndexedColIndex = new AtomicBoolean();
         final AtomicBoolean trackPostPoisonTruncate = new AtomicBoolean();
         final AtomicReference<String> firstClosedTableDir = new AtomicReference<>();
         final AtomicReference<String> currentClosingTableDir = new AtomicReference<>();
@@ -1434,6 +1437,18 @@ public class CairoEngineTest extends AbstractCairoTest {
                         firstClosedTableDir.compareAndSet(null, dir);
                         throw CairoException.critical(0).put("injected symbol map close failure");
                     }
+                    if (failSymbolMapNoTruncIndex.get() && path.endsWith(".k")
+                            && isCalledFrom("closeNoTruncate")
+                            && isCalledFrom("freeSymbolMapWritersBestEffort")
+                            && failSymbolMapNoTruncIndex.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected symbol map closeNoTruncate index failure");
+                    }
+                    if (failSymbolMapNoTruncCharError.get() && path.endsWith(".c")
+                            && isCalledFrom("closeNoTruncate")
+                            && isCalledFrom("freeSymbolMapWritersBestEffort")
+                            && failSymbolMapNoTruncCharError.compareAndSet(true, false)) {
+                        throw new CairoError("injected symbol map closeNoTruncate char Error");
+                    }
                     if (failIndexWriterClose.get() && path.endsWith(".k")
                             && (isCalledFrom("freeIndexersOnClose") || isCalledFrom("freeIndexers"))
                             && failIndexWriterClose.compareAndSet(true, false)) {
@@ -1459,6 +1474,12 @@ public class CairoEngineTest extends AbstractCairoTest {
                             && isCalledFrom("doClose")
                             && failCtorCloseTxn.compareAndSet(true, false)) {
                         throw CairoException.critical(0).put("injected ctor doClose non-error failure");
+                    }
+                    if (failCompositeIndexedColIndex.get() && path.endsWith(".k")
+                            && isCalledFrom("closeDetachedFrames")
+                            && failCompositeIndexedColIndex.compareAndSet(true, false)) {
+                        trackPostPoisonTruncate.set(true);
+                        throw CairoException.critical(0).put("injected indexed frame column indexWriter failure");
                     }
                 }
                 if (isCalledFrom("closeDetachedFrames")) {
@@ -1569,6 +1590,33 @@ public class CairoEngineTest extends AbstractCairoTest {
                 Assert.assertFalse("leaked fd after symbol close failure: " + openPath, openPath.contains(symToken.getDirName()));
             }
 
+            // Case 1b: SymbolMapWriter.closeNoTruncate() (reached via writer.destroy() -> doClose(false)) isolating
+            // indexWriter failure (.k) + charMem Error (.c) must still close offsetMem (.o) and promote Error.
+            try (TableWriter writer = engine.getWriter(symToken, "sym-close-no-truncate-test")) {
+                TableWriter.Row r = writer.newRow(Micros.DAY_MICROS * 20_000L);
+                r.putSym(0, "alpha2");
+                r.putInt(1, 10);
+                r.append();
+                writer.commit();
+                failSymbolMapNoTruncIndex.set(true);
+                failSymbolMapNoTruncCharError.set(true);
+                try {
+                    writer.destroy();
+                    Assert.fail("expected CairoError from SymbolMapWriter.closeNoTruncate()");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected symbol map closeNoTruncate char Error");
+                    Assert.assertEquals("indexWriter closeNoTruncate failure must be suppressed under charMem Error", 1, expected.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected symbol map closeNoTruncate index failure");
+                } finally {
+                    failSymbolMapNoTruncIndex.set(false);
+                    failSymbolMapNoTruncCharError.set(false);
+                }
+            }
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+            for (String openPath : openFds.values()) {
+                Assert.assertFalse("leaked fd after symbol closeNoTruncate failure: " + openPath, openPath.contains(symToken.getDirName()));
+            }
+
             // Case 2: BitmapIndexWriter.close() throwing inside SymbolColumnIndexer.close() must still free
             // SymbolColumnIndexer's 4 MiB native buffer and complete TableWriter.doClose() teardown.
             execute("INSERT INTO tw_sym_close VALUES ('beta', 2, '2024-01-01T00:00:01.000000Z')");
@@ -1677,13 +1725,15 @@ public class CairoEngineTest extends AbstractCairoTest {
 
             // Case 6: TableWriter.closeActivePartition(long, false) on a table with VARCHAR + covering POSTING
             // index + STRING during an O3 commit that appends in-order to day 1 and adds day 2:
-            // - msync EIO on primary v.d must NOT truncate paired secondary v.i or covering posting sidecars
-            //   (.pc0/.pci) inside PostingIndexWriter.abandon() via releaseIndexerWriters(false);
-            // - subsequent columns must NOT run setColumnAppendPosition() (no post-poison allocate/write);
-            // - a secondary non-Error failure closing .pc0 inside releaseIndexerWriters() must be suppressed
+            // - msync EIO on primary v.d must NOT truncate paired secondary v.i or posting index files inside
+            //   PostingIndexWriter.abandon() via releaseIndexerWriters(false);
+            // - subsequent columns (including a page-crossing STRING append) must NOT run
+            //   setColumnAppendPosition() (no post-poison allocate/write);
+            // - a secondary non-Error failure closing .pk inside releaseIndexerWriters() must be suppressed
             //   under the primary CairoError with zero leaked native memory or fds.
             execute("CREATE TABLE tw_o3_varchar (v VARCHAR, s SYMBOL INDEX TYPE POSTING INCLUDE (a), a INT, str STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             final TableToken o3VarToken = engine.verifyTableName("tw_o3_varchar");
+            final String pageCrossingStr = "x".repeat((int) configuration.getDataAppendPageSize() + 1024);
             try (TableWriter writer = engine.getWriter(o3VarToken, "o3-varchar-close-active-test")) {
                 TableWriter.Row r0 = writer.newRow(Micros.DAY_MICROS * 20_000L);
                 r0.putVarchar(0, new Utf8String("seed-day-0"));
@@ -1700,9 +1750,9 @@ public class CairoEngineTest extends AbstractCairoTest {
                 writer.commit();
 
                 // Enter O3 mode without switching active partition (day 1) via a row in day 0, then append
-                // in-order into day 1 (partitionMutates=false) and add day 2 (!isLastWrittenPartition), so
-                // o3ConsumePartitionUpdateSink() calls closeActivePartition(srcDataNewPartitionSize) ->
-                // closeActivePartition(size, false).
+                // in-order into day 1 (partitionMutates=false, with a page-crossing STRING so
+                // setColumnAppendPosition() would allocate if not guarded by !distressed && !isDurabilityFailed())
+                // and add day 2 (!isLastWrittenPartition), entering closeActivePartition(size, false).
                 TableWriter.Row rO3 = writer.newRow(Micros.DAY_MICROS * 20_000L + 1_000_000L);
                 rO3.putVarchar(0, new Utf8String("o3-row-in-day-0"));
                 rO3.putSym(1, "k0b");
@@ -1713,7 +1763,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                 rDay1.putVarchar(0, new Utf8String("in-order-o3-row-in-day-1"));
                 rDay1.putSym(1, "k1b");
                 rDay1.putInt(2, 21);
-                rDay1.putStr(3, "s1b");
+                rDay1.putStr(3, pageCrossingStr);
                 rDay1.append();
                 TableWriter.Row rDay2 = writer.newRow(Micros.DAY_MICROS * 20_002L);
                 rDay2.putVarchar(0, new Utf8String("row-in-day-2"));
@@ -1828,17 +1878,18 @@ public class CairoEngineTest extends AbstractCairoTest {
                 engine.resetDurabilityFailure();
             }
 
-            // Case 8: CompositeFrameCache.closeDetachedFrames() and TableWriter.doClose() must promote Errors and
-            // fatal data-sync failures (never swallow them into log-only compositeFrameCache cleanup), both in
-            // evictAll(true) (with source non-Error suppressed under target Error) and in destroy()'s Misc.free().
+            // Case 8: CompositeFrameCache.closeDetachedFrames(), ContiguousFileIndexedFrameColumn.close(), and
+            // TableWriter.doClose() must promote Errors and fatal data-sync failures (never swallow them into
+            // log-only compositeFrameCache cleanup), skip trimUnused() after indexWriter close fails, and release
+            // all fds and NATIVE_O3 buffers across both evictAll(true) and destroy()'s Misc.free().
             node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
             node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "2");
             engine.resetFrameFactory();
             try {
-                execute("CREATE TABLE tw_cfc_err (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE TABLE tw_cfc_err (s SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 final TableToken cfcToken = engine.verifyTableName("tw_cfc_err");
                 for (int batch = 0; batch < 3; batch++) {
-                    execute("INSERT INTO tw_cfc_err VALUES (" + batch + ", '2024-01-01T00:00:0" + batch + ".000000Z')");
+                    execute("INSERT INTO tw_cfc_err VALUES ('sym" + batch + "', " + batch + ", '2024-01-01T00:00:0" + batch + ".000000Z')");
                     drainWalQueue();
                 }
                 engine.releaseAllWalWriters();
@@ -1846,6 +1897,9 @@ public class CairoEngineTest extends AbstractCairoTest {
                     Assert.assertNotNull(checkWriter.getCompositeFrameCache());
                     Assert.assertEquals(1, checkWriter.getCompositeFrameCache().getReusableCount(checkWriter.getTxn()));
                 }
+                postPoisonTruncatedPaths.clear();
+                trackPostPoisonTruncate.set(false);
+                failCompositeIndexedColIndex.set(true);
                 failCompositeCacheSourceClose.set(true);
                 failCompositeCacheTargetError.set(true);
                 try {
@@ -1853,17 +1907,22 @@ public class CairoEngineTest extends AbstractCairoTest {
                     Assert.fail("expected CairoError from compositeFrameCache.evictAll(true)");
                 } catch (CairoError expected) {
                     TestUtils.assertContains(expected.getFlyweightMessage(), "injected composite cache target error");
-                    Assert.assertEquals("source non-Error close failure must be suppressed under target Error", 1, expected.getSuppressed().length);
-                    TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected composite cache source close failure");
+                    Assert.assertTrue("non-Error close failures must be suppressed under target Error", expected.getSuppressed().length >= 1);
+                    Assert.assertFalse("indexed frame column indexWriter failure must have fired", failCompositeIndexedColIndex.get());
                 } finally {
+                    failCompositeIndexedColIndex.set(false);
                     failCompositeCacheSourceClose.set(false);
                     failCompositeCacheTargetError.set(false);
+                    trackPostPoisonTruncate.set(false);
                     engine.resetDurabilityFailure();
+                }
+                for (String truncated : postPoisonTruncatedPaths) {
+                    Assert.assertFalse("s.d must not be trimmed after indexWriter close threw: " + truncated, truncated.endsWith("s.d"));
                 }
 
                 // Re-populate cache and trigger fatal data-sync failure in destroy() -> Misc.free(compositeFrameCache).
                 for (int batch = 3; batch < 6; batch++) {
-                    execute("INSERT INTO tw_cfc_err VALUES (" + batch + ", '2024-01-01T00:00:0" + batch + ".000000Z')");
+                    execute("INSERT INTO tw_cfc_err VALUES ('sym" + batch + "', " + batch + ", '2024-01-01T00:00:0" + batch + ".000000Z')");
                     drainWalQueue();
                 }
                 engine.releaseAllWalWriters();

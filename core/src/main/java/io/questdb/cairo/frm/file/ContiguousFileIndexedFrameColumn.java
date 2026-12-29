@@ -104,6 +104,9 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
             postingSealPurgeSink = null;
             isSealCoveredBySavePoint = null;
             upcomingTableTxn = -1L;
+            if (failure != null) {
+                setTrimOnClose(false);
+            }
             try {
                 super.close();
             } catch (Throwable th) {
