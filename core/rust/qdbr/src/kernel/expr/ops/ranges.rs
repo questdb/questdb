@@ -959,6 +959,143 @@ static KERNELS: [[(KernelFn, BoundSpec); 12]; 14] = [
     bound_pair!(run_doubles_bound, Double, Double),
 ];
 
+/// A resolved single-column integer comparison test ready for direct SIMD bitmask or in-place
+/// sparse evaluation in [`crate::kernel::expr::filter`].
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum DirectIntTest<T> {
+    Always(bool),
+    Eq(T),
+    Ne(T),
+    /// Matches signed `x > below` when `is_inside`, or `x <= below` otherwise.
+    Gt {
+        below: T,
+        is_inside: bool,
+    },
+    /// Matches signed `x.wrapping_sub(start) < end` when `is_inside`, or its complement otherwise.
+    Range {
+        start: T,
+        end: T,
+        is_inside: bool,
+    },
+}
+
+/// Width-erased resolved direct integer comparison test.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum DirectTest {
+    I8(DirectIntTest<i8>),
+    I16(DirectIntTest<i16>),
+    I32(DirectIntTest<i32>),
+    I64(DirectIntTest<i64>),
+}
+
+macro_rules! resolve_direct_int {
+    ($ty:ty as $signed:ident, $passing:expr) => {{
+        let Passing { range, is_inside } = $passing;
+        let Some((first, last)) = range else {
+            return DirectIntTest::Always(!is_inside);
+        };
+        let (first, last) = (first as $signed, last as $signed);
+        if first == last {
+            if is_inside {
+                DirectIntTest::Eq(first)
+            } else {
+                DirectIntTest::Ne(first)
+            }
+        } else if last == <$signed>::MAX && first > <$signed>::MIN {
+            DirectIntTest::Gt { below: first - 1, is_inside }
+        } else {
+            let start = first.wrapping_sub(<$signed>::MIN);
+            match last.wrapping_sub(start).checked_add(1) {
+                Some(end) => DirectIntTest::Range { start, end, is_inside },
+                None => DirectIntTest::Always(is_inside),
+            }
+        }
+    }};
+}
+
+fn direct_int_i8(passing: Passing<i8>) -> DirectIntTest<i8> {
+    resolve_direct_int!(i8 as i8, passing)
+}
+fn direct_int_i16(passing: Passing<i16>) -> DirectIntTest<i16> {
+    resolve_direct_int!(i16 as i16, passing)
+}
+fn direct_int_i32(passing: Passing<i32>) -> DirectIntTest<i32> {
+    resolve_direct_int!(i32 as i32, passing)
+}
+fn direct_int_u32(passing: Passing<u32>) -> DirectIntTest<i32> {
+    resolve_direct_int!(u32 as i32, passing)
+}
+fn direct_int_i64(passing: Passing<i64>) -> DirectIntTest<i64> {
+    resolve_direct_int!(i64 as i64, passing)
+}
+
+/// Resolves a single integer [`BoundSpec`] and its held shared scalar vector into a [`DirectTest`],
+/// returning `Ok(None)` for floating-point bounds.
+pub(crate) fn direct_test(
+    spec: BoundSpec,
+    shared_vec: &Vector,
+) -> KernelResult<Option<DirectTest>> {
+    if !shared_vec.is_scalar() {
+        return Ok(None);
+    }
+    let shared = shared_of(spec.compared, shared_vec)?;
+    Ok(match spec.stored {
+        StoredKind::Byte => Some(DirectTest::I8(direct_int_i8(Passing::<i8>::new(
+            spec.test, shared, false,
+        )))),
+        StoredKind::Short => Some(DirectTest::I16(direct_int_i16(Passing::<i16>::new(
+            spec.test, shared, false,
+        )))),
+        StoredKind::Int => Some(DirectTest::I32(direct_int_i32(Passing::<i32>::new(
+            spec.test, shared, true,
+        )))),
+        StoredKind::Ipv4 => Some(DirectTest::I32(direct_int_u32(Passing::<u32>::new(
+            spec.test, shared, true,
+        )))),
+        StoredKind::Long => Some(DirectTest::I64(direct_int_i64(Passing::<i64>::new(
+            spec.test, shared, true,
+        )))),
+        StoredKind::Float | StoredKind::Double => None,
+    })
+}
+
+/// Resolves a merged integer bound group into a single [`DirectTest`], returning `Ok(None)` for
+/// floats or when any runtime bound cannot intersect into a single range.
+pub(crate) fn direct_test_merged(
+    stored: StoredKind,
+    bounds: &[(BoundSpec, &Vector)],
+) -> KernelResult<Option<DirectTest>> {
+    fn fold<T: Stored>(
+        bounds: &[(BoundSpec, &Vector)],
+        has_null: bool,
+    ) -> KernelResult<Option<Passing<T>>> {
+        let mut combined = Passing::<T> { range: None, is_inside: false };
+        for &(spec, shared_vec) in bounds {
+            if !shared_vec.is_scalar() {
+                return Ok(None);
+            }
+            let shared = shared_of(spec.compared, shared_vec)?;
+            let next = Passing::<T>::new(spec.test, shared, has_null);
+            let Some(merged) = combined.intersect(next) else {
+                return Ok(None);
+            };
+            combined = merged;
+        }
+        Ok(Some(combined))
+    }
+
+    Ok(match stored {
+        StoredKind::Byte => fold::<i8>(bounds, false)?.map(|p| DirectTest::I8(direct_int_i8(p))),
+        StoredKind::Short => {
+            fold::<i16>(bounds, false)?.map(|p| DirectTest::I16(direct_int_i16(p)))
+        }
+        StoredKind::Int => fold::<i32>(bounds, true)?.map(|p| DirectTest::I32(direct_int_i32(p))),
+        StoredKind::Ipv4 => fold::<u32>(bounds, true)?.map(|p| DirectTest::I32(direct_int_u32(p))),
+        StoredKind::Long => fold::<i64>(bounds, true)?.map(|p| DirectTest::I64(direct_int_i64(p))),
+        StoredKind::Float | StoredKind::Double => None,
+    })
+}
+
 /// Returns the [`BoundSpec`] of `run` when it is a range kernel from [`with_shared`].
 pub fn bound_spec(run: KernelFn) -> Option<BoundSpec> {
     for group in &KERNELS {
@@ -1070,7 +1207,11 @@ pub fn with_shared(
     if let Some(conversion) = conversions.get_mut(column) {
         *conversion = None;
     }
-    Ok(Kernel { run, ..general })
+    Ok(Kernel {
+        run,
+        role: crate::kernel::expr::registry::Role::Any,
+        ..general
+    })
 }
 
 /// How a column of integers, or of decimals, stores its values.

@@ -126,7 +126,7 @@ impl FilterMaskCapture {
 }
 
 #[derive(Copy, Clone)]
-enum FilterMode {
+pub(crate) enum FilterMode {
     Normal,
     CountOnly,
     CaptureMask(*mut FilterMaskCapture),
@@ -134,6 +134,13 @@ enum FilterMode {
 
 thread_local! {
     static FILTER_MODE: StdCell<FilterMode> = const { StdCell::new(FilterMode::Normal) };
+}
+
+/// Returns the active filter mode on the current thread (read once per filter batch to avoid
+/// repeated TLS lookups on hot filter paths).
+#[inline(always)]
+pub(crate) fn filter_mode() -> FilterMode {
+    FILTER_MODE.with(StdCell::get)
 }
 
 /// Restores the previous thread-local filter capture mode on drop.
@@ -165,12 +172,6 @@ pub(crate) unsafe fn enter_capture_mask(capture: &mut FilterMaskCapture) -> Filt
     FilterModeGuard { prev }
 }
 
-/// Returns whether the current thread is running a count-only filter pass.
-#[inline(always)]
-pub(crate) fn is_count_only() -> bool {
-    FILTER_MODE.with(|mode| matches!(mode.get(), FilterMode::CountOnly))
-}
-
 #[inline(always)]
 fn active_capture_ptr() -> Option<*mut FilterMaskCapture> {
     FILTER_MODE.with(|mode| match mode.get() {
@@ -182,10 +183,152 @@ fn active_capture_ptr() -> Option<*mut FilterMaskCapture> {
 /// Records an empty slice of `rows` rows in any active filter mask capture.
 #[inline(always)]
 pub fn capture_empty(rows: usize) {
-    if let Some(capture_ptr) = active_capture_ptr() {
+    capture_empty_in_mode(filter_mode(), rows);
+}
+
+#[inline(always)]
+pub(crate) fn capture_empty_in_mode(mode: FilterMode, rows: usize) {
+    if let FilterMode::CaptureMask(capture_ptr) = mode {
         // SAFETY: caller of `enter_capture_mask` keeps `capture_ptr` live on this thread.
         unsafe { (*capture_ptr).fill_const(false, rows) };
     }
+}
+
+/// Emits surviving row numbers (offset by `first`) directly from 64-row bitmask `words` for
+/// `0..rows` into `target`, handling count-only and bitmask-capture modes in one pass.
+pub(crate) fn emit_mask_words(
+    tier: Tier,
+    words: &[u64],
+    rows: usize,
+    kept_count: usize,
+    first: u32,
+    target: &mut [u32],
+    mode: FilterMode,
+) -> KernelResult<usize> {
+    if matches!(mode, FilterMode::CountOnly) {
+        return Ok(kept_count);
+    }
+    if target.len() < rows {
+        return Err(KernelError::invalid("no room for the rows of a selection"));
+    }
+    if kept_count == 0 {
+        capture_empty_in_mode(mode, rows);
+        return Ok(0);
+    }
+    if let FilterMode::CaptureMask(capture_ptr) = mode {
+        // SAFETY: caller of `enter_capture_mask` keeps `capture_ptr` live on this thread.
+        let capture = unsafe { &mut *capture_ptr };
+        if capture.can_append(rows) {
+            let full = rows / WORD;
+            let rem = rows % WORD;
+            for &word in &words[..full] {
+                capture.push_word(word, WORD);
+            }
+            if rem > 0 {
+                capture.push_word(words[full] & first_rows(rem), rem);
+            }
+        } else {
+            capture.is_valid = false;
+        }
+    }
+    Ok(dispatch(tier, EmitMaskWords { words, rows, first, target }))
+}
+
+struct EmitMaskWords<'a> {
+    words: &'a [u64],
+    rows: usize,
+    first: u32,
+    target: &'a mut [u32],
+}
+
+impl SimdTask for EmitMaskWords<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> usize {
+        let Self { words, rows, first, target } = self;
+        let mut list = RowList::from_row(first, target);
+        let full = rows / WORD;
+        for (at, &word) in words[..full].iter().enumerate() {
+            if word != 0 {
+                list.put(simd, word, at * WORD);
+            }
+        }
+        let rem = rows % WORD;
+        if rem > 0 {
+            let word = words[full] & first_rows(rem);
+            if word != 0 {
+                list.put(simd, word, full * WORD);
+            }
+        }
+        list.count()
+    }
+}
+
+/// Appends the set bits of 64-row bitmask `words` for `0..rows` directly into `out`.
+pub(crate) fn select_mask_words(
+    tier: Tier,
+    words: &[u64],
+    rows: usize,
+    kept_count: usize,
+    out: &mut AcVec<u32>,
+) -> KernelResult<()> {
+    dispatch(tier, SelectMaskWords { words, rows, kept_count, out })
+}
+
+struct SelectMaskWords<'a> {
+    words: &'a [u64],
+    rows: usize,
+    kept_count: usize,
+    out: &'a mut AcVec<u32>,
+}
+
+impl SimdTask for SelectMaskWords<'_> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
+        let Self { words, rows, kept_count, out } = self;
+        let mut list = RowList::behind(out, kept_count)?;
+        let full = rows / WORD;
+        for (at, &word) in words[..full].iter().enumerate() {
+            if word != 0 {
+                list.put(simd, word, at * WORD);
+            }
+        }
+        let rem = rows % WORD;
+        if rem > 0 {
+            let word = words[full] & first_rows(rem);
+            if word != 0 {
+                list.put(simd, word, full * WORD);
+            }
+        }
+        let added = list.count();
+        // SAFETY: `RowList::behind` reserved `kept_count + WORD` and wrote `added` rows.
+        unsafe { out.set_len(out.len() + added) };
+        Ok(())
+    }
+}
+
+/// Writes the rows of `sel` (offset by `first`) into `target`, reading `mode` without a TLS lookup.
+pub(crate) fn copy_from_in_mode(
+    sel: Sel,
+    first: u32,
+    target: &mut [u32],
+    mode: FilterMode,
+) -> KernelResult<usize> {
+    if matches!(mode, FilterMode::CountOnly) {
+        return Ok(sel.len());
+    }
+    if let FilterMode::CaptureMask(capture_ptr) = mode {
+        // SAFETY: caller of `enter_capture_mask` keeps `capture_ptr` live on this thread.
+        let capture = unsafe { &mut *capture_ptr };
+        match sel {
+            Sel::All(rows) => capture.fill_const(true, rows),
+            Sel::Rows(_) => capture.is_valid = false,
+        }
+    }
+    copy_from_raw(sel, first, target)
 }
 
 /// The test of a BOOLEAN condition: Java reads a BOOLEAN as `byte == 1`.

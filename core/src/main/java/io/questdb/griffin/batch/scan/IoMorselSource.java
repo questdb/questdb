@@ -254,7 +254,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         final ColumnWindow window = payloadColumns.size() > 0 ? advancePayload(rows, first) : null;
         final int count = Math.min(batchRows, isBackward ? first - payloadLo + 1 : payloadHi - first);
         final long copied = lateFilter.mapFilterColumns(output, batch, metadata, first, isBackward ? -1 : 1, count,
-                LateFilterRows.isSparseWindow(size, current.window.getRowCount()));
+                LateFilterRows.isSparseWindow(size, current.window.getRowCount()), payloadColumns);
         if (copied > 0 && metrics != null) {
             metrics.addMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES, copied);
         }
@@ -475,6 +475,15 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     public void openLateFilter(LateFilterRows filter, @Nullable MemoryTracker memoryTracker) {
         lateFilter = filter;
         buildPayloadColumns(filter.columns, scan.earlyColumns(), payloadColumns);
+        if (filter.auxOnlyColumns != null) {
+            final IntHashSet early = scan.earlyColumns();
+            for (int i = 0, n = filter.auxOnlyColumns.size(); i < n; i++) {
+                final int col = filter.auxOnlyColumns.get(i);
+                if (!scan.isAuxOnly(col) && (early == null || early.contains(col))) {
+                    payloadColumns.add(col);
+                }
+            }
+        }
     }
 
     @Override
@@ -949,8 +958,8 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     }
 
     /**
-     * Whether a row of the payload columns takes no fewer bytes than one of the columns of the late filter, as reading
-     * a narrower payload apart saves at most half of a small read; the bytes of a column of variable size no window
+     * Whether a row of the payload columns takes at least half as many bytes as one of the columns of the late filter
+     * (saving at least a third of total read bytes when selective); the bytes of a column of variable size no window
      * has measured are unknown, and pass. A column the windows leave unread, see {@link #isUnread}, takes none.
      */
     private boolean isPayloadWide() {
@@ -966,13 +975,17 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             final long columnBytes = columnRowBytes.getQuick(i);
             if (!payloadColumns.contains(i)) {
                 filterBytes += columnBytes;
-            } else if (columnBytes == 0) {
-                return true;
             } else {
+                if (lateFilter != null && lateFilter.isAuxOnly(i)) {
+                    filterBytes += ColumnType.getDriver(metadata.getColumnType(i)).auxRowsToBytes(1);
+                }
+                if (columnBytes == 0) {
+                    return true;
+                }
                 payloadBytes += columnBytes;
             }
         }
-        return payloadBytes >= filterBytes;
+        return payloadBytes * 2 >= filterBytes;
     }
 
     /**
@@ -1017,8 +1030,11 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             if (window.isRead(i)) {
                 final long columnBytes = window.getDataSize(i) + window.getAuxSize(i);
                 bytes += columnBytes;
-                if (isVariableWidth(i)) {
+                if (isVariableWidth(i) && !window.isAuxOnly(i)) {
                     columnRowBytes.setQuick(i, Math.max(1, (columnBytes + rows - 1) / rows));
+                } else if (storage.isLate && window.isAuxOnly(i) && payloadColumns.contains(i)) {
+                    final long auxBytes = ColumnType.getDriver(metadata.getColumnType(i)).auxRowsToBytes(1);
+                    bytes += rows * Math.max(0, estimatedRowBytes(i) - auxBytes);
                 }
             } else if (!window.isAbsent(i)) {
                 bytes += rows * estimatedRowBytes(i);
@@ -1136,6 +1152,9 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             if (payloadColumns.contains(i)) {
                 payloadBytes += estimatedRowBytes(i);
+                if (lateFilter != null && lateFilter.isAuxOnly(i)) {
+                    filterBytes += ColumnType.getDriver(metadata.getColumnType(i)).auxRowsToBytes(1);
+                }
             } else {
                 filterBytes += estimatedRowBytes(i);
             }
@@ -1316,7 +1335,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         storage.isLate = isLate;
         storage.isPrefilter = isPrefilter;
         final IntHashSet cols = isPrefilter ? prefilterColumns : (isLate ? lateFilter.columns : scan.earlyColumns());
-        storage.window.read(partition, lo, hi, cols, before);
+        storage.window.read(partition, lo, hi, cols, isLate ? lateFilter.auxOnlyColumns : null, before);
     }
 
     private boolean isNextWindowPrefiltered() {

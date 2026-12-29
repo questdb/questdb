@@ -44,19 +44,24 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::adaptive::{Adaptive, Traits};
 use crate::kernel::expr::eval::{arg_at, Batch, Evaluator, Memory, SelId, BLENDED_WORK};
-use crate::kernel::expr::input;
+use crate::kernel::expr::input::{self, ColumnDesc, VARCHAR_NULL};
 use crate::kernel::expr::keyed;
-use crate::kernel::expr::ops::ranges::{self, BoundSpec, Test};
-use crate::kernel::expr::program::{volatility, Program};
+use crate::kernel::expr::ops::ranges::{self, BoundSpec, DirectIntTest, DirectTest, Test};
+use crate::kernel::expr::program::{flags, volatility, Program};
 use crate::kernel::expr::registers;
-use crate::kernel::expr::registry::{Cx, Op, Scope};
-use crate::kernel::expr::rows;
+use crate::kernel::expr::registry::{Cx, Op, Role, Scope};
+use crate::kernel::expr::rows::{self, FilterMode, MAX_MASK_WORDS};
 use crate::kernel::expr::state::Known;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::vector::{Sel, Vector};
+use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::simd::{dispatch, first_rows, RowList, Simd, SimdTask, Tier, WORD};
+use crate::kernel::BATCH_ROWS;
 use alloc_checked::claim::Claim;
-use std::simd::{mask8x64, u8x64, Select};
+use std::mem::{align_of, size_of};
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::{mask8x64, u8x64, Select, Simd as StdSimd};
+use std::slice;
 use std::time::Instant;
 
 /// The rows that measure a conjunct which no row of its batch reaches.
@@ -79,10 +84,35 @@ const MAX_MERGED_GROUP: usize = 8;
 struct RangeBound {
     spec: BoundSpec,
     column: u32,
+    col_ty: SqlType,
     column_instr: u16,
     shared_instr: u16,
     /// Bitmask of conjunct places in the mergeable group (>= 2 bits set), or `0` when ungrouped.
     group_mask: u64,
+}
+
+/// Compile-time recognized single-column predicate eligible for direct single-pass SIMD bitmask
+/// (on dense `Sel::All`) and in-place sparse compaction (on `Sel::Rows`) without intermediate
+/// BOOLEAN vector materialization.
+#[derive(Copy, Clone)]
+enum DirectPred {
+    /// Integer `ranges::BoundSpec` comparison against a held shared scalar.
+    Range {
+        spec: BoundSpec,
+        column: u32,
+        col_ty: SqlType,
+        shared_instr: u16,
+    },
+    /// Same-width fixed-size equality/inequality (`Role::DirectEq`) against a held scalar.
+    SameEq {
+        width: u8,
+        column: u32,
+        col_ty: SqlType,
+        shared_instr: u16,
+        is_negated: bool,
+    },
+    /// `VARCHAR` column `IS NULL` (`is_negated = false`) or `IS NOT NULL` (`is_negated = true`).
+    VarcharNull { column: u32, is_negated: bool },
 }
 
 /// A conjunct of a filter.
@@ -100,6 +130,7 @@ pub struct Conjunct {
     /// The column that alone decides what the conjunct is for a row, and its type.
     pub column: Option<(u32, SqlType)>,
     bound: Option<RangeBound>,
+    direct: Option<DirectPred>,
 }
 
 impl Claim for Conjunct {}
@@ -440,12 +471,26 @@ pub fn conjuncts(program: &Program, allocator: &QdbAllocator) -> KernelResult<Ac
         |at| {
             let instr = program.instr(at as usize)?;
             let Reads { is_volatile, column } = Reads::of(program, at, allocator)?;
-            let traits = Traits {
+            let width = column
+                .map(|(_, ty)| {
+                    if ty.is_variable() {
+                        16u8
+                    } else {
+                        ty.vector_width().unwrap_or(8).min(32) as u8
+                    }
+                })
+                .unwrap_or(8);
+            let mut traits = Traits {
                 is_movable: index < MAX_NAMED && !is_volatile && !instr.can_fail,
                 is_narrowing: is_volatile || instr.can_fail || instr.work > BLENDED_WORK,
+                width,
             };
             let place = conjuncts.len();
             let bound = detect_bound(program, place, at, traits)?;
+            let direct = detect_direct(program, at, traits, bound)?;
+            if matches!(direct, Some(DirectPred::VarcharNull { .. })) {
+                traits.is_narrowing = false;
+            }
             conjuncts.push(Conjunct {
                 instr: at,
                 index,
@@ -454,6 +499,7 @@ pub fn conjuncts(program: &Program, allocator: &QdbAllocator) -> KernelResult<Ac
                 is_volatile,
                 column,
                 bound,
+                direct,
             })?;
             for_each_conjunct(
                 program,
@@ -500,7 +546,8 @@ fn detect_bound(
     }
     let column_instr = args[spec.column];
     let shared_instr = args[1 - spec.column];
-    let Op::Column { index: column } = program.instr(column_instr as usize)?.op else {
+    let col = program.instr(column_instr as usize)?;
+    let Op::Column { index: column } = col.op else {
         return Ok(None);
     };
     if !program.instr(shared_instr as usize)?.is_held {
@@ -509,10 +556,114 @@ fn detect_bound(
     Ok(Some(RangeBound {
         spec,
         column,
+        col_ty: col.ty,
         column_instr,
         shared_instr,
         group_mask: 0,
     }))
+}
+
+/// Recognizes a single-column infallible non-volatile predicate eligible for direct bitmask /
+/// in-place sparse evaluation.
+fn detect_direct(
+    program: &Program,
+    instr_at: u16,
+    traits: Traits,
+    bound: Option<RangeBound>,
+) -> KernelResult<Option<DirectPred>> {
+    if !traits.is_movable {
+        return Ok(None);
+    }
+    let instr = program.instr(instr_at as usize)?;
+    if instr.site.is_some() {
+        return Ok(None);
+    }
+    if let Some(bound) = bound {
+        if !matches!(
+            bound.spec.stored(),
+            ranges::StoredKind::Float | ranges::StoredKind::Double
+        ) {
+            return Ok(Some(DirectPred::Range {
+                spec: bound.spec,
+                column: bound.column,
+                col_ty: bound.col_ty,
+                shared_instr: bound.shared_instr,
+            }));
+        }
+        return Ok(None);
+    }
+    match instr.op {
+        Op::Kernel(kernel) => {
+            if let Some(spec) = ranges::bound_spec(kernel.run) {
+                if !matches!(
+                    spec.stored(),
+                    ranges::StoredKind::Float | ranges::StoredKind::Double
+                ) {
+                    let args = program.args(instr);
+                    if args.len() == 2 {
+                        let col = program.instr(args[spec.column] as usize)?;
+                        let shared_instr = args[1 - spec.column];
+                        if let Op::Column { index: column } = col.op {
+                            if program.instr(shared_instr as usize)?.is_held {
+                                return Ok(Some(DirectPred::Range {
+                                    spec,
+                                    column,
+                                    col_ty: col.ty,
+                                    shared_instr,
+                                }));
+                            }
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            if let Role::DirectEq { width, is_negated } = kernel.role {
+                let args = program.args(instr);
+                if args.len() == 2 {
+                    for col_side in 0..2 {
+                        let col = program.instr(args[col_side] as usize)?;
+                        let shared_instr = args[1 - col_side];
+                        let shared = program.instr(shared_instr as usize)?;
+                        if let Op::Column { index: column } = col.op {
+                            if shared.is_held
+                                && !col.ty.is_variable()
+                                && col.ty.vector_width() == Some(width as usize)
+                                && !shared.ty.is_variable()
+                                && shared.ty.vector_width() == Some(width as usize)
+                            {
+                                return Ok(Some(DirectPred::SameEq {
+                                    width,
+                                    column,
+                                    col_ty: col.ty,
+                                    shared_instr,
+                                    is_negated,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Op::Prepared(preparer) if preparer.is_varchar_null => {
+            if let Some(key) = preparer.column {
+                let args = program.args(instr);
+                if let Some(&col_at) = args.get(key as usize) {
+                    let col = program.instr(col_at as usize)?;
+                    if let Op::Column { index: column } = col.op {
+                        if col.ty == SqlType::VARCHAR {
+                            return Ok(Some(DirectPred::VarcharNull {
+                                column,
+                                is_negated: instr.flags & flags::NEGATED != 0,
+                            }));
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Groups mergeable bounds on the same column and stored type within each contiguous movable
@@ -615,6 +766,7 @@ pub unsafe fn select(
     target: &mut [u32],
 ) -> KernelResult<usize> {
     let Known { proven, candidates, first } = known;
+    let mode = rows::filter_mode();
     let conjuncts = batch.program.conjuncts();
     let rows = batch.rows;
     if batch.program.order().has_conditions() && rows > 0 {
@@ -626,7 +778,7 @@ pub unsafe fn select(
         // SAFETY: forwarded to the caller.
         unsafe { evaluator.evaluate(root, batch, memory) }?;
         let root = memory.vector(root)?;
-        if rows::is_count_only() {
+        if matches!(mode, FilterMode::CountOnly) {
             return rows::count(evaluator.tier(), root, Sel::All(rows));
         }
         return rows::select_from(evaluator.tier(), root, Sel::All(rows), first, target);
@@ -658,19 +810,35 @@ pub unsafe fn select(
     let mut merged = memory.registers.merged(batch.program)?;
     let mut sel = SelId::All;
     let mut kept = Kept::All;
+    let mut mask_words = [0u64; MAX_MASK_WORDS];
+    let mut has_mask = false;
+    let mut mask_count = rows;
     if let Some(candidates) = candidates {
         let count = candidates.count(rows);
         if count == 0 {
-            rows::capture_empty(rows);
+            rows::capture_empty_in_mode(mode, rows);
             return Ok(0);
         }
         if count * FEW < rows {
             sel = evaluator
                 .narrow_with(|tier, buffer| candidates.select(tier, rows, count, buffer))?;
         } else if count < rows {
-            let [left, _] = &mut merged;
-            candidates.write(evaluator.tier(), rows, left)?;
-            kept = Kept::Merged(0);
+            if rows <= BATCH_ROWS {
+                let full = rows / WORD;
+                for (w, slot) in mask_words[..full].iter_mut().enumerate() {
+                    *slot = candidates.word(w * WORD);
+                }
+                let rem = rows % WORD;
+                if rem > 0 {
+                    mask_words[full] = candidates.word(full * WORD) & first_rows(rem);
+                }
+                has_mask = true;
+                mask_count = count;
+            } else {
+                let [left, _] = &mut merged;
+                candidates.write(evaluator.tier(), rows, left)?;
+                kept = Kept::Merged(0);
+            }
         }
     }
     let mut remaining = 0usize;
@@ -700,14 +868,173 @@ pub unsafe fn select(
         remaining -= 1;
         let instr = conjunct.instr;
         let is_narrowing = conjunct.traits.is_narrowing || batch.is_fallible(instr);
-        if !matches!(kept, Kept::All) && is_narrowing {
-            let left = kept.rows(&merged, memory)?;
-            sel = evaluator.narrow(sel, rows, left)?;
-            kept = Kept::All;
-            debug_assert!(!evaluator.sel(sel, rows)?.is_empty());
-            sel = evaluator.compact_selection(sel)?;
+        if is_narrowing {
+            if has_mask {
+                if mask_count < rows {
+                    sel = evaluator.narrow_with(|tier, buffer| {
+                        rows::select_mask_words(tier, &mask_words, rows, mask_count, buffer)
+                    })?;
+                    sel = evaluator.compact_selection(sel)?;
+                }
+                has_mask = false;
+                kept = Kept::All;
+            } else if !matches!(kept, Kept::All) {
+                let left = kept.rows(&merged, memory)?;
+                sel = evaluator.narrow(sel, rows, left)?;
+                kept = Kept::All;
+                debug_assert!(!evaluator.sel(sel, rows)?.is_empty());
+                sel = evaluator.compact_selection(sel)?;
+            }
         }
-        let kept_count: Option<usize> = if merged_leaders & bit != 0 {
+        let is_merged = merged_leaders & bit != 0;
+        let can_try_direct = !is_written_order
+            && rows > 0
+            && rows <= BATCH_ROWS
+            && matches!(kept, Kept::All)
+            && !batch.has_ready_dict_table(instr);
+        if can_try_direct {
+            let direct_op = if is_merged {
+                let group_mask = conjunct.bound.map_or(0, |b| b.group_mask);
+                let members = bit | (group_mask & merged_followers);
+                resolve_direct_merged(conjuncts, members, batch, memory)?
+            } else if let Some(pred) = conjunct.direct {
+                resolve_direct_pred(pred, batch, memory)?
+            } else {
+                None
+            };
+            if let Some(op) = direct_op {
+                let is_timed = timed == Some(place);
+                let preserve_before = timed.is_some_and(|t| t > place);
+                match sel {
+                    SelId::All => {
+                        let before_mask = (has_mask && preserve_before).then_some(mask_words);
+                        let start = is_timed.then(Instant::now);
+                        // SAFETY: `resolve_direct_*` validated every pointer, alignment, and bound.
+                        let (new_count, own_kept) = unsafe {
+                            eval_direct_dense(
+                                evaluator.tier(),
+                                op,
+                                rows,
+                                has_mask,
+                                is_timed,
+                                &mut mask_words,
+                            )
+                        };
+                        if let Some(start) = start {
+                            let nanos = start.elapsed().as_nanos() as u64;
+                            sample = Some(Sample { rows, kept: own_kept, nanos });
+                        }
+                        if new_count == 0 {
+                            let before_sel = if let Some(prev_words) = before_mask {
+                                evaluator.narrow_with(|tier, buf| {
+                                    rows::select_mask_words(
+                                        tier,
+                                        &prev_words,
+                                        rows,
+                                        mask_count,
+                                        buf,
+                                    )
+                                })?
+                            } else {
+                                SelId::All
+                            };
+                            // SAFETY: forwarded to the caller.
+                            return unsafe {
+                                exit_empty(
+                                    adaptive,
+                                    &mut sample,
+                                    timed,
+                                    place + 1,
+                                    before_sel,
+                                    rows,
+                                    mode,
+                                    conjuncts,
+                                    merged_leaders,
+                                    merged_followers,
+                                    evaluator,
+                                    batch,
+                                    memory,
+                                )
+                            };
+                        }
+                        if new_count == rows {
+                            has_mask = false;
+                            mask_count = rows;
+                        } else if remaining > 0 && new_count * SPARSE_NARROW <= rows {
+                            sel = evaluator.narrow_with(|tier, buf| {
+                                rows::select_mask_words(tier, &mask_words, rows, new_count, buf)
+                            })?;
+                            sel = evaluator.compact_selection(sel)?;
+                            has_mask = false;
+                        } else {
+                            has_mask = true;
+                            mask_count = new_count;
+                        }
+                        continue;
+                    }
+                    SelId::Pool(pool_id) => {
+                        let before_len = evaluator.sel(sel, rows)?.len();
+                        let start = is_timed.then(Instant::now);
+                        let (new_sel, new_count) = if preserve_before {
+                            let mut kept_n = 0usize;
+                            let next = evaluator.narrow_from_pool(pool_id, |src, dst| {
+                                dst.reserve(src.len())?;
+                                // SAFETY: `resolve_direct_*` validated bounds for all `row < rows`.
+                                kept_n = unsafe { eval_direct_sparse_copy(op, src, dst) };
+                                Ok(())
+                            })?;
+                            (next, kept_n)
+                        } else {
+                            let buf = evaluator.sel_mut(pool_id)?;
+                            // SAFETY: `resolve_direct_*` validated bounds for all `row < rows`.
+                            let kept_n = unsafe { eval_direct_sparse_in_place(op, buf) };
+                            (sel, kept_n)
+                        };
+                        if let Some(start) = start {
+                            let nanos = start.elapsed().as_nanos() as u64;
+                            sample = Some(Sample { rows: before_len, kept: new_count, nanos });
+                        }
+                        if new_count == 0 {
+                            // SAFETY: forwarded to the caller.
+                            return unsafe {
+                                exit_empty(
+                                    adaptive,
+                                    &mut sample,
+                                    timed,
+                                    place + 1,
+                                    sel,
+                                    rows,
+                                    mode,
+                                    conjuncts,
+                                    merged_leaders,
+                                    merged_followers,
+                                    evaluator,
+                                    batch,
+                                    memory,
+                                )
+                            };
+                        }
+                        if preserve_before {
+                            sel = evaluator.compact_selection(new_sel)?;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if has_mask {
+            flush_mask(
+                evaluator,
+                rows,
+                &mask_words,
+                mask_count,
+                &mut sel,
+                &mut kept,
+                &mut merged,
+                &mut has_mask,
+            )?;
+        }
+        let kept_count: Option<usize> = if is_merged {
             let group_mask = conjunct.bound.map_or(0, |b| b.group_mask);
             let members = bit | (group_mask & merged_followers);
             let start = (timed == Some(place)).then(Instant::now);
@@ -846,6 +1173,7 @@ pub unsafe fn select(
                         place + 1,
                         sel,
                         rows,
+                        mode,
                         conjuncts,
                         merged_leaders,
                         merged_followers,
@@ -868,8 +1196,19 @@ pub unsafe fn select(
     if let Some(sample) = sample {
         adaptive.record(sample.rows, sample.kept, sample.nanos);
     }
+    if has_mask {
+        return rows::emit_mask_words(
+            evaluator.tier(),
+            &mask_words,
+            rows,
+            mask_count,
+            first,
+            target,
+            mode,
+        );
+    }
     let sel = evaluator.sel(sel, rows)?;
-    if rows::is_count_only() {
+    if matches!(mode, FilterMode::CountOnly) {
         return match kept {
             Kept::All => Ok(sel.len()),
             _ => rows::count(evaluator.tier(), kept.rows(&merged, memory)?, sel),
@@ -877,7 +1216,7 @@ pub unsafe fn select(
     }
     match kept {
         // no conjunct had anything to drop
-        Kept::All => rows::copy_from(sel, first, target),
+        Kept::All => rows::copy_from_in_mode(sel, first, target, mode),
         _ => rows::select_from(
             evaluator.tier(),
             kept.rows(&merged, memory)?,
@@ -1096,6 +1435,7 @@ unsafe fn exit_empty(
     unreached_from: usize,
     before_sel: SelId,
     rows: usize,
+    mode: FilterMode,
     conjuncts: &[Conjunct],
     merged_leaders: u64,
     merged_followers: u64,
@@ -1137,7 +1477,7 @@ unsafe fn exit_empty(
             adaptive.record(sample.rows, sample.kept, sample.nanos);
         }
     }
-    rows::capture_empty(rows);
+    rows::capture_empty_in_mode(mode, rows);
     Ok(0)
 }
 
@@ -1275,4 +1615,874 @@ unsafe fn time_merged(
 /// Whether every operand of the ANDs in `conjunct` is in `proven`.
 fn is_proven(proven: u64, conjunct: &Conjunct) -> bool {
     conjunct.bit().is_some_and(|bit| proven & bit != 0)
+}
+
+/// Validated runtime column pointer and resolved test ready for direct evaluation.
+#[derive(Copy, Clone)]
+enum DirectOp {
+    Always(bool),
+    I8 {
+        ptr: *const i8,
+        test: DirectIntTest<i8>,
+    },
+    I16 {
+        ptr: *const i16,
+        test: DirectIntTest<i16>,
+    },
+    I32 {
+        ptr: *const i32,
+        test: DirectIntTest<i32>,
+    },
+    I64 {
+        ptr: *const i64,
+        test: DirectIntTest<i64>,
+    },
+    VarcharNull {
+        aux: *const u8,
+        is_negated: bool,
+    },
+}
+
+/// Validates a forward contiguous (`identity_step == 1`, `index == 0`, `error_count == 0`)
+/// fixed-width column descriptor for `rows` rows and returns its typed base pointer.
+#[inline(always)]
+fn direct_fixed_ptr<T>(desc: &ColumnDesc, col_ty: SqlType, rows: usize) -> Option<*const T> {
+    let width = size_of::<T>();
+    if desc.layout != input::layout::FIXED
+        || desc.ty != col_ty.code()
+        || desc.index != 0
+        || desc.identity_step != 1
+        || desc.identity_start < 0
+        || desc.data == 0
+        || desc.error_count != 0
+    {
+        return None;
+    }
+    let width_u64 = width as u64;
+    let from = (desc.identity_start as u64).checked_mul(width_u64)?;
+    let bytes = (rows as u64).checked_mul(width_u64)?;
+    let end = from.checked_add(bytes)?;
+    if end > desc.data_size {
+        return None;
+    }
+    let ptr = desc.data.checked_add(from)?;
+    ptr.checked_add(bytes)?;
+    if !ptr.is_multiple_of(align_of::<T>() as u64) {
+        return None;
+    }
+    Some(ptr as *const T)
+}
+
+/// Validates a forward contiguous `layout::VARCHAR` column descriptor's aux (`.i`) buffer for
+/// `rows` rows without touching `.d` data.
+#[inline(always)]
+fn direct_varchar_aux_ptr(desc: &ColumnDesc, rows: usize) -> Option<*const u8> {
+    const AUX_ENTRY_BYTES: u64 = 16;
+    if !matches!(
+        desc.layout,
+        input::layout::VARCHAR | input::layout::VARCHAR_SLICE
+    ) || desc.ty != SqlType::VARCHAR.code()
+        || desc.index != 0
+        || desc.identity_step != 1
+        || desc.identity_start < 0
+        || desc.aux == 0
+        || desc.error_count != 0
+    {
+        return None;
+    }
+    let from = (desc.identity_start as u64).checked_mul(AUX_ENTRY_BYTES)?;
+    let bytes = (rows as u64).checked_mul(AUX_ENTRY_BYTES)?;
+    let end = from.checked_add(bytes)?;
+    if end > desc.aux_size {
+        return None;
+    }
+    let ptr = desc.aux.checked_add(from)?;
+    ptr.checked_add(bytes)?;
+    if !ptr.is_multiple_of(align_of::<u32>() as u64) {
+        return None;
+    }
+    Some(ptr as *const u8)
+}
+
+#[inline(always)]
+fn bind_direct_test(
+    test: DirectTest,
+    desc: &ColumnDesc,
+    col_ty: SqlType,
+    rows: usize,
+) -> Option<DirectOp> {
+    match test {
+        DirectTest::I8(t) => {
+            let ptr = direct_fixed_ptr::<i8>(desc, col_ty, rows)?;
+            Some(match t {
+                DirectIntTest::Always(v) => DirectOp::Always(v),
+                other => DirectOp::I8 { ptr, test: other },
+            })
+        }
+        DirectTest::I16(t) => {
+            let ptr = direct_fixed_ptr::<i16>(desc, col_ty, rows)?;
+            Some(match t {
+                DirectIntTest::Always(v) => DirectOp::Always(v),
+                other => DirectOp::I16 { ptr, test: other },
+            })
+        }
+        DirectTest::I32(t) => {
+            let ptr = direct_fixed_ptr::<i32>(desc, col_ty, rows)?;
+            Some(match t {
+                DirectIntTest::Always(v) => DirectOp::Always(v),
+                other => DirectOp::I32 { ptr, test: other },
+            })
+        }
+        DirectTest::I64(t) => {
+            let ptr = direct_fixed_ptr::<i64>(desc, col_ty, rows)?;
+            Some(match t {
+                DirectIntTest::Always(v) => DirectOp::Always(v),
+                other => DirectOp::I64 { ptr, test: other },
+            })
+        }
+    }
+}
+
+fn resolve_direct_pred(
+    pred: DirectPred,
+    batch: &Batch,
+    memory: &Memory,
+) -> KernelResult<Option<DirectOp>> {
+    match pred {
+        DirectPred::Range { spec, column, col_ty, shared_instr } => {
+            let Some(desc) = batch.columns.get(column as usize) else {
+                return Ok(None);
+            };
+            let shared_vec = memory.vector(shared_instr)?;
+            let Some(test) = ranges::direct_test(spec, shared_vec)? else {
+                return Ok(None);
+            };
+            Ok(bind_direct_test(test, desc, col_ty, batch.rows))
+        }
+        DirectPred::SameEq { width, column, col_ty, shared_instr, is_negated } => {
+            let Some(desc) = batch.columns.get(column as usize) else {
+                return Ok(None);
+            };
+            let shared_vec = memory.vector(shared_instr)?;
+            if !shared_vec.is_scalar() {
+                return Ok(None);
+            }
+            let test = match width {
+                1 => {
+                    let v = shared_vec.first::<i8>()?;
+                    DirectTest::I8(if is_negated {
+                        DirectIntTest::Ne(v)
+                    } else {
+                        DirectIntTest::Eq(v)
+                    })
+                }
+                2 => {
+                    let v = shared_vec.first::<i16>()?;
+                    DirectTest::I16(if is_negated {
+                        DirectIntTest::Ne(v)
+                    } else {
+                        DirectIntTest::Eq(v)
+                    })
+                }
+                4 => {
+                    let v = shared_vec.first::<i32>()?;
+                    DirectTest::I32(if is_negated {
+                        DirectIntTest::Ne(v)
+                    } else {
+                        DirectIntTest::Eq(v)
+                    })
+                }
+                8 => {
+                    let v = shared_vec.first::<i64>()?;
+                    DirectTest::I64(if is_negated {
+                        DirectIntTest::Ne(v)
+                    } else {
+                        DirectIntTest::Eq(v)
+                    })
+                }
+                _ => return Ok(None),
+            };
+            Ok(bind_direct_test(test, desc, col_ty, batch.rows))
+        }
+        DirectPred::VarcharNull { column, is_negated } => {
+            let Some(desc) = batch.columns.get(column as usize) else {
+                return Ok(None);
+            };
+            let Some(aux) = direct_varchar_aux_ptr(desc, batch.rows) else {
+                return Ok(None);
+            };
+            Ok(Some(DirectOp::VarcharNull { aux, is_negated }))
+        }
+    }
+}
+
+fn resolve_direct_merged(
+    conjuncts: &[Conjunct],
+    members: u64,
+    batch: &Batch,
+    memory: &Memory,
+) -> KernelResult<Option<DirectOp>> {
+    let mut specs = [None; MAX_MERGED_GROUP];
+    let mut count = 0usize;
+    let mut column = 0u32;
+    let mut col_ty = SqlType::INT;
+    let mut stored = None;
+    let mut bits = members;
+    while bits != 0 {
+        let m = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let c = conjunct(conjuncts, m)?;
+        let Some(bound) = c.bound else {
+            return Ok(None);
+        };
+        if matches!(
+            bound.spec.stored(),
+            ranges::StoredKind::Float | ranges::StoredKind::Double
+        ) {
+            return Ok(None);
+        }
+        if count == 0 {
+            column = bound.column;
+            col_ty = bound.col_ty;
+            stored = Some(bound.spec.stored());
+        }
+        specs[count] = Some((bound.spec, bound.shared_instr));
+        count += 1;
+    }
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let Some(desc) = batch.columns.get(column as usize) else {
+        return Ok(None);
+    };
+    let first_spec = specs[0]
+        .ok_or_else(|| KernelError::invalid("empty bound"))?
+        .0;
+    let first_vec = memory.vector(specs[0].unwrap().1)?;
+    let mut bounds_buf = [(first_spec, first_vec); MAX_MERGED_GROUP];
+    for (slot, entry) in bounds_buf.iter_mut().zip(specs[..count].iter()) {
+        let (spec, shared_instr) = entry.ok_or_else(|| KernelError::invalid("missing bound"))?;
+        *slot = (spec, memory.vector(shared_instr)?);
+    }
+    let Some(test) = ranges::direct_test_merged(stored, &bounds_buf[..count])? else {
+        return Ok(None);
+    };
+    Ok(bind_direct_test(test, desc, col_ty, batch.rows))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_mask(
+    evaluator: &mut Evaluator,
+    rows: usize,
+    mask_words: &[u64; MAX_MASK_WORDS],
+    mask_count: usize,
+    sel: &mut SelId,
+    kept: &mut Kept,
+    merged: &mut [Vector; 2],
+    has_mask: &mut bool,
+) -> KernelResult<()> {
+    *has_mask = false;
+    if mask_count == rows {
+        *sel = SelId::All;
+        *kept = Kept::All;
+        return Ok(());
+    }
+    if mask_count * FEW < rows {
+        let narrowed = evaluator.narrow_with(|tier, buf| {
+            rows::select_mask_words(tier, mask_words, rows, mask_count, buf)
+        })?;
+        *sel = evaluator.compact_selection(narrowed)?;
+        *kept = Kept::All;
+        return Ok(());
+    }
+    let [left, _] = merged;
+    let target = left.dense::<u8>(rows)?;
+    let (chunks, tail) = target.as_chunks_mut::<64>();
+    for (w, chunk) in chunks.iter_mut().enumerate() {
+        *chunk = booleans(mask_words[w]);
+    }
+    if !tail.is_empty() {
+        let word = mask_words[chunks.len()] & first_rows(tail.len());
+        tail.copy_from_slice(&booleans(word)[..tail.len()]);
+    }
+    *sel = SelId::All;
+    *kept = Kept::Merged(0);
+    Ok(())
+}
+
+/// Evaluates `op` directly over `0..rows` into 64-row bitmask `mask_words` (ANDing with existing
+/// bits when `has_mask` is true), returning `(new_kept_count, own_kept_count)`.
+///
+/// # Safety
+/// `op` pointers are aligned and valid for `rows` elements.
+unsafe fn eval_direct_dense(
+    tier: Tier,
+    op: DirectOp,
+    rows: usize,
+    has_mask: bool,
+    need_own_count: bool,
+    mask_words: &mut [u64; MAX_MASK_WORDS],
+) -> (usize, usize) {
+    if let DirectOp::Always(val) = op {
+        if !val {
+            return (0, 0);
+        }
+        if has_mask {
+            let full = rows / WORD;
+            let rem = rows % WORD;
+            let mut count = 0usize;
+            for &w in &mask_words[..full] {
+                count += w.count_ones() as usize;
+            }
+            if rem > 0 {
+                count += (mask_words[full] & first_rows(rem)).count_ones() as usize;
+            }
+            return (count, rows);
+        }
+        return (rows, rows);
+    }
+    dispatch(
+        tier,
+        DirectDenseTask { op, rows, has_mask, need_own_count, mask_words },
+    )
+}
+
+struct DirectDenseTask<'a> {
+    op: DirectOp,
+    rows: usize,
+    has_mask: bool,
+    need_own_count: bool,
+    mask_words: &'a mut [u64; MAX_MASK_WORDS],
+}
+
+#[inline(always)]
+fn eval_i8_word<S: Simd>(simd: S, chunk: &[i8; 64], test: DirectIntTest<i8>) -> u64 {
+    // SAFETY: `[i8; 64]` and `[u8; 64]` have identical layout.
+    let uchunk = unsafe { &*(chunk as *const [i8; 64] as *const [u8; 64]) };
+    match test {
+        DirectIntTest::Always(v) => {
+            if v {
+                u64::MAX
+            } else {
+                0
+            }
+        }
+        DirectIntTest::Eq(v) => !simd.ne_mask_u8_64(uchunk, v as u8),
+        DirectIntTest::Ne(v) => simd.ne_mask_u8_64(uchunk, v as u8),
+        DirectIntTest::Gt { below, is_inside } => {
+            let a = StdSimd::<i8, 32>::from_slice(&chunk[0..32]).simd_gt(StdSimd::splat(below));
+            let b = StdSimd::<i8, 32>::from_slice(&chunk[32..64]).simd_gt(StdSimd::splat(below));
+            let m = a.to_bitmask() | (b.to_bitmask() << 32);
+            if is_inside {
+                m
+            } else {
+                !m
+            }
+        }
+        DirectIntTest::Range { start, end, is_inside } => {
+            let s = StdSimd::<i8, 32>::splat(start);
+            let e = StdSimd::<i8, 32>::splat(end);
+            let a = (StdSimd::<i8, 32>::from_slice(&chunk[0..32]) - s).simd_lt(e);
+            let b = (StdSimd::<i8, 32>::from_slice(&chunk[32..64]) - s).simd_lt(e);
+            let m = a.to_bitmask() | (b.to_bitmask() << 32);
+            if is_inside {
+                m
+            } else {
+                !m
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_i16_word<S: Simd>(simd: S, chunk: &[i16; 64], test: DirectIntTest<i16>) -> u64 {
+    // SAFETY: `[i16; 64]` and `[u16; 64]` have identical layout.
+    let uchunk = unsafe { &*(chunk as *const [i16; 64] as *const [u16; 64]) };
+    match test {
+        DirectIntTest::Always(v) => {
+            if v {
+                u64::MAX
+            } else {
+                0
+            }
+        }
+        DirectIntTest::Eq(v) => !simd.ne_mask_u16_64(uchunk, v as u16),
+        DirectIntTest::Ne(v) => simd.ne_mask_u16_64(uchunk, v as u16),
+        DirectIntTest::Gt { below, is_inside } => {
+            let mut m = 0u64;
+            for i in 0..4 {
+                let v = StdSimd::<i16, 16>::from_slice(&chunk[i * 16..(i + 1) * 16]);
+                m |= v.simd_gt(StdSimd::splat(below)).to_bitmask() << (i * 16);
+            }
+            if is_inside {
+                m
+            } else {
+                !m
+            }
+        }
+        DirectIntTest::Range { start, end, is_inside } => {
+            let s = StdSimd::<i16, 16>::splat(start);
+            let e = StdSimd::<i16, 16>::splat(end);
+            let mut m = 0u64;
+            for i in 0..4 {
+                let v = StdSimd::<i16, 16>::from_slice(&chunk[i * 16..(i + 1) * 16]);
+                m |= (v - s).simd_lt(e).to_bitmask() << (i * 16);
+            }
+            if is_inside {
+                m
+            } else {
+                !m
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_i32_word<S: Simd>(simd: S, chunk: &[i32; 64], test: DirectIntTest<i32>) -> u64 {
+    // SAFETY: `[i32; 64]` and `[u32; 64]` have identical layout.
+    let uchunk = unsafe { &*(chunk as *const [i32; 64] as *const [u32; 64]) };
+    match test {
+        DirectIntTest::Always(v) => {
+            if v {
+                u64::MAX
+            } else {
+                0
+            }
+        }
+        DirectIntTest::Eq(v) => !simd.ne_mask_u32_64(uchunk, v as u32),
+        DirectIntTest::Ne(v) => simd.ne_mask_u32_64(uchunk, v as u32),
+        DirectIntTest::Gt { below, is_inside } => {
+            let mut m = 0u64;
+            for i in 0..8 {
+                let v = StdSimd::<i32, 8>::from_slice(&chunk[i * 8..(i + 1) * 8]);
+                m |= v.simd_gt(StdSimd::splat(below)).to_bitmask() << (i * 8);
+            }
+            if is_inside {
+                m
+            } else {
+                !m
+            }
+        }
+        DirectIntTest::Range { start, end, is_inside } => {
+            let s = StdSimd::<i32, 8>::splat(start);
+            let e = StdSimd::<i32, 8>::splat(end);
+            let mut m = 0u64;
+            for i in 0..8 {
+                let v = StdSimd::<i32, 8>::from_slice(&chunk[i * 8..(i + 1) * 8]);
+                m |= (v - s).simd_lt(e).to_bitmask() << (i * 8);
+            }
+            if is_inside {
+                m
+            } else {
+                !m
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_i64_word<S: Simd>(simd: S, chunk: &[i64; 64], test: DirectIntTest<i64>) -> u64 {
+    // SAFETY: `[i64; 64]` and `[u64; 64]` have identical layout.
+    let uchunk = unsafe { &*(chunk as *const [i64; 64] as *const [u64; 64]) };
+    match test {
+        DirectIntTest::Always(v) => {
+            if v {
+                u64::MAX
+            } else {
+                0
+            }
+        }
+        DirectIntTest::Eq(v) => !simd.ne_mask_u64_64(uchunk, v as u64),
+        DirectIntTest::Ne(v) => simd.ne_mask_u64_64(uchunk, v as u64),
+        DirectIntTest::Gt { below, is_inside } => {
+            let mut m = 0u64;
+            for i in 0..16 {
+                let v = StdSimd::<i64, 4>::from_slice(&chunk[i * 4..(i + 1) * 4]);
+                m |= v.simd_gt(StdSimd::splat(below)).to_bitmask() << (i * 4);
+            }
+            if is_inside {
+                m
+            } else {
+                !m
+            }
+        }
+        DirectIntTest::Range { start, end, is_inside } => {
+            let s = StdSimd::<i64, 4>::splat(start);
+            let e = StdSimd::<i64, 4>::splat(end);
+            let mut m = 0u64;
+            for i in 0..16 {
+                let v = StdSimd::<i64, 4>::from_slice(&chunk[i * 4..(i + 1) * 4]);
+                m |= (v - s).simd_lt(e).to_bitmask() << (i * 4);
+            }
+            if is_inside {
+                m
+            } else {
+                !m
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn scalar_test_i8(x: i8, test: DirectIntTest<i8>) -> bool {
+    match test {
+        DirectIntTest::Always(v) => v,
+        DirectIntTest::Eq(v) => x == v,
+        DirectIntTest::Ne(v) => x != v,
+        DirectIntTest::Gt { below, is_inside } => (x > below) == is_inside,
+        DirectIntTest::Range { start, end, is_inside } => {
+            (x.wrapping_sub(start) < end) == is_inside
+        }
+    }
+}
+
+#[inline(always)]
+fn scalar_test_i16(x: i16, test: DirectIntTest<i16>) -> bool {
+    match test {
+        DirectIntTest::Always(v) => v,
+        DirectIntTest::Eq(v) => x == v,
+        DirectIntTest::Ne(v) => x != v,
+        DirectIntTest::Gt { below, is_inside } => (x > below) == is_inside,
+        DirectIntTest::Range { start, end, is_inside } => {
+            (x.wrapping_sub(start) < end) == is_inside
+        }
+    }
+}
+
+#[inline(always)]
+fn scalar_test_i32(x: i32, test: DirectIntTest<i32>) -> bool {
+    match test {
+        DirectIntTest::Always(v) => v,
+        DirectIntTest::Eq(v) => x == v,
+        DirectIntTest::Ne(v) => x != v,
+        DirectIntTest::Gt { below, is_inside } => (x > below) == is_inside,
+        DirectIntTest::Range { start, end, is_inside } => {
+            (x.wrapping_sub(start) < end) == is_inside
+        }
+    }
+}
+
+#[inline(always)]
+fn scalar_test_i64(x: i64, test: DirectIntTest<i64>) -> bool {
+    match test {
+        DirectIntTest::Always(v) => v,
+        DirectIntTest::Eq(v) => x == v,
+        DirectIntTest::Ne(v) => x != v,
+        DirectIntTest::Gt { below, is_inside } => (x > below) == is_inside,
+        DirectIntTest::Range { start, end, is_inside } => {
+            (x.wrapping_sub(start) < end) == is_inside
+        }
+    }
+}
+
+macro_rules! run_direct_dense_int {
+    ($ptr:expr, $rows:expr, $has_mask:expr, $need_own:expr, $mask_words:expr, $word_fn:expr, $scalar_fn:expr) => {{
+        // SAFETY: caller validated `$ptr` for `$rows` aligned elements.
+        let slice = unsafe { slice::from_raw_parts($ptr, $rows) };
+        let (chunks, tail) = slice.as_chunks::<64>();
+        let mut count = 0usize;
+        let mut own = 0usize;
+        if !$has_mask {
+            for (w, chunk) in chunks.iter().enumerate() {
+                let bits = ($word_fn)(chunk);
+                $mask_words[w] = bits;
+                count += bits.count_ones() as usize;
+            }
+            if !tail.is_empty() {
+                let mut bits = 0u64;
+                for (k, &v) in tail.iter().enumerate() {
+                    bits |= u64::from(($scalar_fn)(v)) << k;
+                }
+                $mask_words[chunks.len()] = bits;
+                count += bits.count_ones() as usize;
+            }
+            (count, count)
+        } else if !$need_own {
+            for (w, chunk) in chunks.iter().enumerate() {
+                let prev = $mask_words[w];
+                if prev == 0 {
+                    continue;
+                }
+                let bits = prev & ($word_fn)(chunk);
+                $mask_words[w] = bits;
+                count += bits.count_ones() as usize;
+            }
+            if !tail.is_empty() {
+                let prev = $mask_words[chunks.len()] & first_rows(tail.len());
+                if prev != 0 {
+                    let mut bits = 0u64;
+                    for (k, &v) in tail.iter().enumerate() {
+                        bits |= u64::from(($scalar_fn)(v)) << k;
+                    }
+                    let merged = prev & bits;
+                    $mask_words[chunks.len()] = merged;
+                    count += merged.count_ones() as usize;
+                }
+            }
+            (count, 0)
+        } else {
+            for (w, chunk) in chunks.iter().enumerate() {
+                let bits = ($word_fn)(chunk);
+                own += bits.count_ones() as usize;
+                let merged = $mask_words[w] & bits;
+                $mask_words[w] = merged;
+                count += merged.count_ones() as usize;
+            }
+            if !tail.is_empty() {
+                let mut bits = 0u64;
+                for (k, &v) in tail.iter().enumerate() {
+                    bits |= u64::from(($scalar_fn)(v)) << k;
+                }
+                own += bits.count_ones() as usize;
+                let merged = $mask_words[chunks.len()] & bits;
+                $mask_words[chunks.len()] = merged;
+                count += merged.count_ones() as usize;
+            }
+            (count, own)
+        }
+    }};
+}
+
+impl SimdTask for DirectDenseTask<'_> {
+    type Output = (usize, usize);
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> (usize, usize) {
+        let Self { op, rows, has_mask, need_own_count, mask_words } = self;
+        match op {
+            DirectOp::Always(_) => unreachable!(),
+            DirectOp::I8 { ptr, test } => run_direct_dense_int!(
+                ptr,
+                rows,
+                has_mask,
+                need_own_count,
+                mask_words,
+                |chunk| eval_i8_word(simd, chunk, test),
+                |v| scalar_test_i8(v, test)
+            ),
+            DirectOp::I16 { ptr, test } => run_direct_dense_int!(
+                ptr,
+                rows,
+                has_mask,
+                need_own_count,
+                mask_words,
+                |chunk| eval_i16_word(simd, chunk, test),
+                |v| scalar_test_i16(v, test)
+            ),
+            DirectOp::I32 { ptr, test } => run_direct_dense_int!(
+                ptr,
+                rows,
+                has_mask,
+                need_own_count,
+                mask_words,
+                |chunk| eval_i32_word(simd, chunk, test),
+                |v| scalar_test_i32(v, test)
+            ),
+            DirectOp::I64 { ptr, test } => run_direct_dense_int!(
+                ptr,
+                rows,
+                has_mask,
+                need_own_count,
+                mask_words,
+                |chunk| eval_i64_word(simd, chunk, test),
+                |v| scalar_test_i64(v, test)
+            ),
+            DirectOp::VarcharNull { aux, is_negated } => {
+                let full = rows / WORD;
+                let rem = rows % WORD;
+                let mut count = 0usize;
+                let mut own = 0usize;
+                for (w, slot) in mask_words.iter_mut().enumerate().take(full) {
+                    if has_mask && !need_own_count && *slot == 0 {
+                        continue;
+                    }
+                    // SAFETY: caller validated `aux` for `rows * 16` bytes, 4-byte aligned.
+                    let base = unsafe { aux.add(w * WORD * 16) };
+                    let mut bits = 0u64;
+                    for k in 0..WORD {
+                        // SAFETY: `w * 64 + k < rows`.
+                        let header = unsafe { *(base.add(k * 16) as *const u32) };
+                        bits |= u64::from((header & VARCHAR_NULL as u32) != 0) << k;
+                    }
+                    if is_negated {
+                        bits = !bits;
+                    }
+                    if has_mask {
+                        if need_own_count {
+                            own += bits.count_ones() as usize;
+                        }
+                        let merged = *slot & bits;
+                        *slot = merged;
+                        count += merged.count_ones() as usize;
+                    } else {
+                        *slot = bits;
+                        count += bits.count_ones() as usize;
+                    }
+                }
+                if rem > 0 {
+                    let base = unsafe { aux.add(full * WORD * 16) };
+                    let mut bits = 0u64;
+                    for k in 0..rem {
+                        let header = unsafe { *(base.add(k * 16) as *const u32) };
+                        let is_null = (header & VARCHAR_NULL as u32) != 0;
+                        bits |= u64::from(is_null != is_negated) << k;
+                    }
+                    if has_mask {
+                        if need_own_count {
+                            own += bits.count_ones() as usize;
+                        }
+                        let merged = mask_words[full] & bits;
+                        mask_words[full] = merged;
+                        count += merged.count_ones() as usize;
+                    } else {
+                        mask_words[full] = bits;
+                        count += bits.count_ones() as usize;
+                    }
+                }
+                if !has_mask {
+                    own = count;
+                }
+                (count, own)
+            }
+        }
+    }
+}
+
+/// Compacts `sel` in place keeping only rows passing `op`, returning the new length.
+///
+/// # Safety
+/// Every index in `sel` is `< rows` validated by `resolve_direct_*`.
+unsafe fn eval_direct_sparse_in_place(op: DirectOp, sel: &mut AcVec<u32>) -> usize {
+    const PREFETCH_DIST: usize = 8;
+    let len = sel.len();
+    let ptr = sel.as_mut_ptr();
+    let mut out = 0usize;
+    match op {
+        DirectOp::Always(true) => return len,
+        DirectOp::Always(false) => {
+            sel.clear();
+            return 0;
+        }
+        DirectOp::I8 { ptr: col, test } => {
+            for i in 0..len {
+                // SAFETY: `i < len`, `row < rows`.
+                let row = unsafe { *ptr.add(i) };
+                if scalar_test_i8(unsafe { *col.add(row as usize) }, test) {
+                    unsafe { *ptr.add(out) = row };
+                    out += 1;
+                }
+            }
+        }
+        DirectOp::I16 { ptr: col, test } => {
+            for i in 0..len {
+                let row = unsafe { *ptr.add(i) };
+                if scalar_test_i16(unsafe { *col.add(row as usize) }, test) {
+                    unsafe { *ptr.add(out) = row };
+                    out += 1;
+                }
+            }
+        }
+        DirectOp::I32 { ptr: col, test } => {
+            for i in 0..len {
+                let row = unsafe { *ptr.add(i) };
+                if scalar_test_i32(unsafe { *col.add(row as usize) }, test) {
+                    unsafe { *ptr.add(out) = row };
+                    out += 1;
+                }
+            }
+        }
+        DirectOp::I64 { ptr: col, test } => {
+            for i in 0..len {
+                if i + PREFETCH_DIST < len {
+                    let pf_row = unsafe { *ptr.add(i + PREFETCH_DIST) };
+                    prefetch_read(col.wrapping_add(pf_row as usize) as *const u8);
+                }
+                let row = unsafe { *ptr.add(i) };
+                if scalar_test_i64(unsafe { *col.add(row as usize) }, test) {
+                    unsafe { *ptr.add(out) = row };
+                    out += 1;
+                }
+            }
+        }
+        DirectOp::VarcharNull { aux, is_negated } => {
+            for i in 0..len {
+                if i + PREFETCH_DIST < len {
+                    let pf_row = unsafe { *ptr.add(i + PREFETCH_DIST) };
+                    prefetch_read(aux.wrapping_add(pf_row as usize * 16));
+                }
+                let row = unsafe { *ptr.add(i) };
+                let header = unsafe { *(aux.add(row as usize * 16) as *const u32) };
+                let is_null = (header & VARCHAR_NULL as u32) != 0;
+                if is_null != is_negated {
+                    unsafe { *ptr.add(out) = row };
+                    out += 1;
+                }
+            }
+        }
+    }
+    sel.truncate(out);
+    out
+}
+
+/// Copies rows from `src` that pass `op` into pre-reserved empty `dst`, returning the count written.
+///
+/// # Safety
+/// Every index in `src` is `< rows` validated by `resolve_direct_*`, and `dst` has capacity >= `src.len()`.
+unsafe fn eval_direct_sparse_copy(op: DirectOp, src: &[u32], dst: &mut AcVec<u32>) -> usize {
+    let out_ptr = dst.as_mut_ptr();
+    let mut out = 0usize;
+    match op {
+        DirectOp::Always(true) => {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), out_ptr, src.len());
+                dst.set_len(src.len());
+            }
+            return src.len();
+        }
+        DirectOp::Always(false) => return 0,
+        DirectOp::I8 { ptr: col, test } => {
+            for &row in src {
+                if scalar_test_i8(unsafe { *col.add(row as usize) }, test) {
+                    unsafe { *out_ptr.add(out) = row };
+                    out += 1;
+                }
+            }
+        }
+        DirectOp::I16 { ptr: col, test } => {
+            for &row in src {
+                if scalar_test_i16(unsafe { *col.add(row as usize) }, test) {
+                    unsafe { *out_ptr.add(out) = row };
+                    out += 1;
+                }
+            }
+        }
+        DirectOp::I32 { ptr: col, test } => {
+            for &row in src {
+                if scalar_test_i32(unsafe { *col.add(row as usize) }, test) {
+                    unsafe { *out_ptr.add(out) = row };
+                    out += 1;
+                }
+            }
+        }
+        DirectOp::I64 { ptr: col, test } => {
+            for &row in src {
+                if scalar_test_i64(unsafe { *col.add(row as usize) }, test) {
+                    unsafe { *out_ptr.add(out) = row };
+                    out += 1;
+                }
+            }
+        }
+        DirectOp::VarcharNull { aux, is_negated } => {
+            for &row in src {
+                let header = unsafe { *(aux.add(row as usize * 16) as *const u32) };
+                if ((header & VARCHAR_NULL as u32) != 0) != is_negated {
+                    unsafe { *out_ptr.add(out) = row };
+                    out += 1;
+                }
+            }
+        }
+    }
+    // SAFETY: `dst` had capacity >= `src.len() >= out` and `0..out` were initialized.
+    unsafe { dst.set_len(out) };
+    out
 }

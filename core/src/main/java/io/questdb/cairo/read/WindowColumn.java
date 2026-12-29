@@ -147,13 +147,15 @@ final class WindowColumn {
     /**
      * Readies the column for rows {@code [rowLo, rowHi)} of {@code partition}, whose file rows are the rows of the
      * partition shifted by {@code shift}, which the window reads when {@code isRead}, and gives back its memory when not.
+     * With {@code isAuxOnlyOverride}, a variable-size column reads only its aux entries for this window even when the
+     * partition itself opens its data file.
      */
-    void prepare(IoPartition partition, long shift, long rowLo, long rowHi, boolean isRead) {
+    void prepare(IoPartition partition, long shift, long rowLo, long rowHi, boolean isRead, boolean isAuxOnlyOverride) {
         fileShift = shift - partition.getTop(index);
         fileRowLo = rowLo + fileShift;
         fileRowHi = rowHi + fileShift;
         isAbsent = fileRowHi <= 0 || !partition.hasFile(index);
-        isAuxOnly = partition.isAuxOnly(index);
+        isAuxOnly = partition.isAuxOnly(index) || (isAuxOnlyOverride && driver != null);
         assert !isRead || isAbsent || fileRowLo >= 0 : "window straddles the top of a column";
         this.isRead = isRead;
         if (!isRead) {

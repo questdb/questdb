@@ -38,7 +38,7 @@ use crate::kernel::expr::ops::ranges::with_shared;
 use crate::kernel::expr::ops::time::intervals::equality_side;
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{flags, Context, RawInstr};
-use crate::kernel::expr::registry::{Conversion, Kernel, Mode, Op};
+use crate::kernel::expr::registry::{Conversion, Kernel, Mode, Op, Role};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
@@ -195,15 +195,23 @@ fn resolve(
             }
             let (ty, kernel) = match raw.name {
                 "EQ_BOOLEAN" => (SqlType::BOOLEAN, pick(EQ_BOOL, NE_BOOL)),
-                "EQ_SHORT" => (SqlType::SHORT, pick(EQ_SHORT, NE_SHORT)),
-                _ => (SqlType::BYTE, pick(EQ_BYTE, NE_BYTE)),
+                "EQ_SHORT" => (
+                    SqlType::SHORT,
+                    pick(EQ_SHORT, NE_SHORT)
+                        .of_role(Role::DirectEq { width: 2, is_negated: negated }),
+                ),
+                _ => (
+                    SqlType::BYTE,
+                    pick(EQ_BYTE, NE_BYTE)
+                        .of_role(Role::DirectEq { width: 1, is_negated: negated }),
+                ),
             };
             both(ty, Mode::Compare)?;
             kernel
         }
         "EQ_CHAR" => {
             both(SqlType::CHAR, Mode::Compare)?;
-            pick(EQ_CHAR, NE_CHAR)
+            pick(EQ_CHAR, NE_CHAR).of_role(Role::DirectEq { width: 2, is_negated: negated })
         }
         "LT_CHAR" => {
             both(SqlType::CHAR, Mode::Compare)?;
@@ -212,7 +220,7 @@ fn resolve(
         "EQ_IPV4" | "LT_IPV4" => {
             both(SqlType::IPV4, Mode::Compare)?;
             if raw.name == "EQ_IPV4" {
-                pick(EQ_IPV4, NE_IPV4)
+                pick(EQ_IPV4, NE_IPV4).of_role(Role::DirectEq { width: 4, is_negated: negated })
             } else {
                 let kernel = pick(LT_IPV4, GE_IPV4);
                 with_shared(kernel, raw, cx, SqlType::IPV4, true, conversions)?
@@ -221,7 +229,7 @@ fn resolve(
         "EQ_DATE" | "LT_DATE" => {
             both(SqlType::DATE, Mode::Compare)?;
             if raw.name == "EQ_DATE" {
-                pick(EQ_LONG, NE_LONG)
+                pick(EQ_LONG, NE_LONG).of_role(Role::DirectEq { width: 8, is_negated: negated })
             } else {
                 let kernel = pick(LT_LONG, GE_LONG);
                 with_shared(kernel, raw, cx, SqlType::LONG, true, conversions)?
@@ -259,7 +267,7 @@ fn resolve(
             } else if lt.is_timestamp_nano() && rt.is_timestamp_micro() {
                 pick(EQ_NANOS_MICROS, NE_NANOS_MICROS)
             } else {
-                pick(EQ_LONG, NE_LONG)
+                pick(EQ_LONG, NE_LONG).of_role(Role::DirectEq { width: 8, is_negated: negated })
             }
         }
         "EQ_TIMESTAMP" | "LT_TIMESTAMP" => {
@@ -274,7 +282,8 @@ fn resolve(
             }
             equality_side(raw, cx, 0, target, conversions)?;
             equality_side(raw, cx, 1, target, conversions)?;
-            let kernel = pick(EQ_LONG, NE_LONG);
+            let kernel =
+                pick(EQ_LONG, NE_LONG).of_role(Role::DirectEq { width: 8, is_negated: negated });
             // Java reads the converted right operand first
             return Ok(Some(
                 if lt == target && rt != target && right.tag() != tag::DATE {

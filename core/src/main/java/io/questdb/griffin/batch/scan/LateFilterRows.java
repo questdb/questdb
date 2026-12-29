@@ -51,6 +51,7 @@ public final class LateFilterRows implements QuietCloseable {
     static final int SPARSE_WINDOW_ROWS_PER_KEPT_ROW = 4;
     // the list has room for one row in 16 more than the window is expected to keep
     private static final int SPARE_ROWS_SHIFT = 4;
+    final @Nullable IntHashSet auxOnlyColumns;
     final IntHashSet columns;
     boolean isCollecting;
     private final DirectLongList rows = new DirectLongList(0, MemoryTag.NATIVE_TABLE_READER, true);
@@ -61,7 +62,16 @@ public final class LateFilterRows implements QuietCloseable {
     private long windowRows;
 
     public LateFilterRows(IntHashSet columns) {
+        this(columns, null);
+    }
+
+    public LateFilterRows(IntHashSet columns, @Nullable IntHashSet auxOnlyColumns) {
         this.columns = columns;
+        this.auxOnlyColumns = auxOnlyColumns;
+    }
+
+    boolean isAuxOnly(int columnIndex) {
+        return auxOnlyColumns != null && auxOnlyColumns.contains(columnIndex);
     }
 
     public void addColumns(IntHashSet target) {
@@ -204,6 +214,19 @@ public final class LateFilterRows implements QuietCloseable {
      * list of {@code output}. Returns the bytes it copied.
      */
     long mapFilterColumns(BatchView output, BatchView input, RecordMetadata metadata, int first, int step, int count, boolean isSparse) {
+        return mapFilterColumns(output, input, metadata, first, step, count, isSparse, null);
+    }
+
+    long mapFilterColumns(
+            BatchView output,
+            BatchView input,
+            RecordMetadata metadata,
+            int first,
+            int step,
+            int count,
+            boolean isSparse,
+            @Nullable IntHashSet skipColumns
+    ) {
         final BatchMapping windowRows = output.getIntList(0);
         windowRows.clear();
         for (int i = 0; i < count; i++) {
@@ -212,6 +235,9 @@ public final class LateFilterRows implements QuietCloseable {
         long copiedBytes = 0;
         for (int i = 0, n = columns.size(); i < n; i++) {
             final int columnIndex = columns.get(i);
+            if (skipColumns != null && skipColumns.contains(columnIndex)) {
+                continue;
+            }
             final ColumnView view = output.getColumn(columnIndex);
             view.copyFrom(input.getColumn(columnIndex));
             if (view.getLayout() == ColumnView.LAYOUT_ABSENT) {

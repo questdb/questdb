@@ -76,6 +76,7 @@ use crate::kernel::hash::{
     finish_columns, finish_hashes, fold_mul, fold_word, fold_words, hash_lanes, COLUMNS_SEED,
     WORD_M0, WORD_M1, WORD_M2,
 };
+use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::{read_inline_tail, MAX_INLINE_TEXT_BYTES};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier, CHUNK};
 use std::hint::select_unpredictable;
@@ -342,12 +343,28 @@ unsafe fn split_all<const UNIT: u32, const MIN: usize, const MAX: usize>(
     firsts: &mut [u64; CHUNK],
     seconds: &mut [u64; CHUNK],
 ) {
-    for ((value, first), second) in values.iter().zip(firsts).zip(seconds) {
-        // SAFETY: forwarded to the caller.
-        let words = unsafe { split::<UNIT, MIN, MAX>(value, *first) };
-        *first = words[0];
+    const PREFETCH_DIST: usize = 8;
+    let len = values.len().min(CHUNK);
+    for i in 0..len {
+        if MAX > PREFIX_BYTES && i + PREFETCH_DIST < len {
+            let pf = &values[i + PREFETCH_DIST];
+            let pf_len = pf.len() << UNIT;
+            if pf_len > PREFIX_BYTES {
+                let addr = pf.address() as *const u8;
+                prefetch_read(addr);
+                if MAX > 64 && pf_len > 64 {
+                    prefetch_read(addr.wrapping_add(64));
+                    if pf_len > 128 {
+                        prefetch_read(addr.wrapping_add(pf_len - 32));
+                    }
+                }
+            }
+        }
+        // SAFETY: `i < len <= CHUNK`; forwarded to the caller.
+        let words = unsafe { split::<UNIT, MIN, MAX>(&values[i], firsts[i]) };
+        firsts[i] = words[0];
         if MAX > 8 {
-            *second = words[1];
+            seconds[i] = words[1];
         }
     }
 }
@@ -532,8 +549,18 @@ impl<V: Iterator<Item = *const View>, const UNIT: u32> SimdTask for CompareInlin
 
     #[inline(always)]
     fn run<S: Simd>(self, _simd: S) {
+        const PREFETCH_DIST: usize = 8;
         let Self { values, rows, offset, is_equal } = self;
-        for ((value, &row), is_equal) in values.zip(rows).zip(is_equal) {
+        let prime = PREFETCH_DIST.min(rows.len());
+        for &pf_row in &rows[..prime] {
+            // SAFETY: caller vouches for every row's inline-packed text slot at `offset`.
+            unsafe { prefetch_inline_slot::<UNIT>(pf_row, offset) };
+        }
+        for (i, ((value, &row), is_equal)) in values.zip(rows).zip(is_equal).enumerate() {
+            if i + PREFETCH_DIST < rows.len() {
+                // SAFETY: `i + PREFETCH_DIST < rows.len()`.
+                unsafe { prefetch_inline_slot::<UNIT>(rows[i + PREFETCH_DIST], offset) };
+            }
             let other = (row as usize + offset) as *const View;
             // SAFETY: caller vouches for both views and their payloads.
             let (value, other) = unsafe { (value.read_unaligned(), other.read_unaligned()) };
@@ -561,6 +588,97 @@ impl<V: Iterator<Item = *const View>, const UNIT: u32> SimdTask for CompareInlin
     }
 }
 
+/// Prefetches the out-of-line text payload (and second cache line when `> 64` bytes) of a stored
+/// inline-packed key-row slot at `row + offset`.
+///
+/// # Safety
+/// `row + offset` holds a valid inline-packed `View` slot.
+#[inline(always)]
+unsafe fn prefetch_inline_slot<const UNIT: u32>(row: u64, offset: usize) {
+    // SAFETY: forwarded to the caller.
+    let view = unsafe { ((row as usize + offset) as *const View).read_unaligned() };
+    let len = view.len() << UNIT;
+    if len > MAX_INLINE_TEXT_BYTES {
+        let addr = view.address() as *const u8;
+        prefetch_read(addr);
+        if len > 64 {
+            prefetch_read(addr.wrapping_add(64));
+        }
+    }
+}
+
+/// Compares two slices of stored inline-text key rows (`own` and `rows` at `offset`) with
+/// sliding-window prefetching on both sides to avoid overflowing CPU line-fill buffers during
+/// hash-table merges.
+///
+/// # Safety
+/// Both `own` and `rows` hold valid inline-packed key-row text slots of type `ty` at `offset`.
+pub unsafe fn compare_stored_inline_rows(
+    tier: Tier,
+    ty: SqlType,
+    own: &[u64],
+    rows: &[u64],
+    offset: usize,
+    is_equal: &mut [bool],
+) {
+    if ty == SqlType::STRING {
+        dispatch(
+            tier,
+            CompareStoredInlineRows::<1> { own, rows, offset, is_equal },
+        );
+    } else {
+        dispatch(
+            tier,
+            CompareStoredInlineRows::<0> { own, rows, offset, is_equal },
+        );
+    }
+}
+
+struct CompareStoredInlineRows<'a, const UNIT: u32> {
+    own: &'a [u64],
+    rows: &'a [u64],
+    offset: usize,
+    is_equal: &'a mut [bool],
+}
+
+impl<const UNIT: u32> SimdTask for CompareStoredInlineRows<'_, UNIT> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        const PREFETCH_DIST: usize = 8;
+        let Self { own, rows, offset, is_equal } = self;
+        let len = own.len().min(rows.len()).min(is_equal.len());
+        let prime = PREFETCH_DIST.min(len);
+        for i in 0..prime {
+            // SAFETY: `i < len`, caller vouches for both stored rows.
+            unsafe {
+                prefetch_inline_slot::<UNIT>(own[i], offset);
+                prefetch_inline_slot::<UNIT>(rows[i], offset);
+            }
+        }
+        for i in 0..len {
+            if i + PREFETCH_DIST < len {
+                // SAFETY: `i + PREFETCH_DIST < len`.
+                unsafe {
+                    prefetch_inline_slot::<UNIT>(own[i + PREFETCH_DIST], offset);
+                    prefetch_inline_slot::<UNIT>(rows[i + PREFETCH_DIST], offset);
+                }
+            }
+            // SAFETY: both slots hold 16-byte inline-packed text key entries (caller).
+            let same = unsafe {
+                is_same_stored_inline_unit::<UNIT>(
+                    (own[i] as usize + offset) as *const [u64; 2],
+                    (rows[i] as usize + offset) as *const [u64; 2],
+                )
+            };
+            if !same {
+                is_equal[i] = false;
+            }
+        }
+    }
+}
+
 /// Compares two stored inline-text key-row slots (`values` against `rows` at `offset`).
 ///
 /// For all `<= 12`-byte texts (and pointer-identical `> 12`-byte texts), equality resolves in a
@@ -568,6 +686,7 @@ impl<V: Iterator<Item = *const View>, const UNIT: u32> SimdTask for CompareInlin
 ///
 /// # Safety
 /// Both `values` and `rows` at `offset` hold valid inline-packed key-row text slots of type `ty`.
+#[cfg(test)]
 pub unsafe fn compare_stored_inline(
     tier: Tier,
     ty: SqlType,
@@ -589,6 +708,7 @@ pub unsafe fn compare_stored_inline(
     }
 }
 
+#[cfg(test)]
 struct CompareStoredInline<'a, V, const UNIT: u32> {
     values: V,
     rows: &'a [u64],
@@ -596,6 +716,7 @@ struct CompareStoredInline<'a, V, const UNIT: u32> {
     is_equal: &'a mut [bool],
 }
 
+#[cfg(test)]
 impl<V: Iterator<Item = *const View>, const UNIT: u32> SimdTask
     for CompareStoredInline<'_, V, UNIT>
 {
@@ -1142,5 +1263,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compare_stored_inline_rows_matches_oracle_across_lengths_and_prefetch_edges() {
+        use crate::kernel::row_store::pack_inline_text;
+
+        fn check_rows<E: Encoding>(unit: fn(u8) -> E::Unit, flip: fn(E::Unit, u8) -> E::Unit) {
+            let lengths = [0usize, 1, 4, 12, 13, 63, 64, 65, 127, 128, 129, 256];
+            let mut texts_a: Vec<Option<Vec<E::Unit>>> = Vec::new();
+            let mut texts_b: Vec<Option<Vec<E::Unit>>> = Vec::new();
+            let mut pre_equal: Vec<bool> = Vec::new();
+
+            // NULL vs NULL, NULL vs empty, empty vs empty
+            for &(a_null, b_null) in &[(true, true), (true, false), (false, true), (false, false)] {
+                texts_a.push(if a_null { None } else { Some(Vec::new()) });
+                texts_b.push(if b_null { None } else { Some(Vec::new()) });
+                pre_equal.push(true);
+            }
+            for &len in &lengths {
+                let base: Vec<E::Unit> = (0..len).map(|i| unit((i % 251) as u8)).collect();
+                // Equal pair (pre_equal = true) and equal pair already cleared (pre_equal = false).
+                for &eq in &[true, false] {
+                    texts_a.push(Some(base.clone()));
+                    texts_b.push(Some(base.clone()));
+                    pre_equal.push(eq);
+                }
+                // Differing at head, inline boundary (12), cache-line boundaries (64, 128), tail.
+                for &pos in &[0, 4, 11, 12, 63, 64, 127, 128, len.saturating_sub(1)] {
+                    if pos < len {
+                        let mut diff = base.clone();
+                        diff[pos] = flip(diff[pos], (pos as u8) & 7);
+                        texts_a.push(Some(base.clone()));
+                        texts_b.push(Some(diff));
+                        pre_equal.push(true);
+                    }
+                }
+            }
+
+            let pack_rows = |items: &[Option<Vec<E::Unit>>], flip_ascii: bool| -> Vec<Row> {
+                items
+                    .iter()
+                    .map(|opt| {
+                        let raw = match opt {
+                            None => View::NULL,
+                            Some(u) => View::text::<E>(u, !flip_ascii).unwrap(),
+                        };
+                        let slot = if raw.size(E::TYPE) <= MAX_INLINE_TEXT_BYTES {
+                            // SAFETY: `raw` points into live `items`.
+                            unsafe { pack_inline_text(raw, E::TYPE) }
+                        } else {
+                            raw
+                        };
+                        Row(42, slot)
+                    })
+                    .collect()
+            };
+
+            let rows_a = pack_rows(&texts_a, false);
+            let rows_b = pack_rows(&texts_b, true);
+            let ptrs_a: Vec<u64> = rows_a.iter().map(|r| &raw const *r as u64).collect();
+            let ptrs_b: Vec<u64> = rows_b.iter().map(|r| &raw const *r as u64).collect();
+            let expected_all: Vec<bool> = texts_a
+                .iter()
+                .zip(&texts_b)
+                .zip(&pre_equal)
+                .map(|((a, b), &pre)| pre && a == b)
+                .collect();
+
+            // Test counts spanning `< PREFETCH_DIST (8)`, `== 8`, and full list.
+            for &count in &[0usize, 1, 2, 7, 8, 9, 15, 16, 63, 64, ptrs_a.len()] {
+                let count = count.min(ptrs_a.len());
+                for tier in tiers() {
+                    let mut got = pre_equal[..count].to_vec();
+                    // SAFETY: both row slices hold valid inline-packed text slots at `offset_of!(Row, 1)`.
+                    unsafe {
+                        compare_stored_inline_rows(
+                            tier,
+                            E::TYPE,
+                            &ptrs_a[..count],
+                            &ptrs_b[..count],
+                            offset_of!(Row, 1),
+                            &mut got,
+                        );
+                    }
+                    assert_eq!(
+                        got,
+                        expected_all[..count],
+                        "compare_stored_inline_rows {} count={count}",
+                        tier.isa().name()
+                    );
+                }
+            }
+        }
+
+        check_rows::<Utf8>(|i| b'a' + (i % 26), |b, bit| b ^ (1 << bit));
+        check_rows::<Utf16>(
+            |i| [b'a' + (i % 26), i / 26],
+            |[lo, hi], bit| [lo ^ (1 << (bit & 7)), hi],
+        );
     }
 }

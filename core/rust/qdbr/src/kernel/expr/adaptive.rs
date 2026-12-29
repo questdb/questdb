@@ -73,6 +73,9 @@ pub struct Traits {
     /// Whether the conjunct evaluates only the rows that every conjunct before it
     /// kept, rather than those its predecessor evaluated.
     pub is_narrowing: bool,
+    /// Approximate byte width per row of the column(s) the conjunct reads (used to weigh
+    /// memory bandwidth against selectivity when ordering light conjuncts).
+    pub width: u8,
 }
 
 struct Conjunct {
@@ -265,16 +268,35 @@ impl Adaptive {
     /// the round when none does.
     fn choose(&mut self) {
         self.sample = Sample::NONE;
-        loop {
+        // Order adjacent light (`!is_narrowing`) conjuncts by cache-line footprint
+        // `F = sum_i min(kept_before[i] * 64, width[i])`, breaking ties when both orders stay
+        // dense via Smith's rule `width / (1 - share)`. Every swap strictly decreases `(F, G)`
+        // lexicographically where `G = sum_i width[i] * kept_before[i]`, guaranteeing convergence.
+        let max_passes = self.order.len().saturating_mul(self.order.len()).max(1);
+        for _ in 0..max_passes {
             let mut swapped = false;
-            for first in (0..self.order.len()).rev() {
+            let mut kept_in = 1.0_f64;
+            for first in 0..self.order.len() {
+                if self.is_skipped(self.order[first]) {
+                    continue;
+                }
                 if let Some(second) = self.next_movable(first) {
                     let is_free = !self.is_narrowing(first) && !self.is_narrowing(second);
-                    if is_free && self.stats(second).1 < PROMISE * self.stats(first).1 {
-                        self.order.swap(first, second);
-                        swapped = true;
-                        self.has_moved = true;
+                    if is_free {
+                        let s1 = self.stats(first).1;
+                        let s2 = self.stats(second).1;
+                        let w1 = self.width(first);
+                        let w2 = self.width(second);
+                        if should_swap_light(kept_in, w1, s1, w2, s2) {
+                            self.order.swap(first, second);
+                            swapped = true;
+                            self.has_moved = true;
+                        }
                     }
+                }
+                let share = self.stats(first).1;
+                if share.is_finite() {
+                    kept_in *= share;
                 }
             }
             if !swapped {
@@ -365,6 +387,13 @@ impl Adaptive {
             .is_narrowing
     }
 
+    fn width(&self, place: usize) -> f64 {
+        self.conjuncts[self.order[place] as usize]
+            .traits
+            .width
+            .max(1) as f64
+    }
+
     /// The first place from `from` on whose conjunct moves with at least one other conjunct:
     /// even light conjuncts benefit from ordering more-selective predicates earlier so empty
     /// chunks short-circuit and sparse batches narrow before reading later columns.
@@ -414,4 +443,21 @@ impl Adaptive {
         conjunct.cost = cost;
         conjunct.share = share;
     }
+}
+
+/// Whether swapping two adjacent light conjuncts `(w1, s1)` and `(w2, s2)` at incoming survival
+/// fraction `kept_in` strictly reduces expected cache-line footprint (or Smith's rule cost per
+/// dropped row when both orders stay dense).
+#[inline]
+fn should_swap_light(kept_in: f64, w1: f64, s1: f64, w2: f64, s2: f64) -> bool {
+    const CACHE_LINE_BYTES: f64 = 64.0;
+    let before = (kept_in * CACHE_LINE_BYTES).min(w1) + (kept_in * s1 * CACHE_LINE_BYTES).min(w2);
+    let after = (kept_in * CACHE_LINE_BYTES).min(w2) + (kept_in * s2 * CACHE_LINE_BYTES).min(w1);
+    if after < PROMISE * before {
+        return true;
+    }
+    if after <= before {
+        return w2 * (1.0 - s1) < PROMISE * w1 * (1.0 - s2);
+    }
+    false
 }

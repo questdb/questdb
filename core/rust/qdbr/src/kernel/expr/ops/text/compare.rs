@@ -559,7 +559,12 @@ fn equal_to_shared(
     text_arg(raw, cx, at, own, conversions)?;
     // Java re-encodes a constant, and reads the characters of any other text
     let is_read = raw.name == "EQ_VARCHAR_STR" && shared.scope == Scope::Execution;
-    Ok(Some(if is_read && own != encoding {
+    let is_varchar_null = is_null
+        && is_column
+        && !is_encoded
+        && ty == SqlType::VARCHAR
+        && encoding == SqlType::VARCHAR;
+    let op = if is_read && own != encoding {
         spelling_equality(encoding, key)
     } else if raw.name == "EQ_VARCHAR_STR"
         && shared.scope == Scope::Program
@@ -569,6 +574,10 @@ fn equal_to_shared(
         constant_varchar_equality(key)
     } else {
         text_equality(encoding, key)
+    };
+    Ok(Some(match op {
+        Op::Prepared(preparer) if is_varchar_null => Op::Prepared(preparer.varchar_null()),
+        op => op,
     }))
 }
 

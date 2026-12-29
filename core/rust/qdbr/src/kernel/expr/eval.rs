@@ -119,6 +119,11 @@ impl<'a> Batch<'a> {
         let table = keyed::dict_ready(tables, index)?;
         table.matches_desc(desc).then_some((site_info, table))
     }
+
+    #[inline(always)]
+    pub(super) fn has_ready_dict_table(&self, at: u16) -> bool {
+        self.ready_dict_table(at).is_some()
+    }
 }
 
 /// What an evaluation writes, and its driver keeps from batch to batch.
@@ -290,6 +295,14 @@ impl Selections {
             .ok_or_else(|| KernelError::invalid(format!("no selection {id}")))
     }
 
+    fn get_mut(&mut self, id: u32) -> KernelResult<&mut AcVec<u32>> {
+        let depth = self.depth;
+        self.buffers
+            .get_mut(id as usize)
+            .filter(|_| (id as usize) < depth)
+            .ok_or_else(|| KernelError::invalid(format!("no selection {id}")))
+    }
+
     fn truncate(&mut self, depth: u32) {
         self.depth = self.depth.min(depth as usize);
     }
@@ -426,6 +439,22 @@ impl Selections {
             ),
         };
         Ok((first, second, source))
+    }
+
+    /// Borrows an earlier selection `from` immutably alongside top selection `dst` mutably.
+    fn split_single(&mut self, from: u32, dst: u32) -> KernelResult<(&[u32], &mut AcVec<u32>)> {
+        if (from as usize) >= dst as usize || (dst as usize) >= self.depth {
+            return Err(KernelError::invalid("selections out of order"));
+        }
+        let (lower, upper) = self.buffers.split_at_mut(dst as usize);
+        let src = lower
+            .get(from as usize)
+            .map(AcVec::as_slice)
+            .ok_or_else(|| KernelError::invalid(format!("no selection {from}")))?;
+        let target = upper
+            .first_mut()
+            .ok_or_else(|| KernelError::invalid("no selection to split into"))?;
+        Ok((src, target))
     }
 }
 
@@ -701,6 +730,25 @@ impl Evaluator {
             .ok_or_else(|| KernelError::invalid(format!("no selection {id}")))?;
         buffer.clear();
         fill(tier, buffer)?;
+        Ok(SelId::Pool(id))
+    }
+
+    /// Returns a mutable reference to the pooled selection buffer `id` for in-place compaction.
+    pub(super) fn sel_mut(&mut self, id: u32) -> KernelResult<&mut AcVec<u32>> {
+        self.selections.get_mut(id)
+    }
+
+    /// Pushes a new selection buffer filled from an existing pooled selection `from` without
+    /// mutating `from` (preserving `before_sel` when an unreached conjunct may need probing).
+    pub(super) fn narrow_from_pool(
+        &mut self,
+        from: u32,
+        fill: impl FnOnce(&[u32], &mut AcVec<u32>) -> KernelResult<()>,
+    ) -> KernelResult<SelId> {
+        let id = self.selections.push()?;
+        let (src, dst) = self.selections.split_single(from, id)?;
+        dst.clear();
+        fill(src, dst)?;
         Ok(SelId::Pool(id))
     }
 

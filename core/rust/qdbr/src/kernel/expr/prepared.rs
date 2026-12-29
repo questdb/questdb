@@ -418,6 +418,9 @@ pub struct Preparer {
     pub column: Option<u8>,
     /// Whether the kernel [cuts](KernelError::cut) a piece whose rows take long.
     pub may_cut: bool,
+    /// Whether the kernel tests a bare VARCHAR column against a compile-time NULL constant,
+    /// enabling direct aux-header NULL checks in [`crate::kernel::expr::filter`].
+    pub is_varchar_null: bool,
 }
 
 impl Preparer {
@@ -430,6 +433,7 @@ impl Preparer {
             is_interning: false,
             column: None,
             may_cut: false,
+            is_varchar_null: false,
         }
     }
 
@@ -441,6 +445,12 @@ impl Preparer {
     /// The preparer of a kernel that can read its argument `index` from a column.
     pub const fn on_column(self, index: u8) -> Self {
         Self { column: Some(index), ..self }
+    }
+
+    /// Marks a prepared equality kernel that tests a bare VARCHAR column against a compile-time
+    /// NULL constant.
+    pub const fn varchar_null(self) -> Self {
+        Self { is_varchar_null: true, ..self }
     }
 
     /// The preparer of a kernel some of whose rows may fail.

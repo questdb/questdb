@@ -151,8 +151,8 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
         try {
             final ObjList<BatchFilter.MissingSymbolCheck> missingChecks = !evaluated.isWaiting() ? missingSymbolChecks : null;
             final DictionaryConjuncts dictionaries = dictionaryConjuncts.size() > 0 ? new DictionaryConjuncts((NativePredicate) evaluated, driverReads.consumedColumns) : null;
-            return new BatchFilter(columnCount, traits(), evaluated, driverReads.lateColumns, dictionaries, missingChecks,
-                    isDirectBackwardSymbolEq && missingChecks != null);
+            return new BatchFilter(columnCount, traits(), evaluated, driverReads.lateColumns, driverReads.lateAuxOnlyColumns,
+                    dictionaries, missingChecks, isDirectBackwardSymbolEq && missingChecks != null);
         } catch (Throwable th) {
             Misc.free(evaluated, th);
             throw th;
@@ -251,11 +251,21 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
      * test their dictionaries before it reads the rows, see {@link DictionaryConjuncts}; {@code consumedColumns} are those
      * of its columns that a stage after the filter reads, or null for all.
      */
-    public record DriverReads(@Nullable IntHashSet lateColumns, boolean isParquetRead, @Nullable IntHashSet consumedColumns, boolean isBackwardScan) {
-        public static final DriverReads NONE = new DriverReads(null, false, null, false);
+    public record DriverReads(
+            @Nullable IntHashSet lateColumns,
+            @Nullable IntHashSet lateAuxOnlyColumns,
+            boolean isParquetRead,
+            @Nullable IntHashSet consumedColumns,
+            boolean isBackwardScan
+    ) {
+        public static final DriverReads NONE = new DriverReads(null, null, false, null, false);
+
+        public DriverReads(@Nullable IntHashSet lateColumns, boolean isParquetRead, @Nullable IntHashSet consumedColumns, boolean isBackwardScan) {
+            this(lateColumns, null, isParquetRead, consumedColumns, isBackwardScan);
+        }
 
         public DriverReads(@Nullable IntHashSet lateColumns, boolean isParquetRead, @Nullable IntHashSet consumedColumns) {
-            this(lateColumns, isParquetRead, consumedColumns, false);
+            this(lateColumns, null, isParquetRead, consumedColumns, false);
         }
     }
 }

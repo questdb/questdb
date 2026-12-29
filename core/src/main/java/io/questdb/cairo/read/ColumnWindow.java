@@ -271,6 +271,7 @@ public final class ColumnWindow extends FileWindow {
         for (int i = 0, n = columns.size(); i < n; i++) {
             final WindowColumn column = columns.getQuick(i);
             final WindowColumn before = window.columns.getQuick(i);
+            column.isAuxOnly = before.isAuxOnly;
             column.aux.keepRest(before.aux, isBackward);
             column.data.keepRest(before.data, isBackward);
             column.slots.close();
@@ -335,9 +336,24 @@ public final class ColumnWindow extends FileWindow {
      * files both read from it.
      */
     public void read(IoPartition partition, long rowLo, long rowHi, @Nullable IntHashSet columnSet, @Nullable ColumnWindow previous) {
+        read(partition, rowLo, rowHi, columnSet, null, previous);
+    }
+
+    /**
+     * As {@link #read(IoPartition, long, long, IntHashSet, ColumnWindow)}, reading only the aux file for any
+     * variable-size column listed in {@code auxOnlyOverride} during this window.
+     */
+    public void read(
+            IoPartition partition,
+            long rowLo,
+            long rowHi,
+            @Nullable IntHashSet columnSet,
+            @Nullable IntHashSet auxOnlyOverride,
+            @Nullable ColumnWindow previous
+    ) {
         assert previous == null || previous.phase == PHASE_READY && previous.partition == partition && previous.rows == null
                 && (isBackward ? previous.rowLo == rowHi : previous.rowHi == rowLo) : "window does not continue the previous one";
-        begin(partition, rowLo, rowHi, columnSet, previous, null);
+        begin(partition, rowLo, rowHi, columnSet, auxOnlyOverride, previous, null);
     }
 
     /**
@@ -348,7 +364,7 @@ public final class ColumnWindow extends FileWindow {
      */
     public void readRows(IoPartition partition, long rowLo, long rowHi, @Nullable IntHashSet columnSet, DirectIntList rows) {
         assert SelectedRows.isSelection(rows, rowHi - rowLo) : "rows do not ascend within the range";
-        begin(partition, rowLo, rowHi, columnSet, null, rows);
+        begin(partition, rowLo, rowHi, columnSet, null, null, rows);
     }
 
     @Override
@@ -384,8 +400,8 @@ public final class ColumnWindow extends FileWindow {
                 .put(']');
     }
 
-    private void begin(IoPartition partition, long rowLo, long rowHi, @Nullable IntHashSet columnSet, @Nullable ColumnWindow previous,
-                       @Nullable DirectIntList rows) {
+    private void begin(IoPartition partition, long rowLo, long rowHi, @Nullable IntHashSet columnSet,
+                       @Nullable IntHashSet auxOnlyOverride, @Nullable ColumnWindow previous, @Nullable DirectIntList rows) {
         assert reads.isComplete() && rowLo < rowHi;
         this.partition = partition;
         final long partAlignment = partition.getReadAlignment();
@@ -400,7 +416,9 @@ public final class ColumnWindow extends FileWindow {
         reads.resetReadBytes();
         final long shift = reader.getPieceShift(partition, reader.findPiece(partition, rowLo));
         for (int i = 0, n = columns.size(); i < n; i++) {
-            columns.getQuick(i).prepare(partition, shift, rowLo, rowHi, columnSet == null || columnSet.contains(i));
+            final boolean isRead = columnSet == null || columnSet.contains(i);
+            final boolean isAuxOverride = isRead && auxOnlyOverride != null && auxOnlyOverride.contains(i);
+            columns.getQuick(i).prepare(partition, shift, rowLo, rowHi, isRead, isAuxOverride);
         }
         if (rows != null) {
             selectedRows.begin(rows, columns, byteLimit);
@@ -590,8 +608,9 @@ public final class ColumnWindow extends FileWindow {
                     (column.fileRowHi - column.fileRowLo) << column.slotShift);
         } else {
             final long auxLo = driver.getAuxVectorOffset(column.fileRowLo);
+            final WindowColumn prevCol = previous != null ? previous.columns.getQuick(column.index) : null;
             // non-aux-only windows rewrote the aux entries they served; aux-only windows leave aux untouched
-            readRange(column, column.aux, previous != null ? previous.columns.getQuick(column.index).aux : null, !column.isAuxOnly, fd, auxLo,
+            readRange(column, column.aux, prevCol != null ? prevCol.aux : null, prevCol != null && !prevCol.isAuxOnly, fd, auxLo,
                     driver.getAuxVectorSize(column.fileRowHi) - auxLo);
         }
     }

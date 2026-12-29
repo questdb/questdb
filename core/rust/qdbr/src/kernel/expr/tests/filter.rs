@@ -2501,3 +2501,376 @@ fn light_conjuncts_short_circuit_empty_narrow_sparse_and_reorder() {
         }
     }
 }
+
+#[test]
+fn direct_pred_fixed_widths_varchar_null_modes_and_fallbacks() {
+    use crate::kernel::expr::input::{layout, ColumnDesc, VARCHAR_ASCII, VARCHAR_NULL};
+    use crate::kernel::expr::rows;
+    use crate::kernel::expr::types::SqlType as T;
+
+    let tas = TestAllocatorState::new();
+
+    // 1. Every same-width direct equality/inequality (BYTE, SHORT, CHAR, INT, IPV4, LONG, DATE,
+    //    TIMESTAMP_MICRO) + ranges (BYTE = INT, SHORT <> INT, INT > c, LONG BETWEEN) + VARCHAR
+    //    IS [NOT] NULL across boundary batch sizes (0..=2048), dense/sparse/empty/all-pass,
+    //    CountOnly, FilterMaskCapture, non-zero `first`, and `Candidates`.
+    for &n in &[
+        0usize, 1, 2, 7, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 257, 2048,
+    ] {
+        let c_byte: Vec<i8> = (0..n)
+            .map(|i| match i % 7 {
+                0 => 0,
+                1 => i8::MIN,
+                2 => i8::MAX,
+                _ => (i % 5) as i8,
+            })
+            .collect();
+        let c_short: Vec<i16> = (0..n)
+            .map(|i| match i % 5 {
+                0 => 7,
+                1 => i16::MIN,
+                2 => i16::MAX,
+                _ => (i % 13) as i16,
+            })
+            .collect();
+        let c_char: Vec<u16> = (0..n)
+            .map(|i| match i % 4 {
+                0 => b'A' as u16,
+                1 => 0,
+                _ => b'Z' as u16,
+            })
+            .collect();
+        let c_int: Vec<i32> = (0..n)
+            .map(|i| match i % 19 {
+                0 => 62,
+                1 => INT_NULL,
+                2 => i32::MIN + 1,
+                3 => i32::MAX,
+                _ => (i % 100) as i32,
+            })
+            .collect();
+        let c_ipv4: Vec<i32> = (0..n)
+            .map(|i| if i % 3 == 0 { -1 } else { i as i32 })
+            .collect();
+        let c_long: Vec<i64> = (0..n)
+            .map(|i| match i % 37 {
+                0 => 3_594_120_000_172_545_465i64,
+                1 => LONG_NULL,
+                2 => i64::MIN + 1,
+                3 => i64::MAX,
+                _ => (i as i64).wrapping_mul(17),
+            })
+            .collect();
+        let c_ts: Vec<i64> = (0..n)
+            .map(|i| {
+                if i % 2 == 0 {
+                    1_372_636_800_000_000i64
+                } else {
+                    LONG_NULL
+                }
+            })
+            .collect();
+        let v_texts: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|i| match i % 6 {
+                0 => None,
+                1 => Some(Vec::new()),
+                2 => Some(b"short".to_vec()),
+                3 => Some("éé".as_bytes().to_vec()),
+                _ => Some(format!("https://example.org/item/{i}/long_payload").into_bytes()),
+            })
+            .collect();
+        let v_col = Column::varchar(&v_texts);
+
+        let mut w = Writer::default();
+        let p_byte = {
+            let a = w.column(0, T::BYTE);
+            let b = w.constant(T::BYTE, &0i8.to_le_bytes());
+            w.call("EQ_BYTE", T::BOOLEAN, &[a, b])
+        };
+        let p_short = {
+            let a = w.column(1, T::SHORT);
+            let b = w.constant(T::SHORT, &i16::MIN.to_le_bytes());
+            w.call_flags("EQ_SHORT", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let p_char = {
+            let a = w.column(2, T::CHAR);
+            let b = w.constant(T::CHAR, &(0u16).to_le_bytes());
+            w.call_flags("EQ_CHAR", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let p_int = {
+            let a = w.column(3, T::INT);
+            let b = w.constant(T::INT, &62i32.to_le_bytes());
+            w.call("EQ_INT", T::BOOLEAN, &[a, b])
+        };
+        let p_ipv4 = {
+            let a = w.column(4, T::IPV4);
+            let b = w.constant(T::IPV4, &(-1i32).to_le_bytes());
+            w.call("EQ_IPV4", T::BOOLEAN, &[a, b])
+        };
+        let p_long = {
+            let a = w.column(5, T::LONG);
+            let b = w.constant(T::LONG, &3_594_120_000_172_545_465i64.to_le_bytes());
+            w.call("EQ_LONG", T::BOOLEAN, &[a, b])
+        };
+        let p_ts = {
+            let a = w.column(6, T::TIMESTAMP_MICRO);
+            let b = w.constant(T::TIMESTAMP_MICRO, &1_372_636_800_000_000i64.to_le_bytes());
+            w.call("EQ_TIMESTAMP", T::BOOLEAN, &[a, b])
+        };
+        let p_v_not_null = {
+            let a = w.column(7, T::VARCHAR);
+            let b = w.constant(T::NULL, &[0]);
+            w.call_flags("EQ_VARCHAR_STR", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        let all = [
+            p_byte,
+            p_short,
+            p_char,
+            p_int,
+            p_ipv4,
+            p_long,
+            p_ts,
+            p_v_not_null,
+        ]
+        .into_iter()
+        .reduce(|a, b| w.call("AND", T::BOOLEAN, &[a, b]))
+        .unwrap();
+        w.root(all);
+
+        let oracle: Vec<u32> = (0..n)
+            .filter(|&i| {
+                c_byte[i] == 0
+                    && c_short[i] != i16::MIN
+                    && c_char[i] != 0
+                    && c_int[i] == 62
+                    && c_ipv4[i] == -1
+                    && c_long[i] == 3_594_120_000_172_545_465i64
+                    && c_ts[i] == 1_372_636_800_000_000i64
+                    && v_texts[i].is_some()
+            })
+            .map(|i| i as u32)
+            .collect();
+
+        // Mark VARCHAR column aux-only (`data = 0, data_size = 0`) to prove DirectPred::VarcharNull
+        // never touches `.d`!
+        let mut aux_only_desc = v_col.desc();
+        aux_only_desc.data = 0;
+        aux_only_desc.data_size = 0;
+
+        let cols = [
+            fixed(T::BYTE, &c_byte),
+            fixed(T::SHORT, &c_short),
+            fixed(T::CHAR, &c_char),
+            fixed(T::INT, &c_int),
+            fixed(T::IPV4, &c_ipv4),
+            fixed(T::LONG, &c_long),
+            fixed(T::TIMESTAMP_MICRO, &c_ts),
+            aux_only_desc,
+        ];
+
+        for tier in tiers() {
+            let mut s = state_on(&w, tier, &tas);
+            s.open().unwrap();
+            let mut target = vec![u32::MAX; n];
+            // Run multiple batches to exercise adaptive timing, `timed > place` sparse copy, and rest.
+            for iter in 0..16 {
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                assert_eq!(
+                    &target[..count],
+                    oracle.as_slice(),
+                    "n={n} iter={iter} tier={tier:?}"
+                );
+                if iter == 0 {
+                    let _guard = rows::enter_count_only();
+                    let cnt =
+                        unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                    assert_eq!(cnt, oracle.len(), "count-only n={n} tier={tier:?}");
+                }
+            }
+        }
+    }
+
+    // 2. DirectPred::VarcharNull on VARCHAR_SLICE, ABSENT, backward scan, and IS NULL (non-negated).
+    for is_negated in [false, true] {
+        let mut w = Writer::default();
+        let col = w.column(0, T::VARCHAR);
+        let null = w.null(T::VARCHAR);
+        let call = w.call_flags(
+            "EQ_VARCHAR",
+            if is_negated { flags::NEGATED } else { 0 },
+            T::BOOLEAN,
+            &[col, null],
+        );
+        w.root(call);
+
+        let n = 131usize;
+        let payloads: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|i| match i % 5 {
+                0 => None,
+                1 => Some(Vec::new()),
+                2 => Some(b"ok".to_vec()),
+                _ => Some(format!("slice_value_{i}_padding_bytes").into_bytes()),
+            })
+            .collect();
+        let slice_entries: Vec<[u64; 2]> = payloads
+            .iter()
+            .map(|opt| match opt {
+                None => [VARCHAR_NULL, 0],
+                Some(bytes) => {
+                    let flags = if bytes.is_ascii() { VARCHAR_ASCII } else { 0 };
+                    let addr = if bytes.is_empty() {
+                        0
+                    } else {
+                        bytes.as_ptr() as u64
+                    };
+                    [((bytes.len() as u64) << 4) | flags, addr]
+                }
+            })
+            .collect();
+        let slice_desc = ColumnDesc {
+            ty: T::VARCHAR.code(),
+            layout: layout::VARCHAR_SLICE,
+            data: 0,
+            data_size: 0,
+            aux: slice_entries.as_ptr() as u64,
+            aux_size: (slice_entries.len() * 16) as u64,
+            symbols: 0,
+            index: 0,
+            identity_start: 0,
+            identity_step: 1,
+            errors: 0,
+            error_count: 0,
+        };
+        let absent_desc = ColumnDesc {
+            ty: T::VARCHAR.code(),
+            layout: layout::ABSENT,
+            data: 0,
+            data_size: 0,
+            aux: 0,
+            aux_size: 0,
+            symbols: 0,
+            index: 0,
+            identity_start: 0,
+            identity_step: 1,
+            errors: 0,
+            error_count: 0,
+        };
+        let backward_desc = ColumnDesc {
+            identity_start: (n - 1) as i32,
+            identity_step: -1,
+            ..slice_desc
+        };
+
+        let oracle_fwd: Vec<u32> = (0..n)
+            .filter(|&i| payloads[i].is_none() != is_negated)
+            .map(|i| i as u32)
+            .collect();
+        let oracle_bwd: Vec<u32> = (0..n)
+            .filter(|&i| payloads[n - 1 - i].is_none() != is_negated)
+            .map(|i| i as u32)
+            .collect();
+        let oracle_absent: Vec<u32> = if is_negated {
+            Vec::new()
+        } else {
+            (0..n as u32).collect()
+        };
+
+        for tier in tiers() {
+            let mut s = state_on(&w, tier, &tas);
+            s.open().unwrap();
+            let mut target = vec![u32::MAX; n];
+
+            let c_fwd =
+                unsafe { s.filter(&[slice_desc], n, usize::MAX, 0, None, &mut target) }.unwrap();
+            assert_eq!(
+                &target[..c_fwd],
+                oracle_fwd.as_slice(),
+                "slice fwd neg={is_negated} {tier:?}"
+            );
+
+            let c_bwd =
+                unsafe { s.filter(&[backward_desc], n, usize::MAX, 0, None, &mut target) }.unwrap();
+            assert_eq!(
+                &target[..c_bwd],
+                oracle_bwd.as_slice(),
+                "slice bwd neg={is_negated} {tier:?}"
+            );
+
+            let c_abs =
+                unsafe { s.filter(&[absent_desc], n, usize::MAX, 0, None, &mut target) }.unwrap();
+            assert_eq!(
+                &target[..c_abs],
+                oracle_absent.as_slice(),
+                "absent neg={is_negated} {tier:?}"
+            );
+        }
+    }
+
+    // 3. Direct dense mask followed by non-direct conjunct (`flush_mask` dense AND sparse branches)
+    //    plus degenerate `Always(true)` and `Always(false)` range bounds on BYTE.
+    {
+        let mut w = Writer::default();
+        // BYTE < 1000 -> DirectIntTest::Always(true)
+        let always_true = {
+            let a = w.column(0, T::BYTE);
+            let b = w.constant(T::INT, &1000i32.to_le_bytes());
+            w.call("LT_INT", T::BOOLEAN, &[a, b])
+        };
+        // INT != 1 (dense 50% or sparse 5%)
+        let p_int = {
+            let a = w.column(1, T::INT);
+            let b = w.constant(T::INT, &1i32.to_le_bytes());
+            w.call_flags("EQ_INT", flags::NEGATED, T::BOOLEAN, &[a, b])
+        };
+        // Non-direct: col1 % 2 = 0 (forces `flush_mask`!)
+        let p_mod = {
+            let a = w.column(1, T::INT);
+            let two = w.constant(T::INT, &2i32.to_le_bytes());
+            let rem = w.call("REM_INT", T::INT, &[a, two]);
+            let zero = w.constant(T::INT, &0i32.to_le_bytes());
+            w.call("EQ_INT", T::BOOLEAN, &[rem, zero])
+        };
+        let r0 = w.call("AND", T::BOOLEAN, &[always_true, p_int]);
+        let root = w.call("AND", T::BOOLEAN, &[r0, p_mod]);
+        w.root(root);
+
+        let n = 193usize;
+        let bytes = vec![5i8; n];
+        // Dense: ~50% pass p_int; Sparse: ~10% pass p_int (triggers flush_mask sparse branch: < n/4).
+        for sparse in [false, true] {
+            let ints: Vec<i32> = (0..n)
+                .map(|i| {
+                    if sparse {
+                        if i % 10 == 0 {
+                            i as i32
+                        } else {
+                            1
+                        }
+                    } else if i % 2 == 0 {
+                        i as i32
+                    } else {
+                        1
+                    }
+                })
+                .collect();
+            let oracle: Vec<u32> = (0..n)
+                .filter(|&i| ints[i] != 1 && ints[i] % 2 == 0)
+                .map(|i| i as u32)
+                .collect();
+            let cols = [fixed(T::BYTE, &bytes), fixed(T::INT, &ints)];
+            for tier in tiers() {
+                let mut s = state_on(&w, tier, &tas);
+                s.open().unwrap();
+                let mut target = vec![u32::MAX; n];
+                let count =
+                    unsafe { s.filter(&cols, n, usize::MAX, 0, None, &mut target) }.unwrap();
+                assert_eq!(
+                    &target[..count],
+                    oracle.as_slice(),
+                    "flush_mask sparse={sparse} {tier:?}"
+                );
+            }
+        }
+    }
+}

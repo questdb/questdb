@@ -41,9 +41,9 @@ struct Model {
     traits: Traits,
 }
 
-const HEAVY: Traits = Traits { is_movable: true, is_narrowing: true };
-const LIGHT: Traits = Traits { is_movable: true, is_narrowing: false };
-const FIXED: Traits = Traits { is_movable: false, is_narrowing: true };
+const HEAVY: Traits = Traits { is_movable: true, is_narrowing: true, width: 8 };
+const LIGHT: Traits = Traits { is_movable: true, is_narrowing: false, width: 4 };
+const FIXED: Traits = Traits { is_movable: false, is_narrowing: true, width: 8 };
 
 fn model(cost: f64, share: f64, traits: Traits) -> Model {
     Model { cost, share, traits }
@@ -363,4 +363,76 @@ fn a_batch_without_rows_teaches_nothing() {
         }
     }
     assert_eq!(adaptive.order(), [0, 1]);
+}
+
+#[test]
+fn light_conjuncts_order_by_cache_footprint_and_smith_rule() {
+    let tas = TestAllocatorState::new();
+    let light_of = |width: u8| Traits { is_movable: true, is_narrowing: false, width };
+
+    // 1. Q40/Q41 shape: 4B CounterID (5% pass) vs 8B RefererHash/URLHash (0.5% pass).
+    //    Footprint [4B, 8B] = 4 + min(0.05*64, 8) = 7.2B < [8B, 4B] = 8 + min(0.005*64, 4) = 8.32B.
+    {
+        let models = [
+            model(1.0, 0.005, light_of(8)),
+            model(1.0, 0.05, light_of(4)),
+        ];
+        let mut run = Run::new(&models, &tas);
+        run.run(LONG, &models);
+        assert_eq!(run.order(), [1, 0], "4B selective must precede 8B column");
+    }
+
+    // 2. Q36/Q37 shape: 1B DontCountHits (95%) + 1B IsRefresh (95%) + 16B Title IS NOT NULL (99%)
+    //    + 4B CounterID (1%). CounterID (4B, 1%) cuts downstream footprints to 0.64B each,
+    //    putting Title (16B) strictly after CounterID regardless of written order.
+    {
+        let models = [
+            model(1.0, 0.99, light_of(16)), // 0: Title IS NOT NULL
+            model(1.0, 0.95, light_of(1)),  // 1: DontCountHits = 0
+            model(1.0, 0.95, light_of(1)),  // 2: IsRefresh = 0
+            model(1.0, 0.01, light_of(4)),  // 3: CounterID = 62
+        ];
+        let mut run = Run::new(&models, &tas);
+        run.run(LONG, &models);
+        let pos_counter = run.order().iter().position(|&x| x == 3).unwrap();
+        let pos_title = run.order().iter().position(|&x| x == 0).unwrap();
+        assert!(
+            pos_counter < pos_title,
+            "4B CounterID must precede 16B Title IS NOT NULL: {:?}",
+            run.order()
+        );
+        assert_eq!(
+            run.order()[0],
+            3,
+            "4B 1%-selective CounterID should lead: {:?}",
+            run.order()
+        );
+    }
+
+    // 3. Equal footprint tie-break via Smith's rule: 1B (50%) vs 4B (50%) -> 1B first;
+    //    and 4B (1%) vs 4B (50%) -> 1% first.
+    {
+        let models = [model(1.0, 0.5, light_of(4)), model(1.0, 0.5, light_of(1))];
+        let mut run = Run::new(&models, &tas);
+        run.run(LONG, &models);
+        assert_eq!(run.order(), [1, 0], "narrower width wins on equal share");
+    }
+    {
+        let models = [model(1.0, 0.5, light_of(4)), model(1.0, 0.01, light_of(4))];
+        let mut run = Run::new(&models, &tas);
+        run.run(LONG, &models);
+        assert_eq!(run.order(), [1, 0], "lower share wins on equal width");
+    }
+
+    // 4. Immovable barrier is never crossed by light footprint swaps.
+    {
+        let models = [
+            model(1.0, 0.99, light_of(16)),
+            model(1.0, 0.5, FIXED),
+            model(1.0, 0.01, light_of(4)),
+        ];
+        let mut run = Run::new(&models, &tas);
+        run.run(LONG, &models);
+        assert_eq!(run.order(), [0, 1, 2]);
+    }
 }

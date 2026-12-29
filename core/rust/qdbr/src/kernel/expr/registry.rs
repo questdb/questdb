@@ -228,6 +228,9 @@ pub enum Role {
     /// The kernel decodes a VARCHAR to a STRING, NULL when it is no UTF-8, which some
     /// readers can compare in its own encoding.
     Decoding,
+    /// Same-width fixed-size bit equality (`is_negated = false`) or inequality (`true`) of two
+    /// values of `width` bytes, where values are equal iff their raw bytes are equal.
+    DirectEq { width: u8, is_negated: bool },
 }
 
 impl Kernel {

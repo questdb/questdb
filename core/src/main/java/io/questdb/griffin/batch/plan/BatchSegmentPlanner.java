@@ -339,7 +339,17 @@ final class BatchSegmentPlanner {
             final IntHashSet filterColumns = lateFilterSplit != null
                     ? lateFilterColumns(earlyDriverResidual, output)
                     : fullFilterColumns;
-            final PhysicalFilter.DriverReads filterReads = isFilterRead ? filterReads(ownedScan, scan, output, filterColumns, consumerResidual, base) : PhysicalFilter.DriverReads.NONE;
+            final IntHashSet lateAuxOnlyColumns = isFilterRead
+                    && ownedScan.getReadPath().canReadLate()
+                    && !ownedScan.isParquetRead()
+                    && filterColumns != null
+                    && earlyDriverResidual != null
+                    && firstPredicate == driverResidual
+                    ? computePredicateAuxOnlyColumns(earlyDriverResidual, output, filterColumns)
+                    : null;
+            final PhysicalFilter.DriverReads filterReads = isFilterRead
+                    ? filterReads(ownedScan, scan, output, filterColumns, lateAuxOnlyColumns, consumerResidual, base)
+                    : PhysicalFilter.DriverReads.NONE;
             // Stage-0 DynamicFilterOperator runs BEFORE firstPredicate, so any column read by firstPredicate is also
             // consumed downstream of the runtime filter and must never be skipped when RLE dictionary filtering decides it.
             IntHashSet rfConsumedColumns = filterReads.consumedColumns();
@@ -630,9 +640,19 @@ final class BatchSegmentPlanner {
     }
 
     /**
-     * Splits a native explicit-IO residual conjunction into leading fixed-width conjuncts (Phase 1 late filter) and
-     * trailing variable-size conjuncts (Phase 2 after payload read) when doing so strictly narrows the Phase-1 column
-     * set. Preserves evaluation order unless every conjunct is pure and infallible.
+     * Splits a native explicit-IO residual conjunction into a narrower Phase-1 late filter and a Phase-2 filter
+     * evaluated after the payload read when doing so strictly reduces the Phase-1 column footprint:
+     * <ol>
+     *   <li>Fixed-width conjuncts ahead of variable-size conjuncts;</li>
+     *   <li>When every conjunct references variable-size columns and at least one data-reading conjunct is negated
+     *       (such as {@code NOT LIKE} or {@code !=}), aux-only VARCHAR and positive data-reading conjuncts ahead of
+     *       negated data-reading conjuncts;</li>
+     *   <li>When every conjunct references variable-size columns without a negated split, aux-only VARCHAR conjuncts
+     *       ahead of data-reading variable-size conjuncts;</li>
+     *   <li>When every scan column is fixed-width, wide ({@code >= 4B}) point-equality conjuncts ahead of narrower
+     *       or non-equality conjuncts, provided the remaining payload columns are at least half as wide as Phase 1.</li>
+     * </ol>
+     * Preserves evaluation order unless every conjunct is pure and infallible.
      */
     private static @Nullable PlanRules.SplitPredicate trySplitLateFilter(
             ScanPlan scan,
@@ -667,27 +687,284 @@ final class BatchSegmentPlanner {
                 fixed.add(conjunct);
             }
         }
-        if (fixed.size() == 0 || variable.size() == 0) {
-            return null;
+        // Case 1: fixed-width conjuncts before variable-size conjuncts.
+        if (fixed.size() > 0 && variable.size() > 0) {
+            return tryBuildSplit(scan, conjuncts, fixed, variable, needsReorder, output, fullFilterColumns, rewriter);
         }
-        if (needsReorder) {
+        // Cases 2 & 3: all conjuncts touch variable-size columns.
+        if (fixed.size() == 0) {
+            final IntIntHashMap varcharColMap = buildVarcharColumnMap(output);
+            final IntHashSet needsData = varcharColMap != null ? new IntHashSet() : null;
+            final ObjList<BoundExpression> posEarly = new ObjList<>(count);
+            final ObjList<BoundExpression> negLate = new ObjList<>(count);
+            boolean seenNegLate = false;
+            boolean negNeedsReorder = false;
+            final ObjList<BoundExpression> auxEarly = new ObjList<>(count);
+            final ObjList<BoundExpression> dataLate = new ObjList<>(count);
+            boolean seenDataLate = false;
+            boolean auxNeedsReorder = false;
+            boolean hasPositiveDataVar = false;
             for (int i = 0; i < count; i++) {
                 final BoundExpression conjunct = conjuncts.getQuick(i);
-                if (conjunct.isVolatile()
-                        || SqlExecutionRequirements.isObserved(conjunct)
-                        || LogicalPlans.hasSubquery(conjunct)
-                        || BatchFallibility.canFail(scan, conjunct)) {
-                    return null;
+                final boolean isAuxOnly = isAuxOnlyVarConjunct(conjunct, output, varcharColMap, needsData);
+                if (isAuxOnly) {
+                    if (seenDataLate) {
+                        auxNeedsReorder = true;
+                    }
+                    auxEarly.add(conjunct);
+                    if (seenNegLate) {
+                        negNeedsReorder = true;
+                    }
+                    posEarly.add(conjunct);
+                } else {
+                    seenDataLate = true;
+                    dataLate.add(conjunct);
+                    if (isNegatedPredicate(conjunct)) {
+                        seenNegLate = true;
+                        negLate.add(conjunct);
+                    } else {
+                        hasPositiveDataVar = true;
+                        if (seenNegLate) {
+                            negNeedsReorder = true;
+                        }
+                        posEarly.add(conjunct);
+                    }
                 }
             }
+            if (hasPositiveDataVar && negLate.size() > 0) {
+                final PlanRules.SplitPredicate negSplit = tryBuildSplit(
+                        scan, conjuncts, posEarly, negLate, negNeedsReorder, output, fullFilterColumns, rewriter
+                );
+                if (negSplit != null) {
+                    return negSplit;
+                }
+            }
+            if (auxEarly.size() > 0 && dataLate.size() > 0) {
+                return tryBuildSplit(
+                        scan, conjuncts, auxEarly, dataLate, auxNeedsReorder, output, fullFilterColumns, rewriter
+                );
+            }
+            return null;
         }
-        final BoundExpression earlyPredicate = combineConjuncts(fixed, rewriter);
+        // Case 4: all scan columns are fixed-width; split wide (>= 4B) point equalities ahead of narrow/range/IN.
+        if (hasAnyVarSizeColumn(output)) {
+            return null;
+        }
+        final ObjList<BoundExpression> wideEq = new ObjList<>(count);
+        final ObjList<BoundExpression> otherFixed = new ObjList<>(count);
+        boolean seenOther = false;
+        boolean fixedNeedsReorder = false;
+        for (int i = 0; i < count; i++) {
+            final BoundExpression conjunct = conjuncts.getQuick(i);
+            if (isWideFixedPointEquality(conjunct, output)) {
+                if (seenOther) {
+                    fixedNeedsReorder = true;
+                }
+                wideEq.add(conjunct);
+            } else {
+                seenOther = true;
+                otherFixed.add(conjunct);
+            }
+        }
+        if (wideEq.size() == 0 || otherFixed.size() == 0) {
+            return null;
+        }
+        if (fixedNeedsReorder && !areAllPureAndInfallible(scan, conjuncts)) {
+            return null;
+        }
+        final BoundExpression earlyPredicate = combineConjuncts(wideEq, rewriter);
         final IntHashSet earlyCols = lateFilterColumns(earlyPredicate, output);
         if (earlyCols == null || (fullFilterColumns != null && earlyCols.size() >= fullFilterColumns.size())) {
             return null;
         }
-        final BoundExpression latePredicate = combineConjuncts(variable, rewriter);
-        return new PlanRules.SplitPredicate(earlyPredicate, latePredicate);
+        long earlyBytes = 0;
+        long payloadBytes = 0;
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final long width = ColumnType.sizeOf(output.getColumnType(i));
+            if (earlyCols.contains(i)) {
+                earlyBytes += width;
+            } else {
+                payloadBytes += width;
+            }
+        }
+        if (payloadBytes * 2 < earlyBytes) {
+            return null;
+        }
+        return new PlanRules.SplitPredicate(earlyPredicate, combineConjuncts(otherFixed, rewriter));
+    }
+
+    private static @Nullable PlanRules.SplitPredicate tryBuildSplit(
+            ScanPlan scan,
+            ObjList<BoundExpression> allConjuncts,
+            ObjList<BoundExpression> early,
+            ObjList<BoundExpression> late,
+            boolean needsReorder,
+            OutputSchema output,
+            @Nullable IntHashSet fullFilterColumns,
+            io.questdb.griffin.plan.logical.BoundExpressionRewriter rewriter
+    ) throws SqlException {
+        if (early.size() == 0 || late.size() == 0) {
+            return null;
+        }
+        if (needsReorder && !areAllPureAndInfallible(scan, allConjuncts)) {
+            return null;
+        }
+        final BoundExpression earlyPredicate = combineConjuncts(early, rewriter);
+        final IntHashSet earlyCols = lateFilterColumns(earlyPredicate, output);
+        if (earlyCols == null || (fullFilterColumns != null && earlyCols.size() >= fullFilterColumns.size())) {
+            return null;
+        }
+        return new PlanRules.SplitPredicate(earlyPredicate, combineConjuncts(late, rewriter));
+    }
+
+    private static boolean areAllPureAndInfallible(ScanPlan scan, ObjList<BoundExpression> conjuncts) {
+        for (int i = 0, n = conjuncts.size(); i < n; i++) {
+            final BoundExpression conjunct = conjuncts.getQuick(i);
+            if (conjunct.isVolatile()
+                    || SqlExecutionRequirements.isObserved(conjunct)
+                    || LogicalPlans.hasSubquery(conjunct)
+                    || BatchFallibility.canFail(scan, conjunct)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static @Nullable IntIntHashMap buildVarcharColumnMap(OutputSchema output) {
+        IntIntHashMap map = null;
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (ColumnType.tagOf(output.getColumnType(i)) == ColumnType.VARCHAR) {
+                if (map == null) {
+                    map = new IntIntHashMap();
+                }
+                map.put(output.getColumnId(i), i);
+            }
+        }
+        return map;
+    }
+
+    private static boolean isAuxOnlyVarConjunct(
+            BoundExpression conjunct,
+            OutputSchema output,
+            @Nullable IntIntHashMap varcharColMap,
+            @Nullable IntHashSet needsData
+    ) {
+        if (varcharColMap == null || needsData == null || SqlExecutionRequirements.isObserved(conjunct)) {
+            return false;
+        }
+        final boolean[] hasNonVarcharVarSize = new boolean[1];
+        conjunct.walk(node -> {
+            if (node instanceof ColumnExpression column) {
+                final int idx = output.getColumnIndexById(column.getColumnId());
+                if (idx >= 0) {
+                    final int type = output.getColumnType(idx);
+                    if (ColumnType.isVarSize(type) && ColumnType.tagOf(type) != ColumnType.VARCHAR) {
+                        hasNonVarcharVarSize[0] = true;
+                        return TreeWalk.STOP;
+                    }
+                }
+            }
+            return TreeWalk.CONTINUE;
+        });
+        if (hasNonVarcharVarSize[0]) {
+            return false;
+        }
+        needsData.clear();
+        checkAuxOnlyExpression(conjunct, varcharColMap, needsData);
+        return needsData.size() == 0;
+    }
+
+    private static boolean isNegatedPredicate(BoundExpression expr) {
+        if (!(expr instanceof FunctionExpression call)) {
+            return false;
+        }
+        return call.getOverload().getScalarLowering() == ScalarLowering.Operation.NOT
+                || call.getOverload().isNegated();
+    }
+
+    private static boolean hasAnyVarSizeColumn(OutputSchema output) {
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (ColumnType.isVarSize(output.getColumnType(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isWideFixedPointEquality(BoundExpression conjunct, OutputSchema output) {
+        if (!(conjunct instanceof FunctionExpression call)
+                || call.getArgumentCount() != 2
+                || call.getOverload().isNegated()
+                || !Chars.equals(call.getIntrinsicName(), "=")) {
+            return false;
+        }
+        final BoundExpression a0 = call.argumentAt(0);
+        final BoundExpression a1 = call.argumentAt(1);
+        return isWideFixedColEqScalar(a0, a1, output) || isWideFixedColEqScalar(a1, a0, output);
+    }
+
+    private static boolean isWideFixedColEqScalar(BoundExpression colExpr, BoundExpression valExpr, OutputSchema output) {
+        if (!(colExpr instanceof ColumnExpression col) || col.isCast()) {
+            return false;
+        }
+        final int idx = output.getColumnIndexById(col.getColumnId());
+        if (idx < 0) {
+            return false;
+        }
+        final int type = output.getColumnType(idx);
+        if (ColumnType.isVarSize(type) || ColumnType.sizeOf(type) < Integer.BYTES) {
+            return false;
+        }
+        if (valExpr instanceof ConstantExpression c) {
+            return !c.isNull();
+        }
+        return valExpr instanceof BindVariableExpression;
+    }
+
+    /**
+     * Returns the subset of VARCHAR columns in {@code filterColumns} that {@code predicate} accesses solely through
+     * their 16-byte aux (.i) header, so Phase 1 of a native two-phase late read can skip their .d files even when a
+     * later stage needs their full text.
+     */
+    private static @Nullable IntHashSet computePredicateAuxOnlyColumns(
+            BoundExpression predicate,
+            OutputSchema output,
+            IntHashSet filterColumns
+    ) {
+        if (PhysicalFilter.isByRow(predicate)
+                || LogicalPlans.hasSubquery(predicate)
+                || SqlExecutionRequirements.isObserved(predicate)) {
+            return null;
+        }
+        IntIntHashMap columnIdToScanCol = null;
+        IntHashSet candidateCols = null;
+        for (int i = 0, n = filterColumns.size(); i < n; i++) {
+            final int scanCol = filterColumns.get(i);
+            if (ColumnType.tagOf(output.getColumnType(scanCol)) == ColumnType.VARCHAR) {
+                if (columnIdToScanCol == null) {
+                    columnIdToScanCol = new IntIntHashMap();
+                    candidateCols = new IntHashSet();
+                }
+                columnIdToScanCol.put(output.getColumnId(scanCol), scanCol);
+                candidateCols.add(scanCol);
+            }
+        }
+        if (columnIdToScanCol == null) {
+            return null;
+        }
+        final IntHashSet needsData = new IntHashSet();
+        checkAuxOnlyExpression(predicate, columnIdToScanCol, needsData);
+        if (needsData.size() >= candidateCols.size()) {
+            return null;
+        }
+        final IntHashSet result = new IntHashSet(candidateCols.size() - needsData.size());
+        for (int i = 0, n = candidateCols.size(); i < n; i++) {
+            final int scanCol = candidateCols.get(i);
+            if (!needsData.contains(scanCol)) {
+                result.add(scanCol);
+            }
+        }
+        return result.size() > 0 ? result : null;
     }
 
     private static BoundExpression combineConjuncts(
@@ -1166,9 +1443,10 @@ final class BatchSegmentPlanner {
      * the scan, tell what they read.
      */
     private PhysicalFilter.DriverReads filterReads(PhysicalTableScan described, @Nullable ScanPlan scan, OutputSchema output,
-                                                     @Nullable IntHashSet lateColumns, @Nullable BoundExpression consumerResidual, int base) {
+                                                     @Nullable IntHashSet lateColumns, @Nullable IntHashSet lateAuxOnlyColumns,
+                                                     @Nullable BoundExpression consumerResidual, int base) {
         if (!described.isParquetRead()) {
-            return new PhysicalFilter.DriverReads(lateColumns, false, null, described.isRowBackward());
+            return new PhysicalFilter.DriverReads(lateColumns, lateAuxOnlyColumns, false, null, described.isRowBackward());
         }
         final IntHashSet consumed = new IntHashSet();
         final PlanExpressionVisitor reads = new PlanExpressionVisitor() {

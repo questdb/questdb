@@ -1442,7 +1442,11 @@ impl Keys for StoredKeys {
         rows: &[u64],
         is_equal: &mut [bool],
     ) -> KernelResult<()> {
-        if layout.has_texts() {
+        let has_non_inline_var = layout
+            .fields()
+            .iter()
+            .any(|f| f.ty.is_variable() && !(f.ty.is_text() && layout.uses_inline_text(f.ty)));
+        if has_non_inline_var {
             // those of rows that lie together may lie anywhere
             let mut own = [0; CHUNK];
             for (at, rows) in at.chunks(CHUNK).zip(rows.chunks(CHUNK)) {
@@ -1478,12 +1482,27 @@ impl Keys for StoredKeys {
                     16 if !field.ty.is_variable() => compare!([u64; 2]),
                     32 => compare!([u64; 4]),
                     _ if field.ty.is_text() => {
-                        let views = at.iter().map(|at| own(at) as *const View);
                         if layout.uses_inline_text(field.ty) {
-                            texts::compare_stored_inline(
-                                tier, field.ty, views, rows, offset, is_equal,
-                            );
+                            let mut own_rows = [0u64; CHUNK];
+                            for ((at_chunk, row_chunk), eq_chunk) in at
+                                .chunks(CHUNK)
+                                .zip(rows.chunks(CHUNK))
+                                .zip(is_equal.chunks_mut(CHUNK))
+                            {
+                                for (dst, &idx) in own_rows.iter_mut().zip(at_chunk) {
+                                    *dst = self.row(idx);
+                                }
+                                texts::compare_stored_inline_rows(
+                                    tier,
+                                    field.ty,
+                                    &own_rows[..at_chunk.len()],
+                                    row_chunk,
+                                    offset,
+                                    eq_chunk,
+                                );
+                            }
                         } else {
+                            let views = at.iter().map(|at| own(at) as *const View);
                             texts::compare(tier, field.ty, views, rows, offset, is_equal);
                         }
                     }
@@ -1527,11 +1546,16 @@ unsafe fn prefetch_texts(layout: &RowLayout, rows: &[u64]) {
         for &row in rows {
             // SAFETY: the row has a view at this offset.
             let text = unsafe { ((row as usize + field.offset) as *const View).read_unaligned() };
-            if is_inline && text.size(field.ty) <= MAX_INLINE_TEXT_BYTES {
+            let size = text.size(field.ty);
+            if is_inline && size <= MAX_INLINE_TEXT_BYTES {
                 // Word 1 holds inline text bytes, not a pointer.
                 continue;
             }
-            prefetch_read(text.address() as *const u8);
+            let addr = text.address() as *const u8;
+            prefetch_read(addr);
+            if size > 64 {
+                prefetch_read(addr.wrapping_add(64));
+            }
         }
     }
 }
