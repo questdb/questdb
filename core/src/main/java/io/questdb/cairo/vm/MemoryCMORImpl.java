@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.vm;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.vm.api.MemoryCMOR;
@@ -32,23 +33,26 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
+import org.jetbrains.annotations.NotNull;
 
 // Contiguous mapped with offset readable memory
 public class MemoryCMORImpl extends MemoryCMRImpl implements MemoryCMOR {
     private static final Log LOG = LogFactory.getLog(MemoryCMORImpl.class);
-    private final boolean bypassFdCache;
+    private boolean bypassedFdCache;
     private boolean closeFdOnClose = true;
     private long mapFileOffset;
     private long offset;
 
     public MemoryCMORImpl() {
         super(false);
-        bypassFdCache = false;
     }
 
     public MemoryCMORImpl(boolean bypassFdCache) {
         super(bypassFdCache);
-        this.bypassFdCache = bypassFdCache;
+    }
+
+    public MemoryCMORImpl(@NotNull CairoConfiguration configuration) {
+        super(configuration);
     }
 
     /**
@@ -76,6 +80,7 @@ public class MemoryCMORImpl extends MemoryCMRImpl implements MemoryCMOR {
             fd = -1;
         }
         super.close();
+        bypassedFdCache = false;
         mapFileOffset = 0;
         offset = 0;
         closeFdOnClose = true;
@@ -109,6 +114,11 @@ public class MemoryCMORImpl extends MemoryCMRImpl implements MemoryCMOR {
         }
 
         extend(length - mapFileOffset);
+    }
+
+    @Override
+    public boolean isBypassedFdCache() {
+        return bypassedFdCache;
     }
 
     @Override
@@ -161,9 +171,11 @@ public class MemoryCMORImpl extends MemoryCMRImpl implements MemoryCMOR {
     private void openFile(FilesFacade ff, LPSZ name) {
         close();
         this.ff = ff;
-        fd = bypassFdCache
+        final boolean bypass = isBypassFdCache();
+        fd = bypass
                 ? TableUtils.openRONoCache(ff, name, LOG)
                 : TableUtils.openRO(ff, name, LOG);
+        bypassedFdCache = bypass;
     }
 
     private void setSize0(long newSize) {

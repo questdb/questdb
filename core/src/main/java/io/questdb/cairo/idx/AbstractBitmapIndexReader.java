@@ -40,6 +40,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.NotNull;
 
 public abstract class AbstractBitmapIndexReader implements IndexReader {
     public static final String INDEX_CORRUPT = "cursor could not consistently read index header [corrupt?]";
@@ -49,8 +50,8 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     // a 30-45 ns lookup over a cached symbol table.
     protected static final long DEADLINE_UNARMED = Long.MIN_VALUE;
     protected static final Log LOG = LogFactory.getLog(BitmapIndexBwdReader.class);
-    protected final MemoryMR keyMem = Vm.getCMRInstance();
-    protected final MemoryMR valueMem = Vm.getCMRInstance();
+    protected final MemoryMR keyMem;
+    protected final MemoryMR valueMem;
     protected int blockCapacity;
     protected int blockValueCountMod;
     protected MillisecondClock clock;
@@ -65,6 +66,16 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     private long operatingThreadId = -1L;
     private long partitionTxn;
     private long valueMemSize = -1;
+
+    protected AbstractBitmapIndexReader() {
+        this.keyMem = Vm.getCMRInstance();
+        this.valueMem = Vm.getCMRInstance();
+    }
+
+    protected AbstractBitmapIndexReader(@NotNull CairoConfiguration configuration) {
+        this.keyMem = Vm.getCMRInstance(configuration);
+        this.valueMem = Vm.getCMRInstance(configuration);
+    }
 
     @Override
     public void close() {

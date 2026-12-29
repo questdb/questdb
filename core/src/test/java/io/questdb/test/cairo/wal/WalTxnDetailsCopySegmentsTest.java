@@ -74,6 +74,48 @@ public class WalTxnDetailsCopySegmentsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPrepareCopySegmentsResetsIsLastSegmentUseAcrossSegments() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createWalTable();
+            try (
+                    WalWriter wal1 = engine.getWalWriter(tableToken);
+                    WalWriter wal2 = engine.getWalWriter(tableToken)
+            ) {
+                // Txn 1 (wal1/0): sole transaction in wal1/0 -> isLastSegmentUsage == true.
+                commit(wal1, "2024-05-01T10:00", "2024-05-01T10:01");
+                // Txn 2 (wal2/0): first of two transactions in wal2/0 -> isLastSegmentUsage == false.
+                commit(wal2, "2024-05-01T10:02", "2024-05-01T10:03");
+                // Txn 3 (wal2/0): second transaction in wal2/0 -> outside the 2-txn block below.
+                commit(wal2, "2024-05-01T10:04", "2024-05-01T10:05");
+            }
+
+            try (
+                    TableWriter writer = getWriter(tableToken);
+                    TableWriterSegmentCopyInfo copyInfo = new TableWriterSegmentCopyInfo()
+            ) {
+                final long startSeqTxn = writer.getAppliedSeqTxn() + 1;
+                try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, writer.getAppliedSeqTxn())) {
+                    writer.readWalTxnDetails(cursor);
+                }
+                final WalTxnDetails walTxnDetails = writer.getWalTnxDetails();
+                Assert.assertTrue(walTxnDetails.isLastSegmentUsage(1));
+                Assert.assertFalse(walTxnDetails.isLastSegmentUsage(2));
+                Assert.assertTrue(walTxnDetails.isLastSegmentUsage(3));
+
+                // Prepare a 2-txn block covering Txn 1 (wal1/0, last use) and Txn 2 (wal2/0, NOT last use).
+                // Before fixing #8272, isLastSegmentUse stayed true when transitioning from wal1/0 to wal2/0.
+                walTxnDetails.prepareCopySegments(startSeqTxn, 2, copyInfo, false);
+
+                Assert.assertEquals(2, copyInfo.getSegmentCount());
+                Assert.assertEquals(1, copyInfo.getWalId(0));
+                Assert.assertTrue("wal1/0 is on its last segment usage", copyInfo.isLastSegmentUse(0));
+                Assert.assertEquals(2, copyInfo.getWalId(1));
+                Assert.assertFalse("wal2/0 still has Txn 3 pending and must not inherit true from wal1/0", copyInfo.isLastSegmentUse(1));
+            }
+        });
+    }
+
+    @Test
     public void testSegmentRolloverWithinOneWalReportsNotInOrder() throws Exception {
         assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 2);
@@ -166,6 +208,30 @@ public class WalTxnDetailsCopySegmentsTest extends AbstractCairoTest {
                 commit(wal, "2024-05-01T09:00", "2024-05-01T09:30");
             }
             assertBlock(tableToken, 2, 1, false);
+        });
+    }
+
+    @Test
+    public void testZeroRowSegmentPreservesLastSegmentUseAndNonNegativeRowHi() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TableWriterSegmentCopyInfo copyInfo = new TableWriterSegmentCopyInfo()) {
+                copyInfo.addSegment(1, 0, 0, 0, true);
+                copyInfo.addSegment(2, 0, 0, 0, false);
+                copyInfo.addSegment(3, 1, 5, 10, true);
+
+                Assert.assertEquals(3, copyInfo.getSegmentCount());
+                Assert.assertEquals(0, copyInfo.getRowLo(0));
+                Assert.assertEquals(0, copyInfo.getRowHi(0));
+                Assert.assertTrue(copyInfo.isLastSegmentUse(0));
+
+                Assert.assertEquals(0, copyInfo.getRowLo(1));
+                Assert.assertEquals(0, copyInfo.getRowHi(1));
+                Assert.assertFalse(copyInfo.isLastSegmentUse(1));
+
+                Assert.assertEquals(5, copyInfo.getRowLo(2));
+                Assert.assertEquals(10, copyInfo.getRowHi(2));
+                Assert.assertTrue(copyInfo.isLastSegmentUse(2));
+            }
         });
     }
 
