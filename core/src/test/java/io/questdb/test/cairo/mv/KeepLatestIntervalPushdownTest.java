@@ -340,9 +340,11 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDayIntervalWithTimezoneStabilityInScalarSubQuery() throws Exception {
+    public void testDayIntervalWithTimezoneStability() throws Exception {
         assertMemoryLeak(() -> {
-            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+            final long baseNow = MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z");
+            final long laterNow = MicrosTimestampDriver.floor("2026-01-05T15:00:02.000000Z");
+            setCurrentMicros(baseNow);
             execute("CREATE TABLE t (ts " + timestampType.getTypeName()
                     + ", k VARCHAR, v INT, tz STRING) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -355,42 +357,23 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     ('2026-01-06T14:00:00.000000Z', 'k6', 6, 'UTC')
                     """);
 
-            final String expectedToday = """
-                    k\tv
-                    k4\t4
-                    k5\t5
-                    k6\t6
-                    """;
-            final String expectedYesterday = """
-                    k\tv
-                    k2\t2
-                    k3\t3
-                    k4\t4
-                    k5\t5
-                    k6\t6
-                    """;
-            final String expectedTomorrow = """
-                    k\tv
-                    k6\t6
-                    """;
-
             // Unstable timezone arguments must prevent advisory lower-bound pushdown into LATEST ON,
-            // while stable constant/bind timezones push down and column timezones stay Frame backward scan.
+            // while stable constant/bind timezones and 0-arg day functions push down and column
+            // timezones stay Frame backward scan.
             final String[][] dayFunctions = {
-                    {"today", expectedToday},
-                    {"yesterday", expectedYesterday},
-                    {"tomorrow", expectedTomorrow}
+                    {"today", "k\tv\nk3\t3\nk4\t4\n", "k3", "3"},
+                    {"yesterday", "k\tv\nk1\t1\nk2\t2\n", "k1", "1"},
+                    {"tomorrow", "k\tv\nk5\t5\nk6\t6\n", "k5", "5"}
             };
             for (String[] entry : dayFunctions) {
                 final String fn = entry[0];
-                final String expected = switch (fn) {
-                    case "today" -> "k\tv\nk3\t3\nk4\t4\n";
-                    case "yesterday" -> "k\tv\nk1\t1\nk2\t2\n";
-                    default -> "k\tv\nk5\t5\nk6\t6\n";
-                };
+                final String expected = entry[1];
+                final String matchKey = entry[2];
+                final String matchVal = entry[3];
 
-                assertQuery("SELECT k, v FROM (SELECT * FROM t LATEST ON ts PARTITION BY k) WHERE ts IN " + fn
-                        + "(CASE WHEN systimestamp() > 0 THEN 'UTC' ELSE 'EST' END)")
+                // Unstable timezone argument must prevent advisory lower-bound pushdown into LATEST ON
+                assertQuery("SELECT k, v FROM (SELECT * FROM t LATEST ON ts PARTITION BY k) WHERE ts IN "
+                        + fn + "(CASE WHEN systimestamp() > 0 THEN 'UTC' ELSE 'EST' END)")
                         .withPlanContaining("Frame backward scan on: t")
                         .withPlanNotContaining("Interval backward scan on: t")
                         .returns(expected);
@@ -404,6 +387,31 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                 assertQuery("SELECT k, v FROM (SELECT * FROM t LATEST ON ts PARTITION BY k) WHERE ts IN " + fn + "()")
                         .withPlanContaining("Interval backward scan on: t")
                         .returns(expected);
+
+                // Behavioral check for AbstractDayIntervalWithTimezoneFunction.isStableWithinExecution():
+                // FilteredAsOfJoinNoKeyFastRecordCursorFactory caches slave no-match ranges across toTop()
+                // when slaveRecordFilter.isStableWithinExecution() is true. With an unstable timezone arg
+                // switching from '+12:00' (no slave match <= 10:00) on pass 1 to 'UTC' (matches 10:00) on
+                // pass 2, toTop() must reset the cross-pass cache and find the slave row.
+                final String asofRewindSql = "SELECT m.k AS mk, s.k AS sk, s.v FROM ("
+                        + "SELECT ts, k FROM t WHERE k = '" + matchKey + "'"
+                        + ") m ASOF JOIN ("
+                        + "SELECT * FROM t WHERE ts IN " + fn
+                        + "(CASE WHEN systimestamp() < '2026-01-05T15:00:01.000000Z' THEN '+12:00' ELSE 'UTC' END)"
+                        + ") s";
+                assertQuery(asofRewindSql).assertsPlanContaining("Filtered AsOf Join Fast");
+                try (RecordCursorFactory factory = select(asofRewindSql)) {
+                    setCurrentMicros(baseNow);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursor("mk\tsk\tv\n" + matchKey + "\t\tnull\n", cursor, factory.getMetadata(), true);
+                        setCurrentMicros(laterNow);
+                        cursor.toTop();
+                        assertCursor("mk\tsk\tv\n" + matchKey + "\t" + matchKey + "\t" + matchVal + "\n", cursor, factory.getMetadata(), true);
+                    } finally {
+                        setCurrentMicros(baseNow);
+                    }
+                    Assert.assertFalse(fn + " ASOF join with unstable tz must not report rewind stability", factory.isStableAcrossRewinds());
+                }
             }
 
             // Stable bind variable (RuntimeConstFunc) pushes down; column argument (Func) stays Frame backward scan
@@ -421,6 +429,20 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     """)
                     .withPlanContaining("Frame backward scan on: t")
                     .returns("k\tv\nk3\t3\nk4\t4\n");
+
+            // Stable column timezone (Func) in FilteredAsOfJoinNoKeyFastRecordCursorFactory reports rewind stability
+            final String stableAsofSql = """
+                    SELECT m.k AS mk, s.k AS sk, s.v
+                    FROM (SELECT ts, k FROM t WHERE k = 'k3') m
+                    ASOF JOIN (SELECT * FROM t WHERE ts IN today(tz)) s
+                    """;
+            assertQuery(stableAsofSql)
+                    .noRandomAccess()
+                    .withPlanContaining("Filtered AsOf Join Fast")
+                    .returns("mk\tsk\tv\nk3\tk3\t3\n");
+            try (RecordCursorFactory factory = select(stableAsofSql)) {
+                Assert.assertTrue("today(tz) ASOF join must report rewind stability", factory.isStableAcrossRewinds());
+            }
         });
     }
 
