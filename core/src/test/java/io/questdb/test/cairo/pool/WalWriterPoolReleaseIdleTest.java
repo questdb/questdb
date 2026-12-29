@@ -33,6 +33,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.wal.QdbrWalLocker;
 import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalWriter;
@@ -650,6 +651,49 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             Assert.assertTrue(expelWalId[0] > 0);
             Assert.assertFalse("expelled WalWriter WAL lock must be released", walLocker.isWalLocked(walExpelToken, expelWalId[0]));
             engine.releaseAllWalWriters();
+
+            // 9. WalWriter.doClose() when freeColumns() hits fatal msync EIO AND releaseWalLock() throws a
+            // non-Error CairoException must preserve CairoError, suppress unlock failure, free path/readers,
+            // and skip notifyWalClosure() while the WAL lock remains held.
+            final AtomicBoolean failUnlockWriter = new AtomicBoolean();
+            try (QdbrWalLocker throwingLocker = new QdbrWalLocker() {
+                @Override
+                public void unlockWriter(TableToken token, int walId) {
+                    if (failUnlockWriter.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected wal unlock failure");
+                    }
+                    super.unlockWriter(token, walId);
+                }
+            }) {
+                final WalWriter directWriter = new WalWriter(
+                        configuration,
+                        t1,
+                        engine.getTableSequencerAPI(),
+                        engine.getDdlListener(t1),
+                        engine.getWalDirectoryPolicy(),
+                        throwingLocker,
+                        engine.getRecentWriteTracker(),
+                        engine.getTelemetryWal()
+                );
+                final int directWalId = directWriter.getWalId();
+                appendRow(directWriter, TS_2 + 4_000_000L, 99);
+                failFirstCloseMsync.set(true);
+                failUnlockWriter.set(true);
+                try {
+                    directWriter.close();
+                    Assert.fail("expected CairoError from direct WalWriter.close()");
+                } catch (CairoError expected) {
+                    Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                    Assert.assertTrue(engine.isDurabilityFailed());
+                    Assert.assertEquals("unlockWriter failure must be suppressed under CairoError", 1, expected.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected wal unlock failure");
+                } finally {
+                    failFirstCloseMsync.set(false);
+                    failUnlockWriter.set(false);
+                    throwingLocker.unlockWriter(t1, directWalId);
+                    engine.resetDurabilityFailure();
+                }
+            }
         });
     }
 

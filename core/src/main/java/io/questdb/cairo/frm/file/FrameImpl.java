@@ -605,10 +605,15 @@ public class FrameImpl implements Frame {
      */
     public void resetReservation(boolean isTrimUnused) {
         this.maxPreallocSize = 0;
+        Throwable failure = null;
         for (int i = 0, n = keptColumns.size(); i < n; i++) {
             final FrameColumn column = keptColumns.getQuick(i);
             if (column != null) {
-                column.resetReservation(isTrimUnused);
+                try {
+                    column.resetReservation(isTrimUnused && failure == null);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
             }
         }
         if (!isTrimUnused && keptCoveringIndexWriters != null) {
@@ -621,11 +626,15 @@ public class FrameImpl implements Frame {
                         writer.abandon();
                     } catch (Throwable th) {
                         LOG.error().$("could not abandon covering index writer [columnIndex=").$(i).$(", e=").$(th).I$();
+                        if (th instanceof Error) {
+                            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                        }
                     }
                 }
             }
             keptCoveringIndexWriters.clear();
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**

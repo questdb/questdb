@@ -2273,17 +2273,23 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 minSegmentLocked = -1;
             }
 
+            boolean isWalLockReleased = false;
             try {
                 releaseWalLock();
+                isWalLockReleased = true;
+            } catch (Throwable th) {
+                closeError = recordCloseFailure(closeError, th);
             } finally {
                 Misc.free(path);
                 LOG.info().$("closed [table=").$(tableToken).I$();
             }
             // must happen after the WAL lock is released
-            try {
-                notifyWalClosure();
-            } catch (Throwable th) {
-                closeError = recordCloseFailure(closeError, th);
+            if (isWalLockReleased) {
+                try {
+                    notifyWalClosure();
+                } catch (Throwable th) {
+                    closeError = recordCloseFailure(closeError, th);
+                }
             }
             try {
                 columnVersionReader = Misc.free(columnVersionReader);

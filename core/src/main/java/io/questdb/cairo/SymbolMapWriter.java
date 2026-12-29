@@ -213,8 +213,11 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         } catch (Throwable e) {
             // if .o file is corrupt, for example because of a disk unmount
             // we should not truncate .c files and other files, it will result to a data loss.
-            closeNoTruncate();
-            throw e;
+            final Throwable primary = closeNoTruncateAndFold(e);
+            if (primary instanceof Error err) {
+                throw err;
+            }
+            throw (RuntimeException) primary;
         } finally {
             path.trimTo(plen);
         }
@@ -537,8 +540,7 @@ public class SymbolMapWriter implements Closeable, MapWriter {
                 indexWriter.add(hash, offset);
             }
         } catch (Throwable th) {
-            closeNoTruncate();
-            throw th;
+            CairoException.rethrowCleanupFailure(closeNoTruncateAndFold(th));
         }
     }
 
@@ -553,8 +555,7 @@ public class SymbolMapWriter implements Closeable, MapWriter {
             // run it last
             jumpCharMemToSymbolCount(symbolCount);
         } catch (Throwable th) {
-            closeNoTruncate();
-            throw th;
+            CairoException.rethrowCleanupFailure(closeNoTruncateAndFold(th));
         }
     }
 
@@ -692,6 +693,15 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         return Math.max(Numbers.ceilPow2(symbolCapacity / 2) - 1, 1);
     }
 
+    private @NotNull Throwable closeNoTruncateAndFold(@NotNull Throwable primary) {
+        try {
+            closeNoTruncate();
+        } catch (Throwable closeEx) {
+            return Misc.foldCleanupFailurePreferringError(primary, closeEx);
+        }
+        return primary;
+    }
+
     private void jumpCharMemToSymbolCount(int symbolCount) {
         if (symbolCount > 0) {
             long cFileSize = offsetMem.getLong(keyToOffset(symbolCount));
@@ -797,8 +807,13 @@ public class SymbolMapWriter implements Closeable, MapWriter {
             jumpCharMemToSymbolCount(symbolCount);
         } catch (Throwable takeBackFailure) {
             failure.addSuppressed(takeBackFailure);
-            closeNoTruncate();
-            throw new CairoError(failure);
+            final CairoError err = new CairoError(failure);
+            try {
+                closeNoTruncate();
+            } catch (Throwable closeEx) {
+                Misc.foldCleanupFailure(err, closeEx);
+            }
+            throw err;
         }
     }
 

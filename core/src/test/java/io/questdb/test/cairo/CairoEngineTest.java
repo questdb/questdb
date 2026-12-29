@@ -1397,18 +1397,24 @@ public class CairoEngineTest extends AbstractCairoTest {
         final AtomicBoolean failSymbolMapClose = new AtomicBoolean();
         final AtomicBoolean failSymbolMapNoTruncIndex = new AtomicBoolean();
         final AtomicBoolean failSymbolMapNoTruncCharError = new AtomicBoolean();
+        final AtomicBoolean failSymbolMapCtorOpenV = new AtomicBoolean();
+        final AtomicBoolean failSymbolMapCtorCloseC = new AtomicBoolean();
         final AtomicBoolean failIndexWriterClose = new AtomicBoolean();
         final AtomicBoolean failIndexValueClose = new AtomicBoolean();
         final AtomicBoolean failSecondWriterMsync = new AtomicBoolean();
         final AtomicBoolean failCol0NonDataSyncClose = new AtomicBoolean();
         final AtomicBoolean failActivePartitionPrimaryMsync = new AtomicBoolean();
         final AtomicBoolean failPostingSidecarClose = new AtomicBoolean();
+        final AtomicBoolean failPostingClosePc0 = new AtomicBoolean();
+        final AtomicBoolean failPostingClosePc1Error = new AtomicBoolean();
         final AtomicBoolean failCtorOpenFsync = new AtomicBoolean();
         final AtomicBoolean failCtorCloseTxn = new AtomicBoolean();
         final AtomicBoolean failCompositeCacheSourceClose = new AtomicBoolean();
         final AtomicBoolean failCompositeCacheTargetError = new AtomicBoolean();
         final AtomicBoolean failCompositeCacheDestroyDataSync = new AtomicBoolean();
         final AtomicBoolean failCompositeIndexedColIndex = new AtomicBoolean();
+        final AtomicBoolean failResetReservationAbandonError = new AtomicBoolean();
+        final AtomicBoolean failAdvanceEpochError = new AtomicBoolean();
         final AtomicBoolean trackPostPoisonTruncate = new AtomicBoolean();
         final AtomicReference<String> firstClosedTableDir = new AtomicReference<>();
         final AtomicReference<String> currentClosingTableDir = new AtomicReference<>();
@@ -1475,6 +1481,27 @@ public class CairoEngineTest extends AbstractCairoTest {
                             && failCtorCloseTxn.compareAndSet(true, false)) {
                         throw CairoException.critical(0).put("injected ctor doClose non-error failure");
                     }
+                    if (failSymbolMapCtorCloseC.get() && path.endsWith(".o")
+                            && isCalledFrom("closeNoTruncateAndFold")
+                            && failSymbolMapCtorCloseC.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected symbol map ctor closeNoTruncate failure");
+                    }
+                    if (failPostingClosePc0.get() && path.contains(".pc0")
+                            && isCalledFrom("closeSidecarMemsBestEffort")
+                            && failPostingClosePc0.compareAndSet(true, false)) {
+                        trackPostPoisonTruncate.set(true);
+                        throw CairoException.critical(0).put("injected posting close pc0 failure");
+                    }
+                    if (failPostingClosePc1Error.get() && path.contains(".pc1")
+                            && isCalledFrom("closeSidecarMemsBestEffort")
+                            && failPostingClosePc1Error.compareAndSet(true, false)) {
+                        throw new CairoError("injected posting close pc1 Error");
+                    }
+                    if (failResetReservationAbandonError.get() && path.endsWith(".pk")
+                            && isCalledFrom("resetReservation")
+                            && failResetReservationAbandonError.compareAndSet(true, false)) {
+                        throw new CairoError("injected resetReservation abandon Error");
+                    }
                     if (failCompositeIndexedColIndex.get() && path.endsWith(".k")
                             && isCalledFrom("closeDetachedFrames")
                             && failCompositeIndexedColIndex.compareAndSet(true, false)) {
@@ -1540,6 +1567,15 @@ public class CairoEngineTest extends AbstractCairoTest {
 
             @Override
             public long openRW(LPSZ name, int opts) {
+                if (failAdvanceEpochError.get() && isCalledFrom("advanceDurableEpoch")
+                        && failAdvanceEpochError.compareAndSet(true, false)) {
+                    throw new CairoError("injected non-sync advanceDurableEpoch Error");
+                }
+                if (failSymbolMapCtorOpenV.get() && Utf8s.endsWithAscii(name, ".v")
+                        && isCalledFrom("<init>")
+                        && failSymbolMapCtorOpenV.compareAndSet(true, false)) {
+                    throw CairoException.critical(5).put("injected symbol map ctor open .v failure");
+                }
                 final long fd = super.openRW(name, opts);
                 if (fd > -1) {
                     openFds.put(fd, name.asAsciiCharSequence().toString());
@@ -1615,6 +1651,26 @@ public class CairoEngineTest extends AbstractCairoTest {
             Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
             for (String openPath : openFds.values()) {
                 Assert.assertFalse("leaked fd after symbol closeNoTruncate failure: " + openPath, openPath.contains(symToken.getDirName()));
+            }
+
+            // Case 1c: SymbolMapWriter.<init> failing while closeNoTruncate() also throws must preserve the
+            // constructor's original exception with closeNoTruncate()'s failure attached as suppressed.
+            failSymbolMapCtorOpenV.set(true);
+            failSymbolMapCtorCloseC.set(true);
+            try {
+                try (TableWriter ignored = engine.getWriter(symToken, "sym-ctor-fail-plus-close-fail")) {
+                    Assert.fail("expected CairoException from SymbolMapWriter.<init>");
+                }
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected symbol map ctor open .v failure");
+                Assert.assertEquals("closeNoTruncate failure must be suppressed under ctor exception", 1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected symbol map ctor closeNoTruncate failure");
+            } finally {
+                failSymbolMapCtorOpenV.set(false);
+                failSymbolMapCtorCloseC.set(false);
+            }
+            for (String openPath : openFds.values()) {
+                Assert.assertFalse("leaked fd after SymbolMapWriter.<init> failure: " + openPath, openPath.contains(symToken.getDirName()));
             }
 
             // Case 2: BitmapIndexWriter.close() throwing inside SymbolColumnIndexer.close() must still free
@@ -1847,6 +1903,36 @@ public class CairoEngineTest extends AbstractCairoTest {
                 Assert.assertFalse("leaked fd after covering posting closeActivePartition failure: " + openPath, openPath.contains(postingCoverToken.getDirName()));
             }
 
+            // Case 6c: Normal truncating PostingIndexWriter.close() with two covering sidecars (.pc0, .pc1) + .pci:
+            // non-Error on .pc0 + Error on .pc1 must promote Error, suppress .pc0, skip truncating .pc1/.pci, close
+            // .pci, and free all native buffers.
+            execute("CREATE TABLE tw_posting_close_iso (a INT, b INT, s SYMBOL INDEX TYPE POSTING INCLUDE (a, b), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final TableToken postingCloseIsoToken = engine.verifyTableName("tw_posting_close_iso");
+            execute("INSERT INTO tw_posting_close_iso VALUES (1, 2, 'iso0', '2024-01-01T00:00:00.000000Z')");
+            postPoisonTruncatedPaths.clear();
+            trackPostPoisonTruncate.set(false);
+            failPostingClosePc0.set(true);
+            failPostingClosePc1Error.set(true);
+            try {
+                engine.releaseAllWriters();
+                Assert.fail("expected CairoError from PostingIndexWriter.close() covering sidecars");
+            } catch (CairoError expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected posting close pc1 Error");
+                Assert.assertEquals(".pc0 non-Error must be suppressed under .pc1 Error", 1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected posting close pc0 failure");
+            } finally {
+                failPostingClosePc0.set(false);
+                failPostingClosePc1Error.set(false);
+                trackPostPoisonTruncate.set(false);
+            }
+            for (String truncated : postPoisonTruncatedPaths) {
+                Assert.assertFalse("sidecars must not be truncated after .pc0 threw: " + truncated, truncated.contains(".pc1") || truncated.endsWith(".pci"));
+            }
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+            for (String openPath : openFds.values()) {
+                Assert.assertFalse("leaked fd after PostingIndexWriter.close() sidecar failure: " + openPath, openPath.contains(postingCloseIsoToken.getDirName()));
+            }
+
             // Case 7: TableWriter constructor hitting a fatal data-sync failure when doClose(false) also throws
             // a non-Error CairoException must preserve the constructor's CairoError and attach doClose()'s
             // CairoException as suppressed (never overwrite CairoError with CairoException).
@@ -1941,10 +2027,67 @@ public class CairoEngineTest extends AbstractCairoTest {
                         engine.resetDurabilityFailure();
                     }
                 }
+                // Case 8b: FrameImpl.resetReservation(false) must propagate Errors from keptCoveringIndexWriters.abandon()
+                // rather than logging and swallowing them.
+                execute("CREATE TABLE tw_cfc_cover (s SYMBOL INDEX TYPE POSTING INCLUDE (v), v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken cfcCoverToken = engine.verifyTableName("tw_cfc_cover");
+                for (int batch = 0; batch < 3; batch++) {
+                    execute("INSERT INTO tw_cfc_cover VALUES ('cov" + batch + "', " + batch + ", '2024-01-01T00:00:0" + batch + ".000000Z')");
+                    drainWalQueue();
+                }
+                engine.releaseAllWalWriters();
+                try (TableWriter writer = engine.getWriter(cfcCoverToken, "reset-reservation-abandon-err")) {
+                    Assert.assertEquals(1, writer.getCompositeFrameCache().getReusableCount(writer.getTxn()));
+                    failResetReservationAbandonError.set(true);
+                    try {
+                        writer.destroy();
+                        Assert.fail("expected CairoError from FrameImpl.resetReservation() covering writer abandon()");
+                    } catch (CairoError expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "injected resetReservation abandon Error");
+                    } finally {
+                        failResetReservationAbandonError.set(false);
+                    }
+                }
             } finally {
                 node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
                 node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "0");
                 engine.resetFrameFactory();
+            }
+
+            // Case 9: TableWriter.doClose() when advanceDurableEpoch() throws a non-data-sync Error must promote
+            // that Error (never swallow it), retain .lock on disk, and release all fds and native memory.
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "true");
+            try {
+                execute("CREATE TABLE tw_epoch_err (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken epochToken = engine.verifyTableName("tw_epoch_err");
+                execute("INSERT INTO tw_epoch_err VALUES (1, '2024-01-01T00:00:00.000000Z')");
+                drainWalQueue();
+                execute("INSERT INTO tw_epoch_err VALUES (2, '2024-01-01T00:00:01.000000Z')");
+                drainWalQueue();
+                engine.releaseAllWalWriters();
+                engine.getTableSequencerAPI().getTxnTracker(epochToken).setDurableEpochOwed(true);
+                failAdvanceEpochError.set(true);
+                try {
+                    engine.releaseAllWriters();
+                    Assert.fail("expected CairoError from advanceDurableEpoch()");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected non-sync advanceDurableEpoch Error");
+                } finally {
+                    failAdvanceEpochError.set(false);
+                }
+                try (Path lockPath = new Path()) {
+                    lockPath.of(configuration.getDbRoot()).concat(epochToken.getDirName()).put(".lock").$();
+                    Assert.assertTrue("non-sync Error in advanceDurableEpoch must retain .lock on disk", ff.exists(lockPath.$()));
+                }
+                for (String openPath : openFds.values()) {
+                    Assert.assertFalse(
+                            "leaked fd after advanceDurableEpoch Error: " + openPath,
+                            openPath.contains(epochToken.getDirName()) && !openPath.contains("txn_seq")
+                    );
+                }
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
             }
         });
     }

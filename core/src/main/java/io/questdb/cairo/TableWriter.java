@@ -11100,7 +11100,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // rollbackColumnVersionOfFailedCommit(). The drop path and a half-built writer close with truncate false.
             boolean isStalePartition = false;
             if (truncate && distressed) {
-                rollbackColumnVersionOfFailedCommit();
+                try {
+                    rollbackColumnVersionOfFailedCommit();
+                } catch (Throwable th) {
+                    closeError = recordCloseFailure(closeError, th);
+                }
             } else if (truncate && (isLastPartitionComposite() || isMergeAppendTable())) {
                 isStalePartition = true;
                 // A composite last partition's columns[] mapping goes stale: the frame executor grows the real file
@@ -11156,6 +11160,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         // and the operator callback have happened and fail-stop is in force; the cleanup
                         // finishes, then the caller gets the fatal error.
                         closeError = Misc.foldCleanupFailurePreferringError(closeError, fatal);
+                    }
+                    if (e instanceof Error && !engine.isDataSyncFailureFatal(e)) {
+                        distressed = true;
+                        closeError = Misc.foldCleanupFailurePreferringError(closeError, e);
                     }
                 }
             }
@@ -20682,7 +20690,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             ColumnIndexer indexer = denseIndexers.getQuick(i);
             if (indexer != null) {
                 try {
-                    if (truncate && !engine.isDurabilityFailed()) {
+                    if (truncate && !distressed && !engine.isDurabilityFailed()) {
                         indexer.releaseIndexWriter();
                     } else {
                         indexer.releaseIndexWriterNoTruncate();
@@ -22084,6 +22092,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             LOG.critical().$("could not roll back column version of failed commit [table=").$(tableToken)
                     .$(", error=").$(th)
                     .I$();
+            if (engine.isDataSyncFailureFatal(th) || th instanceof Error) {
+                throw th;
+            }
         }
     }
 
