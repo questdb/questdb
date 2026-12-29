@@ -3555,6 +3555,9 @@ where
                 rows.values
             ));
         }
+        if rows.values == 0 {
+            return self.push_nulls(rows.len);
+        }
         let saved_buf_offset = self.buffers_offset;
         let tail_offset = saved_buf_offset
             .checked_add(pad)
@@ -5787,5 +5790,137 @@ mod tests {
             bad_dec.push_slice(33).is_err(),
             "num_bits=34 must be rejected for i32"
         );
+    }
+
+    #[test]
+    fn delta_push_sparse_errors_rollback_zero_values_and_narrow_types() {
+        use crate::parquet_read::column_sink::{SparseRows, Values};
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let vals: Vec<i64> = (10..50).collect();
+        let encoded = encode_delta_binary_packed(&vals);
+
+        // 1. Error: rows.len < rows.values
+        {
+            let mut buf = create_buffers(&allocator);
+            let mut dec =
+                DeltaBinaryPackedDecoder::<i64, i64>::try_new(&encoded, &mut buf, i64::MIN)
+                    .unwrap();
+            dec.reserve(4).unwrap();
+            let bits = [0xFFu8];
+            let err = dec.push_sparse(
+                SparseRows { bits: &bits, offset: 0, len: 3, values: 4 },
+                Values::Next(4),
+            );
+            assert!(err.is_err());
+            assert_eq!(dec.buffers_offset, 0);
+        }
+
+        // 2. Error: values.count() != rows.values
+        {
+            let mut buf = create_buffers(&allocator);
+            let mut dec =
+                DeltaBinaryPackedDecoder::<i64, i64>::try_new(&encoded, &mut buf, i64::MIN)
+                    .unwrap();
+            dec.reserve(8).unwrap();
+            let bits = [0b0101_0101u8];
+            let err = dec.push_sparse(
+                SparseRows { bits: &bits, offset: 0, len: 8, values: 4 },
+                Values::Next(3),
+            );
+            assert!(err.is_err());
+            assert_eq!(dec.buffers_offset, 0);
+        }
+
+        // 3. Error rollback: truncated multi-block page restores buffers_offset
+        {
+            let multi_vals: Vec<i64> = (0..200).map(|i| i * i).collect();
+            let multi_encoded = encode_delta_binary_packed(&multi_vals);
+            let truncated = &multi_encoded[..multi_encoded.len() - 2];
+            let mut buf = create_buffers(&allocator);
+            let mut dec =
+                DeltaBinaryPackedDecoder::<i64, i64>::try_new(truncated, &mut buf, i64::MIN)
+                    .unwrap();
+            dec.reserve(multi_vals.len()).unwrap();
+            dec.push().unwrap(); // buffers_offset = 1
+            let saved = dec.buffers_offset;
+            assert_eq!(saved, 1);
+            let remaining = multi_vals.len() - 1;
+            let bits = vec![0xFFu8; remaining.div_ceil(8)];
+            let err = dec.push_sparse(
+                SparseRows {
+                    bits: &bits,
+                    offset: 0,
+                    len: remaining,
+                    values: remaining,
+                },
+                Values::Next(remaining),
+            );
+            assert!(err.is_err());
+            assert_eq!(
+                dec.buffers_offset, saved,
+                "buffers_offset must roll back on push_sparse decode error"
+            );
+        }
+
+        // 4. All-NULL sparse chunk (rows.values == 0) short-circuits without touching value stream
+        {
+            let mut buf = create_buffers(&allocator);
+            // Empty page (0 values) — would error if push_sparse tried to read any value.
+            let empty_page = encode_delta_binary_packed(&[]);
+            let mut dec =
+                DeltaBinaryPackedDecoder::<i64, i64>::try_new(&empty_page, &mut buf, i64::MIN)
+                    .unwrap();
+            dec.reserve(10).unwrap();
+            let bits = [0u8; 2];
+            dec.push_sparse(
+                SparseRows { bits: &bits, offset: 0, len: 10, values: 0 },
+                Values::Next(0),
+            )
+            .unwrap();
+            assert_eq!(dec.buffers_offset, 10);
+            let out: &[i64] =
+                unsafe { std::slice::from_raw_parts(buf.data_vec.as_ptr().cast(), 10) };
+            assert_eq!(out, &[i64::MIN; 10]);
+        }
+
+        // 5. Narrow types i8 and i16 (can_spread == false) still decode cleanly via push_sparse
+        {
+            let narrow_vals: Vec<i64> = vec![1, 2, 3, 4, 5, 6];
+            let enc = encode_delta_binary_packed(&narrow_vals);
+            // Mask: 10 rows, bits set at 0, 2, 3, 5, 8, 9 (6 values)
+            let bits = [0b0010_1101u8, 0b0000_0011u8];
+
+            const { assert!(!<DeltaBinaryPackedDecoder<'_, i8, i32> as Pushable>::SPREADS) };
+            let mut buf8 = create_buffers(&allocator);
+            let mut dec8 =
+                DeltaBinaryPackedDecoder::<i8, i32>::try_new(&enc, &mut buf8, -1i8).unwrap();
+            dec8.reserve(10).unwrap();
+            dec8.push_sparse(
+                SparseRows { bits: &bits, offset: 0, len: 10, values: 6 },
+                Values::Next(6),
+            )
+            .unwrap();
+            let out8: &[i8] =
+                unsafe { std::slice::from_raw_parts(buf8.data_vec.as_ptr().cast(), 10) };
+            assert_eq!(out8, &[1, -1, 2, 3, -1, 4, -1, -1, 5, 6]);
+
+            const { assert!(!<DeltaBinaryPackedDecoder<'_, i16, i32> as Pushable>::SPREADS) };
+            let mut buf16 = create_buffers(&allocator);
+            let mut dec16 =
+                DeltaBinaryPackedDecoder::<i16, i32>::try_new(&enc, &mut buf16, -1i16).unwrap();
+            dec16.reserve(10).unwrap();
+            dec16
+                .push_sparse(
+                    SparseRows { bits: &bits, offset: 0, len: 10, values: 6 },
+                    Values::Next(6),
+                )
+                .unwrap();
+            let out16: &[i16] =
+                unsafe { std::slice::from_raw_parts(buf16.data_vec.as_ptr().cast(), 10) };
+            assert_eq!(out16, &[1, -1, 2, 3, -1, 4, -1, -1, 5, 6]);
+        }
     }
 }

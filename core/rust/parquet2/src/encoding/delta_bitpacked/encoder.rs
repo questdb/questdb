@@ -145,4 +145,55 @@ mod tests {
         encode(data.into_iter(), &mut buffer);
         assert_eq!(expected, buffer);
     }
+
+    #[test]
+    fn multi_block_wide_then_narrow_partial_last_block_zeros_padding() {
+        use super::super::decoder::Decoder;
+
+        // First value + 128 wide deltas (full block 0) + 5 narrow deltas (partial block 1).
+        // Block 0 fills every slot of `deltas[0..128]` with large non-zero values (high bits set);
+        // block 1 has consumed=5 and num_bits=2. If `deltas[5..]` were not zeroed, bitpacked::pack
+        // would corrupt the trailing bytes of block 1 (or shift stale bits into adjacent lanes).
+        let mut data = Vec::with_capacity(1 + 128 + 5);
+        data.push(0i64);
+        for i in 0..128 {
+            let prev = *data.last().unwrap();
+            // Alternating huge deltas -> min_delta = -1_000_000, relative deltas alternate 0 / 2_000_000.
+            let delta = if i % 2 == 0 { 1_000_000 } else { -1_000_000 };
+            data.push(prev + delta);
+        }
+        // Partial final block: 5 deltas [0, 1, 2, 3, 1] -> min_delta = 0, num_bits = 2.
+        for delta in [0i64, 1, 2, 3, 1] {
+            let prev = *data.last().unwrap();
+            data.push(prev + delta);
+        }
+
+        for use_i32 in [false, true] {
+            let mut buffer = vec![];
+            if use_i32 {
+                encode_i32(data.iter().copied(), &mut buffer);
+            } else {
+                encode(data.iter().copied(), &mut buffer);
+            }
+
+            // Last miniblock has 128 * 2 / 8 = 32 bytes.
+            // First 5 values are [0, 1, 2, 3, 1] at 2 bits each:
+            // byte 0 = 0b11_10_01_00 = 0xE4, byte 1 = 0b00_00_00_01 = 0x01, bytes 2..32 MUST all be 0!
+            let tail = &buffer[buffer.len() - 32..];
+            assert_eq!(tail[0], 0b11_10_01_00, "use_i32={use_i32}: byte 0 mismatch");
+            assert_eq!(tail[1], 0b00_00_00_01, "use_i32={use_i32}: byte 1 mismatch");
+            assert!(
+                tail[2..].iter().all(|&b| b == 0),
+                "use_i32={use_i32}: stale non-zero padding bytes in partial last block: {:?}",
+                &tail[2..]
+            );
+
+            // Round-trip via parquet2's own Decoder.
+            let decoded: Vec<i64> = Decoder::try_new(&buffer)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(decoded, data, "use_i32={use_i32}: decode mismatch");
+        }
+    }
 }

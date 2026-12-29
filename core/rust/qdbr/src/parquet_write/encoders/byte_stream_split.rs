@@ -52,7 +52,7 @@ use crate::parquet_write::encoders::numeric::{self, build_statistics, SimdEncoda
 use crate::parquet_write::file::WriteOptions;
 use crate::parquet_write::schema::Column;
 use crate::parquet_write::simd::{pack_non_null_f32, pack_non_null_f64};
-use crate::parquet_write::util::{build_plain_page, SimdMaxMin};
+use crate::parquet_write::util::{build_plain_page, MaxMin};
 
 /// Total vector register file size of AVX-512 (`32 * 64` bytes), matching `kernel::simd::avx512`.
 const AVX512_REGISTER_BYTES: usize = 32 * 64;
@@ -469,7 +469,7 @@ fn multi_view_page<'a, T: ByteStreamSplitEncodable>(
     let num_rows = window.row_count;
     let mut validity = FlatValidity::new();
     validity.reset(num_rows);
-    let mut statistics = SimdMaxMin::new();
+    let mut statistics = MaxMin::<T>::new();
     let views: Vec<PartitionChunkView<'a, T>> = std::iter::once(first).chain(remaining).collect();
 
     for view in &views {
@@ -487,7 +487,12 @@ fn multi_view_page<'a, T: ByteStreamSplitEncodable>(
 
     let null_count = validity.null_count();
     let non_null_count = num_rows - null_count;
-    let mut buffer = Vec::with_capacity(size_of::<T>() * non_null_count + 64);
+    let def_cap = if null_count == 0 || null_count == num_rows {
+        16
+    } else {
+        num_rows.div_ceil(8) + 16
+    };
+    let mut buffer = Vec::with_capacity(def_cap + size_of::<T>() * non_null_count);
     let def_levels = validity.encode_def_levels(&mut buffer, options.version)?;
     let definition_levels_byte_length = def_levels.definition_levels_byte_length;
 
@@ -512,7 +517,7 @@ fn multi_view_page<'a, T: ByteStreamSplitEncodable>(
     let stats = if options.write_statistics {
         Some(build_statistics(
             Some(null_count as i64),
-            statistics.to_minmax_stats(non_null_count > 0),
+            statistics,
             primitive_type.clone(),
         ))
     } else {
@@ -768,6 +773,230 @@ mod tests {
             let pages_null = encode_simd::<f64>(&[cn], 0, 17, &pt64, write_options(version), None)
                 .expect("encode all-null f64");
             assert_eq!(pages_null.len(), 1);
+        }
+    }
+
+    #[test]
+    fn encode_simd_zero_rows_required_rejection_no_stats_and_inf_only_multi_view() {
+        use parquet2::statistics::PrimitiveStatistics;
+
+        let pt32 = primitive_type_for(ColumnTypeTag::Float);
+        let pt64 = primitive_type_for(ColumnTypeTag::Double);
+
+        // 1. total_rows == 0 returns empty Vec<Page>
+        let empty: Vec<f32> = vec![];
+        let empty_col = make_column_with_top("f", ColumnTypeTag::Float, &empty, 0, 0);
+        let pages = encode_simd::<f32>(&[empty_col], 0, 0, &pt32, write_options(Version::V2), None)
+            .expect("empty encode");
+        assert!(pages.is_empty());
+
+        // 2. Repetition::Required is rejected with an error
+        let required_pt = match column_type_to_parquet_type(
+            0,
+            "f",
+            ColumnType::new(ColumnTypeTag::Float, 0),
+            true,
+            false,
+        )
+        .unwrap()
+        {
+            ParquetType::PrimitiveType(pt) => pt,
+            _ => panic!("expected primitive"),
+        };
+        let vals = vec![1.0f32, 2.0, 3.0];
+        let req_col = make_column_with_top("f", ColumnTypeTag::Float, &vals, 0, 0);
+        assert!(
+            encode_simd::<f32>(
+                &[req_col],
+                0,
+                3,
+                &required_pt,
+                write_options(Version::V2),
+                None
+            )
+            .is_err(),
+            "Required repetition must be rejected"
+        );
+
+        // 3. write_statistics: false suppresses statistics on both single-view and multi-view
+        for version in [Version::V1, Version::V2] {
+            let mut opts_no_stats = write_options(version);
+            opts_no_stats.write_statistics = false;
+
+            let d0 = vec![1.25f64, f64::NAN, -2.5];
+            let d1 = vec![3.75f64, 0.0, f64::NAN];
+            let c0 = make_column_with_top("d", ColumnTypeTag::Double, &d0, 0, 0);
+            let c1 = make_column_with_top("d", ColumnTypeTag::Double, &d1, 0, 0);
+
+            let single =
+                encode_simd::<f64>(&[c0], 0, d0.len(), &pt64, opts_no_stats, None).unwrap();
+            assert_eq!(single.len(), 1);
+            let Page::Data(sp) = &single[0] else {
+                panic!("expected data page");
+            };
+            assert!(sp.statistics().is_none());
+
+            let multi =
+                encode_simd::<f64>(&[c0, c1], 0, d1.len(), &pt64, opts_no_stats, None).unwrap();
+            assert_eq!(multi.len(), 1);
+            let Page::Data(mp) = &multi[0] else {
+                panic!("expected data page");
+            };
+            assert!(mp.statistics().is_none());
+        }
+
+        // 4. multi_view_page for f64 (with stats + bloom) and all-NULL multi-view (f32 & f64)
+        for version in [Version::V1, Version::V2] {
+            let p0 = vec![-0.0f64, f64::NAN, 4.5];
+            let p1 = vec![0.0f64, -1.25, f64::NAN];
+            let c0 = make_column_with_top("d", ColumnTypeTag::Double, &p0, 0, 0);
+            let c1 = make_column_with_top("d", ColumnTypeTag::Double, &p1, 0, 0);
+            let bloom = Arc::new(Mutex::new(HashSet::new()));
+            let pages = encode_simd::<f64>(
+                &[c0, c1],
+                0,
+                p1.len(),
+                &pt64,
+                write_options(version),
+                Some(bloom.clone()),
+            )
+            .unwrap();
+            assert_eq!(pages.len(), 1);
+            // -0.0 and +0.0 canonicalize to the same bloom hash -> 3 distinct hashes (-1.25, 0.0, 4.5).
+            assert_eq!(bloom.lock().unwrap().len(), 3);
+            let Page::Data(dp) = &pages[0] else {
+                panic!("expected data page");
+            };
+            let st = dp.statistics().expect("stats present").expect("stats ok");
+            let ps = st
+                .as_any()
+                .downcast_ref::<PrimitiveStatistics<f64>>()
+                .unwrap();
+            assert_eq!(ps.null_count, Some(2));
+            assert_eq!(ps.min_value, Some(-1.25));
+            assert_eq!(ps.max_value, Some(4.5));
+
+            // All-NULL multi-view (f32 and f64)
+            let nf0 = vec![f32::NAN; 4];
+            let nf1 = vec![f32::NAN; 5];
+            let cf0 = make_column_with_top("f", ColumnTypeTag::Float, &nf0, 0, 0);
+            let cf1 = make_column_with_top("f", ColumnTypeTag::Float, &nf1, 0, 0);
+            let pages_nf = encode_simd::<f32>(
+                &[cf0, cf1],
+                0,
+                nf1.len(),
+                &pt32,
+                write_options(version),
+                None,
+            )
+            .unwrap();
+            let Page::Data(dp_nf) = &pages_nf[0] else {
+                panic!("expected data page");
+            };
+            let ps_nf = dp_nf
+                .statistics()
+                .unwrap()
+                .unwrap()
+                .as_any()
+                .downcast_ref::<PrimitiveStatistics<f32>>()
+                .unwrap()
+                .clone();
+            assert_eq!(ps_nf.null_count, Some(9));
+            assert_eq!(ps_nf.min_value, None);
+            assert_eq!(ps_nf.max_value, None);
+
+            let nd0 = vec![f64::NAN; 3];
+            let nd1 = vec![f64::NAN; 4];
+            let cd0 = make_column_with_top("d", ColumnTypeTag::Double, &nd0, 0, 0);
+            let cd1 = make_column_with_top("d", ColumnTypeTag::Double, &nd1, 0, 0);
+            let pages_nd = encode_simd::<f64>(
+                &[cd0, cd1],
+                0,
+                nd1.len(),
+                &pt64,
+                write_options(version),
+                None,
+            )
+            .unwrap();
+            let Page::Data(dp_nd) = &pages_nd[0] else {
+                panic!("expected data page");
+            };
+            let ps_nd = dp_nd
+                .statistics()
+                .unwrap()
+                .unwrap()
+                .as_any()
+                .downcast_ref::<PrimitiveStatistics<f64>>()
+                .unwrap()
+                .clone();
+            assert_eq!(ps_nd.null_count, Some(7));
+            assert_eq!(ps_nd.min_value, None);
+            assert_eq!(ps_nd.max_value, None);
+        }
+
+        // 5. +INFINITY-only and -INFINITY-only multi-partition pages must record exact +/-INFINITY
+        //    bounds (not finite f32::MAX/MIN sentinels from SimdMaxMin).
+        for (inf32, inf64) in [
+            (f32::INFINITY, f64::INFINITY),
+            (f32::NEG_INFINITY, f64::NEG_INFINITY),
+        ] {
+            for version in [Version::V1, Version::V2] {
+                let f0 = vec![inf32, f32::NAN];
+                let f1 = vec![f32::NAN, inf32];
+                let cf0 = make_column_with_top("f", ColumnTypeTag::Float, &f0, 0, 0);
+                let cf1 = make_column_with_top("f", ColumnTypeTag::Float, &f1, 0, 0);
+                let pages32 = encode_simd::<f32>(
+                    &[cf0, cf1],
+                    0,
+                    f1.len(),
+                    &pt32,
+                    write_options(version),
+                    None,
+                )
+                .unwrap();
+                let Page::Data(dp32) = &pages32[0] else {
+                    panic!("expected data page");
+                };
+                let ps32 = dp32
+                    .statistics()
+                    .unwrap()
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<PrimitiveStatistics<f32>>()
+                    .unwrap()
+                    .clone();
+                assert_eq!(ps32.null_count, Some(2));
+                assert_eq!(ps32.min_value.unwrap().to_bits(), inf32.to_bits());
+                assert_eq!(ps32.max_value.unwrap().to_bits(), inf32.to_bits());
+
+                let d0 = vec![inf64, f64::NAN];
+                let d1 = vec![f64::NAN, inf64];
+                let cd0 = make_column_with_top("d", ColumnTypeTag::Double, &d0, 0, 0);
+                let cd1 = make_column_with_top("d", ColumnTypeTag::Double, &d1, 0, 0);
+                let pages64 = encode_simd::<f64>(
+                    &[cd0, cd1],
+                    0,
+                    d1.len(),
+                    &pt64,
+                    write_options(version),
+                    None,
+                )
+                .unwrap();
+                let Page::Data(dp64) = &pages64[0] else {
+                    panic!("expected data page");
+                };
+                let ps64 = dp64
+                    .statistics()
+                    .unwrap()
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<PrimitiveStatistics<f64>>()
+                    .unwrap()
+                    .clone();
+                assert_eq!(ps64.null_count, Some(2));
+                assert_eq!(ps64.min_value.unwrap().to_bits(), inf64.to_bits());
+                assert_eq!(ps64.max_value.unwrap().to_bits(), inf64.to_bits());
+            }
         }
     }
 }

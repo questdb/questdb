@@ -30,6 +30,7 @@
 //! (high-cardinality columns) and only when the user has not specified an explicit per-column
 //! encoding override in `ParquetEncodingConfig`.
 
+use std::cell::RefCell;
 use std::simd::cmp::{SimdOrd, SimdPartialEq};
 use std::simd::num::SimdInt;
 use std::simd::Simd;
@@ -946,11 +947,56 @@ fn should_use_bss_f64(
     compare_compressed_sample(plain_bytes, &split_bytes, probe_codec)
 }
 
+struct ZstdProbeState {
+    compressor: zstd::bulk::Compressor<'static>,
+    scratch: Vec<u8>,
+}
+
+thread_local! {
+    static ZSTD_PROBE_STATE: RefCell<Option<ZstdProbeState>> = const { RefCell::new(None) };
+}
+
 fn compare_compressed_sample(
     plain_bytes: &[u8],
     split_bytes: &[u8],
     probe_codec: CompressionOptions,
 ) -> bool {
+    if matches!(probe_codec, CompressionOptions::Zstd(_)) {
+        return ZSTD_PROBE_STATE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let state = match guard.as_mut() {
+                Some(s) => s,
+                None => match zstd::bulk::Compressor::new(1) {
+                    Ok(compressor) => {
+                        guard.insert(ZstdProbeState { compressor, scratch: Vec::new() })
+                    }
+                    Err(_) => return false,
+                },
+            };
+            let bound = zstd::zstd_safe::compress_bound(plain_bytes.len());
+            if state.scratch.len() < bound {
+                state.scratch.resize(bound, 0);
+            }
+            let Ok(plain_compressed) = state
+                .compressor
+                .compress_to_buffer(plain_bytes, &mut state.scratch)
+            else {
+                return false;
+            };
+            if plain_compressed == 0 {
+                return false;
+            }
+            let Ok(split_compressed) = state
+                .compressor
+                .compress_to_buffer(split_bytes, &mut state.scratch)
+            else {
+                return false;
+            };
+            split_compressed.saturating_mul(100)
+                <= plain_compressed.saturating_mul(BSS_MAX_RATIO_PCT)
+        });
+    }
+
     let mut comp_buf = Vec::with_capacity(plain_bytes.len() + 64);
     if compress(probe_codec, plain_bytes, &mut comp_buf).is_err() {
         return false;
@@ -1220,6 +1266,239 @@ mod tests {
                 None,
                 "random IEEE-754 noise must stay PLAIN under {codec:?}"
             );
+        }
+    }
+
+    #[test]
+    fn bss_probe_codec_variants_and_f32_thresholds() {
+        use parquet2::compression::BrotliLevel;
+
+        let n = 4_096usize;
+        let smooth_f64: Vec<f64> = (0..n).map(|i| 50.0 + (i as f64) * 0.001).collect();
+        let col64 = make_column_with_top("d", ColumnTypeTag::Double, &smooth_f64, 0, 0);
+
+        // Gzip(0), Lzo, and Lz4 (deprecated Hadoop framing) MUST NOT select BYTE_STREAM_SPLIT.
+        for codec in [
+            CompressionOptions::Gzip(GzipLevel::try_new(0).ok()),
+            CompressionOptions::Lzo,
+            CompressionOptions::Lz4,
+        ] {
+            assert_eq!(
+                select_non_dict_encoding(
+                    &pt_for(ColumnTypeTag::Double),
+                    ColumnTypeTag::Double,
+                    &[col64],
+                    0,
+                    n,
+                    n,
+                    codec,
+                ),
+                None,
+                "codec {codec:?} must not select BYTE_STREAM_SPLIT"
+            );
+        }
+
+        // Brotli uses the thread-local Zstd(1) probe and selects BYTE_STREAM_SPLIT on smooth floats.
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Double),
+                ColumnTypeTag::Double,
+                &[col64],
+                0,
+                n,
+                n,
+                CompressionOptions::Brotli(BrotliLevel::try_new(1).ok()),
+            ),
+            Some(Encoding::ByteStreamSplit)
+        );
+
+        // f32: < 256 rows -> None
+        let small_f32: Vec<f32> = (0..255).map(|i| 10.0 + i as f32 * 0.01).collect();
+        let col_small = make_column_with_top("f", ColumnTypeTag::Float, &small_f32, 0, 0);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Float),
+                ColumnTypeTag::Float,
+                &[col_small],
+                0,
+                small_f32.len(),
+                small_f32.len(),
+                CompressionOptions::Lz4Raw,
+            ),
+            None
+        );
+
+        // f32: >= 256 rows but sparse (< 128 non-nulls) -> None
+        let sparse_f32: Vec<f32> = (0..1_024)
+            .map(|i| {
+                if i % 10 == 0 {
+                    10.0 + i as f32 * 0.01
+                } else {
+                    f32::NAN
+                }
+            })
+            .collect();
+        let col_sparse = make_column_with_top("f", ColumnTypeTag::Float, &sparse_f32, 0, 0);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Float),
+                ColumnTypeTag::Float,
+                &[col_sparse],
+                0,
+                sparse_f32.len(),
+                sparse_f32.len(),
+                CompressionOptions::Lz4Raw,
+            ),
+            None
+        );
+
+        // f32: >= 256 rows smooth telemetry -> ByteStreamSplit
+        let smooth_f32: Vec<f32> = (0..512).map(|i| 10.0 + i as f32 * 0.001).collect();
+        let col_smooth = make_column_with_top("f", ColumnTypeTag::Float, &smooth_f32, 0, 0);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Float),
+                ColumnTypeTag::Float,
+                &[col_smooth],
+                0,
+                smooth_f32.len(),
+                smooth_f32.len(),
+                CompressionOptions::Lz4Raw,
+            ),
+            Some(Encoding::ByteStreamSplit)
+        );
+    }
+
+    #[test]
+    fn delta_slice_simd_tasks_match_scalar_across_tiers_nulls_and_wrapping() {
+        fn scalar_i64(slice: &[i64], max_deltas: usize) -> (DeltaWindowState, usize) {
+            let mut st = DeltaWindowState::new();
+            let mut idx = 0usize;
+            while idx < slice.len() && st.deltas < max_deltas {
+                let v = slice[idx];
+                idx += 1;
+                if v != nulls::LONG {
+                    st.push_value::<false>(v);
+                }
+            }
+            (st, idx)
+        }
+
+        fn scalar_i32(slice: &[i32], max_deltas: usize) -> (DeltaWindowState, usize) {
+            let mut st = DeltaWindowState::new();
+            let mut idx = 0usize;
+            while idx < slice.len() && st.deltas < max_deltas {
+                let v = slice[idx];
+                idx += 1;
+                if v != nulls::INT {
+                    st.push_value::<true>(v as i64);
+                }
+            }
+            (st, idx)
+        }
+
+        let cases_i64: Vec<Vec<i64>> = vec![
+            vec![],
+            vec![nulls::LONG; 25],
+            vec![nulls::LONG, nulls::LONG, 42, nulls::LONG],
+            // Non-null SIMD blocks + embedded NULL in middle of an 8-element chunk + tail
+            (0..67)
+                .map(|i| {
+                    if i == 11 || i == 24 || i == 25 || i == 63 {
+                        nulls::LONG
+                    } else {
+                        1_000 + i as i64 * 13
+                    }
+                })
+                .collect(),
+            // Extreme wrapping deltas across full SIMD chunks and NULL boundaries
+            (0..40)
+                .map(|i| match i % 5 {
+                    0 => i64::MIN + 1,
+                    1 => i64::MAX,
+                    2 => nulls::LONG,
+                    3 => -1,
+                    _ => 0,
+                })
+                .collect(),
+            // Pure non-null extreme wrapping inside 8-wide SIMD chunks
+            (0..35)
+                .map(|i| if i % 2 == 0 { i64::MIN + 1 } else { i64::MAX })
+                .collect(),
+        ];
+
+        let cases_i32: Vec<Vec<i32>> = vec![
+            vec![],
+            vec![nulls::INT; 35],
+            vec![nulls::INT, nulls::INT, 7, nulls::INT],
+            // Non-null 16-wide SIMD blocks + embedded NULLs + tail
+            (0..83)
+                .map(|i| {
+                    if i == 19 || i == 32 || i == 33 || i == 79 {
+                        nulls::INT
+                    } else {
+                        -500 + i * 5
+                    }
+                })
+                .collect(),
+            // Extreme wrapping deltas across 16-wide SIMD chunks and NULL boundaries
+            (0..55)
+                .map(|i| match i % 5 {
+                    0 => i32::MIN + 1,
+                    1 => i32::MAX,
+                    2 => nulls::INT,
+                    3 => -1,
+                    _ => 0,
+                })
+                .collect(),
+            // Pure non-null extreme wrapping inside 16-wide SIMD chunks
+            (0..50)
+                .map(|i| if i % 2 == 0 { i32::MIN + 1 } else { i32::MAX })
+                .collect(),
+        ];
+
+        for tier in crate::kernel::simd::Isa::ALL
+            .iter()
+            .filter_map(|&isa| Tier::new(isa).ok())
+        {
+            for max_deltas in [8usize, 16, 25, 127] {
+                for (ci, slice) in cases_i64.iter().enumerate() {
+                    let (exp, exp_idx) = scalar_i64(slice, max_deltas);
+                    let (got, got_idx) = dispatch(
+                        tier,
+                        DeltaSliceI64Task { slice, state: DeltaWindowState::new(), max_deltas },
+                    );
+                    assert_eq!(
+                        got_idx, exp_idx,
+                        "i64 case={ci} max={max_deltas} tier={tier:?}"
+                    );
+                    assert_eq!(got.has_prev, exp.has_prev);
+                    assert_eq!(got.prev, exp.prev);
+                    assert_eq!(got.deltas, exp.deltas);
+                    if exp.deltas > 0 {
+                        assert_eq!(got.min_delta, exp.min_delta);
+                        assert_eq!(got.max_delta, exp.max_delta);
+                    }
+                }
+                for (ci, slice) in cases_i32.iter().enumerate() {
+                    let (exp, exp_idx) = scalar_i32(slice, max_deltas);
+                    let (got, got_idx) = dispatch(
+                        tier,
+                        DeltaSliceI32Task { slice, state: DeltaWindowState::new(), max_deltas },
+                    );
+                    assert_eq!(
+                        got_idx, exp_idx,
+                        "i32 case={ci} max={max_deltas} tier={tier:?}"
+                    );
+                    assert_eq!(got.has_prev, exp.has_prev);
+                    assert_eq!(got.prev, exp.prev);
+                    assert_eq!(got.deltas, exp.deltas);
+                    if exp.deltas > 0 {
+                        assert_eq!(got.min_delta, exp.min_delta);
+                        assert_eq!(got.max_delta, exp.max_delta);
+                    }
+                }
+            }
         }
     }
 }

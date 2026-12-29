@@ -1037,7 +1037,7 @@ fn delta_binary_packed_spreads_sparse_nulls_and_conversions() {
                 assert_eq!(got_fill_l[i], exp, "v={version:?} i64 fill_nulls at {i}");
             }
 
-            // INT64 -> Double
+            // INT64 -> Double (full + filtered skip + filtered fill_nulls)
             let dbl_ty = ColumnType::new(ColumnTypeTag::Double, 0);
             let full_d = decode_col_range(&pq, dbl_ty, 0, n as u32);
             let got_d: &[f64] = unsafe { std::slice::from_raw_parts(full_d.as_ptr().cast(), n) };
@@ -1049,7 +1049,38 @@ fn delta_binary_packed_spreads_sparse_nulls_and_conversions() {
                 }
             }
 
-            // INT64 -> Float
+            let skip_d = decode_col_filtered::<false>(&pq, dbl_ty, &rows_filter);
+            let got_skip_d: &[f64] =
+                unsafe { std::slice::from_raw_parts(skip_d.as_ptr().cast(), rows_filter.len()) };
+            for (k, &r) in rows_filter.iter().enumerate() {
+                let v = i64_vals[r as usize];
+                if v == nulls::LONG {
+                    assert!(got_skip_d[k].is_nan());
+                } else {
+                    assert_eq!(got_skip_d[k], v as f64);
+                }
+            }
+
+            let fill_d = decode_col_filtered::<true>(&pq, dbl_ty, &rows_filter);
+            let got_fill_d: &[f64] =
+                unsafe { std::slice::from_raw_parts(fill_d.as_ptr().cast(), n) };
+            let mut fpos = 0usize;
+            for i in 0..n {
+                let selected = fpos < rows_filter.len() && rows_filter[fpos] == i as i64;
+                if selected {
+                    fpos += 1;
+                }
+                if !selected || i64_vals[i] == nulls::LONG {
+                    assert!(
+                        got_fill_d[i].is_nan(),
+                        "v={version:?} i64->f64 fill null at {i}"
+                    );
+                } else {
+                    assert_eq!(got_fill_d[i], i64_vals[i] as f64);
+                }
+            }
+
+            // INT64 -> Float (full + filtered skip + filtered fill_nulls)
             let flt_ty = ColumnType::new(ColumnTypeTag::Float, 0);
             let full_f = decode_col_range(&pq, flt_ty, 0, n as u32);
             let got_f: &[f32] = unsafe { std::slice::from_raw_parts(full_f.as_ptr().cast(), n) };
@@ -1058,6 +1089,268 @@ fn delta_binary_packed_spreads_sparse_nulls_and_conversions() {
                     assert!(got_f[i].is_nan());
                 } else {
                     assert_eq!(got_f[i], i64_vals[i] as f32);
+                }
+            }
+
+            let skip_f = decode_col_filtered::<false>(&pq, flt_ty, &rows_filter);
+            let got_skip_f: &[f32] =
+                unsafe { std::slice::from_raw_parts(skip_f.as_ptr().cast(), rows_filter.len()) };
+            for (k, &r) in rows_filter.iter().enumerate() {
+                let v = i64_vals[r as usize];
+                if v == nulls::LONG {
+                    assert!(got_skip_f[k].is_nan());
+                } else {
+                    assert_eq!(got_skip_f[k], v as f32);
+                }
+            }
+
+            let fill_f = decode_col_filtered::<true>(&pq, flt_ty, &rows_filter);
+            let got_fill_f: &[f32] =
+                unsafe { std::slice::from_raw_parts(fill_f.as_ptr().cast(), n) };
+            let mut fpos = 0usize;
+            for i in 0..n {
+                let selected = fpos < rows_filter.len() && rows_filter[fpos] == i as i64;
+                if selected {
+                    fpos += 1;
+                }
+                if !selected || i64_vals[i] == nulls::LONG {
+                    assert!(
+                        got_fill_f[i].is_nan(),
+                        "v={version:?} i64->f32 fill null at {i}"
+                    );
+                } else {
+                    assert_eq!(got_fill_f[i], i64_vals[i] as f32);
+                }
+            }
+        }
+
+        // 2b. Extreme boundary casts (MIN+1, MAX) and Repetition::REQUIRED with literal i32::MIN / i64::MIN
+        {
+            use parquet::basic::{Encoding as ArrowEncoding, Repetition, Type as PhysicalType};
+            use parquet::data_type::{Int32Type, Int64Type};
+            use parquet::file::properties::{WriterProperties, WriterVersion};
+            use parquet::schema::types::Type;
+            use std::sync::Arc;
+
+            let arrow_ver = match version {
+                Version::V1 => WriterVersion::PARQUET_1_0,
+                Version::V2 => WriterVersion::PARQUET_2_0,
+            };
+
+            let ext_i32 = [i32::MIN + 1, i32::MAX, 0, -1, nulls::INT, i32::MIN + 1];
+            let col32 = make_col(0, "i", ColumnTypeTag::Int, &ext_i32, explicit_delta);
+            let mut buf = Cursor::new(Vec::new());
+            ParquetWriter::new(&mut buf)
+                .with_version(version)
+                .finish(Partition {
+                    table: "ext_cast".to_string(),
+                    columns: vec![col32],
+                })
+                .unwrap();
+            let pq = buf.into_inner();
+            let out32 = decode_col_range(
+                &pq,
+                ColumnType::new(ColumnTypeTag::Float, 0),
+                0,
+                ext_i32.len() as u32,
+            );
+            let got32: &[f32] =
+                unsafe { std::slice::from_raw_parts(out32.as_ptr().cast(), ext_i32.len()) };
+            for (i, &v) in ext_i32.iter().enumerate() {
+                if v == nulls::INT {
+                    assert!(got32[i].is_nan());
+                } else {
+                    assert_eq!(got32[i].to_bits(), (v as f32).to_bits());
+                }
+            }
+
+            let ext_i64 = [i64::MIN + 1, i64::MAX, 0, -1, nulls::LONG, i64::MIN + 1];
+            let col64 = make_col(0, "l", ColumnTypeTag::Long, &ext_i64, explicit_delta);
+            let mut buf64 = Cursor::new(Vec::new());
+            ParquetWriter::new(&mut buf64)
+                .with_version(version)
+                .finish(Partition {
+                    table: "ext_cast".to_string(),
+                    columns: vec![col64],
+                })
+                .unwrap();
+            let pq64 = buf64.into_inner();
+            let out64_d = decode_col_range(
+                &pq64,
+                ColumnType::new(ColumnTypeTag::Double, 0),
+                0,
+                ext_i64.len() as u32,
+            );
+            let got64_d: &[f64] =
+                unsafe { std::slice::from_raw_parts(out64_d.as_ptr().cast(), ext_i64.len()) };
+            let out64_f = decode_col_range(
+                &pq64,
+                ColumnType::new(ColumnTypeTag::Float, 0),
+                0,
+                ext_i64.len() as u32,
+            );
+            let got64_f: &[f32] =
+                unsafe { std::slice::from_raw_parts(out64_f.as_ptr().cast(), ext_i64.len()) };
+            for (i, &v) in ext_i64.iter().enumerate() {
+                if v == nulls::LONG {
+                    assert!(got64_d[i].is_nan());
+                    assert!(got64_f[i].is_nan());
+                } else {
+                    assert_eq!(got64_d[i].to_bits(), (v as f64).to_bits());
+                    assert_eq!(got64_f[i].to_bits(), (v as f32).to_bits());
+                }
+            }
+
+            // Foreign Repetition::REQUIRED INT32/INT64 DELTA_BINARY_PACKED containing literal i32::MIN / i64::MIN.
+            // Through ParquetDecoder, plan_decode_conversion routes INT/LONG -> FLOAT/DOUBLE via DecodeAs::Source
+            // + post_convert, which treats QuestDB's in-band i32::MIN / i64::MIN sentinel as NULL (NaN),
+            // matching PLAIN encoding bit-for-bit.
+            let req_i32_vals = vec![i32::MIN, i32::MIN + 1, 0, i32::MAX, i32::MIN];
+            let schema32 = Type::group_type_builder("schema")
+                .with_fields(vec![Arc::new(
+                    Type::primitive_type_builder("c", PhysicalType::INT32)
+                        .with_repetition(Repetition::REQUIRED)
+                        .build()
+                        .unwrap(),
+                )])
+                .build()
+                .unwrap();
+            let props = Arc::new(
+                WriterProperties::builder()
+                    .set_writer_version(arrow_ver)
+                    .set_dictionary_enabled(false)
+                    .set_encoding(ArrowEncoding::DELTA_BINARY_PACKED)
+                    .build(),
+            );
+            let props_plain = Arc::new(
+                WriterProperties::builder()
+                    .set_writer_version(arrow_ver)
+                    .set_dictionary_enabled(false)
+                    .set_encoding(ArrowEncoding::PLAIN)
+                    .build(),
+            );
+            let pq_req32 = common::write_parquet_column::<Int32Type>(
+                "c",
+                schema32.clone(),
+                &req_i32_vals,
+                None,
+                props.clone(),
+            );
+            let pq_req32_plain = common::write_parquet_column::<Int32Type>(
+                "c",
+                schema32,
+                &req_i32_vals,
+                None,
+                props_plain.clone(),
+            );
+            let dec_req32_f = decode_col_range(
+                &pq_req32,
+                ColumnType::new(ColumnTypeTag::Float, 0),
+                0,
+                req_i32_vals.len() as u32,
+            );
+            let dec_req32_f_plain = decode_col_range(
+                &pq_req32_plain,
+                ColumnType::new(ColumnTypeTag::Float, 0),
+                0,
+                req_i32_vals.len() as u32,
+            );
+            assert_eq!(dec_req32_f, dec_req32_f_plain);
+            let got_req32_f: &[f32] = unsafe {
+                std::slice::from_raw_parts(dec_req32_f.as_ptr().cast(), req_i32_vals.len())
+            };
+            for (i, &v) in req_i32_vals.iter().enumerate() {
+                if v == nulls::INT {
+                    assert!(
+                        got_req32_f[i].is_nan(),
+                        "v={version:?} REQUIRED i32->f32 sentinel MIN at {i}"
+                    );
+                } else {
+                    assert_eq!(
+                        got_req32_f[i].to_bits(),
+                        (v as f32).to_bits(),
+                        "v={version:?} REQUIRED i32->f32 at {i}"
+                    );
+                }
+            }
+
+            let req_i64_vals = vec![i64::MIN, i64::MIN + 1, 0, i64::MAX, i64::MIN];
+            let schema64 = Type::group_type_builder("schema")
+                .with_fields(vec![Arc::new(
+                    Type::primitive_type_builder("c", PhysicalType::INT64)
+                        .with_repetition(Repetition::REQUIRED)
+                        .build()
+                        .unwrap(),
+                )])
+                .build()
+                .unwrap();
+            let pq_req64 = common::write_parquet_column::<Int64Type>(
+                "c",
+                schema64.clone(),
+                &req_i64_vals,
+                None,
+                props,
+            );
+            let pq_req64_plain = common::write_parquet_column::<Int64Type>(
+                "c",
+                schema64,
+                &req_i64_vals,
+                None,
+                props_plain,
+            );
+            let dec_req64_d = decode_col_range(
+                &pq_req64,
+                ColumnType::new(ColumnTypeTag::Double, 0),
+                0,
+                req_i64_vals.len() as u32,
+            );
+            let dec_req64_d_plain = decode_col_range(
+                &pq_req64_plain,
+                ColumnType::new(ColumnTypeTag::Double, 0),
+                0,
+                req_i64_vals.len() as u32,
+            );
+            assert_eq!(dec_req64_d, dec_req64_d_plain);
+            let got_req64_d: &[f64] = unsafe {
+                std::slice::from_raw_parts(dec_req64_d.as_ptr().cast(), req_i64_vals.len())
+            };
+            let dec_req64_f = decode_col_range(
+                &pq_req64,
+                ColumnType::new(ColumnTypeTag::Float, 0),
+                0,
+                req_i64_vals.len() as u32,
+            );
+            let dec_req64_f_plain = decode_col_range(
+                &pq_req64_plain,
+                ColumnType::new(ColumnTypeTag::Float, 0),
+                0,
+                req_i64_vals.len() as u32,
+            );
+            assert_eq!(dec_req64_f, dec_req64_f_plain);
+            let got_req64_f: &[f32] = unsafe {
+                std::slice::from_raw_parts(dec_req64_f.as_ptr().cast(), req_i64_vals.len())
+            };
+            for (i, &v) in req_i64_vals.iter().enumerate() {
+                if v == nulls::LONG {
+                    assert!(
+                        got_req64_d[i].is_nan(),
+                        "v={version:?} REQUIRED i64->f64 sentinel MIN at {i}"
+                    );
+                    assert!(
+                        got_req64_f[i].is_nan(),
+                        "v={version:?} REQUIRED i64->f32 sentinel MIN at {i}"
+                    );
+                } else {
+                    assert_eq!(
+                        got_req64_d[i].to_bits(),
+                        (v as f64).to_bits(),
+                        "v={version:?} REQUIRED i64->f64 at {i}"
+                    );
+                    assert_eq!(
+                        got_req64_f[i].to_bits(),
+                        (v as f32).to_bits(),
+                        "v={version:?} REQUIRED i64->f32 at {i}"
+                    );
                 }
             }
         }
@@ -1176,14 +1469,20 @@ fn column_top_adaptive_delta_and_bss_round_trip() {
     }
 }
 
-/// Optional DuckDB interoperability check: verifies Release DuckDB reads QuestDB-written
-/// V1 and V2 DELTA_BINARY_PACKED and BYTE_STREAM_SPLIT Parquet files with 100% exact parity.
+/// Optional DuckDB interoperability check: set `DUCKDB_BIN=/path/to/duckdb` to verify
+/// DuckDB reads QuestDB-written V1 and V2 DELTA_BINARY_PACKED and BYTE_STREAM_SPLIT
+/// Parquet files with 100% exact parity.
 #[test]
 fn duckdb_interop_delta_and_byte_stream_split() {
-    let duckdb_bin = std::path::Path::new("/Users/victor/code/duckskein/build/release/duckdb");
-    if !duckdb_bin.exists() {
+    let Some(duckdb_bin) = std::env::var_os("DUCKDB_BIN") else {
         return;
-    }
+    };
+    let duckdb_bin = std::path::PathBuf::from(duckdb_bin);
+    assert!(
+        duckdb_bin.exists(),
+        "DUCKDB_BIN does not exist: {}",
+        duckdb_bin.display()
+    );
 
     let n = 4_096usize;
     let explicit_delta = pack_config(4, 0, -1);
@@ -1352,7 +1651,7 @@ fn duckdb_interop_delta_and_byte_stream_split() {
                  FROM read_parquet('{}')",
                 file_path.display()
             );
-            let output = std::process::Command::new(duckdb_bin)
+            let output = std::process::Command::new(&duckdb_bin)
                 .args(["-csv", "-noheader", "-c", &sql])
                 .output()
                 .expect("run duckdb");
@@ -1416,10 +1715,10 @@ fn duckdb_interop_delta_and_byte_stream_split() {
                 .unwrap();
         }
         let sql = format!(
-            "SELECT e64, e32, sp64 FROM read_parquet('{}')",
+            "SELECT e64, e32, sp64, signbit(sp64) FROM read_parquet('{}')",
             ext_path.display()
         );
-        let output = std::process::Command::new(duckdb_bin)
+        let output = std::process::Command::new(&duckdb_bin)
             .args(["-csv", "-noheader", "-c", &sql])
             .output()
             .expect("run duckdb on extremes");
@@ -1436,6 +1735,7 @@ fn duckdb_interop_delta_and_byte_stream_split() {
         assert_eq!(lines.len(), ext64.len());
         for i in 0..ext64.len() {
             let parts: Vec<&str> = lines[i].split(',').collect();
+            assert_eq!(parts.len(), 4, "{ver_name} row {i}: {lines:?}");
             assert_eq!(
                 parts[0].parse::<i64>().unwrap(),
                 ext64[i],
@@ -1445,6 +1745,24 @@ fn duckdb_interop_delta_and_byte_stream_split() {
                 parts[1].parse::<i32>().unwrap(),
                 ext32[i],
                 "{ver_name} e32[{i}]"
+            );
+            let got_f64: f64 = parts[2]
+                .parse()
+                .unwrap_or_else(|e| panic!("{ver_name} sp64[{i}] parse {:?}: {e}", parts[2]));
+            let got_signbit: bool = parts[3]
+                .parse()
+                .unwrap_or_else(|e| panic!("{ver_name} signbit[{i}] parse {:?}: {e}", parts[3]));
+            assert_eq!(
+                got_signbit,
+                sp64[i].is_sign_negative(),
+                "{ver_name} sp64[{i}] signbit mismatch (raw={:?})",
+                parts[2]
+            );
+            assert_eq!(
+                got_f64.to_bits(),
+                sp64[i].to_bits(),
+                "{ver_name} sp64[{i}] bit mismatch (got={got_f64:?}, exp={:?})",
+                sp64[i]
             );
         }
     }

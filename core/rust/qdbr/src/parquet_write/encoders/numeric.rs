@@ -446,9 +446,6 @@ pub trait SimdEncodable: NativeType {
                 }
             }
             Encoding::ByteStreamSplit => {
-                if non_null_count == 0 {
-                    return Ok(buffer);
-                }
                 if Self::encode_byte_stream_split(slice, null_count, &mut buffer) {
                     Ok(buffer)
                 } else {
@@ -1162,5 +1159,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_encode_data_byte_stream_split_rejects_all_null_integers() {
+        let all_null_i32 = [i32::MIN; 8];
+        let err_i32 = <i32 as SimdEncodable>::encode_data(
+            &all_null_i32,
+            all_null_i32.len(),
+            Encoding::ByteStreamSplit,
+            vec![],
+        );
+        assert!(
+            err_i32.is_err(),
+            "all-NULL i32 must still reject Encoding::ByteStreamSplit"
+        );
+
+        let all_null_i64 = [i64::MIN; 8];
+        let err_i64 = <i64 as SimdEncodable>::encode_data(
+            &all_null_i64,
+            all_null_i64.len(),
+            Encoding::ByteStreamSplit,
+            vec![],
+        );
+        assert!(
+            err_i64.is_err(),
+            "all-NULL i64 must still reject Encoding::ByteStreamSplit"
+        );
+
+        let all_null_f32 = [f32::NAN; 8];
+        let ok_f32 = <f32 as SimdEncodable>::encode_data(
+            &all_null_f32,
+            all_null_f32.len(),
+            Encoding::ByteStreamSplit,
+            vec![],
+        )
+        .expect("all-NULL f32 ByteStreamSplit succeeds");
+        assert!(ok_f32.is_empty());
+
+        let all_null_f64 = [f64::NAN; 8];
+        let ok_f64 = <f64 as SimdEncodable>::encode_data(
+            &all_null_f64,
+            all_null_f64.len(),
+            Encoding::ByteStreamSplit,
+            vec![],
+        )
+        .expect("all-NULL f64 ByteStreamSplit succeeds");
+        assert!(ok_f64.is_empty());
     }
 }

@@ -10875,4 +10875,459 @@ mod tests {
             assert_eq!(got_f, exp_f);
         }
     }
+
+    #[test]
+    fn test_decode_delta_binary_packed_int_to_float_and_double_direct_arms() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let make_required_v1_page =
+            |primitive_type: PrimitiveType, num_values: usize, values_bytes: &[u8]| TestDataPage {
+                header: DataPageHeader::V1(DataPageHeaderV1 {
+                    num_values: num_values as i32,
+                    encoding: Encoding::DeltaBinaryPacked.into(),
+                    definition_level_encoding: Encoding::Rle.into(),
+                    repetition_level_encoding: Encoding::Rle.into(),
+                    statistics: None,
+                }),
+                descriptor: Descriptor { primitive_type, max_def_level: 0, max_rep_level: 0 },
+                buffer: values_bytes.to_vec(),
+            };
+
+        let col_float = QdbMetaCol {
+            column_type: ColumnTypeTag::Float.into_type(),
+            column_top: 0,
+            format: None,
+            ascii: None,
+            id: None,
+        };
+        let col_double = QdbMetaCol {
+            column_type: ColumnTypeTag::Double.into_type(),
+            column_top: 0,
+            format: None,
+            ascii: None,
+            id: None,
+        };
+
+        // 1. OPTIONAL INT32 -> Float (unfiltered, filtered compact, filtered fill-nulls)
+        {
+            let opts: Vec<Option<i32>> = vec![
+                Some(i32::MIN + 1),
+                None,
+                Some(-1),
+                Some(0),
+                Some(12_345),
+                None,
+                Some(i32::MAX),
+            ];
+            let defs: Vec<u32> = opts.iter().map(|v| u32::from(v.is_some())).collect();
+            let non_null: Vec<i64> = opts.iter().filter_map(|&v| v.map(i64::from)).collect();
+            let page = make_optional_v1_page(
+                PrimitiveType {
+                    field_info: FieldInfo {
+                        name: "i32_opt".to_string(),
+                        repetition: Repetition::Optional,
+                        id: None,
+                    },
+                    logical_type: None,
+                    converted_type: None,
+                    physical_type: PhysicalType::Int32,
+                },
+                Encoding::DeltaBinaryPacked,
+                &defs,
+                &encode_delta_i64_raw(&non_null),
+            );
+            let mut bufs = ColumnChunkBuffers::new(allocator.clone());
+            decode_page(
+                &page.as_page(),
+                None,
+                &mut bufs,
+                col_float,
+                0,
+                opts.len(),
+                None,
+            )
+            .unwrap();
+            let got: Vec<f32> = bufs
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            for (i, (&g, &e)) in got.iter().zip(opts.iter()).enumerate() {
+                match e {
+                    None => assert!(g.is_nan(), "i32->f32 row {i}"),
+                    Some(v) => assert_eq!(g.to_bits(), (v as f32).to_bits(), "i32->f32 row {i}"),
+                }
+            }
+
+            let filter = [0i64, 1, 4, 6];
+            let mut bufs_c = ColumnChunkBuffers::new(allocator.clone());
+            decode_page_filtered::<false>(
+                &page.as_page(),
+                None,
+                &mut bufs_c,
+                col_float,
+                0,
+                opts.len(),
+                0,
+                0,
+                opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let got_c: Vec<f32> = bufs_c
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            for (slot, &r) in filter.iter().enumerate() {
+                match opts[r as usize] {
+                    None => assert!(got_c[slot].is_nan()),
+                    Some(v) => assert_eq!(got_c[slot].to_bits(), (v as f32).to_bits()),
+                }
+            }
+
+            let mut bufs_fn = ColumnChunkBuffers::new(allocator.clone());
+            decode_page_filtered::<true>(
+                &page.as_page(),
+                None,
+                &mut bufs_fn,
+                col_float,
+                0,
+                opts.len(),
+                0,
+                0,
+                opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let got_fn: Vec<f32> = bufs_fn
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            for (row, &g) in got_fn.iter().enumerate() {
+                if filter.contains(&(row as i64)) {
+                    match opts[row] {
+                        None => assert!(g.is_nan()),
+                        Some(v) => assert_eq!(g.to_bits(), (v as f32).to_bits()),
+                    }
+                } else {
+                    assert!(g.is_nan());
+                }
+            }
+        }
+
+        // 2. OPTIONAL INT64 -> Double and Float (unfiltered, filtered compact, filtered fill-nulls)
+        {
+            let opts: Vec<Option<i64>> = vec![
+                Some(i64::MIN + 1),
+                None,
+                Some(-42),
+                Some(0),
+                Some(1_000_000_000_000),
+                None,
+                Some(i64::MAX),
+            ];
+            let defs: Vec<u32> = opts.iter().map(|v| u32::from(v.is_some())).collect();
+            let non_null: Vec<i64> = opts.iter().filter_map(|&v| v).collect();
+            let page = make_optional_v1_page(
+                PrimitiveType {
+                    field_info: FieldInfo {
+                        name: "i64_opt".to_string(),
+                        repetition: Repetition::Optional,
+                        id: None,
+                    },
+                    logical_type: None,
+                    converted_type: None,
+                    physical_type: PhysicalType::Int64,
+                },
+                Encoding::DeltaBinaryPacked,
+                &defs,
+                &encode_delta_i64_raw(&non_null),
+            );
+            let filter = [0i64, 1, 4, 6];
+
+            // INT64 -> Double
+            let mut bufs_d = ColumnChunkBuffers::new(allocator.clone());
+            decode_page(
+                &page.as_page(),
+                None,
+                &mut bufs_d,
+                col_double,
+                0,
+                opts.len(),
+                None,
+            )
+            .unwrap();
+            let got_d: Vec<f64> = bufs_d
+                .data_vec
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect();
+            for (i, (&g, &e)) in got_d.iter().zip(opts.iter()).enumerate() {
+                match e {
+                    None => assert!(g.is_nan(), "i64->f64 row {i}"),
+                    Some(v) => assert_eq!(g.to_bits(), (v as f64).to_bits(), "i64->f64 row {i}"),
+                }
+            }
+
+            let mut bufs_dc = ColumnChunkBuffers::new(allocator.clone());
+            decode_page_filtered::<false>(
+                &page.as_page(),
+                None,
+                &mut bufs_dc,
+                col_double,
+                0,
+                opts.len(),
+                0,
+                0,
+                opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let got_dc: Vec<f64> = bufs_dc
+                .data_vec
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect();
+            for (slot, &r) in filter.iter().enumerate() {
+                match opts[r as usize] {
+                    None => assert!(got_dc[slot].is_nan()),
+                    Some(v) => assert_eq!(got_dc[slot].to_bits(), (v as f64).to_bits()),
+                }
+            }
+
+            let mut bufs_dfn = ColumnChunkBuffers::new(allocator.clone());
+            decode_page_filtered::<true>(
+                &page.as_page(),
+                None,
+                &mut bufs_dfn,
+                col_double,
+                0,
+                opts.len(),
+                0,
+                0,
+                opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let got_dfn: Vec<f64> = bufs_dfn
+                .data_vec
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect();
+            for (row, &g) in got_dfn.iter().enumerate() {
+                if filter.contains(&(row as i64)) {
+                    match opts[row] {
+                        None => assert!(g.is_nan()),
+                        Some(v) => assert_eq!(g.to_bits(), (v as f64).to_bits()),
+                    }
+                } else {
+                    assert!(g.is_nan());
+                }
+            }
+
+            // INT64 -> Float
+            let mut bufs_f = ColumnChunkBuffers::new(allocator.clone());
+            decode_page(
+                &page.as_page(),
+                None,
+                &mut bufs_f,
+                col_float,
+                0,
+                opts.len(),
+                None,
+            )
+            .unwrap();
+            let got_f: Vec<f32> = bufs_f
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            for (i, (&g, &e)) in got_f.iter().zip(opts.iter()).enumerate() {
+                match e {
+                    None => assert!(g.is_nan(), "i64->f32 row {i}"),
+                    Some(v) => assert_eq!(g.to_bits(), (v as f32).to_bits(), "i64->f32 row {i}"),
+                }
+            }
+
+            let mut bufs_fc = ColumnChunkBuffers::new(allocator.clone());
+            decode_page_filtered::<false>(
+                &page.as_page(),
+                None,
+                &mut bufs_fc,
+                col_float,
+                0,
+                opts.len(),
+                0,
+                0,
+                opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let got_fc: Vec<f32> = bufs_fc
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            for (slot, &r) in filter.iter().enumerate() {
+                match opts[r as usize] {
+                    None => assert!(got_fc[slot].is_nan()),
+                    Some(v) => assert_eq!(got_fc[slot].to_bits(), (v as f32).to_bits()),
+                }
+            }
+
+            let mut bufs_ffn = ColumnChunkBuffers::new(allocator.clone());
+            decode_page_filtered::<true>(
+                &page.as_page(),
+                None,
+                &mut bufs_ffn,
+                col_float,
+                0,
+                opts.len(),
+                0,
+                0,
+                opts.len(),
+                &filter,
+                None,
+            )
+            .unwrap();
+            let got_ffn: Vec<f32> = bufs_ffn
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            for (row, &g) in got_ffn.iter().enumerate() {
+                if filter.contains(&(row as i64)) {
+                    match opts[row] {
+                        None => assert!(g.is_nan()),
+                        Some(v) => assert_eq!(g.to_bits(), (v as f32).to_bits()),
+                    }
+                } else {
+                    assert!(g.is_nan());
+                }
+            }
+        }
+
+        // 3. REQUIRED INT32/INT64 containing literal i32::MIN / i64::MIN decoded via direct arms
+        {
+            let req32 = [i32::MIN, i32::MIN + 1, 0, i32::MAX, i32::MIN];
+            let req32_i64: Vec<i64> = req32.iter().map(|&v| i64::from(v)).collect();
+            let page32 = make_required_v1_page(
+                PrimitiveType {
+                    field_info: FieldInfo {
+                        name: "i32_req".to_string(),
+                        repetition: Repetition::Required,
+                        id: None,
+                    },
+                    logical_type: None,
+                    converted_type: None,
+                    physical_type: PhysicalType::Int32,
+                },
+                req32.len(),
+                &encode_delta_i64_raw(&req32_i64),
+            );
+            let mut bufs32 = ColumnChunkBuffers::new(allocator.clone());
+            decode_page(
+                &page32.as_page(),
+                None,
+                &mut bufs32,
+                col_float,
+                0,
+                req32.len(),
+                None,
+            )
+            .unwrap();
+            let got32: Vec<f32> = bufs32
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            for (i, &v) in req32.iter().enumerate() {
+                assert_eq!(got32[i].to_bits(), (v as f32).to_bits());
+            }
+
+            let req64 = [i64::MIN, i64::MIN + 1, 0, i64::MAX, i64::MIN];
+            let page64 = make_required_v1_page(
+                PrimitiveType {
+                    field_info: FieldInfo {
+                        name: "i64_req".to_string(),
+                        repetition: Repetition::Required,
+                        id: None,
+                    },
+                    logical_type: None,
+                    converted_type: None,
+                    physical_type: PhysicalType::Int64,
+                },
+                req64.len(),
+                &encode_delta_i64_raw(&req64),
+            );
+            let mut bufs64_d = ColumnChunkBuffers::new(allocator.clone());
+            decode_page(
+                &page64.as_page(),
+                None,
+                &mut bufs64_d,
+                col_double,
+                0,
+                req64.len(),
+                None,
+            )
+            .unwrap();
+            let got64_d: Vec<f64> = bufs64_d
+                .data_vec
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect();
+            let mut bufs64_f = ColumnChunkBuffers::new(allocator);
+            decode_page(
+                &page64.as_page(),
+                None,
+                &mut bufs64_f,
+                col_float,
+                0,
+                req64.len(),
+                None,
+            )
+            .unwrap();
+            let got64_f: Vec<f32> = bufs64_f
+                .data_vec
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            for (i, &v) in req64.iter().enumerate() {
+                assert_eq!(got64_d[i].to_bits(), (v as f64).to_bits());
+                assert_eq!(got64_f[i].to_bits(), (v as f32).to_bits());
+            }
+        }
+    }
 }
