@@ -43,6 +43,43 @@ public class LtCharFunctionFactoryTest extends AbstractFunctionFactoryTest {
     }
 
     @Test
+    public void testCharColumnVersusSymbolComparesWholeSymbol() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (c CHAR, sym SYMBOL, isym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO m VALUES ('a', 'ab', 'ab', 0)");
+            final String expected = """
+                    a\tb\tc\td
+                    false\ttrue\tfalse\ttrue
+                    """;
+            assertQuery("SELECT c >= sym a, c < sym b, sym <= c c, sym > c d FROM m")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT c >= isym a, c < isym b, isym <= c c, isym > c d FROM m")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT count() FROM m WHERE c >= sym")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n0\n");
+            bindVariableService.setChar(0, 'a');
+            assertQuery("SELECT $1 >= sym a, $1 < sym b, sym <= $1 c, sym > $1 d FROM m")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT nullif(c, sym) a, nullif(sym, c) b FROM m")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            a\tab
+                            """);
+        });
+    }
+
+    @Test
     public void testNullCharConstantMatchesBindVariable() throws Exception {
         final String expected = """
                 a\tb\tc
@@ -69,6 +106,27 @@ public class LtCharFunctionFactoryTest extends AbstractFunctionFactoryTest {
             assertQuery("x WHERE s < null::CHAR OR null::CHAR > s")
                     .noLeakCheck()
                     .returns("s\n");
+        });
+    }
+
+    @Test
+    public void testNullCharVersusNullSymbol() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE n (c CHAR, s SYMBOL, k INT)");
+            execute("INSERT INTO n VALUES (null, null, 1)");
+            final String expected = """
+                    a\tb\tc\td
+                    true\ttrue\ttrue\ttrue
+                    """;
+            assertQuery("SELECT c <= s a, c >= s b, s >= c c, s <= c d FROM n")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT CASE WHEN k > 5 THEN 'Q' END <= s a, CASE WHEN k > 5 THEN 'Q' END >= s b, "
+                    + "s >= CASE WHEN k > 5 THEN 'Q' END c, s <= CASE WHEN k > 5 THEN 'Q' END d FROM n")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
         });
     }
 

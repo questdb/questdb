@@ -185,6 +185,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
     private static final int TRAIT_CONSTANT = 1;
     private static final int TRAIT_MULTI_CHAR = 4;
     private static final int TRAIT_NULL_CHAR_ORDERED = 16;
+    private static final int TRAIT_SYMBOL_AS_STRING = 32;
     private static final int TRAIT_UNTYPED_EMPTY_ARRAY = 8;
     private final IntList argPositions = new IntList();
     private final IntList argTraits = new IntList();
@@ -440,6 +441,8 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
             } else {
                 overloadDistance = 2 * overloadDistance;
             }
+        } else if (sigArgTypeTag == ColumnType.CHAR && (argTraitBits & TRAIT_SYMBOL_AS_STRING) != 0) {
+            overloadDistance = ColumnType.OVERLOAD_NONE;
         } else if (argTypeTag == ColumnType.CHAR && sigArgTypeTag == ColumnType.STRING && !factory.supportImplicitCastCharToStr()) {
             overloadDistance = ColumnType.OVERLOAD_NONE;
         } else if (sigArgTypeTag == ColumnType.LONG256 && argTypeTag != ColumnType.NULL && !hasLong256Argument) {
@@ -696,7 +699,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
 
     // What decides how the overloads of a group take the argument at position p: the traits it lends the other
     // arguments, and its outcome at each overload under each value of the traits the other arguments lend it.
-    private static String kindKey(ObjList<FunctionFactoryDescriptor> group, int p, Arg arg, boolean isCast, boolean isOrdering) {
+    private static String kindKey(ObjList<FunctionFactoryDescriptor> group, int p, Arg arg, boolean isCast, boolean isOrdering, boolean isSymbolAsString) {
         final int type = arg.type;
         final short tag = ColumnType.tagOf(type);
         final boolean isNullChar = arg.isConstant && tag == ColumnType.CHAR && arg.function.getChar(null) == Numbers.CHAR_NULL;
@@ -715,7 +718,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
             }
             for (int long256 = 0; long256 < 2; long256++) {
                 for (int other = 0, otherEnd = isOrdering ? 2 : 1; other < otherEnd; other++) {
-                    final int traits = traitsOf(arg, isOrdering && isNullChar && other == 1);
+                    final int traits = traitsOf(arg, isOrdering && isNullChar && other == 1, isSymbolAsString);
                     key.append(argOutcome(descriptor, p, type, traits, isCast, long256 == 1)).append(',');
                 }
             }
@@ -825,12 +828,13 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
 
     // The traits OverloadResolver reads off the argument; isNullCharOrdered when the argument is a NULL CHAR constant
     // an ordering operator compares with NULL or CHAR.
-    private static int traitsOf(Arg arg, boolean isNullCharOrdered) {
+    private static int traitsOf(Arg arg, boolean isNullCharOrdered, boolean isSymbolAsString) {
         final Function function = arg.function;
         final boolean isConstant = function.isConstant();
         return (isConstant ? TRAIT_CONSTANT : 0)
                 | (function == CharTypeConstant.INSTANCE ? TRAIT_CHAR_TYPE : 0)
                 | (isNullCharOrdered ? TRAIT_NULL_CHAR_ORDERED : 0)
+                | (isSymbolAsString && !isConstant && arg.type == ColumnType.SYMBOL ? TRAIT_SYMBOL_AS_STRING : 0)
                 | (function instanceof ArrayConstant && ColumnType.decodeArrayElementType(arg.type) == ColumnType.UNDEFINED ? TRAIT_UNTYPED_EMPTY_ARRAY : 0)
                 | (isConstant && isMultiCharText(function, arg.type) ? TRAIT_MULTI_CHAR : 0);
     }
@@ -863,7 +867,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
 
     // The argument kinds that the overloads of a group take differently at position p: the first argument of each
     // kind, with an untyped NULL among them, and only the type constants at the target of cast().
-    private ObjList<Arg> argumentKinds(ObjList<FunctionFactoryDescriptor> group, int p, boolean isCast, boolean isOrdering) {
+    private ObjList<Arg> argumentKinds(ObjList<FunctionFactoryDescriptor> group, int p, boolean isCast, boolean isOrdering, boolean isSymbolAsString) {
         final ObjList<Arg> source = new ObjList<>();
         if (isCast && p == 1) {
             source.addAll(castTargets);
@@ -875,7 +879,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
         final ObjList<Arg> kinds = new ObjList<>();
         for (int i = 0, n = source.size(); i < n; i++) {
             final Arg arg = source.getQuick(i);
-            if (keys.add(kindKey(group, p, arg, isCast, isOrdering))) {
+            if (keys.add(kindKey(group, p, arg, isCast, isOrdering, isSymbolAsString))) {
                 kinds.add(arg);
             }
         }
@@ -1152,7 +1156,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
             final ObjList<ObjList<Arg>> positions = new ObjList<>();
             long product = 1;
             for (int p = 0; p < arity; p++) {
-                final ObjList<Arg> kinds = argumentKinds(group.overloads, p, isCast, isOrdering);
+                final ObjList<Arg> kinds = argumentKinds(group.overloads, p, isCast, isOrdering, FunctionResolver.hasStringOverloadForSymbol(name));
                 positions.add(kinds);
                 product *= kinds.size();
             }
@@ -1250,6 +1254,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
     private void prepareCall(String name, ObjList<Arg> call) {
         final int argCount = call.size();
         final boolean isOrdering = argCount == 2 && FunctionResolver.isOrderingOperator(name);
+        final boolean isSymbolAsString = FunctionResolver.hasStringOverloadForSymbol(name);
         args.clear();
         argPositions.clear();
         argTypes.clear();
@@ -1267,6 +1272,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
             argTraits.add((isConstant ? TRAIT_CONSTANT : 0)
                     | (arg == CharTypeConstant.INSTANCE ? TRAIT_CHAR_TYPE : 0)
                     | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrChar(arg, args.getQuick(1 - i)) ? TRAIT_NULL_CHAR_ORDERED : 0)
+                    | (isSymbolAsString && !isConstant && type == ColumnType.SYMBOL ? TRAIT_SYMBOL_AS_STRING : 0)
                     | (arg instanceof ArrayConstant && ColumnType.decodeArrayElementType(type) == ColumnType.UNDEFINED ? TRAIT_UNTYPED_EMPTY_ARRAY : 0)
                     | (isConstant && isMultiCharText(arg, type) ? TRAIT_MULTI_CHAR : 0));
         }
