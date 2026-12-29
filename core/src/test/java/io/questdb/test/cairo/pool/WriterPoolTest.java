@@ -2603,8 +2603,9 @@ public class WriterPoolTest extends AbstractCairoTest {
 
     @Test
     public void testReturnToPoolPreservesNonSyncErrorAndMarksDistressed() throws Exception {
-        final AtomicBoolean failEvictCompositeError = new AtomicBoolean();
-        final AtomicBoolean failWriterCloseNonFatal = new AtomicBoolean();
+        final AtomicBoolean isEvictCompositeErrorFailing = new AtomicBoolean();
+        final AtomicBoolean isWriterCloseNonFatalFailing = new AtomicBoolean();
+        final AtomicBoolean isRollbackInternalFailing = new AtomicBoolean();
         final AtomicBoolean isTrackingPostErrorTruncate = new AtomicBoolean();
         final CopyOnWriteArrayList<String> postErrorTruncatedPaths = new CopyOnWriteArrayList<>();
         final java.util.concurrent.ConcurrentHashMap<Long, String> openFds = new java.util.concurrent.ConcurrentHashMap<>();
@@ -2614,14 +2615,18 @@ public class WriterPoolTest extends AbstractCairoTest {
                 final String path = openFds.remove(fd);
                 final boolean isClosed = super.close(fd);
                 if (path != null) {
-                    if (failEvictCompositeError.get() && isCalledFrom("evictCompositeFrames")
-                            && failEvictCompositeError.compareAndSet(true, false)) {
+                    if (isEvictCompositeErrorFailing.get() && isCalledFrom("evictCompositeFrames")
+                            && isEvictCompositeErrorFailing.compareAndSet(true, false)) {
                         isTrackingPostErrorTruncate.set(true);
                         throw new CairoError("injected returnToPool rollback non-sync Error");
                     }
-                    if (failWriterCloseNonFatal.get() && path.endsWith("_txn")
+                    if (isRollbackInternalFailing.get() && isCalledFrom("rollback")
+                            && isRollbackInternalFailing.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected internal rollback failure");
+                    }
+                    if (isWriterCloseNonFatalFailing.get() && path.endsWith("_txn")
                             && isCalledFrom("doClose")
-                            && failWriterCloseNonFatal.compareAndSet(true, false)) {
+                            && isWriterCloseNonFatalFailing.compareAndSet(true, false)) {
                         throw CairoException.critical(0).put("injected returnToPool distressed close failure");
                     }
                 }
@@ -2678,15 +2683,15 @@ public class WriterPoolTest extends AbstractCairoTest {
                         final TableWriter.Row row = writer.newRow(Micros.DAY_MICROS * 20_000L);
                         row.putInt(0, 99);
                         row.append();
-                        failEvictCompositeError.set(true);
+                        isEvictCompositeErrorFailing.set(true);
                     }
                     Assert.fail("expected CairoError from WriterPool.returnToPool()");
                 } catch (CairoError expected) {
                     TestUtils.assertContains(expected.getFlyweightMessage(), "injected returnToPool rollback non-sync Error");
                     Assert.assertEquals(0, expected.getSuppressed().length);
-                    Assert.assertFalse("evictCompositeFrames fault must have fired", failEvictCompositeError.get());
+                    Assert.assertFalse("evictCompositeFrames fault must have fired", isEvictCompositeErrorFailing.get());
                 } finally {
-                    failEvictCompositeError.set(false);
+                    isEvictCompositeErrorFailing.set(false);
                     isTrackingPostErrorTruncate.set(false);
                 }
                 Assert.assertTrue(
@@ -2715,8 +2720,8 @@ public class WriterPoolTest extends AbstractCairoTest {
                         final TableWriter.Row row = writer.newRow(Micros.DAY_MICROS * 20_000L);
                         row.putInt(0, 100);
                         row.append();
-                        failEvictCompositeError.set(true);
-                        failWriterCloseNonFatal.set(true);
+                        isEvictCompositeErrorFailing.set(true);
+                        isWriterCloseNonFatalFailing.set(true);
                     }
                     Assert.fail("expected CairoError from WriterPool.returnToPool() with secondary close failure");
                 } catch (CairoError expected) {
@@ -2724,8 +2729,8 @@ public class WriterPoolTest extends AbstractCairoTest {
                     Assert.assertEquals("secondary closeWriter failure must be suppressed under Error", 1, expected.getSuppressed().length);
                     TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected returnToPool distressed close failure");
                 } finally {
-                    failEvictCompositeError.set(false);
-                    failWriterCloseNonFatal.set(false);
+                    isEvictCompositeErrorFailing.set(false);
+                    isWriterCloseNonFatalFailing.set(false);
                     isTrackingPostErrorTruncate.set(false);
                 }
                 Assert.assertTrue(
@@ -2740,6 +2745,25 @@ public class WriterPoolTest extends AbstractCairoTest {
                             openPath.contains(token.getDirName()) && !openPath.contains("txn_seq")
                     );
                 }
+
+                // Case 3: Internal rollback() non-data-sync failure marks writer distressed and throws checkDistressed()
+                // CairoError; returnToPool() must NOT rethrow that distressed sentinel Error when isAlreadyDistressed
+                // is true, and must cleanly close and evict the writer.
+                execute("CREATE TABLE wp_rollback_distress (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final TableToken nonWalToken = engine.verifyTableName("wp_rollback_distress");
+                try {
+                    try (TableWriter writer = engine.getWriter(nonWalToken, "return-internal-rollback-distress")) {
+                        final TableWriter.Row row = writer.newRow(Micros.DAY_MICROS * 20_000L);
+                        row.putInt(0, 101);
+                        row.append();
+                        isRollbackInternalFailing.set(true);
+                    }
+                    Assert.assertFalse("internal rollback fault must have fired", isRollbackInternalFailing.get());
+                } finally {
+                    isRollbackInternalFailing.set(false);
+                }
+                Assert.assertEquals(0, engine.getBusyWriterCount());
+                Assert.assertNull("distressed writer must be evicted after internal rollback failure", engine.getWriterPoolEntries().get(nonWalToken.getDirName()));
             } finally {
                 node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
                 node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "0");

@@ -147,34 +147,28 @@ public class TableSequencerImpl implements TableSequencer {
             // For a newly created table and an existing one alike.
             seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
         } catch (CairoException ex) {
-            Throwable closeEx = null;
-            try {
-                closeLocked();
-            } catch (Throwable th) {
-                closeEx = th;
-            }
-            if (closeEx instanceof Error) {
-                CairoException.rethrowCleanupFailure(Misc.foldCleanupFailurePreferringError(ex, closeEx));
-            }
+            final CairoException primary;
             if (ex.isTableDropped()) {
-                CairoException.rethrowCleanupFailure(closeEx != null ? Misc.foldCleanupFailurePreferringError(ex, closeEx) : ex);
+                primary = ex;
+            } else {
+                final boolean isDroppedTableMetadataMissing = (ex.isFileCannotRead() || ex.isSequencerMetadataOpenFailed())
+                        && engine.getTableTokenByDirName(tableToken.getDirName()) == null;
+                if (isDroppedTableMetadataMissing) {
+                    LOG.info().$("could not open sequencer, table is dropped [table=").$(tableToken)
+                            .$(", path=").$(path)
+                            .$(", error=").$safe(ex.getMessage())
+                            .I$();
+                    primary = CairoException.tableDropped(tableToken);
+                } else {
+                    LOG.critical().$("could not open sequencer [table=").$(tableToken)
+                            .$(", path=").$(path)
+                            .$(", errno=").$(ex.getErrno())
+                            .$(", error=").$safe(ex.getMessage())
+                            .I$();
+                    primary = ex;
+                }
             }
-            final boolean isDroppedTableMetadataMissing = (ex.isFileCannotRead() || ex.isSequencerMetadataOpenFailed())
-                    && engine.getTableTokenByDirName(tableToken.getDirName()) == null;
-            if (isDroppedTableMetadataMissing) {
-                LOG.info().$("could not open sequencer, table is dropped [table=").$(tableToken)
-                        .$(", path=").$(path)
-                        .$(", error=").$safe(ex.getMessage())
-                        .I$();
-                final CairoException dropped = CairoException.tableDropped(tableToken);
-                CairoException.rethrowCleanupFailure(closeEx != null ? Misc.foldCleanupFailurePreferringError(dropped, closeEx) : dropped);
-            }
-            LOG.critical().$("could not open sequencer [table=").$(tableToken)
-                    .$(", path=").$(path)
-                    .$(", errno=").$(ex.getErrno())
-                    .$(", error=").$safe(ex.getMessage())
-                    .I$();
-            CairoException.rethrowCleanupFailure(closeEx != null ? Misc.foldCleanupFailurePreferringError(ex, closeEx) : ex);
+            CairoException.rethrowCleanupFailure(closeLockedAndFold(primary));
         } catch (Throwable th) {
             LOG.critical().$("could not open sequencer [table=").$(tableToken)
                     .$(", path=").$(path)

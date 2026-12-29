@@ -581,44 +581,60 @@ public class TableSequencerImplTest extends AbstractCairoTest {
 
     @Test
     public void testReleaseAllContinuesPastSequencerCloseFailureAndRemovesClosedEntry() throws Exception {
-        final AtomicBoolean failFirstTxnLogClose = new AtomicBoolean();
-        final AtomicBoolean failSecondTxnLogCloseError = new AtomicBoolean();
-        final AtomicBoolean failV1FlushError = new AtomicBoolean();
-        final AtomicBoolean failCtorMetaOpen = new AtomicBoolean();
-        final AtomicBoolean failCtorCloseTxnLog = new AtomicBoolean();
-        final AtomicBoolean failCtorCloseTxnLogError = new AtomicBoolean();
-        final AtomicBoolean failDistressedAddEntry = new AtomicBoolean();
-        final AtomicBoolean failDistressedClose = new AtomicBoolean();
+        final AtomicBoolean isFirstTxnLogCloseFailing = new AtomicBoolean();
+        final AtomicBoolean isSecondTxnLogCloseErrorFailing = new AtomicBoolean();
+        final AtomicBoolean isV1FlushErrorFailing = new AtomicBoolean();
+        final AtomicBoolean isCtorMetaOpenFailing = new AtomicBoolean();
+        final AtomicBoolean isCtorCloseTxnLogFailing = new AtomicBoolean();
+        final AtomicBoolean isCtorCloseTxnLogErrorFailing = new AtomicBoolean();
+        final AtomicBoolean isDistressedAddEntryFailing = new AtomicBoolean();
+        final AtomicBoolean isDistressedCloseFailing = new AtomicBoolean();
+        final AtomicBoolean isMetaCloseFailing = new AtomicBoolean();
+        final AtomicBoolean isConvertCloseFailing = new AtomicBoolean();
+        final AtomicInteger invalidFdCloses = new AtomicInteger();
+        final AtomicInteger metaTruncates = new AtomicInteger();
         final java.util.concurrent.ConcurrentHashMap<Long, String> openFds = new java.util.concurrent.ConcurrentHashMap<>();
         final AtomicReference<String> firstFailedDir = new AtomicReference<>();
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public boolean close(long fd) {
+                if (fd == -1 && isCalledFrom("SequencerMetadata.close")) {
+                    invalidFdCloses.incrementAndGet();
+                }
                 final String path = openFds.remove(fd);
                 final boolean isClosed = super.close(fd);
+                if (path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isMetaCloseFailing.get() && isCalledFrom("SequencerMetadata.close")
+                        && isMetaCloseFailing.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected sequencer meta close failure");
+                }
                 if (path != null && path.endsWith(WalUtils.TXNLOG_FILE_NAME)) {
-                    if (failFirstTxnLogClose.get() && isCalledFrom("TableSequencerImpl.closeLocked")
-                            && failFirstTxnLogClose.compareAndSet(true, false)) {
+                    if (isFirstTxnLogCloseFailing.get() && isCalledFrom("TableSequencerImpl.closeLocked")
+                            && isFirstTxnLogCloseFailing.compareAndSet(true, false)) {
                         firstFailedDir.set(path);
                         throw CairoException.critical(0).put("injected first sequencer txnlog close failure");
                     }
-                    if (!failFirstTxnLogClose.get() && failSecondTxnLogCloseError.get()
+                    if (!isFirstTxnLogCloseFailing.get() && isSecondTxnLogCloseErrorFailing.get()
                             && isCalledFrom("TableSequencerImpl.closeLocked")
                             && !path.equals(firstFailedDir.get())
-                            && failSecondTxnLogCloseError.compareAndSet(true, false)) {
+                            && isSecondTxnLogCloseErrorFailing.compareAndSet(true, false)) {
                         throw new CairoError("injected second sequencer txnlog close Error");
                     }
-                    if (failCtorCloseTxnLog.get() && isCalledFrom("TableSequencerImpl.closeLocked")
-                            && failCtorCloseTxnLog.compareAndSet(true, false)) {
+                    if (isCtorCloseTxnLogFailing.get() && isCalledFrom("TableSequencerImpl.closeLocked")
+                            && isCtorCloseTxnLogFailing.compareAndSet(true, false)) {
                         throw CairoException.critical(0).put("injected ctor closeLocked txnlog failure");
                     }
-                    if (failCtorCloseTxnLogError.get() && isCalledFrom("TableSequencerImpl.closeLocked")
-                            && failCtorCloseTxnLogError.compareAndSet(true, false)) {
+                    if (isCtorCloseTxnLogErrorFailing.get() && isCalledFrom("TableSequencerImpl.closeLocked")
+                            && isCtorCloseTxnLogErrorFailing.compareAndSet(true, false)) {
                         throw new CairoError("injected ctor closeLocked txnlog Error");
                     }
-                    if (failDistressedClose.get() && isCalledFrom("TableSequencerImpl.close")
-                            && failDistressedClose.compareAndSet(true, false)) {
+                    if (isDistressedCloseFailing.get() && isCalledFrom("TableSequencerImpl.close")
+                            && isDistressedCloseFailing.compareAndSet(true, false)) {
                         throw CairoException.critical(0).put("injected distressed sequencer close failure");
+                    }
+                    if (isConvertCloseFailing.get() && isCalledFrom("TableSequencerAPI.prepareToConvertToNonWal")
+                            && isConvertCloseFailing.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected prepareToConvertToNonWal close failure");
                     }
                 }
                 return isClosed;
@@ -632,8 +648,8 @@ public class TableSequencerImplTest extends AbstractCairoTest {
 
             @Override
             public void fdatasync(long fd) {
-                if (failV1FlushError.get() && isCalledFrom("TableTransactionLogV1.flushOnCleanClose")
-                        && failV1FlushError.compareAndSet(true, false)) {
+                if (isV1FlushErrorFailing.get() && isCalledFrom("TableTransactionLogV1.flushOnCleanClose")
+                        && isV1FlushErrorFailing.compareAndSet(true, false)) {
                     throw new CairoError(CairoException.dataSyncFailureOfFd(this, fd, 5, "fdatasync", "injected V1 flushOnCleanClose Error"));
                 }
                 super.fdatasync(fd);
@@ -641,13 +657,13 @@ public class TableSequencerImplTest extends AbstractCairoTest {
 
             @Override
             public long openRW(LPSZ name, int opts) {
-                if (failCtorMetaOpen.get() && Utf8s.endsWithAscii(name, TableUtils.META_FILE_NAME)
+                if (isCtorMetaOpenFailing.get() && Utf8s.endsWithAscii(name, TableUtils.META_FILE_NAME)
                         && isCalledFrom("TableSequencerImpl.<init>")
-                        && failCtorMetaOpen.compareAndSet(true, false)) {
+                        && isCtorMetaOpenFailing.compareAndSet(true, false)) {
                     throw CairoException.critical(5).put("injected sequencer ctor meta open failure");
                 }
-                if (failDistressedAddEntry.get() && isCalledFrom("TableSequencerImpl.nextTxn")
-                        && failDistressedAddEntry.compareAndSet(true, false)) {
+                if (isDistressedAddEntryFailing.get() && isCalledFrom("TableSequencerImpl.nextTxn")
+                        && isDistressedAddEntryFailing.compareAndSet(true, false)) {
                     throw CairoException.critical(5).put("injected sequencer nextTxn failure");
                 }
                 final long fd = super.openRW(name, opts);
@@ -664,6 +680,16 @@ public class TableSequencerImplTest extends AbstractCairoTest {
                     openFds.put(fd, name.asAsciiCharSequence().toString());
                 }
                 return fd;
+            }
+
+            @Override
+            public boolean truncate(long fd, long size) {
+                final String path = openFds.get(fd);
+                if (path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isCalledFrom("SequencerMetadata.close")) {
+                    metaTruncates.incrementAndGet();
+                }
+                return super.truncate(fd, size);
             }
         };
 
@@ -684,8 +710,8 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             engine.releaseAllWalWriters();
 
             firstFailedDir.set(null);
-            failFirstTxnLogClose.set(true);
-            failSecondTxnLogCloseError.set(true);
+            isFirstTxnLogCloseFailing.set(true);
+            isSecondTxnLogCloseErrorFailing.set(true);
             try {
                 engine.getTableSequencerAPI().releaseAll();
                 Assert.fail("expected CairoError from TableSequencerAPI.releaseAll()");
@@ -693,11 +719,11 @@ public class TableSequencerImplTest extends AbstractCairoTest {
                 TestUtils.assertContains(expected.getFlyweightMessage(), "injected second sequencer txnlog close Error");
                 Assert.assertEquals("first sequencer close failure must be suppressed under Error", 1, expected.getSuppressed().length);
                 TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected first sequencer txnlog close failure");
-                Assert.assertFalse("first sequencer close fault must have fired", failFirstTxnLogClose.get());
-                Assert.assertFalse("second sequencer close fault must have fired", failSecondTxnLogCloseError.get());
+                Assert.assertFalse("first sequencer close fault must have fired", isFirstTxnLogCloseFailing.get());
+                Assert.assertFalse("second sequencer close fault must have fired", isSecondTxnLogCloseErrorFailing.get());
             } finally {
-                failFirstTxnLogClose.set(false);
-                failSecondTxnLogCloseError.set(false);
+                isFirstTxnLogCloseFailing.set(false);
+                isSecondTxnLogCloseErrorFailing.set(false);
             }
             for (String openPath : openFds.values()) {
                 Assert.assertFalse("leaked sequencer fd for seq_rel_a: " + openPath, openPath.contains(tokenA.getDirName()) && openPath.contains(WalUtils.SEQ_DIR));
@@ -718,15 +744,15 @@ public class TableSequencerImplTest extends AbstractCairoTest {
                 final TableToken v1Token = engine.verifyTableName("seq_v1_flush");
                 final SeqTxnTracker v1Tracker = engine.getTableSequencerAPI().getTxnTracker(v1Token);
                 engine.releaseAllWalWriters();
-                failV1FlushError.set(true);
+                isV1FlushErrorFailing.set(true);
                 try {
                     engine.getTableSequencerAPI().releaseAll();
                     Assert.fail("expected CairoError from V1 flushOnCleanClose()");
                 } catch (CairoError expected) {
                     TestUtils.assertContains(expected.getFlyweightMessage(), "injected V1 flushOnCleanClose Error");
-                    Assert.assertFalse("V1 flushOnCleanClose fault must have fired", failV1FlushError.get());
+                    Assert.assertFalse("V1 flushOnCleanClose fault must have fired", isV1FlushErrorFailing.get());
                 } finally {
-                    failV1FlushError.set(false);
+                    isV1FlushErrorFailing.set(false);
                 }
                 Assert.assertTrue(
                         "V1 flushOnCleanClose Error must fence durable frontier",
@@ -744,8 +770,8 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             // Case 3: TableSequencerImpl.<init> failing on _meta open when closeLocked() also throws:
             // (a) non-Error closeLocked failure must be suppressed under constructor exception;
             // (b) Error closeLocked failure must be promoted over non-Error constructor exception.
-            failCtorMetaOpen.set(true);
-            failCtorCloseTxnLog.set(true);
+            isCtorMetaOpenFailing.set(true);
+            isCtorCloseTxnLogFailing.set(true);
             try {
                 engine.getTableSequencerAPI().openSequencer(tokenA);
                 Assert.fail("expected CairoException from TableSequencerImpl.<init>");
@@ -754,11 +780,11 @@ public class TableSequencerImplTest extends AbstractCairoTest {
                 Assert.assertEquals("closeLocked failure must be suppressed under ctor exception", 1, expected.getSuppressed().length);
                 TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected ctor closeLocked txnlog failure");
             } finally {
-                failCtorMetaOpen.set(false);
-                failCtorCloseTxnLog.set(false);
+                isCtorMetaOpenFailing.set(false);
+                isCtorCloseTxnLogFailing.set(false);
             }
-            failCtorMetaOpen.set(true);
-            failCtorCloseTxnLogError.set(true);
+            isCtorMetaOpenFailing.set(true);
+            isCtorCloseTxnLogErrorFailing.set(true);
             try {
                 engine.getTableSequencerAPI().openSequencer(tokenA);
                 Assert.fail("expected CairoError promoted from TableSequencerImpl.<init> closeLocked()");
@@ -767,8 +793,8 @@ public class TableSequencerImplTest extends AbstractCairoTest {
                 Assert.assertEquals("non-Error ctor failure must be suppressed under closeLocked Error", 1, expected.getSuppressed().length);
                 TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected sequencer ctor meta open failure");
             } finally {
-                failCtorMetaOpen.set(false);
-                failCtorCloseTxnLogError.set(false);
+                isCtorMetaOpenFailing.set(false);
+                isCtorCloseTxnLogErrorFailing.set(false);
             }
 
             // Case 4: Distressed TableSequencerImpl.close() when checkClose() throws must still remove the closed
@@ -777,19 +803,53 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             execute("CREATE TABLE seq_distressed_close (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final TableToken distressedToken = engine.verifyTableName("seq_distressed_close");
             execute("INSERT INTO seq_distressed_close VALUES (1, '2024-01-01T00:00:00.000000Z')");
-            failDistressedAddEntry.set(true);
-            failDistressedClose.set(true);
+            isDistressedAddEntryFailing.set(true);
+            isDistressedCloseFailing.set(true);
             try {
                 execute("INSERT INTO seq_distressed_close VALUES (2, '2024-01-01T00:00:01.000000Z')");
                 Assert.fail("expected CairoException from distressed sequencer close");
             } catch (CairoException expected) {
-                Assert.assertFalse("distressed sequencer close fault must have fired", failDistressedClose.get());
+                Assert.assertFalse("distressed sequencer close fault must have fired", isDistressedCloseFailing.get());
             } finally {
-                failDistressedAddEntry.set(false);
-                failDistressedClose.set(false);
+                isDistressedAddEntryFailing.set(false);
+                isDistressedCloseFailing.set(false);
                 node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 0);
             }
             engine.getTableSequencerAPI().openSequencer(distressedToken);
+            engine.getTableSequencerAPI().releaseAll();
+
+            // Case 5: SequencerMetadata.close() on writable metadata where metaMem.close(false) throws must NOT
+            // re-close the aliased roMetaMem (no second ff.close(-1) and no truncating close(true)).
+            engine.getTableSequencerAPI().openSequencer(tokenA);
+            invalidFdCloses.set(0);
+            metaTruncates.set(0);
+            isMetaCloseFailing.set(true);
+            try {
+                engine.getTableSequencerAPI().releaseAll();
+                Assert.fail("expected CairoException from SequencerMetadata.close()");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected sequencer meta close failure");
+                Assert.assertFalse("SequencerMetadata close fault must have fired", isMetaCloseFailing.get());
+            } finally {
+                isMetaCloseFailing.set(false);
+            }
+            Assert.assertEquals("aliased roMetaMem must not be re-closed with fd=-1", 0, invalidFdCloses.get());
+            Assert.assertEquals("aliased roMetaMem must not invoke truncating close on _meta", 0, metaTruncates.get());
+
+            // Case 6: TableSequencerAPI.prepareToConvertToNonWal() when checkClose() throws must still remove the
+            // closed sequencer from seqRegistry so subsequent openSequencer succeeds without spinning.
+            engine.getTableSequencerAPI().openSequencer(tokenB);
+            isConvertCloseFailing.set(true);
+            try {
+                engine.getTableSequencerAPI().prepareToConvertToNonWal(tokenB);
+                Assert.fail("expected CairoException from prepareToConvertToNonWal()");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected prepareToConvertToNonWal close failure");
+                Assert.assertFalse("prepareToConvertToNonWal close fault must have fired", isConvertCloseFailing.get());
+            } finally {
+                isConvertCloseFailing.set(false);
+            }
+            engine.getTableSequencerAPI().openSequencer(tokenB);
             engine.getTableSequencerAPI().releaseAll();
         });
     }
@@ -1013,6 +1073,19 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             }
             Assert.assertNull(failure.get());
         });
+    }
+
+    private static boolean isCalledFrom(String classAndMethod) {
+        final int dotIdx = classAndMethod.indexOf('.');
+        final String classSuffix = dotIdx > 0 ? "." + classAndMethod.substring(0, dotIdx) : null;
+        final String methodName = dotIdx > 0 ? classAndMethod.substring(dotIdx + 1) : classAndMethod;
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if (methodName.equals(frame.getMethodName())
+                    && (classSuffix == null || frame.getClassName().endsWith(classSuffix))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void addIntColumn(TableToken tableToken, String columnName) {
@@ -1504,19 +1577,6 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             assertSequencerMetadata(renamedTableToken, 4, new String[]{"c1", "c2"}, new String[0]);
             assertMaxStructureVersion(renamedTableToken, 4);
         });
-    }
-
-    private static boolean isCalledFrom(String classAndMethod) {
-        final int dotIdx = classAndMethod.indexOf('.');
-        final String classSuffix = dotIdx > 0 ? "." + classAndMethod.substring(0, dotIdx) : null;
-        final String methodName = dotIdx > 0 ? classAndMethod.substring(dotIdx + 1) : classAndMethod;
-        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-            if (methodName.equals(frame.getMethodName())
-                    && (classSuffix == null || frame.getClassName().endsWith(classSuffix))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private void testOpenSkipsStaleRenameBeforeLaterDurableRename() throws Exception {
