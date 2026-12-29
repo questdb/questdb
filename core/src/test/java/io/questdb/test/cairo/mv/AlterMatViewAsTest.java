@@ -3936,56 +3936,14 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
 
             final String sameBaseSql = "SELECT ts, sym, price * 2.0 AS price FROM base";
-            final AtomicInteger sameBaseCompiles = new AtomicInteger();
-            try (
-                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
-                        @Override
-                        public void setViewSqlCompile(boolean isViewSqlCompile) {
-                            super.setViewSqlCompile(isViewSqlCompile);
-                            if (isViewSqlCompile && sameBaseCompiles.getAndIncrement() == 0) {
-                                try {
-                                    execute("DROP TABLE base");
-                                    createBase("base");
-                                } catch (Exception e) {
-                                    throw new AssertionError(e);
-                                }
-                            }
-                        }
-                    };
-                    SqlCompiler compiler = engine.getSqlCompiler()
-            ) {
-                context.with(sqlExecutionContext.getSecurityContext());
-                compiler.compile("ALTER MATERIALIZED VIEW pv AS (" + sameBaseSql + ")", context);
-            }
-            Assert.assertEquals(2, sameBaseCompiles.get());
+            assertAlterWithBaseReplacedDuringCompile("pv", "AS (" + sameBaseSql + ")", "base", 1);
             drainWalAndMatViewQueues();
             final MatViewDefinition defAfterSameBase = engine.getDependentViewGraph().getViewDefinition(engine.verifyTableName("pv"));
             Assert.assertEquals("base", defAfterSameBase.getBaseTableName());
             Assert.assertEquals(sameBaseSql, defAfterSameBase.getMatViewSql());
 
             final String base2Sql = "SELECT ts, sym, price * 3.0 AS price FROM base2";
-            final AtomicInteger withBaseCompiles = new AtomicInteger();
-            try (
-                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
-                        @Override
-                        public void setViewSqlCompile(boolean isViewSqlCompile) {
-                            super.setViewSqlCompile(isViewSqlCompile);
-                            if (isViewSqlCompile && withBaseCompiles.getAndIncrement() == 0) {
-                                try {
-                                    execute("DROP TABLE base2");
-                                    createBase("base2");
-                                } catch (Exception e) {
-                                    throw new AssertionError(e);
-                                }
-                            }
-                        }
-                    };
-                    SqlCompiler compiler = engine.getSqlCompiler()
-            ) {
-                context.with(sqlExecutionContext.getSecurityContext());
-                compiler.compile("ALTER MATERIALIZED VIEW pv WITH BASE base2 AS (" + base2Sql + ")", context);
-            }
-            Assert.assertEquals(2, withBaseCompiles.get());
+            assertAlterWithBaseReplacedDuringCompile("pv", "WITH BASE base2 AS (" + base2Sql + ")", "base2", 1);
             drainWalAndMatViewQueues();
             final MatViewDefinition defAfterBase2 = engine.getDependentViewGraph().getViewDefinition(engine.verifyTableName("pv"));
             Assert.assertEquals("base2", defAfterBase2.getBaseTableName());
@@ -6081,8 +6039,12 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
 
     // Runs the ALTER while the first replaceCount compiles of its SQL each start with the table dropped and created again.
     private void assertAlterWithBaseReplacedDuringCompile(String alter, String tableName, int replaceCount) throws Exception {
+        assertAlterWithBaseReplacedDuringCompile("price_1h", alter, tableName, replaceCount);
+    }
+
+    private void assertAlterWithBaseReplacedDuringCompile(String viewName, String alter, String tableName, int replaceCount) throws Exception {
         final AtomicInteger compileCount = new AtomicInteger();
-        compileAlterWithBaseReplaced(alter, tableName, replaceCount, compileCount);
+        compileAlterWithBaseReplaced(viewName, alter, tableName, replaceCount, compileCount);
         Assert.assertEquals(replaceCount + 1, compileCount.get());
     }
 
@@ -6375,6 +6337,16 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             int replaceCount,
             AtomicInteger compileCount
     ) throws Exception {
+        compileAlterWithBaseReplaced("price_1h", alter, tableName, replaceCount, compileCount);
+    }
+
+    private void compileAlterWithBaseReplaced(
+            String viewName,
+            String alter,
+            String tableName,
+            int replaceCount,
+            AtomicInteger compileCount
+    ) throws Exception {
         try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
             @Override
             public void setViewSqlCompile(boolean isViewSqlCompile) {
@@ -6392,7 +6364,7 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             context.with(sqlExecutionContext.getSecurityContext());
             // compile(), which HTTP and PG call, not CairoEngine.execute(), which retries the statement as well
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                compiler.compile(ALTER_PREFIX + alter, context);
+                compiler.compile("ALTER MATERIALIZED VIEW " + viewName + " " + alter, context);
             }
         }
     }

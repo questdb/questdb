@@ -218,18 +218,32 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     @Test
     public void testCreateMatViewBaseReplacedAfterBind() throws Exception {
-        // When another session drops and recreates the base table after planner.bindQuery() and before
-        // validateAndUpdateMetadataFromPlan() resolves the base table token, executeCreateMatView() retries
-        // for passthrough, SAMPLE BY, and timestamp_floor() views instead of throwing SqlException.
+        // Plain SAMPLE BY and timestamp_floor() views already recover from a single base-table recreate via
+        // PlanTables.refresh(), whereas passthrough views (isPassthroughQuery), nested timestamp_floor() with
+        // an outer stride that requires fitting to the inner SAMPLE BY (SamplingGrid.readTimestampFloorAlignment),
+        // and empty-filter case renames (ColumnTrace.baseColumnIndex) rely on isBaseTableScan() to detect the
+        // stale token and retry.
         assertMemoryLeak(() -> {
             final String[][] cases = {
-                    {"mv_pass", "CREATE MATERIALIZED VIEW mv_pass AS (SELECT ts, k, v FROM " + TABLE1 + ") PARTITION BY DAY"},
-                    {"mv_agg", "CREATE MATERIALIZED VIEW mv_agg AS (SELECT ts, k, avg(v) AS avg_v FROM " + TABLE1 + " SAMPLE BY 1h) PARTITION BY DAY"},
-                    {"mv_floor", "CREATE MATERIALIZED VIEW mv_floor AS (SELECT timestamp_floor('1h', ts) AS ts, k, avg(v) AS avg_v FROM " + TABLE1 + " GROUP BY ts, k) PARTITION BY DAY"},
+                    {"mv_pass", "CREATE MATERIALIZED VIEW mv_pass AS (SELECT ts, k, v FROM " + TABLE1 + ") PARTITION BY DAY", "replace"},
+                    {"mv_agg", "CREATE MATERIALIZED VIEW mv_agg AS (SELECT ts, k, avg(v) AS avg_v FROM " + TABLE1 + " SAMPLE BY 1h) PARTITION BY DAY", "replace"},
+                    {"mv_floor", "CREATE MATERIALIZED VIEW mv_floor AS (SELECT timestamp_floor('1h', ts) AS ts, k, avg(v) AS avg_v FROM " + TABLE1 + " GROUP BY ts, k) PARTITION BY DAY", "replace"},
+                    {
+                            "mv_nested_floor",
+                            "CREATE MATERIALIZED VIEW mv_nested_floor AS " +
+                                    "(SELECT timestamp_floor('1500n', ts) AS ts, sum(s) AS s FROM (SELECT ts, sum(v) AS s FROM " + TABLE1 + " SAMPLE BY 1h)) PARTITION BY DAY",
+                            "replace"
+                    },
+                    {
+                            "mv_empty_case_rename",
+                            "CREATE MATERIALIZED VIEW mv_empty_case_rename AS (SELECT ts, k, avg(v) AS avg_v FROM " + TABLE1 + " WHERE 1 = 0 SAMPLE BY 1h) PARTITION BY DAY",
+                            "case_rename"
+                    },
             };
             for (String[] testCase : cases) {
                 final String viewName = testCase[0];
                 final String createViewSql = testCase[1];
+                final boolean isCaseRename = "case_rename".equals(testCase[2]);
                 createTable(TABLE1);
                 final AtomicInteger bindCount = new AtomicInteger();
                 try (
@@ -239,8 +253,13 @@ public class CreateMatViewTest extends AbstractCairoTest {
                                 super.setMatViewCompile(isMatViewCompile);
                                 if (!isMatViewCompile && bindCount.getAndIncrement() == 0) {
                                     try {
-                                        execute("DROP TABLE " + TABLE1);
-                                        createTable(TABLE1);
+                                        if (isCaseRename) {
+                                            execute("RENAME TABLE " + TABLE1 + " TO " + TABLE1 + "_tmp");
+                                            execute("RENAME TABLE " + TABLE1 + "_tmp TO " + TABLE1.toUpperCase());
+                                        } else {
+                                            execute("DROP TABLE " + TABLE1);
+                                            createTable(TABLE1);
+                                        }
                                     } catch (Exception e) {
                                         throw new AssertionError(e);
                                     }
@@ -258,7 +277,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 Assert.assertEquals(viewName, 2, bindCount.get());
                 assertNotNull(viewName, getMatViewDefinition(viewName));
                 execute("DROP MATERIALIZED VIEW " + viewName);
-                execute("DROP TABLE " + TABLE1);
+                execute("DROP TABLE " + (isCaseRename ? TABLE1.toUpperCase() : TABLE1));
                 drainWalQueue();
             }
         });
@@ -1339,6 +1358,62 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .fails(107, "TTL value must be an integer multiple of the partition size (its time interval)");
             assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewJoinSharedTableId() throws Exception {
+        // Two live tables can share the same tableId (e.g. after table ID reset or legacy backup/restore).
+        // Selecting a plain column from the joined table must treat it as a distinct live table rather than
+        // misclassifying the scan as a stale reference to the base table and exhausting retries.
+        assertMemoryLeak(() -> {
+            // Case 1: WAL base table + non-WAL dimension table sharing the same tableId.
+            execute("CREATE TABLE trades (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final int tradesId = engine.verifyTableName("trades").getTableId();
+            engine.getTableIdGenerator().reset();
+            engine.getTableIdGenerator().ensureAtLeast(tradesId - 1);
+            execute("CREATE TABLE dim (k SYMBOL, name STRING)");
+            Assert.assertEquals(tradesId, engine.verifyTableName("dim").getTableId());
+
+            execute("INSERT INTO dim VALUES ('a', 'alpha'), ('b', 'beta')");
+            execute("INSERT INTO trades VALUES ('2024-01-01T00:10:00.000000Z', 'a', 10.0), ('2024-01-01T00:20:00.000000Z', 'a', 20.0), ('2024-01-01T01:05:00.000000Z', 'b', 30.0)");
+            drainWalQueue();
+
+            execute("CREATE MATERIALIZED VIEW mv_join_nonwal WITH BASE trades AS (SELECT t.ts, d.name, avg(t.v) AS avg_v FROM trades t JOIN dim d ON (k) SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertQuery0(
+                    """
+                            ts\tname\tavg_v
+                            2024-01-01T00:00:00.000000Z\talpha\t15.0
+                            2024-01-01T01:00:00.000000Z\tbeta\t30.0
+                            """,
+                    "mv_join_nonwal",
+                    "ts"
+            );
+
+            // Case 2: WAL base table + WAL dimension table sharing the same tableId.
+            execute("CREATE TABLE trades2 (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final int trades2Id = engine.verifyTableName("trades2").getTableId();
+            engine.getTableIdGenerator().reset();
+            engine.getTableIdGenerator().ensureAtLeast(trades2Id - 1);
+            execute("CREATE TABLE dim2 (ts TIMESTAMP, k SYMBOL, name STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            Assert.assertEquals(trades2Id, engine.verifyTableName("dim2").getTableId());
+
+            execute("INSERT INTO dim2 VALUES ('2024-01-01T00:00:00.000000Z', 'a', 'alpha2'), ('2024-01-01T00:00:00.000000Z', 'b', 'beta2')");
+            execute("INSERT INTO trades2 VALUES ('2024-01-01T00:10:00.000000Z', 'a', 40.0), ('2024-01-01T01:05:00.000000Z', 'b', 60.0)");
+            drainWalQueue();
+
+            execute("CREATE MATERIALIZED VIEW mv_join_wal WITH BASE trades2 AS (SELECT t.ts, d.name, avg(t.v) AS avg_v FROM trades2 t JOIN dim2 d ON (k) SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            assertQuery0(
+                    """
+                            ts\tname\tavg_v
+                            2024-01-01T00:00:00.000000Z\talpha2\t40.0
+                            2024-01-01T01:00:00.000000Z\tbeta2\t60.0
+                            """,
+                    "mv_join_wal",
+                    "ts"
+            );
         });
     }
 

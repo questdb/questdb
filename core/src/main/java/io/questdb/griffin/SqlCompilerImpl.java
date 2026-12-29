@@ -249,6 +249,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private final ObjList<TableWriterAPI> tableWriters = new ObjList<>();
     private final CompilerTemporaries temporaries;
     private final PostOrderTreeTraversalAlgo traversalAlgo = new PostOrderTreeTraversalAlgo();
+    private final IntList truncateTablePositions = new IntList();
     private final VacuumColumnVersions vacuumColumnVersions;
     protected CharSequence sqlText;
     private boolean closed = false;
@@ -3768,7 +3769,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (viewDefinition.isPassthrough()) {
             final TableToken baseTableToken = engine.verifyTableName(viewDefinition.getBaseTableName());
             try (TableMetadata baseTableMetadata = engine.getTableMetadata(baseTableToken)) {
-                CreateMatViewOperationImpl.inheritBaseSymbolColumnIndexes(root, baseTableToken, baseTableMetadata, matViewInheritedIndexes);
+                CreateMatViewOperationImpl.inheritBaseSymbolColumnIndexes(engine, root, baseTableToken, baseTableMetadata, matViewInheritedIndexes);
             }
         }
     }
@@ -6330,6 +6331,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
 
         tableWriters.clear();
+        truncateTablePositions.clear();
         try {
             do {
                 if (tok == null || Chars.equals(tok, ',')) {
@@ -6340,10 +6342,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     tok = unquote(tok);
                 }
 
+                final int tableNamePosition = lexer.lastTokenPosition();
                 // a table the principal may not see truncates exactly like a missing one, IF EXISTS included
                 final TableToken tableToken = executionContext.getVisibleTableTokenIfExists(tok);
                 if (tableToken == null && !hasIfExists) {
-                    throw SqlException.$(lexer.lastTokenPosition(), "table does not exist [table=").put(tok).put(']');
+                    throw SqlException.$(tableNamePosition, "table does not exist [table=").put(tok).put(']');
                 }
                 if (tableToken != null) {
                     checkViewModification(tableToken);
@@ -6353,6 +6356,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     if (!executionContext.isValidationOnly()) {
                         try {
                             tableWriters.add(engine.getTableWriterAPI(tableToken, "truncateTables"));
+                            truncateTablePositions.add(tableNamePosition);
                         } catch (CairoException e) {
                             if (e.isAuthorizationError()) {
                                 // A read-only refusal (e.g. a demoted replica) already carries the
@@ -6361,7 +6365,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 throw e;
                             }
                             LOG.info().$("table busy [table=").$(tok).$(", e=").$((Throwable) e).I$();
-                            throw SqlException.$(lexer.lastTokenPosition(), "table '").put(tok).put("' could not be truncated: ").put(e);
+                            throw SqlException.$(tableNamePosition, "table '").put(tok).put("' could not be truncated: ").put(e);
                         }
                     }
                 }
@@ -6445,7 +6449,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                     engine.unlockReaders(tableToken);
                                 }
                             } else {
-                                throw SqlException.$(0, "there is an active query against '").put(tableToken.getTableName()).put("'. Try again.");
+                                throw SqlException.$(truncateTablePositions.getQuick(i), "there is an active query against '").put(tableToken.getTableName()).put("'. Try again.");
                             }
                         }
                     } catch (CairoException | CairoError e) {
@@ -6457,7 +6461,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         }
                         // A retry of the statement would truncate the tables before this one again, along with the rows
                         // written to them since.
-                        throw SqlException.$(0, "table was renamed while TRUNCATE ran, the tables listed before it are truncated [table=")
+                        throw SqlException.$(truncateTablePositions.getQuick(i), "table was renamed while TRUNCATE ran, the tables listed before it are truncated [table=")
                                 .put(writer.getTableToken().getTableName()).put(']');
                     }
                 }
@@ -6466,6 +6470,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
         } finally {
             Misc.freeObjListAndClear(tableWriters);
+            truncateTablePositions.clear();
         }
         compiledQuery.ofTruncate();
     }

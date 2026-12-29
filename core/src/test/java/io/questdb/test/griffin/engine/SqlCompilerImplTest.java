@@ -3957,6 +3957,74 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompileClearsAlterBuilderStateBeforeRetry() throws Exception {
+        // ALTER TABLE ... ALTER COLUMN ... TYPE populates alterOperationBuilder before rejectColumnTypeChange()
+        // opens a reader. If the table is replaced before that reader opens, compileInner() must clear
+        // alterOperationBuilder before retrying so the executed AlterOperation carries a single column change
+        // and applies cleanly without suspending the WAL table.
+        assertMemoryLeak(() -> {
+            final String createSql = "CREATE TABLE t (x INT, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL";
+            execute(createSql);
+            execute("INSERT INTO t VALUES (1, 'a', 0)");
+            drainWalQueue();
+
+            final AtomicBoolean isReplaced = new AtomicBoolean();
+            final AtomicInteger staleCount = new AtomicInteger();
+            try (
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public TableReader getReader(TableToken tableToken) {
+                            if (Chars.equals(tableToken.getTableName(), "t") && isReplaced.compareAndSet(false, true)) {
+                                replaceTable(createSql);
+                                try {
+                                    execute("INSERT INTO t VALUES (1, 'a', 0)");
+                                } catch (SqlException e) {
+                                    throw new AssertionError(e);
+                                }
+                                drainWalQueue();
+                                try {
+                                    return super.getReader(tableToken);
+                                } catch (TableReferenceOutOfDateException e) {
+                                    staleCount.incrementAndGet();
+                                    throw e;
+                                }
+                            }
+                            return super.getReader(tableToken);
+                        }
+                    };
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                context.with(sqlExecutionContext.getSecurityContext());
+                final CompiledQuery cq = compiler.compile("ALTER TABLE t ALTER COLUMN x TYPE LONG", context);
+                try {
+                    Assert.assertEquals(CompiledQuery.ALTER, cq.getType());
+                    try (OperationFuture future = cq.execute(context, null, true)) {
+                        future.await();
+                    }
+                } finally {
+                    freeCompiled(cq);
+                }
+            }
+            drainWalQueue();
+
+            Assert.assertEquals(1, staleCount.get());
+            final TableToken token = engine.verifyTableName("t");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            try (TableMetadata metadata = engine.getTableMetadata(token)) {
+                Assert.assertEquals(ColumnType.LONG, metadata.getColumnType("x"));
+            }
+            assertQuery("SELECT x, s, ts FROM t")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\ts\tts
+                            1\ta\t1970-01-01T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testCompileRetriesStatementWhenItsTableIsReplaced() throws Exception {
         // The table is dropped and created again right after each statement resolved it: compile() and compileBatch()
         // resolve it again, and never throw TableReferenceOutOfDateException.

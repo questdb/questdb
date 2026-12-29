@@ -1074,19 +1074,23 @@ public class TruncateTest extends AbstractCairoTest {
                         }
                     }
                 });
+                final String sql = "TRUNCATE TABLE a, b";
                 String error = null;
+                int errorPos = -1;
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     if (i == 0) {
-                        compiler.compile("TRUNCATE TABLE a, b", sqlExecutionContext);
+                        compiler.compile(sql, sqlExecutionContext);
                     } else {
-                        execute("TRUNCATE TABLE a, b");
+                        execute(sql);
                     }
                 } catch (SqlException e) {
                     error = e.getFlyweightMessage().toString();
+                    errorPos = e.getPosition();
                 } finally {
                     CairoEngine.setRoleSwitchMintObserver(null);
                 }
                 Assert.assertEquals(expectedError, error);
+                Assert.assertEquals(expectedError != null ? sql.lastIndexOf(replaced) : -1, errorPos);
                 drainWalQueue();
                 assertQuery("SELECT x FROM a").noLeakCheck().expectSize().returns(expectedRowsOfA);
                 assertQuery("SELECT x FROM b").noLeakCheck().expectSize().returns(expectedError == null ? "x\n" : "x\n1\n");

@@ -204,7 +204,7 @@ final class AlterMatViewQueryValidator implements MatViewQueryValidator {
                 throw SqlException.$(query.sqlPosition + grid.getIntervalPosition(), "materialized view without a sampling interval takes no SAMPLE BY or GROUP BY timestamp_floor() [view=")
                         .put(viewToken.getTableName()).put(']');
             }
-            if (!CreateMatViewOperationImpl.isPassthroughQuery(root, baseTableToken)) {
+            if (!CreateMatViewOperationImpl.isPassthroughQuery(engine, root, baseTableToken)) {
                 throw SqlException.$(query.sqlPosition, "non-aggregating materialized view takes only a non-aggregating query over its base table [view=")
                         .put(viewToken.getTableName()).put(']');
             }
@@ -255,6 +255,7 @@ final class AlterMatViewQueryValidator implements MatViewQueryValidator {
             try (TableMetadata baseTableMetadata = engine.getTableMetadata(baseTableToken)) {
                 final int columnId = columns.getColumnId(index);
                 isTimestampFromBase = CreateMatViewOperationImpl.isBaseTimestampColumn(
+                        engine,
                         root,
                         columnId,
                         baseTableToken,
