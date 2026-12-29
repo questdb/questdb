@@ -143,6 +143,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     private final ObjList<PartitionInfo> partitions;
     private final Sequence pubSeq;
     private final RingQueue<CopyImportTask> queue;
+    private final IntList csvToTargetMap = new IntList();
     private final IntList symbolCapacities;
     private final TableStructureAdapter targetTableStructure;
     // stores 3 values per task : index, lo, hi (lo, hi are indexes in partitionNames)
@@ -158,6 +159,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     private ExecutionCircuitBreaker circuitBreaker;
     private byte columnDelimiter;
     private boolean createdWorkDir;
+    private int csvColumnCount;
     private CharSequence errorMessage;
     private long errors;
     private boolean forceHeader;
@@ -360,9 +362,11 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         Misc.clear(utf8Sink);
         Misc.clear(typeManager);
         Misc.clear(symbolCapacities);
+        Misc.clear(csvToTargetMap);
         Misc.clear(textMetadataDetector);
         Misc.clear(otherToTimestampAdapterPool);
         Misc.clear(partitions);
+        csvColumnCount = 0;
         linesIndexed = 0;
         rowsHandled = 0;
         rowsImported = 0;
@@ -677,16 +681,18 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                     }
 
                     parseStructure(fd, securityContext);
-                    phaseBoundaryCheck(length);
-                    phaseIndexing();
-                    phasePartitionImport();
-                    phaseSymbolTableMerge();
-                    phaseUpdateSymbolKeys();
-                    phaseBuildSymbolIndex();
-                    convertStagedPartitionsToParquet();
-                    movePartitions();
-                    attachPartitions();
-                    flushImportedTable();
+                    if (!CopySimdCsvImporter.tryProcessPartitioned(this, fd, length)) {
+                        phaseBoundaryCheck(length);
+                        phaseIndexing();
+                        phasePartitionImport();
+                        phaseSymbolTableMerge();
+                        phaseUpdateSymbolKeys();
+                        phaseBuildSymbolIndex();
+                        convertStagedPartitionsToParquet();
+                        movePartitions();
+                        attachPartitions();
+                        flushImportedTable();
+                    }
                     updateImportStatus(CopyImportTask.STATUS_FINISHED, rowsHandled, rowsImported, errors);
                 } catch (Throwable t) {
                     // A failed flush in SYNC and ADAPTIVE stopped the engine where it failed (a server halts
@@ -1193,10 +1199,13 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         // workers will import data into temp tables without remapping
         final IntList remapIndex = new IntList();
         remapIndex.setPos(types.size());
+        csvColumnCount = types.size();
+        csvToTargetMap.clear();
         for (int i = 0, n = types.size(); i < n; i++) {
             final int columnIndex = metadata.getColumnIndexQuiet(names.getQuick(i));
             final int idx = columnIndex > -1 ? columnIndex : i; // check for strict match ?
             remapIndex.set(i, idx);
+            csvToTargetMap.add(metadata.getWriterIndex(idx));
 
             final int columnType = metadata.getColumnType(idx);
             final TypeAdapter detectedAdapter = types.getQuick(i);
@@ -1771,6 +1780,107 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         }
     }
 
+    void addSimdPartition(long partitionTs, String dirName, long rowCount) {
+        final PartitionInfo info = new PartitionInfo(partitionTs, dirName, 0);
+        info.importedRows = rowCount;
+        partitions.add(info);
+    }
+
+    TextImportException buildImportNotDurableException() {
+        return importNotDurable();
+    }
+
+    int getAtomicity() {
+        return atomicity;
+    }
+
+    CairoEngine getCairoEngine() {
+        return cairoEngine;
+    }
+
+    ExecutionCircuitBreaker getCircuitBreaker() {
+        return circuitBreaker;
+    }
+
+    byte getColumnDelimiter() {
+        return columnDelimiter;
+    }
+
+    CairoConfiguration getConfiguration() {
+        return configuration;
+    }
+
+    int getCsvColumnCount() {
+        return csvColumnCount;
+    }
+
+    IntList getCsvToTargetMap() {
+        return csvToTargetMap;
+    }
+
+    FilesFacade getFilesFacade() {
+        return ff;
+    }
+
+    int getPartitionBy() {
+        return partitionBy;
+    }
+
+    TableToken getTableToken() {
+        return tableToken;
+    }
+
+    TimestampAdapter getTimestampAdapter() {
+        return timestampAdapter;
+    }
+
+    ObjList<TypeAdapter> getTypes() {
+        return textMetadataDetector.getColumnTypes();
+    }
+
+    int getWorkerCount() {
+        return workerCount;
+    }
+
+    TableWriter getWriter() {
+        return writer;
+    }
+
+    boolean isForceHeader() {
+        return forceHeader;
+    }
+
+    void runSimdAttachAndFlush() throws TextImportException {
+        attachPartitions();
+        flushImportedTable();
+    }
+
+    void runSimdFlushOnly() {
+        flushImportedTable();
+    }
+
+    void runSimdPhaseEpilogue(byte phase, long errorsInPhase) {
+        this.phaseErrors = errorsInPhase;
+        phaseEpilogue(phase);
+    }
+
+    void runSimdPhasePrologue(byte phase) {
+        phasePrologue(phase);
+    }
+
+    void validateWorkDirForSimd() {
+        Path workDirPath = tmpPath.of(importRoot);
+        if (ff.exists(workDirPath.$()) && isOneOfMainDirectories(importRoot)) {
+            throw TextException.$("could not remove import work directory because it points to one of main directories [path='").put(workDirPath).put("'] .");
+        }
+    }
+
+    void setSimdStats(long rowsHandled, long rowsImported, long errors) {
+        this.rowsHandled = rowsHandled;
+        this.rowsImported = rowsImported;
+        this.errors = errors;
+    }
+
     void prepareTable(
             ObjList<CharSequence> names,
             ObjList<TypeAdapter> types,
@@ -1850,6 +1960,8 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
                     metadata = GenericRecordMetadata.copyDense(writer.getMetadata());
                     partitionBy = writer.getPartitionBy();
+                    csvColumnCount = types.size();
+                    csvToTargetMap.clear();
                     break;
                 case TableUtils.TABLE_EXISTS:
                     // The import attaches partitions through the target's TableWriter, outside the target's WAL,

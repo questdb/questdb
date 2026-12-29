@@ -810,3 +810,689 @@ fn bad_value(type_name: &str, s: &[u8]) -> CsvError {
         "failed to parse CSV field as {type_name} [value='{preview}']"
     ))
 }
+
+// ---------------------------------------------------------------------------
+// COPY-exact type parsers (100% parity with QuestDB TypeAdapter / Numbers)
+// ---------------------------------------------------------------------------
+
+/// Format mode constants for `TIMESTAMP`, `TIMESTAMP_NS`, and `DATE` columns
+/// during `COPY ... FROM` ingestion.
+pub const TS_FMT_ISO_FLEXIBLE: u8 = 0;
+pub const TS_FMT_RAW_INT64: u8 = 1;
+pub const TS_FMT_ISO_T_MICROS_Z: u8 = 2;
+pub const TS_FMT_ISO_T_NANOS_Z: u8 = 3;
+pub const TS_FMT_ISO_T_MILLIS_Z: u8 = 4;
+pub const TS_FMT_ISO_SPACE_SECS: u8 = 5;
+pub const TS_FMT_ISO_T_SECS: u8 = 6;
+pub const TS_FMT_ISO_T_SECS_Z: u8 = 7;
+pub const TS_FMT_ISO_DATE_ONLY: u8 = 8;
+pub const TS_FMT_ISO_T_VAR_FRAC_6: u8 = 9;
+pub const TS_FMT_ISO_T_VAR_FRAC_6_Z: u8 = 10;
+pub const TS_FMT_ISO_SPACE_VAR_FRAC_6: u8 = 11;
+pub const TS_FMT_ISO_SPACE_MICROS_Z: u8 = 12;
+pub const TS_FMT_ISO_SPACE_VAR_FRAC_6_Z: u8 = 13;
+pub const TS_FMT_ISO_SPACE_MICROS: u8 = 14;
+pub const TS_FMT_ISO_SPACE_NANOS_Z: u8 = 15;
+pub const TS_FMT_ISO_SPACE_NANOS: u8 = 16;
+pub const TS_FMT_ISO_T_VAR_FRAC_9: u8 = 17;
+pub const TS_FMT_ISO_T_VAR_FRAC_9_Z: u8 = 18;
+pub const TS_FMT_ISO_SPACE_VAR_FRAC_9: u8 = 19;
+pub const TS_FMT_ISO_SPACE_VAR_FRAC_9_Z: u8 = 20;
+pub const TS_FMT_ISO_T_MICROS: u8 = 21;
+pub const TS_FMT_ISO_T_NANOS: u8 = 22;
+pub const TS_FMT_ISO_T_MILLIS: u8 = 23;
+pub const TS_FMT_ISO_SPACE_MILLIS: u8 = 24;
+pub const TS_FMT_ISO_SPACE_MILLIS_Z: u8 = 25;
+pub const TS_FMT_ISO_SPACE_SECS_Z: u8 = 26;
+
+/// QuestDB `Micros.YEAR_10000 - 1` (inclusive max valid designated microsecond timestamp).
+pub const COPY_MAX_VALID_TS_MICROS: i64 = 253_402_300_799_999_999;
+/// QuestDB `CommonUtils.MAX_TIMESTAMP` (2261-12-31T23:59:59.999999999Z).
+pub const COPY_MAX_VALID_TS_NANOS: i64 = 9_214_646_399_999_999_999;
+
+/// Validates that `ts` is within QuestDB designated timestamp bounds (`0..=max`).
+#[inline(always)]
+pub fn is_valid_designated_ts(ts: i64, is_nano: bool) -> bool {
+    let max = if is_nano {
+        COPY_MAX_VALID_TS_NANOS as u64
+    } else {
+        COPY_MAX_VALID_TS_MICROS as u64
+    };
+    (ts as u64) <= max
+}
+
+/// Parses a QuestDB `BOOLEAN` matching `BooleanAdapter` / `SqlKeywords.isTrueKeyword`:
+/// case-insensitive `"true"` -> `1`, anything else -> `0` (never errors).
+#[inline(always)]
+pub fn parse_bool_copy(s: &[u8]) -> CsvResult<u8> {
+    if s.len() == 4 {
+        // SAFETY: `s.len() == 4`.
+        let w = unsafe { s.as_ptr().cast::<u32>().read_unaligned() } | 0x2020_2020;
+        if w == u32::from_le_bytes(*b"true") {
+            return Ok(1);
+        }
+    }
+    Ok(0)
+}
+
+/// Parses a QuestDB `CHAR` matching `CharAdapter`: empty or `"null"` -> `0`,
+/// otherwise first byte zero-extended to `u16` (never errors).
+#[inline(always)]
+pub fn parse_char_copy(s: &[u8]) -> CsvResult<u16> {
+    if s.is_empty() || is_null_keyword(s) {
+        return Ok(0);
+    }
+    Ok(s[0] as u16)
+}
+
+/// Parses a QuestDB `INT` matching `IntAdapter` / `Numbers.parseInt0`:
+/// supports `-2147483648` -> `INT_NULL` and underscore thousands separators (`1_000`).
+#[inline(always)]
+pub fn parse_i32_copy(s: &[u8]) -> CsvResult<i32> {
+    if s.is_empty() || is_null_keyword(s) {
+        return Ok(i32::MIN);
+    }
+    let (neg, digits) = match s[0] {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if let Some(mag) = parse_u64_digits(digits) {
+        if neg {
+            if mag <= (i32::MAX as u64) + 1 {
+                return Ok(0i32.wrapping_sub(mag as i32));
+            }
+            return Err(bad_value("INT", s));
+        } else if mag <= i32::MAX as u64 {
+            return Ok(mag as i32);
+        } else {
+            return Err(bad_value("INT", s));
+        }
+    }
+    parse_i32_copy_slow(s)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_i32_copy_slow(s: &[u8]) -> CsvResult<i32> {
+    let (neg, rest) = match s[0] {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if rest.is_empty() {
+        return Err(bad_value("INT", s));
+    }
+    let mut val: i32 = 0;
+    let mut digit_counter: usize = 0;
+    for &b in rest {
+        if b == b'_' {
+            if digit_counter == 0 {
+                return Err(bad_value("INT", s));
+            }
+            digit_counter = 0;
+        } else if b.is_ascii_digit() {
+            if val < i32::MIN / 10 {
+                return Err(bad_value("INT", s));
+            }
+            let r = val.wrapping_mul(10).wrapping_sub((b - b'0') as i32);
+            if r > val {
+                return Err(bad_value("INT", s));
+            }
+            val = r;
+            digit_counter += 1;
+        } else {
+            return Err(bad_value("INT", s));
+        }
+    }
+    if (val == i32::MIN && !neg) || digit_counter == 0 {
+        return Err(bad_value("INT", s));
+    }
+    Ok(if neg { val } else { -val })
+}
+
+/// Parses a QuestDB `BYTE` matching `ByteAdapter`: `(byte) Numbers.parseInt(value)`.
+#[inline(always)]
+pub fn parse_i8_copy(s: &[u8]) -> CsvResult<i8> {
+    if s.is_empty() || is_null_keyword(s) {
+        return Ok(0);
+    }
+    parse_i32_copy(s).map(|v| v as i8)
+}
+
+/// Parses a QuestDB `SHORT` matching `ShortAdapter`: `(short) Numbers.parseInt(value)`.
+#[inline(always)]
+pub fn parse_i16_copy(s: &[u8]) -> CsvResult<i16> {
+    if s.is_empty() || is_null_keyword(s) {
+        return Ok(0);
+    }
+    parse_i32_copy(s).map(|v| v as i16)
+}
+
+/// Parses a QuestDB `LONG` matching `LongAdapter` / `Numbers.parseLong0`:
+/// supports `-9223372036854775808` -> `LONG_NULL`, underscore separators (`1_000_000`),
+/// and optional trailing `L`/`l`.
+#[inline(always)]
+pub fn parse_i64_copy(s: &[u8]) -> CsvResult<i64> {
+    if s.is_empty() || is_null_keyword(s) {
+        return Ok(i64::MIN);
+    }
+    let (neg, digits) = if s[0] == b'-' {
+        (true, &s[1..])
+    } else {
+        (false, s)
+    };
+    if let Some(mag) = parse_u64_digits(digits) {
+        if neg {
+            if mag <= (i64::MAX as u64) + 1 {
+                return Ok(0i64.wrapping_sub(mag as i64));
+            }
+            return Err(bad_value("LONG", s));
+        } else if mag <= i64::MAX as u64 {
+            return Ok(mag as i64);
+        } else {
+            return Err(bad_value("LONG", s));
+        }
+    }
+    parse_i64_copy_slow(s)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_i64_copy_slow(s: &[u8]) -> CsvResult<i64> {
+    let (neg, rest) = if s[0] == b'-' {
+        (true, &s[1..])
+    } else {
+        (false, s)
+    };
+    if rest.is_empty() {
+        return Err(bad_value("LONG", s));
+    }
+    let mut val: i64 = 0;
+    let mut digit_counter: usize = 0;
+    for (idx, &b) in rest.iter().enumerate() {
+        if (b | 32) == b'l' {
+            if (idx == 0 && !neg) || idx + 1 < rest.len() {
+                return Err(bad_value("LONG", s));
+            }
+            break;
+        } else if b == b'_' {
+            if digit_counter == 0 {
+                return Err(bad_value("LONG", s));
+            }
+            digit_counter = 0;
+        } else if b.is_ascii_digit() {
+            if val < i64::MIN / 10 {
+                return Err(bad_value("LONG", s));
+            }
+            let r = val.wrapping_mul(10).wrapping_sub((b - b'0') as i64);
+            if r > val {
+                return Err(bad_value("LONG", s));
+            }
+            val = r;
+            digit_counter += 1;
+        } else {
+            return Err(bad_value("LONG", s));
+        }
+    }
+    if (val == i64::MIN && !neg) || digit_counter == 0 {
+        return Err(bad_value("LONG", s));
+    }
+    Ok(if neg { val } else { -val })
+}
+
+/// Parses a QuestDB `IPv4` matching `IPv4Adapter`: empty or `"null"` -> `0`,
+/// dotted-quad or `Numbers.parseInt` fallback.
+#[inline(always)]
+pub fn parse_ipv4_copy(s: &[u8]) -> CsvResult<i32> {
+    if s.is_empty() || is_null_keyword(s) {
+        return Ok(0);
+    }
+    if let Some(ip) = parse_ipv4_dotted(s) {
+        return Ok(ip);
+    }
+    parse_i32_copy(s).map_err(|_| bad_value("IPv4", s))
+}
+
+/// Parses a QuestDB `UUID` matching `UuidAdapter`: empty -> NULL sentinel,
+/// non-empty must be strict 36-char RFC-4122 UUID.
+#[inline(always)]
+pub fn parse_uuid_copy(s: &[u8]) -> CsvResult<[i64; 2]> {
+    if s.is_empty() {
+        return Ok([i64::MIN, i64::MIN]);
+    }
+    if s.len() != 36 || s[8] != b'-' || s[13] != b'-' || s[18] != b'-' || s[23] != b'-' {
+        return Err(bad_value("UUID", s));
+    }
+    let (Some(p1), Some(p2), Some(p3), Some(p4), Some(p5)) = (
+        parse_hex_u64(&s[0..8]),
+        parse_hex_u64(&s[9..13]),
+        parse_hex_u64(&s[14..18]),
+        parse_hex_u64(&s[19..23]),
+        parse_hex_u64(&s[24..36]),
+    ) else {
+        return Err(bad_value("UUID", s));
+    };
+    let hi = ((p1 << 32) | (p2 << 16) | p3) as i64;
+    let lo = ((p4 << 48) | p5) as i64;
+    Ok([lo, hi])
+}
+
+/// Parses timezone suffix at `s[pos..]`: `Z`/`z`, `UTC`/`GMT` (optionally followed by
+/// `±HH[:MM]`/`±HHMM`), or `±HH[:MM]` / `±HHMM`.
+/// Returns updated `epoch_secs` on exact end-of-slice match.
+#[inline(always)]
+fn parse_iso_tz_suffix(s: &[u8], mut pos: usize, mut epoch_secs: i64) -> Option<i64> {
+    let len = s.len();
+    if pos >= len {
+        return None;
+    }
+    let ptr = s.as_ptr();
+    match s[pos] {
+        b'Z' | b'z' => {
+            pos += 1;
+            return (pos == len).then_some(epoch_secs);
+        }
+        b'U' | b'u' if pos + 3 <= len => {
+            if (s[pos + 1] | 0x20) == b't' && (s[pos + 2] | 0x20) == b'c' {
+                pos += 3;
+                if pos == len {
+                    return Some(epoch_secs);
+                }
+            } else {
+                return None;
+            }
+        }
+        b'G' | b'g' if pos + 3 <= len => {
+            if (s[pos + 1] | 0x20) == b'm' && (s[pos + 2] | 0x20) == b't' {
+                pos += 3;
+                if pos == len {
+                    return Some(epoch_secs);
+                }
+            } else {
+                return None;
+            }
+        }
+        b'+' | b'-' => {}
+        _ => return None,
+    }
+    let tz_sign: i64 = match s[pos] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    pos += 1;
+    if pos + 2 > len {
+        return None;
+    }
+    // SAFETY: `pos + 2 <= len`.
+    let tz_h = unsafe { parse_2_digits(ptr.add(pos))? };
+    pos += 2;
+    let tz_m = if pos < len && s[pos] == b':' {
+        pos += 1;
+        if pos + 2 > len {
+            return None;
+        }
+        // SAFETY: `pos + 2 <= len`.
+        let m = unsafe { parse_2_digits(ptr.add(pos))? };
+        pos += 2;
+        m
+    } else if pos + 2 <= len && s[pos].is_ascii_digit() {
+        // SAFETY: `pos + 2 <= len`.
+        let m = unsafe { parse_2_digits(ptr.add(pos))? };
+        pos += 2;
+        m
+    } else {
+        0
+    };
+    if tz_h > 23 || tz_m > 59 || pos != len {
+        return None;
+    }
+    let tz_offset = tz_sign * (tz_h as i64 * 3600 + tz_m as i64 * 60);
+    epoch_secs = epoch_secs.checked_sub(tz_offset)?;
+    Some(epoch_secs)
+}
+
+/// Parses `YYYY-MM-DD<sep>HH:MM:SS` at `s[0..19]` returning `epoch_secs`.
+#[inline(always)]
+fn parse_iso_ymd_hms(s: &[u8], expected_sep: u8) -> Option<i64> {
+    if s.len() < 19 {
+        return None;
+    }
+    let ptr = s.as_ptr();
+    // SAFETY: `s.len() >= 19`.
+    let (year, month, day, hour, min, sec) = unsafe {
+        if *ptr.add(4) != b'-'
+            || *ptr.add(7) != b'-'
+            || *ptr.add(10) != expected_sep
+            || *ptr.add(13) != b':'
+            || *ptr.add(16) != b':'
+        {
+            return None;
+        }
+        let y = parse_4_digits_swar(ptr)? as i64;
+        let mo = parse_2_digits(ptr.add(5))?;
+        let d = parse_2_digits(ptr.add(8))?;
+        let h = parse_2_digits(ptr.add(11))?;
+        let mi = parse_2_digits(ptr.add(14))?;
+        let sc = parse_2_digits(ptr.add(17))?;
+        (y, mo, d, h, mi, sc)
+    };
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(86_400)?
+        .checked_add(hour as i64 * 3600 + min as i64 * 60 + sec as i64)
+}
+
+/// Parses exact `n` fractional digits after `.` at `s[19..]` into sub-second nanoseconds.
+#[inline(always)]
+fn parse_iso_exact_frac(s: &[u8], n: usize) -> Option<(u32, usize)> {
+    if s.len() < 20 + n || s[19] != b'.' {
+        return None;
+    }
+    let ptr = s.as_ptr();
+    let nanos = match n {
+        3 => {
+            // SAFETY: `20 + 3 <= s.len()`.
+            let d0 = unsafe { *ptr.add(20) }.wrapping_sub(b'0');
+            let d12 = unsafe { parse_2_digits(ptr.add(21))? };
+            if d0 > 9 {
+                return None;
+            }
+            (d0 as u32 * 100 + d12) * 1_000_000
+        }
+        6 => {
+            // SAFETY: `20 + 6 <= s.len()`.
+            let hi = unsafe { parse_4_digits_swar(ptr.add(20))? };
+            let lo = unsafe { parse_2_digits(ptr.add(24))? };
+            (hi * 100 + lo) * 1_000
+        }
+        9 => {
+            // SAFETY: `20 + 9 <= s.len()`.
+            let first8 = unsafe { parse_8_digits_swar(ptr.add(20))? } as u32;
+            let last = unsafe { *ptr.add(28) }.wrapping_sub(b'0');
+            if last > 9 {
+                return None;
+            }
+            first8 * 10 + last as u32
+        }
+        _ => return None,
+    };
+    Some((nanos, 20 + n))
+}
+
+/// Parses optional variable fractional digits (`0` or `.` + `1..=max_digits`) at `s[19..]`.
+/// Matches QuestDB `MicrosFormatCompiler.collapseOptionalFractions` for `.U+` and `.N+`.
+#[inline(always)]
+fn parse_iso_opt_var_frac(s: &[u8], max_digits: usize) -> Option<(u32, usize)> {
+    let len = s.len();
+    if len <= 19 || s[19] != b'.' {
+        return Some((0, 19));
+    }
+    let mut pos = 20usize;
+    let mut nanos: u32 = 0;
+    let mut scale: u32 = 100_000_000;
+    let mut digits = 0usize;
+    while pos < len {
+        let d = s[pos].wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        digits += 1;
+        if digits > max_digits {
+            return None;
+        }
+        nanos += d as u32 * scale;
+        scale /= 10;
+        pos += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    Some((nanos, pos))
+}
+
+/// Parses strict ISO-8601 date/time according to `TS_FMT_*` into `(epoch_secs, nanos)`.
+#[inline(always)]
+fn parse_iso8601_mode(s: &[u8], mode: u8) -> Option<(i64, u32)> {
+    match mode {
+        TS_FMT_ISO_T_MICROS_Z => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 6)?;
+            let secs = parse_iso_tz_suffix(s, pos, secs)?;
+            Some((secs, nanos))
+        }
+        TS_FMT_ISO_T_NANOS_Z => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 9)?;
+            let secs = parse_iso_tz_suffix(s, pos, secs)?;
+            Some((secs, nanos))
+        }
+        TS_FMT_ISO_T_MILLIS_Z => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 3)?;
+            let secs = parse_iso_tz_suffix(s, pos, secs)?;
+            Some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_SECS => {
+            if s.len() != 19 {
+                return None;
+            }
+            Some((parse_iso_ymd_hms(s, b' ')?, 0))
+        }
+        TS_FMT_ISO_SPACE_SECS_Z => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let secs = parse_iso_tz_suffix(s, 19, secs)?;
+            Some((secs, 0))
+        }
+        TS_FMT_ISO_T_SECS => {
+            if s.len() != 19 {
+                return None;
+            }
+            Some((parse_iso_ymd_hms(s, b'T')?, 0))
+        }
+        TS_FMT_ISO_T_SECS_Z => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let secs = parse_iso_tz_suffix(s, 19, secs)?;
+            Some((secs, 0))
+        }
+        TS_FMT_ISO_DATE_ONLY => {
+            if s.len() != 10 {
+                return None;
+            }
+            parse_iso8601_parts(s)
+        }
+        TS_FMT_ISO_T_VAR_FRAC_6 => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let (nanos, pos) = parse_iso_opt_var_frac(s, 6)?;
+            (pos == s.len()).then_some((secs, nanos))
+        }
+        TS_FMT_ISO_T_VAR_FRAC_6_Z => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let (nanos, pos) = parse_iso_opt_var_frac(s, 6)?;
+            let secs = parse_iso_tz_suffix(s, pos, secs)?;
+            Some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_VAR_FRAC_6 => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let (nanos, pos) = parse_iso_opt_var_frac(s, 6)?;
+            (pos == s.len()).then_some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_VAR_FRAC_6_Z => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let (nanos, pos) = parse_iso_opt_var_frac(s, 6)?;
+            let secs = parse_iso_tz_suffix(s, pos, secs)?;
+            Some((secs, nanos))
+        }
+        TS_FMT_ISO_T_VAR_FRAC_9 => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let (nanos, pos) = parse_iso_opt_var_frac(s, 9)?;
+            (pos == s.len()).then_some((secs, nanos))
+        }
+        TS_FMT_ISO_T_VAR_FRAC_9_Z => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let (nanos, pos) = parse_iso_opt_var_frac(s, 9)?;
+            let secs = parse_iso_tz_suffix(s, pos, secs)?;
+            Some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_VAR_FRAC_9 => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let (nanos, pos) = parse_iso_opt_var_frac(s, 9)?;
+            (pos == s.len()).then_some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_VAR_FRAC_9_Z => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let (nanos, pos) = parse_iso_opt_var_frac(s, 9)?;
+            let secs = parse_iso_tz_suffix(s, pos, secs)?;
+            Some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_MICROS_Z => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 6)?;
+            let secs = parse_iso_tz_suffix(s, pos, secs)?;
+            Some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_MICROS => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 6)?;
+            (pos == s.len()).then_some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_NANOS_Z => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 9)?;
+            let secs = parse_iso_tz_suffix(s, pos, secs)?;
+            Some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_NANOS => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 9)?;
+            (pos == s.len()).then_some((secs, nanos))
+        }
+        TS_FMT_ISO_T_MICROS => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 6)?;
+            (pos == s.len()).then_some((secs, nanos))
+        }
+        TS_FMT_ISO_T_NANOS => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 9)?;
+            (pos == s.len()).then_some((secs, nanos))
+        }
+        TS_FMT_ISO_T_MILLIS => {
+            let secs = parse_iso_ymd_hms(s, b'T')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 3)?;
+            (pos == s.len()).then_some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_MILLIS => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 3)?;
+            (pos == s.len()).then_some((secs, nanos))
+        }
+        TS_FMT_ISO_SPACE_MILLIS_Z => {
+            let secs = parse_iso_ymd_hms(s, b' ')?;
+            let (nanos, pos) = parse_iso_exact_frac(s, 3)?;
+            let secs = parse_iso_tz_suffix(s, pos, secs)?;
+            Some((secs, nanos))
+        }
+        _ => parse_iso8601_parts(s),
+    }
+}
+
+/// Parses a `TIMESTAMP` (microseconds) field in `COPY` mode according to `mode`.
+#[inline(always)]
+pub fn parse_timestamp_us_copy(s: &[u8], mode: u8) -> CsvResult<i64> {
+    if s.is_empty() {
+        return Ok(i64::MIN);
+    }
+    match mode {
+        TS_FMT_ISO_FLEXIBLE => parse_timestamp_us(s),
+        TS_FMT_RAW_INT64 => {
+            // OtherToTimestampAdapter(LongAdapter) calls Numbers.parseLong without isNullKeyword.
+            if is_null_keyword(s) {
+                return Err(bad_value("TIMESTAMP", s));
+            }
+            parse_i64_copy(s).map_err(|_| bad_value("TIMESTAMP", s))
+        }
+        _ => {
+            if let Some((secs, nanos)) = parse_iso8601_mode(s, mode) {
+                if let Some(us) = secs
+                    .checked_mul(1_000_000)
+                    .and_then(|v| v.checked_add((nanos / 1_000) as i64))
+                {
+                    if us != i64::MIN {
+                        return Ok(us);
+                    }
+                }
+            }
+            Err(bad_value("TIMESTAMP", s))
+        }
+    }
+}
+
+/// Parses a `TIMESTAMP_NS` (nanoseconds) field in `COPY` mode according to `mode`.
+#[inline(always)]
+pub fn parse_timestamp_ns_copy(s: &[u8], mode: u8) -> CsvResult<i64> {
+    if s.is_empty() {
+        return Ok(i64::MIN);
+    }
+    match mode {
+        TS_FMT_ISO_FLEXIBLE => parse_timestamp_ns(s),
+        TS_FMT_RAW_INT64 => {
+            if is_null_keyword(s) {
+                return Err(bad_value("TIMESTAMP_NS", s));
+            }
+            parse_i64_copy(s).map_err(|_| bad_value("TIMESTAMP_NS", s))
+        }
+        _ => {
+            if let Some((secs, nanos)) = parse_iso8601_mode(s, mode) {
+                if let Some(ns) = secs
+                    .checked_mul(1_000_000_000)
+                    .and_then(|v| v.checked_add(nanos as i64))
+                {
+                    if ns != i64::MIN {
+                        return Ok(ns);
+                    }
+                }
+            }
+            Err(bad_value("TIMESTAMP_NS", s))
+        }
+    }
+}
+
+/// Parses a `DATE` (milliseconds) field in `COPY` mode according to `mode`.
+#[inline(always)]
+pub fn parse_date_copy(s: &[u8], mode: u8) -> CsvResult<i64> {
+    if s.is_empty() {
+        return Ok(i64::MIN);
+    }
+    match mode {
+        TS_FMT_ISO_FLEXIBLE => parse_date(s),
+        TS_FMT_RAW_INT64 => {
+            if is_null_keyword(s) {
+                return Err(bad_value("DATE", s));
+            }
+            parse_i64_copy(s).map_err(|_| bad_value("DATE", s))
+        }
+        _ => {
+            if let Some((secs, nanos)) = parse_iso8601_mode(s, mode) {
+                if let Some(ms) = secs
+                    .checked_mul(1_000)
+                    .and_then(|v| v.checked_add((nanos / 1_000_000) as i64))
+                {
+                    if ms != i64::MIN {
+                        return Ok(ms);
+                    }
+                }
+            }
+            Err(bad_value("DATE", s))
+        }
+    }
+}

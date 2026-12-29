@@ -36,11 +36,21 @@ import io.questdb.std.str.DirectUtf8Sequence;
 public class DateAdapter extends AbstractTypeAdapter implements Mutable, TimestampCompatibleAdapter {
     private DateFormat format;
     private DateLocale locale;
+    private String pattern;
 
     @Override
     public void clear() {
         this.format = null;
         this.locale = null;
+        this.pattern = null;
+    }
+
+    public DateLocale getLocale() {
+        return locale;
+    }
+
+    public String getPattern() {
+        return pattern;
     }
 
     @Override
@@ -54,8 +64,13 @@ public class DateAdapter extends AbstractTypeAdapter implements Mutable, Timesta
     }
 
     public DateAdapter of(DateFormat format, DateLocale locale) {
+        return of(format, locale, null);
+    }
+
+    public DateAdapter of(DateFormat format, DateLocale locale, String pattern) {
         this.format = format;
         this.locale = locale;
+        this.pattern = pattern;
         return this;
     }
 

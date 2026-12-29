@@ -31,6 +31,7 @@
 //! `LAYOUT_STRING`) with zero per-row heap allocations.
 
 pub mod batch;
+pub mod copy_ingest;
 #[cfg(feature = "jni-exports")]
 pub mod jni;
 pub mod parsers;
@@ -1457,5 +1458,549 @@ mod tests {
             total_rows as f64 / dt_mt_proj2 / 1e6,
             dt_mt_proj2 * 1e3
         );
+    }
+
+    #[test]
+    fn simd_chunk_boundary_matches_reference_across_tiers() {
+        use super::simd_scan::scan_chunk_boundary;
+
+        let mut data = Vec::new();
+        for pad in [0usize, 1, 7, 31, 63, 64, 65, 127, 128] {
+            data.extend(std::iter::repeat_n(b'a', pad));
+            data.extend_from_slice(b",\"line1\nline2\"\"q\",tail\nplain,line\r\n");
+        }
+        let plain = b"col1,col2,col3\n1,2,3\n4,5,6\n";
+        let tiers = all_supported_tiers();
+
+        for slice in [
+            data.as_slice(),
+            plain.as_slice(),
+            b"".as_slice(),
+            b"\"".as_slice(),
+        ] {
+            // Compute exact scalar ground truth.
+            let mut in_q = false;
+            let mut first_even = None;
+            let mut first_odd = None;
+            let mut even_cnt = 0u64;
+            let mut odd_cnt = 0u64;
+            let mut had_q = false;
+            for (i, &b) in slice.iter().enumerate() {
+                if b == b'"' {
+                    had_q = true;
+                    in_q = !in_q;
+                } else if b == b'\n' {
+                    if !in_q {
+                        if first_even.is_none() {
+                            first_even = Some(i);
+                        }
+                        even_cnt += 1;
+                    } else {
+                        if first_odd.is_none() {
+                            first_odd = Some(i);
+                        }
+                        odd_cnt += 1;
+                    }
+                }
+            }
+            for &tier in &tiers {
+                let st = scan_chunk_boundary(slice, tier);
+                assert_eq!(st.quote_parity, u8::from(in_q), "tier={tier:?}");
+                assert_eq!(st.first_even_nl, first_even, "tier={tier:?}");
+                assert_eq!(st.first_odd_nl, first_odd, "tier={tier:?}");
+                assert_eq!(st.even_nl_count, even_cnt, "tier={tier:?}");
+                assert_eq!(st.odd_nl_count, odd_cnt, "tier={tier:?}");
+                assert_eq!(st.had_quotes, had_q, "tier={tier:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn copy_parsers_match_questdb_type_adapter_semantics() {
+        use super::parsers::*;
+
+        // BooleanAdapter: case-insensitive "true" -> 1, anything else -> 0 (never errors)
+        assert_eq!(parse_bool_copy(b"true").unwrap(), 1);
+        assert_eq!(parse_bool_copy(b"TRUE").unwrap(), 1);
+        assert_eq!(parse_bool_copy(b"TrUe").unwrap(), 1);
+        assert_eq!(parse_bool_copy(b"false").unwrap(), 0);
+        assert_eq!(parse_bool_copy(b"BOOL").unwrap(), 0);
+        assert_eq!(parse_bool_copy(b"").unwrap(), 0);
+
+        // CharAdapter: empty/"null" -> 0, else first byte
+        assert_eq!(parse_char_copy(b"").unwrap(), 0);
+        assert_eq!(parse_char_copy(b"null").unwrap(), 0);
+        assert_eq!(parse_char_copy(b"CHAR").unwrap(), b'C' as u16);
+
+        // Byte/Short truncation matching (byte)/(short) Numbers.parseInt
+        assert_eq!(parse_i8_copy(b"106").unwrap(), 106);
+        assert_eq!(parse_i16_copy(b"120000").unwrap(), 120_000i32 as i16);
+        assert!(parse_i8_copy(b"BYTE").is_err());
+
+        // Int/Long sentinel values, underscores, and trailing L
+        assert_eq!(parse_i32_copy(b"-2147483648").unwrap(), i32::MIN);
+        assert_eq!(parse_i32_copy(b"1_000_000").unwrap(), 1_000_000);
+        assert_eq!(parse_i64_copy(b"-9223372036854775808").unwrap(), i64::MIN);
+        assert_eq!(parse_i64_copy(b"1_000_000L").unwrap(), 1_000_000);
+        assert_eq!(parse_i64_copy(b"-42l").unwrap(), -42);
+
+        // UUID: empty -> NULL, "null" -> error
+        assert_eq!(parse_uuid_copy(b"").unwrap(), [i64::MIN, i64::MIN]);
+        assert!(parse_uuid_copy(b"null").is_err());
+
+        // Strict timestamp format modes
+        assert_eq!(
+            parse_timestamp_us_copy(b"2024-01-01T00:00:00.123456Z", TS_FMT_ISO_T_MICROS_Z).unwrap(),
+            1_704_067_200_123_456
+        );
+        assert_eq!(
+            parse_timestamp_us_copy(
+                b"2024-01-01T02:00:00.123456UTC+02:00",
+                TS_FMT_ISO_T_MICROS_Z
+            )
+            .unwrap(),
+            1_704_067_200_123_456
+        );
+        assert_eq!(
+            parse_timestamp_us_copy(b"2024-01-01T00:00:00.123456GMT", TS_FMT_ISO_T_MICROS_Z)
+                .unwrap(),
+            1_704_067_200_123_456
+        );
+        assert!(
+            parse_timestamp_us_copy(b"2024-01-01T00:00:00.123456789Z", TS_FMT_ISO_T_MICROS_Z)
+                .is_err()
+        );
+        // Optional fractional seconds for U+ / N+
+        assert_eq!(
+            parse_timestamp_us_copy(b"2024-01-01T00:00:00Z", TS_FMT_ISO_T_VAR_FRAC_6_Z).unwrap(),
+            1_704_067_200_000_000
+        );
+        assert_eq!(
+            parse_timestamp_us_copy(b"2024-01-01T00:00:00.5Z", TS_FMT_ISO_T_VAR_FRAC_6_Z).unwrap(),
+            1_704_067_200_500_000
+        );
+        assert!(parse_timestamp_us_copy(
+            b"2024-01-01T00:00:00.1234567Z",
+            TS_FMT_ISO_T_VAR_FRAC_6_Z
+        )
+        .is_err());
+        assert_eq!(
+            parse_timestamp_ns_copy(b"2024-01-01T00:00:00.123456789Z", TS_FMT_ISO_T_VAR_FRAC_9_Z)
+                .unwrap(),
+            1_704_067_200_123_456_789
+        );
+        assert_eq!(
+            parse_timestamp_ns_copy(b"9214646399999999999", TS_FMT_RAW_INT64).unwrap(),
+            COPY_MAX_VALID_TS_NANOS
+        );
+        assert!(is_valid_designated_ts(COPY_MAX_VALID_TS_NANOS, true));
+        assert!(!is_valid_designated_ts(COPY_MAX_VALID_TS_NANOS + 1, true));
+        assert!(!is_valid_designated_ts(-1, false));
+        assert!(is_valid_designated_ts(COPY_MAX_VALID_TS_MICROS, false));
+        assert!(!is_valid_designated_ts(COPY_MAX_VALID_TS_MICROS + 1, false));
+    }
+
+    #[test]
+    fn batch_copy_handles_skip_row_abort_blank_lines_and_trailing_comma() {
+        use super::batch::CsvCopyOptions;
+        use super::parsers::{TS_FMT_ISO_T_MICROS_Z, TS_FMT_RAW_INT64};
+
+        let tas = TestAllocatorState::new();
+        let tier = Tier::detect();
+        let specs = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Timestamp, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 2,
+                col_type: ColumnType::new(ColumnTypeTag::Symbol, 0),
+            },
+        ];
+        let mut bufs = CsvBatchBuffers::new_for_copy(tas.allocator(), &specs).unwrap();
+        let modes = [0u8, TS_FMT_ISO_T_MICROS_Z, 0u8];
+
+        // Mix valid rows, blank line, trailing comma, bad timestamp, bad int, empty quoted symbol
+        let csv = concat!(
+            "1,2024-01-01T00:00:00.000000Z,\"symA\"\n",
+            "\n",
+            "bad_int,2024-01-01T00:01:00.000000Z,symB\n",
+            "3,NOT_A_TS,symC\n",
+            "4,2024-01-01T00:02:00.000000Z,\"\",extra_trailing\n",
+            "5,1969-12-31T23:59:59.000000Z,pre1970\n",
+        );
+
+        let mut cur = 0usize;
+        let out = bufs
+            .parse_batch_copy(
+                csv.as_bytes(),
+                &mut cur,
+                csv.len(),
+                true,
+                b',',
+                true,
+                3,
+                1024,
+                CsvCopyOptions {
+                    skip_bad_rows: true,
+                    designated_ts_proj_idx: Some(1),
+                    designated_ts_is_nano: false,
+                    col_ts_modes: &modes,
+                    start_line_num: 0,
+                },
+                tier,
+            )
+            .unwrap();
+        // 5 non-blank rows seen: row 0 valid, row 1 col_err, row 2 ts_err, row 3 valid (""->NULL),
+        // row 4 ts_err (pre-1970 OOB).
+        assert_eq!(out.rows_seen, 5);
+        assert_eq!(out.rows_valid, 2);
+        assert_eq!(out.ts_errors, 2);
+        assert_eq!(out.col_errors, 1);
+
+        // Verify row 3 quoted empty SYMBOL became NULL (header bit 4 set).
+        let sym_aux = bufs.column_aux_slice(2);
+        let h1 = u64::from_le_bytes(sym_aux[16..24].try_into().unwrap());
+        assert_eq!(h1 & 4, 4, "quoted empty SYMBOL must be NULL in COPY mode");
+
+        // In ABORT mode, timestamp error in same tile must report before earlier col error!
+        cur = 0;
+        let err = bufs
+            .parse_batch_copy(
+                csv.as_bytes(),
+                &mut cur,
+                csv.len(),
+                true,
+                b',',
+                true,
+                3,
+                1024,
+                CsvCopyOptions {
+                    skip_bad_rows: false,
+                    designated_ts_proj_idx: Some(1),
+                    designated_ts_is_nano: false,
+                    col_ts_modes: &modes,
+                    start_line_num: 0,
+                },
+                tier,
+            )
+            .unwrap_err();
+        assert!(err.is_ts_error);
+        assert!(!err.is_ts_oob);
+        assert_eq!(err.file_col_idx, 1);
+        assert_eq!(err.line_num, 2);
+
+        // Verify nanos raw int64 OOB sets is_ts_oob = true.
+        let ns_type = ColumnType::new_raw(
+            ColumnType::new(ColumnTypeTag::Timestamp, QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG).code(),
+        )
+        .unwrap();
+        let ns_specs = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+            },
+            CsvColumnSpec { file_col_idx: 1, col_type: ns_type },
+        ];
+        let mut ns_bufs = CsvBatchBuffers::new(tas.allocator(), &ns_specs).unwrap();
+        let ns_csv = b"1,9214646399999999999\n2,9214646400000000000\n";
+        let mut ns_cur = 0usize;
+        let ns_err = ns_bufs
+            .parse_batch_copy(
+                ns_csv,
+                &mut ns_cur,
+                ns_csv.len(),
+                true,
+                b',',
+                false,
+                2,
+                16,
+                CsvCopyOptions {
+                    skip_bad_rows: false,
+                    designated_ts_proj_idx: Some(1),
+                    designated_ts_is_nano: true,
+                    col_ts_modes: &[0, TS_FMT_RAW_INT64],
+                    start_line_num: 0,
+                },
+                tier,
+            )
+            .unwrap_err();
+        assert!(ns_err.is_ts_error);
+        assert!(ns_err.is_ts_oob);
+        assert_eq!(ns_err.line_num, 1);
+        assert_eq!(ns_err.file_col_idx, 1);
+    }
+
+    #[test]
+    fn copy_ingest_parallel_native_and_parquet_roundtrip_zero_leak() {
+        use super::copy_ingest::{CopyColSpec, CopyIngestSession};
+        use super::parsers::TS_FMT_ISO_T_MICROS_Z;
+        use crate::parquet_write::direct_sink::{
+            DirectEncodeOptions, NativePartitionTarget, PartitionEncodeTarget, SymbolEncodeDesc,
+            PARTITION_BY_DAY,
+        };
+
+        // Generate > 1.2 MiB multi-day O3 CSV to force multi-worker chunking & partition merging.
+        let mut csv = Vec::with_capacity(1_500_000);
+        let total_good = 16_000usize;
+        for i in 0..total_good {
+            // Interleave 3 days out of order with quotes, multi-line fields, symbols, and NULLs.
+            let day = (i % 3) + 1;
+            let sec = (total_good - i) % 3600;
+            let mm = sec / 60;
+            let ss = sec % 60;
+            let sym = if i % 11 == 0 {
+                ""
+            } else if i % 3 == 0 {
+                "alpha"
+            } else if i % 3 == 1 {
+                "beta"
+            } else {
+                "gamma"
+            };
+            let line = if i % 17 == 0 {
+                format!(
+                    "{i},2024-01-0{day}T00:{mm:02}:{ss:02}.000000Z,\"{sym}\",\"multi\nline \"\"quoted\"\" {i}\",\"str_{i}\"\r\n"
+                )
+            } else {
+                format!("{i},2024-01-0{day}T00:{mm:02}:{ss:02}.000000Z,{sym},v_{i},s_{i}\n")
+            };
+            csv.extend_from_slice(line.as_bytes());
+        }
+        // Append one bad timestamp and one bad int row to test SKIP_ROW stats across workers.
+        csv.extend_from_slice(b"99999,BAD_TS,alpha,v,s\n");
+        csv.extend_from_slice(b"BAD_INT,2024-01-01T00:00:00.000000Z,alpha,v,s\n");
+
+        let specs = vec![
+            CopyColSpec {
+                name: "id".to_string(),
+                col_id: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+                file_col_idx: Some(0),
+                ts_format_mode: 0,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+            },
+            CopyColSpec {
+                name: "ts".to_string(),
+                col_id: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Timestamp, 0),
+                file_col_idx: Some(1),
+                ts_format_mode: TS_FMT_ISO_T_MICROS_Z,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: true,
+            },
+            CopyColSpec {
+                name: "sym".to_string(),
+                col_id: 2,
+                col_type: ColumnType::new(ColumnTypeTag::Symbol, 0),
+                file_col_idx: Some(2),
+                ts_format_mode: 0,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+            },
+            CopyColSpec {
+                name: "vc".to_string(),
+                col_id: 3,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+                file_col_idx: Some(3),
+                ts_format_mode: 0,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+            },
+            CopyColSpec {
+                name: "st".to_string(),
+                col_id: 4,
+                col_type: ColumnType::new(ColumnTypeTag::String, 0),
+                file_col_idx: Some(4),
+                ts_format_mode: 0,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+            },
+            CopyColSpec {
+                name: "omitted".to_string(),
+                col_id: 5,
+                col_type: ColumnType::new(ColumnTypeTag::Long, 0),
+                file_col_idx: None,
+                ts_format_mode: 0,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+            },
+        ];
+
+        let tas = TestAllocatorState::new();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("qdb_copy_ingest_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Native finalization across 4 workers
+        {
+            let mut session = CopyIngestSession::stage(
+                tas.allocator(),
+                "test_tbl".to_string(),
+                specs.clone(),
+                1,
+                PARTITION_BY_DAY,
+                false,
+                &csv,
+                0,
+                0,
+                b',',
+                5,
+                true,
+                4,
+                None,
+            )
+            .unwrap();
+            let st = session.stats();
+            assert_eq!(st.rows_valid as usize, total_good);
+            assert_eq!(st.rows_seen as usize, total_good + 2);
+            assert_eq!(st.ts_errors, 1);
+            assert_eq!(st.col_errors, 1);
+            assert_eq!(st.partition_count, 3);
+
+            // Parse unified symbols wire format: 1 symbol column with 3 distinct values + has_null.
+            let wire = session.unified_symbols_wire();
+            assert_eq!(u32::from_le_bytes(wire[0..4].try_into().unwrap()), 1);
+            assert_eq!(u32::from_le_bytes(wire[4..8].try_into().unwrap()), 2);
+            assert_eq!(wire[8], 1, "symbol column must record has_null");
+            let u_cnt = u32::from_le_bytes(wire[12..16].try_into().unwrap()) as usize;
+            assert_eq!(u_cnt, 3);
+            let remap: Vec<i32> = (0..u_cnt as i32).collect();
+
+            let targets: Vec<NativePartitionTarget> = (0..3)
+                .map(|p| NativePartitionTarget {
+                    partition_idx: p,
+                    dest_dir: tmp_dir.join(format!("native_p{p}")),
+                })
+                .collect();
+            let u2g = [None, None, Some(remap.as_slice()), None, None, None];
+            let res = session.finalize_native(&targets, &u2g, None).unwrap();
+            assert_eq!(res.len(), 3);
+            let sum_rows: i64 = res.iter().map(|r| r.row_count).sum();
+            assert_eq!(sum_rows as usize, total_good);
+
+            // Verify timestamps in partition 0 .d file are sorted non-decreasing!
+            let ts_bytes = std::fs::read(tmp_dir.join("native_p0").join("ts.d")).unwrap();
+            assert_eq!(ts_bytes.len(), res[0].row_count as usize * 8);
+            let mut prev = i64::MIN;
+            for chunk in ts_bytes.as_chunks::<8>().0 {
+                let v = i64::from_le_bytes(*chunk);
+                assert!(v >= prev, "native partition timestamps must be sorted");
+                prev = v;
+            }
+            // Verify omitted column .d file is all LONG_NULL (i64::MIN)
+            let omit_bytes = std::fs::read(tmp_dir.join("native_p0").join("omitted.d")).unwrap();
+            assert_eq!(omit_bytes.len(), res[0].row_count as usize * 8);
+            for chunk in omit_bytes.as_chunks::<8>().0 {
+                assert_eq!(i64::from_le_bytes(*chunk), i64::MIN);
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0, "native copy_ingest leaked memory");
+
+        // 2. Direct Parquet finalization across 4 workers
+        {
+            let mut session = CopyIngestSession::stage(
+                tas.allocator(),
+                "test_tbl".to_string(),
+                specs,
+                1,
+                PARTITION_BY_DAY,
+                false,
+                &csv,
+                0,
+                0,
+                b',',
+                5,
+                true,
+                4,
+                None,
+            )
+            .unwrap();
+            // Build QuestDB SymbolMapWriter-compatible UTF-16 values + offsets from wire buffer.
+            let wire = session.unified_symbols_wire();
+            let u_cnt = u32::from_le_bytes(wire[12..16].try_into().unwrap()) as usize;
+            let mut pos = 16usize;
+            let mut sym_vals: Vec<u8> = Vec::new();
+            let mut sym_offs: Vec<u64> = Vec::with_capacity(u_cnt);
+            for _ in 0..u_cnt {
+                let blen = u32::from_le_bytes(wire[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let s = std::str::from_utf8(&wire[pos..pos + blen]).unwrap();
+                pos += blen;
+                sym_offs.push(sym_vals.len() as u64);
+                let utf16: Vec<u16> = s.encode_utf16().collect();
+                sym_vals.extend_from_slice(&(utf16.len() as i32).to_le_bytes());
+                for u in utf16 {
+                    sym_vals.extend_from_slice(&u.to_le_bytes());
+                }
+            }
+            let remap: Vec<i32> = (0..u_cnt as i32).collect();
+            let sym_desc = SymbolEncodeDesc {
+                col_idx: 2,
+                not_null_hint: 0,
+                values_ptr: sym_vals.as_ptr() as u64,
+                values_size: sym_vals.len() as u64,
+                offsets_ptr: sym_offs.as_ptr() as u64,
+                symbol_count: u_cnt as u64,
+                remap_ptr: remap.as_ptr() as u64,
+                remap_len: remap.len() as u64,
+            };
+
+            let pq_paths: Vec<String> = (0..3)
+                .map(|p| {
+                    tmp_dir
+                        .join(format!("pq_p{p}.parquet"))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            let pq_targets: Vec<PartitionEncodeTarget> = pq_paths
+                .iter()
+                .enumerate()
+                .map(|(p, path)| PartitionEncodeTarget {
+                    partition_idx: p as i32,
+                    parquet_meta_fd: -1,
+                    dest_path_ptr: path.as_ptr() as u64,
+                    dest_path_len: path.len() as i32,
+                    _pad: 0,
+                })
+                .collect();
+            let opts = DirectEncodeOptions {
+                compression_codec: 0,
+                statistics_enabled: true,
+                raw_array_encoding: false,
+                row_group_size: Some(4096),
+                data_page_size: Some(64 * 1024),
+                version: 1,
+                bloom_filter_fpp: 0.01,
+                min_compression_ratio: 0.0,
+                seq_txn: 0,
+            };
+            let res = session
+                .finalize_parquet(&pq_targets, &[sym_desc], opts, None)
+                .unwrap();
+            assert_eq!(res.len(), 3);
+            let sum_rows: i64 = res.iter().map(|r| r.row_count).sum();
+            assert_eq!(sum_rows as usize, total_good);
+            for (p, r) in res.iter().enumerate() {
+                assert!(r.parquet_file_size > 100);
+                let meta = std::fs::metadata(&pq_paths[p]).unwrap();
+                assert_eq!(meta.len() as i64, r.parquet_file_size);
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0, "parquet copy_ingest leaked memory");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

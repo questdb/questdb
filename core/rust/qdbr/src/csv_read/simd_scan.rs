@@ -874,3 +874,211 @@ pub fn find_last_unquoted_nl(
         )
     }
 }
+
+/// Summary produced by [`scan_chunk_boundary`] in a single SIMD pass over a
+/// raw file slice for parallel RFC-4180 chunk boundary alignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkBoundaryStats {
+    /// Total parity (`0` or `1`) of `"` bytes inside the slice.
+    pub quote_parity: u8,
+    /// Offset of the first `\n` reached with even quote count since slice start.
+    pub first_even_nl: Option<usize>,
+    /// Offset of the first `\n` reached with odd quote count since slice start.
+    pub first_odd_nl: Option<usize>,
+    /// Total number of `\n` reached with even quote count since slice start.
+    pub even_nl_count: u64,
+    /// Total number of `\n` reached with odd quote count since slice start.
+    pub odd_nl_count: u64,
+    /// Whether any `"` byte appeared anywhere in the slice.
+    pub had_quotes: bool,
+}
+
+struct SimdChunkBoundaryTask<'a> {
+    bytes: &'a [u8],
+}
+
+impl SimdTask for SimdChunkBoundaryTask<'_> {
+    type Output = ChunkBoundaryStats;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> ChunkBoundaryStats {
+        let len = self.bytes.len();
+        let ptr = self.bytes.as_ptr();
+        let mut offset = 0usize;
+        let mut in_quote_carry = 0u64;
+        let mut first_even_nl: Option<usize> = None;
+        let mut first_odd_nl: Option<usize> = None;
+        let mut even_nl_count = 0u64;
+        let mut odd_nl_count = 0u64;
+        let mut had_quotes = false;
+
+        if S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64") {
+            let v_nl = u8x64::splat(b'\n');
+            let v_quote = u8x64::splat(b'"');
+            while offset + 64 <= len {
+                // SAFETY: `offset + 64 <= len`.
+                let chunk = u8x64::from_array(unsafe {
+                    ptr.add(offset).cast::<[u8; 64]>().read_unaligned()
+                });
+                let quote_mask = simd.places(chunk.simd_eq(v_quote));
+                let nl_mask = simd.places(chunk.simd_eq(v_nl));
+                if (quote_mask | in_quote_carry) == 0 {
+                    if nl_mask != 0 {
+                        if first_even_nl.is_none() {
+                            first_even_nl = Some(offset + nl_mask.trailing_zeros() as usize);
+                        }
+                        even_nl_count += nl_mask.count_ones() as u64;
+                    }
+                } else {
+                    had_quotes |= quote_mask != 0;
+                    let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                    let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                    in_quote_carry = in_quote >> 63;
+                    if nl_mask != 0 {
+                        let even_nl = nl_mask & !in_quote;
+                        if even_nl != 0 {
+                            if first_even_nl.is_none() {
+                                first_even_nl = Some(offset + even_nl.trailing_zeros() as usize);
+                            }
+                            even_nl_count += even_nl.count_ones() as u64;
+                        }
+                        let odd_nl = nl_mask & in_quote;
+                        if odd_nl != 0 {
+                            if first_odd_nl.is_none() {
+                                first_odd_nl = Some(offset + odd_nl.trailing_zeros() as usize);
+                            }
+                            odd_nl_count += odd_nl.count_ones() as u64;
+                        }
+                    }
+                }
+                offset += 64;
+            }
+            if offset < len {
+                let rem = len - offset;
+                // SAFETY: `offset + rem == len`.
+                let chunk = unsafe { simd.first_bytes(ptr.add(offset), rem) };
+                let valid_mask = (1u64 << rem) - 1;
+                let quote_mask = simd.places(chunk.simd_eq(v_quote)) & valid_mask;
+                let nl_mask = simd.places(chunk.simd_eq(v_nl)) & valid_mask;
+                had_quotes |= quote_mask != 0;
+                let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                in_quote_carry = (in_quote >> (rem - 1)) & 1;
+                if nl_mask != 0 {
+                    let even_nl = nl_mask & !in_quote;
+                    if even_nl != 0 {
+                        if first_even_nl.is_none() {
+                            first_even_nl = Some(offset + even_nl.trailing_zeros() as usize);
+                        }
+                        even_nl_count += even_nl.count_ones() as u64;
+                    }
+                    let odd_nl = nl_mask & in_quote;
+                    if odd_nl != 0 {
+                        if first_odd_nl.is_none() {
+                            first_odd_nl = Some(offset + odd_nl.trailing_zeros() as usize);
+                        }
+                        odd_nl_count += odd_nl.count_ones() as u64;
+                    }
+                }
+            }
+        } else {
+            let v_nl = u8x32::splat(b'\n');
+            let v_quote = u8x32::splat(b'"');
+            while offset + 64 <= len {
+                // SAFETY: `offset + 64 <= len`.
+                let lo = u8x32::from_array(unsafe {
+                    ptr.add(offset).cast::<[u8; 32]>().read_unaligned()
+                });
+                let hi = u8x32::from_array(unsafe {
+                    ptr.add(offset + 32).cast::<[u8; 32]>().read_unaligned()
+                });
+                let quote_mask =
+                    simd.places(lo.simd_eq(v_quote)) | (simd.places(hi.simd_eq(v_quote)) << 32);
+                let nl_mask = simd.places(lo.simd_eq(v_nl)) | (simd.places(hi.simd_eq(v_nl)) << 32);
+                if (quote_mask | in_quote_carry) == 0 {
+                    if nl_mask != 0 {
+                        if first_even_nl.is_none() {
+                            first_even_nl = Some(offset + nl_mask.trailing_zeros() as usize);
+                        }
+                        even_nl_count += nl_mask.count_ones() as u64;
+                    }
+                } else {
+                    had_quotes |= quote_mask != 0;
+                    let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                    let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                    in_quote_carry = in_quote >> 63;
+                    if nl_mask != 0 {
+                        let even_nl = nl_mask & !in_quote;
+                        if even_nl != 0 {
+                            if first_even_nl.is_none() {
+                                first_even_nl = Some(offset + even_nl.trailing_zeros() as usize);
+                            }
+                            even_nl_count += even_nl.count_ones() as u64;
+                        }
+                        let odd_nl = nl_mask & in_quote;
+                        if odd_nl != 0 {
+                            if first_odd_nl.is_none() {
+                                first_odd_nl = Some(offset + odd_nl.trailing_zeros() as usize);
+                            }
+                            odd_nl_count += odd_nl.count_ones() as u64;
+                        }
+                    }
+                }
+                offset += 64;
+            }
+            if offset < len {
+                let rem = len - offset;
+                let mut tail_buf = [0u8; 64];
+                // SAFETY: `offset + rem == len` and `rem < 64`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ptr.add(offset), tail_buf.as_mut_ptr(), rem);
+                }
+                let lo = u8x32::from_slice(&tail_buf[..32]);
+                let hi = u8x32::from_slice(&tail_buf[32..64]);
+                let valid_mask = (1u64 << rem) - 1;
+                let quote_mask = (simd.places(lo.simd_eq(v_quote))
+                    | (simd.places(hi.simd_eq(v_quote)) << 32))
+                    & valid_mask;
+                let nl_mask = (simd.places(lo.simd_eq(v_nl))
+                    | (simd.places(hi.simd_eq(v_nl)) << 32))
+                    & valid_mask;
+                had_quotes |= quote_mask != 0;
+                let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                in_quote_carry = (in_quote >> (rem - 1)) & 1;
+                if nl_mask != 0 {
+                    let even_nl = nl_mask & !in_quote;
+                    if even_nl != 0 {
+                        if first_even_nl.is_none() {
+                            first_even_nl = Some(offset + even_nl.trailing_zeros() as usize);
+                        }
+                        even_nl_count += even_nl.count_ones() as u64;
+                    }
+                    let odd_nl = nl_mask & in_quote;
+                    if odd_nl != 0 {
+                        if first_odd_nl.is_none() {
+                            first_odd_nl = Some(offset + odd_nl.trailing_zeros() as usize);
+                        }
+                        odd_nl_count += odd_nl.count_ones() as u64;
+                    }
+                }
+            }
+        }
+
+        ChunkBoundaryStats {
+            quote_parity: (in_quote_carry & 1) as u8,
+            first_even_nl,
+            first_odd_nl,
+            even_nl_count,
+            odd_nl_count,
+            had_quotes,
+        }
+    }
+}
+
+/// Scans `bytes` in one SIMD pass and returns quote parity, first even/odd
+/// newline offsets, and whether any quotes were seen.
+#[inline]
+pub fn scan_chunk_boundary(bytes: &[u8], tier: Tier) -> ChunkBoundaryStats {
+    dispatch(tier, SimdChunkBoundaryTask { bytes })
+}

@@ -73,12 +73,13 @@ public class TypeManager implements Mutable {
 
         final ObjList<DateFormat> dateFormats = inputFormatConfiguration.getDateFormats();
         final ObjList<DateLocale> dateLocales = inputFormatConfiguration.getDateLocales();
+        final ObjList<String> datePatterns = inputFormatConfiguration.getDatePatterns();
         final IntList dateUtf8Flags = inputFormatConfiguration.getDateUtf8Flags();
         for (int i = 0, n = dateFormats.size(); i < n; i++) {
             if (dateUtf8Flags.getQuick(i) == 1) {
                 probes.add(new DateUtf8Adapter(utf16Sink).of(dateFormats.getQuick(i), dateLocales.getQuick(i)));
             } else {
-                probes.add(new DateAdapter().of(dateFormats.getQuick(i), dateLocales.getQuick(i)));
+                probes.add(new DateAdapter().of(dateFormats.getQuick(i), dateLocales.getQuick(i), datePatterns.getQuick(i)));
             }
         }
 

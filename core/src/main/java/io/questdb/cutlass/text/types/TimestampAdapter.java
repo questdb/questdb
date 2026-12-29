@@ -45,6 +45,14 @@ public class TimestampAdapter extends AbstractTypeAdapter implements Mutable {
         this.pattern = null;
     }
 
+    public DateLocale getLocale() {
+        return locale;
+    }
+
+    public String getPattern() {
+        return pattern;
+    }
+
     public long getTimestamp(DirectUtf8Sequence value) throws Exception {
         return format.parse(value.asAsciiCharSequence(), locale);
     }

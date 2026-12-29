@@ -40,6 +40,10 @@ public class OtherToTimestampAdapter extends TimestampAdapter implements Mutable
         this.compatibleAdapter = null;
     }
 
+    public TimestampCompatibleAdapter getCompatibleAdapter() {
+        return compatibleAdapter;
+    }
+
     public long getTimestamp(DirectUtf8Sequence value) throws Exception {
         return compatibleAdapter.getTimestamp(value, timestampDriver);
     }

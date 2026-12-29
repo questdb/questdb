@@ -760,7 +760,7 @@ fn fill_fixed_null_bytes(col_type: ColumnType, elem_size: usize, out: &mut [u8; 
         }
         ColumnTypeTag::Float => out[0..4].copy_from_slice(&f32::NAN.to_bits().to_le_bytes()),
         ColumnTypeTag::Double => out[0..8].copy_from_slice(&f64::NAN.to_bits().to_le_bytes()),
-        ColumnTypeTag::Symbol => out[0..4].copy_from_slice(&(-1i32).to_le_bytes()),
+        ColumnTypeTag::Symbol => out[0..4].copy_from_slice(&nulls::SYMBOL.to_le_bytes()),
         ColumnTypeTag::IPv4 => {} // IPv4 NULL is 0
         ColumnTypeTag::GeoByte => out[0] = (-1i8) as u8,
         ColumnTypeTag::GeoShort => out[0..2].copy_from_slice(&(-1i16).to_le_bytes()),
@@ -2678,6 +2678,457 @@ impl DirectParquetSink {
             validated_targets.iter().map(encode_one).collect()
         }
     }
+
+    /// Merges multiple per-worker `DirectParquetSink` instances (produced by parallel CSV chunks)
+    /// into a single `DirectParquetSink` with partitions sorted ascending by `partition_ts`.
+    ///
+    /// For each worker `w` and column `c`, if `worker_sym_remaps[w][c]` is `Some(remap)`,
+    /// every non-negative local symbol key is remapped to its final global key during copy
+    /// (or in-place when only one worker contributed to a partition).
+    pub(crate) fn merge_worker_sinks(
+        mut workers: Vec<DirectParquetSink>,
+        worker_sym_remaps: &[Vec<Option<Vec<i32>>>],
+    ) -> ParquetResult<DirectParquetSink> {
+        if workers.is_empty() {
+            return Err(fmt_err!(InvalidLayout, "cannot merge zero worker sinks"));
+        }
+
+        // Release batch scratch buffers on all workers before merging.
+        for w in &mut workers {
+            w.scratch_ts = AcVec::new_in(w.allocator.clone());
+            w.scratch_part_ts = AcVec::new_in(w.allocator.clone());
+            w.scratch_indices = AcVec::new_in(w.allocator.clone());
+            w.scratch_counts = AcVec::new_in(w.allocator.clone());
+            w.scratch_offsets = AcVec::new_in(w.allocator.clone());
+            w.scratch_cursors = AcVec::new_in(w.allocator.clone());
+            w.scratch_part_ids = AcVec::new_in(w.allocator.clone());
+        }
+
+        let allocator = workers[0].allocator.clone();
+        let table_name = workers[0].table_name.clone();
+        let specs = workers[0].specs.clone();
+        let ts_col_idx = workers[0].ts_col_idx;
+        let partition_by = workers[0].partition_by;
+        let is_nano_ts = workers[0].is_nano_ts;
+        let max_valid_ts = workers[0].max_valid_ts;
+        let ts_scale_mode = workers[0].ts_scale_mode;
+
+        // Collect all distinct partition timestamps and group worker PartitionBuffers in worker order.
+        let mut by_ts: HashMap<i64, Vec<(usize, PartitionBuffer)>> = HashMap::new();
+        for (w_idx, mut sink) in workers.into_iter().enumerate() {
+            for part in sink.partitions.drain(..) {
+                if part.row_count > 0 {
+                    by_ts
+                        .entry(part.partition_ts)
+                        .or_default()
+                        .push((w_idx, part));
+                }
+            }
+        }
+
+        let mut part_groups: Vec<(i64, Vec<(usize, PartitionBuffer)>)> =
+            by_ts.into_iter().collect();
+        part_groups.sort_unstable_by_key(|(ts, _)| *ts);
+
+        let merge_one = |(part_ts, mut contributors): (i64, Vec<(usize, PartitionBuffer)>)|
+            -> ParquetResult<PartitionBuffer> {
+            if contributors.len() == 1 {
+                let (w_idx, mut part) = contributors.pop().unwrap();
+                remap_partition_symbols_in_place(&mut part, &worker_sym_remaps[w_idx])?;
+                return Ok(part);
+            }
+
+            let total_rows: usize = contributors.iter().map(|(_, p)| p.row_count).sum();
+            let mut merged = PartitionBuffer::new(part_ts, &specs, &allocator)?;
+
+            // Pre-reserve exact capacity per column across all contributing workers.
+            for c in 0..specs.len() {
+                match &mut merged.cols[c] {
+                    ColBuffer::Timestamps(dst) => {
+                        vec_reserve(dst, total_rows)?;
+                    }
+                    ColBuffer::Fixed { data, elem_size, .. } => {
+                        vec_reserve(data, total_rows * *elem_size)?;
+                    }
+                    ColBuffer::Varchar { aux, data } => {
+                        let total_data: usize = contributors
+                            .iter()
+                            .map(|(_, p)| match &p.cols[c] {
+                                ColBuffer::Varchar { data: d, .. } => d.len(),
+                                _ => 0,
+                            })
+                            .sum();
+                        if total_data >= VARCHAR_MAX_COLUMN_SIZE {
+                            return Err(fmt_err!(
+                                InvalidLayout,
+                                "varchar column data size exceeds 48-bit limit"
+                            ));
+                        }
+                        vec_reserve(aux, total_rows * VARCHAR_AUX_ENTRY_BYTES)?;
+                        vec_reserve(data, total_data)?;
+                    }
+                    ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
+                        let total_data: usize = contributors
+                            .iter()
+                            .map(|(_, p)| match &p.cols[c] {
+                                ColBuffer::String { data: d, .. }
+                                | ColBuffer::Binary { data: d, .. } => d.len(),
+                                _ => 0,
+                            })
+                            .sum();
+                        vec_reserve(aux, total_rows)?;
+                        vec_reserve(data, total_data)?;
+                    }
+                }
+            }
+
+            for (w_idx, part) in contributors {
+                let first_ts = match &part.cols[ts_col_idx] {
+                    ColBuffer::Timestamps(ts) => ts[0],
+                    _ => part.min_ts,
+                };
+                if merged.row_count > 0 && first_ts < merged.last_ts {
+                    merged.is_sorted = false;
+                }
+                merged.is_sorted &= part.is_sorted;
+                if part.min_ts < merged.min_ts {
+                    merged.min_ts = part.min_ts;
+                }
+                if part.max_ts > merged.max_ts {
+                    merged.max_ts = part.max_ts;
+                }
+                merged.last_ts = part.last_ts;
+                merged.row_count += part.row_count;
+
+                let sym_remaps = &worker_sym_remaps[w_idx];
+                for (c, src_col) in part.cols.into_iter().enumerate() {
+                    match (&mut merged.cols[c], src_col) {
+                        (ColBuffer::Timestamps(dst), ColBuffer::Timestamps(src)) => {
+                            vec_extend_slice(dst, &src)?;
+                        }
+                        (
+                            ColBuffer::Fixed { data: dst, .. },
+                            ColBuffer::Fixed { data: src, .. },
+                        ) => {
+                            if let Some(Some(remap)) = sym_remaps.get(c) {
+                                let count = src.len() / 4;
+                                let old_len = dst.len();
+                                vec_reserve(dst, src.len())?;
+                                // SAFETY: reserved `src.len()` bytes; `src` has `count` i32 keys.
+                                unsafe {
+                                    let sp = src.as_ptr();
+                                    let dp = dst.as_mut_ptr().add(old_len);
+                                    for r in 0..count {
+                                        let k = ptr::read_unaligned(sp.add(r * 4) as *const i32);
+                                        let out_k = if k >= 0 {
+                                            let ku = k as usize;
+                                            if ku >= remap.len() {
+                                                return Err(fmt_err!(
+                                                    InvalidLayout,
+                                                    "symbol local key {} out of remap bounds {}",
+                                                    ku,
+                                                    remap.len()
+                                                ));
+                                            }
+                                            remap[ku]
+                                        } else {
+                                            k
+                                        };
+                                        ptr::write_unaligned(dp.add(r * 4) as *mut i32, out_k);
+                                    }
+                                    dst.set_len(old_len + src.len());
+                                }
+                            } else {
+                                vec_extend_slice(dst, &src)?;
+                            }
+                        }
+                        (
+                            ColBuffer::Varchar { aux: dst_aux, data: dst_data },
+                            ColBuffer::Varchar { aux: src_aux, data: src_data },
+                        ) => {
+                            let dst_data_base = dst_data.len() as i64;
+                            if !src_data.is_empty() {
+                                vec_extend_slice(dst_data, &src_data)?;
+                            }
+                            let aux_bytes = src_aux.len();
+                            let old_aux_len = dst_aux.len();
+                            vec_reserve(dst_aux, aux_bytes)?;
+                            // SAFETY: reserved `aux_bytes`.
+                            unsafe {
+                                dst_aux.set_len(old_aux_len + aux_bytes);
+                                shift_copy_varchar_aux(
+                                    &src_aux,
+                                    &mut dst_aux[old_aux_len..old_aux_len + aux_bytes],
+                                    dst_data_base,
+                                );
+                            }
+                        }
+                        (
+                            ColBuffer::String { aux: dst_aux, data: dst_data },
+                            ColBuffer::String { aux: src_aux, data: src_data },
+                        )
+                        | (
+                            ColBuffer::Binary { aux: dst_aux, data: dst_data },
+                            ColBuffer::Binary { aux: src_aux, data: src_data },
+                        ) => {
+                            let dst_data_base = dst_data.len() as i64;
+                            if !src_data.is_empty() {
+                                vec_extend_slice(dst_data, &src_data)?;
+                            }
+                            let row_n = src_aux.len().saturating_sub(1);
+                            let old_aux_len = dst_aux.len();
+                            vec_reserve(dst_aux, row_n)?;
+                            // SAFETY: reserved `row_n` entries; `src_aux.len() == row_n + 1`.
+                            unsafe {
+                                dst_aux.set_len(old_aux_len + row_n);
+                                shift_copy_i64_aux(
+                                    &src_aux[1..],
+                                    &mut dst_aux[old_aux_len..old_aux_len + row_n],
+                                    dst_data_base,
+                                );
+                            }
+                        }
+                        _ => {
+                            return Err(fmt_err!(
+                                InvalidLayout,
+                                "mismatched column buffer variants during worker merge"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            Ok(merged)
+        };
+
+        let merged_parts: Vec<PartitionBuffer> = if part_groups.len() >= 2 {
+            POOL.install(|| {
+                part_groups
+                    .into_par_iter()
+                    .map(merge_one)
+                    .collect::<ParquetResult<Vec<_>>>()
+            })?
+        } else {
+            part_groups
+                .into_iter()
+                .map(merge_one)
+                .collect::<ParquetResult<Vec<_>>>()?
+        };
+
+        let mut partition_map = HashMap::with_capacity(merged_parts.len());
+        let mut total_rows = 0usize;
+        for (idx, p) in merged_parts.iter().enumerate() {
+            partition_map.insert(p.partition_ts, idx);
+            total_rows += p.row_count;
+        }
+
+        Ok(DirectParquetSink {
+            allocator: allocator.clone(),
+            table_name,
+            specs,
+            ts_col_idx,
+            partition_by,
+            is_nano_ts,
+            max_valid_ts,
+            ts_scale_mode,
+            existing_partitions: HashSet::new(),
+            partition_map,
+            partitions: merged_parts,
+            last_part_ts: i64::MIN,
+            last_part_idx: usize::MAX,
+            total_rows,
+            scratch_ts: AcVec::new_in(allocator.clone()),
+            scratch_part_ts: AcVec::new_in(allocator.clone()),
+            scratch_indices: AcVec::new_in(allocator.clone()),
+            scratch_counts: AcVec::new_in(allocator.clone()),
+            scratch_offsets: AcVec::new_in(allocator.clone()),
+            scratch_cursors: AcVec::new_in(allocator.clone()),
+            scratch_part_ids: AcVec::new_in(allocator),
+        })
+    }
+
+    /// Sorts (when out-of-order) and writes all buffered partitions in parallel directly into
+    /// QuestDB native `.attachable` partition directories (`<colName>.d` and `.i` files).
+    /// Consumes the internal partition buffers progressively so memory is released per partition.
+    pub(crate) fn write_all_native_partitions(
+        &mut self,
+        targets: &[NativePartitionTarget],
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<Vec<PartitionEncodeResult>> {
+        if targets.len() != self.partitions.len() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "native target count {} does not match partition count {}",
+                targets.len(),
+                self.partitions.len()
+            ));
+        }
+
+        self.scratch_ts = AcVec::new_in(self.allocator.clone());
+        self.scratch_part_ts = AcVec::new_in(self.allocator.clone());
+        self.scratch_indices = AcVec::new_in(self.allocator.clone());
+        self.scratch_counts = AcVec::new_in(self.allocator.clone());
+        self.scratch_offsets = AcVec::new_in(self.allocator.clone());
+        self.scratch_cursors = AcVec::new_in(self.allocator.clone());
+        self.scratch_part_ids = AcVec::new_in(self.allocator.clone());
+
+        let mut owned_parts: Vec<Option<PartitionBuffer>> = std::mem::take(&mut self.partitions)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.partition_map.clear();
+        self.last_part_idx = usize::MAX;
+
+        let mut work_items: Vec<(PartitionBuffer, std::path::PathBuf)> =
+            Vec::with_capacity(targets.len());
+        for t in targets {
+            let part = owned_parts
+                .get_mut(t.partition_idx)
+                .and_then(Option::take)
+                .ok_or_else(|| {
+                    fmt_err!(
+                        InvalidLayout,
+                        "invalid or duplicate native partition_idx {}",
+                        t.partition_idx
+                    )
+                })?;
+            work_items.push((part, t.dest_dir.clone()));
+        }
+
+        let specs = &self.specs;
+        let ts_col_idx = self.ts_col_idx;
+        let allocator = &self.allocator;
+        let num_parts = work_items.len();
+
+        let write_one = |(mut part, dest_dir): (PartitionBuffer, std::path::PathBuf)|
+            -> ParquetResult<PartitionEncodeResult> {
+            if let Some(flag) = cancel_flag {
+                if flag.load(Ordering::Relaxed) {
+                    return Err(fmt_err!(Unsupported, "native partition write cancelled"));
+                }
+            }
+
+            part.sort_if_needed(ts_col_idx, allocator)?;
+
+            if let Some(flag) = cancel_flag {
+                if flag.load(Ordering::Relaxed) {
+                    return Err(fmt_err!(Unsupported, "native partition write cancelled"));
+                }
+            }
+
+            std::fs::create_dir_all(&dest_dir)
+                .map_err(ParquetError::from)
+                .with_context(|_| {
+                    format!(
+                        "could not create attachable partition directory '{}'",
+                        dest_dir.display()
+                    )
+                })?;
+
+            for (spec, col_buf) in specs.iter().zip(part.cols.iter()) {
+                let d_path = dest_dir.join(format!("{}.d", spec.name));
+                match col_buf {
+                    ColBuffer::Timestamps(ts) => {
+                        // SAFETY: `[i64]` has contiguous little-endian representation.
+                        let bytes = unsafe {
+                            slice::from_raw_parts(
+                                ts.as_ptr() as *const u8,
+                                ts.len() * std::mem::size_of::<i64>(),
+                            )
+                        };
+                        write_file_all(&d_path, bytes)?;
+                    }
+                    ColBuffer::Fixed { data, .. } => {
+                        write_file_all(&d_path, data)?;
+                    }
+                    ColBuffer::Varchar { aux, data } => {
+                        let i_path = dest_dir.join(format!("{}.i", spec.name));
+                        write_file_all(&d_path, data)?;
+                        write_file_all(&i_path, aux)?;
+                    }
+                    ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
+                        let i_path = dest_dir.join(format!("{}.i", spec.name));
+                        write_file_all(&d_path, data)?;
+                        // SAFETY: `[i64]` has contiguous little-endian representation.
+                        let aux_bytes = unsafe {
+                            slice::from_raw_parts(
+                                aux.as_ptr() as *const u8,
+                                aux.len() * std::mem::size_of::<i64>(),
+                            )
+                        };
+                        write_file_all(&i_path, aux_bytes)?;
+                    }
+                }
+            }
+
+            let result = PartitionEncodeResult {
+                partition_ts: part.partition_ts,
+                row_count: part.row_count as i64,
+                min_ts: part.min_ts,
+                max_ts: part.max_ts,
+                parquet_file_size: 0,
+            };
+            drop(part);
+            Ok(result)
+        };
+
+        if num_parts >= 2 {
+            POOL.install(|| work_items.into_par_iter().map(write_one).collect())
+        } else {
+            work_items.into_iter().map(write_one).collect()
+        }
+    }
+}
+
+/// Target directory descriptor for writing one native `.attachable` partition directly from Rust.
+#[derive(Clone, Debug)]
+pub struct NativePartitionTarget {
+    pub partition_idx: usize,
+    pub dest_dir: std::path::PathBuf,
+}
+
+fn remap_partition_symbols_in_place(
+    part: &mut PartitionBuffer,
+    sym_remaps: &[Option<Vec<i32>>],
+) -> ParquetResult<()> {
+    for (c, remap_opt) in sym_remaps.iter().enumerate() {
+        let Some(remap) = remap_opt else {
+            continue;
+        };
+        if let ColBuffer::Fixed { data, .. } = &mut part.cols[c] {
+            let base_ptr = data.as_mut_ptr();
+            for r in 0..part.row_count {
+                // SAFETY: symbol column stores `row_count` 4-byte i32 keys.
+                let cell_ptr = unsafe { base_ptr.add(r * 4) as *mut i32 };
+                let k = unsafe { ptr::read_unaligned(cell_ptr) };
+                if k >= 0 {
+                    let ku = k as usize;
+                    if ku >= remap.len() {
+                        return Err(fmt_err!(
+                            InvalidLayout,
+                            "symbol local key {} out of remap bounds {}",
+                            ku,
+                            remap.len()
+                        ));
+                    }
+                    unsafe { ptr::write_unaligned(cell_ptr, remap[ku]) };
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_file_all(path: &Path, bytes: &[u8]) -> ParquetResult<()> {
+    let mut file = File::create(path)
+        .map_err(ParquetError::from)
+        .with_context(|_| format!("could not create native column file '{}'", path.display()))?;
+    if !bytes.is_empty() {
+        file.write_all(bytes)
+            .map_err(ParquetError::from)
+            .with_context(|_| format!("could not write native column file '{}'", path.display()))?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

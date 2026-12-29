@@ -179,6 +179,22 @@ public class CairoTextWriter implements Closeable, Mutable {
         return writtenLineCount;
     }
 
+    int getAtomicity() {
+        return atomicity;
+    }
+
+    IntList getRemapIndex() {
+        return remapIndex;
+    }
+
+    ObjList<TypeAdapter> getTypes() {
+        return types;
+    }
+
+    TableWriterAPI getWriter() {
+        return writer;
+    }
+
     public void of(
             CharSequence name,
             boolean overwrite,

@@ -40,11 +40,50 @@ import io.questdb.std.str.Utf8s;
  * JNI bindings for the Rust SIMD-vectorized CSV/TSV reader in {@code qdbr::csv_read}.
  */
 public final class CsvNativeDecoder {
+    public static final int COPY_ERR_CANCELLED = 5;
+    public static final int COPY_ERR_COL_SYNTAX = 3;
+    public static final int COPY_ERR_NONE = 0;
+    public static final int COPY_ERR_OOM = 4;
+    public static final int COPY_ERR_TS_OOB = 2;
+    public static final int COPY_ERR_TS_PARSE = 1;
+    public static final int COPY_NATIVE_TARGET_BYTES = 16;
+    public static final int COPY_PARTITION_RESULT_BYTES = 40;
+    public static final int COPY_PARTITION_TARGET_BYTES = 24;
+    public static final int COPY_STATS_LONGS = 9;
+    public static final int COPY_SYMBOL_DESC_BYTES = 56;
+    public static final int COPY_SYMBOL_REMAP_BYTES = 24;
     public static final int DEFAULT_SNIFF_BYTES = 256 * 1024;
     public static final int EXPLICIT_DELIM_AUTO = -1;
     public static final int EXPLICIT_HEADER_AUTO = -1;
     public static final int EXPLICIT_HEADER_FALSE = 0;
     public static final int EXPLICIT_HEADER_TRUE = 1;
+    public static final byte TS_FMT_ISO_DATE_ONLY = 8;
+    public static final byte TS_FMT_ISO_FLEXIBLE = 0;
+    public static final byte TS_FMT_ISO_SPACE_MICROS = 14;
+    public static final byte TS_FMT_ISO_SPACE_MICROS_Z = 12;
+    public static final byte TS_FMT_ISO_SPACE_MILLIS = 24;
+    public static final byte TS_FMT_ISO_SPACE_MILLIS_Z = 25;
+    public static final byte TS_FMT_ISO_SPACE_NANOS = 16;
+    public static final byte TS_FMT_ISO_SPACE_NANOS_Z = 15;
+    public static final byte TS_FMT_ISO_SPACE_SECS = 5;
+    public static final byte TS_FMT_ISO_SPACE_SECS_Z = 26;
+    public static final byte TS_FMT_ISO_SPACE_VAR_FRAC_6 = 11;
+    public static final byte TS_FMT_ISO_SPACE_VAR_FRAC_6_Z = 13;
+    public static final byte TS_FMT_ISO_SPACE_VAR_FRAC_9 = 19;
+    public static final byte TS_FMT_ISO_SPACE_VAR_FRAC_9_Z = 20;
+    public static final byte TS_FMT_ISO_T_MICROS = 21;
+    public static final byte TS_FMT_ISO_T_MICROS_Z = 2;
+    public static final byte TS_FMT_ISO_T_MILLIS = 23;
+    public static final byte TS_FMT_ISO_T_MILLIS_Z = 4;
+    public static final byte TS_FMT_ISO_T_NANOS = 22;
+    public static final byte TS_FMT_ISO_T_NANOS_Z = 3;
+    public static final byte TS_FMT_ISO_T_SECS = 6;
+    public static final byte TS_FMT_ISO_T_SECS_Z = 7;
+    public static final byte TS_FMT_ISO_T_VAR_FRAC_6 = 9;
+    public static final byte TS_FMT_ISO_T_VAR_FRAC_6_Z = 10;
+    public static final byte TS_FMT_ISO_T_VAR_FRAC_9 = 17;
+    public static final byte TS_FMT_ISO_T_VAR_FRAC_9_Z = 18;
+    public static final byte TS_FMT_RAW_INT64 = 1;
 
     static {
         Os.init();
@@ -53,7 +92,79 @@ public final class CsvNativeDecoder {
     private CsvNativeDecoder() {
     }
 
+    public static native void copyIngestDestroy(long sessionPtr);
+
+    public static native void copyIngestFinalizeNative(
+            long sessionPtr,
+            long targetsPtr,
+            int targetCount,
+            long symRemapsPtr,
+            int symRemapCount,
+            int targetColCount,
+            long cancelFlagAddr,
+            long resultsOutPtr
+    ) throws CairoException;
+
+    public static native void copyIngestFinalizeParquet(
+            long sessionPtr,
+            long targetsPtr,
+            int targetCount,
+            long symbolDescsPtr,
+            int symbolDescCount,
+            long compressionCodec,
+            boolean isStatisticsEnabled,
+            boolean isRawArrayEncoding,
+            long rowGroupSize,
+            long dataPageSize,
+            int version,
+            double bloomFilterFpp,
+            double minCompressionRatio,
+            long seqTxn,
+            long cancelFlagAddr,
+            long resultsOutPtr
+    ) throws CairoException;
+
+    public static native int copyIngestGetPartitions(
+            long sessionPtr,
+            long outAddr,
+            int capacity
+    ) throws CairoException;
+
+    public static native long copyIngestGetSymbolsLen(long sessionPtr);
+
+    public static native long copyIngestGetSymbolsPtr(long sessionPtr);
+
+    public static native long copyIngestStage(
+            long allocatorPtr,
+            long tableNamePtr,
+            int tableNameLen,
+            int colCount,
+            long colNamesPtr,
+            int colNamesLen,
+            long colMetaPtr,
+            int tsColIdx,
+            int partitionBy,
+            boolean isNanoTs,
+            long inputAddr,
+            long inputLen,
+            long dataStart,
+            long startLineNum,
+            byte delimiter,
+            int numFileCols,
+            boolean isSkipBadRows,
+            int workerCount,
+            long cancelFlagAddr,
+            long outStatsAddr
+    ) throws CairoException;
+
     public static native long createBatchBuffers(
+            long allocatorPtr,
+            long projFileColsAddr,
+            long projColTypesAddr,
+            int numProjCols
+    );
+
+    public static native long createCopyBatchBuffers(
             long allocatorPtr,
             long projFileColsAddr,
             long projColTypesAddr,
@@ -96,6 +207,24 @@ public final class CsvNativeDecoder {
             int maxRows,
             long outDescAddr
     );
+
+    public static native int parseBatchCopy(
+            long buffersPtr,
+            long inputAddr,
+            long cursorOffset,
+            long endOffset,
+            boolean isEof,
+            byte delimiter,
+            boolean hasQuotes,
+            int numFileCols,
+            int maxRows,
+            long colTsModesAddr,
+            boolean isSkipBadRows,
+            int designatedTsProjIdx,
+            boolean isDesignatedTsNano,
+            long startLineNum,
+            long outDescAddr
+    ) throws CairoException;
 
     public static native long retainedCapacity(long buffersPtr);
 
