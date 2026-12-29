@@ -101,8 +101,17 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
                     hasQuotes
             );
         }
-        cursor.of(path.$(), executionContext);
-        return cursor;
+        try {
+            cursor.of(path.$(), executionContext);
+            return cursor;
+        } catch (Throwable th) {
+            try {
+                cursor.close();
+            } catch (Throwable cleanup) {
+                th.addSuppressed(cleanup);
+            }
+            throw th;
+        }
     }
 
     @Override
@@ -187,12 +196,27 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
         this.cursor = null;
         final Path p = this.path;
         this.path = null;
-        Throwable failure = Misc.freeBestEffort(null, c);
+        Throwable failure = null;
+        if (c != null) {
+            try {
+                c.destroy();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
         failure = Misc.freeBestEffort(failure, p);
         CairoException.rethrowCleanupFailure(failure);
     }
 
     private static String formatDelimiter(byte delimiter) {
-        return delimiter == '\t' ? "\\t" : String.valueOf((char) delimiter);
+        final int b = delimiter & 0xFF;
+        if (b == '\t') {
+            return "\\t";
+        }
+        if (b >= 0x20 && b < 0x7F) {
+            return String.valueOf((char) b);
+        }
+        final String hex = Integer.toHexString(b);
+        return hex.length() == 1 ? "\\x0" + hex : "\\x" + hex;
     }
 }

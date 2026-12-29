@@ -805,6 +805,301 @@ mod tests {
     }
 
     #[test]
+    fn review_regression_h1_h2_h3_h4_h5_m4_m5_l2_l4_d1_and_32b_path() {
+        use crate::csv_read::simd_scan::scan_structural_narrow_for_test;
+
+        let tier = Tier::detect();
+        let tas = TestAllocatorState::new();
+
+        // H1 & L2: out_tokens.len() < 64 returns 0 tokens / 0 bytes consumed cleanly (no OOB writes).
+        let sample_csv = b"a,b,c\n1,2,3\n\"x,y\",z,w\n";
+        for cap in [0usize, 1, 63] {
+            let mut small = vec![0xDEAD_BEEFu32; cap];
+            for has_quotes in [false, true] {
+                let cfg = ScanConfig { delimiter: b',', has_quotes };
+                let out_w =
+                    scan_structural(sample_csv, 0, usize::MAX, cfg, false, &mut small, tier);
+                assert_eq!(out_w.tokens_written, 0);
+                assert_eq!(out_w.bytes_consumed, 0);
+                assert!(small.iter().all(|&v| v == 0xDEAD_BEEF));
+
+                let out_n = scan_structural_narrow_for_test(
+                    sample_csv,
+                    0,
+                    usize::MAX,
+                    cfg,
+                    false,
+                    &mut small,
+                );
+                assert_eq!(out_n.tokens_written, 0);
+                assert_eq!(out_n.bytes_consumed, 0);
+                assert!(small.iter().all(|&v| v == 0xDEAD_BEEF));
+            }
+        }
+
+        // M8: 32-byte (!use_wide) SIMD branch matches wide branch identically across quotes, UTF-8, tails.
+        let mut wide_csv = Vec::new();
+        for i in 0..20usize {
+            let row = format!("{i},\"quoted,line1\nline2 \"\"esc\"\" 🚀_{i}\",tail_{i}\r\n");
+            wide_csv.extend_from_slice(row.as_bytes());
+        }
+        for has_quotes in [false, true] {
+            let cfg = ScanConfig { delimiter: b',', has_quotes };
+            let mut tok_wide = vec![0u32; 4096];
+            let mut tok_narrow = vec![0u32; 4096];
+            let ow = scan_structural(
+                &wide_csv,
+                0,
+                wide_csv.len(),
+                cfg,
+                false,
+                &mut tok_wide,
+                tier,
+            );
+            let on = scan_structural_narrow_for_test(
+                &wide_csv,
+                0,
+                wide_csv.len(),
+                cfg,
+                false,
+                &mut tok_narrow,
+            );
+            assert_eq!(ow, on);
+            assert_eq!(
+                &tok_wide[..ow.tokens_written],
+                &tok_narrow[..on.tokens_written]
+            );
+        }
+
+        // L4: CsvBatchBuffers::new eagerly rejects unsupported ColumnTypeTags.
+        for bad_tag in [
+            ColumnTypeTag::Symbol,
+            ColumnTypeTag::Binary,
+            ColumnTypeTag::Decimal32,
+        ] {
+            let bad_specs = [CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(bad_tag, 0),
+            }];
+            assert!(
+                CsvBatchBuffers::new(tas.allocator(), &bad_specs).is_err(),
+                "expected eager rejection of {bad_tag:?}"
+            );
+        }
+
+        // H2: parse_batch rejects projected file_col_idx >= num_file_cols before any unsafe indexing.
+        let oob_specs = [CsvColumnSpec {
+            file_col_idx: 3,
+            col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+        }];
+        let mut oob_bufs = CsvBatchBuffers::new(tas.allocator(), &oob_specs).unwrap();
+        let mut cur = 0usize;
+        let err = oob_bufs
+            .parse_batch(b"1,2\n", &mut cur, 4, true, b',', true, 2, 16, tier)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("out of bounds"),
+            "unexpected H2 error: {err}"
+        );
+
+        // M4: Empty data_vec / aux_vec expose null pointers (never dangling 0x1).
+        let vc_specs = [CsvColumnSpec {
+            file_col_idx: 0,
+            col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+        }];
+        let mut vc_bufs = CsvBatchBuffers::new(tas.allocator(), &vc_specs).unwrap();
+        assert!(vc_bufs.column_data_ptr(0).is_null());
+        assert!(vc_bufs.column_aux_ptr(0).is_null());
+        cur = 0;
+        let n = vc_bufs
+            .parse_batch(b"hello\n", &mut cur, 6, true, b',', true, 1, 16, tier)
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(
+            vc_bufs.column_data_ptr(0).is_null(),
+            "VARCHAR slice column has empty data_vec and must return null pointer"
+        );
+        assert!(!vc_bufs.column_aux_ptr(0).is_null());
+
+        // H3: Single record exceeding the window limit returns a clear syntax error, not Ok(0).
+        let long_line =
+            b"1,abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n";
+        let h3_specs = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+            },
+        ];
+        let mut h3_bufs = CsvBatchBuffers::new(tas.allocator(), &h3_specs).unwrap();
+        cur = 0;
+        let err = h3_bufs
+            .parse_batch_with_window_limit(
+                long_line,
+                &mut cur,
+                long_line.len(),
+                true,
+                b',',
+                true,
+                2,
+                16,
+                tier,
+                32,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum supported length"),
+            "unexpected H3 error: {err}"
+        );
+
+        // H4: TIMESTAMP_NS boundary around i64::MIN + 1 (1677-09-21T00:12:43.145224193Z).
+        assert_eq!(
+            parse_timestamp_ns(b"1677-09-21T00:12:43.145224193Z").unwrap(),
+            i64::MIN + 1
+        );
+        assert_eq!(
+            parse_timestamp_ns(b"1677-09-21T00:12:43.999999999Z").unwrap(),
+            -9_223_372_036_000_000_001i64
+        );
+        assert_eq!(
+            parse_timestamp_ns(b"2262-04-11T23:47:16.854775807Z").unwrap(),
+            i64::MAX
+        );
+        // i64::MIN (QuestDB NULL sentinel) and out-of-range timestamps must be rejected.
+        assert!(parse_timestamp_ns(b"1677-09-21T00:12:43.145224192Z").is_err());
+        assert!(parse_timestamp_ns(b"2262-04-11T23:47:16.854775808Z").is_err());
+
+        // M5: CHAR null keyword & 4-byte UTF-8 rejection; IPv4 i32::MIN & unsigned u32 fallback.
+        assert_eq!(parse_char(b"null").unwrap(), 0);
+        assert_eq!(parse_char(b"NULL").unwrap(), 0);
+        assert!(parse_char("🚀".as_bytes()).is_err());
+        assert_eq!(parse_ipv4(b"-2147483648").unwrap(), i32::MIN); // 128.0.0.0
+        assert_eq!(parse_ipv4(b"2147483648").unwrap(), i32::MIN); // 128.0.0.0 unsigned u32
+        assert_eq!(parse_ipv4(b"4294967295").unwrap(), -1); // 255.255.255.255
+        assert!(parse_ipv4(b"4294967296").is_err());
+        assert!(parse_ipv4(b"-2147483649").is_err());
+
+        // M5: Sniffer excludes inf/infinity/nan from DOUBLE inference and deduplicates x,x,x -> x,x_1,x_2.
+        let s_nonfinite = sniff_sample(
+            b"id,x,x,x\n1,inf,infinity,nan\n2,-inf,NaN,Infinity\n",
+            SniffOptions::default(),
+        )
+        .unwrap();
+        assert!(s_nonfinite.has_header);
+        assert_eq!(s_nonfinite.column_names, vec!["id", "x", "x_1", "x_2"]);
+        assert_eq!(s_nonfinite.column_types[0].tag(), ColumnTypeTag::Long);
+        assert_eq!(s_nonfinite.column_types[1].tag(), ColumnTypeTag::Varchar);
+        assert_eq!(s_nonfinite.column_types[2].tag(), ColumnTypeTag::Varchar);
+        assert_eq!(s_nonfinite.column_types[3].tag(), ColumnTypeTag::Varchar);
+
+        let s_dup_only = sniff_sample(
+            b"x,x,x\ninf,infinity,nan\n-inf,NaN,Infinity\n",
+            SniffOptions { delimiter: None, has_header: Some(true) },
+        )
+        .unwrap();
+        assert_eq!(s_dup_only.column_names, vec!["x", "x_1", "x_2"]);
+        assert!(s_dup_only
+            .column_types
+            .iter()
+            .all(|t| t.tag() == ColumnTypeTag::Varchar));
+
+        // H5: Sniffer & SIMD scanner reconciliation for literal `"` in TSV & CSV vs quoted TSV.
+        let tsv_lit = b"1\t5\" pipe\n2\tplain\n";
+        let s_tsv_lit = sniff_sample(
+            tsv_lit,
+            SniffOptions { delimiter: Some(b'\t'), has_header: Some(false) },
+        )
+        .unwrap();
+        assert!(!s_tsv_lit.has_quotes);
+        cur = 0;
+        let n = h3_bufs
+            .parse_batch(
+                tsv_lit,
+                &mut cur,
+                tsv_lit.len(),
+                true,
+                b'\t',
+                s_tsv_lit.has_quotes,
+                2,
+                16,
+                tier,
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+
+        let tsv_quoted = b"1\t\"hello\tworld\"\n2\t\"a \"\"b\"\"\"\n";
+        let s_tsv_q = sniff_sample(
+            tsv_quoted,
+            SniffOptions { delimiter: Some(b'\t'), has_header: Some(false) },
+        )
+        .unwrap();
+        assert!(s_tsv_q.has_quotes);
+        cur = 0;
+        let n = h3_bufs
+            .parse_batch(
+                tsv_quoted,
+                &mut cur,
+                tsv_quoted.len(),
+                true,
+                b'\t',
+                s_tsv_q.has_quotes,
+                2,
+                16,
+                tier,
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+
+        let csv_lit = b"id,desc\n1,5\" pipe\n2,plain\n";
+        let s_csv_lit = sniff_sample(csv_lit, SniffOptions::default()).unwrap();
+        assert!(!s_csv_lit.has_quotes);
+
+        // L4: Sniffer rejects > 65,536 columns cleanly.
+        let mut wide_commas = vec![b','; 70_000];
+        wide_commas.push(b'\n');
+        let err = sniff_sample(
+            &wide_commas,
+            SniffOptions { delimiter: Some(b','), has_header: Some(false) },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("maximum supported column count"),
+            "unexpected L4 error: {err}"
+        );
+
+        // D1: Bare \r inside unquoted field is preserved verbatim without breaking row framing.
+        let bare_cr = b"1,foo\rbar\n2,baz\r\n";
+        cur = 0;
+        let n = h3_bufs
+            .parse_batch(
+                bare_cr,
+                &mut cur,
+                bare_cr.len(),
+                true,
+                b',',
+                true,
+                2,
+                16,
+                tier,
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+        let aux0 = &h3_bufs.column_aux_slice(1)[0..16];
+        let hdr0 = u64::from_le_bytes(aux0[0..8].try_into().unwrap());
+        let ptr0 = u64::from_le_bytes(aux0[8..16].try_into().unwrap());
+        let s0 = unsafe { std::slice::from_raw_parts(ptr0 as *const u8, (hdr0 >> 4) as usize) };
+        assert_eq!(s0, b"foo\rbar");
+        let aux1 = &h3_bufs.column_aux_slice(1)[16..32];
+        let hdr1 = u64::from_le_bytes(aux1[0..8].try_into().unwrap());
+        let ptr1 = u64::from_le_bytes(aux1[8..16].try_into().unwrap());
+        let s1 = unsafe { std::slice::from_raw_parts(ptr1 as *const u8, (hdr1 >> 4) as usize) };
+        assert_eq!(s1, b"baz");
+    }
+
+    #[test]
     #[ignore = "throughput microbenchmark; run explicitly in release mode with -- --ignored --nocapture"]
     fn bench_clickbench_shaped_tsv_200mb() {
         // Synthesize ~200 MB of 24-column ClickBench-shaped TSV rows.

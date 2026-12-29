@@ -27,6 +27,10 @@
 //! All hot scanning loops run inside [`SimdTask`] implementations dispatched
 //! through [`crate::kernel::simd::dispatch`] with zero heap allocations and
 //! zero out-of-line helpers, guaranteeing full AVX-512 / AVX2 / NEON codegen.
+//!
+//! Supports RFC-4180 LF (`\n`) and CRLF (`\r\n`) record endings; bare `\r`
+//! bytes without a following `\n` are not treated as row delimiters and are
+//! preserved verbatim inside field values.
 
 use std::simd::cmp::SimdPartialEq;
 use std::simd::{u8x32, u8x64};
@@ -131,25 +135,35 @@ impl<const HAS_QUOTES: bool> SimdTask for SimdScanTask<'_, HAS_QUOTES> {
 
     #[inline(always)]
     fn run<S: Isa>(self, simd: S) -> ScanOutput {
+        self.run_with_width(simd, S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64"))
+    }
+}
+
+impl<const HAS_QUOTES: bool> SimdScanTask<'_, HAS_QUOTES> {
+    #[inline(always)]
+    fn run_with_width<S: Isa>(self, simd: S, use_wide: bool) -> ScanOutput {
         let input_ptr = self.input.as_ptr();
-        let end = self.end.min(self.input.len());
+        let end = self.end.min(self.input.len()).min(POS_MASK as usize);
         let mut offset = self.start.min(end);
         let out_base = self.out_tokens.as_mut_ptr();
         let out_cap = self.out_tokens.len();
+        if out_cap < 64 {
+            return ScanOutput {
+                tokens_written: 0,
+                bytes_consumed: 0,
+                in_quote: self.in_quote,
+                had_quotes: self.in_quote,
+                is_all_ascii: true,
+            };
+        }
         // Reserve 64 slots of headroom so the inner bit-extraction loop needs zero bounds checks.
-        let safe_out_end = if out_cap >= 64 {
-            // SAFETY: `out_cap >= 64` so `out_cap - 64 <= out_cap`.
-            unsafe { out_base.add(out_cap - 64) }
-        } else {
-            out_base
-        };
+        // SAFETY: `out_cap >= 64` so `out_cap - 64 <= out_cap`.
+        let safe_out_end = unsafe { out_base.add(out_cap - 64) };
         let mut out_ptr = out_base;
 
         let mut in_quote_carry: u64 = u64::from(self.in_quote);
         let mut had_quotes = self.in_quote;
         let mut is_all_ascii = true;
-
-        let use_wide = S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64");
 
         if use_wide {
             let v_delim = u8x64::splat(self.delimiter);
@@ -427,6 +441,58 @@ pub fn scan_structural(
                 in_quote: false,
                 out_tokens,
             },
+        )
+    }
+}
+
+#[cfg(test)]
+struct NarrowScanTask<'a, const HAS_QUOTES: bool>(SimdScanTask<'a, HAS_QUOTES>);
+
+#[cfg(test)]
+impl<const HAS_QUOTES: bool> SimdTask for NarrowScanTask<'_, HAS_QUOTES> {
+    type Output = ScanOutput;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> ScanOutput {
+        self.0.run_with_width(simd, false)
+    }
+}
+
+/// Test-only entry point exercising the 32-byte (`!use_wide`, AVX2/SSE2) scan
+/// branch directly on non-x86 hosts (e.g. Apple Silicon) for parity testing.
+#[cfg(test)]
+pub(super) fn scan_structural_narrow_for_test(
+    input: &[u8],
+    start: usize,
+    end: usize,
+    config: ScanConfig,
+    in_quote: bool,
+    out_tokens: &mut [u32],
+) -> ScanOutput {
+    let tier = Tier::detect();
+    if config.has_quotes {
+        dispatch(
+            tier,
+            NarrowScanTask(SimdScanTask::<true> {
+                input,
+                start,
+                end,
+                delimiter: config.delimiter,
+                in_quote,
+                out_tokens,
+            }),
+        )
+    } else {
+        dispatch(
+            tier,
+            NarrowScanTask(SimdScanTask::<false> {
+                input,
+                start,
+                end,
+                delimiter: config.delimiter,
+                in_quote: false,
+                out_tokens,
+            }),
         )
     }
 }

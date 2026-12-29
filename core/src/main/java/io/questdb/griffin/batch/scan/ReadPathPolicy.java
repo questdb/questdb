@@ -116,7 +116,7 @@ public final class ReadPathPolicy {
      * The read path of the scan of a table function whose rows come in page frames, see {@link BatchScanProvider}.
      * Selects {@link Path#EXPLICIT} when explicit IO is requested and the provider supports it.
      */
-    ReadPath ofFunctionScan(
+    public ReadPath ofFunctionScan(
             boolean isExplicitIoSupported,
             @Nullable CharSequence bindingAlias,
             @Nullable CharSequence qbName,

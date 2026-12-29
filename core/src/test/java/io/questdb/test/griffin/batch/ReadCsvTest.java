@@ -706,6 +706,388 @@ public class ReadCsvTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testLegacyRepeatedExecutionToTopAndCancellation() throws Exception {
+        assertMemoryLeak(() -> {
+            final String file = "legacy_reuse.csv";
+            final StringBuilder sb = new StringBuilder("id,name,val\n");
+            for (int i = 0; i < 6_000; i++) {
+                sb.append(i).append(",row_").append(i).append(',').append(i * 2.5).append('\n');
+            }
+            writeCsv(file, sb.toString());
+
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                // C1: Repeated getCursor() calls on the SAME compiled LEGACY factory + toTop() 2-pass replay.
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                final String sql = "SELECT count() c, sum(id) s, min(name) mn FROM read_csv('" + file + "')";
+                final String expected = "c\ts\tmn\n6000\t17997000\trow_0\n";
+                try (RecordCursorFactory factory = select(sql)) {
+                    for (int run = 0; run < 3; run++) {
+                        final StringSink pass1 = new StringSink();
+                        final StringSink pass2 = new StringSink();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), pass1);
+                            cursor.toTop();
+                            CursorPrinter.println(cursor, factory.getMetadata(), pass2);
+                        }
+                        TestUtils.assertEquals("LEGACY run " + run + " pass1", expected, pass1);
+                        TestUtils.assertEquals("LEGACY run " + run + " toTop pass2", expected, pass2);
+                    }
+                }
+
+                // Direct ReadCsvRecordCursor repeated getCursor() + toTop() without aggregation wrapper.
+                final String rawSql = "SELECT id, name FROM read_csv('" + file + "')";
+                try (RecordCursorFactory factory = select(rawSql)) {
+                    for (int run = 0; run < 2; run++) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(6_000, count);
+                            cursor.toTop();
+                            count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(6_000, count);
+                        }
+                    }
+                }
+
+                // Two-pass assertQuery(.returns()) exercises rewind()/toTop() across LEGACY & BATCH(mmap/io/direct_io).
+                final String smallFile = "rewind_small.csv";
+                writeCsv(smallFile, "k,v\n1,alpha\n2,beta\n3,gamma\n");
+                final String smallExpected = "k\tv\n1\talpha\n2\tbeta\n3\tgamma\n";
+                assertQuery("SELECT k, v FROM read_csv('" + smallFile + "')")
+                        .noRandomAccess()
+                        .returns(smallExpected);
+                assertQuery("SELECT k, v FROM read_csv('" + smallFile + "') ORDER BY k")
+                        .returns(smallExpected);
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                for (String mode : ALL_MODES) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                    assertQuery("SELECT k, v FROM read_csv('" + smallFile + "')")
+                            .noRandomAccess()
+                            .returns(smallExpected);
+                    assertQuery("SELECT k, v FROM read_csv('" + smallFile + "') ORDER BY k")
+                            .noRandomAccess()
+                            .returns(smallExpected);
+                }
+
+                // Legacy circuit-breaker cancellation mid-stream with zero leak.
+                final TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(sqlExecutionContext.getCircuitBreaker(), 2);
+                try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                    ctx.with(breaker);
+                    ctx.setQueryEngine(QueryEngine.LEGACY);
+                    try (RecordCursorFactory factory = select("SELECT id, name FROM read_csv('" + file + "')")) {
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            while (cursor.hasNext()) {
+                                // consume until cancelled
+                            }
+                        }
+                    }
+                    Assert.fail("expected LEGACY cancellation");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected cancelled error: " + e.getFlyweightMessage(), e.isInterruption());
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testExplicitIoCrossChunkUnterminatedQuoteAndOomAfterChunk0() throws Exception {
+        assertMemoryLeak(() -> {
+            // C2: >600 KiB CSV whose unterminated quote starts in chunk 0 and spans past chunk 1 (>256 KiB).
+            final String untermFile = "cross_chunk_unterm.csv";
+            final StringBuilder unterm = new StringBuilder(700_000);
+            unterm.append("id,note\n");
+            for (int i = 0; i < 4_000; i++) {
+                unterm.append(i).append(",normal_row_payload_padding_0123456789_").append(i).append('\n');
+            }
+            unterm.append("9999,\"unterminated_quote_spanning_explicit_io_chunks_");
+            for (int i = 0; i < 400_000; i++) {
+                unterm.append((char) ('a' + (i % 26)));
+            }
+            writeCsv(untermFile, unterm.toString());
+
+            assertExecutionFailsAllModes(
+                    "SELECT count() c FROM read_csv('" + untermFile + "', ',', true, 'id INT, note VARCHAR')",
+                    "unterminated quoted field"
+            );
+
+            // C3: ~1.2 MiB multi-chunk file with tight query memory limit that triggers OOM during explicit-IO prefetch.
+            final String oomFile = "explicit_oom_chunks.csv";
+            final StringBuilder big = new StringBuilder(1_300_000);
+            big.append("id,payload\n");
+            for (int i = 0; i < 20_000; i++) {
+                big.append(i).append(",chunk_payload_data_0123456789abcdef_0123456789abcdef_").append(i).append('\n');
+            }
+            writeCsv(oomFile, big.toString());
+
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                // 320 KiB allows the first 256 KiB explicit chunk, then fails OOM on the next prefetch chunk.
+                for (String mode : EXPLICIT_MODES) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 320 * 1024);
+                    try {
+                        printSql("SELECT count() c, sum(id) s FROM read_csv('" + oomFile + "')", new StringSink());
+                        Assert.fail("expected OOM in explicit mode " + mode);
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected OOM in " + mode + ": " + e.getFlyweightMessage(), e.isOutOfMemory());
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                    }
+                }
+
+                // M7: Positive query memory limit (64 MiB) reuses warm batch storages cleanly across batches.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L * 1024 * 1024);
+                try {
+                    for (String mode : ALL_MODES) {
+                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                        final StringSink out = new StringSink();
+                        printSql("SELECT count() c, sum(id) s FROM read_csv('" + oomFile + "')", out);
+                        TestUtils.assertEquals("warm reuse mode=" + mode, "c\ts\n20000\t199990000\n", out);
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testBoundaryValuesSchemaValidationAndQuoteReconciliation() throws Exception {
+        assertMemoryLeak(() -> {
+            // H4: TIMESTAMP_NS boundary [1677-09-21T00:12:43.145224193Z (i64::MIN+1) .. i64::MAX].
+            writeCsv(
+                    "ts_ns_bounds.csv",
+                    "1677-09-21T00:12:43.145224193Z\n1677-09-21T00:12:43.999999999Z\n2262-04-11T23:47:16.854775807Z\n"
+            );
+            assertAllModesExact(
+                    "SELECT ts::LONG v FROM read_csv('ts_ns_bounds.csv', ',', false, 'ts TIMESTAMP_NS')",
+                    "v\n-9223372036854775807\n-9223372036000000001\n9223372036854775807\n"
+            );
+            writeCsv("ts_ns_min_sentinel.csv", "1677-09-21T00:12:43.145224192Z\n");
+            assertExecutionFailsAllModes(
+                    "SELECT * FROM read_csv('ts_ns_min_sentinel.csv', ',', false, 'ts TIMESTAMP_NS')",
+                    "failed to parse CSV field as TIMESTAMP_NS"
+            );
+
+            // M5: IPv4 signed i32::MIN (-2147483648 = 128.0.0.0) & unsigned u32 (2147483648..=4294967295);
+            // CHAR "null" keyword -> NULL & 4-byte UTF-8 rejected.
+            writeCsv("ipv4_char.csv", "-2147483648,null\n2147483648,NULL\n4294967295,A\n");
+            assertAllModesExact(
+                    "SELECT ip, ch FROM read_csv('ipv4_char.csv', ',', false, 'ip IPv4, ch CHAR')",
+                    "ip\tch\n128.0.0.0\t\n128.0.0.0\t\n255.255.255.255\tA\n"
+            );
+            writeCsv("char_emoji.csv", "🚀\n");
+            assertExecutionFailsAllModes(
+                    "SELECT * FROM read_csv('char_emoji.csv', ',', false, 'ch CHAR')",
+                    "failed to parse CSV field as CHAR"
+            );
+
+            // M5: Duplicate headers x,x,x -> x, x_1, x_2; non-finite words inf/nan sniff as VARCHAR.
+            writeCsv("dup_nonfinite.csv", "id,x,x,x\n1,inf,infinity,nan\n2,-inf,NaN,Infinity\n");
+            assertAllModesExact(
+                    "SELECT id, x, x_1, x_2 FROM read_csv('dup_nonfinite.csv')",
+                    "id\tx\tx_1\tx_2\n1\tinf\tinfinity\tnan\n2\t-inf\tNaN\tInfinity\n"
+            );
+            writeCsv("dup_only.csv", "x,x,x\ninf,infinity,nan\n-inf,NaN,Infinity\n");
+            assertAllModesExact(
+                    "SELECT x, x_1, x_2 FROM read_csv('dup_only.csv', ',', true)",
+                    "x\tx_1\tx_2\ninf\tinfinity\tnan\n-inf\tNaN\tInfinity\n"
+            );
+
+            // M5: Messy sniffed headers sanitized cleanly; explicit schema validates column names & unescapes quoted names.
+            writeCsv("messy_headers.csv", "price ($)/unit,a.b,a.b\n10,foo,bar\n");
+            assertAllModesExact(
+                    "SELECT count() c FROM read_csv('messy_headers.csv')",
+                    "c\n1\n"
+            );
+            writeCsv("quoted_schema.csv", "1,hello\n");
+            assertAllModesExact(
+                    "SELECT \"my col\", val FROM read_csv('quoted_schema.csv', ',', false, '\"my col\" INT, val VARCHAR')",
+                    "my col\tval\n1\thello\n"
+            );
+            assertException(
+                    "SELECT * FROM read_csv('quoted_schema.csv', ',', false, 'a/b INT, val VARCHAR')",
+                    56,
+                    "invalid column name"
+            );
+            assertException(
+                    "SELECT * FROM read_csv('quoted_schema.csv', ',', false, '\"bad\"\"quote\" INT, val VARCHAR')",
+                    56,
+                    "invalid column name"
+            );
+
+            // H5: Literal `"` inside unquoted TSV, quoted TSV, unquoted CSV, and huge-line (>300 KiB) TSV.
+            writeCsv("tsv_literal_quote.tsv", "1\t5\" pipe\n2\tplain\n");
+            assertAllModesExact(
+                    "SELECT f0, f1 FROM read_csv('tsv_literal_quote.tsv', '\\t', false)",
+                    "f0\tf1\n1\t5\" pipe\n2\tplain\n"
+            );
+            writeCsv("tsv_quoted.tsv", "1\t\"hello\tworld\"\n2\t\"a \"\"b\"\"\"\n");
+            assertAllModesExact(
+                    "SELECT f0, f1 FROM read_csv('tsv_quoted.tsv', '\\t', false)",
+                    "f0\tf1\n1\thello\tworld\n2\ta \"b\"\n"
+            );
+            writeCsv("csv_literal_quote.csv", "id,info\n1,5\" pipe\n2,plain\n");
+            assertAllModesExact(
+                    "SELECT id, info FROM read_csv('csv_literal_quote.csv')",
+                    "id\tinfo\n1\t5\" pipe\n2\tplain\n"
+            );
+            final StringBuilder hugeTsv = new StringBuilder(310_000);
+            hugeTsv.append("1\t5\"_pipe_");
+            for (int i = 0; i < 300_000; i++) {
+                hugeTsv.append('z');
+            }
+            hugeTsv.append("\n2\tshort\n");
+            writeCsv("huge_tsv_quote.tsv", hugeTsv.toString());
+            assertAllModesExact(
+                    "SELECT id, length(txt) len FROM read_csv('huge_tsv_quote.tsv', '\\t', false, 'id INT, txt VARCHAR') ORDER BY id",
+                    "id\tlen\n1\t300008\n2\t5\n"
+            );
+
+            // M6: NULL schemaSpec rejected cleanly; BOM-only file behaves like 0-byte file.
+            writeCsv("ok_m6.csv", "a,b\n1,2\n");
+            assertException(
+                    "SELECT * FROM read_csv('ok_m6.csv', ',', true, NULL)",
+                    47,
+                    "csv schema specification cannot be empty"
+            );
+            Files.write(java.nio.file.Path.of(root, "bom_only.csv"), new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF});
+            assertException("SELECT * FROM read_csv('bom_only.csv')", 23, "csv file is empty");
+            assertAllModesExact(
+                    "SELECT * FROM read_csv('bom_only.csv', ',', false, 'a INT, b VARCHAR')",
+                    "a\tb\n"
+            );
+
+            // L1 & D1: Trailing /.., \.., embedded NUL, and symlink escape outside sql.copy.input.root rejected.
+            assertException("SELECT * FROM read_csv('sub/..')", 23, "relative path is not allowed");
+            assertException("SELECT * FROM read_csv('sub\\\\..')", 23, "relative path is not allowed");
+            assertException("SELECT * FROM read_csv('ok\0.csv')", 23, "invalid csv file path");
+
+            final java.nio.file.Path outsideFile = Files.createTempFile("questdb-csv-outside-", ".csv");
+            final java.nio.file.Path escapeLink = java.nio.file.Path.of(root, "escape_link.csv");
+            try {
+                Files.writeString(outsideFile, "secret\n42\n", StandardCharsets.UTF_8);
+                Files.createSymbolicLink(escapeLink, outsideFile);
+                assertException("SELECT * FROM read_csv('escape_link.csv')", 23, "relative path is not allowed");
+            } finally {
+                Files.deleteIfExists(escapeLink);
+                Files.deleteIfExists(outsideFile);
+            }
+
+            // L3: Non-printable delimiter (\x01 SOH) escapes cleanly in EXPLAIN (FORMAT JSON).
+            writeCsv("soh.dat", "1\u0001hello\n2\u0001world\n");
+            final StringSink jsonExplain = new StringSink();
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                printSql("EXPLAIN (FORMAT JSON) SELECT * FROM read_csv('soh.dat', '\u0001', false, 'id INT, s VARCHAR')", jsonExplain);
+                TestUtils.assertContains(jsonExplain, "read_csv");
+                TestUtils.assertContains(jsonExplain, "\\\\x01");
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testAnalyticalSqlContextsAndRuntimeFilterJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            final String file = "events_ctx.csv";
+            final StringBuilder sb = new StringBuilder("ts,sym,id,val\n");
+            for (int i = 0; i < 4_000; i++) {
+                final int sec = i % 60;
+                final int min = (i / 60) % 60;
+                final int hr = i / 3600;
+                sb.append(String.format("2024-01-01T%02d:%02d:%02d.000000Z,sym_%d,%d,%.2f\n", hr, min, sec, i % 10, i, i * 0.5));
+            }
+            writeCsv(file, sb.toString());
+
+            final String src = "read_csv('" + file + "', ',', true, 'ts TIMESTAMP, sym VARCHAR, id INT, val DOUBLE')";
+
+            // Reference tables for ASOF JOIN and selective HASH JOIN (runtime filter producer -> read_csv consumer, M3).
+            execute("CREATE TABLE probes (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO probes VALUES ('2024-01-01T00:00:10.500000Z', 1), ('2024-01-01T00:05:00.500000Z', 2), ('2024-01-01T00:30:00.500000Z', 3)");
+
+            execute("CREATE TABLE filter_ids (id INT, label VARCHAR)");
+            execute("INSERT INTO filter_ids VALUES (10, 'ten'), (500, 'five_hundred'), (2500, 'two_five')");
+
+            execute("CREATE TABLE filter_syms (sym VARCHAR, weight INT)");
+            execute("INSERT INTO filter_syms VALUES ('sym_2', 20), ('sym_7', 70)");
+
+            final String[] queries = new String[]{
+                    // SAMPLE BY over read_csv()
+                    "SELECT ts, count() c, sum(val) sv FROM (SELECT ts, val FROM " + src + " ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 10m ORDER BY ts",
+                    // LATEST ON over read_csv()
+                    "SELECT ts, sym, id, val FROM (SELECT ts, sym, id, val FROM " + src + " ORDER BY ts) TIMESTAMP(ts) LATEST ON ts PARTITION BY sym ORDER BY sym",
+                    // ASOF JOIN between native table and read_csv()
+                    "SELECT p.k, e.id, e.sym FROM probes p ASOF JOIN ((SELECT ts, id, sym FROM " + src + " ORDER BY ts) TIMESTAMP(ts)) e ORDER BY p.k",
+                    // M3: Selective HASH JOIN on INT key (runtime filter targets read_csv leaf)
+                    "SELECT f.label, e.id, e.val FROM " + src + " e JOIN filter_ids f ON e.id = f.id ORDER BY e.id",
+                    // M3: Selective HASH JOIN on VARCHAR key (runtime filter targets read_csv leaf where isParquetLeaf == false)
+                    "SELECT f.sym, count() c, sum(f.weight) sw FROM " + src + " e JOIN filter_syms f ON e.sym = f.sym GROUP BY f.sym ORDER BY f.sym",
+            };
+
+            for (String sql : queries) {
+                assertAllModesParity(sql);
+            }
+
+            // EXPLAIN (FORMAT JSON) + repeated prepared execution with changing bind variables across LEGACY & BATCH.
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final StringSink jsonOut = new StringSink();
+                printSql("EXPLAIN (FORMAT JSON) SELECT id, sym FROM " + src + " WHERE id = 42", jsonOut);
+                TestUtils.assertContains(jsonOut, "\"read_csv\"");
+
+                final String prepSql = "SELECT count() c, sum(id) s FROM " + src + " WHERE id >= $1 AND id < $2";
+                for (QueryEngine engMode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(engMode);
+                    for (String readMode : engMode == QueryEngine.LEGACY ? new String[]{"mmap"} : ALL_MODES) {
+                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
+                        try (RecordCursorFactory factory = select(prepSql)) {
+                            for (int pass = 0; pass < 3; pass++) {
+                                final int lo = pass * 500;
+                                final int hi = lo + 250;
+                                sqlExecutionContext.getBindVariableService().clear();
+                                sqlExecutionContext.getBindVariableService().setInt(0, lo);
+                                sqlExecutionContext.getBindVariableService().setInt(1, hi);
+                                final StringSink actual = new StringSink();
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                                }
+                                final long expectedSum = 250L * (lo + hi - 1) / 2L;
+                                TestUtils.assertEquals(
+                                        engMode + "/" + readMode + " pass " + pass,
+                                        "c\ts\n250\t" + expectedSum + "\n",
+                                        actual
+                                );
+                            }
+                        } finally {
+                            sqlExecutionContext.getBindVariableService().clear();
+                        }
+                    }
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
     private void assertAllModesExact(String sql, String expected) throws Exception {
         final QueryEngine prev = sqlExecutionContext.getQueryEngine();
         try {

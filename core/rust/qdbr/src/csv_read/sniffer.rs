@@ -39,6 +39,7 @@ use super::{CsvError, CsvResult};
 /// Default sample window for schema sniffing (256 KiB).
 pub const DEFAULT_SNIFF_BYTES: usize = 256 * 1024;
 const MAX_SAMPLE_ROWS: usize = 256;
+const MAX_SNIFF_COLUMNS: usize = 65_536;
 const CANDIDATE_DELIMITERS: [u8; 4] = *b",\t;|";
 
 /// Explicit overrides passed by the user to `read_csv(...)`.
@@ -113,7 +114,9 @@ fn classify_value(raw: &[u8], was_quoted: bool) -> InferredKind {
     if parse_i64(raw).is_ok() {
         return InferredKind::Long;
     }
-    if parse_f64(raw).is_ok() {
+    // Exclude non-finite words ("inf", "infinity", "nan") from numeric sniffing so text
+    // columns or header names containing them are not misclassified as DOUBLE.
+    if parse_f64(raw).is_ok_and(|v| v.is_finite()) {
         return InferredKind::Double;
     }
     if raw.len() == 10 && raw[4] == b'-' && parse_date(raw).is_ok() {
@@ -168,6 +171,13 @@ struct SampleRow {
     end_offset: usize,
 }
 
+/// Result of parsing sample rows for sniffing.
+struct SampleParseResult {
+    rows: Vec<SampleRow>,
+    saw_quoted_field: bool,
+    saw_unquoted_quote: bool,
+}
+
 /// Parses up to `max_rows` complete RFC-4180 rows from `sample[start..]`.
 /// Stops cleanly if the final row in a truncated sample is incomplete.
 fn parse_sample_rows(
@@ -176,18 +186,24 @@ fn parse_sample_rows(
     delimiter: u8,
     max_rows: usize,
     is_full_file: bool,
-) -> (Vec<SampleRow>, bool) {
+) -> CsvResult<SampleParseResult> {
     let mut rows = Vec::new();
     let mut pos = start;
     let len = sample.len();
-    let mut saw_quotes = false;
+    let mut saw_quoted_field = false;
+    let mut saw_unquoted_quote = false;
 
     while pos < len && rows.len() < max_rows {
         let mut fields = Vec::new();
         let mut row_complete = false;
         loop {
+            if fields.len() >= MAX_SNIFF_COLUMNS {
+                return Err(CsvError::syntax(format!(
+                    "CSV row exceeds maximum supported column count ({MAX_SNIFF_COLUMNS})"
+                )));
+            }
             if pos < len && sample[pos] == b'"' {
-                saw_quotes = true;
+                saw_quoted_field = true;
                 pos += 1;
                 let mut val = Vec::new();
                 let mut closed = false;
@@ -208,7 +224,7 @@ fn parse_sample_rows(
                 }
                 if !closed {
                     // Truncated quoted field at end of sample window.
-                    return (rows, saw_quotes);
+                    return Ok(SampleParseResult { rows, saw_quoted_field, saw_unquoted_quote });
                 }
                 fields.push(SampleField { bytes: val, was_quoted: true });
                 // Advance past delimiter or line ending.
@@ -232,6 +248,9 @@ fn parse_sample_rows(
                     let b = sample[pos];
                     if b == delimiter || b == b'\n' {
                         break;
+                    }
+                    if b == b'"' {
+                        saw_unquoted_quote = true;
                     }
                     pos += 1;
                 }
@@ -265,7 +284,7 @@ fn parse_sample_rows(
         }
         rows.push(SampleRow { fields, end_offset: pos });
     }
-    (rows, saw_quotes)
+    Ok(SampleParseResult { rows, saw_quoted_field, saw_unquoted_quote })
 }
 
 /// Picks the best delimiter among `,`, `\t`, `;`, `|` based on consistent
@@ -275,7 +294,10 @@ fn detect_delimiter(sample: &[u8], start: usize, is_full_file: bool) -> u8 {
     let mut best_score: (usize, usize, usize) = (0, 0, 0);
 
     for (priority, &cand) in CANDIDATE_DELIMITERS.iter().enumerate() {
-        let (rows, _) = parse_sample_rows(sample, start, cand, 64, is_full_file);
+        let Ok(parsed) = parse_sample_rows(sample, start, cand, 64, is_full_file) else {
+            continue;
+        };
+        let rows = parsed.rows;
         if rows.is_empty() {
             continue;
         }
@@ -365,8 +387,8 @@ pub fn sniff_sample_with_eof(
         None => detect_delimiter(sample, bom_offset, is_full_file),
     };
 
-    let (rows, saw_quotes) =
-        parse_sample_rows(sample, bom_offset, delimiter, MAX_SAMPLE_ROWS, is_full_file);
+    let SampleParseResult { rows, saw_quoted_field, saw_unquoted_quote } =
+        parse_sample_rows(sample, bom_offset, delimiter, MAX_SAMPLE_ROWS, is_full_file)?;
     if rows.is_empty() {
         return Err(CsvError::syntax(
             "could not parse any complete row from CSV sample",
@@ -456,7 +478,7 @@ pub fn sniff_sample_with_eof(
     let mut column_names = Vec::with_capacity(col_count);
     let mut used_names = std::collections::HashSet::new();
     for (c, header_field) in rows[0].fields.iter().enumerate().take(col_count) {
-        let mut name = if has_header {
+        let base_name = if has_header {
             let raw = String::from_utf8_lossy(&header_field.bytes)
                 .trim()
                 .to_string();
@@ -468,10 +490,11 @@ pub fn sniff_sample_with_eof(
         } else {
             format!("f{c}")
         };
+        let mut name = base_name.clone();
         let mut key = name.to_ascii_lowercase();
         let mut suffix = 1usize;
         while !used_names.insert(key) {
-            name = format!("{name}_{suffix}");
+            name = format!("{base_name}_{suffix}");
             key = name.to_ascii_lowercase();
             suffix += 1;
         }
@@ -490,9 +513,18 @@ pub fn sniff_sample_with_eof(
         .checked_div(data_rows)
         .map_or(64, |v| v.max(16));
 
-    // TSV files rarely use RFC-4180 quotes, unless quotes were observed in the sample.
-    // Standard comma/semicolon/pipe CSV always enables RFC-4180 quote handling.
-    let has_quotes = delimiter != b'\t' || saw_quotes;
+    // Reconcile quote mode with the SIMD scanner:
+    // - If unquoted fields contain literal `"` and no properly quoted fields exist,
+    //   disable quote state toggling so mid-field literal `"` (e.g. `5" pipe`) parses identically.
+    // - TSV disables quotes unless properly quoted fields were observed in the sample.
+    // - Standard comma/semicolon/pipe CSV enables RFC-4180 quotes otherwise.
+    let has_quotes = if saw_unquoted_quote && !saw_quoted_field {
+        false
+    } else if delimiter == b'\t' {
+        saw_quoted_field
+    } else {
+        true
+    };
 
     Ok(SniffedSchema {
         delimiter,

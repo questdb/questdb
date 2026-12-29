@@ -94,37 +94,37 @@ public final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
         this.hasQuotes = hasQuotes;
 
         final int projCount = projectedMetadata.getColumnCount();
-        this.batchView = new BatchView(projCount);
         this.columnLayouts = new int[projCount];
-        final DirectIntList cols = new DirectIntList(Math.max(1, projCount), MemoryTag.NATIVE_TEXT_PARSER_RSS);
-        final DirectIntList types;
-        final DirectLongList desc;
+        BatchView bv = null;
+        DirectIntList cols = null;
+        DirectIntList types = null;
+        DirectLongList desc = null;
         try {
+            bv = new BatchView(projCount);
+            cols = new DirectIntList(Math.max(1, projCount), MemoryTag.NATIVE_TEXT_PARSER_RSS);
             types = new DirectIntList(Math.max(1, projCount), MemoryTag.NATIVE_TEXT_PARSER_RSS);
-            try {
-                desc = new DirectLongList(2L + 4L * projCount, MemoryTag.NATIVE_TEXT_PARSER_RSS);
-                desc.setPos(2L + 4L * projCount);
-                for (int i = 0; i < projCount; i++) {
-                    final String name = projectedMetadata.getColumnName(i);
-                    final int fileIdx = fileMetadata.getColumnIndex(name);
-                    if (fileIdx < 0) {
-                        throw CairoException.nonCritical().put("projected CSV column not found [column=").put(name).put(']');
-                    }
-                    final int colType = projectedMetadata.getColumnType(i);
-                    cols.add(fileIdx);
-                    types.add(colType);
-                    columnLayouts[i] = ColumnView.layoutOf(colType, true);
+            desc = new DirectLongList(2L + 4L * projCount, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+            desc.setPos(2L + 4L * projCount);
+            for (int i = 0; i < projCount; i++) {
+                final String name = projectedMetadata.getColumnName(i);
+                final int fileIdx = fileMetadata.getColumnIndex(name);
+                if (fileIdx < 0) {
+                    throw CairoException.nonCritical().put("projected CSV column not found [column=").put(name).put(']');
                 }
-            } catch (Throwable th) {
-                Misc.free(types, th);
-                throw th;
+                final int colType = projectedMetadata.getColumnType(i);
+                cols.add(fileIdx);
+                types.add(colType);
+                columnLayouts[i] = ColumnView.layoutOf(colType, true);
             }
         } catch (Throwable th) {
-            Misc.free(cols, th);
-            Misc.free(batchView, th);
-            Misc.free(batchRecord, th);
+            Throwable cleanup = Misc.freeBestEffort(th, desc);
+            cleanup = Misc.freeBestEffort(cleanup, types);
+            cleanup = Misc.freeBestEffort(cleanup, cols);
+            cleanup = Misc.freeBestEffort(cleanup, bv);
+            Misc.freeBestEffort(cleanup, batchRecord);
             throw th;
         }
+        this.batchView = bv;
         this.projFileCols = cols;
         this.projColTypes = types;
         this.outDesc = desc;
@@ -132,7 +132,10 @@ public final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
 
     @Override
     public void close() {
-        batchRecord.of(null);
+        CairoException.rethrowCleanupFailure(closeOpenState(null));
+    }
+
+    void destroy() {
         Throwable failure = closeOpenState(null);
         failure = Misc.freeBestEffort(failure, batchRecord);
         failure = Misc.freeBestEffort(failure, batchView);

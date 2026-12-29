@@ -28,8 +28,12 @@ import io.questdb.griffin.batch.Handle;
 import io.questdb.griffin.batch.expr.PhysicalDynamicFilter;
 import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.batch.join.ScanRuntimeFilter;
+import io.questdb.griffin.batch.scan.BatchScanProvider;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.optimiser.RuntimeFilterCatalog;
 import io.questdb.griffin.optimiser.RuntimeFilterCatalog.CompositeGroup;
 import io.questdb.griffin.optimiser.RuntimeFilterCatalog.Condition;
@@ -63,13 +67,33 @@ import org.jetbrains.annotations.Nullable;
 final class RuntimeFilterRegistry {
     private final RuntimeFilterCatalog catalog;
     private final ObjObjHashMap<CompositeGroup, RuntimeFilterSpec> compositeSpecs = new ObjObjHashMap<>();
+    private final ObjHashSet<FunctionSourcePlan> parquetFunctionLeaves = new ObjHashSet<>();
     private final PlanTables planTables;
     private final ObjObjHashMap<RuntimeFilterPlan, RuntimeFilterSpec> singleSpecs = new ObjObjHashMap<>();
     private final StringSink sink = new StringSink();
 
-    RuntimeFilterRegistry(RuntimeFilterCatalog catalog, PlanTables planTables) {
+    RuntimeFilterRegistry(
+            RuntimeFilterCatalog catalog,
+            PlanTables planTables,
+            TableFunctionSources functionSources,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         this.catalog = catalog;
         this.planTables = planTables;
+        final ObjHashSet<FunctionSourcePlan> inspected = new ObjHashSet<>();
+        final ObjList<RuntimeFilterPlan> plans = catalog.getFilters();
+        for (int i = 0, n = plans.size(); i < n; i++) {
+            final ObjList<ConsumerTarget> targets = plans.getQuick(i).getTargets();
+            for (int j = 0, m = targets.size(); j < m; j++) {
+                final LogicalPlan targetPlan = targets.getQuick(j).getTargetPlan();
+                if (targetPlan instanceof FunctionSourcePlan fn && inspected.add(fn)) {
+                    if (functionSources.peekSourceFactory(fn, executionContext) instanceof BatchScanProvider provider
+                            && provider.isParquetRead()) {
+                        parquetFunctionLeaves.add(fn);
+                    }
+                }
+            }
+        }
     }
 
     RuntimeFilterCatalog getCatalog() {
@@ -561,7 +585,7 @@ final class RuntimeFilterRegistry {
         if (plan instanceof ScanPlan scan) {
             return planTables.of(scan).hasParquetPartitions();
         }
-        return plan instanceof FunctionSourcePlan;
+        return plan instanceof FunctionSourcePlan fn && parquetFunctionLeaves.contains(fn);
     }
 
     private boolean isCompositeGroupActive(CompositeGroup group, boolean isParquetRead) {

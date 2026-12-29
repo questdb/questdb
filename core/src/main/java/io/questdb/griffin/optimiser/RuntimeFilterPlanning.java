@@ -886,8 +886,10 @@ final class RuntimeFilterPlanning implements Mutable {
         return hasBarrier;
     }
 
-    private boolean isBatchScanProvider(FunctionSourcePlan source) throws SqlException {
-        return context.getFunctionSources().peekSourceFactory(source, context.getExecutionContext()) instanceof BatchScanProvider;
+    private @Nullable BatchScanProvider peekBatchScanProvider(FunctionSourcePlan source) throws SqlException {
+        return context.getFunctionSources().peekSourceFactory(source, context.getExecutionContext()) instanceof BatchScanProvider provider
+                ? provider
+                : null;
     }
 
     /**
@@ -1718,8 +1720,11 @@ final class RuntimeFilterPlanning implements Mutable {
             long minBound,
             long maxBound
     ) throws SqlException {
-        if (isBatchScanProvider(fn)) {
-            final boolean isRowGroupPrunable = context.isParquetRowGroupPruningEnabled() && isParquetRowGroupPrunableType(colType);
+        final BatchScanProvider provider = peekBatchScanProvider(fn);
+        if (provider != null) {
+            final boolean isRowGroupPrunable = provider.isParquetRead()
+                    && context.isParquetRowGroupPruningEnabled()
+                    && isParquetRowGroupPrunableType(colType);
             addCandidate(fn, colId, colType, Placement.LEAF_SCAN, false, isRowGroupPrunable, true, isWidenedCast, minBound, maxBound);
         } else {
             addCandidate(fn, colId, colType, Placement.ABOVE_OPERATOR, false, false, false, isWidenedCast, minBound, maxBound);

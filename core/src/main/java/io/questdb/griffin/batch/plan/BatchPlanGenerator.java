@@ -553,7 +553,7 @@ public final class BatchPlanGenerator {
         final Parallelism parallelism = Parallelism.of(executionContext, workerLimit);
         state.plan(parallelism, set, updated);
         state.runtimeFilters = runtimeFilterCatalog != null && !runtimeFilterCatalog.isEmpty()
-                ? new RuntimeFilterRegistry(runtimeFilterCatalog, planTables) : null;
+                ? new RuntimeFilterRegistry(runtimeFilterCatalog, planTables, functionSources, executionContext) : null;
         printer.of(root, enclosing);
         BatchFallibility.deriveValueFacts(root);
         deliveries.plan(root, state.observedDrivingPlans);

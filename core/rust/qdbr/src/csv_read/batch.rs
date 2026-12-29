@@ -116,6 +116,9 @@ pub struct CsvBatchBuffers {
 
 impl CsvBatchBuffers {
     pub fn new(allocator: QdbAllocator, projected: &[CsvColumnSpec]) -> CsvResult<Self> {
+        for spec in projected {
+            validate_supported_column_tag(spec.col_type.tag())?;
+        }
         let mut columns = Vec::with_capacity(projected.len());
         for _ in projected {
             columns.push(CsvColumnBuffer::new(allocator.clone()));
@@ -154,7 +157,12 @@ impl CsvBatchBuffers {
     }
 
     pub fn column_data_ptr(&self, idx: usize) -> *const u8 {
-        self.columns[idx].data_vec.as_ptr()
+        let v = &self.columns[idx].data_vec;
+        if v.is_empty() {
+            std::ptr::null()
+        } else {
+            v.as_ptr()
+        }
     }
 
     pub fn column_data_len(&self, idx: usize) -> usize {
@@ -162,7 +170,12 @@ impl CsvBatchBuffers {
     }
 
     pub fn column_aux_ptr(&self, idx: usize) -> *const u8 {
-        self.columns[idx].aux_vec.as_ptr()
+        let v = &self.columns[idx].aux_vec;
+        if v.is_empty() {
+            std::ptr::null()
+        } else {
+            v.as_ptr()
+        }
     }
 
     pub fn column_aux_len(&self, idx: usize) -> usize {
@@ -244,10 +257,46 @@ impl CsvBatchBuffers {
         max_rows: usize,
         tier: Tier,
     ) -> CsvResult<usize> {
+        self.parse_batch_with_window_limit(
+            input,
+            cursor,
+            end,
+            is_eof,
+            delimiter,
+            has_quotes,
+            num_file_cols,
+            max_rows,
+            tier,
+            MAX_WINDOW_BYTES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn parse_batch_with_window_limit(
+        &mut self,
+        input: &[u8],
+        cursor: &mut usize,
+        end: usize,
+        is_eof: bool,
+        delimiter: u8,
+        has_quotes: bool,
+        num_file_cols: usize,
+        max_rows: usize,
+        tier: Tier,
+        max_window_bytes: usize,
+    ) -> CsvResult<usize> {
         if num_file_cols == 0 {
             return Err(CsvError::invalid_config(
                 "CSV file column count must be > 0",
             ));
+        }
+        for spec in &self.specs {
+            if spec.file_col_idx >= num_file_cols {
+                return Err(CsvError::invalid_config(format!(
+                    "projected CSV column index {} out of bounds for file with {num_file_cols} columns",
+                    spec.file_col_idx
+                )));
+            }
         }
         let end = end.min(input.len());
         if *cursor >= end || max_rows == 0 {
@@ -266,9 +315,10 @@ impl CsvBatchBuffers {
         let config = ScanConfig { delimiter, has_quotes };
         let mut total_rows = 0usize;
 
-        // Bound each window to <= MAX_WINDOW_BYTES (1 GiB) so relative u32 offsets never overflow.
+        // Bound each window to <= max_window_bytes (1 GiB) so relative u32 offsets never overflow.
         let window_base = *cursor;
-        let window_end = end.min(window_base.saturating_add(MAX_WINDOW_BYTES));
+        let window_end =
+            end.min(window_base.saturating_add(max_window_bytes.min(MAX_WINDOW_BYTES)));
         let window_is_eof = is_eof && window_end == end;
         let window = &input[window_base..window_end];
         let window_len = window.len();
@@ -452,6 +502,12 @@ impl CsvBatchBuffers {
                 // Stop before an incomplete trailing line in a non-EOF chunk.
                 break;
             }
+        }
+
+        if total_rows == 0 && row_start == 0 && window_end < end {
+            return Err(CsvError::syntax(format!(
+                "CSV record exceeds maximum supported length of {max_window_bytes} bytes [byteOffset={window_base}]"
+            )));
         }
 
         // Convert any spilled VARCHAR arena offsets to stable absolute pointers now that
@@ -1060,6 +1116,30 @@ fn fixup_spilled_varchar_slices(aux_vec: &mut AcVec<u8>, arena_base: u64) {
             entry[0..8].copy_from_slice(&(header & !SPILL_MARKER).to_le_bytes());
             entry[8..16].copy_from_slice(&(arena_base + offset).to_le_bytes());
         }
+    }
+}
+
+fn validate_supported_column_tag(tag: ColumnTypeTag) -> CsvResult<()> {
+    match tag {
+        ColumnTypeTag::Boolean
+        | ColumnTypeTag::Byte
+        | ColumnTypeTag::Short
+        | ColumnTypeTag::Char
+        | ColumnTypeTag::Int
+        | ColumnTypeTag::Long
+        | ColumnTypeTag::Float
+        | ColumnTypeTag::Double
+        | ColumnTypeTag::Date
+        | ColumnTypeTag::Timestamp
+        | ColumnTypeTag::Varchar
+        | ColumnTypeTag::VarcharSlice
+        | ColumnTypeTag::String
+        | ColumnTypeTag::Uuid
+        | ColumnTypeTag::IPv4 => Ok(()),
+        _ => Err(CsvError::invalid_config(format!(
+            "unsupported CSV column type: {}",
+            tag.name()
+        ))),
     }
 }
 

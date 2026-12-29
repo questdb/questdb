@@ -189,8 +189,7 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
             return null;
         }
 
-        final boolean isWarmAllowed = tracker == null || tracker.getEffectiveLimit() <= 0;
-        final CsvBatchStorage storage = storages.take(isWarmAllowed);
+        final CsvBatchStorage storage = storages.take(true);
         storage.acquire();
         try {
             storage.open(tracker, claimedOwner);
@@ -370,6 +369,7 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
 
         @Override
         @Nullable Throwable clear(@Nullable Throwable failure) {
+            resetCopiedBytes();
             if (buffersPtr != 0) {
                 final long ptr = buffersPtr;
                 buffersPtr = 0;
@@ -398,11 +398,11 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
 
         @Override
         boolean isParkable() {
-            final MemoryTracker t = tracker;
-            return buffersPtr != 0 && (t == null || t.getEffectiveLimit() <= 0);
+            return buffersPtr != 0;
         }
 
         void open(@Nullable MemoryTracker executionTracker, BufferOwner chunkOwner) {
+            resetCopiedBytes();
             if (this.tracker != executionTracker) {
                 CairoException.rethrowCleanupFailure(clear(null));
                 this.tracker = executionTracker;
@@ -422,6 +422,7 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
 
         @Override
         @Nullable Throwable park(@Nullable Throwable failure) {
+            resetCopiedBytes();
             if (backingChunk != null) {
                 final BufferOwner chunk = backingChunk;
                 backingChunk = null;

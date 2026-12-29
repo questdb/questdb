@@ -639,13 +639,9 @@ pub fn parse_timestamp_us(s: &[u8]) -> CsvResult<i64> {
     }
     if s.len() >= 10 && s[4] == b'-' {
         if let Some((secs, nanos)) = parse_iso8601_parts(s) {
-            if let Some(us) = secs
-                .checked_mul(1_000_000)
-                .and_then(|v| v.checked_add((nanos / 1_000) as i64))
-            {
-                if us != i64::MIN {
-                    return Ok(us);
-                }
+            let us = (secs as i128) * 1_000_000 + ((nanos / 1_000) as i128);
+            if us > i64::MIN as i128 && us <= i64::MAX as i128 {
+                return Ok(us as i64);
             }
         }
         return Err(bad_value("TIMESTAMP", s));
@@ -661,13 +657,9 @@ pub fn parse_timestamp_ns(s: &[u8]) -> CsvResult<i64> {
     }
     if s.len() >= 10 && s[4] == b'-' {
         if let Some((secs, nanos)) = parse_iso8601_parts(s) {
-            if let Some(ns) = secs
-                .checked_mul(1_000_000_000)
-                .and_then(|v| v.checked_add(nanos as i64))
-            {
-                if ns != i64::MIN {
-                    return Ok(ns);
-                }
+            let ns = (secs as i128) * 1_000_000_000 + (nanos as i128);
+            if ns > i64::MIN as i128 && ns <= i64::MAX as i128 {
+                return Ok(ns as i64);
             }
         }
         return Err(bad_value("TIMESTAMP_NS", s));
@@ -742,10 +734,11 @@ pub fn parse_ipv4(s: &[u8]) -> CsvResult<i32> {
     if let Some(ip) = parse_ipv4_dotted(s) {
         return Ok(ip);
     }
-    // Fallback to raw integer representation (matches QuestDB IPv4Adapter).
-    if let Ok(v) = parse_i32(s) {
-        if v != i32::MIN {
-            return Ok(v);
+    // Fallback to raw integer representation (signed i32 including i32::MIN = 128.0.0.0,
+    // and unsigned u32 2147483648..=4294967295; IPv4 NULL sentinel is 0).
+    if let Ok(v) = parse_i64(s) {
+        if (i32::MIN as i64..=u32::MAX as i64).contains(&v) {
+            return Ok(v as i32);
         }
     }
     Err(bad_value("IPv4", s))
@@ -787,10 +780,10 @@ pub fn parse_ipv4_dotted(s: &[u8]) -> Option<i32> {
     Some(result as i32)
 }
 
-/// Parses a QuestDB `CHAR` (16-bit UTF-16 BMP code unit). Empty returns `0`.
+/// Parses a QuestDB `CHAR` (16-bit UTF-16 BMP code unit). Empty or `"null"` returns `0`.
 #[inline(always)]
 pub fn parse_char(s: &[u8]) -> CsvResult<u16> {
-    if s.is_empty() {
+    if s.is_empty() || is_null_keyword(s) {
         return Ok(0);
     }
     if s.len() == 1 && s[0] < 0x80 {

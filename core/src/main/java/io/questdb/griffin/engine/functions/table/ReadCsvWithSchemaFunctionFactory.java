@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.csv.CsvNativeDecoder;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
@@ -64,6 +65,9 @@ public class ReadCsvWithSchemaFunctionFactory extends ReadCsvFunctionFactory {
             schemaSpec = args.getQuick(3).getStrA(null);
         } catch (CairoException e) {
             throw SqlException.$(argPos.getQuick(3), e.getFlyweightMessage());
+        }
+        if (Chars.isBlank(schemaSpec)) {
+            throw SqlException.$(argPos.getQuick(3), "csv schema specification cannot be empty");
         }
         return createCursorFunction(
                 args,

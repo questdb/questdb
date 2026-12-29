@@ -51,7 +51,11 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
+
+import java.io.IOException;
+import java.nio.file.LinkOption;
 
 /**
  * {@code read_csv(path)} table function: auto-detects delimiter, header row,
@@ -133,8 +137,9 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPos.getQuick(0), e.getFlyweightMessage());
         }
 
+        final int maxFileNameLength = configuration.getMaxFileNameLength();
         final GenericRecordMetadata explicitMeta = schemaSpec != null
-                ? parseSchemaSpec(schemaSpec, schemaArgPos)
+                ? parseSchemaSpec(schemaSpec, schemaArgPos, maxFileNameLength)
                 : null;
 
         final Path path = Path.getThreadLocal2("");
@@ -213,15 +218,44 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                     && Unsafe.getByte(bufAddr + 2) == (byte) 0xBF) {
                 bomLen = 3;
             }
+            if (sampleLen == bomLen) {
+                // BOM-only file: behave identically to a 0-byte file.
+                if (explicitMeta != null) {
+                    final byte delim = explicitDelim >= 0 ? (byte) explicitDelim : (byte) ',';
+                    final boolean hasHeader = explicitHeader == CsvNativeDecoder.EXPLICIT_HEADER_TRUE;
+                    final boolean hasQuotes = delim != '\t';
+                    final Function result = new CursorFunction(new ReadCsvRecordCursorFactory(
+                            path,
+                            explicitMeta,
+                            delim,
+                            hasHeader,
+                            hasQuotes,
+                            bomLen,
+                            64
+                    ));
+                    Misc.freeObjList(args);
+                    return result;
+                }
+                throw SqlException.$(argPos.getQuick(0), "csv file is empty: ").put(filePath);
+            }
+
+            final byte candidateDelim = explicitDelim >= 0 ? (byte) explicitDelim : (byte) ',';
+            final boolean isCandidateQuotes = candidateDelim != '\t'
+                    || Unsafe.getByte(bufAddr + bomLen) == (byte) '"';
             final boolean hasCompleteSampleRow = isFullFile
-                    || CsvNativeDecoder.findFirstUnquotedNewline(bufAddr + bomLen, sampleLen - bomLen, false, true) >= 0;
+                    || CsvNativeDecoder.findFirstUnquotedNewline(
+                            bufAddr + bomLen,
+                            sampleLen - bomLen,
+                            false,
+                            isCandidateQuotes
+                    ) >= 0;
 
             if (explicitMeta != null && !hasCompleteSampleRow) {
                 // First record exceeds the 256 KiB sniff sample; trust the caller's explicit schema
                 // and let streaming runtime parsing validate column counts and quotes across chunks.
-                finalDelim = explicitDelim >= 0 ? (byte) explicitDelim : (byte) ',';
+                finalDelim = candidateDelim;
                 hasResolvedHeader = explicitHeader == CsvNativeDecoder.EXPLICIT_HEADER_TRUE;
-                hasResolvedQuotes = true;
+                hasResolvedQuotes = isCandidateQuotes;
                 finalDataStart = bomLen;
                 finalEstimatedRowBytes = Math.max(64L, sampleLen);
                 finalMeta = explicitMeta;
@@ -243,7 +277,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                     }
                     finalMeta = explicitMeta;
                 } else {
-                    finalMeta = sniffed.metadata();
+                    finalMeta = sanitizeSniffedMetadata(sniffed.metadata(), maxFileNameLength);
                 }
                 finalDelim = sniffed.delimiter();
                 hasResolvedHeader = sniffed.hasHeader();
@@ -299,7 +333,14 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
         if (Chars.isBlank(filePath)) {
             throw SqlException.$(position, "csv file path is empty");
         }
-        if (Chars.contains(filePath, "../") || Chars.contains(filePath, "..\\") || Chars.equals("..", filePath)) {
+        if (Chars.indexOf(filePath, '\0') >= 0) {
+            throw SqlException.$(position, "invalid csv file path");
+        }
+        if (Chars.contains(filePath, "../")
+                || Chars.contains(filePath, "..\\")
+                || Chars.equals("..", filePath)
+                || Chars.endsWith(filePath, "/..")
+                || Chars.endsWith(filePath, "\\..")) {
             throw SqlException.$(position, "relative path is not allowed");
         }
 
@@ -310,18 +351,72 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                     || filePath.charAt(sqlCopyInputRoot.length()) == Files.SEPARATOR
                     || (Os.isWindows() && filePath.charAt(sqlCopyInputRoot.length()) == '/')) {
                 path.of(filePath);
+                verifyWithinCanonicalRoot(sqlCopyInputRoot, path, position);
                 return;
             }
         }
         path.of(sqlCopyInputRoot).concat(filePath);
+        verifyWithinCanonicalRoot(sqlCopyInputRoot, path, position);
     }
 
-    private static GenericRecordMetadata parseSchemaSpec(CharSequence spec, int basePos) throws SqlException {
+    private static void verifyWithinCanonicalRoot(
+            CharSequence sqlCopyInputRoot,
+            Path resolvedPath,
+            int position
+    ) throws SqlException {
+        try {
+            final java.nio.file.Path rootNio = java.nio.file.Path.of(sqlCopyInputRoot.toString());
+            if (!java.nio.file.Files.exists(rootNio)) {
+                return;
+            }
+            final java.nio.file.Path rootReal = rootNio.toRealPath();
+            final java.nio.file.Path targetNio = java.nio.file.Path.of(resolvedPath.toString());
+            if (java.nio.file.Files.exists(targetNio)) {
+                final java.nio.file.Path targetReal = targetNio.toRealPath();
+                if (!targetReal.startsWith(rootReal)) {
+                    throw SqlException.$(position, "relative path is not allowed");
+                }
+            } else if (java.nio.file.Files.isSymbolicLink(targetNio)) {
+                final java.nio.file.Path parent = targetNio.getParent();
+                final java.nio.file.Path parentReal = parent != null && java.nio.file.Files.exists(parent)
+                        ? parent.toRealPath()
+                        : rootReal;
+                final java.nio.file.Path linkTarget = java.nio.file.Files.readSymbolicLink(targetNio);
+                final java.nio.file.Path normalized = parentReal.resolve(linkTarget).normalize();
+                if (!normalized.startsWith(rootReal)) {
+                    throw SqlException.$(position, "relative path is not allowed");
+                }
+            } else {
+                // Ensure any intermediate symlink component in existing ancestors does not escape root.
+                java.nio.file.Path ancestor = targetNio.getParent();
+                while (ancestor != null && !java.nio.file.Files.exists(ancestor, LinkOption.NOFOLLOW_LINKS)) {
+                    ancestor = ancestor.getParent();
+                }
+                if (ancestor != null && java.nio.file.Files.exists(ancestor)) {
+                    final java.nio.file.Path ancestorReal = ancestor.toRealPath();
+                    if (!ancestorReal.startsWith(rootReal)) {
+                        throw SqlException.$(position, "relative path is not allowed");
+                    }
+                }
+            }
+        } catch (SqlException e) {
+            throw e;
+        } catch (IOException | SecurityException e) {
+            throw SqlException.$(position, "relative path is not allowed");
+        }
+    }
+
+    private static GenericRecordMetadata parseSchemaSpec(
+            CharSequence spec,
+            int basePos,
+            int maxFileNameLength
+    ) throws SqlException {
         if (Chars.isBlank(spec)) {
             throw SqlException.$(basePos, "csv schema specification cannot be empty");
         }
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         final LowerCaseCharSequenceHashSet seenNames = new LowerCaseCharSequenceHashSet();
+        final StringSink nameSink = new StringSink();
         final int len = spec.length();
         int i = 0;
         int colIdx = 0;
@@ -334,20 +429,31 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                 throw SqlException.$(basePos, "unexpected trailing comma in csv schema specification");
             }
 
-            // Parse column name (optionally double-quoted).
+            // Parse column name (optionally double-quoted with SQL "" unescaping).
             final String colName;
             final int nameStart = i;
             if (spec.charAt(i) == '"') {
                 i++;
-                final int innerStart = i;
-                while (i < len && spec.charAt(i) != '"') {
-                    i++;
+                nameSink.clear();
+                boolean isClosed = false;
+                while (i < len) {
+                    final char c = spec.charAt(i++);
+                    if (c == '"') {
+                        if (i < len && spec.charAt(i) == '"') {
+                            nameSink.put('"');
+                            i++;
+                        } else {
+                            isClosed = true;
+                            break;
+                        }
+                    } else {
+                        nameSink.put(c);
+                    }
                 }
-                if (i >= len) {
+                if (!isClosed) {
                     throw SqlException.$(basePos, "unterminated quoted column name in csv schema specification");
                 }
-                colName = spec.subSequence(innerStart, i).toString();
-                i++; // consume closing quote
+                colName = nameSink.toString();
             } else {
                 while (i < len && !Character.isWhitespace(spec.charAt(i)) && spec.charAt(i) != ',') {
                     i++;
@@ -356,6 +462,9 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             }
             if (colName.isEmpty()) {
                 throw SqlException.$(basePos, "empty column name in csv schema specification");
+            }
+            if (!TableUtils.isValidColumnName(colName, maxFileNameLength)) {
+                throw SqlException.$(basePos, "invalid column name in csv schema specification: ").put(colName);
             }
             if (!seenNames.add(colName)) {
                 throw SqlException.$(basePos, "duplicate column name in csv schema specification: ").put(colName);
@@ -405,6 +514,71 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             throw SqlException.$(basePos, "csv schema specification cannot be empty");
         }
         return metadata;
+    }
+
+    private static GenericRecordMetadata sanitizeSniffedMetadata(
+            GenericRecordMetadata sniffed,
+            int maxFileNameLength
+    ) {
+        final int count = sniffed.getColumnCount();
+        boolean isAllValid = true;
+        for (int i = 0; i < count; i++) {
+            if (!TableUtils.isValidColumnName(sniffed.getColumnName(i), maxFileNameLength)) {
+                isAllValid = false;
+                break;
+            }
+        }
+        if (isAllValid) {
+            return sniffed;
+        }
+        final GenericRecordMetadata clean = new GenericRecordMetadata();
+        final LowerCaseCharSequenceHashSet used = new LowerCaseCharSequenceHashSet();
+        final StringSink sink = new StringSink();
+        for (int i = 0; i < count; i++) {
+            final String raw = sniffed.getColumnName(i);
+            final String base;
+            if (TableUtils.isValidColumnName(raw, maxFileNameLength)) {
+                base = raw;
+            } else {
+                sink.clear();
+                final int cap = Math.min(raw.length(), Math.max(1, maxFileNameLength - 16));
+                for (int j = 0; j < cap; j++) {
+                    final char c = raw.charAt(j);
+                    if (isAllowedSanitizedNameChar(c)) {
+                        sink.put(c);
+                    } else {
+                        sink.put('_');
+                    }
+                }
+                final String candidate = sink.toString().trim();
+                base = !candidate.isEmpty() && TableUtils.isValidColumnName(candidate, maxFileNameLength)
+                        ? candidate
+                        : "f" + i;
+            }
+            String name = base;
+            int suffix = 1;
+            while (!used.add(name)) {
+                name = base + '_' + suffix++;
+            }
+            clean.add(new TableColumnMetadata(
+                    name,
+                    sniffed.getColumnType(i),
+                    IndexType.NONE,
+                    0,
+                    false,
+                    null,
+                    i,
+                    false
+            ));
+        }
+        return clean;
+    }
+
+    private static boolean isAllowedSanitizedNameChar(char c) {
+        return switch (c) {
+            case '?', '.', ',', '\'', '"', '\\', '/', ':', ')', '(', '+', '-', '*', '%', '~' -> false;
+            default -> c >= 0x20 && c != 0x7F;
+        };
     }
 
     private static int resolveCsvColumnType(String typeToken, int pos) throws SqlException {

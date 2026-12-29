@@ -31,6 +31,7 @@ import io.questdb.griffin.batch.plan.PhysicalPlan;
 import io.questdb.griffin.batch.plan.SubqueryPlan;
 import io.questdb.griffin.batch.scan.BatchScanProvider;
 import io.questdb.griffin.batch.scan.MorselScan;
+import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.griffin.batch.scan.ScanInput;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
@@ -196,11 +197,17 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
             final BatchSource source;
             final MorselScan scan;
             if (factory instanceof BatchScanProvider provider) {
-                scan = provider.newScan(metadata, null);
+                final CairoConfiguration configuration = context.getCairoEngine().getConfiguration();
+                if (configuration.resolveBatchReadMode().isExplicit() && provider.supportsExplicitIo()) {
+                    final ReadPathPolicy policy = new ReadPathPolicy(configuration, false, false, null);
+                    final ReadPathPolicy.ReadPath readPath = policy.ofFunctionScan(true, null, null, call.getName());
+                    scan = provider.newExplicitScan(readPath, configuration, metadata, null);
+                } else {
+                    scan = provider.newScan(metadata, null);
+                }
                 owned = scan;
                 final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(1);
                 stages.add(new ObjList<>());
-                final CairoConfiguration configuration = context.getCairoEngine().getConfiguration();
                 source = new DriverSegment(configuration, new SegmentRows(new ScanInput(configuration, scan), stages,
                         ChainTraits.ofOperators(stages.getQuick(0), 0), new SegmentSpec(), null), metadata, BatchDelivery.RESULT, false);
             } else {
