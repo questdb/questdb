@@ -595,7 +595,11 @@ impl TopNWorker {
         if let Some(keys) = self.keys.as_mut() {
             keys.reset_chunk();
         }
-        self.local_order = None;
+        if let Some(local) = self.local_order.as_mut() {
+            if local.trim_idle().is_err() {
+                self.local_order = None;
+            }
+        }
         if let Some(locators) = self.locators.as_mut() {
             locators.clear();
         }
@@ -609,7 +613,11 @@ impl TopNWorker {
     }
 
     fn renew(&mut self, excess: &mut Excess) {
-        self.local_order = None;
+        if let Some(local) = self.local_order.as_mut() {
+            if excess.has_more() || local.trim_idle().is_err() {
+                self.local_order = None;
+            }
+        }
         if let Some(locators) = self.locators.as_mut() {
             locators.renew(excess);
             if excess.has_more() {
@@ -956,13 +964,9 @@ impl FusedTopN {
             column_dictionaries,
             &mut self.column_dictionaries,
         )?;
-        for (idx, worker) in self.workers.iter_mut().enumerate() {
+        for worker in self.workers.iter_mut().rev() {
             if let Ok(slot) = worker.get_mut() {
-                if idx == 0 {
-                    slot.renew(excess);
-                } else {
-                    slot.drop_all();
-                }
+                slot.renew(excess);
             }
         }
         while self.workers.len() < worker_count {
@@ -979,14 +983,13 @@ impl FusedTopN {
         self.key_dictionaries.fill(0);
         self.column_dictionaries.fill(0);
         let _ = self.order_by.trim_idle();
-        for (idx, worker) in self.workers.iter_mut().enumerate() {
+        for worker in self.workers.iter_mut().rev() {
             if let Ok(slot) = worker.get_mut() {
-                if idx == 0 {
-                    slot.renew(excess);
-                } else {
-                    slot.drop_all();
-                }
+                slot.renew(excess);
             }
+        }
+        if excess.has_more() {
+            self.order_by.trim_extra_drivers();
         }
         self.rows = 0;
         self.finish_stage = TopNFinishStage::FinishWorkers;
@@ -1373,9 +1376,10 @@ impl FusedTopN {
             ));
         }
         if self.finish_stage == TopNFinishStage::FinishWorkers {
+            let has_query_limit = self.workers.allocator().query_limit().is_some();
             for (idx, worker) in self.workers.iter_mut().enumerate() {
                 if let Ok(slot) = worker.get_mut() {
-                    if idx == 0 {
+                    if !has_query_limit || idx == 0 {
                         slot.clear_chunks();
                     } else {
                         slot.drop_all();
@@ -3576,6 +3580,192 @@ mod tests {
         }
 
         drop((outer_spec, inner_spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn fused_topn_multi_worker_warm_renewal_and_excess_trimming() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut rng = StdRng::seed_from_u64(0x637_0003);
+        let inner_spec = Arc::try_new_in(
+            GroupSpec::new(
+                &[(0, SqlType::VARCHAR)],
+                &[AggregateCall {
+                    function: Function::CountStar,
+                    args: &[],
+                    result: SqlType::LONG,
+                    params: &[],
+                    condition: None,
+                    position: 0,
+                }],
+                &alloc,
+            )
+            .unwrap(),
+            alloc.clone(),
+        )
+        .unwrap();
+
+        let sort_keys = [
+            KeyDesc {
+                column: 1,
+                ty: SqlType::LONG.code(),
+                flags: key_flags::DESC | key_flags::HAS_NULL_ORDER,
+                symbol_count: 0,
+            },
+            KeyDesc {
+                column: 0,
+                ty: SqlType::VARCHAR.code(),
+                flags: key_flags::HAS_NULL_ORDER,
+                symbol_count: 0,
+            },
+        ];
+        let dicts = [0u64; 2];
+        let out_cols = [
+            TypedColumn { column: 0, ty: SqlType::VARCHAR.code() },
+            TypedColumn { column: 1, ty: SqlType::LONG.code() },
+        ];
+        let make_spec = |limit_rows: u64| order_by::Spec {
+            keys: &sort_keys,
+            dictionaries: &dicts,
+            columns: &out_cols,
+            locator: None,
+            has_ids: false,
+            tie_mask: 0,
+            is_reversed: false,
+            limit: Limit {
+                rows: limit_rows,
+                is_first: true,
+                is_presorted: false,
+            },
+            skip_first: 0,
+            skip_last: 0,
+            drivers: 4,
+            expected_rows: 0,
+        };
+
+        let mut grouping = unsafe {
+            Grouping::new_topn(
+                Arc::clone(&inner_spec),
+                &make_spec(5),
+                &[0, 0],
+                4,
+                0,
+                0,
+                &alloc,
+            )
+        }
+        .unwrap();
+        grouping.partitioning.bits = 2; // 4 partitions across 4 workers
+
+        let push_and_run =
+            |grouping: &Grouping, mult: usize, expected_limit: usize, rng: &mut StdRng| {
+                // Push across 2 drivers totaling > PARALLEL_GROUPS (16,384) distinct keys so
+                // Merge::new takes parallel partitioned Step::Spread across all 4 workers.
+                let half_groups = 9_000usize;
+                for half in 0..2 {
+                    let mut rows = Vec::with_capacity(half_groups + 64);
+                    for local in 0..half_groups {
+                        let g = half * half_groups + local;
+                        let reps = if g == 16 { 17 * mult } else { mult };
+                        let key = format!("https://example.com/u/{g:05}");
+                        for _ in 0..reps {
+                            rows.push(vec![Some(key.as_bytes().to_vec())]);
+                        }
+                    }
+                    let rel = Relation::new(vec![SqlType::VARCHAR], rows, 1, rng);
+                    let batch = rel.batch(&rel.rows, rng);
+                    let mut driver = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
+                    let input = GroupInput {
+                        columns: &batch.descs,
+                        rows: rel.rows.len(),
+                        tokens: Tokens::From((half * 100_000) as u64),
+                        lasting: &[0],
+                    };
+                    unsafe { driver.push(grouping, &input) }.unwrap();
+                    grouping.finish(&mut driver).unwrap();
+                }
+                run_rounds(grouping, &inner_spec, &alloc, 4);
+                assert_eq!(grouping.topn_rows().unwrap(), expected_limit);
+                let mut out = RowBatch::new(&alloc);
+                grouping.topn_read(0, expected_limit, &mut out).unwrap();
+                let decoded = fixtures::read(out.columns(), out.rows());
+                assert_eq!(decoded[0][1], fixtures::long((17 * mult) as i64));
+            };
+
+        // Run 1 (cold): all 4 worker slots populate and stay warm after finish_step.
+        push_and_run(&grouping, 1, 5, &mut rng);
+        {
+            let consumer = grouping.consumer.get_mut().unwrap();
+            let FusedConsumer::TopN(topn) = consumer else {
+                panic!("expected TopN");
+            };
+            let warm_workers = topn
+                .workers
+                .iter()
+                .filter(|w| {
+                    let s = w.lock().unwrap();
+                    s.full.is_some() || s.keys.is_some()
+                })
+                .count();
+            assert!(
+                warm_workers >= 2,
+                "expected multiple workers to retain warm buffers after finish_step, got {warm_workers}"
+            );
+        }
+
+        // Park and renew with Excess(0): workers 1..4 must remain warm for Run 2 (with new LIMIT 3).
+        let mut zero_excess = Excess::new(0);
+        grouping.renew(4, &mut zero_excess);
+        unsafe { grouping.renew_topn(4, &mut zero_excess, &make_spec(3), &[0, 0]) }.unwrap();
+        grouping.partitioning.bits = 2;
+        {
+            let consumer = grouping.consumer.get_mut().unwrap();
+            let FusedConsumer::TopN(topn) = consumer else {
+                panic!("expected TopN");
+            };
+            let warm_after_renew = topn
+                .workers
+                .iter()
+                .filter(|w| {
+                    let s = w.lock().unwrap();
+                    s.full.is_some() || s.keys.is_some()
+                })
+                .count();
+            assert!(
+                warm_after_renew >= 2,
+                "expected warm worker buffers to survive zero-excess park+renew, got {warm_after_renew}"
+            );
+        }
+        push_and_run(&grouping, 2, 3, &mut rng);
+
+        // Park with unbounded Excess: all workers must drop their buffers cleanly.
+        let mut trim_all = Excess::new(usize::MAX);
+        grouping.renew(4, &mut trim_all);
+        {
+            let consumer = grouping.consumer.get_mut().unwrap();
+            let FusedConsumer::TopN(topn) = consumer else {
+                panic!("expected TopN");
+            };
+            for (idx, w) in topn.workers.iter_mut().enumerate() {
+                let s = w.get_mut().unwrap();
+                assert!(
+                    s.full.is_none()
+                        && s.keys.is_none()
+                        && s.local_order.is_none()
+                        && s.locators.is_none(),
+                    "worker {idx} still held buffers after Excess(usize::MAX)"
+                );
+            }
+        }
+
+        // Run 3 after full trim must still succeed and produce exact results.
+        let mut zero_excess2 = Excess::new(0);
+        unsafe { grouping.renew_topn(4, &mut zero_excess2, &make_spec(4), &[0, 0]) }.unwrap();
+        grouping.partitioning.bits = 2;
+        push_and_run(&grouping, 3, 4, &mut rng);
+
+        drop((grouping, inner_spec));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

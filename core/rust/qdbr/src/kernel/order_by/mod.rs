@@ -414,6 +414,16 @@ impl OrderBy {
         Ok(())
     }
 
+    /// Drops all driver slots except driver `0` after [`OrderBy::trim_idle`] when idle memory
+    /// exceeds the kept-object budget.
+    pub fn trim_extra_drivers(&mut self) {
+        if self.step != Step::Trimmed {
+            return;
+        }
+        self.sort.retain_drivers(&|driver| driver == 0);
+        self.drivers.retain_by_index(|driver| driver == 0);
+    }
+
     /// Takes a batch of the morsel `morsel`, whose batches come one after the other in their
     /// order. It tells whether to go on: [`Progress::DoneEarly`] when no row after those of
     /// the batch is among the rows that the LIMIT keeps, or [`Progress::Failed`] for a key

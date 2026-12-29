@@ -2102,3 +2102,221 @@ fn merged_bounds_handle_unreached_probes_candidates_errors_volatile_and_dict() {
         }
     }
 }
+
+#[test]
+fn light_conjuncts_short_circuit_empty_narrow_sparse_and_reorder() {
+    use crate::kernel::expr::rows;
+    use crate::kernel::expr::vector::OwnedVector;
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // 1. Direct unit check of `rows::and_count` across scalar/dense combinations and tail lengths.
+    for tier in tiers() {
+        for &n in &[0usize, 1, 7, 63, 64, 65, 130, 2048] {
+            let mut l_vec = OwnedVector::new(1, alloc.clone());
+            let mut r_vec = OwnedVector::new(1, alloc.clone());
+            let mut o_vec = OwnedVector::new(1, alloc.clone());
+            let l = l_vec.with_room(n).unwrap();
+            let r = r_vec.with_room(n).unwrap();
+            let o = o_vec.with_room(n).unwrap();
+
+            let l_vals: Vec<u8> = (0..n).map(|i| u8::from(i % 3 != 0)).collect();
+            let r_vals: Vec<u8> = (0..n).map(|i| u8::from(i % 5 != 0)).collect();
+            let expected: Vec<u8> = l_vals
+                .iter()
+                .zip(&r_vals)
+                .map(|(&a, &b)| u8::from(a == 1 && b == 1))
+                .collect();
+            let expected_count = expected.iter().filter(|&&v| v == 1).count();
+
+            // dense & dense
+            l.dense::<u8>(n).unwrap().copy_from_slice(&l_vals);
+            r.dense::<u8>(n).unwrap().copy_from_slice(&r_vals);
+            let count = rows::and_count(tier, n, l, r, o).unwrap();
+            assert_eq!(count, expected_count, "dense&dense n={n} tier={tier:?}");
+            assert_eq!(o.values::<u8>().unwrap(), expected.as_slice());
+
+            // scalar(true) & dense
+            l.set_scalar(1u8).unwrap();
+            let c_st = rows::and_count(tier, n, l, r, o).unwrap();
+            assert_eq!(c_st, r_vals.iter().filter(|&&v| v == 1).count());
+
+            // dense & scalar(false)
+            l.dense::<u8>(n).unwrap().copy_from_slice(&l_vals);
+            r.set_scalar(0u8).unwrap();
+            let c_sf = rows::and_count(tier, n, l, r, o).unwrap();
+            assert_eq!(c_sf, 0);
+            assert!(o.is_scalar());
+
+            // scalar(true) & scalar(true)
+            l.set_scalar(1u8).unwrap();
+            r.set_scalar(1u8).unwrap();
+            assert_eq!(rows::and_count(tier, n, l, r, o).unwrap(), n);
+        }
+    }
+
+    // 2. Q37-shaped chain of 6 non-narrowing conjuncts (including merged bounds and VARCHAR IS NOT NULL)
+    //    with the most selective conjunct placed LAST in written order.
+    let mut w = Writer::default();
+    // c0: col0 == 0 (mostly true)
+    let c0 = {
+        let a = w.column(0, SqlType::INT);
+        let b = w.constant(SqlType::INT, &0i32.to_le_bytes());
+        w.call("EQ_INT", SqlType::BOOLEAN, &[a, b])
+    };
+    // c1: col1 != 0 (mostly true)
+    let c1 = {
+        let a = w.column(1, SqlType::INT);
+        let b = w.constant(SqlType::INT, &0i32.to_le_bytes());
+        w.call_flags("EQ_INT", flags::NEGATED, SqlType::BOOLEAN, &[a, b])
+    };
+    // c2 & c3: col2 >= 10 AND col2 < 50 (merged range bounds, mostly true)
+    let c2 = {
+        let a = w.column(2, SqlType::LONG);
+        let b = w.long(10);
+        w.call_flags("LT_LONG", flags::NEGATED, SqlType::BOOLEAN, &[a, b])
+    };
+    let c3 = {
+        let a = w.column(2, SqlType::LONG);
+        let b = w.long(50);
+        w.call("LT_LONG", SqlType::BOOLEAN, &[a, b])
+    };
+    // c4: col4 IS NOT NULL (VARCHAR)
+    let c4 = {
+        let a = w.column(4, SqlType::VARCHAR);
+        let null_v = w.null(SqlType::VARCHAR);
+        w.call_flags("EQ_VARCHAR", flags::NEGATED, SqlType::BOOLEAN, &[a, null_v])
+    };
+    // c5 (LAST!): col3 == 62 (selective: 0%, 2% sparse, 30% dense, or 100% all-pass)
+    let c5 = {
+        let a = w.column(3, SqlType::INT);
+        let b = w.constant(SqlType::INT, &62i32.to_le_bytes());
+        w.call("EQ_INT", SqlType::BOOLEAN, &[a, b])
+    };
+    let a0 = w.call("AND", SqlType::BOOLEAN, &[c0, c1]);
+    let a1 = w.call("AND", SqlType::BOOLEAN, &[a0, c2]);
+    let a2 = w.call("AND", SqlType::BOOLEAN, &[a1, c3]);
+    let a3 = w.call("AND", SqlType::BOOLEAN, &[a2, c4]);
+    let root = w.call("AND", SqlType::BOOLEAN, &[a3, c5]);
+    w.root(root);
+
+    const N: usize = 2048;
+    let make_batch = |mode: usize| {
+        let col0: Vec<i32> = (0..N)
+            .map(|i| {
+                if mode == 3 {
+                    0
+                } else if i % 17 == 0 {
+                    1
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let col1: Vec<i32> = (0..N)
+            .map(|i| {
+                if mode == 3 {
+                    1
+                } else if i % 23 == 0 {
+                    0
+                } else {
+                    1
+                }
+            })
+            .collect();
+        let col2: Vec<i64> = (0..N)
+            .map(|i| {
+                if mode == 3 {
+                    25
+                } else if i % 19 == 0 {
+                    99
+                } else {
+                    20 + (i % 20) as i64
+                }
+            })
+            .collect();
+        let col3: Vec<i32> = (0..N)
+            .map(|i| match mode {
+                0 => 0, // 0% empty chunk
+                1 => {
+                    if i % 64 == 5 {
+                        62
+                    } else {
+                        0
+                    }
+                } // 32/2048 = 1.56% (triggers sparse narrow)
+                2 => {
+                    if i % 3 == 0 {
+                        62
+                    } else {
+                        0
+                    }
+                } // 33% (stays dense)
+                _ => 62, // 100% all-pass
+            })
+            .collect();
+        let texts: Vec<Option<Vec<u8>>> = (0..N)
+            .map(|i| {
+                if mode != 3 && i % 29 == 0 {
+                    None
+                } else {
+                    Some(format!("https://example.com/p/{i}").into_bytes())
+                }
+            })
+            .collect();
+        let col4 = Column::varchar(&texts);
+        let oracle: Vec<u32> = (0..N)
+            .filter(|&i| {
+                col0[i] == 0
+                    && col1[i] != 0
+                    && (10..50).contains(&col2[i])
+                    && texts[i].is_some()
+                    && col3[i] == 62
+            })
+            .map(|i| i as u32)
+            .collect();
+        (col0, col1, col2, col3, col4, oracle)
+    };
+
+    for tier in tiers() {
+        let mut s = state_on(&w, tier, &tas);
+        s.open().unwrap();
+        // Verify all 4 modes (empty, sparse, dense, all-pass) and count-only mode match oracle.
+        for mode in 0..4 {
+            let (col0, col1, col2, col3, col4, oracle) = make_batch(mode);
+            let cols = [
+                fixed(SqlType::INT, &col0),
+                fixed(SqlType::INT, &col1),
+                fixed(SqlType::LONG, &col2),
+                fixed(SqlType::INT, &col3),
+                col4.desc(),
+            ];
+            let mut target = vec![u32::MAX; N];
+            let n = unsafe { s.filter(&cols, N, usize::MAX, 0, None, &mut target) }.unwrap();
+            target.truncate(n);
+            assert_eq!(target, oracle, "mode={mode} tier={tier:?}");
+
+            let _guard = rows::enter_count_only();
+            let count = unsafe { s.filter(&cols, N, usize::MAX, 0, None, &mut target) }.unwrap();
+            assert_eq!(count, oracle.len(), "count-only mode={mode} tier={tier:?}");
+        }
+
+        // Feed repeated sparse batches so adaptive ordering measures the all-light conjuncts and
+        // still produces exact results across every adaptive phase (Measure, Trial, Rest).
+        let (col0, col1, col2, col3, col4, oracle) = make_batch(1);
+        let cols = [
+            fixed(SqlType::INT, &col0),
+            fixed(SqlType::INT, &col1),
+            fixed(SqlType::LONG, &col2),
+            fixed(SqlType::INT, &col3),
+            col4.desc(),
+        ];
+        for batch in 0..64 {
+            let mut target = vec![u32::MAX; N];
+            let n = unsafe { s.filter(&cols, N, usize::MAX, 0, None, &mut target) }.unwrap();
+            target.truncate(n);
+            assert_eq!(target, oracle, "adaptive batch={batch} tier={tier:?}");
+        }
+    }
+}

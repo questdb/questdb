@@ -64,6 +64,10 @@ const PROBED_ROWS: usize = 64;
 /// Candidates that are fewer than one row in so many evaluate by row, rather than all
 /// rows in vector code over neighbouring ones.
 const FEW: usize = 4;
+/// Switch non-narrowing conjuncts from dense `Sel::All` to `Sel::Rows` when survivors drop to
+/// at most one row in `SPARSE_NARROW` (<= 6.25%, e.g. <= 128 of 2,048 rows), guaranteeing
+/// downstream sparse gather/scatter activation (`kept * 4 < rows`) with room to spare.
+const SPARSE_NARROW: usize = 16;
 /// The conjuncts that a set of them can name, and that change places.
 const MAX_NAMED: usize = u64::BITS as usize;
 /// Maximum range bounds merged into one column range test (stack-allocated, zero heap allocs).
@@ -657,6 +661,7 @@ pub unsafe fn select(
     if let Some(candidates) = candidates {
         let count = candidates.count(rows);
         if count == 0 {
+            rows::capture_empty(rows);
             return Ok(0);
         }
         if count * FEW < rows {
@@ -667,6 +672,19 @@ pub unsafe fn select(
             candidates.write(evaluator.tier(), rows, left)?;
             kept = Kept::Merged(0);
         }
+    }
+    let mut remaining = 0usize;
+    for (place, &at) in adaptive.order().iter().enumerate() {
+        let at = if is_written_order { place } else { at as usize };
+        let conjunct = conjunct(conjuncts, at)?;
+        if is_proven(proven, conjunct) {
+            continue;
+        }
+        let bit = 1u64.checked_shl(at as u32).unwrap_or(0);
+        if merged_followers & bit != 0 {
+            continue;
+        }
+        remaining += 1;
     }
     let mut sample: Option<Sample> = None;
     for (place, &at) in adaptive.order().iter().enumerate() {
@@ -679,6 +697,7 @@ pub unsafe fn select(
         if merged_followers & bit != 0 {
             continue;
         }
+        remaining -= 1;
         let instr = conjunct.instr;
         let is_narrowing = conjunct.traits.is_narrowing || batch.is_fallible(instr);
         if !matches!(kept, Kept::All) && is_narrowing {
@@ -687,48 +706,27 @@ pub unsafe fn select(
             sel = evaluator.narrow(before, rows, left)?;
             kept = Kept::All;
             if evaluator.sel(sel, rows)?.is_empty() {
-                if let Some(sample) = sample.take() {
-                    adaptive.record(sample.rows, sample.kept, sample.nanos);
-                } else {
-                    let unreached = timed
-                        .filter(|&timed| timed >= place)
-                        .and_then(|timed| adaptive.order().get(timed))
-                        .copied()
-                        .and_then(|at| {
-                            let at = at as usize;
-                            conjuncts.get(at).map(|c| (at, c))
-                        });
-                    if let Some((unreached_at, conjunct)) = unreached {
-                        let probed = evaluator.head(before, rows, PROBED_ROWS)?;
-                        let unreached_bit = 1u64.checked_shl(unreached_at as u32).unwrap_or(0);
-                        let members = if merged_leaders & unreached_bit != 0 {
-                            conjunct
-                                .bound
-                                .map(|b| unreached_bit | (b.group_mask & merged_followers))
-                        } else {
-                            None
-                        };
-                        let sample = match members {
-                            Some(members) => {
-                                // SAFETY: forwarded to the caller.
-                                unsafe {
-                                    time_merged(
-                                        conjuncts, members, probed, evaluator, batch, memory,
-                                    )
-                                }?
-                            }
-                            None => {
-                                // SAFETY: forwarded to the caller.
-                                unsafe { time(evaluator, conjunct.instr, probed, batch, memory) }?
-                            }
-                        };
-                        adaptive.record(sample.rows, sample.kept, sample.nanos);
-                    }
-                }
-                return Ok(0);
+                // SAFETY: forwarded to the caller.
+                return unsafe {
+                    exit_empty(
+                        adaptive,
+                        &mut sample,
+                        timed,
+                        place,
+                        before,
+                        rows,
+                        conjuncts,
+                        merged_leaders,
+                        merged_followers,
+                        evaluator,
+                        batch,
+                        memory,
+                    )
+                };
             }
+            sel = evaluator.compact_selection(sel)?;
         }
-        if merged_leaders & bit != 0 {
+        let kept_count: Option<usize> = if merged_leaders & bit != 0 {
             let group_mask = conjunct.bound.map_or(0, |b| b.group_mask);
             let members = bit | (group_mask & merged_followers);
             let start = (timed == Some(place)).then(Instant::now);
@@ -737,22 +735,29 @@ pub unsafe fn select(
                 unsafe { evaluate_merged(conjuncts, members, sel, evaluator, batch, memory) }?;
             match merged_out {
                 Some(out_instr) => {
-                    if let Some(start) = start {
+                    let timed_kept = if let Some(start) = start {
                         let nanos = start.elapsed().as_nanos() as u64;
+                        let own_kept = evaluator.count(sel, rows, memory.vector(out_instr)?)?;
                         sample = Some(Sample {
                             rows: evaluator.sel(sel, rows)?.len(),
-                            kept: evaluator.count(sel, rows, memory.vector(out_instr)?)?,
+                            kept: own_kept,
                             nanos,
                         });
-                    }
-                    merge_into_kept(
-                        evaluator.tier(),
+                        Some(own_kept)
+                    } else {
+                        None
+                    };
+                    merge_result(
+                        evaluator,
+                        sel,
                         rows,
                         out_instr,
+                        remaining > 0,
+                        timed_kept,
                         &mut kept,
                         &mut merged,
                         memory,
-                    )?;
+                    )?
                 }
                 None => {
                     // Fallback when a runtime bound cannot fold (e.g. `DOUBLE >= NaN`).
@@ -760,42 +765,124 @@ pub unsafe fn select(
                     let (member_instrs, member_count) = unsafe {
                         evaluate_merged_fallback(conjuncts, members, sel, evaluator, batch, memory)
                     }?;
-                    if let Some(start) = start {
+                    let timed_kept = if let Some(start) = start {
                         let nanos = start.elapsed().as_nanos() as u64;
                         let sel_rows = evaluator.sel(sel, rows)?;
-                        let kept_rows =
+                        let own_kept =
                             count_all_true(sel_rows, &member_instrs[..member_count], rows, memory)?;
-                        sample = Some(Sample { rows: sel_rows.len(), kept: kept_rows, nanos });
-                    }
-                    for &member_instr in &member_instrs[..member_count] {
-                        merge_into_kept(
-                            evaluator.tier(),
-                            rows,
-                            member_instr,
-                            &mut kept,
-                            &mut merged,
-                            memory,
-                        )?;
+                        sample = Some(Sample { rows: sel_rows.len(), kept: own_kept, nanos });
+                        Some(own_kept)
+                    } else {
+                        None
+                    };
+                    if remaining > 0 && matches!(sel, SelId::All) {
+                        let mut last_count = evaluator.sel(sel, rows)?.len();
+                        for (idx, &member_instr) in member_instrs[..member_count].iter().enumerate()
+                        {
+                            if idx + 1 == member_count {
+                                last_count = merge_and_count_into_kept(
+                                    evaluator.tier(),
+                                    rows,
+                                    member_instr,
+                                    &mut kept,
+                                    &mut merged,
+                                    memory,
+                                )?;
+                            } else {
+                                merge_into_kept(
+                                    evaluator.tier(),
+                                    rows,
+                                    member_instr,
+                                    &mut kept,
+                                    &mut merged,
+                                    memory,
+                                )?;
+                            }
+                        }
+                        Some(last_count)
+                    } else {
+                        let was_all = matches!(kept, Kept::All);
+                        for &member_instr in &member_instrs[..member_count] {
+                            merge_into_kept(
+                                evaluator.tier(),
+                                rows,
+                                member_instr,
+                                &mut kept,
+                                &mut merged,
+                                memory,
+                            )?;
+                        }
+                        if remaining > 0 {
+                            Some(if was_all {
+                                match timed_kept {
+                                    Some(n) => n,
+                                    None => {
+                                        evaluator.count(sel, rows, kept.rows(&merged, memory)?)?
+                                    }
+                                }
+                            } else {
+                                evaluator.count(sel, rows, kept.rows(&merged, memory)?)?
+                            })
+                        } else {
+                            None
+                        }
                     }
                 }
             }
-            continue;
-        }
-        if timed == Some(place) {
-            // SAFETY: forwarded to the caller.
-            sample = Some(unsafe { time(evaluator, instr, sel, batch, memory) }?);
         } else {
-            // SAFETY: forwarded to the caller.
-            unsafe { evaluator.evaluate_on(instr, sel, batch, memory) }?;
+            let timed_kept = if timed == Some(place) {
+                // SAFETY: forwarded to the caller.
+                let s = unsafe { time(evaluator, instr, sel, batch, memory) }?;
+                let own_kept = s.kept;
+                sample = Some(s);
+                Some(own_kept)
+            } else {
+                // SAFETY: forwarded to the caller.
+                unsafe { evaluator.evaluate_on(instr, sel, batch, memory) }?;
+                None
+            };
+            merge_result(
+                evaluator,
+                sel,
+                rows,
+                instr,
+                remaining > 0,
+                timed_kept,
+                &mut kept,
+                &mut merged,
+                memory,
+            )?
+        };
+        if let Some(kept_count) = kept_count {
+            let sel_len = evaluator.sel(sel, rows)?.len();
+            if kept_count == 0 {
+                // SAFETY: forwarded to the caller.
+                return unsafe {
+                    exit_empty(
+                        adaptive,
+                        &mut sample,
+                        timed,
+                        place + 1,
+                        sel,
+                        rows,
+                        conjuncts,
+                        merged_leaders,
+                        merged_followers,
+                        evaluator,
+                        batch,
+                        memory,
+                    )
+                };
+            }
+            if kept_count == sel_len {
+                kept = Kept::All;
+            } else if matches!(sel, SelId::Pool(_)) || kept_count * SPARSE_NARROW <= rows {
+                let left = kept.rows(&merged, memory)?;
+                sel = evaluator.narrow(sel, rows, left)?;
+                sel = evaluator.compact_selection(sel)?;
+                kept = Kept::All;
+            }
         }
-        merge_into_kept(
-            evaluator.tier(),
-            rows,
-            instr,
-            &mut kept,
-            &mut merged,
-            memory,
-        )?;
     }
     if let Some(sample) = sample {
         adaptive.record(sample.rows, sample.kept, sample.nanos);
@@ -953,6 +1040,124 @@ fn merge_into_kept(
     rows::logic(tier, true, rows, left, right, out)?;
     *kept = Kept::Merged(to);
     Ok(())
+}
+
+/// Merges `instr` into `kept` over `Sel::All(rows)` and returns the count of true rows in one pass.
+fn merge_and_count_into_kept(
+    tier: Tier,
+    rows: usize,
+    instr: u16,
+    kept: &mut Kept,
+    merged: &mut [Vector; 2],
+    memory: &Memory,
+) -> KernelResult<usize> {
+    let [first, second] = merged;
+    let (left, out, to) = match *kept {
+        Kept::All => {
+            *kept = Kept::Instr(instr);
+            return rows::count(tier, memory.vector(instr)?, Sel::All(rows));
+        }
+        Kept::Instr(left) => (memory.vector(left)?, first, 0),
+        Kept::Merged(0) => (&*first, second, 1),
+        Kept::Merged(_) => (&*second, first, 0),
+    };
+    let right = memory.vector(instr)?;
+    let count = rows::and_count(tier, rows, left, right, out)?;
+    *kept = Kept::Merged(to);
+    Ok(count)
+}
+
+/// Merges a single evaluated conjunct `instr` into `kept` and, when `needs_count`, returns the
+/// surviving row count on `sel`.
+#[allow(clippy::too_many_arguments)]
+fn merge_result(
+    evaluator: &Evaluator,
+    sel: SelId,
+    rows: usize,
+    instr: u16,
+    needs_count: bool,
+    timed_kept: Option<usize>,
+    kept: &mut Kept,
+    merged: &mut [Vector; 2],
+    memory: &Memory,
+) -> KernelResult<Option<usize>> {
+    if !needs_count {
+        merge_into_kept(evaluator.tier(), rows, instr, kept, merged, memory)?;
+        return Ok(None);
+    }
+    if matches!(*kept, Kept::All) {
+        *kept = Kept::Instr(instr);
+        let count = match timed_kept {
+            Some(n) => n,
+            None => evaluator.count(sel, rows, memory.vector(instr)?)?,
+        };
+        return Ok(Some(count));
+    }
+    let count = if matches!(sel, SelId::All) {
+        merge_and_count_into_kept(evaluator.tier(), rows, instr, kept, merged, memory)?
+    } else {
+        merge_into_kept(evaluator.tier(), rows, instr, kept, merged, memory)?;
+        evaluator.count(sel, rows, kept.rows(merged, memory)?)?
+    };
+    Ok(Some(count))
+}
+
+/// Records any active sample (or probes an unreached timed conjunct at or after `unreached_from`)
+/// and terminates an empty filter batch cleanly.
+///
+/// # Safety
+/// As for [`Evaluator::evaluate`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn exit_empty(
+    adaptive: &mut Adaptive,
+    sample: &mut Option<Sample>,
+    timed: Option<usize>,
+    unreached_from: usize,
+    before_sel: SelId,
+    rows: usize,
+    conjuncts: &[Conjunct],
+    merged_leaders: u64,
+    merged_followers: u64,
+    evaluator: &mut Evaluator,
+    batch: &Batch,
+    memory: &mut Memory,
+) -> KernelResult<usize> {
+    rows::capture_empty(rows);
+    if let Some(sample) = sample.take() {
+        adaptive.record(sample.rows, sample.kept, sample.nanos);
+    } else {
+        let unreached = timed
+            .filter(|&timed| timed >= unreached_from)
+            .and_then(|timed| adaptive.order().get(timed))
+            .copied()
+            .and_then(|at| {
+                let at = at as usize;
+                conjuncts.get(at).map(|c| (at, c))
+            });
+        if let Some((unreached_at, conjunct)) = unreached {
+            let probed = evaluator.head(before_sel, rows, PROBED_ROWS)?;
+            let unreached_bit = 1u64.checked_shl(unreached_at as u32).unwrap_or(0);
+            let members = if merged_leaders & unreached_bit != 0 {
+                conjunct
+                    .bound
+                    .map(|b| unreached_bit | (b.group_mask & merged_followers))
+            } else {
+                None
+            };
+            let sample = match members {
+                Some(members) => {
+                    // SAFETY: forwarded to the caller.
+                    unsafe { time_merged(conjuncts, members, probed, evaluator, batch, memory) }?
+                }
+                None => {
+                    // SAFETY: forwarded to the caller.
+                    unsafe { time(evaluator, conjunct.instr, probed, batch, memory) }?
+                }
+            };
+            adaptive.record(sample.rows, sample.kept, sample.nanos);
+        }
+    }
+    Ok(0)
 }
 
 /// Evaluates all bounds in `members` (same column and stored type) in one range test, writing

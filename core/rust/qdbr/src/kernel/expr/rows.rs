@@ -40,7 +40,7 @@
 use std::cell::Cell as StdCell;
 use std::marker::PhantomData;
 use std::simd::cmp::SimdPartialEq;
-use std::simd::num::SimdFloat;
+use std::simd::num::{SimdFloat, SimdUint};
 use std::simd::{u8x64, Mask, Select};
 
 use crate::allocator::AcVec;
@@ -177,6 +177,15 @@ fn active_capture_ptr() -> Option<*mut FilterMaskCapture> {
         FilterMode::CaptureMask(ptr) => Some(ptr),
         _ => None,
     })
+}
+
+/// Records an empty slice of `rows` rows in any active filter mask capture.
+#[inline(always)]
+pub fn capture_empty(rows: usize) {
+    if let Some(capture_ptr) = active_capture_ptr() {
+        // SAFETY: caller of `enter_capture_mask` keeps `capture_ptr` live on this thread.
+        unsafe { (*capture_ptr).fill_const(false, rows) };
+    }
 }
 
 /// The test of a BOOLEAN condition: Java reads a BOOLEAN as `byte == 1`.
@@ -412,13 +421,17 @@ impl SimdTask for CountTrue<'_> {
                     KernelError::invalid("a condition of fewer rows than the batch")
                 })?;
                 let (words, tail) = values.as_chunks::<WORD>();
-                for word in words {
-                    total += holds(word).count_ones() as usize;
+                let one = u8x64::splat(1);
+                let zero = u8x64::splat(0);
+                for block in words.chunks(255) {
+                    let mut acc = zero;
+                    for word in block {
+                        acc += u8x64::from_array(*word).simd_eq(one).select(one, zero);
+                    }
+                    total += acc.cast::<u16>().reduce_sum() as usize;
                 }
-                if !tail.is_empty() {
-                    let mut last = [0u8; WORD];
-                    last[..tail.len()].copy_from_slice(tail);
-                    total += (holds(&last) & first_rows(tail.len())).count_ones() as usize;
+                for &v in tail {
+                    total += usize::from(v == 1);
                 }
             }
             Sel::Rows(selected) => {
@@ -744,6 +757,138 @@ pub fn logic(
         map_bytes(tier, rows, [left, right], out, |a, b| {
             ((a == 1) | (b == 1)) as u8
         })
+    }
+}
+
+/// Writes the BOOLEAN AND of `left` and `right` for `rows` rows into `out` and returns the
+/// number of rows where the result is true (`== 1`), in a single SIMD pass.
+pub fn and_count(
+    tier: Tier,
+    rows: usize,
+    left: &Vector,
+    right: &Vector,
+    out: &mut Vector,
+) -> KernelResult<usize> {
+    if left.is_scalar() && right.is_scalar() {
+        let bit = ((left.first::<u8>()? == 1) & (right.first::<u8>()? == 1)) as u8;
+        out.set_scalar(bit)?;
+        return Ok(if bit == 1 { rows } else { 0 });
+    }
+    if left.is_scalar() {
+        if left.first::<u8>()? != 1 {
+            out.set_scalar(0u8)?;
+            return Ok(0);
+        }
+        let src = right
+            .values::<u8>()?
+            .get(..rows)
+            .ok_or_else(|| KernelError::invalid("a condition of fewer rows than the batch"))?;
+        let dst = out.dense::<u8>(rows)?;
+        return Ok(dispatch(tier, CopyCountTrue { src, dst }));
+    }
+    if right.is_scalar() {
+        if right.first::<u8>()? != 1 {
+            out.set_scalar(0u8)?;
+            return Ok(0);
+        }
+        let src = left
+            .values::<u8>()?
+            .get(..rows)
+            .ok_or_else(|| KernelError::invalid("a condition of fewer rows than the batch"))?;
+        let dst = out.dense::<u8>(rows)?;
+        return Ok(dispatch(tier, CopyCountTrue { src, dst }));
+    }
+    let left_vals = left
+        .values::<u8>()?
+        .get(..rows)
+        .ok_or_else(|| KernelError::invalid("a condition of fewer rows than the batch"))?;
+    let right_vals = right
+        .values::<u8>()?
+        .get(..rows)
+        .ok_or_else(|| KernelError::invalid("a condition of fewer rows than the batch"))?;
+    let dst = out.dense::<u8>(rows)?;
+    Ok(dispatch(
+        tier,
+        AndCountTrue { left: left_vals, right: right_vals, dst },
+    ))
+}
+
+struct CopyCountTrue<'a> {
+    src: &'a [u8],
+    dst: &'a mut [u8],
+}
+
+impl SimdTask for CopyCountTrue<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _simd: S) -> usize {
+        let Self { src, dst } = self;
+        let one = u8x64::splat(1);
+        let zero = u8x64::splat(0);
+        let (s_chunks, s_tail) = src.as_chunks::<WORD>();
+        let (d_chunks, d_tail) = dst.as_chunks_mut::<WORD>();
+        let mut total = 0usize;
+        for (s_block, d_block) in s_chunks.chunks(255).zip(d_chunks.chunks_mut(255)) {
+            let mut acc = zero;
+            for (sv, dv) in s_block.iter().zip(d_block.iter_mut()) {
+                let bits = u8x64::from_array(*sv).simd_eq(one).select(one, zero);
+                *dv = bits.to_array();
+                acc += bits;
+            }
+            total += acc.cast::<u16>().reduce_sum() as usize;
+        }
+        for (&sv, dv) in s_tail.iter().zip(d_tail.iter_mut()) {
+            let bit = u8::from(sv == 1);
+            *dv = bit;
+            total += bit as usize;
+        }
+        total
+    }
+}
+
+struct AndCountTrue<'a> {
+    left: &'a [u8],
+    right: &'a [u8],
+    dst: &'a mut [u8],
+}
+
+impl SimdTask for AndCountTrue<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _simd: S) -> usize {
+        let Self { left, right, dst } = self;
+        let one = u8x64::splat(1);
+        let zero = u8x64::splat(0);
+        let (l_chunks, l_tail) = left.as_chunks::<WORD>();
+        let (r_chunks, r_tail) = right.as_chunks::<WORD>();
+        let (d_chunks, d_tail) = dst.as_chunks_mut::<WORD>();
+        let mut total = 0usize;
+        let mut at = 0usize;
+        while at < d_chunks.len() {
+            let end = (at + 255).min(d_chunks.len());
+            let mut acc = zero;
+            for ((lv, rv), dv) in l_chunks[at..end]
+                .iter()
+                .zip(&r_chunks[at..end])
+                .zip(&mut d_chunks[at..end])
+            {
+                let mask =
+                    u8x64::from_array(*lv).simd_eq(one) & u8x64::from_array(*rv).simd_eq(one);
+                let bits = mask.select(one, zero);
+                *dv = bits.to_array();
+                acc += bits;
+            }
+            total += acc.cast::<u16>().reduce_sum() as usize;
+            at = end;
+        }
+        for ((&lv, &rv), dv) in l_tail.iter().zip(r_tail).zip(d_tail.iter_mut()) {
+            let bit = u8::from(lv == 1 && rv == 1);
+            *dv = bit;
+            total += bit as usize;
+        }
+        total
     }
 }
 

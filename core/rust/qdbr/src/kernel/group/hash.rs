@@ -2175,7 +2175,7 @@ pub struct Grouping {
     /// Known upper bound on distinct group keys (e.g., static SYMBOL dictionary count + 1), or 0.
     key_cardinality_bound: AtomicU64,
     pub(super) limits: Limits,
-    consumer: RwLock<FusedConsumer>,
+    pub(super) consumer: RwLock<FusedConsumer>,
     /// First `CellError` recorded by a fused consumer worker (write-once per execution).
     fused_failure: Mutex<CellErrors>,
     rounds: Rounds<Found, Merge, Grouped>,

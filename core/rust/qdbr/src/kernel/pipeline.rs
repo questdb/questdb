@@ -163,6 +163,8 @@ pub struct Pipeline {
     batch_bytes: usize,
     /// Total rows pushed into a trailing [`Step::GroupPush`] during the current input batch.
     group_pushed_rows: u64,
+    /// Scratch buffer for per-column `group_lasting` flags when column count exceeds stack room.
+    lasting_scratch: AcVec<u8>,
     stages: AcVec<Stage>,
 }
 
@@ -255,6 +257,7 @@ impl Renew for Pipeline {
     fn renew(&mut self, excess: &mut Excess) {
         self.columns.renew(excess);
         (self.rows, self.batch_bytes, self.group_pushed_rows) = (0, 0, 0);
+        self.lasting_scratch.renew(excess);
         self.stages.iter_mut().for_each(|stage| stage.renew(excess));
         self.stop();
     }
@@ -303,6 +306,7 @@ impl Pipeline {
             rows: 0,
             batch_bytes: 0,
             group_pushed_rows: 0,
+            lasting_scratch: AcVec::new_in(allocator.clone()),
             stages: AcVec::new_in(allocator.clone()),
         }
     }
@@ -452,12 +456,41 @@ impl Pipeline {
                     } else {
                         Tokens::From(base)
                     };
-                    // StageFew copies variable-width texts into stage-owned buffers reused on later
-                    // batches, so never treat columns coming through Active::Few as lasting.
-                    let group_lasting = if before.iter().any(|s| matches!(s.active, Active::Few)) {
-                        &[][..]
-                    } else {
+                    // StageFew keeps pass-through pipeline input columns pointing at `self.columns`
+                    // (only replacing `desc.index`), while materialized columns (`Source::Values`)
+                    // live in stage-owned buffers reused on later batches. Preserve `lasting[i]`
+                    // only for columns whose storage still matches `self.columns`.
+                    let mut lasting_stack = [0u8; 64];
+                    let group_lasting: &[u8] = if lasting.is_empty()
+                        || !before.iter().any(|s| matches!(s.active, Active::Few))
+                    {
                         lasting
+                    } else if !lasting.iter().any(|&f| f != 0) {
+                        &[]
+                    } else {
+                        let count = columns.len().min(lasting.len());
+                        let buf: &mut [u8] = if count <= lasting_stack.len() {
+                            &mut lasting_stack[..count]
+                        } else {
+                            self.lasting_scratch.clear();
+                            self.lasting_scratch.resize(count, 0)?;
+                            &mut self.lasting_scratch[..]
+                        };
+                        for (i, slot) in buf.iter_mut().enumerate() {
+                            if lasting[i] != 0 {
+                                let desc = &columns[i];
+                                let is_input = self
+                                    .columns
+                                    .get(i)
+                                    .is_some_and(|own| few::is_same_column(own, desc))
+                                    || self
+                                        .columns
+                                        .iter()
+                                        .any(|own| few::is_same_column(own, desc));
+                                *slot = u8::from(is_input);
+                            }
+                        }
+                        buf
                     };
                     let group_input = GroupInput { columns, rows, tokens, lasting: group_lasting };
                     let active_mask =

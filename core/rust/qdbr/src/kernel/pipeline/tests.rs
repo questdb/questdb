@@ -2134,3 +2134,244 @@ fn tail_group_push_fuses_filter_project_empty_all_filtered_tokens_and_errors() {
     drop(flt_state);
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn stage_few_preserves_group_lasting_for_input_columns_only() {
+    use crate::kernel::agg::create::Function;
+    use crate::kernel::group::{AggregateCall, GroupDriver, GroupReader, GroupSpec, Grouping};
+    use std::sync::Arc;
+
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0x637_0001);
+
+    // 1. Highly selective Filter (~2% pass -> guaranteed Active::Few accumulation) -> Project
+    //    (pass-through VARCHAR col0 + computed VARCHAR `concat(col0, '_x')` col1) -> GroupPush.
+    //    Pass `lasting = [1, 1]` (deliberately flagging computed col1 too) to verify that
+    //    `Pipeline` preserves `lasting[0] = 1` for the pass-through input column while clearing
+    //    `lasting[1] = 0` for the StageFew-materialized computed column so multi-batch reuse
+    //    never reads overwritten StageFew arena bytes.
+    let total_rows = 4_096usize;
+    let mut rows = Vec::with_capacity(total_rows);
+    let mut expected: std::collections::BTreeMap<(Vec<u8>, Vec<u8>), i64> =
+        std::collections::BTreeMap::new();
+    for r in 0..total_rows {
+        let pass = r % 50 == 7;
+        let text = format!(
+            "  https://questdb.io/url/{:04}/{}  ",
+            r % 19,
+            "a".repeat(96)
+        );
+        if pass {
+            let k0 = text.as_bytes().to_vec();
+            let k1 = text.trim().as_bytes().to_vec();
+            *expected.entry((k0, k1)).or_insert(0) += 1;
+        }
+        rows.push(vec![Some(text.into_bytes()), Some(vec![u8::from(pass)])]);
+    }
+    let rel = Relation::new(vec![SqlType::VARCHAR, SqlType::BOOLEAN], rows, 1, &mut rng);
+    let batch = rel.batch(&rel.rows, &mut rng);
+
+    let mut fw = Writer::default();
+    let f_col = fw.column(1, SqlType::BOOLEAN);
+    fw.root(f_col);
+    let mut flt_state = state(&fw, &tas);
+    flt_state.open().unwrap();
+
+    let mut pw = Writer::default();
+    let p_c0 = pw.column(0, SqlType::VARCHAR);
+    let trimmed = pw.call("TRIM", SqlType::VARCHAR, &[p_c0]);
+    pw.root(trimmed);
+    let mut proj_state = state(&pw, &tas);
+    proj_state.open().unwrap();
+    let proj_cols = [0i32, !0i32];
+
+    let calls = [AggregateCall {
+        function: Function::CountStar,
+        args: &[],
+        result: SqlType::LONG,
+        params: &[],
+        condition: None,
+        position: 0,
+    }];
+    let spec = Arc::try_new_in(
+        GroupSpec::new(
+            &[(0u32, SqlType::VARCHAR), (1u32, SqlType::VARCHAR)],
+            &calls,
+            &allocator,
+        )
+        .unwrap(),
+        allocator.clone(),
+    )
+    .unwrap();
+    let grouping = Grouping::new(Arc::clone(&spec), 1, 0, 0, &allocator).unwrap();
+    let mut driver = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+    let mut pipeline = Pipeline::new(&allocator);
+    let mut target = RowBatch::new(&allocator);
+    let flt_ptr = &raw mut flt_state;
+    let proj_ptr = &raw mut proj_state;
+    let grp_ptr = &raw const grouping;
+    let drv_ptr = &raw mut driver;
+    let lasting = [1u8, 1u8];
+
+    let mut step = |at: usize| -> KernelResult<Step<'_>> {
+        match at {
+            0 => Ok(Step::Filter { state: unsafe { &mut *flt_ptr }, share: 0 }),
+            1 => Ok(Step::Project {
+                state: Some(unsafe { &mut *proj_ptr }),
+                share: 0,
+                columns: &proj_cols,
+            }),
+            2 => Ok(Step::GroupPush {
+                grouping: unsafe { &*grp_ptr },
+                driver: unsafe { &mut *drv_ptr },
+                lasting: &lasting,
+                first_token: 0,
+                is_backward: false,
+            }),
+            _ => Err(KernelError::invalid("unexpected step")),
+        }
+    };
+
+    // Push the batch twice so StageFew reuses its Value buffers across batches.
+    for _ in 0..2 {
+        unsafe { pipeline.begin(&batch.descs, total_rows, 3, UNLIMITED) }.unwrap();
+        loop {
+            let p = unsafe { pipeline.next(&mut step, all_rows(Lifetime::Batch), &mut target) }
+                .unwrap();
+            if p == Progress::NeedsInput {
+                break;
+            }
+            assert_eq!(p, Progress::NotDone);
+        }
+    }
+    grouping.finish(&mut driver).unwrap();
+    while grouping.next_round().unwrap() > 0 {}
+    let mut reader = GroupReader::new(Arc::clone(&spec), None, &allocator).unwrap();
+    let mut out_batch = RowBatch::new(&allocator);
+    let mut actual: std::collections::BTreeMap<(Vec<u8>, Vec<u8>), i64> =
+        std::collections::BTreeMap::new();
+    for part in 0..grouping.parts().unwrap() {
+        reader.begin(part);
+        loop {
+            let p = unsafe { reader.next(&grouping, &mut out_batch) }.unwrap();
+            let n = out_batch.rows();
+            if n > 0 {
+                let decoded = read(out_batch.columns(), n);
+                for row in decoded {
+                    let k0 = row[0].clone().unwrap();
+                    let k1 = row[1].clone().unwrap();
+                    let cnt =
+                        i64::from_le_bytes(row[2].as_ref().unwrap().as_slice().try_into().unwrap());
+                    actual.insert((k0, k1), cnt);
+                }
+            }
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+    }
+    let doubled_expected: std::collections::BTreeMap<_, _> =
+        expected.into_iter().map(|(k, v)| (k, v * 2)).collect();
+    assert_eq!(actual, doubled_expected);
+
+    drop((
+        out_batch, reader, target, pipeline, driver, grouping, spec, proj_state, flt_state,
+    ));
+
+    // 2. Verify zero-copy RSS savings through StageFew when `lasting = [1]` vs `lasting = [0]`,
+    //    and exercise `lasting_scratch` (> 64 columns).
+    let run_lasting_rss = |lasting_flag: u8, extra_cols: usize| -> usize {
+        let sub_tas = TestAllocatorState::new();
+        let sub_alloc = sub_tas.allocator();
+        let mut sub_rng = StdRng::seed_from_u64(0x637_0002);
+        let n_rows = 4_096usize;
+        let mut types = vec![SqlType::VARCHAR, SqlType::BOOLEAN];
+        types.resize(2 + extra_cols, SqlType::INT);
+        let mut r_data = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            let pass = r % 16 == 3; // 256 distinct 512-byte keys (~128 KiB payload!)
+            let mut row = Vec::with_capacity(2 + extra_cols);
+            row.push(Some(format!("url/{r:06}/{}", "z".repeat(500)).into_bytes()));
+            row.push(Some(vec![u8::from(pass)]));
+            for _ in 0..extra_cols {
+                row.push(Some(0i32.to_le_bytes().to_vec()));
+            }
+            r_data.push(row);
+        }
+        let rel = Relation::new(types, r_data, 1, &mut sub_rng);
+        let batch = rel.batch(&rel.rows, &mut sub_rng);
+
+        let mut fw = Writer::default();
+        let f_col = fw.column(1, SqlType::BOOLEAN);
+        fw.root(f_col);
+        let mut flt = state(&fw, &sub_tas);
+        flt.open().unwrap();
+
+        let calls = [AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        }];
+        let spec = Arc::try_new_in(
+            GroupSpec::new(&[(0u32, SqlType::VARCHAR)], &calls, &sub_alloc).unwrap(),
+            sub_alloc.clone(),
+        )
+        .unwrap();
+        let grouping = Grouping::new(Arc::clone(&spec), 1, 0, 0, &sub_alloc).unwrap();
+        let mut driver = GroupDriver::new(Arc::clone(&spec), &sub_alloc).unwrap();
+        let mut pipe = Pipeline::new(&sub_alloc);
+        let mut tgt = RowBatch::new(&sub_alloc);
+        let mut last = vec![0u8; 2 + extra_cols];
+        last[0] = lasting_flag;
+
+        let flt_p = &raw mut flt;
+        let grp_p = &raw const grouping;
+        let drv_p = &raw mut driver;
+        let mut step = |at: usize| -> KernelResult<Step<'_>> {
+            match at {
+                0 => Ok(Step::Filter { state: unsafe { &mut *flt_p }, share: 0 }),
+                1 => Ok(Step::GroupPush {
+                    grouping: unsafe { &*grp_p },
+                    driver: unsafe { &mut *drv_p },
+                    lasting: &last,
+                    first_token: 0,
+                    is_backward: false,
+                }),
+                _ => Err(KernelError::invalid("unexpected step")),
+            }
+        };
+        unsafe { pipe.begin(&batch.descs, n_rows, 2, UNLIMITED) }.unwrap();
+        loop {
+            let p = unsafe { pipe.next(&mut step, all_rows(Lifetime::Batch), &mut tgt) }.unwrap();
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+        assert_eq!(pipe.group_pushed_rows(), 256);
+        let rss = sub_tas.rss_mem_used();
+        drop((tgt, pipe, driver, grouping, spec, flt));
+        assert_eq!(sub_tas.rss_mem_used(), 0);
+        rss
+    };
+
+    let rss_copy = run_lasting_rss(0, 0);
+    let rss_lasting = run_lasting_rss(1, 0);
+    // 256 * ~512B = ~131 KiB saved when StageFew preserves `lasting[0] = 1`.
+    assert!(
+        rss_lasting + 100_000 < rss_copy,
+        "expected lasting=1 through StageFew to avoid copying ~131 KiB of VARCHAR keys (copy={rss_copy}, lasting={rss_lasting})"
+    );
+    // Also exercise `lasting_scratch` heap fallback (> 64 columns).
+    let rss_wide_copy = run_lasting_rss(0, 68);
+    let rss_wide_lasting = run_lasting_rss(1, 68);
+    assert!(
+        rss_wide_lasting + 100_000 < rss_wide_copy,
+        "expected lasting_scratch (>64 cols) to avoid copying VARCHAR keys (copy={rss_wide_copy}, lasting={rss_wide_lasting})"
+    );
+
+    assert_eq!(tas.rss_mem_used(), 0);
+}

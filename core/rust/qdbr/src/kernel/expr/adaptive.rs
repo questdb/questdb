@@ -264,12 +264,20 @@ impl Adaptive {
     /// the round when none does.
     fn choose(&mut self) {
         self.sample = Sample::NONE;
-        for first in (0..self.order.len()).rev() {
-            if let Some(second) = self.next_movable(first) {
-                let is_free = !self.is_narrowing(first) && !self.is_narrowing(second);
-                if is_free && self.stats(second).1 < PROMISE * self.stats(first).1 {
-                    self.order.swap(first, second);
+        loop {
+            let mut swapped = false;
+            for first in (0..self.order.len()).rev() {
+                if let Some(second) = self.next_movable(first) {
+                    let is_free = !self.is_narrowing(first) && !self.is_narrowing(second);
+                    if is_free && self.stats(second).1 < PROMISE * self.stats(first).1 {
+                        self.order.swap(first, second);
+                        swapped = true;
+                        self.has_moved = true;
+                    }
                 }
+            }
+            if !swapped {
+                break;
             }
         }
         let mut best = (PROMISE, None);
@@ -356,20 +364,21 @@ impl Adaptive {
             .is_narrowing
     }
 
-    /// The first place from `from` on whose conjunct moves with others, one of
-    /// which narrows: any other order takes the same time.
+    /// The first place from `from` on whose conjunct moves with at least one other conjunct:
+    /// even light conjuncts benefit from ordering more-selective predicates earlier so empty
+    /// chunks short-circuit and sparse batches narrow before reading later columns.
     fn next_measured(&self, from: usize) -> Option<usize> {
         let mut start = 0;
         while start < self.order.len() {
             // the places of a run, which starts anywhere
-            let mut run = (start, 0, false);
+            let mut run = (start, 0usize);
             let mut at = Some(start);
             while let Some(place) = at {
-                run = (place, run.1 + 1, run.2 || self.is_narrowing(place));
+                run = (place, run.1 + 1);
                 at = self.next_movable(place);
             }
-            let (end, count, has_narrowing) = run;
-            if count > 1 && has_narrowing && end >= from {
+            let (end, count) = run;
+            if count > 1 && end >= from {
                 return (from.max(start)..=end).find(|&place| !self.is_skipped(self.order[place]));
             }
             start = end + 1;

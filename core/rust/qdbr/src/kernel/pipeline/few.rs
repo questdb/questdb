@@ -124,7 +124,7 @@ fn mapping_of(column: &ColumnDesc) -> Mapping {
 }
 
 /// Whether both are the same column but for its rows.
-fn is_same_column(a: &ColumnDesc, b: &ColumnDesc) -> bool {
+pub(super) fn is_same_column(a: &ColumnDesc, b: &ColumnDesc) -> bool {
     let storage = |of: &ColumnDesc| {
         let values = (of.data, of.data_size, of.aux, of.aux_size);
         (

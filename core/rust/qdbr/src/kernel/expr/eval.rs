@@ -294,6 +294,20 @@ impl Selections {
         self.depth = self.depth.min(depth as usize);
     }
 
+    /// Moves selection `id` to slot `0` and drops any earlier buffers above it so repeated
+    /// top-level filter narrowings reuse at most two selection buffers.
+    fn compact_top(&mut self, id: u32) -> KernelResult<u32> {
+        let idx = id as usize;
+        if idx >= self.depth || idx >= self.buffers.len() {
+            return Err(KernelError::invalid(format!("no selection {id}")));
+        }
+        if idx != 0 {
+            self.buffers.swap(0, idx);
+        }
+        self.depth = 1;
+        Ok(0)
+    }
+
     fn renew(&mut self, excess: &mut Excess) {
         self.depth = 0;
         self.buffers
@@ -663,6 +677,14 @@ impl Evaluator {
         let (sel, buffer) = self.sel_and_top(sel, rows, id)?;
         rows::split::<u8, _>(tier, condition, sel, rows::holds, buffer, None)?;
         Ok(SelId::Pool(id))
+    }
+
+    /// Moves a top-level pooled selection into slot `0` and discards older filter selections.
+    pub(super) fn compact_selection(&mut self, sel: SelId) -> KernelResult<SelId> {
+        match sel {
+            SelId::All => Ok(SelId::All),
+            SelId::Pool(id) => Ok(SelId::Pool(self.selections.compact_top(id)?)),
+        }
     }
 
     /// Pushes a new selection buffer filled directly by `fill`.

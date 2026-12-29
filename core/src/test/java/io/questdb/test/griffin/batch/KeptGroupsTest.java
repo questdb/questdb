@@ -529,6 +529,104 @@ public class KeptGroupsTest extends AbstractKeptMemoryTest {
         });
     }
 
+    /**
+     * Verifies Q37/Q38-shaped selective multi-conjunct filtering, {@code StageFew} lasting-page
+     * preservation on {@code VARCHAR} keys, and warm multi-driver {@code HashGroups} + {@code FusedTopN}
+     * worker reuse across consecutive executions, {@code toTop()}, empty results, and OOM recovery.
+     */
+    @Test
+    public void testParallelFusedTopNSelectiveFilterWarmReuseAndIdleTrim() throws Exception {
+        assertOnWorkers((engine, compiler, context) -> {
+            engine.execute("""
+                    CREATE TABLE hits_small AS (
+                        SELECT
+                            CASE WHEN x % 64 = 3 THEN 62 ELSE (x % 50)::INT END counter_id,
+                            (10 + (x % 30))::INT event_date,
+                            CASE WHEN x % 19 = 0 THEN 1 ELSE 0 END is_refresh,
+                            CASE WHEN x % 17 = 0 THEN 0 ELSE 1 END is_link,
+                            CASE WHEN x % 23 = 0 THEN 1 ELSE 0 END is_download,
+                            CASE WHEN x % 31 = 0 THEN NULL::VARCHAR
+                                 ELSE ('https://questdb.io/hits/path/' || (x % 2_000) || '/payload_abcdefghijklmnopqrstuvwxyz')::VARCHAR
+                            END url,
+                            timestamp_sequence(0, 8_640_000L) ts
+                        FROM long_sequence(120_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", context);
+            final String sql = """
+                    SELECT url, count(*) c
+                    FROM hits_small
+                    WHERE is_refresh = 0
+                      AND is_link <> 0
+                      AND is_download = 0
+                      AND event_date >= 10
+                      AND event_date <= 40
+                      AND url IS NOT NULL
+                      AND counter_id = $1::LONG
+                    GROUP BY url
+                    ORDER BY c DESC, url
+                    LIMIT 10""";
+            final String expected62 = legacyRows(sql, 62, compiler, context);
+            final String expectedEmpty = legacyRows(sql, 999_999, compiler, context);
+            Assert.assertFalse("expected non-empty Q37 result", expected62.isEmpty());
+            Assert.assertEquals("expected empty result for missing counter_id", "", expectedEmpty);
+
+            final long before = operatorMemory();
+            try (RecordCursorFactory factory = compile(sql, compiler, context)) {
+                final long compiled = idleMemory();
+                // 1. Repeated hot executions with matching and empty-chunk binds stay exact and within MAX_IDLE_BYTES.
+                for (int i = 0; i < 4; i++) {
+                    context.getBindVariableService().setLong(0, 62);
+                    Assert.assertEquals("iter=" + i, expected62, rows(factory, context));
+                    final long idle = idleMemory() - compiled;
+                    Assert.assertTrue("iter=" + i + " idle=" + idle, idle <= MAX_IDLE_BYTES);
+                }
+                // Empty-chunk short-circuit pass followed by matching pass.
+                context.getBindVariableService().setLong(0, 999_999);
+                Assert.assertEquals("empty bind", expectedEmpty, rows(factory, context));
+                Assert.assertTrue("idle after empty", idleMemory() - compiled <= MAX_IDLE_BYTES);
+
+                // 2. cursor.toTop() on warm parallel FusedTopN.
+                context.getBindVariableService().setLong(0, 62);
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    final StringSink pass1 = new StringSink();
+                    CursorPrinter.println(cursor, factory.getMetadata(), pass1, false, false);
+                    Assert.assertEquals("toTop pass 1", expected62, pass1.toString().stripTrailing());
+                    cursor.toTop();
+                    final StringSink pass2 = new StringSink();
+                    CursorPrinter.println(cursor, factory.getMetadata(), pass2, false, false);
+                    Assert.assertEquals("toTop pass 2", expected62, pass2.toString().stripTrailing());
+                }
+                Assert.assertTrue("idle after toTop", idleMemory() - compiled <= MAX_IDLE_BYTES);
+
+                // 3. Tight memory limit fails cleanly without leaking and leaves factory reusable.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_024);
+                try (
+                        MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
+                        SqlExecutionContextImpl failing = new SqlExecutionContextImpl(engine, 4)
+                ) {
+                    failing.with(context.getSecurityContext(), context.getBindVariableService(), null, -1, null);
+                    failing.setMemoryTracker(tracker);
+                    failing.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursor c = factory.getCursor(failing)) {
+                        while (c.hasNext()) {
+                            // hits memory limit
+                        }
+                        Assert.fail("expected OOM on Q37 FusedTopN");
+                    } catch (CairoException expectedOom) {
+                        Assert.assertTrue(expectedOom.getFlyweightMessage().toString(), expectedOom.isOutOfMemory());
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                }
+                Assert.assertTrue("idle after OOM", idleMemory() - compiled <= MAX_IDLE_BYTES);
+                context.getBindVariableService().setLong(0, 62);
+                Assert.assertEquals("after OOM", expected62, rows(factory, context));
+            }
+            Assert.assertEquals("operator memory leak", before, operatorMemory());
+            engine.execute("DROP TABLE hits_small", context);
+        });
+    }
+
     private static String formatCursor(RecordCursor cursor, RecordCursorFactory factory) {
         final StringSink sink = new StringSink();
         CursorPrinter.println(cursor, factory.getMetadata(), sink, false, false);

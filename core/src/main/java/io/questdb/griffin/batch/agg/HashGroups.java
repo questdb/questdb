@@ -225,11 +225,12 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             }
             isComplete = true;
             // extra drivers never push or merge again in this execution; release them early when partitioned or unkept,
-            // and keep driver 0 warm only for small single-driver kept re-executions
+            // and keep all drivers warm for unpartitioned kept re-executions (trimmed in renew() if over idle budget)
             if (fusedConsumer != null) {
-                final int keep = memory != null && !hasPartitionedCombine && driverCount == 1 ? 1 : 0;
-                for (int i = drivers.size() - 1; i >= keep; i--) {
-                    drivers.getQuick(i).destroy();
+                if (memory == null || hasPartitionedCombine) {
+                    for (int i = drivers.size() - 1; i >= 0; i--) {
+                        drivers.getQuick(i).destroy();
+                    }
                 }
             } else if (partCount > 1 || memory == null) {
                 for (int i = drivers.size() - 1; i > 0; i--) {

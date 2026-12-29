@@ -234,8 +234,7 @@ fn a_filter_without_a_choice_never_reads_the_clock() {
     let cases: [&[Model]; 6] = [
         &[],
         &[model(9.0, 0.5, HEAVY)],
-        // what does not narrow takes the same time in every order
-        &[model(1.0, 0.9, LIGHT), model(0.2, 0.1, LIGHT)],
+        &[model(1.0, 0.9, LIGHT)],
         &[model(9.0, 0.9, FIXED), model(1.0, 0.1, HEAVY)],
         &[model(9.0, 0.9, HEAVY), model(1.0, 0.1, FIXED)],
         &[
@@ -249,6 +248,21 @@ fn a_filter_without_a_choice_never_reads_the_clock() {
         run.run(LONG, models);
         assert_eq!((run.timed, run.orders.len()), (0, 1));
     }
+}
+
+#[test]
+fn light_conjuncts_reorder_by_selectivity() {
+    let tas = TestAllocatorState::new();
+    let models = [
+        model(1.0, 0.9, LIGHT),
+        model(1.0, 0.5, LIGHT),
+        model(1.0, 0.02, LIGHT),
+        model(1.0, 0.2, LIGHT),
+    ];
+    let mut run = Run::new(&models, &tas);
+    run.run(LONG, &models);
+    assert_eq!(run.order(), [2, 3, 1, 0]);
+    assert!(run.timed > 0);
 }
 
 #[test]
