@@ -48,6 +48,7 @@ import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -427,7 +428,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                     rowsProducedSinceSkip++;
                     return true;
                 }
-                frame = (frameCount == 1 || frame.getFormat() == PartitionFormat.PARQUET)
+                frame = (frameCount == 1 || isDecodedFrame(frame))
                         && keyHi - keyLo == 1 && keyCount > 1 ? nextKeyFrame(frame) : nextFrame();
             }
         } catch (NoMoreFramesException ignore) {
@@ -605,7 +606,12 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
     }
 
     private static boolean isDecodedFrame(PageFrame frame) {
-        return frame.getFormat() == PartitionFormat.PARQUET || frame.getPartitionFrameState() != 0;
+        if (frame.getFormat() == PartitionFormat.PARQUET) {
+            return true;
+        }
+        final long state = frame.getPartitionFrameState();
+        final int rowGroup = frame.getParquetRowGroup();
+        return state != 0 && rowGroup >= 0 && PartitionFrameState.requiresMaterialization(state, rowGroup);
     }
 
     private static void countWalk(AtomicLong counter) {
@@ -1773,7 +1779,7 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                         final int frame = frameOf(run, rowLo + rows.next());
                         final int window = windowRows == Long.MAX_VALUE ? 0 : (int) (position / windowRows);
                         position++;
-                        if (frame == lastFrame && window == lastWindow || frameAddressCache.getFrameFormat(frame) != PartitionFormat.PARQUET) {
+                        if (frame == lastFrame && window == lastWindow || !frameAddressCache.isDecodedFrame(frame)) {
                             continue;
                         }
                         decodeModel.readInWindow(frame, window);

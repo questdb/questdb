@@ -29,7 +29,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
-import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.vm.api.MemoryCARW;
@@ -245,11 +244,11 @@ public class AsyncFilter implements QuietCloseable {
 
     /**
      * Reports whether a task decodes only the filter columns of a frame before filtering it. Late materialization
-     * pays off for a Parquet frame under a selective filter, and always for a task that only counts the rows that
-     * pass.
+     * pays off for a Parquet or custom-decoded frame under a selective filter, and always for a task that only counts
+     * the rows that pass.
      */
-    public boolean shouldUseLateMaterialization(int slotId, boolean isParquetFrame, boolean isCountOnly) {
-        if (!isParquetFrame || filterUsedColumnIndexes == null || filterUsedColumnIndexes.size() == 0) {
+    public boolean shouldUseLateMaterialization(int slotId, boolean isDecodedFrame, boolean isCountOnly) {
+        if (!isDecodedFrame || filterUsedColumnIndexes == null || filterUsedColumnIndexes.size() == 0) {
             return false;
         }
         return isCountOnly || getSelectivityStats(slotId).shouldUseLateMaterialization();
@@ -274,7 +273,8 @@ public class AsyncFilter implements QuietCloseable {
      * {@code auxAddresses}, filters a frame it applies to, see {@link #isCompiledFilterApplicable}, and the filter
      * function of {@code slotId} reads every other frame through {@code record}, as its residual filter reads the rows
      * a partial compiled filter keeps, see {@link CompiledFilter#isPartial}. Updates the selectivity statistics of
-     * {@code slotId} for a Parquet frame. The address lists are read only for a frame the compiled filter filters.
+     * {@code slotId} for a Parquet or custom-decoded frame. The address lists are read only for a frame the compiled
+     * filter filters.
      */
     protected long filterFrame(
             int slotId,
@@ -306,7 +306,7 @@ public class AsyncFilter implements QuietCloseable {
             AsyncFilterUtils.applyFilter(filter.get(slotId), filteredRows, record, frameRowCount);
         }
         final long filteredRowCount = filteredRows.size();
-        if (frameMemory.getFrameFormat() == PartitionFormat.PARQUET) {
+        if (pageAddressCache.isDecodedFrame(frameMemory.getFrameIndex())) {
             getSelectivityStats(slotId).update(filteredRowCount, frameRowCount);
         }
         return filteredRowCount;

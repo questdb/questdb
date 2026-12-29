@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.table;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
@@ -36,17 +37,29 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.DelegatingRecord;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
+import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.PartitionFrame;
+import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.PartitionFrameDecoder;
+import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.StaticSymbolTable;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableDescriptor;
+import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -58,9 +71,16 @@ import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
 import io.questdb.griffin.engine.table.FilterOnValuesRecordCursorFactory;
 import io.questdb.griffin.engine.table.KeyOrderedDecodeModel;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
+import io.questdb.griffin.engine.table.SortedSymbolIndexRecordCursorFactory;
+import io.questdb.griffin.engine.table.TablePageFrameCursor;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.SortDirection;
+import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -71,7 +91,10 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -88,6 +111,205 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
     // one-byte payloads, then wider ones in steps, the last far wider than the windows of the steps before it expect
     private static final String STAIRCASE_PAYLOAD = """
             CASE WHEN x <= 200 THEN 'a' WHEN x <= 4_700 THEN rpad('w', 46, 'w') WHEN x <= 7_400 THEN rpad('w', 88, 'w') ELSE rpad('w', 1_024, 'w') END""";
+
+    @Test
+    public void testCustomDecodedNativeFrameUsesNextKeyFrameAndDirectModel() throws Exception {
+        assertMemoryLeak(() -> {
+            // Part 1: Direct-read cost model (isDirectModelCheaper) must count custom-decoded NATIVE frames.
+            // 4_000 rows in 40 custom-decoded NATIVE windows (100 rows each), 40 interleaved keys.
+            // Cache fits ~8 frames (< 40), so DIRECT would thrash (~1_600 decodes) while GATHER decodes 40.
+            execute("""
+                    CREATE TABLE t_model AS (
+                        SELECT x id, ('k' || (x % 40))::SYMBOL s, timestamp_sequence('2024-01-01', 1_000_000) ts
+                        FROM long_sequence(4_000)
+                    ), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            // Day 2 converted to Parquet (with Day 3 as the active tail partition) so
+            // reader.hasParquetPartitions() is true while Day 1 stays NATIVE.
+            execute("INSERT INTO t_model VALUES (4_001, 'k99', '2024-01-02')");
+            execute("INSERT INTO t_model VALUES (4_002, 'k99', '2024-01-03')");
+            execute("ALTER TABLE t_model CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-02' AND ts < '2024-01-03'");
+
+            final StringSink modelExpected = new StringSink();
+            printSql("SELECT /*+ no_index(t_model) */ id, s, ts FROM t_model ORDER BY s, ts", modelExpected);
+
+            final int windowRows = 100;
+            final int modelWindows = 40;
+            final long modelState = allocMultiWindowState(modelWindows, windowRows, PartitionFrameState.WINDOW_HAS_DELTA);
+            try {
+                final CairoConfiguration tightCacheConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public long getSqlParquetCacheMemorySize() {
+                        return 16 * 1024L;
+                    }
+
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return new NativePassthroughDecoder(windowRows);
+                    }
+                };
+                final GenericRecordMetadata metadata;
+                final TableToken tableToken;
+                final long metadataVersion;
+                final TableDescriptor descriptor;
+                try (TableReader reader = engine.getReader("t_model")) {
+                    Assert.assertTrue("table must report Parquet partitions so KeyOrdered gather path activates", reader.hasParquetPartitions());
+                    Assert.assertFalse("day 1 must stay NATIVE", reader.getTxFile().isPartitionParquet(0));
+                    Assert.assertTrue("day 2 must be PARQUET", reader.getTxFile().isPartitionParquet(1));
+                    tableToken = reader.getTableToken();
+                    metadataVersion = reader.getMetadataVersion();
+                    descriptor = TableDescriptor.of(reader.getMetadata());
+                    metadata = GenericRecordMetadata.copyOf(reader.getMetadata());
+                }
+                final IntList columnIndexes = new IntList();
+                final IntList columnSizeShifts = new IntList();
+                for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                    columnIndexes.add(i);
+                    columnSizeShifts.add(ColumnType.pow2SizeOf(metadata.getColumnType(i)));
+                }
+                PageFrameRecordCursorImpl.testDirectModelRuns.set(0);
+                PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+                try (
+                        SortedSymbolIndexRecordCursorFactory factory = new CustomFramesSortedSymbolIndexFactory(
+                                tightCacheConfig,
+                                metadata,
+                                new CustomStatePartitionFrameCursorFactory(
+                                        new FullPartitionFrameCursorFactory(
+                                                tableToken,
+                                                metadataVersion,
+                                                descriptor,
+                                                ORDER_ASC,
+                                                null,
+                                                false
+                                        ),
+                                        0,
+                                        modelState
+                                ),
+                                1,
+                                true,
+                                IndexReader.DIR_FORWARD,
+                                columnIndexes,
+                                columnSizeShifts
+                        );
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    TestUtils.assertCursor(modelExpected, cursor, factory.getMetadata(), true, new StringSink());
+                    final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                    Assert.assertEquals("direct model must evaluate custom-decoded NATIVE frames", 1, PageFrameRecordCursorImpl.testDirectModelRuns.get());
+                    Assert.assertEquals("interleaved custom-decoded NATIVE frames must choose GATHER over DIRECT", ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                    // 2 gather windows over the 40 custom-decoded NATIVE frames + 1 Parquet day 2 frame = 81 decodes
+                    // (vs ~1_600 decodes if isDirectModelCheaper skipped custom-decoded NATIVE frames and chose DIRECT).
+                    Assert.assertEquals("expected 2-window gather decode count", 81, pool.getDecodeCount());
+                } finally {
+                    PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
+                }
+            } finally {
+                Unsafe.free(modelState, multiWindowStateBytes(modelWindows), MemoryTag.NATIVE_DEFAULT);
+            }
+
+            // Part 2: nextKeyFrame (line 430) on custom-decoded NATIVE frames falls back cleanly to nextFrame
+            // (because KeyOrderedRowCursorFactory.getRowCount returns -1 when partitionFrameState != 0)
+            // and returns exact rows without skipping matches or failing.
+            // 1_000 rows in 10 custom-decoded NATIVE windows (100 rows each): 'k0' and 'k1' exist only in
+            // windows 0 and 9; windows 1..8 contain only 'k2'.
+            execute("""
+                    CREATE TABLE t_skip AS (
+                        SELECT
+                            x id,
+                            (CASE
+                                WHEN x = 1 OR x = 950 THEN 'k0'
+                                WHEN x = 50 OR x = 951 THEN 'k1'
+                                ELSE 'k2'
+                            END)::SYMBOL s,
+                            timestamp_sequence('2024-01-01', 1_000_000) ts
+                        FROM long_sequence(1_000)
+                    ), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("INSERT INTO t_skip VALUES (1_001, 'k2', '2024-01-02')");
+            execute("INSERT INTO t_skip VALUES (1_002, 'k2', '2024-01-03')");
+            execute("ALTER TABLE t_skip CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-02' AND ts < '2024-01-03'");
+
+            final StringSink skipExpected = new StringSink();
+            printSql("SELECT /*+ no_index(t_skip) */ id, s, ts FROM t_skip WHERE s IN ('k0', 'k1') ORDER BY s, ts", skipExpected);
+
+            final int skipWindows = 10;
+            final long skipState = allocMultiWindowState(skipWindows, windowRows, PartitionFrameState.WINDOW_HAS_DELTA);
+            try {
+                final CairoConfiguration largeCacheConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public long getSqlParquetCacheMemorySize() {
+                        return 1024 * 1024L;
+                    }
+
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return new NativePassthroughDecoder(windowRows);
+                    }
+                };
+                final GenericRecordMetadata metadata;
+                final TableToken tableToken;
+                final long metadataVersion;
+                final TableDescriptor descriptor;
+                try (TableReader reader = engine.getReader("t_skip")) {
+                    Assert.assertTrue(reader.hasParquetPartitions());
+                    Assert.assertFalse(reader.getTxFile().isPartitionParquet(0));
+                    Assert.assertTrue(reader.getTxFile().isPartitionParquet(1));
+                    tableToken = reader.getTableToken();
+                    metadataVersion = reader.getMetadataVersion();
+                    descriptor = TableDescriptor.of(reader.getMetadata());
+                    metadata = GenericRecordMetadata.copyOf(reader.getMetadata());
+                }
+                final IntList columnIndexes = new IntList();
+                final IntList columnSizeShifts = new IntList();
+                for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                    columnIndexes.add(i);
+                    columnSizeShifts.add(ColumnType.pow2SizeOf(metadata.getColumnType(i)));
+                }
+                final ObjList<Function> skipKeys = new ObjList<>();
+                skipKeys.add(new StrConstant("k0"));
+                skipKeys.add(new StrConstant("k1"));
+                PageFrameRecordCursorImpl.testReadFrames.set(0);
+                PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+                try (
+                        FilterOnValuesRecordCursorFactory factory = new CustomFramesFilterOnValuesFactory(
+                                largeCacheConfig,
+                                metadata,
+                                new CustomStatePartitionFrameCursorFactory(
+                                        new FullPartitionFrameCursorFactory(
+                                                tableToken,
+                                                metadataVersion,
+                                                descriptor,
+                                                ORDER_ASC,
+                                                null,
+                                                false
+                                        ),
+                                        0,
+                                        skipState
+                                ),
+                                skipKeys,
+                                1,
+                                null,
+                                IndexOrder.KEY,
+                                SortDirection.ASCENDING,
+                                IndexReader.DIR_FORWARD,
+                                columnIndexes,
+                                columnSizeShifts
+                        );
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    TestUtils.assertCursor(skipExpected, cursor, factory.getMetadata(), true, new StringSink());
+                    Assert.assertTrue(
+                            "expected pass read frames > 0 [readFrames=" + PageFrameRecordCursorImpl.testReadFrames.get() + ']',
+                            PageFrameRecordCursorImpl.testReadFrames.get() > 0
+                    );
+                } finally {
+                    PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
+                }
+            } finally {
+                Unsafe.free(skipState, multiWindowStateBytes(skipWindows), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
 
     @Test
     public void testDecodeModelCountsDecodesOfCacheAndWindows() throws Exception {
@@ -3316,6 +3538,493 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
         public boolean onGet(Record rec, int count) {
             peak = Math.max(peak, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) - chainBytesLo);
             return true;
+        }
+    }
+
+    private static long allocMultiWindowState(int windowCount, long rowsPerWindow, long flags) {
+        final int headerLongs = (int) (PartitionFrameState.HEADER_BYTES / Long.BYTES);
+        final long addr = Unsafe.malloc(multiWindowStateBytes(windowCount), MemoryTag.NATIVE_DEFAULT);
+        final long summaries = addr + headerLongs * Long.BYTES;
+        final long totalRows = windowCount * rowsPerWindow;
+        Unsafe.getUnsafe().putLong(addr, summaries);
+        Unsafe.getUnsafe().putLong(addr + Long.BYTES, windowCount);
+        Unsafe.getUnsafe().putLong(addr + 2 * Long.BYTES, totalRows);
+        Unsafe.getUnsafe().putLong(addr + 3 * Long.BYTES, 1);
+        Unsafe.getUnsafe().putLong(addr + 4 * Long.BYTES, rowsPerWindow);
+        Unsafe.getUnsafe().putLong(addr + 5 * Long.BYTES, totalRows);
+        for (int cell = 6; cell < headerLongs; cell++) {
+            Unsafe.getUnsafe().putLong(addr + cell * Long.BYTES, 0);
+        }
+        for (int w = 0; w < windowCount; w++) {
+            final long off = summaries + (long) w * PartitionFrameState.SUMMARY_LONGS * Long.BYTES;
+            Unsafe.getUnsafe().putLong(off + PartitionFrameState.SUMMARY_BASE_ROWS * Long.BYTES, rowsPerWindow);
+            Unsafe.getUnsafe().putLong(off + Long.BYTES, 0);
+            Unsafe.getUnsafe().putLong(off + PartitionFrameState.SUMMARY_LOGICAL_ROWS * Long.BYTES, rowsPerWindow);
+            Unsafe.getUnsafe().putLong(off + PartitionFrameState.SUMMARY_FLAGS * Long.BYTES, flags);
+            Unsafe.getUnsafe().putLong(off + PartitionFrameState.SUMMARY_RESOLVED_ROWS * Long.BYTES, 0);
+        }
+        return addr;
+    }
+
+    private static long multiWindowStateBytes(int windowCount) {
+        final int headerLongs = (int) (PartitionFrameState.HEADER_BYTES / Long.BYTES);
+        return (headerLongs + (long) windowCount * PartitionFrameState.SUMMARY_LONGS) * Long.BYTES;
+    }
+
+    private static final class CustomFramesFilterOnValuesFactory extends FilterOnValuesRecordCursorFactory {
+        private CustomFramesFilterOnValuesFactory(
+                @NotNull CairoConfiguration configuration,
+                @NotNull RecordMetadata metadata,
+                @NotNull PartitionFrameCursorFactory partitionFrameCursorFactory,
+                @NotNull ObjList<Function> keyValues,
+                int columnIndex,
+                @Nullable Function filter,
+                @NotNull IndexOrder indexOrder,
+                SortDirection orderDirection,
+                int indexDirection,
+                @NotNull IntList columnIndexes,
+                @NotNull IntList columnSizeShifts
+        ) {
+            super(configuration, metadata, partitionFrameCursorFactory, keyValues, columnIndex, filter, indexOrder, orderDirection, indexDirection, columnIndexes, columnSizeShifts);
+        }
+
+        @Override
+        protected RecordCursor initRecordCursor(PageFrameCursor pageFrameCursor, SqlExecutionContext executionContext) throws SqlException {
+            return super.initRecordCursor(new CustomFramesTablePageFrameCursor((TablePageFrameCursor) pageFrameCursor), executionContext);
+        }
+    }
+
+    private static final class CustomFramesSortedSymbolIndexFactory extends SortedSymbolIndexRecordCursorFactory {
+        private CustomFramesSortedSymbolIndexFactory(
+                @NotNull CairoConfiguration configuration,
+                @NotNull RecordMetadata metadata,
+                @NotNull PartitionFrameCursorFactory partitionFrameCursorFactory,
+                int columnIndex,
+                boolean columnOrderAsc,
+                int indexDirection,
+                @NotNull IntList columnIndexes,
+                @NotNull IntList columnSizeShifts
+        ) {
+            super(configuration, metadata, partitionFrameCursorFactory, columnIndex, columnOrderAsc, indexDirection, columnIndexes, columnSizeShifts);
+        }
+
+        @Override
+        protected RecordCursor initRecordCursor(PageFrameCursor pageFrameCursor, SqlExecutionContext executionContext) throws SqlException {
+            return super.initRecordCursor(new CustomFramesTablePageFrameCursor((TablePageFrameCursor) pageFrameCursor), executionContext);
+        }
+    }
+
+    private static final class CustomFramesTablePageFrameCursor implements TablePageFrameCursor {
+        private final TablePageFrameCursor delegate;
+
+        private CustomFramesTablePageFrameCursor(TablePageFrameCursor delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void calculateSize(RecordCursor.Counter counter) {
+            delegate.calculateSize(counter);
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+
+        @Override
+        public ColumnMapping getColumnMapping() {
+            return delegate.getColumnMapping();
+        }
+
+        @Override
+        public long getRemainingRowsInInterval() {
+            return delegate.getRemainingRowsInInterval();
+        }
+
+        @Override
+        public StaticSymbolTable getSymbolTable(int columnIndex) {
+            return delegate.getSymbolTable(columnIndex);
+        }
+
+        @Override
+        public TableReader getTableReader() {
+            return delegate.getTableReader();
+        }
+
+        @Override
+        public boolean hasCustomFrames() {
+            return true;
+        }
+
+        @Override
+        public boolean isExternal() {
+            return delegate.isExternal();
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return delegate.newSymbolTable(columnIndex);
+        }
+
+        @Override
+        public @Nullable PageFrame next(long skipTarget) {
+            return delegate.next(skipTarget);
+        }
+
+        @Override
+        public TablePageFrameCursor of(SqlExecutionContext executionContext, PartitionFrameCursor partitionFrameCursor) throws SqlException {
+            delegate.of(executionContext, partitionFrameCursor);
+            return this;
+        }
+
+        @Override
+        public void setPageFrameMaxRows(int maxRows) {
+            delegate.setPageFrameMaxRows(maxRows);
+        }
+
+        @Override
+        public long size() {
+            return delegate.size();
+        }
+
+        @Override
+        public boolean skipToCachedFrame(PageFrameAddressCache cache, int frameIndex) {
+            return delegate.skipToCachedFrame(cache, frameIndex);
+        }
+
+        @Override
+        public boolean supportsSizeCalculation() {
+            return delegate.supportsSizeCalculation();
+        }
+
+        @Override
+        public void toTop() {
+            delegate.toTop();
+        }
+    }
+
+    /**
+     * Wraps a {@link PartitionFrameCursorFactory} to attach a custom {@link PartitionFrameState}
+     * onto one native partition, simulating a custom-decoded NATIVE partition (e.g. RunGrid Delta).
+     */
+    private static final class CustomStatePartitionFrameCursorFactory implements PartitionFrameCursorFactory {
+        private final PartitionFrameCursorFactory delegate;
+        private final long state;
+        private final int targetPartitionIndex;
+
+        private CustomStatePartitionFrameCursorFactory(
+                PartitionFrameCursorFactory delegate,
+                int targetPartitionIndex,
+                long state
+        ) {
+            this.delegate = delegate;
+            this.targetPartitionIndex = targetPartitionIndex;
+            this.state = state;
+        }
+
+        @Override
+        public void authorizeSelect(SqlExecutionContext executionContext) throws SqlException {
+            delegate.authorizeSelect(executionContext);
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+
+        @Override
+        public PartitionFrameCursor getCursor(SqlExecutionContext executionContext, IntList columnIndexes, int order) throws SqlException {
+            final PartitionFrameCursor inner = delegate.getCursor(executionContext, columnIndexes, order);
+            return new PartitionFrameCursor() {
+                private final WrappedFrame wrapped = new WrappedFrame();
+
+                @Override
+                public void calculateSize(RecordCursor.Counter counter) {
+                    inner.calculateSize(counter);
+                }
+
+                @Override
+                public void close() {
+                    inner.close();
+                }
+
+                @Override
+                public SymbolTable getSymbolTable(int columnIndex) {
+                    return inner.getSymbolTable(columnIndex);
+                }
+
+                @Override
+                public TableReader getTableReader() {
+                    return inner.getTableReader();
+                }
+
+                @Override
+                public SymbolTable newSymbolTable(int columnIndex) {
+                    return inner.newSymbolTable(columnIndex);
+                }
+
+                @Override
+                public @Nullable PartitionFrame next(long skipTarget) {
+                    final PartitionFrame f = inner.next(skipTarget);
+                    if (f == null) {
+                        return null;
+                    }
+                    wrapped.inner = f;
+                    wrapped.state = f.getPartitionIndex() == targetPartitionIndex && f.getPartitionFormat() == PartitionFormat.NATIVE
+                            ? state
+                            : f.getPartitionFrameState();
+                    return wrapped;
+                }
+
+                @Override
+                public boolean reload() {
+                    return inner.reload();
+                }
+
+                @Override
+                public long size() {
+                    return inner.size();
+                }
+
+                @Override
+                public boolean supportsSizeCalculation() {
+                    return inner.supportsSizeCalculation();
+                }
+
+                @Override
+                public void toTop() {
+                    inner.toTop();
+                }
+            };
+        }
+
+        @Override
+        public int getOrder() {
+            return delegate.getOrder();
+        }
+
+        @Override
+        public @Nullable ObjList<PushdownFilterCondition> getPushdownFilterConditions() {
+            return delegate.getPushdownFilterConditions();
+        }
+
+        @Override
+        public TableDescriptor getTableDescriptor() {
+            return delegate.getTableDescriptor();
+        }
+
+        @Override
+        public TableToken getTableToken() {
+            return delegate.getTableToken();
+        }
+
+        @Override
+        public void setAuthorizedColumnIndexes(IntList columnIndexes) {
+            delegate.setAuthorizedColumnIndexes(columnIndexes);
+        }
+
+        @Override
+        public void setPushdownFilterCondition(long partitionTableVersion, @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions) {
+            delegate.setPushdownFilterCondition(partitionTableVersion, pushdownFilterConditions);
+        }
+
+        @Override
+        public void setRowCountProbe(@Nullable TableRowCountProbe rowCountProbe) {
+            delegate.setRowCountProbe(rowCountProbe);
+        }
+
+        @Override
+        public void setRowCountRange(long minRowCount, long maxRowCount) {
+            delegate.setRowCountRange(minRowCount, maxRowCount);
+        }
+
+        @Override
+        public boolean supportsTableRowId(TableToken tableToken) {
+            return delegate.supportsTableRowId(tableToken);
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            delegate.toPlan(sink);
+        }
+
+        private static final class WrappedFrame implements PartitionFrame {
+            private PartitionFrame inner;
+            private long state;
+
+            @Override
+            public ParquetPartitionDecoder getParquetMetaDecoder() {
+                return inner.getParquetMetaDecoder();
+            }
+
+            @Override
+            public byte getPartitionFormat() {
+                return inner.getPartitionFormat();
+            }
+
+            @Override
+            public long getPartitionFrameState() {
+                return state;
+            }
+
+            @Override
+            public int getPartitionIndex() {
+                return inner.getPartitionIndex();
+            }
+
+            @Override
+            public long getRowHi() {
+                return inner.getRowHi();
+            }
+
+            @Override
+            public long getRowLo() {
+                return inner.getRowLo();
+            }
+        }
+    }
+
+    /**
+     * Fixed-width pass-through decoder that slices the native partition's base columns into
+     * per-window output buffers for {@code KeyOrderedPageFrameRecordCursor} tests.
+     */
+    private static final class NativePassthroughDecoder implements PartitionFrameDecoder {
+        private final DirectLongList ownedAddrs = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
+        private final DirectLongList ownedSizes = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
+        private final DirectIntList primaryPairs = new DirectIntList(16, MemoryTag.NATIVE_DEFAULT);
+        private final DirectLongList viewBuf = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
+        private final int windowRows;
+        private long[] baseAddrs = new long[8];
+        private long nextResource = 1;
+        private int windowIndex;
+
+        private NativePassthroughDecoder(int windowRows) {
+            this.windowRows = windowRows;
+        }
+
+        @Override
+        public void bind(long state) {
+            if (viewBuf.getAddress() == 0) {
+                viewBuf.reopen();
+            }
+            if (primaryPairs.getAddress() == 0) {
+                primaryPairs.reopen();
+            }
+            if (ownedAddrs.getAddress() == 0) {
+                ownedAddrs.reopen();
+                ownedSizes.reopen();
+            }
+        }
+
+        @Override
+        public void close() {
+            freeOwned();
+            viewBuf.close();
+            primaryPairs.close();
+            ownedAddrs.close();
+            ownedSizes.close();
+        }
+
+        @Override
+        public long decodeFilteredSubframe(
+                RowGroupBuffers buffers,
+                int columnOffset,
+                long rowLo,
+                long rowHi,
+                long survivorRowsAddress,
+                long survivorRowCount,
+                boolean fillNulls
+        ) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long decodeSubframe(RowGroupBuffers buffers, long rowLo, long rowHi) {
+            final int count = Math.toIntExact(rowHi - rowLo);
+            final int cols = (int) (primaryPairs.size() / 2);
+            if (cols > 0) {
+                viewBuf.clear();
+                final long baseRowStart = (long) windowIndex * windowRows + rowLo;
+                for (int c = 0; c < cols; c++) {
+                    final int colId = primaryPairs.get(2L * c);
+                    final int colType = primaryPairs.get(2L * c + 1);
+                    final int width = ColumnType.sizeOf(colType);
+                    final long bytes = (long) count * width;
+                    final long buf = bytes > 0 ? Unsafe.malloc(bytes, MemoryTag.NATIVE_DEFAULT) : 0;
+                    if (buf != 0) {
+                        ownedAddrs.add(buf);
+                        ownedSizes.add(bytes);
+                        Unsafe.getUnsafe().copyMemory(baseAddrs[colId] + baseRowStart * width, buf, bytes);
+                    }
+                    viewBuf.add(buf);
+                    viewBuf.add(bytes);
+                    viewBuf.add(0);
+                    viewBuf.add(0);
+                }
+                buffers.installExternalColumnViews(0, viewBuf.getAddress(), cols);
+            }
+            return nextResource++;
+        }
+
+        @Override
+        public long decodedRowCount(long resource) {
+            return -1;
+        }
+
+        @Override
+        public long materializeRemaining(
+                RowGroupBuffers buffers,
+                int columnOffset,
+                DirectIntList columns,
+                long rowLo,
+                long rowHi,
+                long survivorRowsAddress,
+                long survivorRowCount,
+                boolean fillNulls
+        ) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void prepareWindow(
+                int windowIndex,
+                DirectIntList projectionPairs,
+                int primaryColumnCount,
+                long baseViewsAddress,
+                int baseViewCount,
+                long baseDedupSortVersion,
+                long memoryTrackerAddress
+        ) {
+            this.windowIndex = windowIndex;
+            primaryPairs.clear();
+            for (int c = 0; c < primaryColumnCount; c++) {
+                primaryPairs.add(projectionPairs.get(2L * c));
+                primaryPairs.add(projectionPairs.get(2L * c + 1));
+            }
+            baseAddrs = new long[8];
+            for (int v = 0; v < baseViewCount; v++) {
+                final long off = baseViewsAddress + (long) v * 7 * Long.BYTES;
+                final int colId = (int) Unsafe.getLong(off);
+                if (colId >= 0 && colId < baseAddrs.length) {
+                    baseAddrs[colId] = Unsafe.getLong(off + 2 * Long.BYTES);
+                }
+            }
+        }
+
+        @Override
+        public void releaseDecodeResource(long resource) {
+        }
+
+        @Override
+        public void releaseWindow() {
+        }
+
+        private void freeOwned() {
+            for (long i = 0, n = ownedAddrs.size(); i < n; i++) {
+                Unsafe.free(ownedAddrs.get(i), ownedSizes.get(i), MemoryTag.NATIVE_DEFAULT);
+            }
+            ownedAddrs.clear();
+            ownedSizes.clear();
         }
     }
 

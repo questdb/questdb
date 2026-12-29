@@ -111,8 +111,8 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
         final int filterId = atom.maybeAcquireFilter(workerId, owner, circuitBreaker);
 
         try {
-            final boolean isParquetFrame = task.isParquetFrame();
-            final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, isParquetFrame, task.isCountOnly());
+            final boolean isDecodedFrame = task.isDecodedFrame();
+            final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, isDecodedFrame, task.isCountOnly());
 
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
@@ -148,7 +148,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                         }
                     }
 
-                    if (isParquetFrame) {
+                    if (isDecodedFrame) {
                         atom.getSelectivityStats(filterId).update(rows.size(), frameRowCount);
                     }
                     if (useLateMaterialization && task.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, true)) {
@@ -198,7 +198,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                     return;
                 }
                 final long filteredRowCount = rows.size();
-                if (isParquetFrame) {
+                if (isDecodedFrame) {
                     atom.getSelectivityStats(filterId).update(filteredRowCount, frameRowCount);
                 }
                 if (useLateMaterialization && task.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, true)) {
@@ -208,7 +208,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                 task.setFilteredRowCount(rows.size());
 
                 // Pre-touch native columns, if asked.
-                if (frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {
+                if (!isDecodedFrame && frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {
                     atom.preTouchColumns(record, rows, frameRowCount);
                 }
             }

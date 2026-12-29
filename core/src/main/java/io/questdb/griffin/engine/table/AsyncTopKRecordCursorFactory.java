@@ -35,7 +35,6 @@ import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
-import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -221,8 +220,8 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
         final PageFrameMemoryRecord recordB = atom.getRecordB(slotId);
         final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
-        final boolean isParquetFrame = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
-        final boolean useLateMaterialization = filterCtx.shouldUseLateMaterialization(slotId, isParquetFrame, false);
+        final boolean isDecodedFrame = addressCache.isDecodedFrame(frameIndex);
+        final boolean useLateMaterialization = filterCtx.shouldUseLateMaterialization(slotId, isDecodedFrame, false);
         final DirectLongList rows = filterCtx.getFilteredRows(slotId);
         // navigateTo() can throw, so it must sit inside the try that releases the slot: the locks
         // have no reset and the atom outlives the query, so a leaked slot starves the pool.

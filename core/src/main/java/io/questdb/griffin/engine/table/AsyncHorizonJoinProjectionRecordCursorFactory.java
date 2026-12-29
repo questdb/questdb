@@ -295,9 +295,9 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
         // populateFrameMemory() decodes the frame and can throw, so it sits inside the try that
         // releases the slot, see PerWorkerLocks.acquireSlot().
         try {
-            final boolean isParquetFrame = task.isParquetFrame();
+            final boolean isDecodedFrame = task.isDecodedFrame();
             final boolean isCountOnly = task.isCountOnly();
-            final boolean isLateMaterialization = masterFilter.shouldUseLateMaterialization(slotId, isParquetFrame, isCountOnly);
+            final boolean isLateMaterialization = masterFilter.shouldUseLateMaterialization(slotId, isDecodedFrame, isCountOnly);
             final PageFrameMemory frameMemory = isLateMaterialization
                     ? task.populateFrameMemory(masterFilter.getFilterUsedColumnIndexes())
                     : task.populateFrameMemory();

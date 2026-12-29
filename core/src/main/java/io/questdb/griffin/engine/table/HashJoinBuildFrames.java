@@ -36,7 +36,6 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.ParquetDecodeHint;
-import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -408,8 +407,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
         }
         final DirectLongList pageAddresses = addressCache.getPageAddresses();
         for (int f = 0; f < frameIndex; f++) {
-            final boolean isNative = addressCache.getFrameFormat(f) == PartitionFormat.NATIVE
-                    && addressCache.getPartitionFrameState(f) == 0;
+            final boolean isNative = !addressCache.isDecodedFrame(f);
             final int columnOffset = addressCache.toColumnOffset(f);
             for (int column : payloadColumns) {
                 payloadAddresses.add(isNative ? pageAddresses.get(columnOffset + column) : 0);
@@ -1012,8 +1010,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
             if (frameIndex != this.frameIndex) {
                 this.frameIndex = frameIndex;
                 addressBase = frameIndex * payloadColumns.length;
-                isDirect = addressCache.getFrameFormat(frameIndex) == PartitionFormat.NATIVE
-                        && addressCache.getPartitionFrameState(frameIndex) == 0;
+                isDirect = !addressCache.isDecodedFrame(frameIndex);
             }
             row = Rows.toLocalRowID(rowId);
         }

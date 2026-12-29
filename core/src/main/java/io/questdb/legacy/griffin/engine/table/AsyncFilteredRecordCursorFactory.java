@@ -596,14 +596,14 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         long frameRowCount = task.getFrameRowCount();
         final AsyncFilterAtom atom = task.getFrameSequence(AsyncFilterAtom.class).getAtom();
 
-        final boolean isParquetFrame = task.isParquetFrame();
+        final boolean isDecodedFrame = task.isDecodedFrame();
         final boolean owner = stealingFrameSequence != null && stealingFrameSequence == task.getFrameSequence();
         final int filterId = atom.maybeAcquireFilter(workerId, owner, circuitBreaker);
         // The slot is held from here on, so everything below belongs inside the try that releases
         // it: populateFrameMemory() navigates to the frame, which decodes parquet and can breach the
         // per-query memory limit. See PerWorkerLocks.acquireSlot().
         try {
-            final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, isParquetFrame, task.isCountOnly());
+            final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, isDecodedFrame, task.isCountOnly());
 
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
@@ -638,7 +638,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
                     }
                 }
 
-                if (isParquetFrame) {
+                if (isDecodedFrame) {
                     atom.getSelectivityStats(filterId).update(rows.size(), frameRowCount);
                 }
                 if (useLateMaterialization && task.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, true)) {
@@ -647,7 +647,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
                 task.setFilteredRowCount(rows.size());
 
                 // Pre-touch native columns, if asked.
-                if (frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {
+                if (!isDecodedFrame && frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {
                     atom.preTouchColumns(record, rows, frameRowCount);
                 }
             }

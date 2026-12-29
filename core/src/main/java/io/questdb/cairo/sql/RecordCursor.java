@@ -401,15 +401,15 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
 
     /**
      * Declares the complete set of row ids the caller will pass to subsequent
-     * {@link #recordAt(Record, long)} calls. Parquet-backed cursors pull the row ids from
-     * the source and then decode only the declared rows of a row group instead of the
-     * whole row group; cursors that cannot benefit never pull, so the caller pays nothing.
-     * Null restores full-frame decoding. Wrappers that forward {@code recordAt} to a
-     * delegate with unchanged row ids must forward the call; wrappers that resolve
+     * {@link #recordAt(Record, long)} calls. Cursors backed by Parquet or custom-decoded
+     * frames pull the row ids from the source and then decode only the declared rows of a
+     * frame instead of the whole frame; cursors that cannot benefit never pull, so the caller
+     * pays nothing. Null restores full-frame decoding. Wrappers that forward {@code recordAt}
+     * to a delegate with unchanged row ids must forward the call; wrappers that resolve
      * {@code recordAt} from their own storage (e.g. a record chain) must not.
      * <p>
      * Until the declaration is cleared with null, reading a row id outside the declared
-     * set is undefined: on a row-filtered Parquet frame such rows materialize as NULLs.
+     * set is undefined: on a row-filtered decoded frame such rows materialize as NULLs.
      *
      * @param source the supplier of the declared row ids, or null
      */
@@ -548,10 +548,10 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     interface RowIdSource {
 
         /**
-         * Appends the declared row ids that lie in Parquet frames to the target list,
-         * skipping rows of native frames. {@link DirectLongList#add(long)} auto-grows,
-         * so pre-sizing the target via {@link DirectLongList#ensureCapacity(long)} is a
-         * performance optimization, not a correctness requirement.
+         * Appends the declared row ids that lie in Parquet or custom-decoded frames to the
+         * target list, skipping rows of plain native frames. {@link DirectLongList#add(long)}
+         * auto-grows, so pre-sizing the target via {@link DirectLongList#ensureCapacity(long)}
+         * is a performance optimization, not a correctness requirement.
          */
         void copyParquetRowIdsTo(DirectLongList target, PageFrameAddressCache addressCache);
     }

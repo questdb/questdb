@@ -947,7 +947,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                     parquetBuffers.recordDecodedColumns(
                             addressCache.getColumnCount(),
                             columnIndexes,
-                            format == PartitionFormat.PARQUET ? projection : null
+                            projection
                     );
                 } catch (Throwable th) {
                     // Same hazard as the record fast path; drop frameMemory's stale binding.
@@ -958,6 +958,11 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 try {
                     prepareDecode(frameIndex, columnIndexes, true);
                     decodeAndAccount(frameIndex, parquetBuffers);
+                    parquetBuffers.recordDecodedColumns(
+                            addressCache.getColumnCount(),
+                            columnIndexes,
+                            projection
+                    );
                 } catch (Throwable th) {
                     frameMemory.clear();
                     throw th;
@@ -1179,14 +1184,14 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
     /**
      * Binds the pool to the address cache of a query, as
-     * {@link #of(PageFrameAddressCache, ParquetDecodeHint)} does, and limits what a Parquet frame
-     * decodes to the query columns of the projection. Every navigation resolves and decodes only
-     * those columns of a Parquet frame, with their lazy type conversions and column tops, and
-     * publishes address 0 for the others: the record path, the windowed and full-frame paths, the
-     * column subset of {@link #navigateTo(int, IntHashSet)} and
+     * {@link #of(PageFrameAddressCache, ParquetDecodeHint)} does, and limits what a Parquet or
+     * custom-decoded frame decodes to the query columns of the projection. Every navigation
+     * resolves and decodes only those columns of a decoded frame, with their lazy type conversions
+     * and column tops, and publishes address 0 for the others: the record path, the windowed and
+     * full-frame paths, the column subset of {@link #navigateTo(int, IntHashSet)} and
      * {@link PageFrameMemory#populateRemainingColumns}. A record reads a column outside the
      * projection as NULL, and {@link PageFrameMemory#hasColumnTops()} reports a column top for it.
-     * Native and covered frames publish every column, as they do without a projection. A null
+     * Plain native and covered frames publish every column, as they do without a projection. A null
      * projection decodes every column, and an empty one none.
      * <p>
      * The projection stays fixed until the next {@code of()}, {@link #releaseQueryResources()},
@@ -1438,24 +1443,31 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         if (!isSorted) {
             Vect.sortULongAscInPlace(recordAtRows.getAddress(), kept);
         }
-        // Strip the frame bits in place (each frame's segment stays ascending within
-        // the frame) and index the segments, so a decode can hand its segment straight
-        // to the decoder without a local-row scratch copy.
+        // Strip the frame bits and deduplicate equal row ids in place (each frame's segment stays
+        // strictly ascending within the frame) and index the segments, so a decode can hand its
+        // segment straight to the decoder without a local-row scratch copy.
         int runStart = 0;
         int runFrame = -1;
+        int writePos = 0;
+        long lastRowId = -1;
         for (int i = 0, n = (int) kept; i < n; i++) {
             final long rowId = recordAtRows.get(i);
+            if (i > 0 && rowId == lastRowId) {
+                continue;
+            }
+            lastRowId = rowId;
             final int frameIndex = Rows.toPartitionIndex(rowId);
             if (frameIndex != runFrame) {
                 if (runFrame >= 0) {
-                    recordAtSlices.put(runFrame, Numbers.encodeLowHighInts(runStart, i));
+                    recordAtSlices.put(runFrame, Numbers.encodeLowHighInts(runStart, writePos));
                 }
                 runFrame = frameIndex;
-                runStart = i;
+                runStart = writePos;
             }
-            recordAtRows.set(i, Rows.toLocalRowID(rowId));
+            recordAtRows.set(writePos++, Rows.toLocalRowID(rowId));
         }
-        recordAtSlices.put(runFrame, Numbers.encodeLowHighInts(runStart, (int) kept));
+        recordAtSlices.put(runFrame, Numbers.encodeLowHighInts(runStart, writePos));
+        recordAtRows.setPos(writePos);
     }
 
     public void touchCachedFrame(int frameIndex) {
@@ -1494,7 +1506,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             return false;
         }
         final long state = cache.getPartitionFrameState(frameIndex);
-        return state != 0 && PartitionFrameState.requiresMaterialization(state, cache.getParquetRowGroup(frameIndex));
+        final int rowGroup = cache.getParquetRowGroup(frameIndex);
+        return state != 0 && rowGroup >= 0 && PartitionFrameState.requiresMaterialization(state, rowGroup);
     }
 
     private void accountDecode(DecodedFrameBuffers parquetBuffers) {
@@ -2198,7 +2211,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         return addressCache == null
                 || frameIndex < 0
                 || frameIndex >= addressCache.getFrameCount()
-                || (addressCache.getFrameFormat(frameIndex) != PartitionFormat.PARQUET && !usesCustomDecode(frameIndex))
+                || !addressCache.isDecodedFrame(frameIndex)
                 || (buffers.trailingMaxRows == 0
                 && buffers.decodedRowLo <= getFrameDecodeRowLo(frameIndex)
                 && buffers.decodedRowHi >= getFrameDecodeRowHi(frameIndex));
@@ -2209,7 +2222,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     private boolean isRowFilterEligible(int frameIndex, long declaredRowCount) {
-        return declaredRowCount * 2 < getFrameDecodeRowHi(frameIndex) - getFrameDecodeRowLo(frameIndex);
+        return addressCache.isFrameRowCountExact(frameIndex)
+                && declaredRowCount * 2 < getFrameDecodeRowHi(frameIndex) - getFrameDecodeRowLo(frameIndex);
     }
 
     private void lruAppend(DecodedFrameBuffers b) {
@@ -2352,6 +2366,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         partitionFrameWindowContext.updateProjection(
                 decodeColumns,
                 null,
+                null,
                 cache.getColumnMapping(),
                 cache.getColumnTypes()
         );
@@ -2410,7 +2425,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         // filter-column casts captured on the first pass.
         sourceColumnTypes.setAll(queryColumnCount, -1);
         hasTypeCasts = false;
-        final IntHashSet projection = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET
+        final IntHashSet projection = addressCache.isDecodedFrame(frameIndex)
                 ? this.projection
                 : null;
         for (int i = 0; i < queryColumnCount; i++) {
@@ -2429,6 +2444,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             partitionFrameWindowContext.updateProjection(
                     decodeColumns,
                     columnIndexes,
+                    projection,
                     columnMapping,
                     addressCache.getColumnTypes()
             );
@@ -2723,8 +2739,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     boolean isFrameStable(int frameIndex) {
-        return addressCache.getFrameFormat(frameIndex) == PartitionFormat.NATIVE
-                && !usesCustomDecode(frameIndex);
+        return !addressCache.isDecodedFrame(frameIndex);
     }
 
     /**

@@ -181,7 +181,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     }
 
     void prepareKeysOnlyWindow(PageFrameAddressCache addressCache, int frameIndex, RowGroupBuffers targetBuffers) {
-        updateProjection(null, null, addressCache.getColumnMapping(), addressCache.getColumnTypes());
+        updateProjection(null, null, null, addressCache.getColumnMapping(), addressCache.getColumnTypes());
         prepareWindow(addressCache, frameIndex, targetBuffers);
     }
 
@@ -532,10 +532,11 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     void updateProjection(
             @Nullable DirectIntList primaryPairs,
             @Nullable IntHashSet primaryColumnIndexes,
+            @Nullable IntHashSet poolProjection,
             ColumnMapping columnMapping,
             IntList columnTypes
     ) {
-        if (projectionPlan.prepareCandidate(primaryPairs, primaryColumnIndexes, columnMapping, columnTypes)) {
+        if (projectionPlan.prepareCandidate(primaryPairs, primaryColumnIndexes, poolProjection, columnMapping, columnTypes)) {
             releaseWindow();
             projectionPlan.commitCandidate(columnMapping);
         }
@@ -1073,6 +1074,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         private boolean prepareCandidate(
                 @Nullable DirectIntList primaryPairs,
                 @Nullable IntHashSet primaryColumnIndexes,
+                @Nullable IntHashSet poolProjection,
                 ColumnMapping columnMapping,
                 IntList columnTypes
         ) {
@@ -1087,10 +1089,13 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             if (primaryColumnIndexes != null) {
                 final long remainingStart = candidatePairs.size();
                 for (int i = 0, n = columnMapping.getColumnCount(); i < n; i++) {
-                    if (primaryColumnIndexes.contains(i)) {
+                    if (primaryColumnIndexes.contains(i) || (poolProjection != null && !poolProjection.contains(i))) {
                         continue;
                     }
                     final int columnId = columnMapping.getOriginalWriterIndex(i);
+                    if (columnId < 0) {
+                        continue;
+                    }
                     boolean isPresent = false;
                     for (long p = remainingStart, m = candidatePairs.size(); p < m; p += 2) {
                         if (candidatePairs.get(p) == columnId) {

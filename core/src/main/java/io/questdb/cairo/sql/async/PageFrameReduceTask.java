@@ -32,7 +32,6 @@ import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
-import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.std.DirectLongList;
@@ -302,6 +301,14 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     }
 
     /**
+     * Whether the current sub-frame requires decoding (a Parquet frame or a custom-decoded
+     * frame whose window requires materialization).
+     */
+    public boolean isDecodedFrame() {
+        return frameSequence.getPageFrameAddressCache().isDecodedFrame(frameIndex);
+    }
+
+    /**
      * Returns true when a reducer replaced the current sub-frame's {@link #getFilteredRows()} with
      * {@code (row, rowFanOut)} pairs, see {@link #markFanOutCounted()}.
      */
@@ -319,10 +326,6 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
 
     public boolean isOutOfMemory() {
         return isOutOfMemory;
-    }
-
-    public boolean isParquetFrame() {
-        return frameSequence.getPageFrameAddressCache().getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
     }
 
     /**

@@ -325,6 +325,72 @@ public class PageFrameAddressCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIsDecodedFrameDistinguishesNativeParquetAndCustomFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_dec (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_dec SELECT x::INT, timestamp_sequence('2024-01-01', 43_200_000_000L) FROM long_sequence(4)");
+            execute("ALTER TABLE t_dec CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+
+            final long noDeltaState = allocPartitionFrameState(10, 0);
+            final long exactDeltaState = allocPartitionFrameState(10, PartitionFrameState.WINDOW_HAS_DELTA);
+            final long inexactDeltaState = allocPartitionFrameState(
+                    10,
+                    PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT
+            );
+            try {
+                try (PageFrameAddressCache cache = new PageFrameAddressCache()) {
+                    cache.of(new GenericRecordMetadata(), new CustomFrameCursor());
+                    // Frame 0: plain native (state == 0).
+                    cache.add(0, new BoundedFrame(0, 0, 10, 10));
+                    Assert.assertFalse(cache.hasDecodedFrames());
+                    Assert.assertFalse(cache.isDecodedFrame(0));
+
+                    // Frame 1: native frame with state != 0 whose window does not require materialization.
+                    cache.add(1, new BoundedFrame(noDeltaState, 0, 10, 10));
+                    Assert.assertFalse(cache.hasDecodedFrames());
+                    Assert.assertFalse(cache.isDecodedFrame(1));
+
+                    // Frame 2: native frame with state != 0 requiring materialization (exact).
+                    cache.add(2, new BoundedFrame(exactDeltaState, 0, 10, 10));
+                    Assert.assertTrue(cache.hasDecodedFrames());
+                    Assert.assertFalse(cache.isDecodedFrame(0));
+                    Assert.assertFalse(cache.isDecodedFrame(1));
+                    Assert.assertTrue(cache.isDecodedFrame(2));
+
+                    // Frame 3: native frame with state != 0 requiring materialization (inexact).
+                    cache.add(3, new BoundedFrame(inexactDeltaState, 0, 10, 0));
+                    Assert.assertTrue(cache.isDecodedFrame(3));
+
+                    // updateAddresses patching frame 0 to a custom-decoded window flips isDecodedFrame to true.
+                    cache.updateAddresses(0, new BoundedFrame(exactDeltaState, 0, 10, 10));
+                    Assert.assertTrue(cache.isDecodedFrame(0));
+                }
+
+                // Real table frames: Parquet day is decoded, native day is not.
+                try (RecordCursorFactory factory = select("t_dec");
+                     PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                     PageFrameAddressCache cache = new PageFrameAddressCache()) {
+                    cache.of(factory.getMetadata(), frameCursor);
+                    int count = 0;
+                    PageFrame frame;
+                    while ((frame = frameCursor.next()) != null) {
+                        cache.add(count++, frame);
+                    }
+                    Assert.assertEquals(2, count);
+                    Assert.assertEquals(PartitionFormat.PARQUET, cache.getFrameFormat(0));
+                    Assert.assertEquals(PartitionFormat.NATIVE, cache.getFrameFormat(1));
+                    Assert.assertTrue(cache.isDecodedFrame(0));
+                    Assert.assertFalse(cache.isDecodedFrame(1));
+                }
+            } finally {
+                Unsafe.free(noDeltaState, partitionFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(exactDeltaState, partitionFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(inexactDeltaState, partitionFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testSkipOnlyParquetFrameIsCached() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final GuardDecoder decoder = new GuardDecoder();

@@ -576,6 +576,23 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         return covered != null && covered[col];
     }
 
+    /**
+     * Whether the frame at {@code frameIndex} requires decoding into transient memory
+     * buffers rather than reading directly from mapped native column pages: either a
+     * Parquet frame or a custom-decoded frame whose window requires materialization.
+     */
+    public boolean isDecodedFrame(int frameIndex) {
+        if (!hasDecodedFrames) {
+            return false;
+        }
+        if (frameFormats.getQuick(frameIndex) == PartitionFormat.PARQUET) {
+            return true;
+        }
+        final long state = getPartitionFrameState(frameIndex);
+        final int rowGroup = parquetRowGroups.getQuick(frameIndex);
+        return state != 0 && rowGroup >= 0 && PartitionFrameState.requiresMaterialization(state, rowGroup);
+    }
+
     public boolean isExternal() {
         return external;
     }

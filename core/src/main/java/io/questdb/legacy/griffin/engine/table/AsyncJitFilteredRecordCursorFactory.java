@@ -583,8 +583,8 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
         final int filterId = atom.maybeAcquireFilter(workerId, owner, circuitBreaker);
 
         try {
-            final boolean isParquetFrame = task.isParquetFrame();
-            final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, isParquetFrame, task.isCountOnly());
+            final boolean isDecodedFrame = task.isDecodedFrame();
+            final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, isDecodedFrame, task.isCountOnly());
 
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
@@ -598,7 +598,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
             }
             record.init(frameMemory);
 
-            if (frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
+            if (frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 // Use Java-based filter in case of a page frame with column tops
                 // or type-cast columns (fixed→var conversion not supported in JIT).
                 final Function filter = atom.getFilter(filterId);
@@ -620,7 +620,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
                         }
                     }
 
-                    if (isParquetFrame) {
+                    if (isDecodedFrame) {
                         atom.getSelectivityStats(filterId).update(rows.size(), frameRowCount);
                     }
                     if (useLateMaterialization && task.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, true)) {
@@ -658,7 +658,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
                 );
 
                 rows.setPos(filteredRowCount);
-                if (isParquetFrame) {
+                if (isDecodedFrame) {
                     atom.getSelectivityStats(filterId).update(filteredRowCount, frameRowCount);
                 }
                 if (useLateMaterialization && task.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, true)) {
@@ -668,7 +668,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
                 task.setFilteredRowCount(rows.size());
 
                 // Pre-touch native columns, if asked.
-                if (frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {
+                if (!isDecodedFrame && frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {
                     atom.preTouchColumns(record, rows, frameRowCount);
                 }
             }

@@ -32,7 +32,6 @@ import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.ParquetDecodeHint;
-import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTag;
@@ -166,7 +165,7 @@ public class AsyncFilterContext extends AsyncFilter implements Mutable {
         final IntHashSet filterColumns = getFilterUsedColumnIndexes();
         final boolean isLateMaterialization = shouldUseLateMaterialization(
                 slotId,
-                addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET,
+                addressCache.isDecodedFrame(frameIndex),
                 false
         );
         final PageFrameMemoryPool pool = getMemoryPool(slotId);

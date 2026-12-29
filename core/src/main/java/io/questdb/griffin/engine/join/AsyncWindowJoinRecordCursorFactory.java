@@ -2877,9 +2877,10 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
 
     /**
      * Filters the rows of the master page frame of {@code task} with the master filter of {@code atom} into the
-     * filtered rows of the task, updates the selectivity statistics of a Parquet frame, and, when the frame is late
-     * materialized and the rows that pass get aggregated, decodes their remaining columns. Returns the number of rows
-     * that pass. Decoding can throw, so the caller calls it inside the try that releases its worker slot.
+     * filtered rows of the task, updates the selectivity statistics of a Parquet or custom-decoded frame, and, when
+     * the frame is late materialized and the rows that pass get aggregated, decodes their remaining columns. Returns
+     * the number of rows that pass. Decoding can throw, so the caller calls it inside the try that releases its worker
+     * slot.
      */
     static long applyMasterFilter(
             @NotNull PageFrameMemoryRecord record,
@@ -2888,7 +2889,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             int slotId
     ) {
         final AsyncFilter masterFilter = atom.getMasterFilter();
-        final boolean isLateMaterialization = masterFilter.shouldUseLateMaterialization(slotId, task.isParquetFrame(), false);
+        final boolean isLateMaterialization = masterFilter.shouldUseLateMaterialization(slotId, task.isDecodedFrame(), false);
         final PageFrameMemory frameMemory = isLateMaterialization
                 ? task.populateFrameMemory(masterFilter.getFilterUsedColumnIndexes())
                 : task.populateFrameMemory();
