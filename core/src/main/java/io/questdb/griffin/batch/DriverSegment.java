@@ -2281,10 +2281,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 return;
             }
             next = target;
-            launchedDriverCount = next;
-            rampAtOrdinal = threshold;
             gather.setClaimWindow(next);
             scheduler.refreshClaimWindow();
+            launchedDriverCount = next;
+            rampAtOrdinal = threshold;
         }
         if (!isStopped) {
             launchChainedTasks(prev, next);
