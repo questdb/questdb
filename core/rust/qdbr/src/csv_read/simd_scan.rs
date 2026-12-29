@@ -1,0 +1,810 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! SIMD structural scanner and chunk-boundary helpers for CSV/TSV input.
+//!
+//! All hot scanning loops run inside [`SimdTask`] implementations dispatched
+//! through [`crate::kernel::simd::dispatch`] with zero heap allocations and
+//! zero out-of-line helpers, guaranteeing full AVX-512 / AVX2 / NEON codegen.
+
+use std::simd::cmp::SimdPartialEq;
+use std::simd::{u8x32, u8x64};
+
+use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask, Tier};
+
+/// Mask extracting the 31-bit byte offset relative to the chunk base from a
+/// structural token.
+pub const POS_MASK: u32 = 0x7FFF_FFFF;
+
+/// Bit 31 set when a structural token marks a newline (`\n`), clear when it
+/// marks a field delimiter.
+pub const NL_BIT: u32 = 0x8000_0000;
+
+/// Configuration for the SIMD structural scanner.
+#[derive(Clone, Copy, Debug)]
+pub struct ScanConfig {
+    pub delimiter: u8,
+    pub has_quotes: bool,
+}
+
+/// Output of one SIMD structural scan pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanOutput {
+    pub tokens_written: usize,
+    pub bytes_consumed: usize,
+    pub in_quote: bool,
+    pub had_quotes: bool,
+    pub is_all_ascii: bool,
+}
+
+/// Branchless prefix-XOR across 64 bits: bit `i` of the output is the XOR of
+/// bits `0..=i` of `x`.
+#[inline(always)]
+fn prefix_xor(mut x: u64) -> u64 {
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x ^= x << 32;
+    x
+}
+
+/// Returns whether every byte across `v` has its high bit clear (pure ASCII).
+#[inline(always)]
+fn is_ascii_vec64(v: u8x64) -> bool {
+    let arr = v.to_array();
+    // Fold 64 bytes via 8 u64 words so LLVM compiles to scalar/vector OR with no SSE2 fallback.
+    // SAFETY: `[u8; 64]` has the exact same layout as `[u64; 8]` and all bit patterns are valid.
+    let words: [u64; 8] = unsafe { std::mem::transmute(arr) };
+    let or =
+        (words[0] | words[1] | words[2] | words[3]) | (words[4] | words[5] | words[6] | words[7]);
+    (or & 0x8080_8080_8080_8080) == 0
+}
+
+#[inline(always)]
+fn is_ascii_vec32(lo: u8x32, hi: u8x32) -> bool {
+    let combined = lo | hi;
+    // SAFETY: `[u8; 32]` has the exact same layout as `[u64; 4]`.
+    let words: [u64; 4] = unsafe { std::mem::transmute(combined.to_array()) };
+    ((words[0] | words[1] | words[2] | words[3]) & 0x8080_8080_8080_8080) == 0
+}
+
+/// Extracts set-bit offsets of `delim_or_nl` into `out_ptr`, tagging newline
+/// bits with [`NL_BIT`], and returns the updated output pointer.
+///
+/// # Safety
+/// `out_ptr` must have room for at least `delim_or_nl.count_ones()` `u32`
+/// writes (up to 64).
+#[inline(always)]
+unsafe fn extract_tokens_64(
+    mut bits: u64,
+    nl_mask: u64,
+    base_offset: u32,
+    mut out_ptr: *mut u32,
+) -> *mut u32 {
+    while bits != 0 {
+        let tz = bits.trailing_zeros();
+        bits &= bits - 1;
+        let is_nl = ((nl_mask >> tz) & 1) as u32;
+        // SAFETY: caller guarantees at least 64 free slots in `out_ptr`.
+        unsafe {
+            out_ptr.write((base_offset + tz) | (is_nl << 31));
+            out_ptr = out_ptr.add(1);
+        }
+    }
+    out_ptr
+}
+
+struct SimdScanTask<'a, const HAS_QUOTES: bool> {
+    input: &'a [u8],
+    start: usize,
+    end: usize,
+    delimiter: u8,
+    in_quote: bool,
+    out_tokens: &'a mut [u32],
+}
+
+impl<const HAS_QUOTES: bool> SimdTask for SimdScanTask<'_, HAS_QUOTES> {
+    type Output = ScanOutput;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> ScanOutput {
+        let input_ptr = self.input.as_ptr();
+        let end = self.end.min(self.input.len());
+        let mut offset = self.start.min(end);
+        let out_base = self.out_tokens.as_mut_ptr();
+        let out_cap = self.out_tokens.len();
+        // Reserve 64 slots of headroom so the inner bit-extraction loop needs zero bounds checks.
+        let safe_out_end = if out_cap >= 64 {
+            // SAFETY: `out_cap >= 64` so `out_cap - 64 <= out_cap`.
+            unsafe { out_base.add(out_cap - 64) }
+        } else {
+            out_base
+        };
+        let mut out_ptr = out_base;
+
+        let mut in_quote_carry: u64 = u64::from(self.in_quote);
+        let mut had_quotes = self.in_quote;
+        let mut is_all_ascii = true;
+
+        let use_wide = S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64");
+
+        if use_wide {
+            let v_delim = u8x64::splat(self.delimiter);
+            let v_nl = u8x64::splat(b'\n');
+            let v_quote = u8x64::splat(b'"');
+            let mut ascii_or = u8x64::splat(0);
+
+            while offset + 64 <= end && out_ptr <= safe_out_end {
+                // SAFETY: `offset + 64 <= end <= self.input.len()`.
+                let chunk = u8x64::from_array(unsafe {
+                    input_ptr.add(offset).cast::<[u8; 64]>().read_unaligned()
+                });
+                ascii_or |= chunk;
+
+                let delim_mask = simd.places(chunk.simd_eq(v_delim));
+                let nl_mask = simd.places(chunk.simd_eq(v_nl));
+
+                if HAS_QUOTES {
+                    let quote_mask = simd.places(chunk.simd_eq(v_quote));
+                    if (quote_mask | in_quote_carry) == 0 {
+                        let bits = delim_mask | nl_mask;
+                        if bits != 0 {
+                            // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                            out_ptr =
+                                unsafe { extract_tokens_64(bits, nl_mask, offset as u32, out_ptr) };
+                        }
+                    } else {
+                        had_quotes = true;
+                        let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                        let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                        in_quote_carry = in_quote >> 63;
+                        let valid_delim = delim_mask & !in_quote;
+                        let valid_nl = nl_mask & !in_quote;
+                        let bits = valid_delim | valid_nl;
+                        if bits != 0 {
+                            // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                            out_ptr = unsafe {
+                                extract_tokens_64(bits, valid_nl, offset as u32, out_ptr)
+                            };
+                        }
+                    }
+                } else {
+                    let bits = delim_mask | nl_mask;
+                    if bits != 0 {
+                        // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                        out_ptr =
+                            unsafe { extract_tokens_64(bits, nl_mask, offset as u32, out_ptr) };
+                    }
+                }
+                offset += 64;
+            }
+
+            if !is_ascii_vec64(ascii_or) {
+                is_all_ascii = false;
+            }
+
+            // SIMD masked tail for remaining < 64 bytes when output buffer still has 64 slots.
+            if offset < end && out_ptr <= safe_out_end {
+                let rem = end - offset;
+                debug_assert!(rem < 64);
+                // SAFETY: `offset + rem == end <= self.input.len()`.
+                let chunk = unsafe { simd.first_bytes(input_ptr.add(offset), rem) };
+                let valid_mask = (1u64 << rem) - 1;
+                if !is_ascii_vec64(chunk) {
+                    is_all_ascii = false;
+                }
+                let delim_mask = simd.places(chunk.simd_eq(v_delim)) & valid_mask;
+                let nl_mask = simd.places(chunk.simd_eq(v_nl)) & valid_mask;
+                if HAS_QUOTES {
+                    let quote_mask = simd.places(chunk.simd_eq(v_quote)) & valid_mask;
+                    if (quote_mask | in_quote_carry) == 0 {
+                        let bits = delim_mask | nl_mask;
+                        if bits != 0 {
+                            // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                            out_ptr =
+                                unsafe { extract_tokens_64(bits, nl_mask, offset as u32, out_ptr) };
+                        }
+                    } else {
+                        had_quotes = true;
+                        let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                        let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                        in_quote_carry = (in_quote >> (rem - 1)) & 1;
+                        let valid_delim = delim_mask & !in_quote;
+                        let valid_nl = nl_mask & !in_quote;
+                        let bits = valid_delim | valid_nl;
+                        if bits != 0 {
+                            // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                            out_ptr = unsafe {
+                                extract_tokens_64(bits, valid_nl, offset as u32, out_ptr)
+                            };
+                        }
+                    }
+                } else {
+                    let bits = delim_mask | nl_mask;
+                    if bits != 0 {
+                        // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                        out_ptr =
+                            unsafe { extract_tokens_64(bits, nl_mask, offset as u32, out_ptr) };
+                    }
+                }
+                offset = end;
+            }
+        } else {
+            // Native 32-byte (AVX2 ymm) / 16-byte (SSE2) path processing 64 bytes per step.
+            let v_delim = u8x32::splat(self.delimiter);
+            let v_nl = u8x32::splat(b'\n');
+            let v_quote = u8x32::splat(b'"');
+            let mut ascii_or_lo = u8x32::splat(0);
+            let mut ascii_or_hi = u8x32::splat(0);
+
+            while offset + 64 <= end && out_ptr <= safe_out_end {
+                // SAFETY: `offset + 64 <= end <= self.input.len()`.
+                let lo = u8x32::from_array(unsafe {
+                    input_ptr.add(offset).cast::<[u8; 32]>().read_unaligned()
+                });
+                let hi = u8x32::from_array(unsafe {
+                    input_ptr
+                        .add(offset + 32)
+                        .cast::<[u8; 32]>()
+                        .read_unaligned()
+                });
+                ascii_or_lo |= lo;
+                ascii_or_hi |= hi;
+
+                let delim_mask =
+                    simd.places(lo.simd_eq(v_delim)) | (simd.places(hi.simd_eq(v_delim)) << 32);
+                let nl_mask = simd.places(lo.simd_eq(v_nl)) | (simd.places(hi.simd_eq(v_nl)) << 32);
+
+                if HAS_QUOTES {
+                    let quote_mask =
+                        simd.places(lo.simd_eq(v_quote)) | (simd.places(hi.simd_eq(v_quote)) << 32);
+                    if (quote_mask | in_quote_carry) == 0 {
+                        let bits = delim_mask | nl_mask;
+                        if bits != 0 {
+                            // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                            out_ptr =
+                                unsafe { extract_tokens_64(bits, nl_mask, offset as u32, out_ptr) };
+                        }
+                    } else {
+                        had_quotes = true;
+                        let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                        let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                        in_quote_carry = in_quote >> 63;
+                        let valid_delim = delim_mask & !in_quote;
+                        let valid_nl = nl_mask & !in_quote;
+                        let bits = valid_delim | valid_nl;
+                        if bits != 0 {
+                            // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                            out_ptr = unsafe {
+                                extract_tokens_64(bits, valid_nl, offset as u32, out_ptr)
+                            };
+                        }
+                    }
+                } else {
+                    let bits = delim_mask | nl_mask;
+                    if bits != 0 {
+                        // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                        out_ptr =
+                            unsafe { extract_tokens_64(bits, nl_mask, offset as u32, out_ptr) };
+                    }
+                }
+                offset += 64;
+            }
+
+            if !is_ascii_vec32(ascii_or_lo, ascii_or_hi) {
+                is_all_ascii = false;
+            }
+
+            if offset < end && out_ptr <= safe_out_end {
+                let rem = end - offset;
+                debug_assert!(rem < 64);
+                let mut tail_buf = [0u8; 64];
+                // SAFETY: `offset + rem == end <= self.input.len()` and `rem < 64`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        input_ptr.add(offset),
+                        tail_buf.as_mut_ptr(),
+                        rem,
+                    );
+                }
+                let lo = u8x32::from_slice(&tail_buf[..32]);
+                let hi = u8x32::from_slice(&tail_buf[32..64]);
+                if !is_ascii_vec32(lo, hi) {
+                    is_all_ascii = false;
+                }
+                let valid_mask = (1u64 << rem) - 1;
+                let delim_mask = (simd.places(lo.simd_eq(v_delim))
+                    | (simd.places(hi.simd_eq(v_delim)) << 32))
+                    & valid_mask;
+                let nl_mask = (simd.places(lo.simd_eq(v_nl))
+                    | (simd.places(hi.simd_eq(v_nl)) << 32))
+                    & valid_mask;
+                if HAS_QUOTES {
+                    let quote_mask = (simd.places(lo.simd_eq(v_quote))
+                        | (simd.places(hi.simd_eq(v_quote)) << 32))
+                        & valid_mask;
+                    if (quote_mask | in_quote_carry) == 0 {
+                        let bits = delim_mask | nl_mask;
+                        if bits != 0 {
+                            // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                            out_ptr =
+                                unsafe { extract_tokens_64(bits, nl_mask, offset as u32, out_ptr) };
+                        }
+                    } else {
+                        had_quotes = true;
+                        let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                        let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                        in_quote_carry = (in_quote >> (rem - 1)) & 1;
+                        let valid_delim = delim_mask & !in_quote;
+                        let valid_nl = nl_mask & !in_quote;
+                        let bits = valid_delim | valid_nl;
+                        if bits != 0 {
+                            // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                            out_ptr = unsafe {
+                                extract_tokens_64(bits, valid_nl, offset as u32, out_ptr)
+                            };
+                        }
+                    }
+                } else {
+                    let bits = delim_mask | nl_mask;
+                    if bits != 0 {
+                        // SAFETY: `out_ptr <= safe_out_end` guarantees 64 slots.
+                        out_ptr =
+                            unsafe { extract_tokens_64(bits, nl_mask, offset as u32, out_ptr) };
+                    }
+                }
+                offset = end;
+            }
+        }
+
+        // SAFETY: `out_ptr` advances from `out_base` within `self.out_tokens`.
+        let tokens_written = unsafe { out_ptr.offset_from(out_base) as usize };
+        ScanOutput {
+            tokens_written,
+            bytes_consumed: offset - self.start.min(end),
+            in_quote: in_quote_carry != 0,
+            had_quotes,
+            is_all_ascii,
+        }
+    }
+}
+
+/// Scans `input[start..end]` with SIMD, appending structural delimiter and
+/// newline positions into `out_tokens` (which must have at least 64 elements).
+#[inline]
+pub fn scan_structural(
+    input: &[u8],
+    start: usize,
+    end: usize,
+    config: ScanConfig,
+    in_quote: bool,
+    out_tokens: &mut [u32],
+    tier: Tier,
+) -> ScanOutput {
+    if config.has_quotes {
+        dispatch(
+            tier,
+            SimdScanTask::<true> {
+                input,
+                start,
+                end,
+                delimiter: config.delimiter,
+                in_quote,
+                out_tokens,
+            },
+        )
+    } else {
+        dispatch(
+            tier,
+            SimdScanTask::<false> {
+                input,
+                start,
+                end,
+                delimiter: config.delimiter,
+                in_quote: false,
+                out_tokens,
+            },
+        )
+    }
+}
+
+/// Computes `(count of '"' bytes in bytes) & 1` via 2x64B unrolled SIMD.
+struct SimdQuoteParityTask<'a> {
+    bytes: &'a [u8],
+}
+
+impl SimdTask for SimdQuoteParityTask<'_> {
+    type Output = u8;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> u8 {
+        let len = self.bytes.len();
+        let ptr = self.bytes.as_ptr();
+        let mut offset = 0usize;
+        let mut parity: u64 = 0;
+
+        if S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64") {
+            let v_quote = u8x64::splat(b'"');
+            while offset + 128 <= len {
+                // SAFETY: `offset + 128 <= len`.
+                let c0 = u8x64::from_array(unsafe {
+                    ptr.add(offset).cast::<[u8; 64]>().read_unaligned()
+                });
+                let c1 = u8x64::from_array(unsafe {
+                    ptr.add(offset + 64).cast::<[u8; 64]>().read_unaligned()
+                });
+                let m0 = simd.places(c0.simd_eq(v_quote));
+                let m1 = simd.places(c1.simd_eq(v_quote));
+                parity ^= m0 ^ m1;
+                offset += 128;
+            }
+            if offset + 64 <= len {
+                // SAFETY: `offset + 64 <= len`.
+                let c0 = u8x64::from_array(unsafe {
+                    ptr.add(offset).cast::<[u8; 64]>().read_unaligned()
+                });
+                parity ^= simd.places(c0.simd_eq(v_quote));
+                offset += 64;
+            }
+            if offset < len {
+                let rem = len - offset;
+                // SAFETY: `offset + rem == len`.
+                let c0 = unsafe { simd.first_bytes(ptr.add(offset), rem) };
+                let valid = (1u64 << rem) - 1;
+                parity ^= simd.places(c0.simd_eq(v_quote)) & valid;
+            }
+        } else {
+            let v_quote = u8x32::splat(b'"');
+            while offset + 64 <= len {
+                // SAFETY: `offset + 64 <= len`.
+                let lo = u8x32::from_array(unsafe {
+                    ptr.add(offset).cast::<[u8; 32]>().read_unaligned()
+                });
+                let hi = u8x32::from_array(unsafe {
+                    ptr.add(offset + 32).cast::<[u8; 32]>().read_unaligned()
+                });
+                let m = simd.places(lo.simd_eq(v_quote)) | (simd.places(hi.simd_eq(v_quote)) << 32);
+                parity ^= m;
+                offset += 64;
+            }
+            if offset < len {
+                let rem = len - offset;
+                let mut tail_buf = [0u8; 64];
+                // SAFETY: `offset + rem == len` and `rem < 64`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ptr.add(offset), tail_buf.as_mut_ptr(), rem);
+                }
+                let lo = u8x32::from_slice(&tail_buf[..32]);
+                let hi = u8x32::from_slice(&tail_buf[32..64]);
+                let valid = (1u64 << rem) - 1;
+                let m = (simd.places(lo.simd_eq(v_quote))
+                    | (simd.places(hi.simd_eq(v_quote)) << 32))
+                    & valid;
+                parity ^= m;
+            }
+        }
+        (parity.count_ones() & 1) as u8
+    }
+}
+
+/// Returns the quote parity (`0` for even, `1` for odd) over `bytes`.
+#[inline]
+pub fn scan_quote_parity(bytes: &[u8], tier: Tier) -> u8 {
+    dispatch(tier, SimdQuoteParityTask { bytes })
+}
+
+/// Finds the first unquoted `\n` in `bytes` starting with `start_in_quote`.
+struct SimdFirstUnquotedNlTask<'a, const HAS_QUOTES: bool> {
+    bytes: &'a [u8],
+    start_in_quote: bool,
+}
+
+impl<const HAS_QUOTES: bool> SimdTask for SimdFirstUnquotedNlTask<'_, HAS_QUOTES> {
+    type Output = Option<usize>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> Option<usize> {
+        let len = self.bytes.len();
+        let ptr = self.bytes.as_ptr();
+        let mut offset = 0usize;
+        let mut in_quote_carry = u64::from(self.start_in_quote);
+
+        if S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64") {
+            let v_nl = u8x64::splat(b'\n');
+            let v_quote = u8x64::splat(b'"');
+            while offset + 64 <= len {
+                // SAFETY: `offset + 64 <= len`.
+                let chunk = u8x64::from_array(unsafe {
+                    ptr.add(offset).cast::<[u8; 64]>().read_unaligned()
+                });
+                let nl_mask = simd.places(chunk.simd_eq(v_nl));
+                let valid_nl = if HAS_QUOTES {
+                    let quote_mask = simd.places(chunk.simd_eq(v_quote));
+                    if (quote_mask | in_quote_carry) == 0 {
+                        nl_mask
+                    } else {
+                        let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                        let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                        in_quote_carry = in_quote >> 63;
+                        nl_mask & !in_quote
+                    }
+                } else {
+                    nl_mask
+                };
+                if valid_nl != 0 {
+                    return Some(offset + valid_nl.trailing_zeros() as usize);
+                }
+                offset += 64;
+            }
+            if offset < len {
+                let rem = len - offset;
+                // SAFETY: `offset + rem == len`.
+                let chunk = unsafe { simd.first_bytes(ptr.add(offset), rem) };
+                let valid_mask = (1u64 << rem) - 1;
+                let nl_mask = simd.places(chunk.simd_eq(v_nl)) & valid_mask;
+                let valid_nl = if HAS_QUOTES {
+                    let quote_mask = simd.places(chunk.simd_eq(v_quote)) & valid_mask;
+                    let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                    let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                    nl_mask & !in_quote
+                } else {
+                    nl_mask
+                };
+                if valid_nl != 0 {
+                    return Some(offset + valid_nl.trailing_zeros() as usize);
+                }
+            }
+        } else {
+            let v_nl = u8x32::splat(b'\n');
+            let v_quote = u8x32::splat(b'"');
+            while offset + 64 <= len {
+                // SAFETY: `offset + 64 <= len`.
+                let lo = u8x32::from_array(unsafe {
+                    ptr.add(offset).cast::<[u8; 32]>().read_unaligned()
+                });
+                let hi = u8x32::from_array(unsafe {
+                    ptr.add(offset + 32).cast::<[u8; 32]>().read_unaligned()
+                });
+                let nl_mask = simd.places(lo.simd_eq(v_nl)) | (simd.places(hi.simd_eq(v_nl)) << 32);
+                let valid_nl = if HAS_QUOTES {
+                    let quote_mask =
+                        simd.places(lo.simd_eq(v_quote)) | (simd.places(hi.simd_eq(v_quote)) << 32);
+                    if (quote_mask | in_quote_carry) == 0 {
+                        nl_mask
+                    } else {
+                        let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                        let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                        in_quote_carry = in_quote >> 63;
+                        nl_mask & !in_quote
+                    }
+                } else {
+                    nl_mask
+                };
+                if valid_nl != 0 {
+                    return Some(offset + valid_nl.trailing_zeros() as usize);
+                }
+                offset += 64;
+            }
+            if offset < len {
+                let rem = len - offset;
+                let mut tail_buf = [0u8; 64];
+                // SAFETY: `offset + rem == len` and `rem < 64`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ptr.add(offset), tail_buf.as_mut_ptr(), rem);
+                }
+                let lo = u8x32::from_slice(&tail_buf[..32]);
+                let hi = u8x32::from_slice(&tail_buf[32..64]);
+                let valid_mask = (1u64 << rem) - 1;
+                let nl_mask = (simd.places(lo.simd_eq(v_nl))
+                    | (simd.places(hi.simd_eq(v_nl)) << 32))
+                    & valid_mask;
+                let valid_nl = if HAS_QUOTES {
+                    let quote_mask = (simd.places(lo.simd_eq(v_quote))
+                        | (simd.places(hi.simd_eq(v_quote)) << 32))
+                        & valid_mask;
+                    let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                    let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                    nl_mask & !in_quote
+                } else {
+                    nl_mask
+                };
+                if valid_nl != 0 {
+                    return Some(offset + valid_nl.trailing_zeros() as usize);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Returns the byte offset of the first unquoted `\n` in `bytes`.
+#[inline]
+pub fn find_first_unquoted_nl(
+    bytes: &[u8],
+    start_in_quote: bool,
+    has_quotes: bool,
+    tier: Tier,
+) -> Option<usize> {
+    if has_quotes {
+        dispatch(
+            tier,
+            SimdFirstUnquotedNlTask::<true> { bytes, start_in_quote },
+        )
+    } else {
+        dispatch(
+            tier,
+            SimdFirstUnquotedNlTask::<false> { bytes, start_in_quote: false },
+        )
+    }
+}
+
+/// Finds the last unquoted `\n` in `bytes` and returns `(last_nl_offset, end_in_quote)`.
+struct SimdLastUnquotedNlTask<'a, const HAS_QUOTES: bool> {
+    bytes: &'a [u8],
+    start_in_quote: bool,
+}
+
+impl<const HAS_QUOTES: bool> SimdTask for SimdLastUnquotedNlTask<'_, HAS_QUOTES> {
+    type Output = (Option<usize>, bool);
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> (Option<usize>, bool) {
+        let len = self.bytes.len();
+        let ptr = self.bytes.as_ptr();
+        let mut offset = 0usize;
+        let mut in_quote_carry = u64::from(self.start_in_quote);
+        let mut last_nl: Option<usize> = None;
+
+        if S::HAS_WIDE_BYTES || cfg!(target_arch = "aarch64") {
+            let v_nl = u8x64::splat(b'\n');
+            let v_quote = u8x64::splat(b'"');
+            while offset + 64 <= len {
+                // SAFETY: `offset + 64 <= len`.
+                let chunk = u8x64::from_array(unsafe {
+                    ptr.add(offset).cast::<[u8; 64]>().read_unaligned()
+                });
+                let nl_mask = simd.places(chunk.simd_eq(v_nl));
+                let valid_nl = if HAS_QUOTES {
+                    let quote_mask = simd.places(chunk.simd_eq(v_quote));
+                    if (quote_mask | in_quote_carry) == 0 {
+                        nl_mask
+                    } else {
+                        let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                        let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                        in_quote_carry = in_quote >> 63;
+                        nl_mask & !in_quote
+                    }
+                } else {
+                    nl_mask
+                };
+                if valid_nl != 0 {
+                    last_nl = Some(offset + (63 - valid_nl.leading_zeros() as usize));
+                }
+                offset += 64;
+            }
+            if offset < len {
+                let rem = len - offset;
+                // SAFETY: `offset + rem == len`.
+                let chunk = unsafe { simd.first_bytes(ptr.add(offset), rem) };
+                let valid_mask = (1u64 << rem) - 1;
+                let nl_mask = simd.places(chunk.simd_eq(v_nl)) & valid_mask;
+                let valid_nl = if HAS_QUOTES {
+                    let quote_mask = simd.places(chunk.simd_eq(v_quote)) & valid_mask;
+                    let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                    let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                    in_quote_carry = (in_quote >> (rem - 1)) & 1;
+                    nl_mask & !in_quote
+                } else {
+                    nl_mask
+                };
+                if valid_nl != 0 {
+                    last_nl = Some(offset + (63 - valid_nl.leading_zeros() as usize));
+                }
+            }
+        } else {
+            let v_nl = u8x32::splat(b'\n');
+            let v_quote = u8x32::splat(b'"');
+            while offset + 64 <= len {
+                // SAFETY: `offset + 64 <= len`.
+                let lo = u8x32::from_array(unsafe {
+                    ptr.add(offset).cast::<[u8; 32]>().read_unaligned()
+                });
+                let hi = u8x32::from_array(unsafe {
+                    ptr.add(offset + 32).cast::<[u8; 32]>().read_unaligned()
+                });
+                let nl_mask = simd.places(lo.simd_eq(v_nl)) | (simd.places(hi.simd_eq(v_nl)) << 32);
+                let valid_nl = if HAS_QUOTES {
+                    let quote_mask =
+                        simd.places(lo.simd_eq(v_quote)) | (simd.places(hi.simd_eq(v_quote)) << 32);
+                    if (quote_mask | in_quote_carry) == 0 {
+                        nl_mask
+                    } else {
+                        let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                        let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                        in_quote_carry = in_quote >> 63;
+                        nl_mask & !in_quote
+                    }
+                } else {
+                    nl_mask
+                };
+                if valid_nl != 0 {
+                    last_nl = Some(offset + (63 - valid_nl.leading_zeros() as usize));
+                }
+                offset += 64;
+            }
+            if offset < len {
+                let rem = len - offset;
+                let mut tail_buf = [0u8; 64];
+                // SAFETY: `offset + rem == len` and `rem < 64`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ptr.add(offset), tail_buf.as_mut_ptr(), rem);
+                }
+                let lo = u8x32::from_slice(&tail_buf[..32]);
+                let hi = u8x32::from_slice(&tail_buf[32..64]);
+                let valid_mask = (1u64 << rem) - 1;
+                let nl_mask = (simd.places(lo.simd_eq(v_nl))
+                    | (simd.places(hi.simd_eq(v_nl)) << 32))
+                    & valid_mask;
+                let valid_nl = if HAS_QUOTES {
+                    let quote_mask = (simd.places(lo.simd_eq(v_quote))
+                        | (simd.places(hi.simd_eq(v_quote)) << 32))
+                        & valid_mask;
+                    let prev_mask = 0u64.wrapping_sub(in_quote_carry);
+                    let in_quote = prefix_xor(quote_mask) ^ prev_mask;
+                    in_quote_carry = (in_quote >> (rem - 1)) & 1;
+                    nl_mask & !in_quote
+                } else {
+                    nl_mask
+                };
+                if valid_nl != 0 {
+                    last_nl = Some(offset + (63 - valid_nl.leading_zeros() as usize));
+                }
+            }
+        }
+        (last_nl, in_quote_carry != 0)
+    }
+}
+
+/// Scans `bytes` once and returns `(offset_of_last_unquoted_nl, end_in_quote)`.
+#[inline]
+pub fn find_last_unquoted_nl(
+    bytes: &[u8],
+    start_in_quote: bool,
+    has_quotes: bool,
+    tier: Tier,
+) -> (Option<usize>, bool) {
+    if has_quotes {
+        dispatch(
+            tier,
+            SimdLastUnquotedNlTask::<true> { bytes, start_in_quote },
+        )
+    } else {
+        dispatch(
+            tier,
+            SimdLastUnquotedNlTask::<false> { bytes, start_in_quote: false },
+        )
+    }
+}

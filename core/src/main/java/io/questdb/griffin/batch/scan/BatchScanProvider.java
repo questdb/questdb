@@ -42,6 +42,14 @@ public interface BatchScanProvider {
     ExplainNode explain(ObjList<CharSequence> arguments);
 
     /**
+     * Whether this provider reads Parquet files (enabling Parquet row-group pruning,
+     * dictionary filters, and Parquet late materialization).
+     */
+    default boolean isParquetRead() {
+        return true;
+    }
+
+    /**
      * Returns an explicit-IO scan ({@code io} / {@code direct_io}) of the {@code metadata} columns when
      * {@link #supportsExplicitIo()} is true. Closing the scan closes the provider and the conditions.
      */
@@ -59,7 +67,7 @@ public interface BatchScanProvider {
      * whose statistics prove that no row meets {@code conditions}, which may be null. Closing the scan closes the
      * provider and the conditions.
      */
-    TableScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions);
+    MorselScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions);
 
     /**
      * Whether this provider can build an explicit-IO scan via {@link #newExplicitScan}.

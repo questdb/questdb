@@ -49,6 +49,7 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class PhysicalProviderScan extends PhysicalTableScan {
     private final boolean hasPruning;
+    private final boolean isParquetRead;
     private final RecordMetadata metadata;
     private final FunctionSourcePlan plan;
 
@@ -62,7 +63,8 @@ public final class PhysicalProviderScan extends PhysicalTableScan {
             FunctionSourcePlan plan,
             RecordMetadata metadata,
             boolean hasPruning,
-            boolean isExplicitIoSupported
+            boolean isExplicitIoSupported,
+            boolean isParquetRead
     ) {
         super(readPaths.ofFunctionScan(
                 isExplicitIoSupported,
@@ -73,6 +75,7 @@ public final class PhysicalProviderScan extends PhysicalTableScan {
         this.plan = plan;
         this.metadata = metadata;
         this.hasPruning = hasPruning;
+        this.isParquetRead = isParquetRead;
     }
 
     @Override
@@ -146,7 +149,7 @@ public final class PhysicalProviderScan extends PhysicalTableScan {
 
     @Override
     public boolean isParquetRead() {
-        return true;
+        return isParquetRead;
     }
 
     @Override

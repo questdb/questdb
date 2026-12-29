@@ -32,6 +32,7 @@ extern crate core;
 pub extern crate jni;
 
 pub mod allocator;
+pub mod csv_read;
 #[cfg(feature = "jni-exports")]
 pub mod ffi;
 #[cfg(feature = "jni-exports")]

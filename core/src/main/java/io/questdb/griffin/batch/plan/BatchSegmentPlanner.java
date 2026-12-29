@@ -1964,7 +1964,14 @@ final class BatchSegmentPlanner {
             if (factory instanceof BatchScanProvider provider) {
                 final GenericRecordMetadata metadata = functionMetadata(plan, sourceMetadata);
                 final PlanRows fields = segmentRows(
-                        new PhysicalProviderScan(generator.readPaths, plan, sourceMetadata, false, provider.supportsExplicitIo()),
+                        new PhysicalProviderScan(
+                                generator.readPaths,
+                                plan,
+                                sourceMetadata,
+                                false,
+                                provider.supportsExplicitIo(),
+                                provider.isParquetRead()
+                        ),
                         plan,
                         node,
                         plan.getRecordSchema(),
@@ -2009,7 +2016,8 @@ final class BatchSegmentPlanner {
         if (factory instanceof BatchScanProvider provider) {
             final int top = state.chain.size() - 1;
             // the drivers filter the rows, so the row groups that statistics prove hold no row can go unread
-            final boolean hasPruning = top >= base
+            final boolean hasPruning = provider.isParquetRead()
+                    && top >= base
                     && state.chain.getQuick(top) instanceof FilterPlan filter
                     && isDriverStage(filter)
                     && state.context().isParquetRowGroupPruningEnabled();
@@ -2018,7 +2026,8 @@ final class BatchSegmentPlanner {
                     plan,
                     metadata,
                     hasPruning,
-                    provider.supportsExplicitIo()
+                    provider.supportsExplicitIo(),
+                    provider.isParquetRead()
             );
             return segmentRows(described, plan, node.output(plan.getOutput()), plan.getOutput(), null, null, null, base);
         }

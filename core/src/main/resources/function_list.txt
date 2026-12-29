@@ -830,6 +830,10 @@ io.questdb.griffin.engine.functions.table.ReaderPoolFunctionFactory
 io.questdb.griffin.engine.functions.table.WriterPoolFunctionFactory
 io.questdb.griffin.engine.functions.table.TableWriterMetricsFunctionFactory
 io.questdb.griffin.engine.functions.table.MemoryMetricsFunctionFactory
+io.questdb.griffin.engine.functions.table.ReadCsvFunctionFactory
+io.questdb.griffin.engine.functions.table.ReadCsvWithDelimiterFunctionFactory
+io.questdb.griffin.engine.functions.table.ReadCsvWithHeaderFunctionFactory
+io.questdb.griffin.engine.functions.table.ReadCsvWithSchemaFunctionFactory
 io.questdb.griffin.engine.functions.table.ReadParquetFunctionFactory
 io.questdb.griffin.engine.functions.table.ReadParquetBinaryAsStringFunctionFactory
 io.questdb.griffin.engine.functions.table.ParquetScanFunctionFactory

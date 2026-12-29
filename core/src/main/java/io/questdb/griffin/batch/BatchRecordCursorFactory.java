@@ -30,6 +30,7 @@ import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.batch.plan.PhysicalPlan;
 import io.questdb.griffin.batch.plan.SubqueryPlan;
 import io.questdb.griffin.batch.scan.BatchScanProvider;
+import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.griffin.batch.scan.ScanInput;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
@@ -193,7 +194,7 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
             final boolean hasTableScanTimestamp = factory.hasTableScanTimestamp();
             final boolean hasNonNullTimestamp = factory.hasNonNullTimestamp();
             final BatchSource source;
-            final TableScan scan;
+            final MorselScan scan;
             if (factory instanceof BatchScanProvider provider) {
                 scan = provider.newScan(metadata, null);
                 owned = scan;
@@ -214,7 +215,7 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
             final BatchPipeline pipeline = BatchPipeline.of(source, new ObjList<>(), null);
             owned = pipeline;
             final BatchRecordCursorFactory batch = new BatchRecordCursorFactory(metadata, pipeline, new ExplainNode(call.getName()).output(metadata),
-                    direction, scan, external, hasTableScanTimestamp, hasNonNullTimestamp);
+                    direction, scan != null ? scan.getFrameScan() : null, external, hasTableScanTimestamp, hasNonNullTimestamp);
             cursor.swapRecordCursorFactory(batch);
             return cursor;
         } catch (Throwable th) {
