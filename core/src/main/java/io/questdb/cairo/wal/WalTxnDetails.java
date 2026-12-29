@@ -929,10 +929,8 @@ public class WalTxnDetails implements QuietCloseable {
                             continue;
                         }
                     } else {
-                        if (lastDataTxnMetaOffset > -1) {
-                            markLastSegmentUsage(lastDataTxnMetaOffset);
-                            lastDataTxnMetaOffset = -1;
-                        }
+                        // loadTxns() sorts walId <= 0 strictly ahead of walId > 0 via (walId - MIN_WAL_ID).
+                        assert lastDataTxnMetaOffset == -1;
                         walTxnType = NONE;
                     }
                     // If there is ALTER or UPDATE, we have to flush everything without keeping anything in the lag.

@@ -60,6 +60,9 @@ public class TableWriterSegmentFileCache {
     private final WeakClosableObjectPool<LongList> walFdCacheListPool = new WeakClosableObjectPool<>(LongList::new, 5, true);
     private final LongObjHashMap.LongObjConsumer<LongList> walFdCloseCachedFdAction;
     private final ObjList<MemoryCMOR> walMappedColumns = new ObjList<>();
+    // True while walMappedColumns holds files opened with the cache bypassed. A dynamic
+    // bypass-off transition before close must not cache those descriptors.
+    private boolean hasBypassedFiles;
 
     public TableWriterSegmentFileCache(TableToken tableToken, CairoConfiguration configuration) {
         this.tableToken = tableToken;
@@ -88,7 +91,7 @@ public class TableWriterSegmentFileCache {
                 .I$();
 
         int key = walFdCache.keyIndex(walSegmentId);
-        boolean cacheIsDisabled = configuration.getBypassWalFdCache();
+        boolean cacheIsDisabled = hasBypassedFiles || configuration.getBypassWalFdCache();
         boolean cacheIsFull = walFdCache.size() >= configuration.getWalMaxSegmentFileDescriptorsCache();
         if (isLastSegmentUsage || cacheIsFull || cacheIsDisabled) {
             if (key < 0) {
@@ -112,6 +115,7 @@ public class TableWriterSegmentFileCache {
                 fds = walFdCacheListPool.pop();
                 walFdCache.putAt(key, walSegmentId, fds);
             } else {
+                assert false : "walSegmentId already in cache: " + walSegmentId;
                 // Close any stale cached FDs before replacing them in place
                 fds = walFdCache.valueAt(key);
                 FilesFacade ff = configuration.getFilesFacade();
@@ -137,6 +141,9 @@ public class TableWriterSegmentFileCache {
             }
         }
 
+        if (lo == 0) {
+            hasBypassedFiles = false;
+        }
         if ((cacheIsFull || cacheIsDisabled) && lo == 0) {
             // Close all cached FDs.
             // It is possible to use more complicated algo and evict only those which
@@ -224,6 +231,7 @@ public class TableWriterSegmentFileCache {
         final int columnCount = metadata.getColumnCount();
         if (configuration.getBypassWalFdCache()) {
             closeWalFiles();
+            hasBypassedFiles = true;
         }
         int fdCacheKey = walFdCache.keyIndex(walSegmentId);
         LongList fds = null;
@@ -337,6 +345,9 @@ public class TableWriterSegmentFileCache {
                 }
             }
             assert fds == null || file == fds.size();
+            if (configuration.getBypassWalFdCache()) {
+                hasBypassedFiles = true;
+            }
         } catch (Throwable th) {
             if (fds != null) {
                 // Close the fds no memory owns yet, or they leak.
@@ -390,6 +401,7 @@ public class TableWriterSegmentFileCache {
             } catch (Throwable th) {
                 // Close all the columns without placing into the cache.
                 Misc.freeObjListAndClear(walMappedColumns);
+                hasBypassedFiles = false;
                 closeWalFiles();
                 throw th;
             }
