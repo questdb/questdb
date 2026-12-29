@@ -55,6 +55,7 @@ import org.jetbrains.annotations.Nullable;
  * slice.
  */
 public final class TableRows implements QuietCloseable {
+    private final boolean isDrainedSynchronously;
     private final @Nullable ExecutionMemory memory;
     private final BatchPipeline pipeline;
     private final Rows rows;
@@ -66,6 +67,21 @@ public final class TableRows implements QuietCloseable {
      * Takes {@code table} and {@code stages}. {@code memory}: see {@link StageChain}.
      */
     TableRows(FrameReader table, ObjList<BatchOperator> stages, @Nullable ExecutionMemory memory) {
+        this(table, stages, memory, false);
+    }
+
+    /**
+     * Takes {@code table} and {@code stages}. When {@code isDrainedSynchronously} is true, the caller drains
+     * {@link #getPipeline()} to completion inside a single {@link #enterStep}/{@link #exitStep} without pausing
+     * between batches, so decoded Parquet columns do not need eager copying under a memory limit.
+     */
+    TableRows(
+            FrameReader table,
+            ObjList<BatchOperator> stages,
+            @Nullable ExecutionMemory memory,
+            boolean isDrainedSynchronously
+    ) {
+        this.isDrainedSynchronously = isDrainedSynchronously;
         this.memory = memory;
         this.table = table;
         this.rows = new Rows();
@@ -110,6 +126,10 @@ public final class TableRows implements QuietCloseable {
 
     public FrameReader getTable() {
         return table;
+    }
+
+    void clearTransientBatch() {
+        rows.hasTransientBatch = false;
     }
 
     boolean hasPendingFrameBatch() {
@@ -167,6 +187,7 @@ public final class TableRows implements QuietCloseable {
 
         @Override
         public @Nullable BatchView next() {
+            hasTransientBatch = false;
             final NativeOutputs output = batch.getNativeOutputs(NativeOutputs.Kind.ROWS);
             final long address = output.getAddress();
             while (true) {
@@ -193,7 +214,7 @@ public final class TableRows implements QuietCloseable {
                         }
                         final int rowCount = NativeRowBatch.rowCount(address);
                         batch.setRowCount(rowCount);
-                        if (hasTransient && table.isLimited() && rowCount > 0 && !pipeline.hasNoStages()) {
+                        if (hasTransient && !isDrainedSynchronously && table.isLimited() && rowCount > 0 && !pipeline.hasNoStages()) {
                             hasTransientBatch = false;
                             return copyTransientColumns(batch, rowCount);
                         }

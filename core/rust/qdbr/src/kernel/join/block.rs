@@ -60,7 +60,8 @@ use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::pieces::columns_from;
 use crate::kernel::expr::state::{Options, State};
-use crate::kernel::expr::types::{null_bytes, SqlType};
+use crate::kernel::expr::types::{null_bytes, tag, SqlType};
+use crate::kernel::join::fold::Rank;
 use crate::kernel::join::lists::{is_enough, list_rows, TakeAt};
 use crate::kernel::join::spec::{JoinKind, PairColumn};
 use crate::kernel::lists::{copied, renew_swapped, room_for, Excess, Renew};
@@ -101,6 +102,9 @@ pub struct SideSpec {
     types: AcVec<SqlType>,
     /// Whether the join returns rows of the side by whether they matched.
     is_marked: bool,
+    /// Optional `(stored_column, type)` for folding a keyless SEMI/ANTI inequality build side
+    /// down to its at most 4 deciding rows (min, max, NULL, finite), see [`Fold::Extremes`].
+    extremes: Option<(u32, SqlType)>,
 }
 
 impl SideSpec {
@@ -109,10 +113,20 @@ impl SideSpec {
         is_marked: bool,
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
+        Self::with_extremes(columns, is_marked, None, allocator)
+    }
+
+    pub fn with_extremes(
+        columns: &[(u32, SqlType)],
+        is_marked: bool,
+        extremes: Option<(u32, SqlType)>,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
         let mut spec = Self {
             columns: AcVec::with_capacity_in(columns.len(), allocator.clone())?,
             types: AcVec::with_capacity_in(columns.len(), allocator.clone())?,
             is_marked,
+            extremes,
         };
         for &(column, ty) in columns {
             spec.columns.push(column)?;
@@ -122,7 +136,9 @@ impl SideSpec {
     }
 
     pub(super) fn is_compatible_with(&self, other: &Self) -> bool {
-        self.types[..] == other.types[..] && self.is_marked == other.is_marked
+        self.types[..] == other.types[..]
+            && self.is_marked == other.is_marked
+            && self.extremes == other.extremes
     }
 }
 
@@ -360,26 +376,61 @@ impl Side {
         let count = self.spec.types.len();
         let mut columns = AcVec::with_capacity_in(count, allocator.clone())?;
         let mut descs = AcVec::with_capacity_in(count, allocator.clone())?;
-        for (at, (&ty, &column)) in self
-            .spec
-            .types
-            .iter()
-            .zip(self.spec.columns.iter())
-            .enumerate()
-        {
-            let mut whole = gather(pieces, at, ty, rows, &allocator)?;
-            descs.push(ColumnDesc {
-                symbols: symbols.get(column as usize).copied().unwrap_or(0),
-                ..whole.describe(rows + 1)?
-            })?;
-            columns.push(whole)?;
-            if ty != SqlType::VARCHAR {
-                // the description copied the values, see `kernel::expr::output`
-                for arena in arenas.iter_mut().filter_map(|arenas| arenas.get_mut(at)) {
-                    *arena = Arena::new(allocator.clone());
+        let kept_rows = self.spec.extremes.and_then(|(col, ty)| {
+            let has_errors = pieces
+                .iter()
+                .any(|p| p.columns.iter().any(|c| !c.errors.records().is_empty()));
+            if rows > 4 && !has_errors && !self.spec.is_marked {
+                select_extremes_rows(pieces, col as usize, ty)
+            } else {
+                None
+            }
+        });
+        let rows = if let Some((kept, len)) = kept_rows {
+            let kept = &kept[..len];
+            for (at, (&ty, &column)) in self
+                .spec
+                .types
+                .iter()
+                .zip(self.spec.columns.iter())
+                .enumerate()
+            {
+                let mut whole = gather_selected(pieces, at, ty, kept, &allocator)?;
+                descs.push(ColumnDesc {
+                    symbols: symbols.get(column as usize).copied().unwrap_or(0),
+                    ..whole.describe(kept.len() + 1)?
+                })?;
+                columns.push(whole)?;
+                if ty != SqlType::VARCHAR {
+                    for arena in arenas.iter_mut().filter_map(|arenas| arenas.get_mut(at)) {
+                        *arena = Arena::new(allocator.clone());
+                    }
                 }
             }
-        }
+            kept.len()
+        } else {
+            for (at, (&ty, &column)) in self
+                .spec
+                .types
+                .iter()
+                .zip(self.spec.columns.iter())
+                .enumerate()
+            {
+                let mut whole = gather(pieces, at, ty, rows, &allocator)?;
+                descs.push(ColumnDesc {
+                    symbols: symbols.get(column as usize).copied().unwrap_or(0),
+                    ..whole.describe(rows + 1)?
+                })?;
+                columns.push(whole)?;
+                if ty != SqlType::VARCHAR {
+                    // the description copied the values, see `kernel::expr::output`
+                    for arena in arenas.iter_mut().filter_map(|arenas| arenas.get_mut(at)) {
+                        *arena = Arena::new(allocator.clone());
+                    }
+                }
+            }
+            rows
+        };
         let mut marks = AcVec::new_in(allocator.clone());
         if self.spec.is_marked {
             marks.resize_with(rows, AtomicU8::default)?;
@@ -450,6 +501,123 @@ fn gather(
     }
     let values = whole.vector.dense_bytes(rows + 1)?;
     let last = values.iter_mut().skip(rows * width);
+    last.zip(null).for_each(|(byte, null)| *byte = null);
+    Ok(whole)
+}
+
+/// Selects the at most 4 deciding row indices (min, max, NULL, and a finite value) from `pieces`
+/// on column `at` of numeric/temporal type `ty`, matching [`Fold::Extremes`].
+fn select_extremes_rows(pieces: &[Piece], at: usize, ty: SqlType) -> Option<([usize; 4], usize)> {
+    fn scan<T: Rank>(pieces: &[Piece], at: usize) -> Option<([usize; 4], usize)> {
+        let mut least = (0i64, 0usize);
+        let mut greatest = (0i64, 0usize);
+        let mut least_value = (0i64, 0usize);
+        let mut finite = 0usize;
+        let mut seen = false;
+        let mut base = 0usize;
+        let width = size_of::<T>();
+        for piece in pieces {
+            let col = piece.columns.get(at)?;
+            let bytes = col.vector.bytes();
+            if bytes.len() < piece.rows * width {
+                return None;
+            }
+            for i in 0..piece.rows {
+                let row = base + i;
+                // SAFETY: `bytes` has at least `piece.rows * size_of::<T>()` readable bytes.
+                let val = unsafe { (bytes.as_ptr().add(i * width) as *const T).read_unaligned() };
+                let rank = val.rank();
+                if !seen {
+                    seen = true;
+                    least = (rank, row);
+                    greatest = (rank, row);
+                    least_value = (rank.wrapping_sub(1), row);
+                    finite = row;
+                } else {
+                    if rank < least.0 {
+                        least = (rank, row);
+                    }
+                    if rank > greatest.0 {
+                        greatest = (rank, row);
+                    }
+                    if T::is_finite(rank) {
+                        finite = row;
+                    }
+                    let shifted = rank.wrapping_sub(1);
+                    if shifted < least_value.0 {
+                        least_value = (shifted, row);
+                    }
+                }
+            }
+            base += piece.rows;
+        }
+        if !seen {
+            return None;
+        }
+        let has_finite = T::is_finite(least_value.0.wrapping_add(1)) || T::is_finite(greatest.0);
+        let mut picked = [
+            least.1,
+            greatest.1,
+            least_value.1,
+            if has_finite { least.1 } else { finite },
+        ];
+        picked.sort_unstable();
+        let mut out = [0usize; 4];
+        let mut len = 0usize;
+        for row in picked {
+            if len == 0 || out[len - 1] != row {
+                out[len] = row;
+                len += 1;
+            }
+        }
+        Some((out, len))
+    }
+
+    match ty.tag() {
+        tag::BYTE => scan::<i8>(pieces, at),
+        tag::SHORT => scan::<i16>(pieces, at),
+        tag::INT => scan::<i32>(pieces, at),
+        tag::LONG | tag::DATE | tag::TIMESTAMP => scan::<i64>(pieces, at),
+        tag::FLOAT => scan::<f32>(pieces, at),
+        tag::DOUBLE => scan::<f64>(pieces, at),
+        _ => None,
+    }
+}
+
+/// Copies only the selected `kept` global row indices (ascending) of column `at` across `pieces`,
+/// plus a trailing NULL row.
+fn gather_selected(
+    pieces: &[Piece],
+    at: usize,
+    ty: SqlType,
+    kept: &[usize],
+    allocator: &QdbAllocator,
+) -> KernelResult<ColumnBuffer> {
+    let null =
+        null_bytes(ty).ok_or_else(|| KernelError::invalid(format!("{ty} has no NULL value")))?;
+    let mut whole = ColumnBuffer::new(ty, allocator)?;
+    let width = whole.vector.width();
+    let dst = whole.vector.dense_bytes(kept.len() + 1)?;
+    let mut ki = 0usize;
+    let mut base = 0usize;
+    for piece in pieces {
+        let end = base + piece.rows;
+        if ki < kept.len() && kept[ki] < end {
+            let col = piece.columns.get(at).ok_or_else(no_column)?;
+            let src = col.vector.bytes();
+            while ki < kept.len() && kept[ki] < end {
+                let local = kept[ki] - base;
+                let from = local * width;
+                let to = ki * width;
+                dst.get_mut(to..to + width)
+                    .ok_or_else(no_column)?
+                    .copy_from_slice(src.get(from..from + width).ok_or_else(no_column)?);
+                ki += 1;
+            }
+        }
+        base = end;
+    }
+    let last = dst.iter_mut().skip(kept.len() * width);
     last.zip(null).for_each(|(byte, null)| *byte = null);
     Ok(whole)
 }

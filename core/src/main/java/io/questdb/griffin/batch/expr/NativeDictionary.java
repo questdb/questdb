@@ -31,11 +31,15 @@ import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SymbolMapReader;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.SymbolMapWriter;
+import io.questdb.cairo.idx.AbstractBitmapIndexReader;
+import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
+import io.questdb.griffin.batch.kernel.NativeTimeJoins;
 import io.questdb.griffin.engine.groupby.MapSymbolColumn;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -194,23 +198,39 @@ public final class NativeDictionary implements QuietCloseable {
                 copy.clear();
             }
         }
-        final long descriptor = description.get(NativeExpressions.SYMBOLS_DESC_SIZE, tracker);
         if (current instanceof NativeSymbolTable computed && computed.isShared()) {
+            final long descriptor = description.get(NativeExpressions.SYMBOLS_DESC_SIZE, tracker);
             computed.describe(descriptor);
             return descriptor;
         }
         final MemoryR offsets = reader != null ? reader.getSymbolOffsetsColumn() : null;
+        final long descriptor;
         if (offsets != null) {
             final MemoryR values = reader.getSymbolValuesColumn();
             final int count = reader.getSymbolCount();
+            final SymbolMapReaderImpl backingMap = count > 0 && reader instanceof SymbolMapReaderImpl map
+                    ? validSymbolMap(map, values) : null;
+            descriptor = description.get(
+                    backingMap != null
+                            ? NativeExpressions.SYMBOLS_DESC_SIZE + NativeTimeJoins.SYMBOL_MAP_SIZE
+                            : NativeExpressions.SYMBOLS_DESC_SIZE,
+                    tracker
+            );
+            final long symbolMap = backingMap != null ? descriptor + NativeExpressions.SYMBOLS_DESC_SIZE : 0;
             // no two keys of a symbol map have the same text; an empty map has no file of texts to address
             write(descriptor, count, count == 0 ? 0 : offsets.getPageAddress(0) + SymbolMapWriter.keyToOffset(0),
                     count == 0 ? 0 : values.getPageAddress(0), count == 0 ? 0 : values.size(),
-                    NativeExpressions.SYMBOLS_DESC_FLAG_UNIQUE | NativeExpressions.SYMBOLS_DESC_FLAG_FILES);
+                    NativeExpressions.SYMBOLS_DESC_FLAG_UNIQUE | NativeExpressions.SYMBOLS_DESC_FLAG_FILES,
+                    symbolMap);
+            if (backingMap != null) {
+                writeSymbolMap(symbolMap, descriptor, backingMap);
+            }
         } else {
+            descriptor = description.get(NativeExpressions.SYMBOLS_DESC_SIZE, tracker);
             copy(current, keyCount(data, rows, rowCount, dictionary), tracker);
             // nor have two keys of a static symbol table, which finds the key of a text
-            write(descriptor, copiedCount, view.getAuxAddress(), view.getDataAddress(), view.getDataSize(), dictionary != null ? NativeExpressions.SYMBOLS_DESC_FLAG_UNIQUE : 0);
+            write(descriptor, copiedCount, view.getAuxAddress(), view.getDataAddress(), view.getDataSize(),
+                    dictionary != null ? NativeExpressions.SYMBOLS_DESC_FLAG_UNIQUE : 0, 0);
         }
         if (keys != null && dictionary != null) {
             keys.describe(descriptor, dictionary, isNew, tracker);
@@ -304,7 +324,35 @@ public final class NativeDictionary implements QuietCloseable {
         copy.publish(view, null);
     }
 
-    private void write(long descriptor, int count, long offsets, long values, long valuesSize, int flags) {
+    private static @Nullable SymbolMapReaderImpl validSymbolMap(SymbolMapReaderImpl map, @Nullable MemoryR values) {
+        final AbstractBitmapIndexReader index = map.getIndexReader();
+        if (values == null
+                || index == null
+                || !index.isOpen()
+                || index.getKeyCount() <= 0
+                || index.getKeyBaseAddress() == 0
+                || index.getValueBaseAddress() == 0
+                || index.getValueMemorySize() <= 0
+                || index.getValueBlockCapacity() < 0
+                || map.getMaxHash() <= 0) {
+            return null;
+        }
+        return map;
+    }
+
+    private static void writeSymbolMap(long desc, long dictionaryDesc, SymbolMapReaderImpl map) {
+        final AbstractBitmapIndexReader index = map.getIndexReader();
+        Vect.memset(desc, NativeTimeJoins.SYMBOL_MAP_SIZE, 0);
+        Unsafe.putLong(desc + NativeTimeJoins.SYMBOL_MAP_DICTIONARY_OFFSET, dictionaryDesc);
+        Unsafe.putLong(desc + NativeTimeJoins.SYMBOL_MAP_ENTRIES_OFFSET, index.getKeyBaseAddress() + BitmapIndexUtils.getKeyEntryOffset(0));
+        Unsafe.putLong(desc + NativeTimeJoins.SYMBOL_MAP_ENTRY_COUNT_OFFSET, index.getKeyCount());
+        Unsafe.putLong(desc + NativeTimeJoins.SYMBOL_MAP_BLOCKS_OFFSET, index.getValueBaseAddress());
+        Unsafe.putLong(desc + NativeTimeJoins.SYMBOL_MAP_BLOCKS_SIZE_OFFSET, index.getValueMemorySize());
+        Unsafe.putLong(desc + NativeTimeJoins.SYMBOL_MAP_BLOCK_MASK_OFFSET, index.getValueBlockCapacity());
+        Unsafe.putLong(desc + NativeTimeJoins.SYMBOL_MAP_MAX_HASH_OFFSET, map.getMaxHash());
+    }
+
+    private void write(long descriptor, int count, long offsets, long values, long valuesSize, int flags, long symbolMap) {
         Unsafe.putLong(descriptor + NativeExpressions.SYMBOLS_DESC_OFFSETS_OFFSET, offsets);
         Unsafe.putLong(descriptor + NativeExpressions.SYMBOLS_DESC_VALUES_OFFSET, values);
         Unsafe.putLong(descriptor + NativeExpressions.SYMBOLS_DESC_VALUES_SIZE_OFFSET, valuesSize);
@@ -314,5 +362,6 @@ public final class NativeDictionary implements QuietCloseable {
         Unsafe.putInt(descriptor + NativeExpressions.SYMBOLS_DESC_FLAGS_OFFSET, flags);
         Unsafe.putLong(descriptor + NativeExpressions.SYMBOLS_DESC_LOOKUPS_OFFSET, 0);
         Unsafe.putLong(descriptor + NativeExpressions.SYMBOLS_DESC_LOOKUP_COUNT_OFFSET, 0);
+        Unsafe.putLong(descriptor + NativeExpressions.SYMBOLS_DESC_SYMBOL_MAP_OFFSET, symbolMap);
     }
 }

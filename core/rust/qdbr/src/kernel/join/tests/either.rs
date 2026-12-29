@@ -153,3 +153,59 @@ fn an_empty_build_ends_the_joins_that_need_a_match() {
         }
     }
 }
+
+/// Join M5: keyless SEMI/ANTI inequality joins with `extremes` fold the build side down to at
+/// most 4 extreme rows (min, max, NULL, etc.) instead of storing every build row.
+#[test]
+fn round2_fold_extremes_caps_keyless_build() {
+    use crate::kernel::expr::tests::fixed;
+
+    let tas = TestAllocatorState::new();
+    let allocator = &tas.allocator();
+    let stored = [(0, SqlType::LONG)];
+    for kind in [JoinKind::Semi, JoinKind::Anti] {
+        let parts = SpecParts {
+            kind,
+            extension: Extension::ByKeys,
+            is_marked: false,
+            is_counting: false,
+            keys: &[],
+            stored: &stored,
+            output: &[],
+            residual: None,
+            extremes: Some(0),
+            deferred: None,
+        };
+        let spec = EitherSpec::new(parts, None, false, allocator).unwrap();
+        let build = EitherBuild::new(&spec, 0, 0, allocator).unwrap();
+        let mut driver = EitherBuildDriver::new(&spec, allocator).unwrap();
+
+        let vals: Vec<i64> = (0..1_024i64)
+            .map(|i| {
+                if i % 100 == 0 {
+                    i64::MIN
+                } else {
+                    (i * 37) % 500 - 250
+                }
+            })
+            .collect();
+        let cols = [fixed(SqlType::LONG, &vals)];
+        let lasting = [0u8];
+        // SAFETY: `cols` stays alive for `push`.
+        assert!(unsafe { driver.push(&build, &cols, vals.len(), &lasting) }.unwrap());
+        build.finish(&mut driver).unwrap();
+        // SAFETY: no text columns.
+        unsafe {
+            while build.next_round(&[], 1).unwrap() > 0 {
+                build.merge(&mut driver, 0).unwrap();
+            }
+        }
+        let kept = build.rows().unwrap();
+        assert!(
+            (2..=4).contains(&kept),
+            "{kind:?}: expected Fold::Extremes to cap 1024 build rows to 2..=4, got {kept}"
+        );
+        drop((driver, build, spec));
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}

@@ -224,7 +224,10 @@ impl PreparedKernel for Snap {
                 keys,
                 out,
                 #[inline(always)]
-                |keys: V<f64>| self.values.find(keys).1.cast::<f32>(),
+                |keys: V<f64>| {
+                    let (found, values) = self.values.find(keys);
+                    found.select(values, keys).cast::<f32>()
+                },
             );
         }
         map1(

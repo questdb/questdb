@@ -3589,3 +3589,76 @@ fn date_between_binds_date_endpoints_and_negation() {
         }
     }
 }
+
+/// M3 & H7: `DATE` / `TIMESTAMP` `BETWEEN` with infallible shared endpoints lowers to fast
+/// vectorized `Op::Kernel` (even behind another condition under `Sel::Rows` and with NULLs),
+/// while fallible endpoint conversions (e.g. bad text endpoint) stay `Op::Staged`.
+#[test]
+fn round2_between_fast_kernel_and_fallible_endpoint_staging() {
+    use SqlType as T;
+    let tas = TestAllocatorState::new();
+
+    // 1. Infallible DATE BETWEEN with shared TIMESTAMP bounds lowers to `Op::Kernel` (not Staged)
+    //    and handles NULLs + out-of-range wrapping dates cleanly under both `Sel::All` and `Sel::Rows`.
+    let mut w = Writer::default();
+    let j = w.column(0, T::INT);
+    let five = w.constant(T::INT, &5i32.to_le_bytes());
+    let ne = w.instr(
+        "EQ_INT",
+        crate::kernel::expr::program::flags::NEGATED,
+        T::BOOLEAN,
+        &[j, five],
+        &[],
+    );
+    let d = w.column(1, T::DATE);
+    let lo = w.constant(MICRO, &1_000_000i64.to_le_bytes());
+    let hi = w.constant(MICRO, &5_000_000i64.to_le_bytes());
+    let btw = w.call("BETWEEN", T::BOOLEAN, &[d, lo, hi]);
+    let both = w.call("AND", T::BOOLEAN, &[ne, btw]);
+    w.root(both);
+
+    let prog = parse(&w, &tas).unwrap();
+    assert!(
+        prog.instrs()
+            .iter()
+            .all(|i| !matches!(i.op, Op::Staged { .. })),
+        "infallible shared DATE BETWEEN must lower to Op::Kernel, not Op::Staged"
+    );
+
+    let js = [1i32, 5, 2, 3, 4, 6, 7];
+    let ds = [
+        1_000i64,     // in range, j != 5 -> true
+        2_000,        // in range, j == 5 -> false
+        LONG_NULL,    // NULL date -> false
+        5_000,        // upper bound -> true
+        5_001,        // out of range -> false
+        i64::MAX / 2, // wrapping out-of-range positive date -> false
+        i64::MIN / 2, // wrapping out-of-range negative date -> false
+    ];
+    for tier in tiers() {
+        let mut st = state_on(&w, tier, &tas);
+        let out = evaluate::<u8>(
+            &mut st,
+            &[fixed(T::INT, &js), fixed(T::DATE, &ds)],
+            js.len(),
+        );
+        assert_eq!(out[0], [1, 0, 0, 1, 0, 0, 0], "M3 DATE BETWEEN on {tier:?}");
+    }
+
+    // 2. H7: DATE BETWEEN with a fallible STRING endpoint conversion (`'not-a-timestamp'`) must
+    //    stay `Op::Staged` rather than lowering to infallible `Op::Kernel`.
+    let mut wf = Writer::default();
+    let df = wf.column(0, T::DATE);
+    let bad = wf.constant(T::STRING, &utf16("not-a-timestamp"));
+    let ok = wf.constant(MICRO, &5_000_000i64.to_le_bytes());
+    let btw_f = wf.call("BETWEEN", T::BOOLEAN, &[df, bad, ok]);
+    wf.root(btw_f);
+    let prog_f = parse(&wf, &tas).unwrap();
+    assert!(
+        prog_f
+            .instrs()
+            .iter()
+            .any(|i| matches!(i.op, Op::Staged { .. })),
+        "H7: BETWEEN with fallible STRING endpoint conversion must stay Op::Staged"
+    );
+}

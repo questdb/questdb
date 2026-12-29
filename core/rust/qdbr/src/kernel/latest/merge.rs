@@ -956,7 +956,15 @@ impl Merge {
     fn plan_sort(&mut self, latest: &Latest) -> KernelResult<()> {
         let allocator = self.runs.allocator().clone();
         let total: usize = self.sources.iter().map(Source::rows).sum();
-        if total <= BATCH_ROWS || (self.sources.len() == 1 && latest.drivers == 1) {
+        let run_bytes = total.saturating_mul(size_of::<OutputRow>());
+        // Parallel sort + order holds `self.runs`, completed `Done::Run` outputs, and the
+        // `merged()` `from` + `to` scratch buffers simultaneously (~3-4x); fall back to a
+        // single in-place sorted run when headroom below `query_limit` is tight.
+        let fits_parallel_order = allocator.has_room(run_bytes.saturating_mul(4));
+        if total <= BATCH_ROWS
+            || (self.sources.len() == 1 && latest.drivers == 1)
+            || !fits_parallel_order
+        {
             // so few rows (or a single driver) are in order before another thread starts
             let spare = std::mem::replace(&mut self.spare_run, AcVec::new_in(allocator.clone()));
             let run = if let [only] = &self.sources[..] {

@@ -460,6 +460,76 @@ impl Evaluator {
         unsafe { self.evaluate_on(root, SelId::All, batch, memory) }
     }
 
+    /// Evaluates a setup operand `root` over a one-row setup batch, computing any
+    /// non-constant/non-bind [`Instr::is_held`] dependency of `root` first since kernel
+    /// preparation runs before [`Evaluator::hold`].
+    pub(super) fn evaluate_setup(
+        &mut self,
+        root: u16,
+        batch: &Batch,
+        memory: &mut Memory,
+    ) -> KernelResult<()> {
+        let program = batch.program;
+        if program.layout().held().is_empty() {
+            // SAFETY: a setup operand reads no columns.
+            return unsafe { self.evaluate(root, batch, memory) };
+        }
+        let root_instr = program.instr(root as usize)?;
+        if matches!(root_instr.op, Op::Constant { .. } | Op::Bind { .. }) {
+            return Ok(());
+        }
+        let count = root as usize + 1;
+        let words = count.div_ceil(64);
+        let mut seen = AcVec::new_in(self.allocator.clone());
+        seen.resize(words, 0u64)?;
+        let mut work = AcVec::new_in(self.allocator.clone());
+        let mut held_deps = AcVec::new_in(self.allocator.clone());
+        work.push(root)?;
+        seen[root as usize / 64] |= 1u64 << (root as usize % 64);
+        while let Some(&at) = work.as_slice().last() {
+            work.truncate(work.len() - 1);
+            let instr = program.instr(at as usize)?;
+            if matches!(instr.op, Op::Constant { .. } | Op::Bind { .. }) {
+                continue;
+            }
+            if instr.is_held {
+                held_deps.push(at)?;
+            }
+            let args = program.args(instr);
+            for index in instr.op.operands(args.len()) {
+                let Some(&arg) = args.get(index) else {
+                    continue;
+                };
+                if (arg as usize) < count {
+                    let word = arg as usize / 64;
+                    let bit = 1u64 << (arg as usize % 64);
+                    if seen[word] & bit == 0 {
+                        seen[word] |= bit;
+                        work.push(arg)?;
+                    }
+                }
+            }
+        }
+        held_deps.sort_unstable();
+        for &at in held_deps.as_slice() {
+            self.selections.truncate(0);
+            // SAFETY: a setup dependency reads no columns.
+            unsafe { self.walk(at, SelId::All, batch, memory, true) }?;
+            if memory.failures.has_root_failures() {
+                return Ok(());
+            }
+            let value = vector_mut(&mut memory.registers.vectors, at)?;
+            if !value.is_scalar() {
+                value.share_first()?;
+            }
+        }
+        if !root_instr.is_held {
+            // SAFETY: a setup operand reads no columns.
+            unsafe { self.evaluate(root, batch, memory) }?;
+        }
+        Ok(())
+    }
+
     /// Reads the slots of the execution of `batch`, a batch of one row.
     pub fn read_slots(&mut self, batch: &Batch, memory: &mut Memory) -> KernelResult<()> {
         let Memory { registers, texts, failures, .. } = memory;

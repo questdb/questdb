@@ -35,6 +35,7 @@ import io.questdb.griffin.batch.StageChain;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.kernel.NativeRowBatch;
@@ -68,7 +69,7 @@ final class WindowSlices implements WindowSlave {
      * {@code window}. Takes the table, the stages and the join. {@code memory}: see {@link StageChain}.
      */
     WindowSlices(FrameReader table, ObjList<BatchOperator> stages, TimeRight right, WindowJoinSpec window, @Nullable ExecutionMemory memory) {
-        this.rows = new TableRows(table, stages, memory);
+        this.rows = new TableRows(table, stages, memory, true);
         this.input = rows.getPipeline();
         this.right = right;
         this.window = window;
@@ -101,6 +102,13 @@ final class WindowSlices implements WindowSlave {
             isBegun = false;
             CairoException.rethrowCleanupFailure(rows.releaseCopied(null));
             return NativeWindowJoins.sliceReady(driver);
+        } catch (Throwable th) {
+            if (!(th instanceof QueryPendingException)) {
+                rows.clearTransientBatch();
+                input.resetStages();
+                isBegun = false;
+            }
+            throw th;
         } finally {
             rows.exitStep();
         }

@@ -325,7 +325,9 @@ public final class NativeExpressions {
     public static final int SYMBOLS_DESC_LOOKUPS_OFFSET = 48;
     public static final int SYMBOLS_DESC_LOOKUP_COUNT_OFFSET = 56;
     public static final int SYMBOLS_DESC_OFFSETS_OFFSET = 0;
-    public static final int SYMBOLS_DESC_SIZE = 64;
+    public static final int SYMBOLS_DESC_SIZE = 72;
+    /** The address of a {@link NativeTimeJoins#SYMBOL_MAP_SIZE} index description for this dictionary, or 0. */
+    public static final int SYMBOLS_DESC_SYMBOL_MAP_OFFSET = 64;
     public static final int SYMBOLS_DESC_VALUES_OFFSET = 8;
     public static final int SYMBOLS_DESC_VALUES_SIZE_OFFSET = 16;
     public static final int VALUES_DESC_CAPACITY_OFFSET = 16;

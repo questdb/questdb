@@ -97,6 +97,26 @@ impl BuildSymbols {
         }
     }
 
+    /// Number of distinct non-NULL symbols known to the build side.
+    pub fn key_count(&self) -> usize {
+        match self {
+            Self::Indexed(index) => index.key_count(),
+            Self::Mapped(map) => map.symbols().count() as usize,
+        }
+    }
+
+    /// Visits every distinct non-NULL build symbol key.
+    pub fn for_each_key(&self, mut f: impl FnMut(u32)) {
+        match self {
+            Self::Indexed(index) => index.for_each_key(f),
+            Self::Mapped(map) => {
+                for key in 0..map.symbols().count() {
+                    f(key);
+                }
+            }
+        }
+    }
+
     pub fn find_all(&self, texts: &[Option<&[u8]>], keys: &mut [i32]) -> KernelResult<()> {
         match self {
             Self::Indexed(index) => index.find_all(texts, keys),
@@ -592,6 +612,21 @@ impl SymbolIndex {
     /// The dictionary of the build side.
     pub fn symbols(&self) -> &Symbols {
         &self.symbols
+    }
+
+    /// Number of distinct non-NULL symbols stored in this index.
+    pub fn key_count(&self) -> usize {
+        self.occupied.load(Ordering::Relaxed)
+    }
+
+    /// Visits every distinct non-NULL symbol key stored in this index.
+    pub fn for_each_key(&self, mut f: impl FnMut(u32)) {
+        for at in 0..=self.last {
+            let entry = self.slot(at).load(Ordering::Relaxed);
+            if entry != 0 {
+                f((entry & self.key_mask) - 1);
+            }
+        }
     }
 
     /// Writes the key in the build side's dictionary of each of at most [`GROUP`] keys of `own`:

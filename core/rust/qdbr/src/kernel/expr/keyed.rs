@@ -625,6 +625,10 @@ impl KeyTables {
                 if let Err(error) = result {
                     cut = error.cuts(keys.len());
                     if cut.is_none() {
+                        if error.is_query() {
+                            table.give_up();
+                            break;
+                        }
                         return Err(error);
                     }
                     continue;

@@ -52,7 +52,7 @@ use crate::kernel::agg::statistics::{
     WeightedDeviation,
 };
 use crate::kernel::agg::sum::{
-    AvgDouble, AvgNarrow, AvgWhole, Counted, Geomean, Kahan, Mean as MeanOfSum, Neumaier,
+    AvgDouble, AvgNarrow, AvgWhole, Counted, Geomean, Kahan, Mean as MeanOfSum, MeanLong, Neumaier,
     SumCompensated, SumCounted, SumFloat, SumLong256, SumNarrow,
 };
 use crate::kernel::agg::text::{ByChoice, Extreme, HasValue, Pick, Texts};
@@ -622,7 +622,8 @@ pub fn results<L: Layout + Send + Sync + 'static>(
     Ok(match (call.function, function) {
         (Function::Count, Function::Avg) => match ty.tag() {
             tag::BOOLEAN | tag::SHORT => Box::new(ResultsOf::new(Counted::count)),
-            tag::INT | tag::LONG => Box::new(ResultsOf::new(MeanOfSum::count)),
+            tag::INT => Box::new(ResultsOf::new(MeanOfSum::count)),
+            tag::LONG => Box::new(ResultsOf::new(MeanLong::count)),
             _ => with_decimal!(
                 ty,
                 D => fold(SumAndCount::<D>::default(), tier)?,

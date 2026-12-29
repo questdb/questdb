@@ -500,6 +500,7 @@ fn between_date_shared(
         .values::<i64>()?
         .get(..cx.rows)
         .ok_or_else(|| KernelError::invalid("date column shorter than batch"))?;
+    let (low_ms, high_ms) = date_bounds_from_micros(low_us, high_us);
     if let Sel::Rows(selected) = cx.sel {
         let dst = out.dense::<u8>(cx.rows)?;
         for &row in selected {
@@ -512,6 +513,8 @@ fn between_date_shared(
             );
             let is_within = if d == LONG_NULL {
                 false
+            } else if ((d.wrapping_add(SAFE_DATE_BIAS) as u64) & SAFE_DATE_MASK) == 0 {
+                low_ms <= d && d <= high_ms
             } else {
                 let us = d.wrapping_mul(MICRO);
                 us != LONG_NULL && low_us <= us && us <= high_us
@@ -520,7 +523,6 @@ fn between_date_shared(
         }
         return Ok(());
     }
-    let (low_ms, high_ms) = date_bounds_from_micros(low_us, high_us);
     if low_ms > high_ms {
         if !dispatch(cx.tier, HasOutOfRangeDate { xs }) {
             return out.set_scalar(0u8);
@@ -554,6 +556,7 @@ impl SimdTask for BetweenDate<'_> {
     fn run<I: Isa>(self, simd: I) -> bool {
         let Self { xs, low_ms, high_ms, out } = self;
         let bias = splat(SAFE_DATE_BIAS);
+        let null_v = splat(LONG_NULL);
         let mut or_bits = Simd::<u64, LANES>::splat(0);
         if low_ms == high_ms {
             let target = splat(low_ms);
@@ -563,7 +566,7 @@ impl SimdTask for BetweenDate<'_> {
                 let mut masks = [0i64; 32];
                 for lane in 0..4 {
                     let x = V::<i64>::from_slice(&x_chunk[lane * LANES..]);
-                    or_bits |= (x + bias).cast::<u64>();
+                    or_bits |= x.simd_ne(null_v).to_simd().cast::<u64>() & (x + bias).cast::<u64>();
                     masks[lane * LANES..(lane + 1) * LANES]
                         .copy_from_slice(&x.simd_eq(target).to_simd().to_array());
                 }
@@ -572,7 +575,9 @@ impl SimdTask for BetweenDate<'_> {
                 *o_chunk = simd.booleans(combined).to_array();
             }
             for (&d, slot) in x_tail.iter().zip(o_tail.iter_mut()) {
-                or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
+                if d != LONG_NULL {
+                    or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
+                }
                 *slot = (d == low_ms) as u8;
             }
         } else {
@@ -587,7 +592,7 @@ impl SimdTask for BetweenDate<'_> {
                 let mut masks = [0i64; 32];
                 for lane in 0..4 {
                     let x = V::<i64>::from_slice(&x_chunk[lane * LANES..]);
-                    or_bits |= (x + bias).cast::<u64>();
+                    or_bits |= x.simd_ne(null_v).to_simd().cast::<u64>() & (x + bias).cast::<u64>();
                     masks[lane * LANES..(lane + 1) * LANES]
                         .copy_from_slice(&(x - start_v).simd_lt(end_v).to_simd().to_array());
                 }
@@ -596,7 +601,9 @@ impl SimdTask for BetweenDate<'_> {
                 *o_chunk = simd.booleans(combined).to_array();
             }
             for (&d, slot) in x_tail.iter().zip(o_tail.iter_mut()) {
-                or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
+                if d != LONG_NULL {
+                    or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
+                }
                 *slot = (low_ms <= d && d <= high_ms) as u8;
             }
         }
@@ -604,7 +611,7 @@ impl SimdTask for BetweenDate<'_> {
     }
 }
 
-/// Checks whether any DATE value in `xs` lies outside `[-2^52, 2^52 - 1]`.
+/// Checks whether any non-NULL DATE value in `xs` lies outside `[-2^52, 2^52 - 1]`.
 struct HasOutOfRangeDate<'a> {
     xs: &'a [i64],
 }
@@ -615,14 +622,17 @@ impl SimdTask for HasOutOfRangeDate<'_> {
     #[inline(always)]
     fn run<I: Isa>(self, _: I) -> bool {
         let bias = splat(SAFE_DATE_BIAS);
+        let null_v = splat(LONG_NULL);
         let mut or_bits = Simd::<u64, LANES>::splat(0);
         let (chunks, tail) = self.xs.as_chunks::<LANES>();
         for chunk in chunks {
             let x = V::<i64>::from_array(*chunk);
-            or_bits |= (x + bias).cast::<u64>();
+            or_bits |= x.simd_ne(null_v).to_simd().cast::<u64>() & (x + bias).cast::<u64>();
         }
         for &d in tail {
-            or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
+            if d != LONG_NULL {
+                or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
+            }
         }
         (or_bits.reduce_or() & SAFE_DATE_MASK) != 0
     }
@@ -1339,16 +1349,27 @@ fn resolve(
                     convert_arg(raw, cx, index, SqlType::LONG, Mode::Implicit, conversions)?;
                 }
             }
+            let has_shared_endpoints =
+                cx.arg(raw, 1)?.scope != Scope::Row && cx.arg(raw, 2)?.scope != Scope::Row;
+            let has_fallible_endpoint = cx.arg(raw, 1)?.can_fail
+                || cx.arg(raw, 2)?.can_fail
+                || conversion_can_fail(ty(1)?, conversions.get(1).copied().flatten())
+                || conversion_can_fail(ty(2)?, conversions.get(2).copied().flatten());
+            let is_fast_kernel = has_shared_endpoints && !widens_any && !has_fallible_endpoint;
             let run = if widens_any {
                 between::<true>
             } else {
                 between::<false>
             };
-            let kernel = Kernel::new(run, widens_any);
-            Ok(Some(Op::Staged {
-                kernel,
-                staging: &Staging { operand: one_by_one, keep: keep_bounded },
-            }))
+            if is_fast_kernel {
+                Ok(Some(Op::Kernel(Kernel::new(run, false).of_work(2))))
+            } else {
+                let kernel = Kernel::new(run, widens_any);
+                Ok(Some(Op::Staged {
+                    kernel,
+                    staging: &Staging { operand: one_by_one, keep: keep_bounded },
+                }))
+            }
         }
         ("IN_TIMESTAMP" | "IN_TIMESTAMP_INTERVAL", 1) => Ok(Some(cx.fixed(Default::default())?)),
         ("IN_INTERVAL", 2) if is_interval(ty(1)?) => {
@@ -1397,4 +1418,27 @@ fn resolve(
         }
         _ => Ok(None),
     }
+}
+
+/// Returns whether applying `conv` to `source` (including through multi-step `Op::Through`) can
+/// fail at runtime.
+fn conversion_can_fail(mut source: SqlType, conv: Option<Conversion>) -> bool {
+    let Some(conv) = conv else {
+        return false;
+    };
+    for _ in 0..4 {
+        let Ok(op) = crate::kernel::expr::registry::conversion(source, conv) else {
+            return true;
+        };
+        match op {
+            Op::Through(first) => {
+                if conversion_can_fail(source, Some(first)) {
+                    return true;
+                }
+                source = first.target;
+            }
+            other => return other.can_fail(),
+        }
+    }
+    true
 }

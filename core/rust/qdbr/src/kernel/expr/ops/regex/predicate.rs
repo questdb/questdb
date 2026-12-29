@@ -29,13 +29,14 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::Fault;
 use crate::kernel::expr::input::{
-    load_regex_matches_prefiltered, ColumnDesc, DictRegexCache, RegexPrefilter,
+    load_regex_matches_prefiltered, AnchoredPrefix, AnchoredPrefixes, AnchoredSuffix, ColumnDesc,
+    DictRegexCache, RegexPrefilter,
 };
 use crate::kernel::expr::ops::pattern::search::{Needle, SearchEncoding, SHORT};
 use crate::kernel::expr::ops::regex::automaton::{Form, Goal};
 use crate::kernel::expr::ops::regex::matcher::{Matcher, Regex};
 use crate::kernel::expr::ops::regex::scan::ByteSet;
-use crate::kernel::expr::ops::regex::syntax::{Node, Tree};
+use crate::kernel::expr::ops::regex::syntax::{Assert, Node, NodeId, Tree};
 use crate::kernel::expr::ops::regex::{
     compile, out_of_steps, own_encoding, setup_text, SubjectEncoding, Unit16,
 };
@@ -530,11 +531,293 @@ fn selective_ascii_set(ranges: &[(u32, u32)]) -> Option<([u64; 2], u32)> {
     (1..=64).contains(&size).then_some((ascii, size))
 }
 
-/// Extracts a sound required consecutive ASCII character-class run (e.g. `[0-9]{6}`) from `tree`.
+/// Extracts an ASCII character (or ASCII case-fold letter pair) from a single AST node.
+fn ascii_char_of_node(tree: &Tree, id: NodeId) -> Option<(u8, u8)> {
+    match &tree.nodes[id as usize] {
+        &Node::Char(ch) if ch <= 0x7F => Some((ch as u8, 0)),
+        &Node::Set(set_id) => {
+            let ranges = &tree.sets[set_id as usize];
+            match *ranges.as_slice() {
+                [(a, b)] if a == b && a <= 0x7F => Some((a as u8, 0)),
+                [(a, b), (c, d)]
+                    if a == b
+                        && c == d
+                        && a <= 0x7F
+                        && c <= 0x7F
+                        && (a as u8).is_ascii_uppercase()
+                        && c == a + 32 =>
+                {
+                    Some((c as u8, 0x20))
+                }
+                _ => None,
+            }
+        }
+        &Node::Group { body, .. } | &Node::Atomic(body) => ascii_char_of_node(tree, body),
+        _ => None,
+    }
+}
+
+/// Appends one exact ASCII literal node (single char, sequence, or group) onto `dst`.
+/// Returns `false` if the node is not a pure short ASCII literal or exceeds 32 bytes.
+fn append_exact_ascii(tree: &Tree, id: NodeId, dst: &mut AnchoredPrefix) -> bool {
+    if let Some((byte, fold)) = ascii_char_of_node(tree, id) {
+        let len = dst.len as usize;
+        if len >= 32 {
+            return false;
+        }
+        dst.bytes[len] = byte;
+        dst.folds[len] = fold;
+        dst.len = (len + 1) as u8;
+        return true;
+    }
+    match &tree.nodes[id as usize] {
+        Node::Empty => true,
+        &Node::Group { body, .. } | &Node::Atomic(body) => append_exact_ascii(tree, body, dst),
+        Node::Sequence(nodes) => {
+            for &child in nodes {
+                if !append_exact_ascii(tree, child, dst) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Unwraps transparent `Group` / `Atomic` wrappers around `id`.
+fn unwrap_group(tree: &Tree, mut id: NodeId) -> NodeId {
+    loop {
+        match tree.nodes[id as usize] {
+            Node::Group { body, .. } | Node::Atomic(body) => id = body,
+            _ => return id,
+        }
+    }
+}
+
+/// Extracts start-anchored ASCII prefixes (e.g. `^https`, `^https?://www`, `^(foo|bar)baz`)
+/// from a sequence that starts with `Assert::Start`.
+fn extract_anchored_seq(
+    tree: &Tree,
+    nodes: &[NodeId],
+    out: &mut [AnchoredPrefix; 8],
+    count: &mut usize,
+) -> Option<bool> {
+    let first = unwrap_group(tree, *nodes.first()?);
+    if !matches!(tree.nodes[first as usize], Node::Assert(Assert::Start)) {
+        return None;
+    }
+    let start_count = *count;
+    if start_count >= 8 {
+        return None;
+    }
+    out[start_count] = AnchoredPrefix::default();
+    *count = start_count + 1;
+    let mut is_exact = true;
+
+    let stack_extend = |slice: &[NodeId],
+                        out: &mut [AnchoredPrefix; 8],
+                        count: &mut usize,
+                        is_exact: &mut bool| {
+        for &raw_id in slice {
+            let id = unwrap_group(tree, raw_id);
+            if matches!(tree.nodes[id as usize], Node::Empty) {
+                continue;
+            }
+            if matches!(tree.nodes[id as usize], Node::Assert(Assert::Start)) {
+                if out[start_count..*count].iter().all(|item| item.len == 0) {
+                    continue;
+                }
+                *is_exact = false;
+                break;
+            }
+            if let Some((byte, fold)) = ascii_char_of_node(tree, id) {
+                let mut fits = true;
+                for item in &mut out[start_count..*count] {
+                    if item.len as usize >= 32 {
+                        fits = false;
+                        break;
+                    }
+                }
+                if !fits {
+                    *is_exact = false;
+                    break;
+                }
+                for item in &mut out[start_count..*count] {
+                    let len = item.len as usize;
+                    item.bytes[len] = byte;
+                    item.folds[len] = fold;
+                    item.len = (len + 1) as u8;
+                }
+                continue;
+            }
+            match &tree.nodes[id as usize] {
+                Node::Repeat(r) if r.min == 0 && r.max == 1 => {
+                    let cur = *count - start_count;
+                    if start_count + cur * 2 > 8 {
+                        *is_exact = false;
+                        break;
+                    }
+                    let mut piece = AnchoredPrefix::default();
+                    if !append_exact_ascii(tree, r.body, &mut piece) || piece.len == 0 {
+                        *is_exact = false;
+                        break;
+                    }
+                    let mut fits = true;
+                    for item in &out[start_count..*count] {
+                        if item.len as usize + piece.len as usize > 32 {
+                            fits = false;
+                            break;
+                        }
+                    }
+                    if !fits {
+                        *is_exact = false;
+                        break;
+                    }
+                    for idx in 0..cur {
+                        let mut copy = out[start_count + idx];
+                        let base = copy.len as usize;
+                        let plen = piece.len as usize;
+                        copy.bytes[base..base + plen].copy_from_slice(&piece.bytes[..plen]);
+                        copy.folds[base..base + plen].copy_from_slice(&piece.folds[..plen]);
+                        copy.len = (base + plen) as u8;
+                        out[start_count + cur + idx] = copy;
+                    }
+                    *count += cur;
+                }
+                Node::Choice(alts) if !alts.is_empty() => {
+                    let cur = *count - start_count;
+                    if start_count + cur * alts.len() > 8 {
+                        *is_exact = false;
+                        break;
+                    }
+                    let mut alt_pieces = [AnchoredPrefix::default(); 8];
+                    let mut ok = true;
+                    for (k, &alt) in alts.iter().enumerate() {
+                        if !append_exact_ascii(tree, alt, &mut alt_pieces[k]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        *is_exact = false;
+                        break;
+                    }
+                    let mut next = [AnchoredPrefix::default(); 8];
+                    let mut next_len = 0usize;
+                    for item in &out[start_count..*count] {
+                        for piece in &alt_pieces[..alts.len()] {
+                            let base = item.len as usize;
+                            let plen = piece.len as usize;
+                            if base + plen > 32 {
+                                ok = false;
+                                break;
+                            }
+                            let mut combined = *item;
+                            combined.bytes[base..base + plen].copy_from_slice(&piece.bytes[..plen]);
+                            combined.folds[base..base + plen].copy_from_slice(&piece.folds[..plen]);
+                            combined.len = (base + plen) as u8;
+                            next[next_len] = combined;
+                            next_len += 1;
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if !ok {
+                        *is_exact = false;
+                        break;
+                    }
+                    out[start_count..start_count + next_len].copy_from_slice(&next[..next_len]);
+                    *count = start_count + next_len;
+                }
+                _ => {
+                    *is_exact = false;
+                    break;
+                }
+            }
+        }
+    };
+
+    stack_extend(&nodes[1..], out, count, &mut is_exact);
+    Some(is_exact)
+}
+
+/// Extracts start-anchored ASCII prefixes (`^https`, `^https?://www`, `^http://|^https://`) from
+/// `tree`. Returns `None` if the root is not start-anchored or produces empty prefixes.
+fn extract_anchored_prefixes(tree: &Tree) -> Option<AnchoredPrefixes> {
+    if tree.nodes.is_empty() {
+        return None;
+    }
+    let root = unwrap_group(tree, tree.root);
+    let mut items = [AnchoredPrefix::default(); 8];
+    let mut count = 0usize;
+    let is_exact = match &tree.nodes[root as usize] {
+        Node::Sequence(nodes) => extract_anchored_seq(tree, nodes, &mut items, &mut count)?,
+        Node::Choice(alts) if !alts.is_empty() && alts.len() <= 8 => {
+            let mut all_exact = true;
+            for &alt in alts {
+                let alt_id = unwrap_group(tree, alt);
+                let Node::Sequence(nodes) = &tree.nodes[alt_id as usize] else {
+                    return None;
+                };
+                all_exact &= extract_anchored_seq(tree, nodes, &mut items, &mut count)?;
+            }
+            all_exact
+        }
+        _ => return None,
+    };
+    if count == 0 {
+        return None;
+    }
+    let min_len = items[..count].iter().map(|p| p.len).min().unwrap_or(0);
+    if min_len == 0 || (!is_exact && min_len < 2) {
+        return None;
+    }
+    Some(AnchoredPrefixes { items, count: count as u8, min_len, is_exact })
+}
+
+/// Extracts an exact end-anchored ASCII literal suffix (`final$` or `final\z`) from `tree`.
+fn extract_anchored_suffix(tree: &Tree) -> Option<AnchoredSuffix> {
+    if tree.nodes.is_empty() {
+        return None;
+    }
+    let root = unwrap_group(tree, tree.root);
+    let Node::Sequence(nodes) = &tree.nodes[root as usize] else {
+        return None;
+    };
+    if nodes.len() < 2 {
+        return None;
+    }
+    let last = unwrap_group(tree, *nodes.last()?);
+    let is_strict_end = match tree.nodes[last as usize] {
+        Node::Assert(Assert::End) => true,
+        Node::Assert(Assert::LineEnd { is_multiline: false, .. }) => false,
+        _ => return None,
+    };
+    let mut prefix = AnchoredPrefix::default();
+    for &node in &nodes[..nodes.len() - 1] {
+        if !append_exact_ascii(tree, node, &mut prefix) {
+            return None;
+        }
+    }
+    if prefix.len == 0 {
+        return None;
+    }
+    Some(AnchoredSuffix {
+        bytes: prefix.bytes,
+        folds: prefix.folds,
+        len: prefix.len,
+        is_strict_end,
+    })
+}
+
+/// Extracts a sound required consecutive ASCII character-class run (e.g. `[0-9]{6}`) from `tree`,
+/// returning `(byte_set, min_run, class_size, is_exact)`.
 fn extract_class_run(
     tree: &Tree,
     allocator: &QdbAllocator,
-) -> KernelResult<Option<(ByteSet, usize)>> {
+) -> KernelResult<Option<(ByteSet, usize, u32, bool)>> {
     if tree.nodes.is_empty() {
         return Ok(None);
     }
@@ -544,6 +827,9 @@ fn extract_class_run(
         single_set: Option<([u64; 2], u32)>,
         /// Best required run of >= 2 consecutive chars from a selective ASCII set inside this node.
         best: Option<([u64; 2], u32, usize)>,
+        /// Non-None when this entire node is exact-equivalent (under `Goal::Test`) to a run of
+        /// `len` (`2..=64`) consecutive chars from a selective ASCII set.
+        exact: Option<([u64; 2], u32, usize)>,
     }
     let score =
         |(_ascii, size, len): ([u64; 2], u32, usize)| -> (usize, u32) { (len.min(16), 128 - size) };
@@ -560,26 +846,39 @@ fn extract_class_run(
             &Node::Set(set_id) => RunInfo {
                 single_set: selective_ascii_set(&tree.sets[set_id as usize]),
                 best: None,
+                exact: None,
             },
             &Node::Group { body, .. } | &Node::Atomic(body) => infos[body as usize],
             &Node::Ahead { body, is_negated: false }
-            | &Node::Behind { body, is_negated: false, .. } => {
-                RunInfo { single_set: None, best: infos[body as usize].best }
-            }
+            | &Node::Behind { body, is_negated: false, .. } => RunInfo {
+                single_set: None,
+                best: infos[body as usize].best,
+                exact: None,
+            },
             Node::Repeat(r) => {
                 if r.min == 0 {
-                    RunInfo { single_set: None, best: None }
+                    RunInfo { single_set: None, best: None, exact: None }
                 } else {
                     let b = infos[r.body as usize];
                     let mut best = b.best;
+                    let mut exact = None;
                     if r.min >= 2 {
                         if let Some((ascii, size)) = b.single_set {
-                            pick(&mut best, Some((ascii, size, (r.min as usize).min(64))));
+                            let capped = (r.min as usize).min(64);
+                            pick(&mut best, Some((ascii, size, capped)));
+                            if r.min <= 64 {
+                                // Under unanchored `Goal::Test`, matching `S{m,n}` (for any `n >= m`)
+                                // is equivalent to having at least `m` consecutive chars in `S`.
+                                exact = Some((ascii, size, r.min as usize));
+                            }
                         }
+                    } else if r.min == 1 && r.max == 1 {
+                        exact = b.exact;
                     }
                     RunInfo {
                         single_set: (r.min == 1 && r.max == 1).then_some(b.single_set).flatten(),
                         best,
+                        exact,
                     }
                 }
             }
@@ -587,6 +886,8 @@ fn extract_class_run(
                 let mut best = None;
                 let mut run_set: Option<([u64; 2], u32)> = None;
                 let mut run_len = 0usize;
+                let mut all_same_set = !nodes.is_empty();
+                let mut seq_set: Option<([u64; 2], u32)> = None;
                 for &id in nodes {
                     let child = infos[id as usize];
                     pick(&mut best, child.best);
@@ -600,23 +901,39 @@ fn extract_class_run(
                         if run_len >= 2 {
                             pick(&mut best, Some((ascii, size, run_len.min(64))));
                         }
+                        match seq_set {
+                            None => seq_set = Some((ascii, size)),
+                            Some(prev) if prev == (ascii, size) => {}
+                            _ => all_same_set = false,
+                        }
                     } else {
                         run_set = None;
                         run_len = 0;
+                        all_same_set = false;
                     }
                 }
-                RunInfo { single_set: None, best }
+                let exact = if all_same_set && (2..=64).contains(&nodes.len()) {
+                    seq_set.map(|(ascii, size)| (ascii, size, nodes.len()))
+                } else if nodes.len() == 1 {
+                    infos[nodes[0] as usize].exact
+                } else {
+                    None
+                };
+                RunInfo { single_set: None, best, exact }
             }
-            _ => RunInfo { single_set: None, best: None },
+            _ => RunInfo { single_set: None, best: None, exact: None },
         };
         infos.push(info)?;
     }
     let Some(root) = infos.get(tree.root as usize) else {
         return Ok(None);
     };
+    if let Some((ascii, size, len)) = root.exact {
+        return Ok(Some((ByteSet::new(ascii, false), len, size, true)));
+    }
     Ok(root
         .best
-        .map(|(ascii, _, len)| (ByteSet::new(ascii, false), len)))
+        .map(|(ascii, size, len)| (ByteSet::new(ascii, false), len, size, false)))
 }
 
 /// Encodes `ReqChar` sequence into a `Needle<E>` (UTF-8 or UTF-16).
@@ -684,6 +1001,7 @@ impl ReqNeedleEncoding for Utf16 {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum OwnedRegexPrefilter<E: SearchEncoding> {
     Single(Needle<E>),
     Multi {
@@ -694,7 +1012,10 @@ enum OwnedRegexPrefilter<E: SearchEncoding> {
     ClassRun {
         set: ByteSet,
         min_run: usize,
+        is_exact: bool,
     },
+    AnchoredPrefixes(AnchoredPrefixes),
+    AnchoredSuffix(AnchoredSuffix),
 }
 
 impl<E: SearchEncoding> OwnedRegexPrefilter<E> {
@@ -704,7 +1025,11 @@ impl<E: SearchEncoding> OwnedRegexPrefilter<E> {
             Self::Multi { prefilter, min_len, is_exact } => {
                 RegexPrefilter::Multi { prefilter, min_len: *min_len, is_exact: *is_exact }
             }
-            Self::ClassRun { set, min_run } => RegexPrefilter::ClassRun { set, min_run: *min_run },
+            Self::ClassRun { set, min_run, is_exact } => {
+                RegexPrefilter::ClassRun { set, min_run: *min_run, is_exact: *is_exact }
+            }
+            Self::AnchoredPrefixes(ap) => RegexPrefilter::AnchoredPrefixes(ap),
+            Self::AnchoredSuffix(suf) => RegexPrefilter::AnchoredSuffix(suf),
         }
     }
 }
@@ -720,24 +1045,46 @@ fn prepare<E: ReqNeedleEncoding, const NEGATED: bool>(
             // Only pre-filter automaton-backed regexes so backtracking step-limit /
             // cancellation behavior on hostile patterns stays unchanged.
             let is_utf8 = E::TYPE.tag() == tag::VARCHAR;
-            let prefilter = if regex.has_automaton() {
-                let (single, multi) = extract_required_or_multi(&tree, is_utf8, cx.allocator)?;
-                if let Some(chars) = single {
-                    Some(OwnedRegexPrefilter::Single(E::build_needle(
-                        &chars,
-                        cx.allocator,
-                    )?))
-                } else if let Some((prefilter, min_len, is_exact)) = multi {
-                    Some(OwnedRegexPrefilter::Multi { prefilter, min_len, is_exact })
-                } else if is_utf8 {
-                    extract_class_run(&tree, cx.allocator)?
-                        .map(|(set, min_run)| OwnedRegexPrefilter::ClassRun { set, min_run })
+            let prefilter =
+                if regex.has_automaton() {
+                    let anchored_prefixes = extract_anchored_prefixes(&tree);
+                    if let Some(ap) = anchored_prefixes.filter(|ap| ap.is_exact) {
+                        Some(OwnedRegexPrefilter::AnchoredPrefixes(ap))
+                    } else if let Some(suf) = extract_anchored_suffix(&tree) {
+                        Some(OwnedRegexPrefilter::AnchoredSuffix(suf))
+                    } else if let Some(ap) = anchored_prefixes {
+                        Some(OwnedRegexPrefilter::AnchoredPrefixes(ap))
+                    } else {
+                        let (single, multi) =
+                            extract_required_or_multi(&tree, is_utf8, cx.allocator)?;
+                        let class_run = extract_class_run(&tree, cx.allocator)?;
+                        if let Some((set, min_run, _, true)) = class_run {
+                            Some(OwnedRegexPrefilter::ClassRun { set, min_run, is_exact: true })
+                        } else if let Some(chars) = single.as_ref().filter(|c| c.len() >= 2) {
+                            Some(OwnedRegexPrefilter::Single(E::build_needle(
+                                chars,
+                                cx.allocator,
+                            )?))
+                        } else if let Some((set, min_run, _size, is_exact)) =
+                            class_run.filter(|&(_, min_run, size, _)| min_run >= 3 && size <= 32)
+                        {
+                            Some(OwnedRegexPrefilter::ClassRun { set, min_run, is_exact })
+                        } else if let Some(chars) = single {
+                            Some(OwnedRegexPrefilter::Single(E::build_needle(
+                                &chars,
+                                cx.allocator,
+                            )?))
+                        } else if let Some((prefilter, min_len, is_exact)) = multi {
+                            Some(OwnedRegexPrefilter::Multi { prefilter, min_len, is_exact })
+                        } else {
+                            class_run.map(|(set, min_run, _, is_exact)| {
+                                OwnedRegexPrefilter::ClassRun { set, min_run, is_exact }
+                            })
+                        }
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
             (Some(regex), prefilter)
         }
         None => (None, None),
@@ -817,6 +1164,7 @@ impl<E: ReqNeedleEncoding, const NEGATED: bool> PreparedKernel for Match<E, NEGA
                 // operand to the encoding.
                 let units = unsafe { view.units::<E>() };
                 if let Some(pf) = prefilter {
+                    let is_utf8 = E::TYPE.tag() == tag::VARCHAR;
                     let is_passed = match pf {
                         OwnedRegexPrefilter::Single(needle) => needle.find(units, 0).is_some(),
                         OwnedRegexPrefilter::Multi { prefilter, min_len, is_exact } => {
@@ -830,8 +1178,47 @@ impl<E: ReqNeedleEncoding, const NEGATED: bool> PreparedKernel for Match<E, NEGA
                             }
                             is_matched
                         }
-                        OwnedRegexPrefilter::ClassRun { set, min_run } => {
-                            set.has_run_bytes(tier, E::bytes(units), *min_run)
+                        OwnedRegexPrefilter::ClassRun { set, min_run, is_exact } => {
+                            let is_matched = if is_utf8 {
+                                set.has_run_bytes(tier, E::bytes(units), *min_run)
+                            } else {
+                                let utf16 =
+                                    crate::kernel::expr::view::units_of::<Utf16>(E::bytes(units));
+                                set.has_run_utf16(tier, utf16, *min_run)
+                            };
+                            if is_matched && *is_exact && (!is_utf8 || view.is_ascii()) {
+                                return Ok(Some((!NEGATED) as u8));
+                            }
+                            is_matched
+                        }
+                        OwnedRegexPrefilter::AnchoredPrefixes(ap) => {
+                            let is_matched = if is_utf8 {
+                                ap.matches_utf8(E::bytes(units))
+                            } else {
+                                let utf16 =
+                                    crate::kernel::expr::view::units_of::<Utf16>(E::bytes(units));
+                                ap.matches_utf16(utf16)
+                            };
+                            if is_matched && ap.is_exact && (!is_utf8 || view.is_ascii()) {
+                                return Ok(Some((!NEGATED) as u8));
+                            }
+                            is_matched
+                        }
+                        OwnedRegexPrefilter::AnchoredSuffix(suf) => {
+                            let res = if is_utf8 {
+                                suf.test_utf8(E::bytes(units))
+                            } else {
+                                let utf16 =
+                                    crate::kernel::expr::view::units_of::<Utf16>(E::bytes(units));
+                                suf.test_utf16(utf16)
+                            };
+                            match res {
+                                Some(false) => false,
+                                Some(true) if !is_utf8 || view.is_ascii() => {
+                                    return Ok(Some((!NEGATED) as u8));
+                                }
+                                Some(true) | None => true,
+                            }
                         }
                     };
                     if !is_passed {

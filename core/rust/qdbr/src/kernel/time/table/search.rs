@@ -57,10 +57,13 @@ use crate::kernel::time::lookup::RowCheck;
 use crate::kernel::time::search::{
     count_all, count_all_in_place, count_through_tiered, is_ascending,
 };
-use crate::kernel::time::table::frames::{Frame, FrameRows, Passing, Place, Table};
+use crate::kernel::time::table::frames::{
+    Frame, FrameRows, Passing, Place, SegmentSummary, Table, SHARED_SEG_ROWS,
+};
 use crate::kernel::time::table::held::HeldRows;
 use crate::kernel::time::table::keys::{
-    dense_symbol_slice, DirectSymbolInfo, SearchKeys, TableKeySpec, NULL_SYMBOL_CODE, READ_ROWS,
+    dense_i32_slice, dense_i64_slice, dense_symbol_slice, DirectFixedInfo, DirectSymbolInfo,
+    RawSearchKey, SearchKeys, TableKeySpec, NULL_SYMBOL_CODE, READ_ROWS,
 };
 use crate::kernel::time::table::track::Track;
 use crate::kernel::time::table::waiting::Waiting;
@@ -71,8 +74,12 @@ use std::ops::Range;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
 use std::simd::{i64x8, u32x16, u32x8, u64x8, Mask};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::{mem, slice};
+
+/// Monotonic per-driver ID source for detecting multi-driver searches on a shared [`Table`].
+static NEXT_DRIVER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum right-rows-per-target ratio for the dense forward sweep.
 const SWEEP_MAX_RATIO: usize = 16;
@@ -83,8 +90,11 @@ const SWEEP_HIGH_CARD_MAX_SPAN: usize = if cfg!(test) { 1 << 14 } else { 1 << 19
 /// Minimum targets in the open frame before triggering the high-cardinality forward sweep.
 const SWEEP_HIGH_CARD_MIN_TARGETS: usize = 64;
 
-/// Maximum keys learned into `KeyMap` during a general (non-direct-symbol) forward sweep.
-const MAX_SWEEP_LEARN_KEYS: usize = if cfg!(test) { 512 } else { 1 << 16 };
+/// Maximum keys learned into `KeyMap` during a general (non-direct) forward sweep.
+const MAX_SWEEP_LEARN_KEYS: usize = if cfg!(test) { 512 } else { 1 << 21 };
+
+/// Maximum keys learned into `DirectFixed` during a direct fixed-key forward sweep.
+const MAX_DIRECT_FIXED_SWEEP_KEYS: usize = if cfg!(test) { 1 << 16 } else { 1 << 21 };
 
 /// Maximum counting-sort bucket span for HORIZON JOIN place ordering.
 const HORIZON_CSORT_MAX_RANGE: usize = if cfg!(test) { 1 << 14 } else { 1 << 19 };
@@ -387,6 +397,10 @@ struct Sweep {
     is_complete: bool,
     /// Direct-symbol metadata when `latest` is indexed directly by `DirectSymbol`.
     direct: Option<DirectSymbolInfo>,
+    /// True when the active forward sweep stores latest rows inside [`DirectFixed`].
+    uses_direct_fixed: bool,
+    /// Next segment start row in `frame` eligible for shared publication on multi-driver tables.
+    published_up_to: usize,
     /// Scratch: chunk of right-frame key numbers for the general `KeyMap` forward sweep.
     chunk_keys: AcVec<u32>,
     /// Scratch: target indices (or `(target, lo)` pairs) unresolved after the forward or sparse pass.
@@ -399,6 +413,10 @@ struct Sweep {
     key_place: AcVec<u64>,
     /// Scratch: sparse scan matched frame rows (`NO_ROW` when missed or out of tolerance).
     sparse_matched: AcVec<u32>,
+    /// Scratch: L1-resident bitset of wanted symbol codes for high-cardinality sparse backward scans.
+    wanted_bits: AcVec<u64>,
+    /// Scratch: symbol keys whose bits were set in `wanted_bits`, for O(targets) cleanup.
+    bitset_keys: AcVec<u32>,
 }
 
 impl Renew for Sweep {
@@ -413,6 +431,8 @@ impl Renew for Sweep {
             pairs,
             key_place,
             sparse_matched,
+            wanted_bits,
+            bitset_keys,
             ..
         } = self;
         renew_all(
@@ -425,6 +445,8 @@ impl Renew for Sweep {
                 pairs,
                 key_place,
                 sparse_matched,
+                wanted_bits,
+                bitset_keys,
             ],
             excess,
         );
@@ -442,12 +464,16 @@ impl Sweep {
             snap_latest: AcVec::new_in(allocator.clone()),
             is_complete: false,
             direct: None,
+            uses_direct_fixed: false,
+            published_up_to: 0,
             chunk_keys: AcVec::new_in(allocator.clone()),
             unresolved: AcVec::new_in(allocator.clone()),
             unresolved_lo: AcVec::new_in(allocator.clone()),
             pairs: AcVec::new_in(allocator.clone()),
             key_place: AcVec::new_in(allocator.clone()),
             sparse_matched: AcVec::new_in(allocator.clone()),
+            wanted_bits: AcVec::new_in(allocator.clone()),
+            bitset_keys: AcVec::new_in(allocator.clone()),
         }
     }
 
@@ -459,6 +485,8 @@ impl Sweep {
         self.last_time = i64::MIN;
         self.is_complete = false;
         self.direct = None;
+        self.uses_direct_fixed = false;
+        self.published_up_to = 0;
     }
 
     /// Ensures `latest` has at least `key_count + 1` slots (the last slot is the dummy sink),
@@ -1779,10 +1807,22 @@ impl<F: Fn(u32x8, usize) -> u64> SimdTask for ListRows<'_, F> {
     }
 }
 
+/// A match resolved from a shared [`Table`] segment summary waiting to have its payload row
+/// materialized into [`HeldRows`] once all targets settle.
+#[derive(Copy, Clone)]
+struct PendingSegMatch {
+    frame: u32,
+    row: u32,
+    target: u32,
+}
+
+impl Claim for PendingSegMatch {}
+
 /// The state of one driver, but for the [`SearchKeys`], which it may share among several
 /// searches: then a call of one of them gets the keys, and no other one runs before it ends.
 pub struct TableSearch {
     spec: Arc<TableSpec, QdbAllocator>,
+    driver_id: u64,
     tier: Tier,
     check: Option<Box<RowCheck, QdbAllocator>>,
     filter: Option<Box<RowCheck, QdbAllocator>>,
@@ -1825,6 +1865,12 @@ pub struct TableSearch {
     is_direct_taken: bool,
     /// True once any match of the current search came from `HeldRows` (prior batch or flushed frame).
     from_other_frame: bool,
+    /// Deferred matches resolved from shared [`Table`] segments, materialized in grouped frame passes.
+    pending_seg_matches: AcVec<PendingSegMatch>,
+    /// True while resuming frame-by-frame materialization of `pending_seg_matches`.
+    is_materializing_seg_matches: bool,
+    /// Active unpublished segment `(frame, seg_idx, start_row, end_row)` being walked backward.
+    backward_seg: Option<(usize, usize, usize, usize)>,
     failure: CellErrors,
     pub(super) rows_read: u64,
 }
@@ -1839,14 +1885,34 @@ impl Renew for TableSearch {
             self.is_direct_frame,
             self.is_direct_taken,
             self.from_other_frame,
-        ) = (false, false, false, false);
+            self.is_materializing_seg_matches,
+        ) = (false, false, false, false, false);
+        self.backward_seg = None;
         self.targets.is_rising = true;
         let Self { check, filter, track, held, frame, key_descs, .. } = self;
         renew_all(&mut [check, filter, track, held, frame, key_descs], excess);
-        let Self { targets, waiting, block, found, sweep, failure, .. } = self;
+        let Self {
+            targets,
+            waiting,
+            block,
+            found,
+            sweep,
+            pending_seg_matches,
+            failure,
+            ..
+        } = self;
         let Block { keys, rows, .. } = block;
         renew_all(
-            &mut [targets, waiting, keys, rows, found, sweep, failure],
+            &mut [
+                targets,
+                waiting,
+                keys,
+                rows,
+                found,
+                sweep,
+                pending_seg_matches,
+                failure,
+            ],
             excess,
         );
     }
@@ -1877,6 +1943,7 @@ impl TableSearch {
             })
             .transpose()?;
         Ok(Self {
+            driver_id: NEXT_DRIVER_ID.fetch_add(1, Ordering::Relaxed),
             tier,
             check,
             filter,
@@ -1910,6 +1977,9 @@ impl TableSearch {
             is_direct_frame: false,
             is_direct_taken: false,
             from_other_frame: false,
+            pending_seg_matches: AcVec::new_in(allocator.clone()),
+            is_materializing_seg_matches: false,
+            backward_seg: None,
             failure: CellErrors::new(allocator.clone()),
             rows_read: 0,
             spec,
@@ -2198,6 +2268,9 @@ impl TableSearch {
         if let Some(scratch) = self.targets.horizon.as_deref_mut() {
             scratch.pending.is_active = false;
         }
+        self.pending_seg_matches.clear();
+        self.is_materializing_seg_matches = false;
+        self.backward_seg = None;
         if !go_on {
             self.found.clear();
             self.failure.clear();
@@ -2317,6 +2390,9 @@ impl TableSearch {
     fn abort_error_state(&mut self) {
         self.is_direct_frame = false;
         self.is_direct_taken = false;
+        self.pending_seg_matches.clear();
+        self.is_materializing_seg_matches = false;
+        self.backward_seg = None;
         if !self.held.is_copied() {
             self.held.discard_taken();
         }
@@ -2354,6 +2430,14 @@ impl TableSearch {
         allow_direct: bool,
     ) -> KernelResult<Progress> {
         batch.clear();
+        table.register_driver(self.driver_id);
+        if self.is_materializing_seg_matches {
+            // SAFETY: forwarded to the caller.
+            return match self.targets.has_after() {
+                true => unsafe { self.materialize_pending_seg_matches::<true>(allow_direct) },
+                false => unsafe { self.materialize_pending_seg_matches::<false>(allow_direct) },
+            };
+        }
         if !self.spec.is_keyed() && !self.spec.is_filtered {
             // SAFETY: forwarded to the caller, here and below.
             return match self.targets.has_after() {
@@ -2376,14 +2460,16 @@ impl TableSearch {
         if !self.has_tried_fast && self.spec.is_keyed() && !self.spec.is_filtered {
             if let Some(last) = self.targets.left.checked_sub(1) {
                 // SAFETY: forwarded to the caller.
-                if !unsafe { self.reach_target(table, last) }? {
+                if !unsafe { self.reach_target_with_keys(table, keys, last) }? {
                     return Ok(Progress::NeedsInput);
                 }
                 self.has_tried_fast = true;
                 if self.targets.left > self.targets.placed {
                     let fast = match self.targets.has_after() {
-                        true => unsafe { self.try_keyed_fast::<true>(keys, allow_direct) }?,
-                        false => unsafe { self.try_keyed_fast::<false>(keys, allow_direct) }?,
+                        true => unsafe { self.try_keyed_fast::<true>(keys, table, allow_direct) }?,
+                        false => {
+                            unsafe { self.try_keyed_fast::<false>(keys, table, allow_direct) }?
+                        }
                     };
                     if let Some(progress) = fast {
                         return Ok(progress);
@@ -2405,15 +2491,30 @@ impl TableSearch {
             };
             let Some(oldest) = oldest else {
                 let Some(last) = self.targets.left.checked_sub(1) else {
+                    if !self.pending_seg_matches.is_empty() {
+                        // SAFETY: forwarded to the caller.
+                        return match self.targets.has_after() {
+                            true => unsafe {
+                                self.materialize_pending_seg_matches::<true>(allow_direct)
+                            },
+                            false => unsafe {
+                                self.materialize_pending_seg_matches::<false>(allow_direct)
+                            },
+                        };
+                    }
                     unsafe { self.end(allow_direct) }?;
                     return Ok(Progress::HasOutput);
                 };
-                if !unsafe { self.reach_target(table, last) }? {
+                if !unsafe { self.reach_target_with_keys(table, keys, last) }? {
                     return Ok(Progress::NeedsInput);
+                }
+                if last >= self.targets.left || last < self.targets.placed {
+                    continue;
                 }
                 let place = self.targets.place(last);
                 if self.cursor != place {
                     self.block_rows = FIRST_BLOCK;
+                    self.backward_seg = None;
                 }
                 self.cursor = place;
                 self.bound = i64::MAX;
@@ -2425,23 +2526,32 @@ impl TableSearch {
                     self.learns_before.get_or_insert(learned.end);
                 }
                 self.cursor = learned.start;
+                self.backward_seg = None;
                 continue;
             }
-            if !unsafe { self.reach(table.frame_of(self.cursor - 1)) }? {
+            if !self.spec.is_filtered && self.try_consume_published_segment(table, keys)? {
+                continue;
+            }
+            if !unsafe { self.reach_with_keys(table, keys, table.frame_of(self.cursor - 1)) }? {
                 return Ok(Progress::NeedsInput);
             }
             let end = self.frame_start + unsafe { self.frame.times() }.len() as u64;
             if self.cursor > end {
                 // the frame has fewer rows than places
                 self.cursor = end;
+                self.backward_seg = None;
                 continue;
             }
-            unsafe { self.read_block(keys, oldest as usize) }?;
+            unsafe { self.read_block(table, keys, oldest as usize) }?;
             let has_values = !self.spec.is_filtered || self.frame.is_decided();
             if !has_values && !self.block.rows.is_empty() {
                 self.is_filtering = true;
             } else {
                 unsafe { self.walk(0..self.block.rows.len()) }?;
+                if !self.spec.is_filtered {
+                    // SAFETY: `self.frame` is open and readable.
+                    unsafe { self.maybe_publish_backward_segment(table, keys) };
+                }
             }
         }
     }
@@ -2643,29 +2753,114 @@ impl TableSearch {
         }
     }
 
+    /// As [`TableSearch::reach_target`], passing `keys` and `table` so direct-fixed sweeps and
+    /// tail shared segments flush cleanly before switching frames.
+    ///
+    /// # Safety
+    /// As for [`TableSearch::next`].
+    unsafe fn reach_target_with_keys(
+        &mut self,
+        table: &Table,
+        keys: &SearchKeys,
+        target: usize,
+    ) -> KernelResult<bool> {
+        if target >= self.targets.placed {
+            return Ok(true);
+        }
+        match table.find(self.targets.through[target]) {
+            // SAFETY: forwarded to the caller.
+            Place::Frame(frame) | Place::Ask(frame) => unsafe {
+                self.reach_with_keys(table, keys, frame)
+            },
+            Place::Nowhere => {
+                self.targets.through[..=target].fill(0);
+                (self.targets.placed, self.targets.left) = (0, 0);
+                Ok(true)
+            }
+        }
+    }
+
     /// Tells whether `frame` is open, and finds the places of the targets in it. If not, the
     /// search is done with the open one and wants this frame.
     ///
     /// # Safety
     /// As for [`TableSearch::next`].
     pub(super) unsafe fn reach(&mut self, frame: usize) -> KernelResult<bool> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.reach_inner(None, None, frame) }
+    }
+
+    /// As [`TableSearch::reach`], passing `table` and `keys` for direct-fixed sweep flushes and
+    /// multi-driver segment publication.
+    ///
+    /// # Safety
+    /// As for [`TableSearch::next`].
+    unsafe fn reach_with_keys(
+        &mut self,
+        table: &Table,
+        keys: &SearchKeys,
+        frame: usize,
+    ) -> KernelResult<bool> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.reach_inner(Some(table), Some(keys), frame) }
+    }
+
+    /// # Safety
+    /// As for [`TableSearch::next`].
+    unsafe fn reach_inner(
+        &mut self,
+        table: Option<&Table>,
+        keys: Option<&SearchKeys>,
+        frame: usize,
+    ) -> KernelResult<bool> {
         if self.frame.number() != Some(frame) {
             if let Some(old_frame) = self.sweep.frame {
-                if old_frame < frame
-                    && self.frame.number() == Some(old_frame)
-                    && self.held.is_copied()
-                    && self.sweep.pos > self.sweep.origin
-                    && self.sweep.is_complete
-                    && self.sweep.last_time <= self.track.next_first()
-                    && self.track.is_at_end()
-                    && self.targets.left == self.targets.rows.len()
-                {
-                    // Flushing the forward sweep into `Track` is a pure optimization; roll back
-                    // cleanly on OOM so `close_frame()` and subsequent searches stay consistent.
-                    // SAFETY: `self.frame` is still open and readable before `close()`.
-                    if unsafe { self.flush_sweep_to_track() }.is_err() {
-                        self.held.discard_taken_and_notes();
-                        self.track.reset_entries();
+                if self.frame.number() == Some(old_frame) {
+                    // Publish any swept tail segment of `old_frame` before closing it.
+                    if let (Some(table), Some(keys)) = (table, keys) {
+                        if !self.spec.is_filtered
+                            && table.is_multi_driver()
+                            && self.sweep.pos == self.frame.row_count()
+                            && self.sweep.published_up_to < self.sweep.pos
+                            && self.sweep.published_up_to >= self.sweep.origin
+                        {
+                            // SAFETY: `self.frame` is still open and readable.
+                            unsafe {
+                                self.publish_open_frame_segment(
+                                    table,
+                                    keys,
+                                    old_frame,
+                                    self.sweep.published_up_to,
+                                    self.sweep.pos,
+                                );
+                            }
+                            self.sweep.published_up_to = self.sweep.pos;
+                        }
+                    }
+                    let owns_direct_fixed = !self.sweep.uses_direct_fixed
+                        || keys
+                            .and_then(SearchKeys::direct_fixed)
+                            .is_some_and(|df| df.sweep_owner() == Some(self.driver_id));
+                    if old_frame < frame
+                        && owns_direct_fixed
+                        && self.held.is_copied()
+                        && self.sweep.pos > self.sweep.origin
+                        && self.sweep.is_complete
+                        && self.sweep.last_time <= self.track.next_first()
+                        && self.track.is_at_end()
+                        && self.targets.left == self.targets.rows.len()
+                    {
+                        // Flushing the forward sweep into `Track` is a pure optimization; roll back
+                        // cleanly on OOM, and propagate all non-OOM errors.
+                        // SAFETY: `self.frame` is still open and readable before `close()`.
+                        if let Err(err) = unsafe { self.flush_sweep_to_track(keys) } {
+                            if !err.is_out_of_memory() {
+                                self.sweep.clear();
+                                return Err(err);
+                            }
+                            self.held.discard_taken_and_notes();
+                            self.track.reset_entries();
+                        }
                     }
                 }
                 self.sweep.clear();
@@ -2676,6 +2871,7 @@ impl TableSearch {
                 unsafe { self.held.copy_taken(&self.frame) }?;
             }
             self.frame.close();
+            self.backward_seg = None;
             self.wanted = frame;
             return Ok(false);
         }
@@ -2687,12 +2883,65 @@ impl TableSearch {
         Ok(true)
     }
 
-    /// Flushes surviving `sweep.latest` entries into [`Track`] and [`HeldRows`] before moving
-    /// forward from the current open frame to a later frame.
+    /// Flushes surviving sweep entries into [`Track`] and [`HeldRows`] before moving forward
+    /// from the current open frame to a later frame.
     ///
     /// # Safety
     /// The open frame memory is still readable.
-    unsafe fn flush_sweep_to_track(&mut self) -> KernelResult<()> {
+    unsafe fn flush_sweep_to_track(&mut self, keys: Option<&SearchKeys>) -> KernelResult<()> {
+        let end_place = self.frame_start + self.sweep.pos as u64;
+        let origin_place = self.frame_start + self.sweep.origin as u64;
+        let last_place = end_place.saturating_sub(1);
+
+        if self.sweep.uses_direct_fixed {
+            let Some(df) = keys
+                .and_then(SearchKeys::direct_fixed)
+                .filter(|df| df.sweep_owner() == Some(self.driver_id))
+            else {
+                return Ok(());
+            };
+            let key_count = df.count();
+            if key_count == 0 {
+                return Ok(());
+            }
+            if let Some(limit) = self.found.allocator().query_limit() {
+                let active = df.active_sweep_count();
+                let est = key_count
+                    .saturating_mul(16)
+                    .saturating_add(active.saturating_mul(64));
+                if !self
+                    .found
+                    .allocator()
+                    .has_room(est.saturating_add(limit / 4))
+                {
+                    return Ok(());
+                }
+            }
+            self.track.grow(key_count)?;
+            let track = &mut self.track;
+            let held = &mut self.held;
+            let frame = &self.frame;
+            df.for_each_swept(|key, row| {
+                if track.is_known(key, last_place) {
+                    return Ok(());
+                }
+                // SAFETY: forwarded to the caller.
+                let place = unsafe { held.take(frame, row as usize) }?;
+                if let Some(old) = track.note(key, end_place, place) {
+                    held.note(old, place)?;
+                }
+                Ok(())
+            })?;
+            // SAFETY: forwarded to the caller.
+            unsafe { self.held.copy_taken(&self.frame) }?;
+            let learn_start = origin_place.max(self.track.next_learned());
+            if learn_start < end_place {
+                self.track.learn(learn_start..end_place)?;
+                self.track.sync_ahead();
+            }
+            return Ok(());
+        }
+
         let key_count = self.sweep.latest.len().saturating_sub(1);
         if key_count == 0 {
             return Ok(());
@@ -2714,9 +2963,6 @@ impl TableSearch {
             }
         }
         self.track.grow(key_count)?;
-        let end_place = self.frame_start + self.sweep.pos as u64;
-        let origin_place = self.frame_start + self.sweep.origin as u64;
-        let last_place = end_place.saturating_sub(1);
         for key in 0..key_count {
             let row = self.sweep.latest[key];
             if row == NO_ROW || self.track.is_known(key as u32, last_place) {
@@ -2736,6 +2982,260 @@ impl TableSearch {
             self.track.sync_ahead();
         }
         Ok(())
+    }
+
+    /// Publishes one contiguous `[seg_start..seg_end)` segment of the currently open frame onto
+    /// `table` for other drivers to consume lock-free without re-reading right-table keys.
+    ///
+    /// # Safety
+    /// The open frame memory is readable and `seg_start < seg_end <= self.frame.row_count()`.
+    unsafe fn publish_open_frame_segment(
+        &self,
+        table: &Table,
+        keys: &SearchKeys,
+        frame_num: usize,
+        seg_start: usize,
+        seg_end: usize,
+    ) {
+        if self.spec.is_filtered
+            || self.frame.number() != Some(frame_num)
+            || seg_start >= seg_end
+            || seg_end > self.frame.row_count()
+        {
+            return;
+        }
+        let (Some(&key_col), Some(key_kind)) =
+            (self.spec.right_keys.first(), keys.shared_segment_kind())
+        else {
+            return;
+        };
+        let seg_idx = seg_start / SHARED_SEG_ROWS;
+        if !table.needs_segment(frame_num, seg_idx, key_col, key_kind) {
+            return;
+        }
+        let Some(desc) = self.frame.columns().get(key_col as usize) else {
+            return;
+        };
+        // SAFETY: forwarded to the caller.
+        let times = unsafe { self.frame.times() };
+        let first_time = times[seg_start];
+        let frame_rows = self.frame.row_count();
+        let alloc = table.allocator();
+        let summary = if keys.direct_symbol().is_some() {
+            let Some(raw) = dense_symbol_slice(desc, frame_rows) else {
+                return;
+            };
+            SegmentSummary::build_u32(
+                frame_num,
+                seg_start as u32,
+                &raw[seg_start..seg_end],
+                NULL_SYMBOL_CODE,
+                first_time,
+                alloc,
+            )
+        } else if let Some(info) = keys.direct_fixed_info() {
+            if info.is_64 {
+                let Some(raw) = dense_i64_slice(desc, info.ty, frame_rows) else {
+                    return;
+                };
+                SegmentSummary::build_i64(
+                    frame_num,
+                    seg_start as u32,
+                    &raw[seg_start..seg_end],
+                    i64::MIN,
+                    first_time,
+                    alloc,
+                )
+            } else {
+                let Some(raw) = dense_i32_slice(desc, info.ty, frame_rows) else {
+                    return;
+                };
+                let slice_i32 = &raw[seg_start..seg_end];
+                // SAFETY: `i32` and `u32` have identical layout and alignment.
+                let slice_u32 = unsafe {
+                    slice::from_raw_parts(slice_i32.as_ptr() as *const u32, slice_i32.len())
+                };
+                SegmentSummary::build_u32(
+                    frame_num,
+                    seg_start as u32,
+                    slice_u32,
+                    i32::MIN as u32,
+                    first_time,
+                    alloc,
+                )
+            }
+        } else {
+            return;
+        };
+        if let Ok(summary) = summary {
+            table.publish_segment(frame_num, seg_idx, key_col, key_kind, summary);
+        }
+    }
+
+    /// Consumes a published [`SegmentSummary`] ending at `self.cursor`, resolving matching
+    /// waiting keys with zero right-table key reads and advancing `self.cursor` across the segment.
+    fn try_consume_published_segment(
+        &mut self,
+        table: &Table,
+        keys: &SearchKeys,
+    ) -> KernelResult<bool> {
+        if !table.is_multi_driver() {
+            return Ok(false);
+        }
+        let (Some(&key_col), Some(key_kind)) =
+            (self.spec.right_keys.first(), keys.shared_segment_kind())
+        else {
+            return Ok(false);
+        };
+        let has_unplaced = self.targets.left > 0 && self.targets.left == self.targets.placed;
+        let next_target = if self.targets.left > self.targets.placed {
+            self.targets.place(self.targets.left - 1)
+        } else {
+            0
+        };
+        let min_start = next_target.max(self.track.next_learned());
+        let Some((snapped, seg)) =
+            table.published_segment_ending_at(self.cursor, min_start, key_col, key_kind)
+        else {
+            return Ok(false);
+        };
+        if has_unplaced && self.targets.through[self.targets.left - 1] >= seg.first_time {
+            return Ok(false);
+        }
+        // Finish any in-progress `Track` learning range before jumping over the segment so
+        // `Track` never claims the skipped segment's keys were learned locally.
+        self.end_learning()?;
+        self.cursor = snapped;
+        let seg_frame = seg.frame;
+        let seg_start = table.start(seg_frame) + seg.start_row as u64;
+        let seg_first_time = seg.first_time;
+        let pending = &mut self.pending_seg_matches;
+        let mut push_err: Option<KernelError> = None;
+        self.waiting.settle(|waiting, key, last| {
+            if push_err.is_some() {
+                return false;
+            }
+            let row = match keys.raw_key_of(key) {
+                Some(RawSearchKey::U32(k)) => seg.find_u32(k),
+                Some(RawSearchKey::I64(k)) => seg.find_i64(k),
+                Some(RawSearchKey::Null) => seg.find_null(),
+                None => NO_ROW,
+            };
+            if row == NO_ROW {
+                return false;
+            }
+            let mut next = Some(last);
+            while let Some(target) = next {
+                if let Err(err) =
+                    pending.push(PendingSegMatch { frame: seg_frame as u32, row, target })
+                {
+                    push_err = Some(err.into());
+                    return false;
+                }
+                next = waiting.before(target);
+            }
+            true
+        });
+        if let Some(err) = push_err {
+            return Err(err);
+        }
+        self.cursor = seg_start;
+        self.bound = seg_first_time;
+        self.backward_seg = None;
+        Ok(true)
+    }
+
+    /// Publishes an unpublished segment once a backward scan finishes walking from its end to its start.
+    ///
+    /// # Safety
+    /// `self.frame` is open and readable.
+    unsafe fn maybe_publish_backward_segment(&mut self, table: &Table, keys: &SearchKeys) {
+        let Some((seg_frame, _seg_idx, seg_start, seg_end)) = self.backward_seg else {
+            return;
+        };
+        if self.frame.number() != Some(seg_frame) {
+            self.backward_seg = None;
+            return;
+        }
+        let target_place = self.frame_start + seg_start as u64;
+        if self.cursor <= target_place {
+            self.backward_seg = None;
+            if table.is_multi_driver() {
+                // SAFETY: forwarded to the caller.
+                unsafe {
+                    self.publish_open_frame_segment(table, keys, seg_frame, seg_start, seg_end);
+                }
+            }
+        }
+    }
+
+    /// Materializes deferred matches resolved from shared [`Table`] segments, opening each
+    /// referenced frame at most once and copying only the matched payload rows (0 key reads).
+    ///
+    /// # Safety
+    /// The currently open frame (if any) is readable.
+    unsafe fn materialize_pending_seg_matches<const HAS_AFTER: bool>(
+        &mut self,
+        allow_direct: bool,
+    ) -> KernelResult<Progress> {
+        if !self.is_materializing_seg_matches {
+            let open_frame = self.frame.number().map(|f| f as u32);
+            // Sort so entries matching the currently open frame sit at the tail (popped first with
+            // zero frame switch), and remaining frames pop in ascending frame order.
+            self.pending_seg_matches.sort_unstable_by(|a, b| {
+                let a_open = open_frame == Some(a.frame);
+                let b_open = open_frame == Some(b.frame);
+                a_open
+                    .cmp(&b_open)
+                    .then_with(|| b.frame.cmp(&a.frame))
+                    .then_with(|| a.row.cmp(&b.row))
+            });
+            self.is_materializing_seg_matches = true;
+        }
+        while let Some(last) = self.pending_seg_matches.last().copied() {
+            let target_frame = last.frame as usize;
+            if self.frame.number() != Some(target_frame) {
+                self.sweep.clear();
+                if !self.held.is_copied() {
+                    self.from_other_frame = true;
+                    // SAFETY: forwarded to the caller.
+                    unsafe { self.held.copy_taken(&self.frame) }?;
+                }
+                self.frame.close();
+                self.backward_seg = None;
+                self.wanted = target_frame;
+                return Ok(Progress::NeedsInput);
+            }
+            // Frame is open: drain all consecutive entries for `target_frame`, deduplicating `row`.
+            // SAFETY: frame is open and readable.
+            let times = unsafe { self.frame.times() };
+            let mut prev_row = u32::MAX;
+            let mut prev_held = NO_ROW;
+            while let Some(entry) = self.pending_seg_matches.last().copied() {
+                if entry.frame as usize != target_frame {
+                    break;
+                }
+                let new_len = self.pending_seg_matches.len() - 1;
+                self.pending_seg_matches.truncate(new_len);
+                let target_idx = entry.target as usize;
+                let row_time = times[entry.row as usize];
+                if !self.targets.is_near::<HAS_AFTER>(target_idx, row_time) {
+                    continue;
+                }
+                if entry.row != prev_row {
+                    self.from_other_frame |= self.held.is_full();
+                    // SAFETY: frame is open and readable.
+                    prev_held = unsafe { self.held.take(&self.frame, entry.row as usize) }?;
+                    prev_row = entry.row;
+                }
+                self.found[self.targets.rows[target_idx] as usize] = prev_held;
+            }
+            self.from_other_frame = true;
+        }
+        self.is_materializing_seg_matches = false;
+        // SAFETY: forwarded to the caller.
+        unsafe { self.end(allow_direct) }?;
+        Ok(Progress::HasOutput)
     }
 
     /// Drives a deferred HORIZON JOIN group via offset-by-offset `count_all` + counting sort by
@@ -2817,6 +3317,7 @@ impl TableSearch {
         });
         let is_warm = self.sweep.frame == Some(frame_num)
             && self.sweep.is_complete
+            && !self.sweep.uses_direct_fixed
             && self.sweep.pos <= lo_end
             && self.sweep.direct == direct_info;
         let active_upper = v.saturating_mul(lanes);
@@ -3103,6 +3604,8 @@ impl TableSearch {
             self.sweep.pos = start_pos;
             self.sweep.last_time = i64::MIN;
             self.sweep.direct = direct_info;
+            self.sweep.uses_direct_fixed = false;
+            self.sweep.published_up_to = start_pos.div_ceil(SHARED_SEG_ROWS) * SHARED_SEG_ROWS;
             self.sweep.is_complete = true;
             self.sweep.latest.clear();
             self.sweep.latest.resize(keys.count() + 1, NO_ROW)?;
@@ -3417,13 +3920,19 @@ impl TableSearch {
             return Ok(());
         }
 
+        let max_learn = self
+            .found
+            .allocator()
+            .query_limit()
+            .map_or(MAX_SWEEP_LEARN_KEYS, |limit| {
+                (limit / 1024).clamp(512, MAX_SWEEP_LEARN_KEYS)
+            });
         // General `KeyMap` (or non-dense `SYMBOL`): read frame keys in full `READ_ROWS` chunks.
         while *pos < target_end {
             if *pos >= *chunk_end {
                 let read_len = (max_end - *pos).min(READ_ROWS);
-                let is_learning = self.sweep.is_complete
-                    && keys.count() < MAX_SWEEP_LEARN_KEYS
-                    && !keys.is_full();
+                let is_learning =
+                    self.sweep.is_complete && keys.count() < max_learn && !keys.is_full();
                 if !is_learning {
                     self.sweep.is_complete = false;
                 }
@@ -3461,7 +3970,8 @@ impl TableSearch {
     }
 
     /// Dispatches a keyed unfiltered search on the open frame to either the dense forward sweep
-    /// (Finding #1) or the sparse single-`SYMBOL` 64-at-a-time SIMD backward scan (Finding #3).
+    /// (direct `SYMBOL`, direct fixed-width `INT`/`LONG`/`DATE`/`TIMESTAMP`, or general `KeyMap`)
+    /// or the sparse single-`SYMBOL` SIMD/bitset backward scan.
     /// Returns `Ok(Some(Progress::HasOutput))` when every target is resolved, or `Ok(None)` when
     /// the standard backward search should finish remaining/declined targets.
     ///
@@ -3470,6 +3980,7 @@ impl TableSearch {
     unsafe fn try_keyed_fast<const HAS_AFTER: bool>(
         &mut self,
         keys: &mut SearchKeys,
+        table: &Table,
         allow_direct: bool,
     ) -> KernelResult<Option<Progress>> {
         let Some(frame_num) = self.frame.number() else {
@@ -3510,8 +4021,43 @@ impl TableSearch {
                 .and_then(|desc| dense_symbol_slice(desc, frame_rows))
         });
 
+        let fixed_info = keys.direct_fixed_info();
+        let (raw_i32, raw_i64) = match fixed_info {
+            Some(info) => {
+                let col_desc = self
+                    .spec
+                    .right_keys
+                    .first()
+                    .and_then(|&c| self.frame.columns().get(c as usize));
+                if info.is_64 {
+                    (
+                        None,
+                        col_desc.and_then(|d| dense_i64_slice(d, info.ty, frame_rows)),
+                    )
+                } else {
+                    (
+                        col_desc.and_then(|d| dense_i32_slice(d, info.ty, frame_rows)),
+                        None,
+                    )
+                }
+            }
+            None => (None, None),
+        };
+        let use_direct_fixed = raw_i32.is_some() || raw_i64.is_some();
+
+        // Avoid redundant multi-hundred-thousand-row warmup sweeps on multi-driver tables once
+        // earlier drivers have already published shared segments before `first_end`.
+        let has_prior_shared = table.is_multi_driver()
+            && self
+                .spec
+                .right_keys
+                .first()
+                .zip(keys.shared_segment_kind())
+                .is_some_and(|(&col, kind)| {
+                    table.has_published_before(frame_num, first_end, col, kind)
+                });
         let direct_warmup = if let (Some(info), Some(_)) = (direct_info, raw_right) {
-            if in_frame >= SWEEP_HIGH_CARD_MIN_TARGETS {
+            if in_frame >= SWEEP_HIGH_CARD_MIN_TARGETS && !has_prior_shared {
                 info.key_count()
                     .saturating_mul(6)
                     .min(SWEEP_HIGH_CARD_MAX_SPAN)
@@ -3525,6 +4071,11 @@ impl TableSearch {
             && self.sweep.is_complete
             && self.sweep.pos <= first_end
             && self.sweep.direct == direct_info
+            && self.sweep.uses_direct_fixed == use_direct_fixed
+            && (!use_direct_fixed
+                || keys
+                    .direct_fixed()
+                    .is_some_and(|df| df.sweep_owner() == Some(self.driver_id)))
             && (direct_warmup == 0
                 || first_end - self.sweep.pos <= direct_warmup.max(in_frame.saturating_mul(4)));
         let start_pos = if is_warm {
@@ -3533,7 +4084,10 @@ impl TableSearch {
             && (self.track.is_empty() || self.sweep.frame == Some(frame_num))
         {
             first_end.saturating_sub(direct_warmup.max(in_frame.saturating_mul(2)))
-        } else if self.track.is_empty() && first_end <= in_frame.saturating_mul(2).max(64) {
+        } else if self.track.is_empty()
+            && !has_prior_shared
+            && first_end <= in_frame.saturating_mul(2).max(64)
+        {
             0
         } else {
             first_end
@@ -3545,12 +4099,19 @@ impl TableSearch {
                     && span.saturating_mul(SWEEP_MAX_RATIO)
                         <= in_frame.saturating_mul(info.key_count())
                     && span <= SWEEP_HIGH_CARD_MAX_SPAN)
+        } else if use_direct_fixed {
+            span <= in_frame.saturating_mul(SWEEP_MAX_RATIO)
+                || (in_frame >= SWEEP_HIGH_CARD_MIN_TARGETS
+                    && span.saturating_mul(SWEEP_MAX_RATIO)
+                        <= in_frame.saturating_mul(keys.count().max(64))
+                    && span <= SWEEP_HIGH_CARD_MAX_SPAN)
         } else {
             span <= in_frame.saturating_mul(SWEEP_MAX_RATIO)
         };
 
         if is_dense {
             let has_mem_room = is_warm
+                || use_direct_fixed
                 || self.found.allocator().query_limit().is_none_or(|limit| {
                     let need = (keys.count() + 1).saturating_mul(4);
                     need <= self.sweep.latest.capacity().saturating_mul(4)
@@ -3564,9 +4125,13 @@ impl TableSearch {
                 return unsafe {
                     self.run_forward_sweep::<HAS_AFTER>(
                         keys,
+                        table,
                         frame_num,
                         direct_info,
                         raw_right,
+                        fixed_info,
+                        raw_i32,
+                        raw_i64,
                         start_pos,
                         last_end,
                         is_warm,
@@ -3576,7 +4141,7 @@ impl TableSearch {
             }
         }
 
-        // Sparse range: clear any stale sweep and try the 64-at-a-time SIMD symbol scan.
+        // Sparse range: clear any stale sweep and try the SIMD/bitset symbol scan.
         self.sweep.clear();
         if let (Some(info), Some(raw)) = (direct_info, raw_right) {
             // SAFETY: forwarded to the caller.
@@ -3600,9 +4165,13 @@ impl TableSearch {
     unsafe fn run_forward_sweep<const HAS_AFTER: bool>(
         &mut self,
         keys: &mut SearchKeys,
+        table: &Table,
         frame_num: usize,
         direct_info: Option<DirectSymbolInfo>,
         raw_right: Option<&[u32]>,
+        fixed_info: Option<DirectFixedInfo>,
+        raw_i32: Option<&[i32]>,
+        raw_i64: Option<&[i64]>,
         start_pos: usize,
         last_end: usize,
         is_warm: bool,
@@ -3611,6 +4180,7 @@ impl TableSearch {
         let frame_rows = self.frame.row_count();
         let placed = self.targets.placed;
         let total = self.targets.left;
+        let use_direct_fixed = fixed_info.is_some() && (raw_i32.is_some() || raw_i64.is_some());
 
         if !is_warm {
             self.sweep.frame = Some(frame_num);
@@ -3618,10 +4188,18 @@ impl TableSearch {
             self.sweep.pos = start_pos;
             self.sweep.last_time = i64::MIN;
             self.sweep.direct = direct_info;
+            self.sweep.uses_direct_fixed = use_direct_fixed;
+            self.sweep.published_up_to = start_pos.div_ceil(SHARED_SEG_ROWS) * SHARED_SEG_ROWS;
             self.sweep.is_complete = true;
-            self.sweep.latest.clear();
-            self.sweep.latest.resize(keys.count() + 1, NO_ROW)?;
-        } else {
+            if use_direct_fixed {
+                if let Some(df) = keys.direct_fixed_mut() {
+                    df.reset_sweep(self.driver_id);
+                }
+            } else {
+                self.sweep.latest.clear();
+                self.sweep.latest.resize(keys.count() + 1, NO_ROW)?;
+            }
+        } else if !use_direct_fixed {
             self.sweep.ensure_latest_len(keys.count())?;
         }
 
@@ -3631,7 +4209,8 @@ impl TableSearch {
             && self.held.is_copied()
             && self.frame_can_gather_direct();
         let key_count = keys.count();
-        let is_using_key_place = !is_direct_eligible && key_count <= MAX_DIRECT_KEY_PLACE;
+        let is_using_key_place =
+            !is_direct_eligible && !use_direct_fixed && key_count <= MAX_DIRECT_KEY_PLACE;
         if is_using_key_place {
             self.sweep.key_place.resize(key_count, u64::MAX)?;
             self.sweep.key_place.fill(u64::MAX);
@@ -3639,6 +4218,13 @@ impl TableSearch {
         self.sweep.unresolved.clear();
         self.sweep.pairs.clear();
 
+        let max_fixed_learn = self
+            .found
+            .allocator()
+            .query_limit()
+            .map_or(MAX_DIRECT_FIXED_SWEEP_KEYS, |limit| {
+                (limit / 512).clamp(512, MAX_DIRECT_FIXED_SWEEP_KEYS)
+            });
         let origin_place = self.frame_start + self.sweep.origin as u64;
         let is_proven_from_start = self.sweep.origin == 0 && self.frame_start == 0;
         let mut pos = self.sweep.pos;
@@ -3649,29 +4235,64 @@ impl TableSearch {
             let target_end =
                 ((self.targets.place(target) - self.frame_start) as usize).min(frame_rows);
             if pos < target_end {
-                // SAFETY: forwarded to the caller.
-                unsafe {
-                    self.advance_sweep_to(
-                        keys,
-                        direct_info,
-                        raw_right,
-                        last_end,
-                        &mut pos,
-                        target_end,
-                        &mut chunk_start,
-                        &mut chunk_end,
-                    )
-                }?;
-                if is_using_key_place && self.sweep.key_place.len() < self.sweep.latest.len() - 1 {
-                    self.sweep
-                        .key_place
-                        .resize(self.sweep.latest.len() - 1, u64::MAX)?;
+                if use_direct_fixed {
+                    if let Some(df) = keys.direct_fixed_mut() {
+                        let can_learn = self.sweep.is_complete && df.count() < max_fixed_learn;
+                        let complete = if let Some(raw) = raw_i32 {
+                            df.sweep_right_i32(
+                                &raw[pos..target_end],
+                                pos,
+                                can_learn,
+                                max_fixed_learn,
+                            )
+                        } else if let Some(raw) = raw_i64 {
+                            df.sweep_right_i64(
+                                &raw[pos..target_end],
+                                pos,
+                                can_learn,
+                                max_fixed_learn,
+                            )
+                        } else {
+                            false
+                        };
+                        if !complete {
+                            self.sweep.is_complete = false;
+                        }
+                    }
+                    self.rows_read += (target_end - pos) as u64;
+                    pos = target_end;
+                } else {
+                    // SAFETY: forwarded to the caller.
+                    unsafe {
+                        self.advance_sweep_to(
+                            keys,
+                            direct_info,
+                            raw_right,
+                            last_end,
+                            &mut pos,
+                            target_end,
+                            &mut chunk_start,
+                            &mut chunk_end,
+                        )
+                    }?;
+                    if is_using_key_place
+                        && self.sweep.key_place.len() < self.sweep.latest.len() - 1
+                    {
+                        self.sweep
+                            .key_place
+                            .resize(self.sweep.latest.len() - 1, u64::MAX)?;
+                    }
                 }
             }
             let key = self.targets.keys[target] as usize;
             let out_row = self.targets.rows[target];
-            // SAFETY: `key < self.sweep.latest.len() - 1`.
-            let row = unsafe { *self.sweep.latest.get_unchecked(key) };
+            let row = if use_direct_fixed {
+                keys.direct_fixed()
+                    .map_or(NO_ROW, |df| df.sweep_row_of(key as u32))
+            } else {
+                // SAFETY: `key < self.sweep.latest.len() - 1`.
+                unsafe { *self.sweep.latest.get_unchecked(key) }
+            };
             if row != NO_ROW {
                 let row_time = if HAS_AFTER {
                     // SAFETY: forwarded to the caller.
@@ -3705,6 +4326,38 @@ impl TableSearch {
                 }
             } else if !is_proven_from_start {
                 self.sweep.unresolved.push(target as u32)?;
+            }
+        }
+
+        // Publish any completed shared segments covered by `[self.sweep.origin..pos)` so other
+        // drivers never re-scan these right-table rows.
+        if table.is_multi_driver() && !self.spec.is_filtered {
+            while self.sweep.published_up_to + SHARED_SEG_ROWS <= pos {
+                let seg_start = self.sweep.published_up_to;
+                let seg_end = seg_start + SHARED_SEG_ROWS;
+                if seg_start >= self.sweep.origin {
+                    // SAFETY: frame `frame_num` is open and readable.
+                    unsafe {
+                        self.publish_open_frame_segment(table, keys, frame_num, seg_start, seg_end);
+                    }
+                }
+                self.sweep.published_up_to = seg_end;
+            }
+            if pos == frame_rows
+                && self.sweep.published_up_to < frame_rows
+                && self.sweep.published_up_to >= self.sweep.origin
+            {
+                // SAFETY: frame `frame_num` is open and readable.
+                unsafe {
+                    self.publish_open_frame_segment(
+                        table,
+                        keys,
+                        frame_num,
+                        self.sweep.published_up_to,
+                        frame_rows,
+                    );
+                }
+                self.sweep.published_up_to = frame_rows;
             }
         }
 
@@ -3875,6 +4528,29 @@ impl TableSearch {
         let placed = self.targets.placed;
         let total = self.targets.left;
         let in_frame = total - placed;
+        // High-cardinality sparse single-SYMBOL (> 4,096 symbols): one L1-resident bitset
+        // backward pass resolves every target in `O(frame_rows)` without per-target 512-row
+        // restarts or 100K-key `Track::learn` copies into `HeldRows`.
+        if info.key_count() > SPARSE_SCAN_SMALL_KEYS && in_frame > 0 {
+            let words = info.key_count().div_ceil(64);
+            if self.sweep.wanted_bits.len() < words
+                && self.sweep.wanted_bits.resize(words, 0).is_err()
+            {
+                let _ = crate::allocator::take_last_alloc_error();
+            }
+            if self.sweep.wanted_bits.len() >= words {
+                // SAFETY: forwarded to the caller.
+                return unsafe {
+                    self.run_sparse_symbol_bitset_scan::<HAS_AFTER>(
+                        keys,
+                        info,
+                        raw_right,
+                        allow_direct,
+                    )
+                };
+            }
+        }
+
         let max_scan = if info.key_count() <= SPARSE_SCAN_SMALL_KEYS {
             SPARSE_SCAN_SMALL_KEYS
         } else {
@@ -4040,6 +4716,249 @@ impl TableSearch {
         Ok(None)
     }
 
+    /// Single-pass backward scan using an L1-resident bitset of wanted symbol codes for sparse
+    /// queries over high-cardinality `SYMBOL` dictionaries (> 4,096 symbols).
+    ///
+    /// # Safety
+    /// The open frame memory is still readable, `raw_right.len() == self.frame.row_count()`, and
+    /// `self.sweep.wanted_bits.len() >= info.key_count().div_ceil(64)`.
+    unsafe fn run_sparse_symbol_bitset_scan<const HAS_AFTER: bool>(
+        &mut self,
+        keys: &SearchKeys,
+        info: DirectSymbolInfo,
+        raw_right: &[u32],
+        allow_direct: bool,
+    ) -> KernelResult<Option<Progress>> {
+        let placed = self.targets.placed;
+        let total = self.targets.left;
+        let in_frame = total - placed;
+        let sym_count = info.sym_count;
+
+        self.sweep.sparse_matched.clear();
+        self.sweep.sparse_matched.resize(in_frame, NO_ROW)?;
+        self.sweep.unresolved_lo.clear();
+        self.sweep.unresolved_lo.resize(in_frame, u32::MAX)?;
+        self.sweep.bitset_keys.clear();
+        self.sweep.bitset_keys.reserve(in_frame)?;
+
+        self.waiting.begin(total)?;
+        self.make_room(keys)?;
+        // SAFETY: forwarded to the caller.
+        let times = unsafe { self.frame.times() };
+
+        let wanted_bits = &mut self.sweep.wanted_bits[..];
+        let mut next_target = total;
+        let mut active_keys = 0usize;
+        let mut scanned = 0u64;
+        let mut pos =
+            ((self.targets.place(total - 1) - self.frame_start) as usize).min(raw_right.len());
+
+        while next_target > placed || active_keys > 0 {
+            if active_keys == 0 {
+                let target_end = ((self.targets.place(next_target - 1) - self.frame_start)
+                    as usize)
+                    .min(raw_right.len());
+                pos = pos.min(target_end);
+            }
+            while next_target > placed {
+                let t = next_target - 1;
+                let t_end =
+                    ((self.targets.place(t) - self.frame_start) as usize).min(raw_right.len());
+                if t_end < pos {
+                    break;
+                }
+                next_target = t;
+                let key = self.targets.keys[t];
+                let w = (key >> 6) as usize;
+                let mask = 1u64 << (key & 63);
+                if (wanted_bits[w] & mask) == 0 {
+                    wanted_bits[w] |= mask;
+                    let _ = self.sweep.bitset_keys.push(key);
+                    active_keys += 1;
+                }
+                self.waiting.push(&self.targets.keys[t..t + 1], t);
+            }
+            if active_keys == 0 {
+                continue;
+            }
+            if pos == 0 {
+                break;
+            }
+            let stop = if next_target > placed {
+                ((self.targets.place(next_target - 1) - self.frame_start) as usize).min(pos)
+            } else {
+                0
+            };
+            let mut r = pos;
+            while r > stop && active_keys > 0 {
+                r -= 1;
+                scanned += 1;
+                // SAFETY: `r < pos <= raw_right.len()`.
+                let code = unsafe { *raw_right.get_unchecked(r) };
+                let key = if code < sym_count {
+                    code
+                } else if info.is_null_equal && code == NULL_SYMBOL_CODE {
+                    sym_count
+                } else {
+                    continue;
+                };
+                let w = (key >> 6) as usize;
+                let mask = 1u64 << (key & 63);
+                // SAFETY: `key < info.key_count()` and `wanted_bits.len() >= key_count.div_ceil(64)`.
+                let word = unsafe { *wanted_bits.get_unchecked(w) };
+                if (word & mask) != 0 {
+                    // SAFETY: as above.
+                    unsafe { *wanted_bits.get_unchecked_mut(w) = word & !mask };
+                    active_keys -= 1;
+                    let row_time = if HAS_AFTER { times[r] } else { 0 };
+                    let mut next = self.waiting.take(key);
+                    while let Some(t) = next {
+                        if !HAS_AFTER || self.targets.is_near::<HAS_AFTER>(t as usize, row_time) {
+                            self.sweep.sparse_matched[t as usize - placed] = r as u32;
+                        }
+                        next = self.waiting.before(t);
+                    }
+                }
+            }
+            pos = r;
+            if HAS_AFTER && active_keys > 0 && pos > 0 {
+                let bound = times[pos - 1];
+                self.waiting.settle(|_, key, last| {
+                    if !self.targets.is_near::<true>(last as usize, bound) {
+                        let w = (key >> 6) as usize;
+                        let mask = 1u64 << (key & 63);
+                        if (wanted_bits[w] & mask) != 0 {
+                            wanted_bits[w] &= !mask;
+                            active_keys -= 1;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+
+        for &key in self.sweep.bitset_keys.iter() {
+            let w = (key >> 6) as usize;
+            if let Some(word) = wanted_bits.get_mut(w) {
+                *word &= !(1u64 << (key & 63));
+            }
+        }
+        self.sweep.bitset_keys.clear();
+
+        let mut unresolved_count = 0usize;
+        if active_keys > 0 && self.frame_start > 0 {
+            self.waiting.settle(|waiting, _key, last| {
+                let mut next = Some(last);
+                while let Some(t) = next {
+                    self.sweep.unresolved_lo[t as usize - placed] = 0;
+                    unresolved_count += 1;
+                    next = waiting.before(t);
+                }
+                true
+            });
+        }
+        self.rows_read += scanned;
+        self.cursor = self.targets.place(total - 1);
+
+        let is_direct_eligible = allow_direct
+            && !self.from_other_frame
+            && placed == 0
+            && self.held.is_copied()
+            && self.frame_can_gather_direct();
+        if is_direct_eligible && unresolved_count == 0 {
+            for i in 0..in_frame {
+                let row = self.sweep.sparse_matched[i];
+                if row != NO_ROW {
+                    self.found[self.targets.rows[placed + i] as usize] = row;
+                }
+            }
+            self.targets.left = 0;
+            self.is_direct_frame = true;
+            return Ok(Some(Progress::HasOutput));
+        }
+
+        self.sweep.pairs.clear();
+        self.sweep.unresolved.clear();
+        let mut has_resolved_from_track = false;
+        for i in 0..in_frame {
+            let target = placed + i;
+            let row = self.sweep.sparse_matched[i];
+            if row != NO_ROW {
+                let out_row = self.targets.rows[target];
+                self.sweep
+                    .pairs
+                    .push(((row as u64) << 32) | (out_row as u64))?;
+            } else if self.sweep.unresolved_lo[i] != u32::MAX {
+                let key = self.targets.keys[target];
+                match self.track.latest(key, self.frame_start) {
+                    Ok(NO_ROW) => {}
+                    Ok(held_row) => {
+                        has_resolved_from_track = true;
+                        let time = if HAS_AFTER {
+                            self.held.time_of(held_row)
+                        } else {
+                            0
+                        };
+                        if self.targets.is_near::<HAS_AFTER>(target, time) {
+                            self.found[self.targets.rows[target] as usize] = held_row;
+                        }
+                    }
+                    Err(_) => {
+                        self.sweep.unresolved.push(i as u32)?;
+                    }
+                }
+            }
+        }
+        if has_resolved_from_track {
+            self.from_other_frame = true;
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { self.materialize_frame_pairs() }?;
+
+        let remaining = self.sweep.unresolved.len();
+        if remaining == 0 && placed == 0 {
+            self.targets.left = 0;
+            // SAFETY: forwarded to the caller.
+            unsafe { self.end(allow_direct) }?;
+            return Ok(Some(Progress::HasOutput));
+        }
+
+        let old_first_lanes = self.targets.first_lanes;
+        let mut new_first_lanes = placed.min(old_first_lanes);
+        let mut dst = placed;
+        for idx in 0..remaining {
+            let i = self.sweep.unresolved[idx] as usize;
+            let src = placed + i;
+            if src < old_first_lanes {
+                new_first_lanes += 1;
+            }
+            self.targets.rows[dst] = self.targets.rows[src];
+            self.targets.keys[dst] = self.targets.keys[src];
+            self.targets.through[dst] = self.frame_start as i64;
+            if HAS_AFTER {
+                self.targets.after[dst] = self.targets.after[src];
+            }
+            dst += 1;
+        }
+        self.targets.rows.truncate(dst);
+        self.targets.keys.truncate(dst);
+        self.targets.through.truncate(dst);
+        if HAS_AFTER {
+            self.targets.after.truncate(dst);
+        }
+        self.targets.first_lanes = new_first_lanes;
+        self.waiting.begin(dst)?;
+        self.make_room(keys)?;
+        self.waiting.push(&self.targets.keys[placed..dst], placed);
+        self.targets.left = placed;
+        self.cursor = self.frame_start;
+        self.bound = i64::MAX;
+        self.block_rows = FIRST_BLOCK;
+        Ok(None)
+    }
+
     /// Materializes packed `(frame_row << 32) | out_row` pairs from the open frame into
     /// [`HeldRows`], deduplicating identical `frame_row` values.
     ///
@@ -4074,10 +4993,57 @@ impl TableSearch {
     ///
     /// # Safety
     /// As for [`TableSearch::next`].
-    unsafe fn read_block(&mut self, keys: &mut SearchKeys, oldest: usize) -> KernelResult<()> {
+    unsafe fn read_block(
+        &mut self,
+        table: &Table,
+        keys: &mut SearchKeys,
+        oldest: usize,
+    ) -> KernelResult<()> {
         let mut low = self.cursor.saturating_sub(self.block_rows as u64);
         low = low.max(self.frame_start).max(self.floor);
         low = low.max(self.track.next_learned());
+        if !self.spec.is_filtered && table.is_multi_driver() {
+            if let (Some(&key_col), Some(key_kind)) =
+                (self.spec.right_keys.first(), keys.shared_segment_kind())
+            {
+                let next_target = if self.targets.left > self.targets.placed {
+                    self.targets.place(self.targets.left - 1)
+                } else {
+                    self.frame_start
+                };
+                let min_start = next_target
+                    .max(self.frame_start)
+                    .max(self.track.next_learned());
+                if let Some(prev_end) =
+                    table.nearest_published_end_below(self.cursor, min_start, key_col, key_kind)
+                {
+                    low = low.max(prev_end);
+                }
+                if let Some(frame_num) = self.frame.number() {
+                    let rel_end = (self.cursor - self.frame_start) as usize;
+                    let frame_rows = self.frame.row_count();
+                    let is_seg_top = rel_end > 0
+                        && (rel_end.is_multiple_of(SHARED_SEG_ROWS) || rel_end == frame_rows);
+                    if is_seg_top && self.backward_seg.is_none() {
+                        let seg_idx = (rel_end - 1) / SHARED_SEG_ROWS;
+                        let seg_start = seg_idx * SHARED_SEG_ROWS;
+                        if table.needs_segment(frame_num, seg_idx, key_col, key_kind) {
+                            self.backward_seg = Some((frame_num, seg_idx, seg_start, rel_end));
+                        }
+                    }
+                    if let Some((bf, _, bs, _)) = self.backward_seg {
+                        if bf == frame_num {
+                            let bs_place = self.frame_start + bs as u64;
+                            if bs_place < self.cursor {
+                                low = low.max(bs_place);
+                            }
+                        } else {
+                            self.backward_seg = None;
+                        }
+                    }
+                }
+            }
+        }
         // SAFETY: forwarded to the caller, here and below.
         let times = unsafe { self.frame.times() };
         let mut after = self.targets.after.get(oldest).copied();

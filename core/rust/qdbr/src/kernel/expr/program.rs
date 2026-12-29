@@ -1014,6 +1014,45 @@ impl Builder {
                 }
             }
         }
+        if raw.name == "LT_INT" && self.converted.len() == 2 {
+            if let Some((col_arg, needle_arg, prepare)) = fuse_strpos_positive(
+                raw.flags & flags::NEGATED != 0,
+                &self.instrs,
+                &self.args,
+                &self.constants,
+                &self.converted,
+            ) {
+                op = Op::Prepared(
+                    crate::kernel::expr::prepared::Preparer::new(
+                        prepare,
+                        crate::kernel::expr::prepared::SetupArgs::at(1),
+                    )
+                    .on_column(0),
+                );
+                self.converted.clear();
+                self.converted.push(col_arg)?;
+                self.converted.push(needle_arg)?;
+            }
+        }
+        if matches!(raw.name, "EQ_STR" | "EQ_VARCHAR_STR")
+            && raw.flags & flags::NEGATED == 0
+            && self.converted.len() == 2
+        {
+            if let Some((col_arg, const_arg, prepare)) =
+                fuse_lower_eq_ascii(&self.instrs, &self.args, &self.constants, &self.converted)
+            {
+                op = Op::Prepared(
+                    crate::kernel::expr::prepared::Preparer::new(
+                        prepare,
+                        crate::kernel::expr::prepared::SetupArgs::at(1),
+                    )
+                    .on_column(0),
+                );
+                self.converted.clear();
+                self.converted.push(col_arg)?;
+                self.converted.push(const_arg)?;
+            }
+        }
         if let Op::Prepared(preparer) = &mut op {
             // any other argument than a column evaluates
             preparer.column = preparer.column.filter(|&index| {
@@ -1472,6 +1511,133 @@ fn fuse_like_or(
     pats[..pats_l.len()].copy_from_slice(pats_l);
     pats[pats_l.len()..total].copy_from_slice(pats_r);
     Some((col_arg_l, pats, total))
+}
+
+/// Fuses `STRPOS(col, shared) > 0` (`LT_INT(0, pos)`) and `STRPOS(col, shared) >= 1`
+/// (`GE_INT(pos, 1)`) on a `VARCHAR` or `STRING` column into a prepared SIMD buffer-scan kernel.
+fn fuse_strpos_positive(
+    is_negated: bool,
+    instrs: &[Instr],
+    args: &[u16],
+    constants: &RefCell<AcVec<Constant>>,
+    converted: &[u16],
+) -> Option<(u16, u16, crate::kernel::expr::prepared::PrepareFn)> {
+    let const_i32 = |idx: u16| -> Option<i32> {
+        let instr = instrs.get(idx as usize)?;
+        if instr.ty.tag() != tag::INT || !instr.is_leaf() {
+            return None;
+        }
+        let Op::Constant { at } = instr.op else {
+            return None;
+        };
+        let words = constants.borrow().get(at as usize).copied()?;
+        Some(words[0] as i32)
+    };
+    let pos_idx = if !is_negated {
+        // `0 < strpos(col, needle)` -> `strpos(col, needle) > 0`
+        if const_i32(converted[0]) != Some(0) {
+            return None;
+        }
+        converted[1]
+    } else {
+        // `strpos(col, needle) >= 1`
+        if const_i32(converted[1]) != Some(1) {
+            return None;
+        }
+        converted[0]
+    };
+    let pos_instr = instrs.get(pos_idx as usize)?;
+    let Op::Guarded { kernel, .. } = pos_instr.op else {
+        return None;
+    };
+    let (is_utf8, as_string) = ops::text::search::is_position_kernel(kernel.run)?;
+    if pos_instr.arg_count != 2 {
+        return None;
+    }
+    let pos_args = args_of(args, pos_instr);
+    let (col_arg, needle_arg) = (pos_args[0], pos_args[1]);
+    let col_instr = instrs.get(col_arg as usize)?;
+    if !matches!(col_instr.op, Op::Column { .. }) {
+        return None;
+    }
+    let needle_instr = instrs.get(needle_arg as usize)?;
+    if needle_instr.scope >= Scope::Row || needle_instr.can_fail {
+        return None;
+    }
+    let prepare: crate::kernel::expr::prepared::PrepareFn = match (is_utf8, as_string) {
+        (true, false) => {
+            ops::text::search::prepare_strpos_positive::<crate::kernel::expr::view::Utf8, false>
+        }
+        (true, true) => {
+            ops::text::search::prepare_strpos_positive::<crate::kernel::expr::view::Utf8, true>
+        }
+        (false, false) => {
+            ops::text::search::prepare_strpos_positive::<crate::kernel::expr::view::Utf16, false>
+        }
+        (false, true) => return None,
+    };
+    Some((col_arg, needle_arg, prepare))
+}
+
+/// Fuses `LOWER(col) = 'ascii_lower'` (and `'ascii_lower' = LOWER(col)`) on a `VARCHAR` or
+/// `STRING` column into a prepared direct case-insensitive column-equality kernel.
+fn fuse_lower_eq_ascii(
+    instrs: &[Instr],
+    args: &[u16],
+    constants: &RefCell<AcVec<Constant>>,
+    converted: &[u16],
+) -> Option<(u16, u16, crate::kernel::expr::prepared::PrepareFn)> {
+    let check_pair = |lower_idx: u16, const_idx: u16| {
+        let lower_instr = instrs.get(lower_idx as usize)?;
+        let Op::Kernel(kernel) = lower_instr.op else {
+            return None;
+        };
+        let reads_utf8 = ops::text::transform::is_lower_kernel(kernel.run)?;
+        if lower_instr.arg_count != 1 {
+            return None;
+        }
+        let col_arg = *args_of(args, lower_instr).first()?;
+        let col_instr = instrs.get(col_arg as usize)?;
+        if !matches!(col_instr.op, Op::Column { .. }) {
+            return None;
+        }
+        let expected_ty = if reads_utf8 {
+            SqlType::VARCHAR
+        } else {
+            SqlType::STRING
+        };
+        if col_instr.ty != expected_ty {
+            return None;
+        }
+        let const_instr = instrs.get(const_idx as usize)?;
+        if !const_instr.is_leaf() || !matches!(const_instr.ty.tag(), tag::STRING | tag::VARCHAR) {
+            return None;
+        }
+        let Op::Constant { at } = const_instr.op else {
+            return None;
+        };
+        let constant = constants.borrow().get(at as usize).copied()?;
+        let mut raw = [0u8; MAX_WIDTH];
+        for (chunk, word) in raw.as_chunks_mut().0.iter_mut().zip(constant) {
+            *chunk = word.to_le_bytes();
+        }
+        let view = crate::kernel::expr::view::View::of_value_bytes(&raw);
+        if view.is_null() {
+            return None;
+        }
+        // SAFETY: `constant` holds a text `View` pointing into the program's pool.
+        let bytes = unsafe { view.bytes(const_instr.ty) };
+        if !ops::text::compare::is_lowercase_ascii_constant(const_instr.ty, bytes) {
+            return None;
+        }
+        let prepare: crate::kernel::expr::prepared::PrepareFn = if reads_utf8 {
+            ops::text::compare::prepare_lower_eq_ascii::<crate::kernel::expr::view::Utf8>
+        } else {
+            ops::text::compare::prepare_lower_eq_ascii::<crate::kernel::expr::view::Utf16>
+        };
+        Some((col_arg, const_idx, prepare))
+    };
+    check_pair(converted[0], converted[1]).or_else(|| check_pair(converted[1], converted[0]))
 }
 
 struct Reader<'a> {

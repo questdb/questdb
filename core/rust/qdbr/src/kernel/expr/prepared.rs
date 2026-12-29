@@ -686,8 +686,7 @@ pub fn prepare(
                 guard.lists.push(values)?;
                 continue;
             }
-            // SAFETY: the batch describes no columns.
-            unsafe { evaluator.evaluate(arg, batch, guard.memory) }?;
+            evaluator.evaluate_setup(arg, batch, guard.memory)?;
             if guard.memory.failures.has_root_failures() {
                 return Ok(None);
             }

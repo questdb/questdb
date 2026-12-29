@@ -148,8 +148,15 @@ impl<T: Copy + 'static> List<T> {
     }
 
     /// The values of this list and of `other`: the longer one takes those of the shorter
-    /// one behind its own.
+    /// one behind its own, unless `heap.reown_on_merge` requires keeping the result in `heap`.
     pub fn merge(self, other: Self, heap: &mut Heap) -> KernelResult<Self> {
+        if heap.reown_on_merge {
+            let mut into = self;
+            if !other.is_empty() {
+                into.append(other, heap)?;
+            }
+            return Ok(into);
+        }
         let (mut more, less) = match self.len < other.len {
             true => (other, self),
             false => (self, other),

@@ -44,12 +44,13 @@ use crate::kernel::agg::create::Function;
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::histogram::Scale;
 use crate::kernel::agg::percentile::{interpolate, Percentile, Percentiles};
+use crate::kernel::agg::text::Units;
 use crate::kernel::agg::types::{Ipv4, Long256, Nullable, Uuid};
 use crate::kernel::agg::{State, States};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::array::{self, to_int};
 use crate::kernel::expr::errors::{CellError, CellErrors};
-use crate::kernel::expr::ops::text::utf::equal_bytes;
+use crate::kernel::expr::ops::text::utf::{compare_utf16, equal_bytes};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{OwnedVector, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View, KEY_MASK, LEN_MASK};
@@ -65,6 +66,8 @@ use crate::kernel::time::window::totals::{
 use crate::kernel::time::window::Planned;
 use crate::kernel::window::percentile::RadixKey;
 use crate::kernel::BATCH_ROWS;
+use alloc_checked::claim::Claim;
+use std::cmp::Ordering;
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -110,6 +113,20 @@ pub(crate) enum GrowingFast {
         scale: Scale,
         is_double: bool,
         percentiles: Percentiles,
+    },
+    /// O(1) direct pick for `first`/`first_not_null`/`last`/`last_not_null` on `VARCHAR`/`STRING`/`BINARY`.
+    FirstLastText {
+        col: u32,
+        ty: SqlType,
+        is_last: bool,
+        is_not_null: bool,
+    },
+    /// O(N) amortized monotonic-deque sliding `min`/`max` on `VARCHAR`/`STRING`.
+    MinMaxText {
+        col: u32,
+        ty: SqlType,
+        is_utf8: bool,
+        is_max: bool,
     },
 }
 
@@ -197,6 +214,26 @@ impl GrowingFast {
                     scale: Scale::new(precision as u32),
                     is_double,
                     percentiles,
+                }))
+            }
+            Function::First | Function::FirstNotNull | Function::Last | Function::LastNotNull
+                if result == ty && matches!(ty.tag(), tag::VARCHAR | tag::STRING | tag::BINARY) =>
+            {
+                Ok(Some(Self::FirstLastText {
+                    col,
+                    ty,
+                    is_last: matches!(function, Function::Last | Function::LastNotNull),
+                    is_not_null: matches!(function, Function::FirstNotNull | Function::LastNotNull),
+                }))
+            }
+            Function::Min | Function::Max
+                if result == ty && matches!(ty.tag(), tag::VARCHAR | tag::STRING) =>
+            {
+                Ok(Some(Self::MinMaxText {
+                    col,
+                    ty,
+                    is_utf8: ty.tag() == tag::VARCHAR,
+                    is_max: matches!(function, Function::Max),
                 }))
             }
             _ => Ok(None),
@@ -564,6 +601,162 @@ impl<K: MapKey> RefCountMap<K> {
     }
 }
 
+/// Ring-buffer entry for monotonic-deque sliding `min`/`max` over `VARCHAR`/`STRING`.
+#[derive(Copy, Clone, Default)]
+struct TextDequeEntry {
+    pos: usize,
+    view: View,
+}
+
+impl Claim for TextDequeEntry {}
+
+/// Monotonic deque of `(position, View)` pairs backed by a power-of-two `AcVec` ring buffer.
+struct TextDeque {
+    buf: AcVec<TextDequeEntry>,
+    head: usize,
+    len: usize,
+}
+
+impl TextDeque {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            buf: AcVec::new_in(allocator.clone()),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    fn front(&self) -> Option<TextDequeEntry> {
+        (self.len > 0).then(|| self.buf[self.head])
+    }
+
+    #[inline(always)]
+    fn back(&self) -> Option<TextDequeEntry> {
+        (self.len > 0).then(|| {
+            let mask = self.buf.len() - 1;
+            self.buf[(self.head + self.len - 1) & mask]
+        })
+    }
+
+    #[inline(always)]
+    fn pop_front(&mut self) {
+        let mask = self.buf.len() - 1;
+        self.head = (self.head + 1) & mask;
+        self.len -= 1;
+    }
+
+    #[inline(always)]
+    fn pop_back(&mut self) {
+        self.len -= 1;
+    }
+
+    #[inline(always)]
+    fn pop_front_before(&mut self, min_pos: usize) {
+        while self.front().is_some_and(|e| e.pos < min_pos) {
+            self.pop_front();
+        }
+    }
+
+    fn push_back(&mut self, entry: TextDequeEntry) -> KernelResult<()> {
+        if self.len == self.buf.len() {
+            let new_cap = (self.buf.len().saturating_mul(2)).max(32);
+            let mut next = AcVec::new_in(self.buf.allocator().clone());
+            next.resize(new_cap, TextDequeEntry::default())?;
+            if self.len > 0 {
+                let old_cap = self.buf.len();
+                let first = (old_cap - self.head).min(self.len);
+                next[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+                if first < self.len {
+                    next[first..self.len].copy_from_slice(&self.buf[..self.len - first]);
+                }
+            }
+            self.buf = next;
+            self.head = 0;
+        }
+        let mask = self.buf.len() - 1;
+        let tail = (self.head + self.len) & mask;
+        self.buf[tail] = entry;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.buf.capacity() * size_of::<TextDequeEntry>()
+    }
+
+    fn trim(&mut self, max_bytes: usize) {
+        self.clear();
+        if self.allocated_bytes() > max_bytes {
+            let alloc = self.buf.allocator().clone();
+            self.buf = AcVec::new_in(alloc);
+        }
+    }
+
+    fn renew(&mut self, excess: &mut Excess) {
+        self.clear();
+        self.buf.renew(excess);
+    }
+}
+
+/// Returns true if `cand` replaces or dominates `existing` for `min` (`!is_max`) / `max` (`is_max`).
+#[inline(always)]
+unsafe fn text_dominates(cand: View, existing: View, is_utf8: bool, is_max: bool) -> bool {
+    let ord = if is_utf8 {
+        let (ra, rb) = (
+            <Utf8 as Units>::rank(cand.prefix()),
+            <Utf8 as Units>::rank(existing.prefix()),
+        );
+        if ra != rb {
+            ra.cmp(&rb)
+        } else {
+            // SAFETY: both views are valid non-null UTF-8 views.
+            unsafe { cand.units::<Utf8>().cmp(existing.units::<Utf8>()) }
+        }
+    } else {
+        let (ra, rb) = (
+            <Utf16 as Units>::rank(cand.prefix()),
+            <Utf16 as Units>::rank(existing.prefix()),
+        );
+        if ra != rb {
+            ra.cmp(&rb)
+        } else {
+            // SAFETY: both views are valid non-null UTF-16 views.
+            unsafe { compare_utf16(cand.units::<Utf16>(), existing.units::<Utf16>()) }
+        }
+    };
+    if is_max {
+        ord != Ordering::Less
+    } else {
+        ord != Ordering::Greater
+    }
+}
+
+/// Writes one variable-width `View` (`VARCHAR`/`STRING`/`BINARY`) into `out_vec[orig_row]`,
+/// copying bytes into `out_vec`'s owned arena.
+#[inline(always)]
+unsafe fn write_text_view(
+    ty: SqlType,
+    view: View,
+    orig_row: usize,
+    total_rows: usize,
+    out_vec: &mut OwnedVector,
+) -> KernelResult<()> {
+    let (dst_views, dst_arena) = out_vec.views(total_rows)?;
+    let dst = dst_views
+        .get_mut(orig_row)
+        .ok_or_else(|| KernelError::invalid("sliding text row out of bounds"))?;
+    // SAFETY: forwarded to the caller.
+    *dst = unsafe { view.copy_to(ty, dst_arena) }?;
+    Ok(())
+}
+
 /// Active type-specialized sliding data structure (at most one live per driver at a time).
 enum ActiveEngine {
     None,
@@ -737,6 +930,7 @@ impl ActiveEngine {
                 zero_count: 0,
                 special_count: 0,
             },
+            GrowingFast::FirstLastText { .. } | GrowingFast::MinMaxText { .. } => Self::None,
         };
     }
 }
@@ -750,6 +944,14 @@ pub(crate) struct SlidingState {
     /// Call index and `Positions` generation ID currently cached in `engine` (0 = unmanaged).
     active_call: usize,
     active_positions_id: u64,
+    /// Reusable monotonic deque for `min`/`max` over `VARCHAR`/`STRING`, kept separate from
+    /// `engine` so mixed queries never drop and reallocate `RefCountMap`/`OsBTree` across calls.
+    text_deque: TextDeque,
+    /// Currently loaded right-side position range inside `text_deque`.
+    text_cur: Range<usize>,
+    /// Call index and `Positions` generation ID cached in `text_deque`.
+    active_text_call: usize,
+    active_text_positions_id: u64,
     /// Batch row visitation order (sorted by `(window.start, window.end)`).
     order: AcVec<u32>,
     /// Index into `order` for the current row being processed.
@@ -760,6 +962,8 @@ pub(crate) struct SlidingState {
     fallback_pos: usize,
     /// Whether `fallback_state` is initialized and mid-window for `order[order_pos]`.
     is_fallback_open: bool,
+    /// Resumable scan cursor inside `target` for `first_not_null` / `last_not_null` text scans.
+    text_scan_pos: Option<usize>,
     /// Bitset of left rows (`0..BATCH_ROWS`) that have a prevailing row in `PrevailingRows`.
     prev_bits: [u64; BATCH_ROWS / 64],
 }
@@ -770,10 +974,15 @@ impl Renew for SlidingState {
         self.cur = 0..0;
         self.active_call = usize::MAX;
         self.active_positions_id = 0;
+        self.text_deque.renew(excess);
+        self.text_cur = 0..0;
+        self.active_text_call = usize::MAX;
+        self.active_text_positions_id = 0;
         self.order_pos = 0;
         self.is_row_transitioning = false;
         self.fallback_pos = 0;
         self.is_fallback_open = false;
+        self.text_scan_pos = None;
         self.prev_bits = [0; BATCH_ROWS / 64];
         renew_all(&mut [&mut self.order], excess);
     }
@@ -788,11 +997,16 @@ impl SlidingState {
             cur: 0..0,
             active_call: usize::MAX,
             active_positions_id: 0,
+            text_deque: TextDeque::new(allocator),
+            text_cur: 0..0,
+            active_text_call: usize::MAX,
+            active_text_positions_id: 0,
             order: AcVec::new_in(allocator.clone()),
             order_pos: 0,
             is_row_transitioning: false,
             fallback_pos: 0,
             is_fallback_open: false,
+            text_scan_pos: None,
             prev_bits: [0; BATCH_ROWS / 64],
         }
     }
@@ -810,10 +1024,15 @@ impl SlidingState {
         self.cur = 0..0;
         self.active_call = usize::MAX;
         self.active_positions_id = 0;
+        self.text_deque = TextDeque::new(&self.allocator);
+        self.text_cur = 0..0;
+        self.active_text_call = usize::MAX;
+        self.active_text_positions_id = 0;
         self.order_pos = 0;
         self.is_row_transitioning = false;
         self.fallback_pos = 0;
         self.is_fallback_open = false;
+        self.text_scan_pos = None;
     }
 
     /// Drops contents and trims backing memory to the keep budget when not carrying over.
@@ -823,10 +1042,15 @@ impl SlidingState {
         self.cur = 0..0;
         self.active_call = usize::MAX;
         self.active_positions_id = 0;
+        self.text_deque.trim(keep);
+        self.text_cur = 0..0;
+        self.active_text_call = usize::MAX;
+        self.active_text_positions_id = 0;
         self.order_pos = 0;
         self.is_row_transitioning = false;
         self.fallback_pos = 0;
         self.is_fallback_open = false;
+        self.text_scan_pos = None;
     }
 
     /// Invalidates cached sliding state whenever the underlying `Positions` instance changes
@@ -839,10 +1063,18 @@ impl SlidingState {
             self.active_call = usize::MAX;
             self.active_positions_id = 0;
         }
+        if positions_id == 0 || positions_id != self.active_text_positions_id {
+            let keep = self.trim_keep_budget();
+            self.text_deque.trim(keep);
+            self.text_cur = 0..0;
+            self.active_text_call = usize::MAX;
+            self.active_text_positions_id = 0;
+        }
         self.order_pos = 0;
         self.is_row_transitioning = false;
         self.fallback_pos = 0;
         self.is_fallback_open = false;
+        self.text_scan_pos = None;
     }
 
     /// Initializes batch ordering and prevailing lookup bitset for a newly opened sliding call.
@@ -860,15 +1092,33 @@ impl SlidingState {
                 "sliding batch has {rows} rows, at most {BATCH_ROWS}"
             )));
         }
-        let can_carry = positions_id != 0
-            && self.active_positions_id == positions_id
-            && self.active_call == call_idx
-            && self.engine.matches(fast);
-        if !can_carry {
-            self.engine.prepare_for(fast, &self.allocator);
-            self.cur = 0..0;
-            self.active_call = call_idx;
-            self.active_positions_id = positions_id;
+        match fast {
+            GrowingFast::FirstLastText { .. } => {
+                // Stateless O(1) direct pick: preserve `self.engine` and `self.text_deque` intact.
+            }
+            GrowingFast::MinMaxText { .. } => {
+                let can_carry = positions_id != 0
+                    && self.active_text_positions_id == positions_id
+                    && self.active_text_call == call_idx;
+                if !can_carry {
+                    self.text_deque.clear();
+                    self.text_cur = 0..0;
+                    self.active_text_call = call_idx;
+                    self.active_text_positions_id = positions_id;
+                }
+            }
+            _ => {
+                let can_carry = positions_id != 0
+                    && self.active_positions_id == positions_id
+                    && self.active_call == call_idx
+                    && self.engine.matches(fast);
+                if !can_carry {
+                    self.engine.prepare_for(fast, &self.allocator);
+                    self.cur = 0..0;
+                    self.active_call = call_idx;
+                    self.active_positions_id = positions_id;
+                }
+            }
         }
 
         // Build O(1) prevailing row membership bitset.
@@ -886,7 +1136,7 @@ impl SlidingState {
         // interleaved keys and out-of-order timestamps group into monotone sliding runs.
         self.order.clear();
         self.order.extend(0..rows as u32)?;
-        if !windows.is_empty() && rows > 1 {
+        if !matches!(fast, GrowingFast::FirstLastText { .. }) && !windows.is_empty() && rows > 1 {
             let is_already_sorted = (1..rows).all(|i| {
                 let a = windows.get(i - 1).map_or((0, 0), |w| (w.start, w.end));
                 let b = windows.get(i).map_or((0, 0), |w| (w.start, w.end));
@@ -904,6 +1154,7 @@ impl SlidingState {
         self.is_row_transitioning = false;
         self.fallback_pos = 0;
         self.is_fallback_open = false;
+        self.text_scan_pos = None;
         Ok(())
     }
 
@@ -1009,6 +1260,104 @@ impl SlidingState {
                 self.order_pos += 1;
                 self.is_row_transitioning = false;
                 *empty_rows += 1;
+                if (*work_rows >= GROWING_WORK_BUDGET || *empty_rows >= GROWING_ROW_BUDGET)
+                    && self.order_pos < rows
+                {
+                    return Ok(Rest::Some);
+                }
+                continue;
+            }
+
+            // O(1) direct pick for `first`/`first_not_null`/`last`/`last_not_null` on text/binary,
+            // yielding cooperatively within `GROWING_WORK_BUDGET` on huge all-NULL windows.
+            if let GrowingFast::FirstLastText { col, ty, is_last, is_not_null } = fast {
+                let prev = prevailing.filter(|_| has_prev);
+                let chosen = if !*is_last {
+                    let mut pick: Option<View> = None;
+                    if self.text_scan_pos.is_none() {
+                        if let Some(p) = prev {
+                            let ptr = p.column(*col as usize)?.values as *const View;
+                            // SAFETY: `orig_row` is a valid prevailing row.
+                            let v = unsafe { ptr.add(orig_row).read_unaligned() };
+                            if !*is_not_null || !v.is_null() {
+                                pick = Some(v);
+                            }
+                        }
+                    }
+                    if pick.is_none() && !target.is_empty() {
+                        let ptr = right.column(*col as usize)?.values as *const View;
+                        if !*is_not_null {
+                            *work_rows += 1;
+                            // SAFETY: `target.start` lies in `right`.
+                            pick = Some(unsafe { ptr.add(target.start).read_unaligned() });
+                        } else {
+                            let mut pos = self.text_scan_pos.unwrap_or(target.start);
+                            while pos < target.end {
+                                *work_rows += 1;
+                                // SAFETY: `pos` lies in `right`.
+                                let v = unsafe { ptr.add(pos).read_unaligned() };
+                                pos += 1;
+                                if !v.is_null() {
+                                    pick = Some(v);
+                                    break;
+                                }
+                                if *work_rows >= GROWING_WORK_BUDGET && pos < target.end {
+                                    self.text_scan_pos = Some(pos);
+                                    return Ok(Rest::Some);
+                                }
+                            }
+                        }
+                    } else {
+                        *work_rows += 1;
+                    }
+                    self.text_scan_pos = None;
+                    pick.unwrap_or(View::NULL)
+                } else {
+                    let mut pick: Option<View> = None;
+                    if !target.is_empty() {
+                        let ptr = right.column(*col as usize)?.values as *const View;
+                        if !*is_not_null {
+                            *work_rows += 1;
+                            // SAFETY: `target.end - 1` lies in `right`.
+                            pick = Some(unsafe { ptr.add(target.end - 1).read_unaligned() });
+                        } else {
+                            let mut pos = self.text_scan_pos.unwrap_or(target.end);
+                            while pos > target.start {
+                                pos -= 1;
+                                *work_rows += 1;
+                                // SAFETY: `pos` lies in `right`.
+                                let v = unsafe { ptr.add(pos).read_unaligned() };
+                                if !v.is_null() {
+                                    pick = Some(v);
+                                    break;
+                                }
+                                if *work_rows >= GROWING_WORK_BUDGET && pos > target.start {
+                                    self.text_scan_pos = Some(pos);
+                                    return Ok(Rest::Some);
+                                }
+                            }
+                        }
+                    } else {
+                        *work_rows += 1;
+                    }
+                    self.text_scan_pos = None;
+                    if pick.is_none() {
+                        if let Some(p) = prev {
+                            let ptr = p.column(*col as usize)?.values as *const View;
+                            // SAFETY: `orig_row` is a valid prevailing row.
+                            let v = unsafe { ptr.add(orig_row).read_unaligned() };
+                            if !*is_not_null || !v.is_null() {
+                                pick = Some(v);
+                            }
+                        }
+                    }
+                    pick.unwrap_or(View::NULL)
+                };
+                // SAFETY: `chosen` points into live `right` or `prevailing` buffers (or is NULL).
+                unsafe { write_text_view(*ty, chosen, orig_row, rows, out_vec) }?;
+                *empty_rows += 1;
+                self.order_pos += 1;
+                self.is_row_transitioning = false;
                 if (*work_rows >= GROWING_WORK_BUDGET || *empty_rows >= GROWING_ROW_BUDGET)
                     && self.order_pos < rows
                 {
@@ -1134,6 +1483,23 @@ impl SlidingState {
         right: &Positions,
         target: &Range<usize>,
     ) -> KernelResult<()> {
+        // Monotonic deque (`MinMaxText`) uses its own `text_deque`/`text_cur` and supports
+        // forward-only sliding (`start` and `end` non-decreasing).
+        if matches!(fast, GrowingFast::MinMaxText { .. }) {
+            if self.text_cur.is_empty() {
+                self.text_cur = target.start..target.start;
+                return Ok(());
+            }
+            if target.start >= self.text_cur.start
+                && target.end >= self.text_cur.end
+                && target.start < self.text_cur.end
+            {
+                return Ok(());
+            }
+            self.text_deque.clear();
+            self.text_cur = target.start..target.start;
+            return Ok(());
+        }
         if self.cur.is_empty() {
             self.cur = target.start..target.start;
             return Ok(());
@@ -1168,6 +1534,51 @@ impl SlidingState {
         target: &Range<usize>,
         work_rows: &mut usize,
     ) -> KernelResult<bool> {
+        if let GrowingFast::MinMaxText { col, is_utf8, is_max, .. } = fast {
+            while self.text_cur != *target {
+                if self.text_cur.is_empty() {
+                    self.text_cur = target.start..target.start;
+                }
+                let budget = GROWING_WORK_BUDGET.saturating_sub(*work_rows).max(1);
+                if self.text_cur.start < target.start {
+                    let stop = target.start.min(self.text_cur.end);
+                    let end = (self.text_cur.start + budget).min(stop);
+                    let len = end - self.text_cur.start;
+                    self.text_deque.pop_front_before(end);
+                    self.text_cur.start = end;
+                    *work_rows += len;
+                } else if self.text_cur.end < target.end {
+                    let end = (self.text_cur.end + budget).min(target.end);
+                    let len = end - self.text_cur.end;
+                    let ptr = right.column(*col as usize)?.values as *const View;
+                    for pos in self.text_cur.end..end {
+                        // SAFETY: `pos` is a valid right position with live text bytes.
+                        let view = unsafe { ptr.add(pos).read_unaligned() };
+                        if view.is_null() {
+                            continue;
+                        }
+                        while let Some(back) = self.text_deque.back() {
+                            // SAFETY: both views are valid non-null views in the declared encoding.
+                            if unsafe { text_dominates(view, back.view, *is_utf8, *is_max) } {
+                                self.text_deque.pop_back();
+                            } else {
+                                break;
+                            }
+                        }
+                        call.located(self.text_deque.push_back(TextDequeEntry { pos, view }))?;
+                    }
+                    self.text_cur.end = end;
+                    *work_rows += len;
+                } else {
+                    self.text_deque.clear();
+                    self.text_cur = target.start..target.start;
+                }
+                if self.text_cur != *target && *work_rows >= GROWING_WORK_BUDGET {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         while self.cur != *target {
             if self.cur.is_empty() {
                 self.cur = target.start..target.start;
@@ -1318,6 +1729,19 @@ impl SlidingState {
                         out_vec,
                     )
                 }
+            }
+            GrowingFast::FirstLastText { col, ty, .. }
+            | GrowingFast::MinMaxText { col, ty, .. } => {
+                let view = match prevailing {
+                    Some(prev) => {
+                        let ptr = prev.column(*col as usize)?.values as *const View;
+                        // SAFETY: `orig_row` is a valid prevailing row.
+                        unsafe { ptr.add(orig_row).read_unaligned() }
+                    }
+                    None => View::NULL,
+                };
+                // SAFETY: `view` is live in `prevailing` (or NULL).
+                unsafe { write_text_view(*ty, view, orig_row, total_rows, out_vec) }
             }
         }
     }
@@ -1509,6 +1933,27 @@ impl SlidingState {
                     write_f64_or_array(percentiles, orig_row, total_rows, out_vec, eval_frac)?;
                     Ok(true)
                 }
+            }
+            GrowingFast::FirstLastText { .. } => {
+                Err(KernelError::invalid("FirstLastText bypasses emit_current"))
+            }
+            GrowingFast::MinMaxText { col, ty, is_utf8, is_max } => {
+                let mut best = self.text_deque.front().map_or(View::NULL, |e| e.view);
+                if let Some(prev) = prevailing {
+                    let ptr = prev.column(*col as usize)?.values as *const View;
+                    // SAFETY: `orig_row` is a valid prevailing row.
+                    let pv = unsafe { ptr.add(orig_row).read_unaligned() };
+                    if !pv.is_null()
+                        && (best.is_null()
+                            // SAFETY: both views are non-null in the declared encoding.
+                            || unsafe { text_dominates(pv, best, *is_utf8, *is_max) })
+                    {
+                        best = pv;
+                    }
+                }
+                // SAFETY: `best` points into live `right` or `prevailing` buffers (or is NULL).
+                unsafe { write_text_view(*ty, best, orig_row, total_rows, out_vec) }?;
+                Ok(true)
             }
         }
     }

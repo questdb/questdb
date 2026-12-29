@@ -987,6 +987,9 @@ impl<S: Slot> Set<S> {
         if self.has_bytes() || other.has_bytes() {
             return self.merge_numbers(other, tier, heap);
         }
+        if heap.reown_on_merge {
+            return self.merge_reowning(other, tier, heap);
+        }
         let (mut into, less) = match self.count < other.count {
             true => (other, self),
             false => (self, other),
@@ -1013,8 +1016,68 @@ impl<S: Slot> Set<S> {
         Ok(into)
     }
 
+    /// Inserts `element` directly into an existing hash table that already has free slots,
+    /// bypassing `S::FITS` single-element packing and byte-array dispatch.
+    #[inline(always)]
+    fn insert_in_table<const IS_OWN: bool>(
+        &mut self,
+        element: &S,
+        hash: u64,
+        heap: &mut Heap,
+    ) -> KernelResult<()> {
+        debug_assert!(!self.has_bytes() && self.table.capacity() > 0);
+        // SAFETY: caller ensured `self` has a hash table with at least one free slot.
+        let slot = unsafe { &mut *self.find(element, hash) };
+        if !slot.is_free() {
+            slot.combine(element);
+            return Ok(());
+        }
+        *slot = if IS_OWN { *element } else { element.own(heap)? };
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Merges `other` into `self` while ensuring every retained block and variable-length element
+    /// is owned by `heap`, so the caller can drop `other`'s heap immediately afterwards.
+    fn merge_reowning(self, other: Self, tier: Tier, heap: &mut Heap) -> KernelResult<Self> {
+        if other.count == 0 {
+            return Ok(self);
+        }
+        let mut into = self;
+        if let Some(element) = other.single() {
+            into.add::<false>(&element, element.hash(), heap)?;
+            return Ok(into);
+        }
+        if let Some(first) = into.single() {
+            let mut set = Self::EMPTY.with_room(1 + other.count, heap)?;
+            // SAFETY: `set` is a brand-new empty table with room for `1 + other.count` elements.
+            unsafe { *set.find_free(first.hash()) = first };
+            set.count = 1;
+            into = set;
+        } else {
+            into = into.with_room(other.count, heap)?;
+            if into.has_bytes() {
+                return into.merge_numbers_reowning(other, tier, heap);
+            }
+        }
+        other.each_batch(|elements, hashes| {
+            for &hash in hashes {
+                prefetch_read(into.bucket(hash));
+            }
+            for (element, &hash) in elements.iter().zip(hashes) {
+                into.insert_in_table::<false>(element, hash, heap)?;
+            }
+            Ok(())
+        })?;
+        other.table.free(heap);
+        Ok(into)
+    }
+
     /// [`Set::merge`] when one of the sets has bytes.
     fn merge_numbers(self, other: Self, tier: Tier, heap: &mut Heap) -> KernelResult<Self> {
+        if heap.reown_on_merge {
+            return self.merge_numbers_reowning(other, tier, heap);
+        }
         let is_into =
             self.has_bytes() && (!other.has_bytes() || other.bytes().size() <= self.bytes().size());
         let (mut into, from) = if is_into {
@@ -1045,6 +1108,103 @@ impl<S: Slot> Set<S> {
         }
         into.bytes().free(heap);
         Ok(result)
+    }
+
+    /// [`Set::merge_numbers`] keeping all surviving memory inside `heap`.
+    fn merge_numbers_reowning(
+        self,
+        other: Self,
+        tier: Tier,
+        heap: &mut Heap,
+    ) -> KernelResult<Self> {
+        match (self.has_bytes(), other.has_bytes()) {
+            (true, true) => {
+                let mut into = self;
+                if other.bytes().size() > into.bytes().size() {
+                    let old_size = into.bytes().size();
+                    let new_size = other.bytes().size();
+                    let new_bytes = Block::<u8>::allocate(new_size, heap)?;
+                    // SAFETY: `new_bytes` has `new_size >= old_size` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            into.bytes().values(),
+                            new_bytes.values(),
+                            old_size,
+                        );
+                        new_bytes
+                            .values()
+                            .add(old_size)
+                            .write_bytes(0, new_size - old_size);
+                    }
+                    into.bytes().free(heap);
+                    into = Self {
+                        count: UNCOUNTED,
+                        table: Block::of_word(new_bytes.word()),
+                    };
+                }
+                dispatch(tier, OrFlags(into.flags(), other.flags()));
+                into.count = UNCOUNTED;
+                other.bytes().free(heap);
+                Ok(into)
+            }
+            (true, false) => {
+                let mut into = self;
+                if other.count < 2 {
+                    if let Some(element) = other.single() {
+                        into.add::<false>(&element, element.hash(), heap)?;
+                    }
+                    return Ok(into);
+                }
+                if other.iter().all(|element| into.mark(element).is_some()) {
+                    other.table.free(heap);
+                    return Ok(into);
+                }
+                let mut result = Self::EMPTY.with_room(into.elements() + other.count, heap)?;
+                for number in into.numbers() {
+                    result.insert_in_table::<true>(&number, number.hash(), heap)?;
+                }
+                for element in other.iter() {
+                    result.insert_in_table::<false>(element, element.hash(), heap)?;
+                }
+                into.bytes().free(heap);
+                other.table.free(heap);
+                Ok(result)
+            }
+            (false, true) => {
+                let size = other.bytes().size();
+                let copied = Block::<u8>::allocate(size, heap)?;
+                // SAFETY: `copied` has `size` bytes matching `other.bytes()`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(other.bytes().values(), copied.values(), size);
+                }
+                let mut into = Self {
+                    count: other.count,
+                    table: Block::of_word(copied.word()),
+                };
+                other.bytes().free(heap);
+                if self.count < 2 {
+                    if let Some(element) = self.single() {
+                        into.add::<true>(&element, element.hash(), heap)?;
+                    }
+                    return Ok(into);
+                }
+                if self.iter().all(|element| into.mark(element).is_some()) {
+                    self.table.free(heap);
+                    return Ok(into);
+                }
+                let mut result = Self::EMPTY.with_room(self.count + into.elements(), heap)?;
+                for element in self.iter() {
+                    result.insert_in_table::<true>(element, element.hash(), heap)?;
+                }
+                for number in into.numbers() {
+                    result.insert_in_table::<true>(&number, number.hash(), heap)?;
+                }
+                self.table.free(heap);
+                into.bytes().free(heap);
+                Ok(result)
+            }
+            (false, false) => self.merge_reowning(other, tier, heap),
+        }
     }
 }
 

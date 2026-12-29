@@ -5382,3 +5382,89 @@ fn flush_sweep_oom_reclaims_prior_notes_and_texts_across_batches() {
     f2_batch.end();
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// P1-15 (`DirectFixed` + multi-driver `SharedSegments`), M5 (sparse >4,096-symbol L1 bitset),
+/// and F4 (large `query_limit` keeps direct output fast path without 512-row fragmentation).
+#[test]
+fn round2_asof_direct_fixed_shared_segments_sparse_bitset_and_large_limit() {
+    // 1. P1-15: 4-driver keyed `ASOF JOIN` on `LONG` (`DirectFixed`) with 5,000 keys across
+    //    multi-frame right side verifies exact results and multi-driver `SharedSegments` reuse.
+    {
+        let mut rng = StdRng::seed_from_u64(0x52_1501);
+        let (left, right, keys) = (4_000usize, 80_000usize, 5_000usize);
+        let size = Size { left, right, keys: keys as u64 };
+        let mut case = Case::new(&[SqlType::LONG], SAME_UNIT, size, 32_768, false, &mut rng);
+        (case.asof.nearest, case.asof.has_check) = (Nearest::NotAfter, false);
+        for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
+            row[0] = long((at % keys) as i64);
+            row[1] = long(at as i64 * 10);
+        }
+        for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
+            row[0] = long(((at * 17) % keys) as i64);
+            row[1] = long(((at * right / left) as i64) * 10 + 5);
+        }
+        let expected = case.expected();
+        let batches: Vec<Range<usize>> = (0..4).map(|d| d * 1_000..(d + 1) * 1_000).collect();
+
+        // Run with 1 driver and 4 drivers and assert exact match + reduced per-driver scan work.
+        let tas1 = TestAllocatorState::new();
+        let (rows1, _, read1) = case.run(1, &batches, &mut rng, &tas1).unwrap();
+        assert_eq!(rows1, expected);
+        assert_eq!(tas1.rss_mem_used(), 0);
+
+        let tas4 = TestAllocatorState::new();
+        let (rows4, _, read4) = case.run(4, &batches, &mut rng, &tas4).unwrap();
+        assert_eq!(rows4, expected);
+        // Without `SharedSegments`, 4 independent drivers scan up to 4x the right side;
+        // with segment publication/consumption, total rows read stays well below 2.5x single-driver.
+        assert!(
+            read4 <= read1.saturating_mul(2).saturating_add(right as u64 / 2),
+            "P1-15: 4-driver rows_read={read4} exceeded shared-segment expectation vs 1-driver={read1}"
+        );
+        assert_eq!(tas4.rss_mem_used(), 0);
+
+        // F4: setting a generous query memory limit (64 MiB) must still produce exact results
+        // with no leaks and without excessive extra reads.
+        let tas_lim = TestAllocatorState::new().with_memory_tracker();
+        tas_lim.set_tracker_limit(64 << 20);
+        let (rows_lim, _, read_lim) = case.run(1, &batches, &mut rng, &tas_lim).unwrap();
+        assert_eq!(rows_lim, expected);
+        assert!(
+            read_lim <= read1.saturating_add(4_096),
+            "F4: generous memory limit caused extra reads ({read_lim} vs {read1})"
+        );
+        assert_eq!(tas_lim.rss_mem_used(), 0);
+    }
+
+    // 2. Time M5: sparse single-`SYMBOL` `ASOF JOIN` with >4,096 distinct symbols (`5,000`
+    //    symbols, 40 left rows) exercises the L1 bitset single-pass backward scan.
+    {
+        let mut rng = StdRng::seed_from_u64(0x52_1505);
+        let (left, right, keys) = (40usize, 30_000usize, 5_000usize);
+        let size = Size { left, right, keys: keys as u64 };
+        let mut case = Case::new(&[SqlType::SYMBOL], SAME_UNIT, size, right, false, &mut rng);
+        (case.asof.nearest, case.asof.has_check) = (Nearest::NotAfter, false);
+        for (at, row) in case.asof.right.relation.rows.iter_mut().enumerate() {
+            row[0] = value(SqlType::SYMBOL, (at % keys) as u64, false);
+            row[1] = long(at as i64 * 10);
+        }
+        for (at, row) in case.asof.left.rows.iter_mut().enumerate() {
+            row[0] = value(SqlType::SYMBOL, ((at * 113) % keys) as u64, false);
+            row[1] = long((15_000 + at * 350) as i64 * 10 + 3);
+        }
+        let r_types = case.asof.right.relation.types.clone();
+        let r_rows = std::mem::take(&mut case.asof.right.relation.rows);
+        case.asof.right.relation = Relation::new(r_types, r_rows, 2, &mut rng);
+        let l_types = case.asof.left.types.clone();
+        let l_rows = std::mem::take(&mut case.asof.left.rows);
+        case.asof.left = Relation::new(l_types, l_rows, 1, &mut rng);
+        let expected = case.expected();
+        let tas = TestAllocatorState::new();
+        let batch = 0..left;
+        let (rows, _, _) = case
+            .run(1, std::slice::from_ref(&batch), &mut rng, &tas)
+            .unwrap();
+        assert_eq!(rows, expected);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}

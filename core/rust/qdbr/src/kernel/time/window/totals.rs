@@ -992,6 +992,7 @@ mod tests {
             flags: 0,
             lookups: 0,
             lookup_count: 0,
+            symbol_map: 0,
         };
         let wide = SymbolsDesc { count: 3, ..narrow };
         let narrow_addr = &raw const narrow as u64;

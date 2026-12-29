@@ -1797,3 +1797,73 @@ fn folded_conversion_constant_is_a_leaf_recognized_by_context_constant() {
     let out = evaluate::<f64>(&mut s, &[fixed(SqlType::DOUBLE, &xs)], 3);
     assert_eq!(out, [[1.23, -9.88, 0.0]]);
 }
+
+/// P1-5 (`PIVOT_SNAP` over `FLOAT` with >16 values + `NULL`/`NaN`/`-0.0`/`+/-Inf`) and
+/// P3 (`CONCAT` marked `can_fail = true`).
+#[test]
+fn round2_pivot_snap_float_over_16_and_concat_can_fail() {
+    let tas = TestAllocatorState::new();
+
+    // 1. P1-5: 18 distinct FLOAT pivot targets (>16 triggers DoubleSet hash table path).
+    //    `NaN` (NULL), `-0.0`, `+Inf`, `-Inf`, and unseen values must NOT corrupt another cell!
+    let mut w = Writer::default();
+    let col = w.column(0, SqlType::FLOAT);
+    let mut args = vec![col];
+    for v in 1..=18 {
+        args.push(w.constant(SqlType::FLOAT, &(v as f32).to_le_bytes()));
+    }
+    args.push(w.constant(SqlType::FLOAT, &0.0f32.to_le_bytes()));
+    args.push(w.constant(SqlType::FLOAT, &f32::INFINITY.to_le_bytes()));
+    let snap = w.call("PIVOT_SNAP", SqlType::FLOAT, &args);
+    w.root(snap);
+
+    let input = [
+        1.0f32,
+        2.0,
+        f32::NAN,
+        -0.0,
+        0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        17.0,
+        18.0,
+        999.0,
+    ];
+    for tier in tiers() {
+        let mut s = state_on(&w, tier, &tas);
+        let out = evaluate::<f32>(&mut s, &[fixed(SqlType::FLOAT, &input)], input.len());
+        let got = &out[0];
+        assert_eq!(got[0], 1.0, "tier={tier:?}");
+        assert_eq!(got[1], 2.0, "tier={tier:?}");
+        assert!(
+            got[2].is_nan(),
+            "P1-5: NaN must stay NaN (not snap to cell 2), got {} on {tier:?}",
+            got[2]
+        );
+        // `-0.0` snaps to `0.0` (+0.0 canonical target).
+        assert_eq!(got[3].to_bits(), 0.0f32.to_bits(), "tier={tier:?}");
+        assert_eq!(got[4].to_bits(), 0.0f32.to_bits(), "tier={tier:?}");
+        assert_eq!(got[5], f32::INFINITY, "tier={tier:?}");
+        assert_eq!(got[6], f32::NEG_INFINITY, "tier={tier:?}");
+        assert_eq!(got[7], 17.0, "tier={tier:?}");
+        assert_eq!(got[8], 18.0, "tier={tier:?}");
+        assert_eq!(
+            got[9], 999.0,
+            "unseen float must pass through unchanged on {tier:?}"
+        );
+    }
+
+    // 2. P3: `CONCAT` declares `can_fail = true` so filters do not hoist it past guards.
+    let mut wc = Writer::default();
+    let a = wc.column(0, SqlType::VARCHAR);
+    let b = wc.column(1, SqlType::VARCHAR);
+    let concat = wc.call("CONCAT", SqlType::STRING, &[a, b]);
+    wc.root(concat);
+    let prog = parse(&wc, &tas).unwrap();
+    let concat_instr = prog
+        .instrs()
+        .iter()
+        .find(|i| i.ty == SqlType::STRING && !i.is_leaf())
+        .expect("expected CONCAT instruction");
+    assert!(concat_instr.can_fail, "CONCAT must declare can_fail = true");
+}

@@ -75,6 +75,9 @@ pub struct Heap {
     allocated: usize,
     /// The bytes that the texts of a `string_agg` take in all groups of the heap.
     pub text_bytes: i64,
+    /// Whether `Aggregate::merge` must copy any retained data from the source state into this
+    /// heap so the caller can drop the source state's heap immediately after the merge.
+    pub reown_on_merge: bool,
     /// Whether the groups leave the heap one after another, so that who puts them out adds up
     /// their texts, see [`TextLimit`](crate::kernel::window::stream::limit::TextLimit): only the
     /// texts of a single group then pass a limit for those of all groups. Otherwise nobody reads
@@ -109,6 +112,7 @@ impl Heap {
             large: AcVec::new_in(allocator.clone()),
             allocated: 0,
             text_bytes: 0,
+            reown_on_merge: false,
             limits_groups: false,
             texts: AcVec::new_in(allocator),
             dictionary: None,
@@ -286,11 +290,65 @@ impl Heap {
         (owner == self.owner && index < self.large.len()).then_some(index)
     }
 
+    /// Transfers ownership of all large blocks from `other` into `self` without copying their
+    /// payloads, updating each block's header so subsequent `grow` and `free` calls on `self`
+    /// reclaim them immediately.
+    pub fn adopt_large(&mut self, other: &mut Heap) -> KernelResult<()> {
+        if other.large.is_empty() {
+            return Ok(());
+        }
+        self.large.reserve(other.large.len())?;
+        let mut moved_bytes = 0usize;
+        while let Some(mut block) = crate::kernel::lists::pop(&mut other.large) {
+            let index = self.large.len();
+            let bytes = block.len() * 8;
+            if let [owner, place, ..] = &mut block[..] {
+                owner.write(self.owner);
+                place.write(index as u64);
+            }
+            self.large.push(block)?;
+            moved_bytes += bytes;
+        }
+        self.allocated += moved_bytes;
+        other.allocated = other.allocated.saturating_sub(moved_bytes);
+        Ok(())
+    }
+
+    /// Transfers all in-use small chunks from `other` into `self`, dropping `other`'s unused
+    /// spare chunks while preserving `self`'s active bump-allocation cursor.
+    pub fn adopt_chunks(&mut self, other: &mut Heap) -> KernelResult<()> {
+        let count = other.used;
+        if count == 0 {
+            other.chunks.clear();
+            other.from = std::ptr::null_mut();
+            other.end = std::ptr::null_mut();
+            return Ok(());
+        }
+        self.chunks.reserve(count)?;
+        other.chunks.truncate(count);
+        let mut moved_bytes = 0usize;
+        while let Some(chunk) = crate::kernel::lists::pop(&mut other.chunks) {
+            let bytes = chunk.capacity() * 8;
+            let pushed = self.chunks.len();
+            self.chunks.push(chunk)?;
+            self.chunks.swap(self.used, pushed);
+            self.used += 1;
+            moved_bytes += bytes;
+        }
+        self.allocated += moved_bytes;
+        other.allocated = other.allocated.saturating_sub(moved_bytes);
+        other.used = 0;
+        other.from = std::ptr::null_mut();
+        other.end = std::ptr::null_mut();
+        Ok(())
+    }
+
     /// Frees every block. Keeps the chunks for the next states, unless the heap is to hold
     /// nothing.
     pub fn clear(&mut self, is_kept: bool) {
         self.generation = self.generation.wrapping_add(1);
         self.text_bytes = 0;
+        self.reown_on_merge = false;
         self.texts.clear();
         self.dictionary = None;
         self.waiting = None;

@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Maximum memory budget for precomputed lock-free [`StepStates`] on single-block fills.
-pub(super) const STEP_STATE_BUDGET: usize = 4 << 20;
+pub(super) const STEP_STATE_BUDGET: usize = if cfg!(test) { 4 << 20 } else { 32 << 20 };
 
 /// Immutable flat boundary states for all steps of a single-block FILL (`shape.blocks == 1`),
 /// enabling lock-free O(1) [`Ranges::enter`] without `Mutex<Chain>` serialization.
@@ -98,7 +98,7 @@ impl StepStates {
         let budget = allocator
             .query_limit()
             .map_or(STEP_STATE_BUDGET, |limit| STEP_STATE_BUDGET.min(limit / 4));
-        if table_bytes > budget {
+        if table_bytes > budget || !allocator.has_room(table_bytes) {
             return Ok(None);
         }
 

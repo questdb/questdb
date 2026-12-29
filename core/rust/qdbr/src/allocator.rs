@@ -720,6 +720,23 @@ impl QdbAllocator {
             self.credit_tracker(bytes);
         }
     }
+    /// Returns `(rss_mem_limit, rss_headroom)` for bounding pooled caching near the global RSS
+    /// limit (`scheduler M2`). When `rss_mem_limit == 0`, does one relaxed load and returns
+    /// `(0, usize::MAX)`.
+    #[inline]
+    fn pool_rss_cap(&self) -> (usize, usize) {
+        let global = self.mem_tracking();
+        let rss_limit = global.rss_mem_limit.load(Ordering::Relaxed);
+        if rss_limit == 0 {
+            return (0, usize::MAX);
+        }
+        let unshared = self.count_unshared(|u| u.bytes).unwrap_or(0);
+        let used = (global.rss_mem_used.load(Ordering::Relaxed) as isize)
+            .saturating_add(unshared)
+            .max(0) as usize;
+        (rss_limit, rss_limit.saturating_sub(used))
+    }
+
     unsafe fn grow_impl(
         &self,
         ptr: NonNull<u8>,
@@ -731,7 +748,8 @@ impl QdbAllocator {
         let delta = new_layout.size() - old_layout.size();
         let old_aligned = Self::aligned_layout(old_layout)?;
         let new_aligned = Self::aligned_layout(new_layout)?;
-        let rss_limit = self.mem_tracking().rss_mem_limit.load(Ordering::Relaxed);
+        let (rss_limit, rss_headroom) = self.pool_rss_cap();
+        let post_grow_headroom = rss_headroom.saturating_sub(delta);
         let allocated = self.reserve_then(delta, || unsafe {
             match (
                 block_pool::pool_bin(old_aligned),
@@ -757,7 +775,7 @@ impl QdbAllocator {
                     );
                     #[cfg(test)]
                     ptr.write_bytes(0xA5, old_aligned.size());
-                    block_pool::free(ptr, old_bin, rss_limit);
+                    block_pool::free(ptr, old_bin, rss_limit, post_grow_headroom);
                     Ok(new_slice)
                 }
                 (None, Some(new_bin)) => {
@@ -774,17 +792,35 @@ impl QdbAllocator {
                     );
                     #[cfg(test)]
                     ptr.write_bytes(0xA5, old_aligned.size());
-                    Global.deallocate(ptr, old_aligned);
+                    block_pool::free_large(ptr, old_aligned, rss_limit, post_grow_headroom);
                     Ok(new_slice)
                 }
                 (Some(old_bin), None) => {
-                    let new_slice = block_pool::global_alloc_with_retry(|| {
+                    let cached = if !is_zeroed || new_aligned.align() > 16 {
+                        block_pool::try_pop_large(new_aligned, new_layout.size(), false)
+                    } else {
+                        None
+                    };
+                    let new_slice = if let Some(cached) = cached {
                         if is_zeroed {
-                            Global.allocate_zeroed(new_aligned)
-                        } else {
-                            Global.allocate(new_aligned)
+                            cached
+                                .as_ptr()
+                                .cast::<u8>()
+                                .add(old_layout.size())
+                                .write_bytes(0, delta);
                         }
-                    })?;
+                        cached
+                    } else {
+                        let raw = block_pool::global_alloc_with_retry(|| {
+                            if is_zeroed {
+                                Global.allocate_zeroed(new_aligned)
+                            } else {
+                                Global.allocate(new_aligned)
+                            }
+                        })?;
+                        block_pool::advise_hugepage(raw.cast::<u8>(), new_aligned.size());
+                        raw
+                    };
                     std::ptr::copy_nonoverlapping(
                         ptr.as_ptr(),
                         new_slice.as_ptr().cast::<u8>(),
@@ -792,19 +828,23 @@ impl QdbAllocator {
                     );
                     #[cfg(test)]
                     ptr.write_bytes(0xA5, old_aligned.size());
-                    block_pool::free(ptr, old_bin, rss_limit);
+                    block_pool::free(ptr, old_bin, rss_limit, post_grow_headroom);
                     Ok(NonNull::slice_from_raw_parts(
                         new_slice.cast(),
                         new_layout.size(),
                     ))
                 }
-                (None, None) => block_pool::global_alloc_with_retry(|| {
-                    if is_zeroed {
-                        Global.grow_zeroed(ptr, old_aligned, new_aligned)
-                    } else {
-                        Global.grow(ptr, old_aligned, new_aligned)
-                    }
-                }),
+                (None, None) => {
+                    let raw = block_pool::global_alloc_with_retry(|| {
+                        if is_zeroed {
+                            Global.grow_zeroed(ptr, old_aligned, new_aligned)
+                        } else {
+                            Global.grow(ptr, old_aligned, new_aligned)
+                        }
+                    })?;
+                    block_pool::advise_hugepage(raw.cast::<u8>(), new_aligned.size());
+                    Ok(raw)
+                }
             }
         })?;
         self.track_grow(delta);
@@ -818,8 +858,14 @@ unsafe impl Allocator for QdbAllocator {
         let allocated = self.reserve_then(layout.size(), || {
             if let Some(bin) = block_pool::pool_bin(aligned_layout) {
                 block_pool::alloc(bin, layout.size(), false)
+            } else if let Some(cached) =
+                block_pool::try_pop_large(aligned_layout, layout.size(), false)
+            {
+                Ok(cached)
             } else {
-                block_pool::global_alloc_with_retry(|| Global.allocate(aligned_layout))
+                let raw = block_pool::global_alloc_with_retry(|| Global.allocate(aligned_layout))?;
+                block_pool::advise_hugepage(raw.cast::<u8>(), aligned_layout.size());
+                Ok(raw)
             }
         })?;
         self.track_allocate(layout.size());
@@ -832,7 +878,20 @@ unsafe impl Allocator for QdbAllocator {
             if let Some(bin) = block_pool::pool_bin(aligned_layout) {
                 block_pool::alloc(bin, layout.size(), true)
             } else {
-                block_pool::global_alloc_with_retry(|| Global.allocate_zeroed(aligned_layout))
+                let cached = if aligned_layout.align() > 16 {
+                    block_pool::try_pop_large(aligned_layout, layout.size(), true)
+                } else {
+                    None
+                };
+                if let Some(cached) = cached {
+                    Ok(cached)
+                } else {
+                    let raw = block_pool::global_alloc_with_retry(|| {
+                        Global.allocate_zeroed(aligned_layout)
+                    })?;
+                    block_pool::advise_hugepage(raw.cast::<u8>(), aligned_layout.size());
+                    Ok(raw)
+                }
             }
         })?;
         self.track_allocate(layout.size());
@@ -848,8 +907,11 @@ unsafe impl Allocator for QdbAllocator {
             #[cfg(test)]
             ptr.write_bytes(0xA5, aligned.size());
             if let Some(bin) = block_pool::pool_bin(aligned) {
-                let rss_limit = self.mem_tracking().rss_mem_limit.load(Ordering::Relaxed);
-                block_pool::free(ptr, bin, rss_limit);
+                let (rss_limit, rss_headroom) = self.pool_rss_cap();
+                block_pool::free(ptr, bin, rss_limit, rss_headroom);
+            } else if block_pool::is_large_cacheable(aligned) {
+                let (rss_limit, rss_headroom) = self.pool_rss_cap();
+                block_pool::free_large(ptr, aligned, rss_limit, rss_headroom);
             } else {
                 Global.deallocate(ptr, aligned);
             }
@@ -885,7 +947,7 @@ unsafe impl Allocator for QdbAllocator {
         let delta = old_layout.size() - new_layout.size();
         let old_aligned = Self::aligned_layout(old_layout)?;
         let new_aligned = Self::aligned_layout(new_layout)?;
-        let rss_limit = self.mem_tracking().rss_mem_limit.load(Ordering::Relaxed);
+        let (rss_limit, rss_headroom) = self.pool_rss_cap();
         let allocated = match (
             block_pool::pool_bin(old_aligned),
             block_pool::pool_bin(new_aligned),
@@ -905,7 +967,7 @@ unsafe impl Allocator for QdbAllocator {
                 );
                 #[cfg(test)]
                 ptr.write_bytes(0xA5, old_aligned.size());
-                block_pool::free(ptr, old_bin, rss_limit);
+                block_pool::free(ptr, old_bin, rss_limit, rss_headroom);
                 new_slice
             }
             (None, Some(new_bin)) => {
@@ -918,13 +980,14 @@ unsafe impl Allocator for QdbAllocator {
                 );
                 #[cfg(test)]
                 ptr.write_bytes(0xA5, old_aligned.size());
-                Global.deallocate(ptr, old_aligned);
+                block_pool::free_large(ptr, old_aligned, rss_limit, rss_headroom);
                 new_slice
             }
             (Some(old_bin), None) => {
                 let new_slice =
                     block_pool::global_alloc_with_retry(|| Global.allocate(new_aligned))
                         .map_err(|error| save_oom_err(error, delta))?;
+                block_pool::advise_hugepage(new_slice.cast::<u8>(), new_aligned.size());
                 std::ptr::copy_nonoverlapping(
                     ptr.as_ptr(),
                     new_slice.as_ptr().cast::<u8>(),
@@ -932,7 +995,7 @@ unsafe impl Allocator for QdbAllocator {
                 );
                 #[cfg(test)]
                 ptr.write_bytes(0xA5, old_aligned.size());
-                block_pool::free(ptr, old_bin, rss_limit);
+                block_pool::free(ptr, old_bin, rss_limit, rss_headroom);
                 NonNull::slice_from_raw_parts(new_slice.cast(), new_layout.size())
             }
             (None, None) => {

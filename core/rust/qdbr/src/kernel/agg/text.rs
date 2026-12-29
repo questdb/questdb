@@ -729,14 +729,26 @@ impl<P: Pick, V: Source> Aggregate for Texts<P, V> {
         Ok(())
     }
 
-    fn merge(&self, into: States, from: SharedStates, _heap: &mut Heap) -> KernelResult<()> {
+    fn merge(&self, into: States, from: SharedStates, heap: &mut Heap) -> KernelResult<()> {
         each_pair(into, from, |into, from| {
             let (held, other): (Held<P::Key>, Held<P::Key>) = (into.read(), from.read());
             let is_better = P::is_better(other.key, held.key)
                 // SAFETY: the states own their values.
                 && unsafe { P::is_value_better({ other.slot }.view(), { held.slot }.view()) };
             if is_better {
-                into.write(other);
+                if heap.reown_on_merge {
+                    let slot = held.slot.take({ other.slot }.view()).own(
+                        held.slot.block(),
+                        self.ty,
+                        heap,
+                    )?;
+                    into.write(Held { slot, key: other.key });
+                } else {
+                    into.write(other);
+                }
+            }
+            if heap.reown_on_merge && !other.slot.is_borrowed() {
+                other.slot.block().free(heap);
             }
             Ok(())
         })

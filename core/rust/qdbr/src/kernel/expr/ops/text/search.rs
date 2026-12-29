@@ -34,9 +34,11 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::Fault;
 use crate::kernel::expr::input::{
-    fail_column_errors, load_pattern_matches_cached, ColumnDesc, DictBitCache, PatternHead,
+    fail_column_errors, load_pattern_matches_cached, load_substring_matches_cached, ColumnDesc,
+    DictBitCache, PatternHead, TextPred,
 };
 use crate::kernel::expr::ops::kernels::{boolean, splat, ALL_LANES, LANES};
+use crate::kernel::expr::ops::pattern::search::{Needle, SearchEncoding};
 use crate::kernel::expr::ops::text::find::find;
 use crate::kernel::expr::ops::text::kernels::{
     heads, is_ascii, is_null, lengths, longer_than, map1, map2, settle, Views,
@@ -92,6 +94,26 @@ fn resolve(
     } else {
         SqlType::STRING
     };
+    if !is_prefix && cx.arg_type(raw, 1)?.tag() == tag::SHORT {
+        let short_encoding = if is_varchar {
+            SqlType::VARCHAR
+        } else {
+            SqlType::STRING
+        };
+        if !text_arg(raw, cx, 0, short_encoding, conversions)? {
+            return Ok(None);
+        }
+        let run: KernelFn = if is_varchar {
+            position_short::<Utf8>
+        } else {
+            position_short::<Utf16>
+        };
+        return Ok(Some(Op::Guarded {
+            kernel: Kernel::new(run, false),
+            first: 0,
+            guard: keep_present::<{ SqlType::STRING.code() }>,
+        }));
+    }
     // a CHAR reads as the text of it, and 0 as NULL, as Java searches for one
     if !text_arg(raw, cx, 0, encoding, conversions)?
         || !text_arg(raw, cx, 1, encoding, conversions)?
@@ -483,6 +505,225 @@ impl<E: Counted, const AS_STRING: bool> SimdTask for PositionTask<'_, E, AS_STRI
         }
         Ok(())
     }
+}
+
+/// Returns `Some((is_utf8, as_string))` when `run` is a `POSITION`/`STRPOS` text-needle kernel.
+pub(crate) fn is_position_kernel(run: KernelFn) -> Option<(bool, bool)> {
+    if std::ptr::fn_addr_eq(run, position::<Utf8, false> as KernelFn) {
+        Some((true, false))
+    } else if std::ptr::fn_addr_eq(run, position::<Utf8, true> as KernelFn) {
+        Some((true, true))
+    } else if std::ptr::fn_addr_eq(run, position::<Utf16, false> as KernelFn) {
+        Some((false, false))
+    } else {
+        None
+    }
+}
+
+/// Prepared `STRPOS(col, const_or_bind) > 0` / `>= 1` kernel using the same SIMD contiguous
+/// buffer scan as `LIKE '%needle%'`.
+struct StrposPositive<E: SearchEncoding, const AS_STRING: bool> {
+    needle: Option<Needle<E>>,
+    is_empty_needle: bool,
+}
+
+pub(crate) fn prepare_strpos_positive<E: SearchEncoding + Units, const AS_STRING: bool>(
+    cx: &SetupCx,
+    args: &Args,
+) -> Result<Prepared, Fault> {
+    let view = args.get(1)?.first::<View>()?;
+    let (needle, is_empty_needle) = if view.is_null() {
+        (None, false)
+    } else if view.is_empty() {
+        (None, true)
+    } else {
+        // SAFETY: setup evaluated arg 1 in encoding `E`.
+        let units = unsafe { view.units::<E>() };
+        (Some(Needle::<E>::new::<false>(units, cx.allocator)?), false)
+    };
+    Ok(Prepared::new(
+        StrposPositive::<E, AS_STRING> { needle, is_empty_needle },
+        cx.allocator,
+    )?)
+}
+
+struct NeedleContains<'a, E: SearchEncoding>(&'a Needle<E>);
+
+impl<E: SearchEncoding> Clone for NeedleContains<'_, E> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E: SearchEncoding> Copy for NeedleContains<'_, E> {}
+
+impl<E: SearchEncoding> TextPred<E::Unit> for NeedleContains<'_, E> {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, text: &[E::Unit], _: bool) -> bool {
+        self.0.find_with(simd, text, 0).is_some()
+    }
+}
+
+impl<E: SearchEncoding + Units, const AS_STRING: bool> PreparedKernel
+    for StrposPositive<E, AS_STRING>
+{
+    type Scratch = DictBitCache;
+
+    fn reads_operands(&self) -> bool {
+        self.needle.is_some() || self.is_empty_needle
+    }
+
+    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<DictBitCache> {
+        Ok(DictBitCache::new(allocator.clone()))
+    }
+
+    fn open(
+        &self,
+        scratch: &mut DictBitCache,
+        _services: &crate::kernel::expr::services::Services,
+    ) -> KernelResult<()> {
+        scratch.clear();
+        Ok(())
+    }
+
+    fn renew(&self, scratch: &mut DictBitCache, excess: &mut crate::kernel::lists::Excess) -> bool {
+        scratch.renew(excess)
+    }
+
+    fn run(
+        &self,
+        cx: &mut Cx,
+        args: &Args,
+        _: &mut DictBitCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        if self.needle.is_none() && !self.is_empty_needle {
+            return out.set_scalar(0u8);
+        }
+        let texts = args.get(0)?;
+        let views = texts.per_row::<View>(cx.rows)?;
+        let test = |row: usize| -> u8 {
+            let text = views.at(row);
+            // SAFETY: selected row holds a valid view in encoding `E`.
+            if text.is_null() || (AS_STRING && !unsafe { is_string(text) }) {
+                return 0;
+            }
+            let Some(needle) = &self.needle else {
+                return 1;
+            };
+            // SAFETY: selected non-null view in encoding `E`.
+            let units = unsafe { text.units::<E>() };
+            needle.find(units, 0).is_some() as u8
+        };
+        if texts.is_scalar() {
+            return out.set_scalar(test(0));
+        }
+        let dst = out.dense::<u8>(cx.rows)?;
+        cx.sel.for_each(|row| dst[row] = test(row));
+        Ok(())
+    }
+
+    unsafe fn run_on(
+        &self,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        cache: &mut DictBitCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        if self.needle.is_none() && !self.is_empty_needle {
+            out.set_scalar(0u8)?;
+            // SAFETY: forwarded to the caller.
+            return unsafe { fail_column_errors(desc, column, cx) };
+        }
+        let Some(needle) = &self.needle else {
+            let head = PatternHead::new(0, LEN_MASK as usize, 0, true, 0, 0);
+            // SAFETY: forwarded to the caller.
+            return unsafe {
+                load_pattern_matches_cached::<E, AS_STRING>(
+                    desc,
+                    column,
+                    cx,
+                    head,
+                    #[inline(always)]
+                    |_: &[E::Unit], _| true,
+                    #[inline(always)]
+                    |text: &[E::Unit]| is_utf8(E::bytes(text)),
+                    Some(cache),
+                    out,
+                )
+            };
+        };
+        let head = PatternHead::new(needle.len(), LEN_MASK as usize, 0, false, 0, 0);
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            load_substring_matches_cached::<E, AS_STRING, true>(
+                desc,
+                column,
+                cx,
+                head,
+                needle,
+                NeedleContains(needle),
+                #[inline(always)]
+                |text: &[E::Unit]| is_utf8(E::bytes(text)),
+                Some(cache),
+                out,
+            )
+        }
+    }
+}
+
+/// `STRPOS(text, short_col)`: Java binds `strpos(S, A)` via `ShortFunction.getChar` -> `(char) short`.
+fn position_short<E: Counted>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+    let (a, b) = (args.get(0)?, args.get(1)?);
+    let (texts, shorts) = (a.per_row::<View>(cx.rows)?, b.per_row::<i16>(cx.rows)?);
+    let eval_row = |row: usize| -> i32 {
+        let text = texts.at(row);
+        if text.is_null() {
+            return nulls::INT;
+        }
+        let code = shorts.at(row) as u16;
+        if code == 0 {
+            return nulls::INT;
+        }
+        // SAFETY: selected row holds a valid view in encoding `E`.
+        let units = unsafe { text.units::<E>() };
+        if E::TYPE.tag() == tag::VARCHAR {
+            let Some(ch) = char::from_u32(code as u32) else {
+                return 0;
+            };
+            let mut buf = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut buf).as_bytes();
+            let bytes = E::bytes(units);
+            find::<Utf8>(bytes, encoded).map_or(0, |at| Utf8::position::<false>(bytes, at) as i32)
+        } else {
+            let utf16 = crate::kernel::expr::view::units_of::<Utf16>(E::bytes(units));
+            let target = code.to_le_bytes();
+            utf16
+                .iter()
+                .position(|&u| u == target)
+                .map_or(0, |at| (at + 1) as i32)
+        }
+    };
+    if a.is_scalar() && b.is_scalar() {
+        return out.set_scalar(eval_row(0));
+    }
+    let values = out.dense::<i32>(cx.rows)?;
+    match cx.sel {
+        Sel::All(_) => {
+            for (row, slot) in values.iter_mut().enumerate() {
+                *slot = eval_row(row);
+            }
+        }
+        Sel::Rows(selected) => {
+            for &row in selected {
+                let row = row as usize;
+                let slot = values.get_mut(row).ok_or_else(|| row_outside_batch(row))?;
+                *slot = eval_row(row);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `Chars.indexOf` and `Utf8s.strpos`: the position of the second text in the

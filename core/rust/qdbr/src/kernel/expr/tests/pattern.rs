@@ -1961,7 +1961,7 @@ fn wave4b_review_regressions_fuse_inlined_adaptive_and_malformed() {
         .unwrap();
         let head = PatternHead::new(6, usize::MAX, 0, false, 0, 0);
 
-        // 3a. STRING returns Ok(None) (not Ok(Some(0))).
+        // 3a. Contiguous STRING reports the exact candidate count (not Some(0) or None).
         let mut out_vec = OwnedVector::new(1, allocator.clone());
         let mut failures = Failures::new(allocator.clone());
         let mut cx = Cx {
@@ -1988,9 +1988,14 @@ fn wave4b_review_regressions_fuse_inlined_adaptive_and_malformed() {
             )
         }
         .unwrap();
-        assert_eq!(counted_str, None, "STRING must not report Some(0)");
+        assert_eq!(
+            counted_str,
+            Some(n_m1 / 4),
+            "contiguous STRING must report exact candidate count"
+        );
 
-        // 3b. VARCHAR_SLICE returns Ok(None) (not Ok(Some(0))).
+        // 3b. Non-monotonic VARCHAR_SLICE falls back and returns Ok(None) (not Ok(Some(0))),
+        //     while contiguous VARCHAR_SLICE reports the exact candidate count.
         let slice_buf = b"0123456789_common_slice_payload_abcdef".to_vec();
         let slice_entries: Vec<[u64; 2]> = (0..n_m1)
             .map(|i| {
@@ -2022,7 +2027,55 @@ fn wave4b_review_regressions_fuse_inlined_adaptive_and_malformed() {
             )
         }
         .unwrap();
-        assert_eq!(counted_slice, None, "VARCHAR_SLICE must not report Some(0)");
+        assert_eq!(
+            counted_slice, None,
+            "non-monotonic VARCHAR_SLICE fallback must return None"
+        );
+
+        let mut contig_buf = Vec::new();
+        let mut contig_spans = Vec::with_capacity(n_m1);
+        for row in &rows_u8 {
+            let bytes = row.as_deref().unwrap();
+            let off = contig_buf.len();
+            contig_buf.extend_from_slice(bytes);
+            contig_spans.push((off, bytes.len()));
+        }
+        let contig_entries: Vec<[u64; 2]> = contig_spans
+            .iter()
+            .map(|&(off, len)| {
+                let ptr = unsafe { contig_buf.as_ptr().add(off) } as u64;
+                [((len as u64) << 4) | 2, ptr]
+            })
+            .collect();
+        let contig_slice_desc = ColumnDesc {
+            layout: layout::VARCHAR_SLICE,
+            ty: SqlType::VARCHAR.code(),
+            data: contig_buf.as_ptr() as u64,
+            data_size: contig_buf.len() as u64,
+            aux: contig_entries.as_ptr() as u64,
+            aux_size: (contig_entries.len() * 16) as u64,
+            identity_step: 1,
+            ..ColumnDesc::default()
+        };
+        let counted_contig_slice = unsafe {
+            load_substring_matches_counted::<Utf8, false, false>(
+                &contig_slice_desc,
+                0,
+                &mut cx,
+                head,
+                &needle_u8,
+                AlwaysTrue,
+                |_| true,
+                None,
+                out_vec.with_room(n_m1).unwrap(),
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            counted_contig_slice,
+            Some(n_m1 / 4),
+            "contiguous VARCHAR_SLICE must report exact candidate count"
+        );
 
         // 3c. Non-contiguous VARCHAR with backward OOL offsets hits Fallback -> returns Ok(None).
         let mut o3_aux = unsafe {

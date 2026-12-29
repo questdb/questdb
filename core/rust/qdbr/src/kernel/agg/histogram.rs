@@ -292,6 +292,30 @@ impl Histogram {
         2 * self.total < self.slots && has_room()
     }
 
+    /// Deep-copies this histogram's counts buffer into `heap` so the source heap can be dropped.
+    fn clone_into(&self, heap: &mut Heap) -> KernelResult<Self> {
+        let counts = match self.counts {
+            Counts::Some(set) => {
+                let mut copy = Set::EMPTY;
+                if set.count > 0 {
+                    copy = copy.with_room(set.count, heap)?;
+                    for held in set.iter() {
+                        copy.add::<true>(held, held.hash(), heap)?;
+                    }
+                }
+                Counts::Some(copy)
+            }
+            Counts::All(block) => {
+                let cap = block.capacity();
+                let copy = Block::<i64>::allocate(cap, heap)?;
+                // SAFETY: both blocks have `cap` i64 counts.
+                unsafe { std::ptr::copy_nonoverlapping(block.values(), copy.values(), cap) };
+                Counts::All(copy)
+            }
+        };
+        Ok(Self { counts, ..*self })
+    }
+
     /// Adds the counts of `other`, a histogram of the same scale, whose memory goes to the heap.
     fn absorb<T: Measured>(
         &mut self,
@@ -307,7 +331,17 @@ impl Histogram {
             (held.total > held.zeros, is_flat, held.slots)
         };
         if rank(self) < rank(other) {
-            swap(self, other);
+            if heap.reown_on_merge {
+                let cloned = other.clone_into(heap)?;
+                let old_self = std::mem::replace(self, cloned);
+                match other.counts {
+                    Counts::Some(set) => set.table.free(heap),
+                    Counts::All(block) => block.free(heap),
+                }
+                *other = old_self;
+            } else {
+                swap(self, other);
+            }
         }
         let orders = T::cover(self, other, scale, heap)?;
         let shift = orders << scale.half_bits;
@@ -1206,7 +1240,15 @@ impl<T: Measured> Aggregate for ApproxPercentile<T> {
                 return Ok(());
             }
             if into.read::<Block<Histogram>>().capacity() == 0 {
-                into.write(other);
+                if heap.reown_on_merge {
+                    // SAFETY: `other` holds a valid `Histogram`.
+                    let cloned = unsafe { &*other.values() }.clone_into(heap)?;
+                    let dst = self.histogram(into, heap)?;
+                    *dst = cloned;
+                    other.free(heap);
+                } else {
+                    into.write(other);
+                }
                 return Ok(());
             }
             let histogram = self.histogram(into, heap)?;

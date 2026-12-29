@@ -402,6 +402,25 @@ impl Joined {
 
     /// The texts of both.
     fn merge(self, other: Self, heap: &mut Heap) -> KernelResult<Self> {
+        if heap.reown_on_merge {
+            if other.marks.is_empty() {
+                return Ok(self);
+            }
+            let mut into = self;
+            let was_empty = into.marks.is_empty();
+            let next = other.marks.values().first().map(|mark| mark.token);
+            into.bytes.append(other.bytes, heap)?;
+            into.marks.append(other.marks, heap)?;
+            into.last = if was_empty {
+                other.last
+            } else if next < Some(into.last) {
+                Self::UNORDERED
+            } else {
+                other.last
+            };
+            into.is_ascii &= other.is_ascii;
+            return Ok(into);
+        }
         let (mut first, second) = match other.last < self.last {
             true => (other, self),
             false => (self, other),

@@ -668,6 +668,20 @@ impl<O: Position<P>, const P: usize, V: Source> Aggregate for Elementwise<O, P, 
                         let (mut grid, other): (Grid, Grid) = (into.read(), from.read());
                         match (grid.len, other.len) {
                             (_, 0) => return Ok(()),
+                            (0, _) if heap.reown_on_merge => {
+                                let cap = other.block.capacity();
+                                let block = Block::<u64>::allocate(cap, heap)?;
+                                // SAFETY: `other.block` and `block` both have `cap` u64 words.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        other.block.values(),
+                                        block.values(),
+                                        cap,
+                                    );
+                                }
+                                other.block.free(heap);
+                                grid = Grid { block, ..other };
+                            }
                             (0, _) => grid = other,
                             _ => self.merge_into(&mut grid, other, heap)?,
                         }

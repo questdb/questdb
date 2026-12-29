@@ -56,8 +56,57 @@ const TLS_REFILL_MAX_BLOCK: usize = 256 * 1024;
 const TLS_REFILL_EXTRA: usize = 7;
 const DEFAULT_IDLE_DECAY_MS: u64 = 3_000;
 const DECAY_CHECK_INTERVAL_MS: u64 = 1_000;
+/// Maximum block size cached in the bounded large-block cache (`join M4`).
+const LARGE_CACHE_MAX_SIZE: usize = 64 * 1024 * 1024;
+/// Maximum number of blocks kept in the large-block cache.
+const LARGE_CACHE_SLOTS: usize = 4;
+/// Idle decay timeout for cached large blocks (> 4 MiB).
+const LARGE_CACHE_DECAY_MS: u64 = 2_000;
 #[cfg(all(not(miri), target_os = "linux"))]
 const THP_MIN_SIZE: usize = 2 * 1024 * 1024;
+
+/// Cache-line-padded wrapper preventing false sharing across global pool counters (`scheduler M9`).
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Entry in the bounded cache for large (> 4 MiB) build/table blocks (`join M4`).
+struct LargeEntry {
+    ptr: NonNull<u8>,
+    layout: Layout,
+    freed_ms: u64,
+}
+
+// SAFETY: Cached large blocks are exclusively owned by `LargeCache`.
+unsafe impl Send for LargeEntry {}
+
+struct LargeCache {
+    entries: [Option<LargeEntry>; LARGE_CACHE_SLOTS],
+    bytes: usize,
+}
+
+impl LargeCache {
+    const fn new() -> Self {
+        Self {
+            entries: [const { None }; LARGE_CACHE_SLOTS],
+            bytes: 0,
+        }
+    }
+}
 
 /// Exact page-aligned block size for each bin:
 /// - Bins 0..4: `4 KiB, 8 KiB, 12 KiB, 16 KiB`
@@ -119,22 +168,77 @@ impl BinSlot {
 
 struct GlobalPool {
     bins: [BinSlot; NUM_BINS],
-    /// Bytes currently held across all `bins`.
-    global_bytes: AtomicUsize,
-    /// `global_bytes + sum(live_threads.tls.quota)` enforces the strict cap.
-    reserved_bytes: AtomicUsize,
-    drain_epoch: AtomicU64,
-    last_decay_ms: AtomicU64,
+    /// Bytes currently held across all `bins` (and large-block cache).
+    global_bytes: CachePadded<AtomicUsize>,
+    /// `global_bytes + tls_reserved_bytes` enforces the strict cap.
+    reserved_bytes: CachePadded<AtomicUsize>,
+    /// Sum of all live threads' TLS quotas, bounded strictly below `cap` so parked threads
+    /// can never lock out the shared global pool (`scheduler F3`).
+    tls_reserved_bytes: CachePadded<AtomicUsize>,
+    drain_epoch: CachePadded<AtomicU64>,
+    last_decay_ms: CachePadded<AtomicU64>,
+    large: Mutex<LargeCache>,
 }
 
 impl GlobalPool {
     const fn new() -> Self {
         Self {
             bins: [const { BinSlot::new() }; NUM_BINS],
-            global_bytes: AtomicUsize::new(0),
-            reserved_bytes: AtomicUsize::new(0),
-            drain_epoch: AtomicU64::new(0),
-            last_decay_ms: AtomicU64::new(0),
+            global_bytes: CachePadded::new(AtomicUsize::new(0)),
+            reserved_bytes: CachePadded::new(AtomicUsize::new(0)),
+            tls_reserved_bytes: CachePadded::new(AtomicUsize::new(0)),
+            drain_epoch: CachePadded::new(AtomicU64::new(0)),
+            last_decay_ms: CachePadded::new(AtomicU64::new(0)),
+            large: Mutex::new(LargeCache::new()),
+        }
+    }
+
+    /// Maximum combined TLS quota across all threads for global cap `cap`.
+    /// Reserves at least 25% of `cap` for shared global bins when `cap > 2 * TLS_MAX_BYTES`
+    /// so many idle threads cannot starve the shared pool (`scheduler F3`).
+    #[inline]
+    fn max_tls_total(cap: usize) -> usize {
+        if cap <= 2 * TLS_MAX_BYTES {
+            cap
+        } else {
+            (cap / 4).saturating_mul(3)
+        }
+    }
+
+    #[inline]
+    fn try_reserve_tls(&self, bytes: usize, cap: usize) -> bool {
+        let tls_cap = Self::max_tls_total(cap);
+        let mut cur_tls = self.tls_reserved_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next_tls) = cur_tls.checked_add(bytes) else {
+                return false;
+            };
+            if next_tls > tls_cap {
+                return false;
+            }
+            match self.tls_reserved_bytes.compare_exchange_weak(
+                cur_tls,
+                next_tls,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_tls = actual,
+            }
+        }
+        if self.try_reserve_exact(bytes, cap) {
+            true
+        } else {
+            self.tls_reserved_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            false
+        }
+    }
+
+    #[inline]
+    fn release_tls_quota(&self, bytes: usize) {
+        if bytes > 0 {
+            self.tls_reserved_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            self.reserved_bytes.fetch_sub(bytes, Ordering::AcqRel);
         }
     }
 
@@ -289,8 +393,205 @@ impl GlobalPool {
         Some((ptr, extra_head, taken - 1))
     }
 
+    fn drain_large(&self) {
+        let mut freed: [Option<LargeEntry>; LARGE_CACHE_SLOTS] =
+            [const { None }; LARGE_CACHE_SLOTS];
+        let mut removed = 0usize;
+        {
+            let mut guard = self.large.lock().unwrap_or_else(|e| e.into_inner());
+            for (dst, slot) in freed.iter_mut().zip(guard.entries.iter_mut()) {
+                if let Some(entry) = slot.take() {
+                    removed += entry.layout.size();
+                    *dst = Some(entry);
+                }
+            }
+            guard.bytes = 0;
+            if removed > 0 {
+                self.global_bytes.fetch_sub(removed, Ordering::SeqCst);
+                self.reserved_bytes.fetch_sub(removed, Ordering::AcqRel);
+            }
+        }
+        if removed > 0 {
+            for entry in freed.into_iter().flatten() {
+                // SAFETY: `entry` was exclusively owned by `LargeCache`.
+                unsafe { Global.deallocate(entry.ptr, entry.layout) };
+            }
+        }
+    }
+
+    fn trim_large_to(&self, target: usize) {
+        if self.reserved_bytes.load(Ordering::Acquire) <= target {
+            return;
+        }
+        let mut freed: [Option<LargeEntry>; LARGE_CACHE_SLOTS] =
+            [const { None }; LARGE_CACHE_SLOTS];
+        let mut removed = 0usize;
+        {
+            let mut guard = self.large.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.bytes == 0 {
+                return;
+            }
+            let mut cur = self.reserved_bytes.load(Ordering::Acquire);
+            for (dst, slot) in freed.iter_mut().zip(guard.entries.iter_mut()) {
+                if cur <= target {
+                    break;
+                }
+                if let Some(entry) = slot.take() {
+                    let sz = entry.layout.size();
+                    removed += sz;
+                    cur = cur.saturating_sub(sz);
+                    *dst = Some(entry);
+                }
+            }
+            guard.bytes -= removed;
+            if removed > 0 {
+                self.global_bytes.fetch_sub(removed, Ordering::SeqCst);
+                self.reserved_bytes.fetch_sub(removed, Ordering::AcqRel);
+            }
+        }
+        if removed > 0 {
+            for entry in freed.into_iter().flatten() {
+                // SAFETY: `entry` was exclusively owned by `LargeCache`.
+                unsafe { Global.deallocate(entry.ptr, entry.layout) };
+            }
+        }
+    }
+
+    fn decay_large_older_than(&self, now: u64, max_age_ms: u64) -> usize {
+        let mut freed: [Option<LargeEntry>; LARGE_CACHE_SLOTS] =
+            [const { None }; LARGE_CACHE_SLOTS];
+        let mut removed = 0usize;
+        {
+            let mut guard = self.large.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.bytes == 0 {
+                return 0;
+            }
+            for (dst, slot) in freed.iter_mut().zip(guard.entries.iter_mut()) {
+                if slot
+                    .as_ref()
+                    .is_some_and(|e| now.saturating_sub(e.freed_ms) >= max_age_ms)
+                {
+                    if let Some(entry) = slot.take() {
+                        let sz = entry.layout.size();
+                        removed += sz;
+                        *dst = Some(entry);
+                    }
+                }
+            }
+            guard.bytes -= removed;
+            if removed > 0 {
+                self.global_bytes.fetch_sub(removed, Ordering::SeqCst);
+                self.reserved_bytes.fetch_sub(removed, Ordering::AcqRel);
+            }
+        }
+        if removed > 0 {
+            for entry in freed.into_iter().flatten() {
+                // SAFETY: `entry` was exclusively owned by `LargeCache`.
+                unsafe { Global.deallocate(entry.ptr, entry.layout) };
+            }
+        }
+        removed
+    }
+
+    fn pop_large(&self, layout: Layout) -> Option<NonNull<u8>> {
+        let mut guard = self.large.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.bytes == 0 {
+            return None;
+        }
+        for slot in guard.entries.iter_mut() {
+            if slot.as_ref().is_some_and(|e| e.layout == layout) {
+                if let Some(entry) = slot.take() {
+                    let sz = entry.layout.size();
+                    guard.bytes -= sz;
+                    self.global_bytes.fetch_sub(sz, Ordering::SeqCst);
+                    self.reserved_bytes.fetch_sub(sz, Ordering::AcqRel);
+                    return Some(entry.ptr);
+                }
+            }
+        }
+        None
+    }
+
+    unsafe fn push_large(
+        &self,
+        ptr: NonNull<u8>,
+        layout: Layout,
+        cap: usize,
+        now: u64,
+        is_notifying_reaper: bool,
+    ) {
+        let sz = layout.size();
+        // Bound large-block cache to at most 25% of global cap so it never crowds out <= 4 MiB bins.
+        let large_cap = (cap / 4).min(128 * 1024 * 1024);
+        if sz > large_cap {
+            // SAFETY: Caller transferred ownership of `ptr`.
+            unsafe { Global.deallocate(ptr, layout) };
+            return;
+        }
+        let mut evicted: [Option<LargeEntry>; LARGE_CACHE_SLOTS] =
+            [const { None }; LARGE_CACHE_SLOTS];
+        let mut evict_len = 0usize;
+        let mut drop_incoming = false;
+        let prev = {
+            let mut guard = self.large.lock().unwrap_or_else(|e| e.into_inner());
+            // Evict oldest cached entries until `sz` fits both `large_cap` and a free slot.
+            while guard.bytes.saturating_add(sz) > large_cap
+                || guard.entries.iter().all(Option::is_some)
+            {
+                let oldest = guard
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, e)| e.as_ref().map(|entry| (idx, entry.freed_ms)))
+                    .min_by_key(|&(_, ts)| ts)
+                    .map(|(idx, _)| idx);
+                let Some(idx) = oldest else {
+                    break;
+                };
+                if let Some(old) = guard.entries[idx].take() {
+                    let old_sz = old.layout.size();
+                    guard.bytes -= old_sz;
+                    self.global_bytes.fetch_sub(old_sz, Ordering::SeqCst);
+                    self.reserved_bytes.fetch_sub(old_sz, Ordering::AcqRel);
+                    evicted[evict_len] = Some(old);
+                    evict_len += 1;
+                }
+            }
+            if guard.bytes.saturating_add(sz) <= large_cap && self.try_reserve_exact(sz, cap) {
+                if let Some(target) = guard.entries.iter().position(Option::is_none) {
+                    guard.entries[target] = Some(LargeEntry { ptr, layout, freed_ms: now });
+                    guard.bytes += sz;
+                    Some(self.global_bytes.fetch_add(sz, Ordering::SeqCst))
+                } else {
+                    self.reserved_bytes.fetch_sub(sz, Ordering::AcqRel);
+                    drop_incoming = true;
+                    None
+                }
+            } else {
+                drop_incoming = true;
+                None
+            }
+        };
+        for entry in evicted.into_iter().flatten() {
+            // SAFETY: `entry` was exclusively owned by `LargeCache`.
+            unsafe { Global.deallocate(entry.ptr, entry.layout) };
+        }
+        if drop_incoming {
+            // SAFETY: Caller transferred ownership of `ptr`.
+            unsafe { Global.deallocate(ptr, layout) };
+            return;
+        }
+        if is_notifying_reaper {
+            if prev == Some(0) {
+                maybe_wake_reaper();
+            }
+            maybe_lazy_decay(now);
+        }
+    }
+
     fn drain_global(&self) {
         self.drain_epoch.fetch_add(1, Ordering::AcqRel);
+        self.drain_large();
         for bin in 0..NUM_BINS {
             let slot = &self.bins[bin];
             if slot.approx_count.load(Ordering::Acquire) == 0 {
@@ -318,6 +619,7 @@ impl GlobalPool {
     }
 
     fn trim_global_to(&self, target: usize) {
+        self.trim_large_to(target);
         for bin in (0..NUM_BINS).rev() {
             let cur = self.reserved_bytes.load(Ordering::Acquire);
             if cur <= target || self.global_bytes.load(Ordering::Acquire) == 0 {
@@ -364,7 +666,8 @@ impl GlobalPool {
         if self.global_bytes.load(Ordering::Acquire) == 0 {
             return 0;
         }
-        let mut total_freed = 0usize;
+        let mut total_freed =
+            self.decay_large_older_than(now, max_age_ms.min(LARGE_CACHE_DECAY_MS));
         for bin in 0..NUM_BINS {
             let slot = &self.bins[bin];
             if slot.approx_count.load(Ordering::Acquire) == 0 {
@@ -478,11 +781,13 @@ fn parse_byte_size(s: &str) -> Option<usize> {
 }
 
 fn default_cap_bytes() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let max_cap = DEFAULT_MAX_CAP.max(cpus.saturating_mul(2 * TLS_MAX_BYTES));
     let phys = physical_memory_bytes();
     if phys == 0 {
-        DEFAULT_MAX_CAP / 2
+        max_cap / 2
     } else {
-        (phys / 10).min(DEFAULT_MAX_CAP)
+        (phys / 10).min(max_cap)
     }
 }
 
@@ -634,6 +939,30 @@ pub(super) fn has_cached_bytes() -> bool {
     POOL.reserved_bytes.load(Ordering::Acquire) > 0
 }
 
+/// Applies `MADV_HUGEPAGE` on Linux for any allocation `>= 2 MiB` (`join M4`), page-aligning the
+/// interior range up so allocator headers (e.g. glibc `mmap_base + 16`) never fail with `EINVAL`.
+#[inline]
+pub(super) fn advise_hugepage(ptr: NonNull<u8>, size: usize) {
+    #[cfg(all(not(miri), target_os = "linux"))]
+    if size >= THP_MIN_SIZE {
+        let addr = ptr.as_ptr() as usize;
+        let start = (addr + 4095) & !4095;
+        let end = addr.saturating_add(size);
+        if end > start {
+            let aligned_len = end - start;
+            if aligned_len >= 4096 {
+                // SAFETY: `[start, start + aligned_len)` lies inside `[ptr, ptr + size)` and
+                // `start` is 4096-byte page-aligned; `madvise` is a best-effort kernel hint.
+                unsafe {
+                    libc::madvise(start as *mut libc::c_void, aligned_len, libc::MADV_HUGEPAGE);
+                }
+            }
+        }
+    }
+    #[cfg(not(all(not(miri), target_os = "linux")))]
+    let _ = (ptr, size);
+}
+
 #[inline]
 fn os_alloc(bin: usize, is_zeroed: bool) -> Result<NonNull<u8>, AllocError> {
     let layout = bin_layout(bin);
@@ -645,14 +974,50 @@ fn os_alloc(bin: usize, is_zeroed: bool) -> Result<NonNull<u8>, AllocError> {
         }
     })?;
     let ptr = raw.cast::<u8>();
-    #[cfg(all(not(miri), target_os = "linux"))]
-    if BIN_SIZES[bin] >= THP_MIN_SIZE {
-        // SAFETY: `ptr` is valid for `BIN_SIZES[bin]` bytes and 4096-byte aligned; best-effort hint.
-        unsafe {
-            libc::madvise(ptr.as_ptr().cast(), BIN_SIZES[bin], libc::MADV_HUGEPAGE);
-        }
-    }
+    advise_hugepage(ptr, BIN_SIZES[bin]);
     Ok(ptr)
+}
+
+#[inline]
+pub(super) fn is_large_cacheable(layout: Layout) -> bool {
+    !is_bypassed()
+        && layout.size() > MAX_POOL_SIZE
+        && layout.size() <= LARGE_CACHE_MAX_SIZE
+        && layout.align() <= MAX_POOL_ALIGN
+}
+
+#[inline]
+pub(super) fn try_pop_large(
+    layout: Layout,
+    requested_size: usize,
+    is_zeroed: bool,
+) -> Option<NonNull<[u8]>> {
+    if !is_large_cacheable(layout) {
+        return None;
+    }
+    let ptr = POOL.pop_large(layout)?;
+    if is_zeroed {
+        // SAFETY: `ptr` is valid for `layout.size() >= requested_size` bytes.
+        unsafe { ptr.as_ptr().write_bytes(0, requested_size) };
+    }
+    Some(NonNull::slice_from_raw_parts(ptr, requested_size))
+}
+
+#[inline]
+pub(super) unsafe fn free_large(
+    ptr: NonNull<u8>,
+    layout: Layout,
+    rss_mem_limit: usize,
+    rss_headroom: usize,
+) {
+    if !is_large_cacheable(layout) {
+        // SAFETY: Caller owns `ptr` with `layout`.
+        unsafe { Global.deallocate(ptr, layout) };
+        return;
+    }
+    let cap = effective_cap(rss_mem_limit).min(rss_headroom);
+    // SAFETY: Caller transferred ownership of `ptr`.
+    unsafe { POOL.push_large(ptr, layout, cap, now_ms(), true) };
 }
 
 #[inline]
@@ -739,7 +1104,7 @@ impl TlsCache {
         }
         self.bytes = 0;
         if self.quota > 0 {
-            pool.reserved_bytes.fetch_sub(self.quota, Ordering::AcqRel);
+            pool.release_tls_quota(self.quota);
             self.quota = 0;
         }
     }
@@ -752,7 +1117,7 @@ impl TlsCache {
         is_notifying_reaper: bool,
     ) {
         if self.quota > 0 {
-            pool.reserved_bytes.fetch_sub(self.quota, Ordering::AcqRel);
+            pool.release_tls_quota(self.quota);
             self.quota = 0;
         }
         for (bin, slot) in self.bins.iter_mut().enumerate() {
@@ -818,7 +1183,7 @@ impl TlsCache {
         ptr: NonNull<u8>,
         bin: usize,
         cap: usize,
-        now: u64,
+        now: Option<u64>,
         is_notifying_reaper: bool,
     ) {
         let block_size = BIN_SIZES[bin];
@@ -828,14 +1193,14 @@ impl TlsCache {
         self.sync_epoch(pool);
         if self.quota > t_limit && self.bytes <= t_limit {
             let excess = self.quota - t_limit;
-            pool.reserved_bytes.fetch_sub(excess, Ordering::AcqRel);
+            pool.release_tls_quota(excess);
             self.quota = t_limit;
         }
         let bin_cap_bytes = (t_limit / 2).max(block_size);
         let slot = &mut self.bins[bin];
         let has_bin_room = (slot.count + 1) * block_size <= bin_cap_bytes;
 
-        // Fast path: 0 atomics, 0 locks.
+        // Fast path: 0 atomics, 0 locks, 0 clock reads.
         let allowed_tls = self.quota.min(t_limit);
         if has_bin_room && self.bytes + block_size <= allowed_tls {
             // SAFETY: `node` is exclusively owned and 4096-byte aligned.
@@ -846,12 +1211,12 @@ impl TlsCache {
             return;
         }
 
-        // Expand TLS quota if room remains below both `t_limit` and global `cap`.
+        // Expand TLS quota if room remains below `t_limit`, global `cap`, and TLS total budget.
         if has_bin_room && self.quota < t_limit {
             let want = block_size.max(TLS_QUOTA_STEP).min(t_limit - self.quota);
-            let reserve = if pool.try_reserve_exact(want, cap) {
+            let reserve = if pool.try_reserve_tls(want, cap) {
                 want
-            } else if want > block_size && pool.try_reserve_exact(block_size, cap) {
+            } else if want > block_size && pool.try_reserve_tls(block_size, cap) {
                 block_size
             } else {
                 0
@@ -903,8 +1268,9 @@ impl TlsCache {
         } else {
             (node, 1)
         };
+        let ts = now.unwrap_or_else(now_ms);
         // SAFETY: `chain_head` holds `chain_count` exclusively owned nodes.
-        unsafe { pool.push_chain(bin, chain_head, chain_count, cap, now, is_notifying_reaper) };
+        unsafe { pool.push_chain(bin, chain_head, chain_count, cap, ts, is_notifying_reaper) };
     }
 }
 
@@ -981,9 +1347,9 @@ pub(super) fn alloc_for_grow(
 }
 
 #[inline]
-pub(super) unsafe fn free(ptr: NonNull<u8>, bin: usize, rss_mem_limit: usize) {
+pub(super) unsafe fn free(ptr: NonNull<u8>, bin: usize, rss_mem_limit: usize, rss_headroom: usize) {
     let block_size = BIN_SIZES[bin];
-    let cap = effective_cap(rss_mem_limit);
+    let cap = effective_cap(rss_mem_limit).min(rss_headroom);
     if cap < block_size {
         // SAFETY: Caller owns `ptr` with `bin_layout(bin)`.
         unsafe { os_dealloc(ptr, bin) };
@@ -996,7 +1362,7 @@ pub(super) unsafe fn free(ptr: NonNull<u8>, bin: usize, rss_mem_limit: usize) {
             // SAFETY: Thread-local access; no re-entrancy within `block_pool`.
             let tls = unsafe { &mut *cell.get() };
             // SAFETY: Caller transferred ownership of `ptr`.
-            unsafe { tls.push(&POOL, ptr, bin, cap, now_ms(), true) };
+            unsafe { tls.push(&POOL, ptr, bin, cap, None, true) };
         });
         if handled.is_ok() {
             return;
@@ -1008,6 +1374,26 @@ pub(super) unsafe fn free(ptr: NonNull<u8>, bin: usize, rss_mem_limit: usize) {
     unsafe { (*node).next = null_mut() };
     // SAFETY: Single-node chain.
     unsafe { POOL.push_chain(bin, node, 1, cap, now_ms(), true) };
+}
+
+/// Returns the calling thread's warm TLS blocks to the shared global pool and releases its TLS
+/// quota so idle/parked workers do not pin shared capacity (`scheduler F3`).
+pub fn release_tls_reserve() {
+    let _ = TLS_CACHE.try_with(|cell| {
+        // SAFETY: Thread-local access.
+        let tls = unsafe { &mut *cell.get() };
+        if tls.bytes == 0 && tls.quota == 0 {
+            return;
+        }
+        let max_cap = MAX_BYTES.load(Ordering::Acquire);
+        let cap = max_cap.min(tls.last_cap);
+        if tls.epoch != POOL.drain_epoch.load(Ordering::Acquire) {
+            tls.flush_to_os(&POOL);
+            tls.epoch = POOL.drain_epoch.load(Ordering::Acquire);
+        } else {
+            tls.flush_to_global(&POOL, cap, now_ms(), true);
+        }
+    });
 }
 
 /// Drains the calling thread's TLS cache and all global bins back to the OS, and
@@ -1022,8 +1408,8 @@ pub fn drain_all() {
     });
 }
 
-/// Evicts cached blocks (global largest bins first, then TLS if needed) until
-/// `reserved_bytes <= target`.
+/// Evicts cached blocks (global largest bins first, then calling thread's TLS, then other
+/// threads via `drain_epoch` only if still above `target`) until `reserved_bytes <= target`.
 pub(super) fn trim_to(target: usize) {
     if target == 0 {
         drain_all();
@@ -1031,13 +1417,20 @@ pub(super) fn trim_to(target: usize) {
     }
     POOL.trim_global_to(target);
     if POOL.reserved_bytes.load(Ordering::Acquire) > target {
-        POOL.drain_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = TLS_CACHE.try_with(|cell| {
             // SAFETY: Thread-local access.
             let tls = unsafe { &mut *cell.get() };
             tls.flush_to_os(&POOL);
             tls.epoch = POOL.drain_epoch.load(Ordering::Acquire);
         });
+        if POOL.reserved_bytes.load(Ordering::Acquire) > target {
+            POOL.drain_epoch.fetch_add(1, Ordering::AcqRel);
+            let _ = TLS_CACHE.try_with(|cell| {
+                // SAFETY: Thread-local access.
+                let tls = unsafe { &mut *cell.get() };
+                tls.epoch = POOL.drain_epoch.load(Ordering::Acquire);
+            });
+        }
     }
 }
 
@@ -1137,6 +1530,14 @@ pub extern "C" fn qdb_block_pool_drain() {
     drain_all();
 }
 
+/// FFI helper for parking workers: moves the calling thread's TLS reserve into the shared global
+/// pool and releases its TLS quota (`scheduler F3`).
+#[cfg(feature = "jni-exports")]
+#[no_mangle]
+pub extern "C" fn qdb_block_pool_release_tls() {
+    release_tls_reserve();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1197,7 +1598,7 @@ mod tests {
             let t_limit = tls_limit(cap);
             if block_size <= TLS_MAX_BLOCK_SIZE && t_limit >= block_size {
                 // SAFETY: Caller owns `ptr`.
-                unsafe { tls.push(&self.pool, ptr, bin, cap, now, false) };
+                unsafe { tls.push(&self.pool, ptr, bin, cap, Some(now), false) };
                 return;
             }
             let node = ptr.as_ptr().cast::<FreeNode>();
@@ -2116,7 +2517,7 @@ mod tests {
         // Final push observes tighter `cap = 128 KiB` (sets `last_cap = 128 KiB`).
         let tight_cap = 128 * 1024;
         // SAFETY: `ptrs[3]` came from `iso.alloc(bin)`.
-        unsafe { tls2.push(&iso.pool, ptrs[3], bin, tight_cap, 100, false) };
+        unsafe { tls2.push(&iso.pool, ptrs[3], bin, tight_cap, Some(100), false) };
         tls2.flush_on_exit(&iso.pool, big_cap, 200);
         assert!(iso.global_bytes() <= tight_cap);
         assert!(iso.reserved_bytes() <= tight_cap);
@@ -2245,5 +2646,139 @@ mod tests {
         // SAFETY: `p_big` came from `alloc_lim` with `l_960k`.
         unsafe { alloc_lim.deallocate(p_big, l_960k) };
         assert_eq!(tas_lim.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn round2_128_thread_contention_tls_release_large_cache_and_grow_headroom() {
+        // 1. 128-thread contention on an isolated GlobalPool: TLS quota cap (75% of cap) ensures
+        //    no combination of threads can pin 100% of global cap in TLS reserves, and explicit
+        //    `flush_to_global` (`release_tls_reserve`) hands cached blocks cleanly back to Global.
+        let iso = std::sync::Arc::new(IsolatedPool::new());
+        let cap = 32 * 1024 * 1024; // 32 MiB
+        let bin = bin_of(64 * 1024).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(128));
+        let mut handles = Vec::with_capacity(128);
+        for tid in 0..128usize {
+            let iso = std::sync::Arc::clone(&iso);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut tls = TlsCache::new();
+                barrier.wait();
+                for iter in 0..64usize {
+                    let p0 = iso.alloc(&mut tls, bin, false);
+                    let p1 = iso.alloc(&mut tls, bin, false);
+                    // SAFETY: `p0`, `p1` came from `iso.alloc(bin)`.
+                    unsafe {
+                        iso.free(&mut tls, p0, bin, cap, (tid + iter) as u64);
+                        iso.free(&mut tls, p1, bin, cap, (tid + iter + 1) as u64);
+                    }
+                    assert!(
+                        iso.reserved_bytes() <= cap,
+                        "reserved {} exceeded cap {}",
+                        iso.reserved_bytes(),
+                        cap
+                    );
+                    if iter % 16 == 15 {
+                        tls.flush_to_global(&iso.pool, cap, (tid + iter + 2) as u64, false);
+                        assert_eq!(tls.bytes, 0);
+                        assert_eq!(tls.quota, 0);
+                    }
+                }
+                tls.flush_on_exit(&iso.pool, cap, 1000);
+                assert_eq!(tls.bytes, 0);
+                assert_eq!(tls.quota, 0);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(iso.reserved_bytes() <= cap);
+        assert!(iso.global_bytes() <= cap);
+        iso.pool.drain_global();
+        assert_eq!(iso.global_bytes(), 0);
+        assert_eq!(iso.reserved_bytes(), 0);
+
+        // 2. Global `release_tls_reserve()` returns calling thread's TLS cache cleanly.
+        {
+            let tas = TestAllocatorState::new();
+            let alloc = tas.allocator();
+            let l_64k = Layout::from_size_align(64 * 1024, 64).unwrap();
+            let p = alloc.allocate(l_64k).unwrap().cast::<u8>();
+            // SAFETY: `p` came from `alloc` with `l_64k`.
+            unsafe { alloc.deallocate(p, l_64k) };
+            release_tls_reserve();
+            TLS_CACHE.with(|cell| {
+                // SAFETY: only this test thread accesses its own `TLS_CACHE`.
+                let tls = unsafe { &*cell.get() };
+                assert_eq!(tls.bytes, 0);
+                assert_eq!(tls.quota, 0);
+            });
+            assert_eq!(tas.rss_mem_used(), 0);
+        }
+
+        // 3. `LargeCache` reuse, LRU eviction under `large_cap`, decay, trim, and drain.
+        {
+            let iso_large = IsolatedPool::new();
+            let big_cap = 128 * 1024 * 1024; // large_cap = 32 MiB
+            let l_16m = Layout::from_size_align(16 * 1024 * 1024, 64).unwrap();
+            let l_8m = Layout::from_size_align(8 * 1024 * 1024, 64).unwrap();
+
+            let p1 = Global.allocate(l_16m).unwrap().cast::<u8>();
+            let p2 = Global.allocate(l_16m).unwrap().cast::<u8>();
+            let p3 = Global.allocate(l_16m).unwrap().cast::<u8>();
+            // SAFETY: `p1`, `p2`, `p3` were allocated from `Global` with `l_16m`.
+            unsafe {
+                iso_large.pool.push_large(p1, l_16m, big_cap, 10, false);
+                iso_large.pool.push_large(p2, l_16m, big_cap, 20, false);
+            }
+            assert_eq!(iso_large.global_bytes(), 32 * 1024 * 1024);
+            assert_eq!(iso_large.reserved_bytes(), 32 * 1024 * 1024);
+
+            // Pushing a 3rd 16 MiB block must evict oldest (`p1`, ts=10) so bytes stay <= 32 MiB.
+            // SAFETY: `p3` was allocated from `Global` with `l_16m`.
+            unsafe { iso_large.pool.push_large(p3, l_16m, big_cap, 30, false) };
+            assert_eq!(iso_large.global_bytes(), 32 * 1024 * 1024);
+            assert_eq!(iso_large.reserved_bytes(), 32 * 1024 * 1024);
+
+            // Popping reuses one of the cached 16 MiB blocks (`p2` or `p3`) and updates counters.
+            let popped = iso_large
+                .pool
+                .pop_large(l_16m)
+                .expect("expected cached 16 MiB block");
+            assert_eq!(iso_large.global_bytes(), 16 * 1024 * 1024);
+            assert_eq!(iso_large.reserved_bytes(), 16 * 1024 * 1024);
+            // SAFETY: `popped` owns a `l_16m` allocation from `Global`.
+            unsafe { Global.deallocate(popped, l_16m) };
+
+            // Push an 8 MiB block at ts=100, then decay entries older than 50 ms at now=100.
+            let p4 = Global.allocate(l_8m).unwrap().cast::<u8>();
+            // SAFETY: `p4` was allocated from `Global` with `l_8m`.
+            unsafe { iso_large.pool.push_large(p4, l_8m, big_cap, 100, false) };
+            let decayed = iso_large.pool.decay_large_older_than(100, 50);
+            assert_eq!(decayed, 16 * 1024 * 1024);
+            assert_eq!(iso_large.global_bytes(), 8 * 1024 * 1024);
+            assert_eq!(iso_large.reserved_bytes(), 8 * 1024 * 1024);
+
+            iso_large.pool.trim_large_to(0);
+            assert_eq!(iso_large.global_bytes(), 0);
+            assert_eq!(iso_large.reserved_bytes(), 0);
+        }
+
+        // 4. `grow_impl` passes post-grow RSS headroom (`rss_headroom.saturating_sub(delta)`) when
+        //    freeing the old block under a tight `rss_mem_limit` (H4).
+        {
+            let tas_lim = TestAllocatorState::new();
+            tas_lim.set_mem_rss_limit(512 * 1024);
+            let alloc_lim = tas_lim.allocator();
+            let l_64k = Layout::from_size_align(64 * 1024, 64).unwrap();
+            let l_448k = Layout::from_size_align(448 * 1024, 64).unwrap();
+            let p = alloc_lim.allocate(l_64k).unwrap().cast::<u8>();
+            // SAFETY: `p` is live with `l_64k`.
+            let grown = unsafe { alloc_lim.grow(p, l_64k, l_448k).unwrap() }.cast::<u8>();
+            // SAFETY: `grown` is live with `l_448k`.
+            unsafe { alloc_lim.deallocate(grown, l_448k) };
+            release_tls_reserve();
+            assert_eq!(tas_lim.rss_mem_used(), 0);
+        }
     }
 }

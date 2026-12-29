@@ -32,7 +32,7 @@
 //! The sets here have ASCII characters, and all of the other units or none
 //! ([`Text`] tells no others apart).
 
-use crate::kernel::expr::ops::regex::text::{Bytes, Text};
+use crate::kernel::expr::ops::regex::text::{Bytes, Text, Units};
 use crate::kernel::simd::Simd as Isa;
 use std::simd::prelude::*;
 
@@ -313,6 +313,51 @@ impl ByteSet {
         min_run: usize,
     ) -> Option<usize> {
         self.find_run(simd, Bytes(bytes), from, min_run)
+    }
+
+    /// Finds the first offset `>= from` in raw UTF-16 `units` where at least `min_run`
+    /// consecutive code units lie in this set.
+    #[inline(always)]
+    pub fn find_run_utf16<S: Isa>(
+        &self,
+        simd: S,
+        units: &[[u8; 2]],
+        from: usize,
+        min_run: usize,
+    ) -> Option<usize> {
+        self.find_run(simd, Units(units), from, min_run)
+    }
+
+    /// Returns whether UTF-16 `units` contains at least `min_run` consecutive code units in this
+    /// set, dispatching to the active SIMD tier.
+    #[inline]
+    pub fn has_run_utf16(
+        &self,
+        tier: crate::kernel::simd::Tier,
+        units: &[[u8; 2]],
+        min_run: usize,
+    ) -> bool {
+        if min_run == 0 {
+            return true;
+        }
+        if units.len() < min_run {
+            return false;
+        }
+        struct HasRunUtf16<'a> {
+            set: &'a ByteSet,
+            units: &'a [[u8; 2]],
+            min_run: usize,
+        }
+        impl crate::kernel::simd::SimdTask for HasRunUtf16<'_> {
+            type Output = bool;
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) -> bool {
+                self.set
+                    .find_run_utf16(simd, self.units, 0, self.min_run)
+                    .is_some()
+            }
+        }
+        crate::kernel::simd::dispatch(tier, HasRunUtf16 { set: self, units, min_run })
     }
 
     /// Returns whether `text` contains at least `min_run` consecutive units in this set,

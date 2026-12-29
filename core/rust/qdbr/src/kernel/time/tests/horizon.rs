@@ -1319,3 +1319,39 @@ fn materialize_pending_horizon_advances_track_next_first_when_early_lanes_drop()
     drop((driver, outputs, table));
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// C4 regression: multi-table `HORIZON JOIN` where two keyed `LONG` right tables share the same
+/// `SearchKeys` (`DirectFixed`) must track `sweep_owner` per `TableSearch` so neither table's
+/// forward sweep or track flush corrupts the other's matches across frames.
+#[test]
+fn round2_multi_table_horizon_shared_direct_fixed_sweep_owner() {
+    let mut rng = StdRng::seed_from_u64(0x52_C400);
+    let sides = [(Some(SqlType::LONG), MICRO), (Some(SqlType::LONG), MICRO)];
+    let offsets = vec![-100, 0, 100, 500];
+    let mut case = HorizonCase::new(MICRO, &sides, (300, 4_000), offsets, &mut rng);
+    case.most = 128;
+    // Give both right tables distinct timestamps and keys across multiple frames so both
+    // `TableSearch` instances open multiple frames and run dense forward sweeps on `DirectFixed`.
+    for (at, row) in case.left.rows.iter_mut().enumerate() {
+        let k = (at % 64) as i64;
+        row[0] = long(k);
+        row[1] = long(k);
+        row[2] = long(5_000 + at as i64 * 25);
+    }
+    for (s_idx, (side, _)) in case.sides.iter_mut().enumerate() {
+        for (at, row) in side.relation.rows.iter_mut().enumerate() {
+            row[0] = long(((at + s_idx * 7) % 64) as i64);
+            row[1] = long(at as i64 * 4 + s_idx as i64);
+            row[2] = long((s_idx as i64 + 1) * 100_000 + at as i64);
+        }
+    }
+    for (table, (side, _)) in case.tables.iter_mut().zip(case.sides.iter_mut()) {
+        *table = Some(TableCase::new(side, 1_000, false, &mut rng));
+    }
+    let case = case.with_shared_keys();
+    let expected = case.expected();
+    let tas = TestAllocatorState::new();
+    let (actual, _) = case.run(Way::any(&mut rng), &mut rng, &tas).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

@@ -130,18 +130,21 @@ impl CharSet {
     }
 
     /// As [`Self::end_of_run`], for `limit` characters at most: how many, and where they
-    /// end. Without another limit than the end of the text, the number can be that of the
-    /// units.
+    /// end. With `limit == u32::MAX`, the returned count is the number of code units.
     #[inline(always)]
     pub fn run<S: Isa, T: Text>(&self, simd: S, text: T, at: usize, limit: u32) -> (u32, usize) {
         let mut left = limit as usize;
-        if self.has_all::<T>() && (T::IS_BYTES || left >= text.len() - at) {
-            let end = self.ends.first(simd, text.first(at + left), at);
+        if self.has_all::<T>() && (T::IS_BYTES || limit == u32::MAX) {
+            let end = self
+                .ends
+                .first(simd, text.first(at.saturating_add(left)), at);
             return ((end - at) as u32, end);
         }
         let mut end = at;
         loop {
-            let next = self.others.first(simd, text.first(end + left), end);
+            let next = self
+                .others
+                .first(simd, text.first(end.saturating_add(left)), end);
             left -= next - end;
             end = next;
             loop {

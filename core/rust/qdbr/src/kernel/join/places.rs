@@ -556,7 +556,37 @@ impl Ordered {
                 // SAFETY: `Ordered::new` allocated `total_places + 1` u32 entries.
                 unsafe {
                     *entries.add(total_places) = next_start | ABSENT_BIT;
-                    for p in (0..total_places).rev() {
+                    // Vectorize the backward sentinel pass 16 places at a time: all-zero runs
+                    // (sparse gaps) fill in one SIMD store and all-non-zero runs (dense keys)
+                    // skip writes completely.
+                    const LANES: usize = 16;
+                    let zero = std::simd::Simd::<u32, LANES>::splat(0);
+                    let mut p = total_places;
+                    while p >= LANES {
+                        p -= LANES;
+                        let ptr = entries.add(p);
+                        let v = std::simd::Simd::<u32, LANES>::from_slice(
+                            std::slice::from_raw_parts(ptr, LANES),
+                        );
+                        let zeros = v.simd_eq(zero).to_bitmask();
+                        if zeros == (1u64 << LANES) - 1 {
+                            std::simd::Simd::<u32, LANES>::splat(next_start | ABSENT_BIT)
+                                .copy_to_slice(std::slice::from_raw_parts_mut(ptr, LANES));
+                        } else if zeros == 0 {
+                            next_start = *ptr;
+                        } else {
+                            for i in (0..LANES).rev() {
+                                let e = *ptr.add(i);
+                                if e != 0 {
+                                    next_start = e;
+                                } else {
+                                    *ptr.add(i) = next_start | ABSENT_BIT;
+                                }
+                            }
+                        }
+                    }
+                    while p > 0 {
+                        p -= 1;
                         let e = *entries.add(p);
                         if e != 0 {
                             next_start = e;
@@ -1679,6 +1709,82 @@ mod tests {
                 }
             }
             drop(set);
+        }
+        drop(alloc);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    /// Join L1: 16-lane SIMD backward sentinel pass in `Ordered::end` produces identical
+    /// per-place entries and exact counts across dense, sparse, mixed, and non-multiple-of-16
+    /// place counts (`0..=260`).
+    #[test]
+    fn round2_ordered_end_simd_sentinel_matches_scalar_oracle() {
+        use crate::allocator::TestAllocatorState;
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let partitioning = Partitioning::new(1, 8, 0).unwrap();
+
+        for total_places in [2usize, 7, 15, 16, 17, 31, 32, 33, 64, 129, 257] {
+            for pattern in 0..4usize {
+                let places = Places {
+                    min: 0,
+                    keys: (total_places - 2) as u64,
+                    sentinel: i64::MIN as u64,
+                };
+                // Populate synthetic 1-based start row indices for present keys.
+                let mut present_starts = vec![0u32; total_places];
+                let mut next_row = 1u32;
+                for (p, slot) in present_starts.iter_mut().enumerate() {
+                    let is_present = match pattern {
+                        0 => true,                            // all dense (non-zero SIMD fast path)
+                        1 => p == 0 || p + 1 == total_places, // mostly sparse (all-zero SIMD path)
+                        2 => p % 5 == 0,                      // mixed lanes
+                        _ => (p / 16) % 2 == 0,               // alternating full 16-lane blocks
+                    };
+                    if is_present {
+                        *slot = next_row;
+                        next_row += 1 + (p as u32 % 3);
+                    }
+                }
+                let total_rows = ((next_row - 1) as usize).max(total_places);
+                let mut ordered =
+                    Ordered::new(places, partitioning, 1, total_rows, 8, &alloc).unwrap();
+                {
+                    let block = ordered.entries.get_mut().get_mut().unwrap();
+                    // SAFETY: `block` holds `total_places + 1` u32 entries.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(block.ptr() as *mut u32, total_places + 1)
+                    };
+                    slice[..total_places].copy_from_slice(&present_starts);
+                }
+                ordered.end(total_rows, true);
+                assert!(ordered.has_exact_counts);
+
+                // Scalar reference oracle.
+                let mut oracle = vec![0u32; total_places + 1];
+                let mut next_start = total_rows as u32 + 1;
+                oracle[total_places] = next_start | ABSENT_BIT;
+                for p in (0..total_places).rev() {
+                    if present_starts[p] != 0 {
+                        next_start = present_starts[p];
+                        oracle[p] = present_starts[p];
+                    } else {
+                        oracle[p] = next_start | ABSENT_BIT;
+                    }
+                }
+
+                let block = ordered.entries.get_mut().get_mut().unwrap();
+                // SAFETY: `block` holds `total_places + 1` u32 entries.
+                let got = unsafe {
+                    std::slice::from_raw_parts(block.ptr() as *const u32, total_places + 1)
+                };
+                assert_eq!(
+                    got,
+                    oracle.as_slice(),
+                    "Ordered::end mismatch for places={total_places} pattern={pattern}"
+                );
+                drop(ordered);
+            }
         }
         drop(alloc);
         assert_eq!(tas.rss_mem_used(), 0);

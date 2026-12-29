@@ -76,7 +76,7 @@ fn resolve(
         }
         convert_arg(raw, cx, index, target, mode, conversions)?;
     }
-    Ok(Some(Op::Kernel(Kernel::new(concat, false))))
+    Ok(Some(Op::Kernel(Kernel::new(concat, true))))
 }
 
 /// What a value of a type adds to a row at most.

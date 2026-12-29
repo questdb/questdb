@@ -87,6 +87,18 @@ fn resolve(
     Ok(text_arg(raw, cx, 0, encoding, conversions)?.then_some(Op::Kernel(Kernel::new(run, false))))
 }
 
+/// Returns `Some(reads_utf8)` when `run` is a `LOWER` transform kernel (`true` for `VARCHAR`,
+/// `false` for `STRING`).
+pub(crate) fn is_lower_kernel(run: KernelFn) -> Option<bool> {
+    if std::ptr::fn_addr_eq(run, change_utf8::<false> as KernelFn) {
+        Some(true)
+    } else if std::ptr::fn_addr_eq(run, change_utf16::<false> as KernelFn) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// The other case of a character of ASCII.
 #[inline(always)]
 fn change_ascii<const UPPER: bool>(byte: u8) -> u8 {

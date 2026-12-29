@@ -2966,3 +2966,163 @@ fn f2_tally_and_f3_no_null_fold_paths_all_tiers() {
         }
     }
 }
+
+/// Time L3 (`avg(LONG)` above 2^53) + Group V2 / M4 (cancelling `+-1e308` / `+-3e38` float sums
+/// across `sum`, `avg`, `ksum`, `nsum`, and keyed `Tally::tally` including prior extreme state).
+#[test]
+fn round2_avg_long_above_2_pow_53_and_cancelling_extreme_float_sums() {
+    use super::Groups;
+    let mut bench = Bench::new();
+
+    // 1. Time L3: `avg(LONG)` with values around 2^54 + 1 and i64::MAX / 2 must be exact via i128.
+    let base = (1i64 << 54) + 1;
+    let longs: Vec<i64> = (0..128)
+        .map(|i| if i % 2 == 0 { base } else { base + 2 })
+        .collect();
+    let expected_avg = (base + 1) as f64;
+    for tier in tiers() {
+        let agg = FoldKernel::new(AvgWhole::<i64>::default(), tier);
+        let checks = Checks {
+            name: "avg(LONG) > 2^53".to_string(),
+            aggregate: &agg,
+            columns: vec![Column::of(&longs)],
+            result: SqlType::DOUBLE,
+            is_ordered: false,
+            merges: true,
+        };
+        bench.check(
+            &checks,
+            &|rows| {
+                if rows.is_empty() {
+                    return Outcome::of(f64::NAN);
+                }
+                let sum: i128 = rows.iter().map(|&r| longs[r] as i128).sum();
+                Outcome::of(sum as f64 / rows.len() as f64)
+            },
+            &is_equal,
+        );
+        // Verify full-run result equals `(base + 1) as f64` exactly.
+        let mut heap = Heap::new(bench.tas.allocator());
+        let mut g = Groups::new(&agg, 1, 0);
+        let b = g.bases(&[0]);
+        let cols = [Column::of(&longs)];
+        let args = bench.vectors(&cols);
+        agg.update_all(&args, Sel::All(longs.len()), g.state(0), &mut heap)
+            .unwrap();
+        let out = bench.results(&checks, g.states(&b), &mut heap);
+        assert_eq!(double(&out[0]), expected_avg);
+    }
+
+    // 2. Group V2: cancelling alternating `+-1e308` (`DOUBLE`) and `+-3e38` (`FLOAT`) must return
+    //    finite `0.0` (not `Inf` or `NaN`) in `sum`, `avg`, `ksum`, `nsum`, and keyed `Tally`.
+    let alt_f64: Vec<f64> = (0..128)
+        .map(|i| if i % 2 == 0 { 1e308 } else { -1e308 })
+        .collect();
+    let alt_f32: Vec<f32> = (0..128)
+        .map(|i| if i % 2 == 0 { 3e38f32 } else { -3e38f32 })
+        .collect();
+
+    for tier in tiers() {
+        let mut heap = Heap::new(bench.tas.allocator());
+        let sum_d = FoldKernel::new(SumFloat::<f64>::default(), tier);
+        let avg_d = FoldKernel::new(AvgDouble, tier);
+        let ksum_d = FoldKernel::new(SumCompensated(Kahan), tier);
+        let nsum_d = FoldKernel::new(SumCompensated(Neumaier), tier);
+        for (agg, name) in [
+            (&sum_d as &dyn Aggregate, "sum(f64)"),
+            (&avg_d as &dyn Aggregate, "avg(f64)"),
+            (&ksum_d as &dyn Aggregate, "ksum(f64)"),
+            (&nsum_d as &dyn Aggregate, "nsum(f64)"),
+        ] {
+            let mut g = Groups::new(agg, 1, 0);
+            let b = g.bases(&[0]);
+            let cols = [Column::of(&alt_f64)];
+            let args = bench.vectors(&cols);
+            agg.update_all(&args, Sel::All(alt_f64.len()), g.state(0), &mut heap)
+                .unwrap();
+            let checks = Checks {
+                name: name.to_string(),
+                aggregate: agg,
+                columns: vec![],
+                result: SqlType::DOUBLE,
+                is_ordered: false,
+                merges: false,
+            };
+            let out = bench.results(&checks, g.states(&b), &mut heap);
+            let val = double(&out[0]);
+            assert!(
+                val.is_finite() && val == 0.0,
+                "{name} tier={tier:?}: expected 0.0, got {val}"
+            );
+        }
+
+        // FLOAT `+-3e38` cancelling sum.
+        let sum_f = FoldKernel::new(SumFloat::<f32>::default(), tier);
+        let mut g = Groups::new(&sum_f, 1, 0);
+        let b = g.bases(&[0]);
+        let cols_f = [Column::of(&alt_f32)];
+        let args_f = bench.vectors(&cols_f);
+        sum_f
+            .update_all(&args_f, Sel::All(alt_f32.len()), g.state(0), &mut heap)
+            .unwrap();
+        let checks_f = Checks {
+            name: "sum(f32)".to_string(),
+            aggregate: &sum_f,
+            columns: vec![],
+            result: SqlType::FLOAT,
+            is_ordered: false,
+            merges: false,
+        };
+        let out_f = bench.results(&checks_f, g.states(&b), &mut heap);
+        let Outcome::Bytes(bytes) = &out_f[0] else {
+            panic!("expected f32 bytes");
+        };
+        let val_f = f32::from_le_bytes(bytes.as_slice().try_into().unwrap());
+        assert!(
+            val_f.is_finite() && val_f == 0.0,
+            "sum(f32) expected 0.0, got {val_f}"
+        );
+
+        // Keyed `Tally::tally` (M4): group 1 receives interleaved `+-1e308` so lane 0 overflows
+        // when summed in 8-way interleaved accumulators while row-order sum is finite `0.0`;
+        // group 0 starts with `1.5e308` and overflows cleanly on `+0.5e308`.
+        let tally = sum_d.tally().unwrap();
+        let batch1 = [1.5e308f64];
+        let g1 = [0u8];
+        let c1 = [1u32, 0, 0, 0, 0, 0, 0, 0];
+        let mut g_tal = Groups::new(&sum_d, 8, 0);
+        let all_g: Vec<usize> = (0..8).collect();
+        let tb = g_tal.bases(&all_g);
+        let cols1 = [Column::of(&batch1)];
+        let args1 = bench.vectors(&cols1);
+        assert!(tally.tally(&args1, &g1, &c1, g_tal.states(&tb)).unwrap());
+
+        let batch2_interleaved: Vec<f64> = (0..32)
+            .map(|i| if i % 2 == 0 { 1e308 } else { -1e308 })
+            .collect();
+        let g2 = vec![1u8; 32];
+        let c2 = [0u32, 32, 0, 0, 0, 0, 0, 0];
+        let cols2 = [Column::of(&batch2_interleaved)];
+        let args2 = bench.vectors(&cols2);
+        assert!(tally.tally(&args2, &g2, &c2, g_tal.states(&tb)).unwrap());
+
+        let batch3 = [0.5e308f64, 0.5e308f64];
+        let g3 = [0u8, 0u8];
+        let c3 = [2u32, 0, 0, 0, 0, 0, 0, 0];
+        let cols3 = [Column::of(&batch3)];
+        let args3 = bench.vectors(&cols3);
+        assert!(tally.tally(&args3, &g3, &c3, g_tal.states(&tb)).unwrap());
+
+        let checks_t = Checks {
+            name: "tally sum(f64)".to_string(),
+            aggregate: &sum_d,
+            columns: vec![],
+            result: SqlType::DOUBLE,
+            is_ordered: false,
+            merges: false,
+        };
+        let out_t = bench.results(&checks_t, g_tal.states(&tb), &mut heap);
+        assert_eq!(double(&out_t[1]), 0.0);
+        assert_eq!(double(&out_t[0]), f64::INFINITY);
+    }
+}

@@ -2899,3 +2899,178 @@ fn short_bucket_fused_runs_oracle_and_heap_bound() {
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }
+
+/// P0-5 / C1 / C2 / M3 regression: multi-morsel single-bucket `SAMPLE BY` with growing
+/// aggregates (`count_distinct`) keeps peak memory bounded (~O(distinct), not O(morsels * distinct))
+/// and out-of-order non-adjacent morsels (`0`, `2`, `1`) merge strictly by boundary without
+/// cross-gap borrowing or bogus ordering errors.
+#[test]
+fn round2_sample_by_long_bucket_bounded_memory_and_strict_adjacency() {
+    use crate::kernel::agg::create::Function;
+    use crate::kernel::group::AggregateCall;
+
+    // 1. Keyless 32-morsel single-bucket `mode(LONG)` + `count_distinct(LONG)` over 2,048 distinct
+    //    keys repeated in every morsel: peak RSS must stay well below 32x single-morsel heap.
+    {
+        let tas = TestAllocatorState::new();
+        let allocator = &tas.allocator();
+        const MORSELS: usize = 32;
+        const DISTINCT: i64 = 2_048;
+        const ROWS_PER_MORSEL: usize = 4_096;
+
+        let calls = [
+            AggregateCall {
+                function: Function::Mode,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[f64::to_bits(0.6) as i64],
+                condition: None,
+                position: 0,
+            },
+            AggregateCall {
+                function: Function::CountDistinct,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            },
+        ];
+        let spec = shared(
+            StreamSpec::new(
+                &[(0, SqlType::TIMESTAMP_MICRO)],
+                &[],
+                &calls,
+                false,
+                allocator,
+            )
+            .unwrap(),
+            allocator,
+        )
+        .unwrap();
+        let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let mut drivers: Vec<_> = (0..4)
+            .map(|_| StreamDriver::new(Arc::clone(&spec), allocator).unwrap())
+            .collect();
+        let mut out = RowBatch::new(allocator);
+
+        let ts_vals = vec![0i64; ROWS_PER_MORSEL];
+        // Value 7 appears twice per cycle so mode is uniquely 7; all values 0..DISTINCT appear.
+        let v_vals: Vec<i64> = (0..ROWS_PER_MORSEL)
+            .map(|i| if i == 0 { 7 } else { (i as i64) % DISTINCT })
+            .collect();
+        let cols = [
+            fixed(SqlType::TIMESTAMP_MICRO, &ts_vals),
+            fixed(SqlType::LONG, &v_vals),
+        ];
+
+        let mut peak_rss = 0usize;
+        // Feed morsels out-of-order in chunks (`0, 2, 1, 3, 5, 4, ...`) across 4 drivers to
+        // exercise BOTH strict-adjacency borrowing (C2) and non-adjacent boundary merges (M3).
+        let mut order: Vec<usize> = Vec::with_capacity(MORSELS);
+        let mut m = 0;
+        while m < MORSELS {
+            order.push(m);
+            if m + 2 < MORSELS {
+                order.push(m + 2);
+            }
+            if m + 1 < MORSELS {
+                order.push(m + 1);
+            }
+            m += 3;
+        }
+        let driver_count = drivers.len();
+        for (idx, &morsel) in order.iter().enumerate() {
+            let driver = &mut drivers[idx % driver_count];
+            driver.begin(morsel).unwrap();
+            let input = GroupInput {
+                columns: &cols,
+                rows: ROWS_PER_MORSEL,
+                tokens: Tokens::From((morsel * ROWS_PER_MORSEL) as u64),
+                lasting: &[],
+            };
+            // SAFETY: `cols` stays alive for the call.
+            unsafe { driver.push(&grouping, &input, &mut out) }.unwrap();
+            driver.end(Some(morsel + 1)).unwrap();
+            loop {
+                match unsafe { driver.next(&grouping, &mut out) }.unwrap() {
+                    Progress::HasOutput | Progress::NotDone => {}
+                    Progress::NeedsInput => break,
+                    other => panic!("unexpected progress: {other:?}"),
+                }
+            }
+            peak_rss = peak_rss.max(tas.rss_mem_used());
+        }
+        let mut emitted = Vec::new();
+        drivers[0].seal(&grouping, MORSELS).unwrap();
+        loop {
+            let p = unsafe { drivers[0].next(&grouping, &mut out) }.unwrap();
+            if out.rows() > 0 {
+                emitted.extend(read(out.columns(), out.rows()));
+            }
+            match p {
+                Progress::HasOutput | Progress::NotDone => {}
+                Progress::NeedsInput => break,
+                other => panic!("unexpected progress after seal: {other:?}"),
+            }
+        }
+        assert_eq!(emitted.len(), 1);
+        let mode_val = i64::from_le_bytes(emitted[0][1].as_ref().unwrap()[..8].try_into().unwrap());
+        let distinct_val =
+            i64::from_le_bytes(emitted[0][2].as_ref().unwrap()[..8].try_into().unwrap());
+        assert_eq!(mode_val, 7);
+        assert_eq!(distinct_val, DISTINCT);
+        // Without P0-5 fix, 32 morsels retain 32 distinct heaps (>4 MiB for 2,048 keys);
+        // with immediate drop & borrow, peak RSS stays well under 1.5 MiB.
+        assert!(
+            peak_rss < 1_500_000,
+            "multi-morsel single-bucket peak RSS too high: {peak_rss} bytes"
+        );
+        drop((out, drivers, grouping, spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    // 2. Keyed multi-morsel single-bucket `count_distinct(LONG)` with overlapping + new keys (M3):
+    //    verifies exact results, immediate reclamation, and zero leaks.
+    {
+        let mut rng = StdRng::seed_from_u64(0x52_0005);
+        let tas = TestAllocatorState::new();
+        let allocator = &tas.allocator();
+        let rows = 12_000usize;
+        let keys: Vec<Row> = (0..rows)
+            .map(|r| vec![long(0), long((r % 8) as i64)])
+            .collect();
+        let calls = [(Aggregated::Distinct, false), (Aggregated::Sum, false)];
+        let case = Case::new(
+            &[SqlType::TIMESTAMP_MICRO, SqlType::LONG],
+            keys,
+            &calls,
+            &mut rng,
+        );
+        let spec = case
+            .with_calls(|calls| {
+                StreamSpec::new(
+                    &case.key_columns(0..1),
+                    &case.key_columns(1..2),
+                    calls,
+                    false,
+                    allocator,
+                )
+            })
+            .unwrap();
+        let spec = shared(spec, allocator).unwrap();
+        let grouping = StreamGrouping::new(Arc::clone(&spec), allocator);
+        let own: Vec<_> = (0..3)
+            .map(|_| StreamDriver::new(Arc::clone(&spec), allocator).unwrap())
+            .collect();
+        let morsels: Vec<Range<usize>> = (0..12).map(|m| m * 1_000..(m + 1) * 1_000).collect();
+        let run = Run { morsels: &morsels, has_threads: false, stop: None };
+        let (_, actual, has_failed) = case
+            .run_stream(run, &grouping, own, &mut rng, &tas)
+            .unwrap();
+        assert!(!has_failed);
+        assert_eq!(actual, case.expected());
+        drop((grouping, spec));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}

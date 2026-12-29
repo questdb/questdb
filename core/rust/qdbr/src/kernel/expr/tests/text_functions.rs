@@ -1073,3 +1073,205 @@ fn a_varchar_is_searched_as_the_string_it_reads_as() {
         }
     }
 }
+
+/// P3: `strpos(text, short_col)`, fused `strpos(col, const) > 0` / `>= 1`, and fused
+/// `lower(col) = 'ascii_lower'` including `U+0130` (`İ` -> `'i'`) and `U+212A` (`K` -> `'k'`).
+#[test]
+fn round2_strpos_short_fused_positive_and_lower_eq_ascii() {
+    use SqlType as T;
+    let tas = TestAllocatorState::new();
+
+    // 1. `strpos(s, short_col)` and `strpos(v, short_col)` (0 -> INT_NULL, ASCII + Unicode).
+    let texts: Vec<Bytes> = vec![
+        Some(b"abc".to_vec()),
+        None,
+        Some(b"7".to_vec()),
+        Some("éx".as_bytes().to_vec()),
+        Some(b"".to_vec()),
+    ];
+    let str_texts: Vec<Bytes> = texts
+        .iter()
+        .map(|b| b.as_deref().map(|s| utf16(std::str::from_utf8(s).unwrap())))
+        .collect();
+    let shorts = [99i16, 0, 55, 0x00E9, 97]; // 'c', 0 (NULL), '7', 'é', 'a'
+    let expected_pos = [3i32, INT_NULL, 1, 1, 0];
+    for (col_ty, col_desc) in [
+        (T::VARCHAR, Column::varchar(&texts).desc()),
+        (T::STRING, Column::strings(&str_texts).desc()),
+    ] {
+        let mut w = Writer::default();
+        let c0 = w.column(0, col_ty);
+        let c1 = w.column(1, T::SHORT);
+        let root = w.instr(
+            "STRPOS",
+            0,
+            T::INT,
+            &[c0, c1],
+            &[T::STRING.code() as i64, T::CHAR.code() as i64],
+        );
+        w.root(root);
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let out = evaluate::<i32>(&mut st, &[col_desc, fixed(T::SHORT, &shorts)], texts.len());
+            assert_eq!(
+                out[0], expected_pos,
+                "strpos({col_ty:?}, SHORT) on {tier:?}"
+            );
+        }
+    }
+
+    // 2. Fused `strpos(col, 'abc') > 0` (`LT_INT(0, strpos)`) and `>= 1` (`GE_INT(strpos, 1)`).
+    let pos_rows: Vec<Bytes> = vec![
+        None,
+        Some(b"".to_vec()),
+        Some(b"abc".to_vec()),
+        Some(b"xx_abc_yy".to_vec()),
+        Some(b"xx_ab_yy".to_vec()),
+        Some(b"bad_\xFF_abc".to_vec()), // invalid UTF-8
+    ];
+    let vc_pos = Column::varchar(&pos_rows);
+    let sl_pos = Column::slices(&pos_rows);
+    for (label, lhs_zero) in [("gt_zero", true), ("ge_one", false)] {
+        let mut w = Writer::default();
+        let c0 = w.column(0, T::VARCHAR);
+        let needle = w.constant(T::VARCHAR, b"abc");
+        let pos = w.instr(
+            "STRPOS",
+            0,
+            T::INT,
+            &[c0, needle],
+            &[T::VARCHAR.code() as i64, T::VARCHAR.code() as i64],
+        );
+        let cmp = if lhs_zero {
+            let zero = w.constant(T::INT, &0i32.to_le_bytes());
+            w.instr("LT_INT", 0, T::BOOLEAN, &[zero, pos], &[])
+        } else {
+            let one = w.constant(T::INT, &1i32.to_le_bytes());
+            w.instr(
+                "LT_INT",
+                crate::kernel::expr::program::flags::NEGATED,
+                T::BOOLEAN,
+                &[pos, one],
+                &[],
+            )
+        };
+        w.root(cmp);
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let out_vc = evaluate::<u8>(&mut st, &[vc_pos.desc()], pos_rows.len());
+            let out_sl = evaluate::<u8>(&mut st, &[sl_pos.desc()], pos_rows.len());
+            // Native VARCHAR `strpos(Ø, Ø)` operates on raw UTF-8 bytes (`bad_\xFF_abc` contains `abc`).
+            assert_eq!(out_vc[0], [0, 0, 1, 1, 0, 1], "VARCHAR {label} on {tier:?}");
+            assert_eq!(out_sl[0], out_vc[0], "SLICE {label} on {tier:?}");
+        }
+    }
+
+    // 2b. Fused `strpos(v, 'abc'::STRING) > 0` where needle is converted from STRING -> VARCHAR
+    //     (so the conversion instruction is `is_held`), plus a STRING bind variable re-bound
+    //     across two executions.
+    {
+        let mut w = Writer::default();
+        let c0 = w.column(0, T::VARCHAR);
+        let needle = w.constant(T::STRING, &utf16("abc"));
+        let pos = w.instr(
+            "STRPOS",
+            0,
+            T::INT,
+            &[c0, needle],
+            &[T::STRING.code() as i64, T::STRING.code() as i64],
+        );
+        let zero = w.constant(T::INT, &0i32.to_le_bytes());
+        let cmp = w.instr("LT_INT", 0, T::BOOLEAN, &[zero, pos], &[]);
+        w.root(cmp);
+        for tier in tiers() {
+            let mut st = state_on(&w, tier, &tas);
+            st.open().unwrap();
+            let (out_vc, fails) = run(&mut st, &[(T::VARCHAR, &pos_rows)], pos_rows.len());
+            assert!(fails.is_empty());
+            // AS_STRING mode rejects invalid UTF-8 (`bad_\xFF_abc`).
+            let bools: Vec<u8> = out_vc.iter().map(|b| b.as_ref().unwrap()[0]).collect();
+            assert_eq!(
+                bools,
+                [0, 0, 1, 1, 0, 0],
+                "AS_STRING fused bool on {tier:?}"
+            );
+        }
+    }
+    {
+        let mut w = Writer::default();
+        let c0 = w.column(0, T::VARCHAR);
+        let slot = w.bind(0, T::STRING);
+        let pos = w.instr(
+            "STRPOS",
+            0,
+            T::INT,
+            &[c0, slot],
+            &[T::VARCHAR.code() as i64, T::VARCHAR.code() as i64],
+        );
+        let zero = w.constant(T::INT, &0i32.to_le_bytes());
+        let cmp = w.instr("LT_INT", 0, T::BOOLEAN, &[zero, pos], &[]);
+        w.root(cmp);
+        let mut st = slotted(&w, &tas);
+        let b1 = utf16("abc");
+        let b2 = utf16("yy");
+        st.bind_value(0, Some(&b1));
+        st.open().unwrap();
+        let out1 = evaluate::<u8>(&mut st, &[vc_pos.desc()], pos_rows.len());
+        assert_eq!(out1[0], [0, 0, 1, 1, 0, 1]);
+        st.bind_value(0, Some(&b2));
+        st.open().unwrap();
+        let out2 = evaluate::<u8>(&mut st, &[vc_pos.desc()], pos_rows.len());
+        assert_eq!(out2[0], [0, 0, 0, 1, 1, 0]);
+    }
+
+    // 3. Fused `lower(col) = 'kilo'` and `lower(col) = 'id'` including U+0130 (`\u{0130}` -> 'i')
+    //    and U+212A (`\u{212A}` -> 'k') on VARCHAR, SLICE, and STRING.
+    let lower_rows: Vec<Bytes> = vec![
+        None,
+        Some(b"kilo".to_vec()),
+        Some(b"KILO".to_vec()),
+        Some("\u{212A}ilo".as_bytes().to_vec()), // Kelvin sign + "ilo" -> lower = "kilo"!
+        Some("\u{212A}\u{0130}LO".as_bytes().to_vec()), // Kelvin + dotted I + "LO" -> "kilo"!
+        Some(b"id".to_vec()),
+        Some("\u{0130}D".as_bytes().to_vec()), // dotted I + "D" -> "id"!
+        Some(b"other".to_vec()),
+        Some(b"bad_\xFF".to_vec()),
+    ];
+    let vc_low = Column::varchar(&lower_rows);
+    let sl_low = Column::slices(&lower_rows);
+    let str_low_vals: Vec<Bytes> = lower_rows
+        .iter()
+        .map(|b| {
+            b.as_deref()
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .map(utf16)
+        })
+        .collect();
+    let str_low = Column::strings(&str_low_vals);
+
+    for &(target, exp) in &[
+        ("kilo", [0u8, 1, 1, 1, 1, 0, 0, 0, 0]),
+        ("id", [0u8, 0, 0, 0, 0, 1, 1, 0, 0]),
+    ] {
+        for &(col_ty, desc) in &[
+            (T::VARCHAR, vc_low.desc()),
+            (T::VARCHAR, sl_low.desc()),
+            (T::STRING, str_low.desc()),
+        ] {
+            let mut w = Writer::default();
+            let c = w.column(0, col_ty);
+            let low = w.call("LOWER", T::STRING, &[c]);
+            let cst = w.constant(T::STRING, &utf16(target));
+            let eq = w.call("EQ_STR", T::BOOLEAN, &[low, cst]);
+            w.root(eq);
+            for tier in tiers() {
+                let mut st = state_on(&w, tier, &tas);
+                st.open().unwrap();
+                let out = evaluate::<u8>(&mut st, &[desc], lower_rows.len());
+                assert_eq!(out[0], exp, "lower({col_ty:?}) = {target:?} on {tier:?}");
+            }
+        }
+    }
+}

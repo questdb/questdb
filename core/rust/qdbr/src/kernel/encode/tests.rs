@@ -228,6 +228,7 @@ impl OwnedSymbols {
             flags: 1,
             lookups: 0,
             lookup_count: 0,
+            symbol_map: 0,
         };
         Self { strings, keys, sym_desc }
     }

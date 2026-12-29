@@ -1132,7 +1132,12 @@ impl KeyMap {
         match &mut self.index {
             Index::Lines(lines) if !lines.has_room(keys) => {
                 let allocator = self.added.allocator();
-                let is_scarce = !allocator.has_room(2 * lines.size_for(keys));
+                let is_scarce = !allocator.has_room(
+                    lines
+                        .size_for(keys)
+                        .saturating_mul(2)
+                        .saturating_mul(self.array_count),
+                );
                 if (is_frugal || is_scarce) && lines.squeeze(keys) {
                     return Ok(());
                 }

@@ -443,9 +443,20 @@ macro_rules! sum_float {
                     |a, b| a + b,
                 )
                 .reduce_sum();
-                if !all.is_nan() {
+                if all.is_finite() && (sum + all).is_finite() {
                     sum += all;
                     count += block.len() as i64;
+                    continue;
+                }
+                if !all.is_nan() {
+                    // Partial lane sums overflowed to +/-Inf or an Inf is present; re-add in exact
+                    // row order so cancelling extreme finite values stay finite.
+                    for &v in block {
+                        if !v.is_nan() {
+                            sum += v;
+                            count += 1;
+                        }
+                    }
                     continue;
                 }
                 // Positive `is_present` mask lets AVX-512 share one `vcmpord` mask between
@@ -465,8 +476,18 @@ macro_rules! sum_float {
                     },
                     join,
                 );
-                sum += present.reduce_sum();
-                count += present_count.cast::<i64>().reduce_sum();
+                let present_sum = present.reduce_sum();
+                if present_sum.is_finite() && (sum + present_sum).is_finite() {
+                    sum += present_sum;
+                    count += present_count.cast::<i64>().reduce_sum();
+                } else {
+                    for &v in block {
+                        if !v.is_nan() {
+                            sum += v;
+                            count += 1;
+                        }
+                    }
+                }
             }
             (sum, count)
         }
@@ -506,6 +527,11 @@ macro_rules! sum_float {
             #[inline(always)]
             fn of_float_sum(self, sum: f64, _count: i64) -> $ty {
                 sum as $ty
+            }
+
+            #[inline(always)]
+            fn is_finite_float_state(state: $ty) -> bool {
+                state.is_finite()
             }
 
             #[inline(always)]
@@ -673,14 +699,66 @@ impl<T: Whole> Fold for AvgNarrow<T> {
     }
 }
 
-/// `avg` of INT and LONG, which add up as doubles.
+/// An exact 128-bit integer sum of LONGs and how many it has, avoiding f64 rounding loss above 2^53.
+#[derive(Copy, Clone, Default)]
+#[repr(C, packed)]
+pub struct MeanLong {
+    sum_lo: u64,
+    sum_hi: i64,
+    count: i64,
+}
+
+impl MeanLong {
+    const EMPTY: Self = Self { sum_lo: 0, sum_hi: 0, count: 0 };
+
+    #[inline(always)]
+    fn from_parts(sum: i128, count: i64) -> Self {
+        Self {
+            sum_lo: sum as u64,
+            sum_hi: (sum >> 64) as i64,
+            count,
+        }
+    }
+
+    #[inline(always)]
+    fn sum(self) -> i128 {
+        ((self.sum_hi as i128) << 64) | (self.sum_lo as i128)
+    }
+
+    #[inline(always)]
+    fn plus(self, sum: i128, count: i64) -> Self {
+        Self::from_parts(self.sum().wrapping_add(sum), self.count + count)
+    }
+
+    pub fn count(self) -> i64 {
+        self.count
+    }
+
+    #[inline(always)]
+    fn get(self) -> f64 {
+        if self.count == 0 {
+            f64::NAN
+        } else {
+            self.sum() as f64 / self.count as f64
+        }
+    }
+}
+
+/// `avg` of INT (doubles) and LONG (exact 128-bit sum).
 #[derive(Copy, Clone, Default)]
 pub struct AvgWhole<T>(PhantomData<T>);
 
 /// An integer whose runs `avg` adds up.
-trait Averaged: Whole {
-    /// The sum of the values that are not NULL, rounded once, and their number.
-    fn mean_run<S: IsaSimd>(simd: S, values: &[Self]) -> (f64, i64);
+pub trait Averaged: Whole {
+    type State: Copy + 'static;
+
+    fn empty_state() -> Self::State;
+    fn add_value(state: Self::State, value: Self) -> Self::State;
+    fn add_present(state: Self::State, value: Self) -> Self::State;
+    fn of_i64_sum(sum: i64, count: i64) -> Self::State;
+    fn add_run_state<S: IsaSimd>(simd: S, state: Self::State, values: &[Self]) -> Self::State;
+    fn merge_state(into: Self::State, from: Self::State) -> Self::State;
+    fn finish_state(state: Self::State) -> f64;
 }
 
 /// `sum` as a double, or what adds nothing without values.
@@ -689,26 +767,92 @@ fn rounded(sum: f64, count: i64) -> (f64, i64) {
     (if count == 0 { -0.0 } else { sum }, count)
 }
 
-macro_rules! averaged {
-    ($($ty:ty: $sum_run:expr;)*) => {$(
-        impl Averaged for $ty {
-            #[inline(always)]
-            fn mean_run<S: IsaSimd>(simd: S, values: &[Self]) -> (f64, i64) {
-                let (sum, count) = $sum_run(simd, values);
-                rounded(sum as f64, count)
-            }
-        }
-    )*};
+impl Averaged for i32 {
+    type State = Mean;
+
+    #[inline(always)]
+    fn empty_state() -> Mean {
+        Mean::EMPTY
+    }
+
+    #[inline(always)]
+    fn add_value(state: Mean, value: i32) -> Mean {
+        let is_value = !value.is_null();
+        state.plus(if is_value { value as f64 } else { -0.0 }, is_value as i64)
+    }
+
+    #[inline(always)]
+    fn add_present(state: Mean, value: i32) -> Mean {
+        state.plus(value as f64, 1)
+    }
+
+    #[inline(always)]
+    fn of_i64_sum(sum: i64, count: i64) -> Mean {
+        Mean::EMPTY.plus(sum as f64, count)
+    }
+
+    #[inline(always)]
+    fn add_run_state<S: IsaSimd>(simd: S, state: Mean, values: &[i32]) -> Mean {
+        let (sum, count) = Self::sum_run(simd, values);
+        let (sum, count) = rounded(sum as f64, count);
+        state.plus(sum, count)
+    }
+
+    #[inline(always)]
+    fn merge_state(into: Mean, from: Mean) -> Mean {
+        into.plus(from.sum, from.count)
+    }
+
+    #[inline(always)]
+    fn finish_state(state: Mean) -> f64 {
+        state.get()
+    }
 }
 
-averaged! {
-    // the values of a batch cannot overflow a LONG
-    i32: Self::sum_run;
-    i64: sum_exactly;
+impl Averaged for i64 {
+    type State = MeanLong;
+
+    #[inline(always)]
+    fn empty_state() -> MeanLong {
+        MeanLong::EMPTY
+    }
+
+    #[inline(always)]
+    fn add_value(state: MeanLong, value: i64) -> MeanLong {
+        let is_value = !value.is_null();
+        let added = if is_value { value as i128 } else { 0 };
+        state.plus(added, is_value as i64)
+    }
+
+    #[inline(always)]
+    fn add_present(state: MeanLong, value: i64) -> MeanLong {
+        state.plus(value as i128, 1)
+    }
+
+    #[inline(always)]
+    fn of_i64_sum(sum: i64, count: i64) -> MeanLong {
+        MeanLong::from_parts(sum as i128, count)
+    }
+
+    #[inline(always)]
+    fn add_run_state<S: IsaSimd>(simd: S, state: MeanLong, values: &[i64]) -> MeanLong {
+        let (sum, count) = sum_exactly(simd, values);
+        state.plus(sum, count)
+    }
+
+    #[inline(always)]
+    fn merge_state(into: MeanLong, from: MeanLong) -> MeanLong {
+        into.plus(from.sum(), from.count)
+    }
+
+    #[inline(always)]
+    fn finish_state(state: MeanLong) -> f64 {
+        state.get()
+    }
 }
 
 impl<T: Averaged> Fold for AvgWhole<T> {
-    type State = Mean;
+    type State = T::State;
     type Row = T;
     type Out = f64;
 
@@ -728,7 +872,7 @@ impl<T: Averaged> Fold for AvgWhole<T> {
 
     #[inline(always)]
     fn add_to_present(self, state: State, value: T) {
-        state.write(state.read::<Mean>().plus(value.widen() as f64, 1));
+        state.write(T::add_present(state.read::<T::State>(), value));
     }
 
     #[inline(always)]
@@ -749,35 +893,32 @@ impl<T: Averaged> Fold for AvgWhole<T> {
     }
 
     #[inline(always)]
-    fn of_sum(self, sum: i64, count: i64) -> Mean {
-        Mean::EMPTY.plus(sum as f64, count)
+    fn of_sum(self, sum: i64, count: i64) -> T::State {
+        T::of_i64_sum(sum, count)
     }
 
-    fn empty(self) -> Mean {
-        Mean::EMPTY
-    }
-
-    #[inline(always)]
-    fn add(self, state: Mean, value: T) -> Mean {
-        let is_value = !value.is_null();
-        let added = value.widen() as f64;
-        state.plus(if is_value { added } else { -0.0 }, is_value as i64)
+    fn empty(self) -> T::State {
+        T::empty_state()
     }
 
     #[inline(always)]
-    fn add_run<S: IsaSimd>(self, simd: S, state: Mean, values: &[T]) -> Mean {
-        let (sum, count) = T::mean_run(simd, values);
-        state.plus(sum, count)
+    fn add(self, state: T::State, value: T) -> T::State {
+        T::add_value(state, value)
     }
 
     #[inline(always)]
-    fn merge(self, into: Mean, from: Mean) -> Mean {
-        into.plus(from.sum, from.count)
+    fn add_run<S: IsaSimd>(self, simd: S, state: T::State, values: &[T]) -> T::State {
+        T::add_run_state(simd, state, values)
     }
 
     #[inline(always)]
-    fn finish(self, state: Mean) -> f64 {
-        state.get()
+    fn merge(self, into: T::State, from: T::State) -> T::State {
+        T::merge_state(into, from)
+    }
+
+    #[inline(always)]
+    fn finish(self, state: T::State) -> f64 {
+        T::finish_state(state)
     }
 }
 
@@ -801,6 +942,11 @@ impl Fold for AvgDouble {
     #[inline(always)]
     fn of_float_sum(self, sum: f64, count: i64) -> Mean {
         Mean { sum, count }
+    }
+
+    #[inline(always)]
+    fn is_finite_float_state(state: Mean) -> bool {
+        state.sum.is_finite()
     }
 
     #[inline(always)]
@@ -972,7 +1118,13 @@ impl<C: Compensation> Fold for SumCompensated<C> {
             |(sum, _)| simd.is_nonfinite_f64(sum).any(),
         );
         let (sum, rest) = Self::join_lanes(sums);
-        self.merge(state, CompensatedSum { sum, rest, count })
+        let merged = self.merge(state, CompensatedSum { sum, rest, count });
+        if sum.is_finite() && rest.is_finite() && merged.sum.is_finite() && merged.rest.is_finite()
+        {
+            return merged;
+        }
+        // Partial lane sums overflowed (e.g. cancelling +/-1e308); re-add in exact row order.
+        values.iter().fold(state, |st, &value| self.add(st, value))
     }
 
     #[inline(always)]

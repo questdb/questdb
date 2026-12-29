@@ -39,10 +39,358 @@ use crate::kernel::expr::types::SqlType;
 use crate::kernel::key_columns::Translator;
 use crate::kernel::lists::{renew_all, Excess, Renew};
 use crate::kernel::symbol_map::{SymbolMap, SymbolMapDesc};
+use crate::kernel::time::kept::NO_ROW;
 use std::mem::{align_of, size_of};
 use std::ops::Range;
 use std::slice;
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
+/// Row count per shared multi-driver right-table key segment.
+pub(crate) const SHARED_SEG_ROWS: usize = if cfg!(test) { 256 } else { 32_768 };
+
+/// Maximum number of shared segments tracked on a single [`Table`].
+const MAX_SHARED_SEGMENTS: usize = 65_536;
+
+/// Upper bound on total memory held by shared segments on one [`Table`].
+const MAX_SHARED_BYTES: usize = 64 << 20;
+
+/// Physical key representation stored in a [`SegmentSummary`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SegmentKeyKind {
+    /// 32-bit raw key (`SYMBOL` code or sign-preserved `INT` cast to `u32`).
+    U32,
+    /// 64-bit raw key (`LONG`, `DATE`, or `TIMESTAMP`).
+    I64,
+}
+
+enum SegmentKeys {
+    U32(AcVec<u32>),
+    I64(AcVec<i64>),
+}
+
+/// Immutable last-row-per-key summary for one contiguous `[start_row..end_row)` segment of a
+/// right-table frame, shared lock-free across all drivers of an unfiltered keyed `ASOF` search.
+pub(crate) struct SegmentSummary {
+    pub frame: usize,
+    pub start_row: u32,
+    pub end_row: u32,
+    pub first_time: i64,
+    pub null_row: u32,
+    keys: SegmentKeys,
+    rows: AcVec<u32>,
+    mask: usize,
+    shift: u32,
+    bytes: usize,
+}
+
+#[inline(always)]
+fn fib_hash(key: u64, shift: u32) -> usize {
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
+}
+
+impl SegmentSummary {
+    /// Builds a `U32` segment summary for `raw` covering `[start_row..start_row + raw.len())`.
+    pub(crate) fn build_u32(
+        frame: usize,
+        start_row: u32,
+        raw: &[u32],
+        null_sentinel: u32,
+        first_time: i64,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Box<Self, QdbAllocator>> {
+        let mut cap = (raw.len().min(2_048).saturating_mul(2))
+            .max(16)
+            .next_power_of_two();
+        let mut mask = cap - 1;
+        let mut shift = 64 - cap.trailing_zeros();
+        let mut keys = AcVec::new_in(allocator.clone());
+        let mut rows = AcVec::new_in(allocator.clone());
+        keys.resize(cap, 0)?;
+        rows.resize(cap, NO_ROW)?;
+        let mut count = 0usize;
+        let mut null_row = NO_ROW;
+        for (i, &k) in raw.iter().enumerate() {
+            let row = start_row + i as u32;
+            if k == null_sentinel {
+                null_row = row;
+                continue;
+            }
+            if count.saturating_mul(2) >= cap {
+                let new_cap = cap.saturating_mul(2);
+                let new_mask = new_cap - 1;
+                let new_shift = 64 - new_cap.trailing_zeros();
+                let mut new_keys = AcVec::new_in(allocator.clone());
+                let mut new_rows = AcVec::new_in(allocator.clone());
+                new_keys.resize(new_cap, 0)?;
+                new_rows.resize(new_cap, NO_ROW)?;
+                for (&ok, &orow) in keys.iter().zip(rows.iter()) {
+                    if orow != NO_ROW {
+                        let mut s = fib_hash(ok as u64, new_shift);
+                        while new_rows[s] != NO_ROW {
+                            s = (s + 1) & new_mask;
+                        }
+                        new_keys[s] = ok;
+                        new_rows[s] = orow;
+                    }
+                }
+                keys = new_keys;
+                rows = new_rows;
+                cap = new_cap;
+                mask = new_mask;
+                shift = new_shift;
+            }
+            let mut s = fib_hash(k as u64, shift);
+            loop {
+                let cur = rows[s];
+                if cur == NO_ROW {
+                    keys[s] = k;
+                    rows[s] = row;
+                    count += 1;
+                    break;
+                }
+                if keys[s] == k {
+                    rows[s] = row;
+                    break;
+                }
+                s = (s + 1) & mask;
+            }
+        }
+        let bytes = cap * (size_of::<u32>() * 2) + size_of::<Self>();
+        Ok(Box::try_new_in(
+            Self {
+                frame,
+                start_row,
+                end_row: start_row + raw.len() as u32,
+                first_time,
+                null_row,
+                keys: SegmentKeys::U32(keys),
+                rows,
+                mask,
+                shift,
+                bytes,
+            },
+            allocator.clone(),
+        )?)
+    }
+
+    /// Builds an `I64` segment summary for `raw` covering `[start_row..start_row + raw.len())`.
+    pub(crate) fn build_i64(
+        frame: usize,
+        start_row: u32,
+        raw: &[i64],
+        null_sentinel: i64,
+        first_time: i64,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Box<Self, QdbAllocator>> {
+        let mut cap = (raw.len().min(2_048).saturating_mul(2))
+            .max(16)
+            .next_power_of_two();
+        let mut mask = cap - 1;
+        let mut shift = 64 - cap.trailing_zeros();
+        let mut keys = AcVec::new_in(allocator.clone());
+        let mut rows = AcVec::new_in(allocator.clone());
+        keys.resize(cap, 0)?;
+        rows.resize(cap, NO_ROW)?;
+        let mut count = 0usize;
+        let mut null_row = NO_ROW;
+        for (i, &k) in raw.iter().enumerate() {
+            let row = start_row + i as u32;
+            if k == null_sentinel {
+                null_row = row;
+                continue;
+            }
+            if count.saturating_mul(2) >= cap {
+                let new_cap = cap.saturating_mul(2);
+                let new_mask = new_cap - 1;
+                let new_shift = 64 - new_cap.trailing_zeros();
+                let mut new_keys = AcVec::new_in(allocator.clone());
+                let mut new_rows = AcVec::new_in(allocator.clone());
+                new_keys.resize(new_cap, 0)?;
+                new_rows.resize(new_cap, NO_ROW)?;
+                for (&ok, &orow) in keys.iter().zip(rows.iter()) {
+                    if orow != NO_ROW {
+                        let mut s = fib_hash(ok as u64, new_shift);
+                        while new_rows[s] != NO_ROW {
+                            s = (s + 1) & new_mask;
+                        }
+                        new_keys[s] = ok;
+                        new_rows[s] = orow;
+                    }
+                }
+                keys = new_keys;
+                rows = new_rows;
+                cap = new_cap;
+                mask = new_mask;
+                shift = new_shift;
+            }
+            let mut s = fib_hash(k as u64, shift);
+            loop {
+                let cur = rows[s];
+                if cur == NO_ROW {
+                    keys[s] = k;
+                    rows[s] = row;
+                    count += 1;
+                    break;
+                }
+                if keys[s] == k {
+                    rows[s] = row;
+                    break;
+                }
+                s = (s + 1) & mask;
+            }
+        }
+        let bytes = cap * (size_of::<i64>() + size_of::<u32>()) + size_of::<Self>();
+        Ok(Box::try_new_in(
+            Self {
+                frame,
+                start_row,
+                end_row: start_row + raw.len() as u32,
+                first_time,
+                null_row,
+                keys: SegmentKeys::I64(keys),
+                rows,
+                mask,
+                shift,
+                bytes,
+            },
+            allocator.clone(),
+        )?)
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_u32(&self, key: u32) -> u32 {
+        let SegmentKeys::U32(keys) = &self.keys else {
+            return NO_ROW;
+        };
+        let mut s = fib_hash(key as u64, self.shift);
+        loop {
+            // SAFETY: `s <= self.mask < self.rows.len() == keys.len()`.
+            let row = unsafe { *self.rows.get_unchecked(s) };
+            if row == NO_ROW {
+                return NO_ROW;
+            }
+            if unsafe { *keys.get_unchecked(s) } == key {
+                return row;
+            }
+            s = (s + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_i64(&self, key: i64) -> u32 {
+        let SegmentKeys::I64(keys) = &self.keys else {
+            return NO_ROW;
+        };
+        let mut s = fib_hash(key as u64, self.shift);
+        loop {
+            // SAFETY: `s <= self.mask < self.rows.len() == keys.len()`.
+            let row = unsafe { *self.rows.get_unchecked(s) };
+            if row == NO_ROW {
+                return NO_ROW;
+            }
+            if unsafe { *keys.get_unchecked(s) } == key {
+                return row;
+            }
+            s = (s + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_null(&self) -> u32 {
+        self.null_row
+    }
+}
+
+struct SharedSegments {
+    key_col: u32,
+    key_kind: SegmentKeyKind,
+    frame_offsets: AcVec<u32>,
+    slots: AcVec<OnceLock<Box<SegmentSummary, QdbAllocator>>>,
+    bytes_used: AtomicUsize,
+    max_bytes: usize,
+}
+
+impl SharedSegments {
+    fn try_new(
+        starts: &[u64],
+        key_col: u32,
+        key_kind: SegmentKeyKind,
+        allocator: &QdbAllocator,
+    ) -> Option<Self> {
+        let frames = starts.len().checked_sub(1)?;
+        if frames == 0 {
+            return None;
+        }
+        let max_bytes = allocator
+            .query_limit()
+            .map_or(MAX_SHARED_BYTES, |limit| (limit / 8).min(MAX_SHARED_BYTES));
+        if max_bytes < (64 << 10) {
+            return None;
+        }
+        let mut frame_offsets = match AcVec::with_capacity_in(frames + 1, allocator.clone()) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = crate::allocator::take_last_alloc_error();
+                return None;
+            }
+        };
+        let mut total = 0usize;
+        for f in 0..frames {
+            if frame_offsets.push(total as u32).is_err() {
+                let _ = crate::allocator::take_last_alloc_error();
+                return None;
+            }
+            let max_rows = starts[f + 1].saturating_sub(starts[f]) as usize;
+            let segs = max_rows.div_ceil(SHARED_SEG_ROWS);
+            total = total.checked_add(segs)?;
+            if total > MAX_SHARED_SEGMENTS {
+                return None;
+            }
+        }
+        if frame_offsets.push(total as u32).is_err() {
+            let _ = crate::allocator::take_last_alloc_error();
+            return None;
+        }
+        if total == 0 {
+            return None;
+        }
+        let slot_bytes =
+            total.saturating_mul(size_of::<OnceLock<Box<SegmentSummary, QdbAllocator>>>());
+        if slot_bytes >= max_bytes || !allocator.has_room(slot_bytes) {
+            return None;
+        }
+        let mut slots = match AcVec::with_capacity_in(total, allocator.clone()) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = crate::allocator::take_last_alloc_error();
+                return None;
+            }
+        };
+        for _ in 0..total {
+            if slots.push(OnceLock::new()).is_err() {
+                let _ = crate::allocator::take_last_alloc_error();
+                return None;
+            }
+        }
+        Some(Self {
+            key_col,
+            key_kind,
+            frame_offsets,
+            slots,
+            bytes_used: AtomicUsize::new(slot_bytes),
+            max_bytes,
+        })
+    }
+
+    #[inline(always)]
+    fn slot_index(&self, frame: usize, seg_idx: usize) -> Option<usize> {
+        let start = *self.frame_offsets.get(frame)? as usize;
+        let end = *self.frame_offsets.get(frame + 1)? as usize;
+        let idx = start.checked_add(seg_idx)?;
+        (idx < end).then_some(idx)
+    }
+}
 
 /// A frame of a table, as the caller describes it.
 #[repr(C)]
@@ -95,18 +443,41 @@ pub struct Table {
     /// A time that no row of each frame is after, or [`i64::MAX`] when unknown.
     last_times: AcVec<AtomicI64>,
     states: AcVec<AtomicU8>,
+    /// Actual row count observed when each frame was opened, or `u64::MAX` while unknown.
+    actual_rows: AcVec<AtomicU64>,
     /// The first place of each frame, and behind them the end of the last one.
     starts: AcVec<u64>,
     /// The symbol map of each key column, `None` for one that is no SYMBOL.
     symbols: AcVec<Option<Translator<SymbolMap>>>,
+    /// First driver ID observed searching this table (0 = none yet).
+    first_driver: AtomicU64,
+    /// Set to `true` once at least two distinct drivers search this table.
+    is_multi_driver: AtomicBool,
+    /// Lazily allocated shared segment summaries for multi-driver unfiltered keyed searches.
+    shared_segments: OnceLock<Option<SharedSegments>>,
 }
 
 impl Renew for Table {
     fn renew(&mut self, excess: &mut Excess) {
         self.clear();
-        let Self { first_times, last_times, states, starts, symbols } = self;
+        let Self {
+            first_times,
+            last_times,
+            states,
+            actual_rows,
+            starts,
+            symbols,
+            ..
+        } = self;
         renew_all(
-            &mut [first_times, last_times, states, starts, symbols],
+            &mut [
+                first_times,
+                last_times,
+                states,
+                actual_rows,
+                starts,
+                symbols,
+            ],
             excess,
         );
     }
@@ -126,8 +497,12 @@ impl Table {
             first_times: AcVec::with_capacity_in(frames.len(), allocator.clone())?,
             last_times: AcVec::with_capacity_in(frames.len(), allocator.clone())?,
             states: AcVec::with_capacity_in(frames.len(), allocator.clone())?,
+            actual_rows: AcVec::with_capacity_in(frames.len(), allocator.clone())?,
             starts: AcVec::with_capacity_in(frames.len() + 1, allocator.clone())?,
             symbols: AcVec::with_capacity_in(symbols.len(), allocator.clone())?,
+            first_driver: AtomicU64::new(0),
+            is_multi_driver: AtomicBool::new(false),
+            shared_segments: OnceLock::new(),
         };
         // SAFETY: forwarded to the caller.
         unsafe { table.reset(frames, symbols) }?;
@@ -136,9 +511,13 @@ impl Table {
 
     /// Drops frame metadata and symbol map pointers while keeping vector capacities.
     pub fn clear(&mut self) {
+        self.shared_segments.take();
+        self.first_driver.store(0, Ordering::Relaxed);
+        self.is_multi_driver.store(false, Ordering::Relaxed);
         self.first_times.clear();
         self.last_times.clear();
         self.states.clear();
+        self.actual_rows.clear();
         self.starts.clear();
         self.symbols.clear();
     }
@@ -157,6 +536,7 @@ impl Table {
         self.first_times.reserve(frames.len())?;
         self.last_times.reserve(frames.len())?;
         self.states.reserve(frames.len())?;
+        self.actual_rows.reserve(frames.len())?;
         self.starts.reserve(frames.len() + 1)?;
         self.symbols.reserve(symbols.len())?;
         let (mut rows, mut first_time) = (0, i64::MIN);
@@ -173,6 +553,7 @@ impl Table {
             self.last_times.push(AtomicI64::new(last_time))?;
             self.states
                 .push(AtomicU8::new(if is_exact { KNOWN } else { UNKNOWN }))?;
+            self.actual_rows.push(AtomicU64::new(u64::MAX))?;
             self.starts.push(rows)?;
             rows = rows
                 .checked_add(frame.rows)
@@ -252,10 +633,208 @@ impl Table {
         Place::Nowhere
     }
 
+    /// Records that driver `id` is searching this table; enables shared segments once 2+ drivers participate.
+    #[inline(always)]
+    pub(crate) fn register_driver(&self, id: u64) {
+        if self.is_multi_driver.load(Ordering::Relaxed) {
+            return;
+        }
+        let first = self.first_driver.load(Ordering::Relaxed);
+        if first == id {
+            return;
+        }
+        if first == 0 {
+            if let Err(other) =
+                self.first_driver
+                    .compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                if other != id {
+                    self.is_multi_driver.store(true, Ordering::Release);
+                }
+            }
+        } else {
+            self.is_multi_driver.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_multi_driver(&self) -> bool {
+        self.is_multi_driver.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub(crate) fn allocator(&self) -> &QdbAllocator {
+        self.starts.allocator()
+    }
+
+    #[inline(always)]
+    pub(crate) fn actual_rows(&self, frame: usize) -> Option<u64> {
+        let rows = self.actual_rows.get(frame)?.load(Ordering::Acquire);
+        (rows != u64::MAX).then_some(rows)
+    }
+
+    fn shared_for(&self, key_col: u32, key_kind: SegmentKeyKind) -> Option<&SharedSegments> {
+        let shared = self
+            .shared_segments
+            .get_or_init(|| {
+                SharedSegments::try_new(&self.starts, key_col, key_kind, self.starts.allocator())
+            })
+            .as_ref()?;
+        (shared.key_col == key_col && shared.key_kind == key_kind).then_some(shared)
+    }
+
+    /// Returns whether segment `(frame, seg_idx)` is still unpublished and within memory budget.
+    pub(crate) fn needs_segment(
+        &self,
+        frame: usize,
+        seg_idx: usize,
+        key_col: u32,
+        key_kind: SegmentKeyKind,
+    ) -> bool {
+        if !self.is_multi_driver() {
+            return false;
+        }
+        let Some(shared) = self.shared_for(key_col, key_kind) else {
+            return false;
+        };
+        let Some(slot_idx) = shared.slot_index(frame, seg_idx) else {
+            return false;
+        };
+        shared.slots[slot_idx].get().is_none()
+            && shared.bytes_used.load(Ordering::Relaxed) < shared.max_bytes
+    }
+
+    /// Publishes `summary` into segment `(frame, seg_idx)` lock-free if not already present and within budget.
+    pub(crate) fn publish_segment(
+        &self,
+        frame: usize,
+        seg_idx: usize,
+        key_col: u32,
+        key_kind: SegmentKeyKind,
+        summary: Box<SegmentSummary, QdbAllocator>,
+    ) {
+        let Some(shared) = self.shared_for(key_col, key_kind) else {
+            return;
+        };
+        let Some(slot_idx) = shared.slot_index(frame, seg_idx) else {
+            return;
+        };
+        let bytes = summary.bytes;
+        let prev = shared.bytes_used.fetch_add(bytes, Ordering::AcqRel);
+        if prev.saturating_add(bytes) > shared.max_bytes {
+            shared.bytes_used.fetch_sub(bytes, Ordering::AcqRel);
+            return;
+        }
+        if shared.slots[slot_idx].set(summary).is_err() {
+            // Another driver won the race; drop our duplicate and restore the counter.
+            shared.bytes_used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    /// Returns a published segment ending at `cursor` (after snapping empty frame slack when
+    /// `actual_rows` is known) whose start is `>= min_start`.
+    pub(crate) fn published_segment_ending_at(
+        &self,
+        cursor: u64,
+        min_start: u64,
+        key_col: u32,
+        key_kind: SegmentKeyKind,
+    ) -> Option<(u64, &SegmentSummary)> {
+        let shared = self.shared_segments.get()?.as_ref()?;
+        if shared.key_col != key_col || shared.key_kind != key_kind || cursor == 0 {
+            return None;
+        }
+        let frame = self.frame_of(cursor - 1);
+        let frame_start = self.start(frame);
+        let actual = self.actual_rows(frame)?;
+        let snapped = cursor.min(frame_start + actual);
+        if snapped <= frame_start {
+            return None;
+        }
+        let rel_end = (snapped - frame_start) as usize;
+        let seg_idx = (rel_end - 1) / SHARED_SEG_ROWS;
+        let slot_idx = shared.slot_index(frame, seg_idx)?;
+        let seg = shared.slots[slot_idx].get()?.as_ref();
+        let seg_start = frame_start + seg.start_row as u64;
+        if seg.frame == frame && seg.end_row as usize == rel_end && seg_start >= min_start {
+            Some((snapped, seg))
+        } else {
+            None
+        }
+    }
+
+    /// Returns whether any published segment exists strictly before `rel_row` inside `frame`,
+    /// or at the end of `frame - 1`.
+    pub(crate) fn has_published_before(
+        &self,
+        frame: usize,
+        rel_row: usize,
+        key_col: u32,
+        key_kind: SegmentKeyKind,
+    ) -> bool {
+        let Some(Some(shared)) = self.shared_segments.get() else {
+            return false;
+        };
+        if shared.key_col != key_col || shared.key_kind != key_kind {
+            return false;
+        }
+        if let Some(prev_seg) = (rel_row / SHARED_SEG_ROWS).checked_sub(1) {
+            if let Some(slot_idx) = shared.slot_index(frame, prev_seg) {
+                if shared.slots[slot_idx].get().is_some() {
+                    return true;
+                }
+            }
+        }
+        if let Some(prev_frame) = frame.checked_sub(1) {
+            let start = *shared.frame_offsets.get(prev_frame).unwrap_or(&0) as usize;
+            let end = *shared.frame_offsets.get(prev_frame + 1).unwrap_or(&0) as usize;
+            if end > start && shared.slots[end - 1].get().is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// When `cursor` lies mid-segment inside `frame`, returns the end place of the immediately
+    /// preceding published segment within `frame` (if any and its start is `>= min_start`) so
+    /// backward scans land cleanly on its boundary.
+    pub(crate) fn nearest_published_end_below(
+        &self,
+        cursor: u64,
+        min_start: u64,
+        key_col: u32,
+        key_kind: SegmentKeyKind,
+    ) -> Option<u64> {
+        let shared = self.shared_segments.get()?.as_ref()?;
+        if shared.key_col != key_col || shared.key_kind != key_kind || cursor == 0 {
+            return None;
+        }
+        let frame = self.frame_of(cursor - 1);
+        let frame_start = self.start(frame);
+        let rel = (cursor - frame_start) as usize;
+        if rel == 0 {
+            return None;
+        }
+        let cur_seg = (rel - 1) / SHARED_SEG_ROWS;
+        let prev_seg = cur_seg.checked_sub(1)?;
+        let slot_idx = shared.slot_index(frame, prev_seg)?;
+        let seg = shared.slots[slot_idx].get()?.as_ref();
+        let seg_start = frame_start + seg.start_row as u64;
+        let seg_end = frame_start + seg.end_row as u64;
+        (seg_end < cursor && seg_start >= min_start).then_some(seg_end)
+    }
+
     /// Tells all drivers that the first and last rows of a frame have times `first` and `last`,
     /// or that they need no row of it, even if one of them opened it before: it had no memory to
     /// test the filter.
-    fn learn(&self, frame: usize, first: Option<i64>, last: Option<i64>) -> KernelResult<()> {
+    fn learn(
+        &self,
+        frame: usize,
+        first: Option<i64>,
+        last: Option<i64>,
+        rows: u64,
+    ) -> KernelResult<()> {
+        self.actual_rows[frame].store(rows, Ordering::Release);
         match self.states[frame].load(Ordering::Relaxed) {
             EMPTY => return Ok(()),
             KNOWN if first.is_some() => {
@@ -424,7 +1003,7 @@ impl Frame {
             return Err(KernelError::invalid("a frame without a bit for each row"));
         }
         if rows == 0 {
-            table.learn(number, None, None)?;
+            table.learn(number, None, None, 0)?;
             self.number = Some(number);
             return Ok(());
         }
@@ -448,7 +1027,12 @@ impl Frame {
         // frame.
         let ptr = unsafe { (times.data as *const i64).add(times.identity_start as usize) };
         let values = unsafe { slice::from_raw_parts(ptr, rows) };
-        table.learn(number, values.first().copied(), values.last().copied())?;
+        table.learn(
+            number,
+            values.first().copied(),
+            values.last().copied(),
+            rows as u64,
+        )?;
         self.columns.clear();
         self.columns.extend_from_slice(columns)?;
         self.lasting.clear();

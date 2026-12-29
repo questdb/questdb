@@ -31,15 +31,23 @@
 //! The kernels compare the heads of a vector of rows at once and read the
 //! texts only of the lanes that stay open.
 
-use crate::allocator::AcVec;
+use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
+use crate::kernel::expr::errors::Fault;
+use crate::kernel::expr::input::{
+    fail_column_errors, load_pattern_matches_cached, ColumnDesc, DictBitCache, PatternHead,
+    TextPred,
+};
 use crate::kernel::expr::ops::kernels::{boolean, splat, LANES, V};
 use crate::kernel::expr::ops::membership::{
     constant_varchar_equality, spelling_equality, text_equality,
 };
+use crate::kernel::expr::ops::pattern::search::{equals_folded, fold_of, SearchEncoding};
 use crate::kernel::expr::ops::text::kernels::{
     binary_lengths, heads, is_ascii, is_null, keys, lengths, longer_than, map1, map2, settle, Views,
 };
+use crate::kernel::expr::ops::text::unicode::TO_LOWER;
+use crate::kernel::expr::ops::text::units::Units;
 use crate::kernel::expr::ops::text::utf::{
     compare_utf16, equal_ascii, equal_bytes, equal_encodings,
 };
@@ -47,11 +55,13 @@ use crate::kernel::expr::ops::text::{
     constant_length, is_constant, is_null_constant, reads_as_text, text_arg,
 };
 use crate::kernel::expr::ops::{convert_arg, set_conversion, Family};
+use crate::kernel::expr::prepared::{Prepared, PreparedKernel, SetupCx};
 use crate::kernel::expr::program::{flags, Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op, Scope};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{Vector, MAX_WIDTH};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
+use crate::kernel::simd::Simd as Isa;
 use std::cmp::Ordering;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::SimdUint;
@@ -149,6 +159,347 @@ fn resolve(
         (false, SqlType::VARCHAR) => kernel([less::<Utf8, false>, less::<Utf8, true>]),
         (false, _) => kernel([less::<Utf16, false>, less::<Utf16, true>]),
     }))
+}
+
+/// Returns `Some(true)` if `const_bytes` is a non-null lowercase-only ASCII constant suitable for
+/// fusing `LOWER(col) = const` into a direct case-insensitive column scan.
+pub(crate) fn is_lowercase_ascii_constant(ty: SqlType, bytes: &[u8]) -> bool {
+    match ty.tag() {
+        tag::VARCHAR => bytes.iter().all(|&b| b < 0x80 && !b.is_ascii_uppercase()),
+        tag::STRING => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|&[lo, hi]| hi == 0 && lo < 0x80 && !lo.is_ascii_uppercase()),
+        _ => false,
+    }
+}
+
+/// Prepared `LOWER(col) = 'ascii_lower'` kernel avoiding per-row text lowercasing and arena writes.
+///
+/// Exact across all Unicode code points: handles `U+0130` (`'i'`) and `U+212A` (`'k'`) via full
+/// `TO_LOWER` fallback whenever the target contains `'i'` or `'k'` and the row is non-ASCII.
+struct LowerEqAscii<E: SearchEncoding> {
+    target: Option<AcVec<u8>>,
+    folds: AcVec<u8>,
+    has_special: bool,
+    column_head: PatternHead,
+    _encoding: std::marker::PhantomData<fn() -> E>,
+}
+
+pub(crate) fn prepare_lower_eq_ascii<E: SearchEncoding + Units + 'static>(
+    cx: &SetupCx,
+    args: &Args,
+) -> Result<Prepared, Fault> {
+    let arg_ty = args.ty(1)?;
+    let view = args.get(1)?.first::<View>()?;
+    if view.is_null() {
+        return Ok(Prepared::new(
+            LowerEqAscii::<E> {
+                target: None,
+                folds: AcVec::new_in(cx.allocator.clone()),
+                has_special: false,
+                column_head: PatternHead::new(0, 0, 0, true, 0, 0),
+                _encoding: std::marker::PhantomData,
+            },
+            cx.allocator,
+        )?);
+    }
+    let mut target = AcVec::new_in(cx.allocator.clone());
+    let mut folds = AcVec::new_in(cx.allocator.clone());
+    let mut ok = true;
+    let mut count_i = 0usize;
+    let mut count_k = 0usize;
+    if arg_ty.tag() == tag::VARCHAR {
+        // SAFETY: setup evaluated arg 1 as `VARCHAR`.
+        let bytes = unsafe { view.units::<Utf8>() };
+        target.reserve(bytes.len())?;
+        folds.reserve(bytes.len())?;
+        for &b in bytes {
+            if b >= 0x80 || b.is_ascii_uppercase() {
+                ok = false;
+                break;
+            }
+            count_i += usize::from(b == b'i');
+            count_k += usize::from(b == b'k');
+            target.push(b)?;
+            folds.push(fold_of(b))?;
+        }
+    } else {
+        // SAFETY: setup evaluated arg 1 as `STRING`.
+        let units = unsafe { view.units::<Utf16>() };
+        target.reserve(units.len())?;
+        folds.reserve(units.len())?;
+        for &[lo, hi] in units {
+            if hi != 0 || lo >= 0x80 || lo.is_ascii_uppercase() {
+                ok = false;
+                break;
+            }
+            count_i += usize::from(lo == b'i');
+            count_k += usize::from(lo == b'k');
+            target.push(lo)?;
+            folds.push(fold_of(lo))?;
+        }
+    }
+    if !ok {
+        return Ok(Prepared::new(
+            LowerEqAscii::<E> {
+                target: None,
+                folds,
+                has_special: false,
+                column_head: PatternHead::new(0, 0, 0, true, 0, 0),
+                _encoding: std::marker::PhantomData,
+            },
+            cx.allocator,
+        )?);
+    }
+    let has_special = count_i > 0 || count_k > 0;
+    let len = target.len();
+    let is_utf8 = E::TYPE.tag() == tag::VARCHAR;
+    let column_head = if is_utf8 {
+        if !has_special {
+            let prefix_bytes = len.min(6);
+            let mut raw_p = [0u8; 8];
+            let mut raw_f = [0u8; 8];
+            for idx in 0..prefix_bytes {
+                raw_p[idx] = target[idx];
+                raw_f[idx] = folds[idx];
+            }
+            PatternHead::new(
+                len,
+                len,
+                prefix_bytes,
+                len <= 6,
+                u64::from_le_bytes(raw_p),
+                u64::from_le_bytes(raw_f),
+            )
+        } else {
+            // U+0130 (Latin capital I with dot above) is 2 UTF-8 bytes (+1) and
+            // U+212A (Kelvin sign) is 3 UTF-8 bytes (+2).
+            let max_bytes = len.saturating_add(count_i).saturating_add(count_k * 2);
+            PatternHead::new(len, max_bytes, 0, false, 0, 0)
+        }
+    } else if !has_special {
+        let prefix_units = len.min(2);
+        let mut raw_p = [0u8; 8];
+        let mut raw_f = [0u8; 8];
+        for idx in 0..prefix_units {
+            raw_p[idx * 2] = target[idx];
+            raw_f[idx * 2] = folds[idx];
+        }
+        PatternHead::new(
+            len,
+            len,
+            prefix_units * 2,
+            len <= 2,
+            u64::from_le_bytes(raw_p),
+            u64::from_le_bytes(raw_f),
+        )
+    } else {
+        PatternHead::new(len, len, 0, false, 0, 0)
+    };
+    Ok(Prepared::new(
+        LowerEqAscii::<E> {
+            target: Some(target),
+            folds,
+            has_special,
+            column_head,
+            _encoding: std::marker::PhantomData,
+        },
+        cx.allocator,
+    )?)
+}
+
+struct LowerEqPred<'a, E: SearchEncoding> {
+    target: &'a [u8],
+    folds: &'a [u8],
+    has_special: bool,
+    _encoding: std::marker::PhantomData<fn() -> E>,
+}
+
+impl<E: SearchEncoding> Clone for LowerEqPred<'_, E> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E: SearchEncoding> Copy for LowerEqPred<'_, E> {}
+
+impl<E: SearchEncoding> TextPred<E::Unit> for LowerEqPred<'_, E> {
+    #[inline(always)]
+    fn test<S: Isa>(self, simd: S, units: &[E::Unit], is_ascii: bool) -> bool {
+        if E::TYPE.tag() == tag::VARCHAR {
+            let bytes = E::bytes(units);
+            if is_ascii {
+                return bytes.len() == self.target.len()
+                    && equals_folded(simd, bytes, self.target, self.folds);
+            }
+            if !self.has_special {
+                return bytes.len() == self.target.len()
+                    && equals_folded(simd, bytes, self.target, self.folds);
+            }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return false;
+            };
+            let mut idx = 0usize;
+            for unit in text.encode_utf16() {
+                if idx >= self.target.len() || TO_LOWER.map(unit) != self.target[idx] as u16 {
+                    return false;
+                }
+                idx += 1;
+            }
+            idx == self.target.len()
+        } else {
+            let utf16 = crate::kernel::expr::view::units_of::<Utf16>(E::bytes(units));
+            if utf16.len() != self.target.len() {
+                return false;
+            }
+            if !self.has_special {
+                for ((&u, &t), &f) in utf16.iter().zip(self.target).zip(self.folds) {
+                    if u[1] != 0 || (u[0] | f) != t {
+                        return false;
+                    }
+                }
+                true
+            } else {
+                for (&u, &t) in utf16.iter().zip(self.target) {
+                    if TO_LOWER.map(u16::from_le_bytes(u)) != t as u16 {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+impl<E: SearchEncoding + Units + 'static> PreparedKernel for LowerEqAscii<E> {
+    type Scratch = DictBitCache;
+
+    fn reads_operands(&self) -> bool {
+        self.target.is_some()
+    }
+
+    fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<DictBitCache> {
+        Ok(DictBitCache::new(allocator.clone()))
+    }
+
+    fn open(
+        &self,
+        scratch: &mut DictBitCache,
+        _services: &crate::kernel::expr::services::Services,
+    ) -> KernelResult<()> {
+        scratch.clear();
+        Ok(())
+    }
+
+    fn renew(&self, scratch: &mut DictBitCache, excess: &mut crate::kernel::lists::Excess) -> bool {
+        scratch.renew(excess)
+    }
+
+    fn run(
+        &self,
+        cx: &mut Cx,
+        args: &Args,
+        _: &mut DictBitCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let Some(target) = self.target.as_deref() else {
+            return out.set_scalar(0u8);
+        };
+        let texts = args.get(0)?;
+        let views = texts.per_row::<View>(cx.rows)?;
+        let eval_row = |row: usize| -> u8 {
+            let view = views.at(row);
+            if view.is_null() {
+                return 0;
+            }
+            // SAFETY: selected row holds a valid view in encoding `E`.
+            let units = unsafe { view.units::<E>() };
+            if E::TYPE.tag() == tag::VARCHAR {
+                let bytes = E::bytes(units);
+                if view.is_ascii() || !self.has_special {
+                    return (bytes.len() == target.len()
+                        && bytes
+                            .iter()
+                            .zip(target)
+                            .zip(self.folds.iter())
+                            .all(|((&b, &t), &f)| (b | f) == t)) as u8;
+                }
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    return 0;
+                };
+                let mut idx = 0usize;
+                for u in text.encode_utf16() {
+                    if idx >= target.len() || TO_LOWER.map(u) != target[idx] as u16 {
+                        return 0;
+                    }
+                    idx += 1;
+                }
+                (idx == target.len()) as u8
+            } else {
+                let utf16 = crate::kernel::expr::view::units_of::<Utf16>(E::bytes(units));
+                if utf16.len() != target.len() {
+                    return 0;
+                }
+                if !self.has_special {
+                    utf16
+                        .iter()
+                        .zip(target)
+                        .zip(self.folds.iter())
+                        .all(|((&u, &t), &f)| u[1] == 0 && (u[0] | f) == t)
+                        as u8
+                } else {
+                    utf16
+                        .iter()
+                        .zip(target)
+                        .all(|(&u, &t)| TO_LOWER.map(u16::from_le_bytes(u)) == t as u16)
+                        as u8
+                }
+            }
+        };
+        if texts.is_scalar() {
+            return out.set_scalar(eval_row(0));
+        }
+        let dst = out.dense::<u8>(cx.rows)?;
+        cx.sel.for_each(|row| dst[row] = eval_row(row));
+        Ok(())
+    }
+
+    unsafe fn run_on(
+        &self,
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        cache: &mut DictBitCache,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        let Some(target) = self.target.as_deref() else {
+            out.set_scalar(0u8)?;
+            // SAFETY: forwarded to the caller.
+            return unsafe { fail_column_errors(desc, column, cx) };
+        };
+        let pred = LowerEqPred::<E> {
+            target,
+            folds: &self.folds,
+            has_special: self.has_special,
+            _encoding: std::marker::PhantomData,
+        };
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            load_pattern_matches_cached::<E, false>(
+                desc,
+                column,
+                cx,
+                self.column_head,
+                pred,
+                #[inline(always)]
+                |_: &[E::Unit]| true,
+                Some(cache),
+                out,
+            )
+        }
+    }
 }
 
 /// The equality of argument `key` with the other one, if that is a text that no row changes.

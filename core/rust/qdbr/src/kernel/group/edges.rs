@@ -46,6 +46,7 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::heap::Heap;
+use crate::kernel::agg::{SharedStates, States};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::group::hash::new_heaps;
@@ -55,15 +56,73 @@ use crate::kernel::group::table::{merge_states, GroupRun, Groups, Merging, Store
 use crate::kernel::key_columns::has_same_key;
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::{pop, renew_room, Excess, Renew};
-use crate::kernel::row_store::RowArray;
+use crate::kernel::row_store::{copy_row, RowArray};
 use crate::kernel::simd::Tier;
 use crate::kernel::BATCH_ROWS;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What the groups of a [`Piece`] point at.
 struct Memory {
-    _heaps: AcVec<Heap>,
-    _texts: Arena,
+    heaps: AcVec<Heap>,
+    texts: Arena,
+}
+
+/// Owned and shared backing memory of a [`Piece`].
+///
+/// Exclusive per-aggregate `owned` heaps allow subsequent merges to grow in place inside the
+/// larger piece's heap and drop the smaller piece's heap immediately instead of accumulating
+/// every morsel's heaps until a long bucket finishes.
+struct PieceMemory {
+    owned: Option<AcVec<Heap>>,
+    shared: AcVec<Arc<Memory, QdbAllocator>>,
+}
+
+impl PieceMemory {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            owned: None,
+            shared: AcVec::new_in(allocator.clone()),
+        }
+    }
+
+    /// Unwraps any exclusively referenced `Arc<Memory>` carrying heaps (and no retained key
+    /// texts) into `self.owned` so in-place merge and cross-morsel borrowing can reclaim memory
+    /// immediately without allocating.
+    fn promote_owned(&mut self) {
+        if self.owned.is_some() {
+            return;
+        }
+        let mut idx = 0;
+        while idx < self.shared.len() {
+            if self.shared[idx].heaps.is_empty() || self.shared[idx].texts.taken() > 0 {
+                idx += 1;
+                continue;
+            }
+            if Arc::strong_count(&self.shared[idx]) != 1 {
+                break;
+            }
+            let last = self.shared.len() - 1;
+            self.shared.swap(idx, last);
+            let Some(arc) = pop(&mut self.shared) else {
+                break;
+            };
+            match Arc::try_unwrap(arc) {
+                Ok(Memory { heaps, .. }) => {
+                    self.owned = Some(heaps);
+                    break;
+                }
+                Err(arc) => {
+                    // Capacity was just freed by pop(), so pushing it back cannot fail.
+                    let _ = self.shared.push(arc);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn has_shared_heaps(&self) -> bool {
+        self.shared.iter().any(|mem| !mem.heaps.is_empty())
+    }
 }
 
 /// Heaps that a driver left for new ones.
@@ -140,10 +199,13 @@ pub(super) enum Held {
     /// A bucket whose update or merge failed with a query error. It holds no groups and only
     /// carries `Piece::bucket` so earlier morsels with a different bucket still close and emit.
     Failed,
+    /// A placeholder left behind when another driver borrowed this open bucket's exclusive state
+    /// to keep accumulating directly across consecutive morsels of a long bucket.
+    Borrowed,
 }
 
 impl Held {
-    fn run(&self) -> GroupRun {
+    pub(super) fn run(&self) -> GroupRun {
         match self {
             Held::Single { state, size } => GroupRun {
                 rows: 1,
@@ -154,7 +216,7 @@ impl Held {
             },
             Held::Rows(rows) => rows.run(),
             Held::Table(table) => table.run(),
-            Held::Failed => GroupRun::EMPTY,
+            Held::Failed | Held::Borrowed => GroupRun::EMPTY,
         }
     }
 
@@ -163,7 +225,7 @@ impl Held {
             Held::Single { state, .. } => state.as_mut_ptr() as u64,
             Held::Rows(rows) => rows.states.row(0),
             Held::Table(table) => table.states().row(0),
-            Held::Failed => 0,
+            Held::Failed | Held::Borrowed => 0,
         }
     }
 }
@@ -173,7 +235,7 @@ pub(super) struct Piece {
     /// The key of the bucket.
     pub bucket: BucketKey,
     groups: Held,
-    memory: AcVec<Arc<Memory, QdbAllocator>>,
+    memory: PieceMemory,
 }
 
 impl Piece {
@@ -185,7 +247,11 @@ impl Piece {
         matches!(self.groups, Held::Failed)
     }
 
-    fn failed(bucket: BucketKey, memory: AcVec<Arc<Memory, QdbAllocator>>) -> Self {
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self.groups, Held::Borrowed)
+    }
+
+    fn failed(bucket: BucketKey, memory: PieceMemory) -> Self {
         Self { bucket, groups: Held::Failed, memory }
     }
 }
@@ -298,10 +364,13 @@ impl StreamGrouping {
                     2
                 };
                 if other.is_complete() {
-                    let piece = slot
-                        .take()
-                        .and_then(|other| other.piece)
-                        .filter(|piece| !piece.is_failed());
+                    let piece = slot.take().and_then(|other| other.piece);
+                    if piece.as_ref().is_some_and(Piece::is_borrowed) {
+                        return Err(KernelError::invalid(
+                            "borrowed stream group piece completed without its continuation",
+                        ));
+                    }
+                    let piece = piece.filter(|piece| !piece.is_failed());
                     if place == 0 || query_error.is_none() {
                         complete[place] = piece;
                     }
@@ -309,6 +378,11 @@ impl StreamGrouping {
             }
             let Some(other) = same else {
                 if run.is_complete() {
+                    if run.piece.as_ref().is_some_and(Piece::is_borrowed) {
+                        return Err(KernelError::invalid(
+                            "borrowed stream group piece completed without its continuation",
+                        ));
+                    }
                     if query_error.is_none() {
                         complete[1] = run.piece.filter(|piece| !piece.is_failed());
                     }
@@ -336,26 +410,18 @@ impl StreamGrouping {
                     exchange.recycle_piece(dropped);
                     (Some(Piece::failed(failed.bucket, failed.memory)), None)
                 }
+                (Some(left), Some(right)) if left.is_borrowed() => {
+                    exchange.recycle_piece(left);
+                    (Some(right), right_edge)
+                }
+                (Some(left), Some(right)) if right.is_borrowed() => {
+                    exchange.recycle_piece(right);
+                    (Some(left), right_edge)
+                }
                 (Some(left), Some(right)) => {
-                    let Piece { bucket, groups, memory: left_memory } = left;
-                    let Piece {
-                        bucket: right_bucket,
-                        groups: right_groups,
-                        memory: right_memory,
-                    } = right;
-                    drop(right_bucket);
-                    // SAFETY: the pieces are complete, this is the only use of their states, and
-                    // what they point at (`left_memory` and `right_memory`) stays live across the
-                    // merge and with the result.
-                    let merged =
-                        unsafe { exchange.merge_groups(&spec.groups, groups, right_groups) };
-                    match merged {
-                        Ok(groups) => {
-                            let memory =
-                                exchange.merge_memory(&spec.groups, left_memory, right_memory)?;
-                            (Some(Piece { bucket, groups, memory }), right_edge)
-                        }
-                        Err(error) if error.is_query() => {
+                    match unsafe { exchange.merge_pieces(&spec.groups, left, right) } {
+                        Ok(merged) => (Some(merged), right_edge),
+                        Err((error, bucket, left_memory)) if error.is_query() => {
                             if query_error.is_none() {
                                 query_error = Some(error);
                             }
@@ -364,7 +430,7 @@ impl StreamGrouping {
                             }
                             (Some(Piece::failed(bucket, left_memory)), None)
                         }
-                        Err(error) => return Err(error),
+                        Err((error, _, _)) => return Err(error),
                     }
                 }
                 (Some(piece), None) | (None, Some(piece)) => {
@@ -375,6 +441,45 @@ impl StreamGrouping {
             };
             run = Run { left: left.left, right: right_boundary, piece };
         }
+    }
+
+    /// Borrows an open keyless bucket's exclusive accumulated state from an earlier waiting run
+    /// so a driver working on a later morsel of the same long bucket keeps updating one state per
+    /// driver instead of rebuilding and merging a fresh hash table on every morsel.
+    pub(super) fn take_open_state(
+        &self,
+        spec: &StreamSpec,
+        bucket_row: u64,
+        morsel: usize,
+    ) -> KernelResult<Option<(Held, AcVec<Heap>)>> {
+        let mut waiting = lock(&self.waiting)?;
+        for slot in waiting.iter_mut() {
+            let Some(run) = slot.as_mut() else {
+                continue;
+            };
+            if run.right != Some(morsel) {
+                continue;
+            }
+            let Some(piece) = run.piece.as_mut() else {
+                continue;
+            };
+            if piece.is_failed() || piece.is_borrowed() {
+                continue;
+            }
+            if !is_same_bucket_row(&spec.bucket, piece, bucket_row)? {
+                continue;
+            }
+            piece.memory.promote_owned();
+            if piece.memory.has_shared_heaps() || !piece.memory.shared.is_empty() {
+                continue;
+            }
+            let Some(heaps) = piece.memory.owned.take() else {
+                continue;
+            };
+            let held = std::mem::replace(&mut piece.groups, Held::Borrowed);
+            return Ok(Some((held, heaps)));
+        }
+        Ok(None)
     }
 
     /// Takes the last bucket of an input of `morsels` morsels, which all ended.
@@ -391,7 +496,7 @@ impl StreamGrouping {
         }
         Ok(last
             .and_then(|last| last.piece)
-            .filter(|piece| !piece.is_failed()))
+            .filter(|piece| !piece.is_failed() && !piece.is_borrowed()))
     }
 }
 
@@ -409,8 +514,12 @@ fn heaps_of_groups(spec: &GroupSpec, allocator: &QdbAllocator) -> KernelResult<A
 }
 
 fn is_same_bucket(key: &KeySpec, a: &Piece, b: &Piece) -> KernelResult<bool> {
-    let (a, b) = (a.bucket.row() as *const u8, b.bucket.row() as *const u8);
-    // SAFETY: both are keys of buckets, whose texts the pieces keep.
+    is_same_bucket_row(key, a, b.bucket.row())
+}
+
+fn is_same_bucket_row(key: &KeySpec, piece: &Piece, row: u64) -> KernelResult<bool> {
+    let (a, b) = (piece.bucket.row() as *const u8, row as *const u8);
+    // SAFETY: both are keys of buckets, whose texts the caller and piece keep.
     unsafe { has_same_key(&key.shape, &key.layout, a, b) }
 }
 
@@ -560,12 +669,53 @@ impl Exchange {
         Ok(())
     }
 
+    /// Whether no earlier `Former` heaps remain retained by this driver.
+    pub fn is_former_empty(&self) -> bool {
+        self.former.is_empty()
+    }
+
+    /// Replaces the driver's empty heaps with borrowed open-bucket heaps and recycles `held`.
+    pub fn install_borrowed(&mut self, heaps: AcVec<Heap>, held: Held) {
+        self.heaps = heaps;
+        self.first = 0;
+        self.recycle_held(held);
+    }
+
     /// Lets go of the former heaps that only the first `gone` groups of the morsel point at.
     pub fn drop_former(&mut self, gone: usize) {
         let former = self.former.iter();
         let count = former.take_while(|former| former.groups <= gone).count();
         self.former.rotate_left(count);
         self.former.truncate(self.former.len() - count);
+    }
+
+    /// Makes groups of the driver a piece with exclusive ownership of the driver's current heaps
+    /// (used when no remaining bucket in the morsel window references them).
+    pub fn owned_piece(
+        &mut self,
+        spec: &GroupSpec,
+        bucket: BucketKey,
+        groups: Held,
+        texts: Arena,
+    ) -> KernelResult<Piece> {
+        let allocator = self.former.allocator().clone();
+        let owned = if self.allocated() > 0 {
+            let fresh = heaps_of_groups(spec, &allocator)?;
+            Some(std::mem::replace(&mut self.heaps, fresh))
+        } else {
+            None
+        };
+        self.first = 0;
+        let mut shared = AcVec::new_in(allocator.clone());
+        if texts.taken() > 0 {
+            let texts = Memory { heaps: AcVec::new_in(allocator.clone()), texts };
+            shared.push(Arc::try_new_in(texts, allocator)?)?;
+        }
+        Ok(Piece {
+            bucket,
+            groups,
+            memory: PieceMemory { owned, shared },
+        })
     }
 
     /// Makes groups of the driver a piece, whose keys have the texts `texts`: those from the
@@ -579,69 +729,280 @@ impl Exchange {
     ) -> KernelResult<Piece> {
         let allocator = self.former.allocator();
         let former = self.former.iter().filter(|former| former.groups > first);
-        let mut memory = AcVec::new_in(allocator.clone());
-        memory.extend(former.map(|former| Arc::clone(&former.memory)))?;
+        let mut shared = AcVec::new_in(allocator.clone());
+        shared.extend(former.map(|former| Arc::clone(&former.memory)))?;
         if texts.taken() > 0 {
-            let texts = Memory {
-                _heaps: AcVec::new_in(allocator.clone()),
-                _texts: texts,
-            };
-            memory.push(Arc::try_new_in(texts, allocator.clone())?)?;
+            let texts = Memory { heaps: AcVec::new_in(allocator.clone()), texts };
+            shared.push(Arc::try_new_in(texts, allocator.clone())?)?;
         }
-        Ok(Piece { bucket, groups, memory })
+        Ok(Piece {
+            bucket,
+            groups,
+            memory: PieceMemory { owned: None, shared },
+        })
     }
 
     /// Makes a failed marker for `bucket`, whose key texts live in `texts`.
     pub fn failed_piece(&self, bucket: BucketKey, texts: Arena) -> KernelResult<Piece> {
         let allocator = self.former.allocator();
-        let mut memory = AcVec::new_in(allocator.clone());
+        let mut shared = AcVec::new_in(allocator.clone());
         if texts.taken() > 0 {
-            let texts = Memory {
-                _heaps: AcVec::new_in(allocator.clone()),
-                _texts: texts,
-            };
-            memory.push(Arc::try_new_in(texts, allocator.clone())?)?;
+            let texts = Memory { heaps: AcVec::new_in(allocator.clone()), texts };
+            shared.push(Arc::try_new_in(texts, allocator.clone())?)?;
         }
-        Ok(Piece::failed(bucket, memory))
+        Ok(Piece::failed(bucket, PieceMemory { owned: None, shared }))
+    }
+
+    /// Merges two boundary pieces in place into the larger piece's heap whenever both pieces have
+    /// exclusive heap ownership, freeing the smaller piece's heap immediately.
+    ///
+    /// # Safety
+    /// Both pieces belong to complete morsel intervals of the same bucket, and no other thread
+    /// accesses their states or exclusive heaps.
+    unsafe fn merge_pieces(
+        &mut self,
+        spec: &GroupSpec,
+        left: Piece,
+        right: Piece,
+    ) -> Result<Piece, (KernelError, BucketKey, PieceMemory)> {
+        let Piece { bucket, mut groups, memory: mut left_memory } = left;
+        let Piece {
+            bucket: right_bucket,
+            groups: mut right_groups,
+            memory: mut right_memory,
+        } = right;
+        drop(right_bucket);
+        let allocator = self.former.allocator().clone();
+        left_memory.promote_owned();
+        right_memory.promote_owned();
+
+        let both_exclusive = !left_memory.has_shared_heaps() && !right_memory.has_shared_heaps();
+        if both_exclusive && spec.keys.is_none() {
+            let result = unsafe {
+                self.merge_keyless_owned(
+                    spec,
+                    &mut groups,
+                    &mut right_groups,
+                    &mut left_memory.owned,
+                    right_memory.owned.take(),
+                )
+            };
+            self.recycle_held(right_groups);
+            // `right_bucket` was dropped and `right_memory` holds no shared heaps, so any
+            // retained key texts in `right_memory.shared` are no longer referenced.
+            drop(right_memory);
+            match result {
+                Ok(()) => return Ok(Piece { bucket, groups, memory: left_memory }),
+                Err(err) => return Err((err, bucket, left_memory)),
+            }
+        }
+
+        if both_exclusive && spec.keys.is_some() {
+            let mut dst_heaps = match left_memory.owned.take() {
+                Some(lh) => lh,
+                None => match heaps_of_groups(spec, &allocator) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        self.recycle_held(right_groups);
+                        return Err((err, bucket, left_memory));
+                    }
+                },
+            };
+            let mut src_heaps = right_memory.owned.take();
+            // Adopt `src_heaps`'s large blocks before merging so every existing key merged with
+            // `reown_on_merge = true` frees its replaced large blocks immediately, while any
+            // newly inserted key retains ownership of its large blocks on `dst_heaps`.
+            if let Some(src) = src_heaps.as_mut() {
+                for (dst, s) in dst_heaps.iter_mut().zip(src.iter_mut()) {
+                    if let Err(err) = dst.adopt_large(s) {
+                        left_memory.owned = Some(dst_heaps);
+                        self.recycle_held(right_groups);
+                        return Err((err, bucket, left_memory));
+                    }
+                }
+            }
+            for heap in dst_heaps.iter_mut() {
+                heap.reown_on_merge = true;
+            }
+            let merged =
+                unsafe { self.merge_keyed_with_heaps(spec, groups, right_groups, &mut dst_heaps) };
+            for heap in dst_heaps.iter_mut() {
+                heap.reown_on_merge = false;
+            }
+            match merged {
+                Ok((merged_groups, added_new_keys)) => {
+                    if added_new_keys {
+                        if let Some(src) = src_heaps.as_mut() {
+                            for (dst, s) in dst_heaps.iter_mut().zip(src.iter_mut()) {
+                                if let Err(err) = dst.adopt_chunks(s) {
+                                    left_memory.owned = Some(dst_heaps);
+                                    return Err((err, bucket, left_memory));
+                                }
+                            }
+                        }
+                        if let Err(err) = left_memory
+                            .shared
+                            .extend(right_memory.shared.iter().map(Arc::clone))
+                        {
+                            left_memory.owned = Some(dst_heaps);
+                            return Err((err.into(), bucket, left_memory));
+                        }
+                    }
+                    // When `right` added no new keys, every group in `right` was merged with
+                    // `reown_on_merge = true`, so dropping `src_heaps` and `right_memory` frees
+                    // all remaining small chunks and key-text arenas immediately.
+                    drop(src_heaps);
+                    drop(right_memory);
+                    left_memory.owned = (dst_heaps.iter().map(Heap::allocated).sum::<usize>() > 0)
+                        .then_some(dst_heaps);
+                    return Ok(Piece { bucket, groups: merged_groups, memory: left_memory });
+                }
+                Err(err) => {
+                    left_memory.owned = Some(dst_heaps);
+                    return Err((err, bucket, left_memory));
+                }
+            }
+        }
+
+        // Fallback when at least one side still shares heaps with a live driver window.
+        let merged = unsafe { self.merge_groups(spec, groups, right_groups) };
+        match merged {
+            Ok(groups) => match self.merge_memory(spec, left_memory, right_memory) {
+                Ok(memory) => Ok(Piece { bucket, groups, memory }),
+                Err(err) => Err((err, bucket, PieceMemory::new(&allocator))),
+            },
+            Err(err) => Err((err, bucket, left_memory)),
+        }
+    }
+
+    /// Merges two keyless boundary states directly into the larger per-aggregate heap and drops
+    /// the smaller heap immediately.
+    ///
+    /// # Safety
+    /// `left` and `right` hold valid keyless states for `spec`, exclusively accessed here.
+    unsafe fn merge_keyless_owned(
+        &mut self,
+        spec: &GroupSpec,
+        left: &mut Held,
+        right: &mut Held,
+        left_owned: &mut Option<AcVec<Heap>>,
+        right_owned: Option<AcVec<Heap>>,
+    ) -> KernelResult<()> {
+        let allocator = self.former.allocator().clone();
+        let left_addr = left.states_mut();
+        let right_addr = right.states_mut();
+        let left_addrs = [left_addr];
+        let right_addrs = [right_addr];
+        if left_owned.is_none() && right_owned.is_none() {
+            // SAFETY: both hold valid inline keyless states for `spec`; no growing heap is needed.
+            unsafe { merge_states(spec, &left_addrs, &right_addrs, &mut self.heaps) }?;
+            return Ok(());
+        }
+        let can_swap = !spec.merges_in_order;
+        let mut left_heaps = match left_owned.take() {
+            Some(heaps) => heaps,
+            None => heaps_of_groups(spec, &allocator)?,
+        };
+        let mut right_heaps = right_owned;
+        for (idx, aggregation) in spec.aggregations.iter().enumerate() {
+            let offset = aggregation.offset;
+            if !aggregation.aggregate.grows() {
+                let merged = unsafe {
+                    let into = States::new(&left_addrs, offset);
+                    let from = SharedStates::new(&right_addrs, offset);
+                    aggregation
+                        .aggregate
+                        .merge(into, from, &mut left_heaps[idx])
+                };
+                aggregation.located(merged)?;
+                continue;
+            }
+            let right_alloc = right_heaps
+                .as_ref()
+                .map_or(0, |heaps| heaps[idx].allocated());
+            let left_alloc = left_heaps[idx].allocated();
+            if can_swap && right_alloc > left_alloc {
+                if let Some(rh) = right_heaps.as_mut() {
+                    let dst_heap = &mut rh[idx];
+                    dst_heap.reown_on_merge = true;
+                    let merged = unsafe {
+                        let into = States::new(&right_addrs, offset);
+                        let from = SharedStates::new(&left_addrs, offset);
+                        aggregation.aggregate.merge(into, from, dst_heap)
+                    };
+                    dst_heap.reown_on_merge = false;
+                    aggregation.located(merged)?;
+                    let state_size = aggregation.aggregate.state_size();
+                    // SAFETY: both state rows hold `state_size` bytes at `offset`.
+                    unsafe {
+                        copy_row(right_addr + offset, left_addr + offset, state_size);
+                    }
+                    std::mem::swap(&mut left_heaps[idx], &mut rh[idx]);
+                    // Reclaim the old smaller heap immediately rather than waiting for loop end.
+                    rh[idx].clear(false);
+                    continue;
+                }
+            }
+            let dst_heap = &mut left_heaps[idx];
+            dst_heap.reown_on_merge = true;
+            let merged = unsafe {
+                let into = States::new(&left_addrs, offset);
+                let from = SharedStates::new(&right_addrs, offset);
+                aggregation.aggregate.merge(into, from, dst_heap)
+            };
+            dst_heap.reown_on_merge = false;
+            aggregation.located(merged)?;
+            if let Some(rh) = right_heaps.as_mut() {
+                rh[idx].clear(false);
+            }
+        }
+        drop(right_heaps);
+        let total: usize = left_heaps.iter().map(Heap::allocated).sum();
+        *left_owned = (total > 0).then_some(left_heaps);
+        Ok(())
     }
 
     /// Combines the owned memory of two merged pieces along with any heaps allocated during merge.
     fn merge_memory(
         &mut self,
         spec: &GroupSpec,
-        left: AcVec<Arc<Memory, QdbAllocator>>,
-        right: AcVec<Arc<Memory, QdbAllocator>>,
-    ) -> KernelResult<AcVec<Arc<Memory, QdbAllocator>>> {
-        let (mut memory, other) = if left.len() < right.len() {
-            (right, left)
-        } else {
-            (left, right)
-        };
-        memory.extend(other.iter().map(Arc::clone))?;
-        if let Some(own) = self.take_heaps(spec)? {
-            memory.push(own)?;
+        mut left: PieceMemory,
+        mut right: PieceMemory,
+    ) -> KernelResult<PieceMemory> {
+        let allocator = self.former.allocator().clone();
+        if let Some(heaps) = left.owned.take() {
+            let mem = Memory { heaps, texts: Arena::new(allocator.clone()) };
+            left.shared.push(Arc::try_new_in(mem, allocator.clone())?)?;
         }
-        Ok(memory)
+        if let Some(heaps) = right.owned.take() {
+            let mem = Memory { heaps, texts: Arena::new(allocator.clone()) };
+            right
+                .shared
+                .push(Arc::try_new_in(mem, allocator.clone())?)?;
+        }
+        let (mut shared, other) = if left.shared.len() < right.shared.len() {
+            (right.shared, left.shared)
+        } else {
+            (left.shared, right.shared)
+        };
+        shared.extend(other.iter().map(Arc::clone))?;
+        if let Some(own) = self.take_heaps(spec)? {
+            shared.push(own)?;
+        }
+        Ok(PieceMemory { owned: None, shared })
     }
 
-    /// Adds the groups `right` to `left`, consuming `right` so its buffers release promptly.
+    /// Adds the groups `right` to `left` using `heaps`, returning `(merged, added_new_keys)`.
     ///
     /// # Safety
-    /// What they point at lasts as long as the result, and no one uses the states of `right`
-    /// afterwards.
-    unsafe fn merge_groups(
+    /// As for [`Exchange::merge_groups`].
+    unsafe fn merge_keyed_with_heaps(
         &mut self,
         spec: &GroupSpec,
-        mut left: Held,
+        left: Held,
         right: Held,
-    ) -> KernelResult<Held> {
-        if spec.keys.is_none() {
-            let (into, from) = (left.states_mut(), right.run().states);
-            // SAFETY: both have the only group of a bucket; the rest is up to the caller.
-            unsafe { merge_states(spec, &[into], &[from], &mut self.heaps) }?;
-            self.recycle_held(right);
-            return Ok(left);
-        }
+        heaps: &mut [Heap],
+    ) -> KernelResult<(Held, bool)> {
         let allocator = self.former.allocator().clone();
         let is_limited = allocator.query_limit().is_some();
         if is_limited {
@@ -673,16 +1034,16 @@ impl Exchange {
                     }
                 };
                 // SAFETY: forwarded to the caller, here and below.
-                unsafe { table.merge(spec, &rows.run(), false, work, &mut self.heaps) }?;
+                unsafe { table.merge(spec, &rows.run(), false, work, heaps) }?;
                 let StoredGroups { keys, states } = *rows;
                 recycle_spare(&mut self.spare_keys, keys, &allocator);
                 recycle_spare(&mut self.spare_states, states, &allocator);
                 table
             }
-            Held::Single { .. } | Held::Failed => {
+            Held::Single { .. } | Held::Failed | Held::Borrowed => {
                 self.recycle_held(right);
                 return Err(KernelError::invalid(
-                    "cannot merge a failed or keyless stream group piece with keys",
+                    "cannot merge a failed, borrowed, or keyless stream group piece with keys",
                 ));
             }
         };
@@ -692,8 +1053,10 @@ impl Exchange {
                 return Err(KernelError::invalid("missing merge workspace"));
             }
         };
+        let before_len = table.len();
         let right_run = right.run();
-        unsafe { table.merge(spec, &right_run, false, work, &mut self.heaps) }?;
+        unsafe { table.merge(spec, &right_run, false, work, heaps) }?;
+        let added_new_keys = table.len() > before_len;
         drop(local_work);
         self.recycle_held(right);
         if table.len() < TABLE_GROUPS {
@@ -707,10 +1070,38 @@ impl Exchange {
             } else {
                 self.table = Some(table);
             }
-            Ok(Held::Rows(Box::try_new_in(rows, allocator)?))
+            Ok((
+                Held::Rows(Box::try_new_in(rows, allocator)?),
+                added_new_keys,
+            ))
         } else {
-            Ok(Held::Table(table))
+            Ok((Held::Table(table), added_new_keys))
         }
+    }
+
+    /// Adds the groups `right` to `left`, consuming `right` so its buffers release promptly.
+    ///
+    /// # Safety
+    /// What they point at lasts as long as the result, and no one uses the states of `right`
+    /// afterwards.
+    unsafe fn merge_groups(
+        &mut self,
+        spec: &GroupSpec,
+        mut left: Held,
+        right: Held,
+    ) -> KernelResult<Held> {
+        if spec.keys.is_none() {
+            let (into, from) = (left.states_mut(), right.run().states);
+            // SAFETY: both have the only group of a bucket; the rest is up to the caller.
+            unsafe { merge_states(spec, &[into], &[from], &mut self.heaps) }?;
+            self.recycle_held(right);
+            return Ok(left);
+        }
+        let allocator = self.former.allocator().clone();
+        let mut heaps = std::mem::replace(&mut self.heaps, AcVec::new_in(allocator));
+        let res = unsafe { self.merge_keyed_with_heaps(spec, left, right, &mut heaps) };
+        self.heaps = heaps;
+        res.map(|(held, _)| held)
     }
 
     /// Puts new heaps in the place of those that have anything, and returns these.
@@ -721,8 +1112,8 @@ impl Exchange {
         let allocator = self.former.allocator().clone();
         let heaps = heaps_of_groups(spec, &allocator)?;
         let memory = Memory {
-            _heaps: std::mem::replace(&mut self.heaps, heaps),
-            _texts: Arena::new(allocator.clone()),
+            heaps: std::mem::replace(&mut self.heaps, heaps),
+            texts: Arena::new(allocator.clone()),
         };
         Ok(Some(Arc::try_new_in(memory, allocator)?))
     }

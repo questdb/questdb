@@ -148,6 +148,12 @@ pub trait Fold: Copy + Send + Sync + 'static {
         self.empty()
     }
 
+    /// Whether a floating-point sum state holds a finite accumulated sum.
+    #[inline(always)]
+    fn is_finite_float_state(_state: Self::State) -> bool {
+        true
+    }
+
     /// Returns whether `rows` can be summed in 8-way interleaved tally accumulators (no NULLs,
     /// and within overflow-safe bounds for exact integer sums or finite for floats).
     #[inline(always)]
@@ -1197,8 +1203,27 @@ impl<F: Fold> SimdTask for TallyFold<'_, F> {
                 if count > 0 {
                     let sum = ((acc[0][g] + acc[1][g]) + (acc[2][g] + acc[3][g]))
                         + ((acc[4][g] + acc[5][g]) + (acc[6][g] + acc[7][g]));
-                    let added = fold.of_float_sum(sum, count as i64);
-                    state.write(fold.merge(state.read(), added));
+                    let merged =
+                        if sum.is_finite() && (0..TALLY_LANES).all(|l| acc[l][g].is_finite()) {
+                            let added = fold.of_float_sum(sum, count as i64);
+                            let candidate = fold.merge(state.read(), added);
+                            F::is_finite_float_state(candidate).then_some(candidate)
+                        } else {
+                            None
+                        };
+                    if let Some(candidate) = merged {
+                        state.write(candidate);
+                    } else {
+                        // Partial lane sums or merge with prior state overflowed on cancelling
+                        // extreme values; re-add this group's rows in exact row order.
+                        let mut st = state.read();
+                        for (&n, &v) in group_bytes.iter().zip(values.iter()) {
+                            if ((n as usize) & (TALLY_SLOTS - 1)) == g {
+                                st = fold.add(st, v);
+                            }
+                        }
+                        state.write(st);
+                    }
                 }
             }
             return true;

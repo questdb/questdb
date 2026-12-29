@@ -183,10 +183,15 @@ impl TableAsofDriver {
     /// # Safety
     /// As for [`TableAsofDriver::begin`].
     unsafe fn begin_part(&mut self, table: &Table) -> KernelResult<()> {
+        let allocator = self.columns.allocator();
+        let is_mem_tight = allocator.query_limit().is_some_and(|limit| {
+            let need = (limit / 4).min(16 << 20).max(self.rows.saturating_mul(256));
+            !allocator.has_room(need)
+        });
         let most = if self.pairs.is_none()
             && self.search.is_rising()
             && (self.search.is_keyed() || self.search.is_filtered())
-            && self.columns.allocator().query_limit().is_some()
+            && is_mem_tight
         {
             READ_ROWS
         } else {

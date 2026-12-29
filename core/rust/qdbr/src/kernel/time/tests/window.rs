@@ -3036,3 +3036,71 @@ fn keyed_long_and_short_double_windows_match_oracle_with_special_floats_and_prev
         oom_sliced.run(&mut r, tas).map(|_| ())
     });
 }
+
+/// Time M7 (`FirstLastText` + `MinMaxText` monotonic deque on `VARCHAR`) and M6 (cooperative
+/// `GROWING_WORK_BUDGET` yield inside `first_not_null` / `last_not_null` all-NULL scan).
+#[test]
+fn round2_window_join_text_first_last_min_max_and_all_null_yield() {
+    let mut rng = StdRng::seed_from_u64(0x52_A706);
+
+    // 1. M7: `first`, `first_not_null`, `last`, `last_not_null`, `min`, `max` on `VARCHAR`
+    //    mixed with `count_distinct(LONG)` across prevailing + non-prevailing, empty windows,
+    //    NULLs, and multi-byte UTF-8 values.
+    let text_calls = [
+        call(Function::First, &[2], SqlType::VARCHAR),
+        call(Function::FirstNotNull, &[2], SqlType::VARCHAR),
+        call(Function::Last, &[2], SqlType::VARCHAR),
+        call(Function::LastNotNull, &[2], SqlType::VARCHAR),
+        call(Function::Min, &[2], SqlType::VARCHAR),
+        call(Function::Max, &[2], SqlType::VARCHAR),
+        call(Function::CountDistinct, &[0], SqlType::LONG),
+    ];
+    for has_prevailing in [false, true] {
+        let mut case = WindowCase::new(
+            Some(SqlType::SYMBOL),
+            SAME_UNIT,
+            (180, 900, 6),
+            &text_calls,
+            &mut rng,
+        );
+        case.before = Reach::Constant(120);
+        case.after = Reach::Constant(40);
+        case.has_prevailing = has_prevailing;
+        for (i, row) in case.right.relation.rows.iter_mut().enumerate() {
+            row[1] = long(1_000 + i as i64 * 2);
+            row[4] = match i % 5 {
+                0 => None,
+                1 => Some(format!("alpha_{:03}", i % 17).into_bytes()),
+                2 => Some(format!("zeta_{:03}", i % 13).into_bytes()),
+                3 => Some(format!("utf8_é_{:03}", i % 11).into_bytes()),
+                _ => Some(b"".to_vec()),
+            };
+        }
+        for (i, row) in case.left.rows.iter_mut().enumerate() {
+            row[1] = long(900 + i as i64 * 11);
+        }
+        case.check(&mut rng);
+    }
+
+    // 2. M6: huge all-NULL window (70,000 right rows, > `GROWING_WORK_BUDGET = 65_536`) under
+    //    `first_not_null(VARCHAR)` and `last_not_null(VARCHAR)` must yield cooperatively and still
+    //    return exact NULL / prevailing results without leaking memory.
+    {
+        let calls_nn = [
+            call(Function::FirstNotNull, &[2], SqlType::VARCHAR),
+            call(Function::LastNotNull, &[2], SqlType::VARCHAR),
+        ];
+        let mut case = WindowCase::new(None, SAME_UNIT, (4, 70_000, 1), &calls_nn, &mut rng);
+        case.before = Reach::Constant(100_000);
+        case.after = Reach::Constant(100_000);
+        case.has_prevailing = false;
+        for (i, row) in case.right.relation.rows.iter_mut().enumerate() {
+            row[1] = long(i as i64);
+            row[4] = None; // all-NULL right window
+        }
+        for (i, row) in case.left.rows.iter_mut().enumerate() {
+            row[1] = long(35_000 + i as i64);
+        }
+        case.check(&mut rng);
+    }
+}

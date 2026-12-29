@@ -460,8 +460,23 @@ impl Pipeline {
                         lasting
                     };
                     let group_input = GroupInput { columns, rows, tokens, lasting: group_lasting };
-                    // SAFETY: forwarded to the caller; `columns` stay valid for the call and
-                    // `driver` belongs exclusively to this thread.
+                    let active_mask =
+                        before_mask.filter(|mask| input.taken == 0 && rows == mask.kept_rows);
+                    let _index_cache = crate::kernel::expr::input::enter_index_cache();
+                    // SAFETY: `before_mask.words` stays live inside `before.last().active_output()`
+                    // across `push_step`, `columns` stay valid for the call, and `driver` belongs
+                    // exclusively to this thread.
+                    let _mask_guard = active_mask.map(|mask| unsafe {
+                        crate::kernel::expr::input::enter_active_mask(
+                            crate::kernel::expr::input::ActiveMask {
+                                index_ptr: mask.index_ptr,
+                                base_row: mask.base_row,
+                                total_rows: mask.total_rows,
+                                kept_rows: mask.kept_rows,
+                                words: mask.words.as_ptr(),
+                            },
+                        )
+                    });
                     let group_progress = unsafe { driver.push_step(grouping, &group_input) }?;
                     match group_progress {
                         Progress::NeedsInput => {

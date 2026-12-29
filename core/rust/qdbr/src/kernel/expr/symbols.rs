@@ -69,6 +69,7 @@ use crate::kernel::expr::program::Program;
 use crate::kernel::expr::registry::Op;
 use crate::kernel::expr::view::{Encoding, Utf16, View};
 use crate::kernel::prefetch::prefetch_read;
+use crate::kernel::symbol_map::{SymbolMap, SymbolMapDesc};
 use std::mem::{align_of, size_of};
 use std::slice;
 use std::sync::Arc;
@@ -112,12 +113,14 @@ pub struct SymbolsDesc {
     /// lives as long as the description does.
     pub lookups: u64,
     pub lookup_count: i64,
+    /// Optional address of a [`SymbolMapDesc`] describing the dictionary's hash index, or 0.
+    pub symbol_map: u64,
 }
 
 // NativeExpressions.java writes or reads it at these places.
 assert_layout!(
     SymbolsDesc,
-    64,
+    72,
     offsets = 0,
     values = 8,
     values_size = 16,
@@ -126,7 +129,8 @@ assert_layout!(
     count = 40,
     flags = 44,
     lookups = 48,
-    lookup_count = 56
+    lookup_count = 56,
+    symbol_map = 64
 );
 
 /// The keys that a dictionary has for the values that a condition compares its keys
@@ -223,6 +227,28 @@ impl Symbols {
 
     pub fn desc(&self) -> &SymbolsDesc {
         &self.0
+    }
+
+    /// Whether the descriptor exposes a pre-built symbol map index for text-to-key lookups.
+    #[inline(always)]
+    pub fn has_symbol_map(&self) -> bool {
+        self.0.symbol_map != 0
+    }
+
+    /// Reads the optional [`SymbolMap`] described by [`SymbolsDesc::symbol_map`], or `None` when
+    /// none is attached.
+    ///
+    /// # Safety
+    /// When `symbol_map` is non-zero, it points to a readable [`SymbolMapDesc`] whose mapped files
+    /// live as long as the returned [`SymbolMap`].
+    pub unsafe fn symbol_map(&self) -> KernelResult<Option<SymbolMap>> {
+        if self.0.symbol_map == 0 {
+            return Ok(None);
+        }
+        // SAFETY: forwarded to the caller.
+        let desc = unsafe { (self.0.symbol_map as *const SymbolMapDesc).read_unaligned() };
+        // SAFETY: forwarded to the caller.
+        unsafe { SymbolMap::at(&desc) }
     }
 
     /// The number of keys, those that have no text among them, see

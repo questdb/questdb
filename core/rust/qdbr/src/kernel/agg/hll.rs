@@ -331,8 +331,21 @@ impl<T: Hashed> ApproxCountDistinct<T> {
                 Ok(sketch)
             }
             (false, true) => {
-                self.raise_all(other, sketch.set(), heap);
-                Ok(other)
+                if heap.reown_on_merge {
+                    let len = self.registers();
+                    let registers = Block::<u8>::allocate(len, heap)?;
+                    // SAFETY: both register buffers hold `len` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(other.registers(), registers.values(), len);
+                    }
+                    let copy = Sketch { count: Sketch::DENSE, block: registers.word() };
+                    self.raise_all(copy, sketch.set(), heap);
+                    Block::<u8>::of_word(other.block).free(heap);
+                    Ok(copy)
+                } else {
+                    self.raise_all(other, sketch.set(), heap);
+                    Ok(other)
+                }
             }
             (false, false) => {
                 let set = sketch.set().merge(other.set(), heap)?;

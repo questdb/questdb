@@ -885,18 +885,18 @@ impl StreamDriver {
             self.place.runs = unsafe { self.find_runs(input) }?;
         }
         if self.place.runs > 0 {
-            unsafe { self.push_runs(spec, input) }?;
+            unsafe { self.push_runs(spec, grouping, input) }?;
         } else {
             let rows = self.step.min(input.rows - self.place.row);
             let none = AcVec::new_in(self.starts.allocator().clone());
             let mut columns = std::mem::replace(&mut self.part, none);
             let part = input.part(self.place.row, rows, &mut columns)?;
-            unsafe { self.push_batch(spec, &part) }?;
+            unsafe { self.push_batch(spec, grouping, &part) }?;
             self.place.row += rows;
             self.part = columns;
         }
         self.close_first(spec, grouping)?;
-        self.step = if self.exchange.allocated() > self.kept_bytes {
+        self.step = if self.window.complete > 0 && self.exchange.allocated() > self.kept_bytes {
             (self.step / 2).max(MIN_STEP)
         } else {
             (self.step * 2).min(self.batch_rows)
@@ -980,13 +980,19 @@ impl StreamDriver {
     ///
     /// # Safety
     /// As for [`StreamDriver::push`], after [`StreamDriver::find_runs`] found them.
-    unsafe fn push_runs(&mut self, spec: &StreamSpec, input: &GroupInput) -> KernelResult<()> {
+    unsafe fn push_runs(
+        &mut self,
+        spec: &StreamSpec,
+        grouping: &StreamGrouping,
+        input: &GroupInput,
+    ) -> KernelResult<()> {
         let Place { row: from, run: first, runs } = self.place;
         let end = self.end_run(spec, first, runs, from);
         let stride = self.window.buckets.stride();
         if stride != size_of::<u32>() && stride != size_of::<u64>() {
             return Err(KernelError::invalid("unexpected computed bucket key width"));
         }
+        let was_empty = self.window.buckets.is_empty();
         let to = {
             let Some(computed) = &self.computed else {
                 return Err(KernelError::invalid("missing computed bucket key"));
@@ -1042,6 +1048,9 @@ impl StreamDriver {
         };
         let rows = to.unwrap_or(input.rows) - from;
         self.add_groups(spec)?;
+        if was_empty {
+            self.try_borrow_open(spec, grouping)?;
+        }
         if spec.groups.reads_columns() {
             let allocator = self.starts.allocator().clone();
             if from == 0 && rows == input.rows {
@@ -1131,13 +1140,18 @@ impl StreamDriver {
 
     /// # Safety
     /// As for [`StreamDriver::push`].
-    unsafe fn push_batch(&mut self, spec: &StreamSpec, input: &GroupInput) -> KernelResult<()> {
+    unsafe fn push_batch(
+        &mut self,
+        spec: &StreamSpec,
+        grouping: &StreamGrouping,
+        input: &GroupInput,
+    ) -> KernelResult<()> {
         // SAFETY: forwarded to the caller, in both calls.
         let failure = unsafe {
             if input.columns.iter().all(|column| column.error_count == 0) {
-                self.add(spec, input)
+                self.add(spec, grouping, input)
             } else {
-                self.add_apart(spec, input)
+                self.add_apart(spec, grouping, input)
             }
         }?;
         if let Some(error) = failure {
@@ -1417,15 +1431,56 @@ impl StreamDriver {
             self.window.complete = self.window.len();
             return Ok(());
         }
-        self.renew_heaps(spec)?;
         let groups = self.window.complete..self.window.len();
         let piece = if groups.is_empty() {
             None
         } else {
             let bucket = self.window.buckets.len() - 1;
-            Some(self.make_piece(spec, groups, bucket, true)?)
+            let is_exclusive = self.window.gone == self.window.complete;
+            if is_exclusive {
+                self.exchange
+                    .drop_former(self.window.dropped + self.window.complete);
+            }
+            if is_exclusive && self.exchange.is_former_empty() {
+                Some(self.make_piece_with(spec, groups, bucket, true, true)?)
+            } else {
+                self.renew_heaps(spec)?;
+                Some(self.make_piece_with(spec, groups, bucket, true, false)?)
+            }
         };
         self.meet(spec, grouping, piece, self.next_morsel)
+    }
+
+    /// Borrows an open bucket's exclusive state from an earlier waiting morsel when this morsel
+    /// continues a long keyless bucket with growing commutative aggregates.
+    fn try_borrow_open(
+        &mut self,
+        spec: &StreamSpec,
+        grouping: &StreamGrouping,
+    ) -> KernelResult<()> {
+        if !self.is_open
+            || !self.window.is_single
+            || !spec.has_growing
+            || spec.groups.can_fail_update
+            || spec.groups.merges_in_order
+            || self.window.buckets.is_empty()
+            || self.exchange.allocated() != 0
+            || !self.exchange.is_former_empty()
+        {
+            return Ok(());
+        }
+        let Some((held, heaps)) =
+            grouping.take_open_state(spec, self.window.buckets.row(0), self.morsel)?
+        else {
+            return Ok(());
+        };
+        let src = held.run().states;
+        let dst = self.window.states.row(0);
+        let stride = self.window.states.stride();
+        // SAFETY: `held` has one keyless state of `stride` bytes and `dst` holds one state.
+        unsafe { copy_row(src, dst, stride) };
+        self.exchange.install_borrowed(heaps, held);
+        Ok(())
     }
 
     /// Brings a bucket to its neighbours. It may go on at the boundary `right`, and at the one
@@ -1558,6 +1613,7 @@ impl StreamDriver {
     unsafe fn add_apart(
         &mut self,
         spec: &StreamSpec,
+        grouping: &StreamGrouping,
         input: &GroupInput,
     ) -> KernelResult<Option<CellError>> {
         // SAFETY: forwarded to the caller, in the whole function.
@@ -1580,7 +1636,7 @@ impl StreamDriver {
             let next = has_failed.iter().skip(from).position(|&failed| failed);
             let rows = next.unwrap_or(input.rows - from).max(1);
             let part = input.part(from, rows, &mut columns)?;
-            let failure = unsafe { self.add(spec, &part) }?;
+            let failure = unsafe { self.add(spec, grouping, &part) }?;
             if failure.is_some() || self.stage != Stage::Reads {
                 return Ok(failure);
             }
@@ -1594,6 +1650,7 @@ impl StreamDriver {
     unsafe fn add(
         &mut self,
         spec: &StreamSpec,
+        grouping: &StreamGrouping,
         input: &GroupInput,
     ) -> KernelResult<Option<CellError>> {
         let rows = input.rows;
@@ -1645,12 +1702,12 @@ impl StreamDriver {
             let mut columns = std::mem::replace(&mut self.split_part, none);
             let result = (|| -> KernelResult<Option<CellError>> {
                 let head = input.part(0, split, &mut columns)?;
-                let failure = unsafe { self.add(spec, &head) }?;
+                let failure = unsafe { self.add(spec, grouping, &head) }?;
                 if failure.is_some() || self.stage != Stage::Reads {
                     return Ok(failure);
                 }
                 let tail = input.part(split, rows - split, &mut columns)?;
-                unsafe { self.add(spec, &tail) }
+                unsafe { self.add(spec, grouping, &tail) }
             })();
             self.split_part = columns;
             return result;
@@ -1663,6 +1720,9 @@ impl StreamDriver {
             self.find_groups(rows)?;
         }
         self.add_groups(spec)?;
+        if old_buckets == 0 {
+            self.try_borrow_open(spec, grouping)?;
+        }
         if has_runs {
             unsafe { self.add_runs(spec, input, 0..rows, 0) }?;
             return Ok(None);
@@ -1692,7 +1752,15 @@ impl StreamDriver {
                     computed.restore_sample(last);
                 }
                 unsafe {
-                    self.replay_buckets(spec, input, old_buckets, old_len, old_complete, error)
+                    self.replay_buckets(
+                        spec,
+                        grouping,
+                        input,
+                        old_buckets,
+                        old_len,
+                        old_complete,
+                        error,
+                    )
                 }
             }
             Err(error) => Err(error),
@@ -1705,9 +1773,11 @@ impl StreamDriver {
     /// # Safety
     /// As for [`StreamDriver::push`].
     #[cold]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn replay_buckets(
         &mut self,
         spec: &StreamSpec,
+        grouping: &StreamGrouping,
         input: &GroupInput,
         old_buckets: usize,
         old_len: usize,
@@ -1738,7 +1808,7 @@ impl StreamDriver {
             let to = starts.get(i + 1).map_or(input.rows, |&next| next as usize);
             let part = input.part(from, to - from, &mut columns)?;
             // SAFETY: forwarded to the caller.
-            let failure = unsafe { self.add(spec, &part) }?;
+            let failure = unsafe { self.add(spec, grouping, &part) }?;
             if failure.is_some() || self.stage != Stage::Reads {
                 return Ok(failure);
             }
@@ -2056,6 +2126,17 @@ impl StreamDriver {
         bucket: usize,
         may_take_states: bool,
     ) -> KernelResult<Piece> {
+        self.make_piece_with(spec, groups, bucket, may_take_states, false)
+    }
+
+    fn make_piece_with(
+        &mut self,
+        spec: &StreamSpec,
+        groups: Range<usize>,
+        bucket: usize,
+        may_take_states: bool,
+        is_owned: bool,
+    ) -> KernelResult<Piece> {
         let first = self.window.dropped + groups.start;
         let allocator = self.starts.allocator().clone();
         let mut texts = Arena::new(allocator);
@@ -2103,7 +2184,11 @@ impl StreamDriver {
             let allocator = self.starts.allocator().clone();
             Held::Rows(Box::try_new_in(StoredGroups { keys, states }, allocator)?)
         };
-        self.exchange.piece(own, first, held, texts)
+        if is_owned {
+            self.exchange.owned_piece(&spec.groups, own, held, texts)
+        } else {
+            self.exchange.piece(own, first, held, texts)
+        }
     }
 
     /// A failed marker for `bucket` of the window so earlier morsels with a different bucket close.

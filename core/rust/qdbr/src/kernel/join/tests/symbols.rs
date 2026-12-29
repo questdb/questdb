@@ -816,3 +816,216 @@ fn dict_layout_symbol_probe_key_does_not_dereference_dict_id() {
     drop((probe_driver, driver, build, spec, allocator));
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+/// P1-7 / P1-8 / C3 / H5: verifies power-of-two `BySymbol` growth on growing dictionaries AND
+/// reverse `SymbolMap` lookup (`CompactRows`) with concurrent probe threads, NULL keys, unseen
+/// symbols, and symbols appended after reverse initialization.
+#[test]
+fn round2_symbol_join_pow2_growth_and_reverse_symbol_map_lookup() {
+    use crate::kernel::expr::input::{layout, ColumnDesc};
+    use crate::kernel::expr::symbols::SymbolsDesc;
+    use crate::kernel::join::{Build, BuildDriver, JoinKind, KeyColumn, ProbeDriver, SpecParts};
+    use std::collections::HashSet;
+
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0x52_1718);
+
+    // 1. Small build (32 symbols + NULL) vs large probe dictionary (5,000 symbols) exposing a
+    //    backing `SymbolMap`: triggers `ReverseState::Compact` across 4 concurrent probe drivers.
+    const BUILD_SYMS: usize = 32;
+    const PROBE_INITIAL: usize = 5_000;
+    const PROBE_GROWN: usize = 5_010;
+
+    let mut build_texts: Vec<Vec<u8>> = (0..BUILD_SYMS)
+        .map(|i| utf16(&format!("sym_{:05}", i * 100)))
+        .collect();
+    // Include one build symbol absent from initial probe dict but added when probe grows to 5,010.
+    build_texts.push(utf16("sym_late_5005"));
+
+    let mut build_rows: Vec<Row> = build_texts
+        .iter()
+        .enumerate()
+        .map(|(i, text)| vec![Some(text.clone()), long(i as i64)])
+        .collect();
+    build_rows.push(vec![None, long(9_999)]);
+
+    let mut build_rel = Relation::new(
+        vec![SqlType::SYMBOL, SqlType::LONG],
+        build_rows,
+        1,
+        &mut rng,
+    );
+    build_rel.dictionaries[0] = Some(Dictionary::new(build_texts, 1));
+
+    let probe_texts_full: Vec<Vec<u8>> = (0..PROBE_GROWN)
+        .map(|i| {
+            if i == 5_005 {
+                utf16("sym_late_5005")
+            } else {
+                utf16(&format!("sym_{i:05}"))
+            }
+        })
+        .collect();
+    let probe_dict_full = Dictionary::new(probe_texts_full.clone(), 2);
+    let probe_map_desc = probe_dict_full.map();
+    let probe_base_desc = *probe_dict_full.desc;
+
+    // Two probe `SymbolsDesc` snapshots sharing the same identity/generation:
+    // - initial: `count = PROBE_INITIAL` (5,000) with backing `symbol_map`
+    // - grown: `count = PROBE_GROWN` (5,010, still within pow2 covered=8,191!) with backing `symbol_map`
+    let probe_sym_initial = SymbolsDesc {
+        count: PROBE_INITIAL as i32,
+        symbol_map: &raw const probe_map_desc as u64,
+        ..probe_base_desc
+    };
+    let probe_sym_grown = SymbolsDesc {
+        count: PROBE_GROWN as i32,
+        symbol_map: &raw const probe_map_desc as u64,
+        ..probe_base_desc
+    };
+
+    let keys = [KeyColumn {
+        ty: SqlType::SYMBOL,
+        build: 0,
+        probe: 0,
+        is_null_equal: true,
+    }];
+    let stored = [(0, SqlType::SYMBOL), (1, SqlType::LONG)];
+    let parts = SpecParts {
+        kind: JoinKind::INNER,
+        extension: crate::kernel::join::Extension::ByKeys,
+        is_marked: false,
+        is_counting: false,
+        keys: &keys,
+        stored: &stored,
+        output: &[1],
+        residual: None,
+        extremes: None,
+        deferred: None,
+    };
+    let spec = Arc::try_new_in(
+        crate::kernel::join::JoinSpec::new(parts, &allocator).unwrap(),
+        allocator.clone(),
+    )
+    .unwrap();
+    let build = Arc::new(Build::new(Arc::clone(&spec), 64, 0, &allocator).unwrap());
+    let mut build_driver = BuildDriver::new(Arc::clone(&spec), &allocator).unwrap();
+    let build_batch = build_rel.batch(&build_rel.rows, &mut rng);
+    let lasting = [0u8; 2];
+    assert!(unsafe {
+        build_driver.push(
+            build.partitioning(),
+            &build_batch.descs,
+            build_rel.rows.len(),
+            &lasting,
+        )
+    }
+    .unwrap());
+    build.finish(&mut build_driver).unwrap();
+    let syms = build_rel.symbols();
+    loop {
+        let tasks = unsafe { build.next_round(&syms, 1) }.unwrap();
+        if tasks == 0 {
+            break;
+        }
+        for task in 0..tasks {
+            build.merge(&mut build_driver, task).unwrap();
+        }
+    }
+    build_batch.end();
+
+    // Probe across 4 concurrent threads against `probe_sym_initial` to exercise single-builder
+    // `reverse_init` gate (H5) + `CompactRows` zeroed `Block` (C3) + NULL key matching.
+    let probe_keys_initial: Vec<i32> = (0..PROBE_INITIAL as i32)
+        .chain(std::iter::once(i32::MIN))
+        .collect();
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let expected_initial: HashSet<i64> = (0..BUILD_SYMS as i64).chain([9_999]).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let build = Arc::clone(&build);
+            let spec = Arc::clone(&spec);
+            let alloc = allocator.clone();
+            let barrier = Arc::clone(&barrier);
+            let expected = &expected_initial;
+            let keys_slice = probe_keys_initial.as_slice();
+            let sym_ptr = &raw const probe_sym_initial as u64;
+            scope.spawn(move || {
+                let mut probe_driver = ProbeDriver::new(spec, &alloc).unwrap();
+                let mut out = RowBatch::new(&alloc);
+                let mut got = HashSet::new();
+                barrier.wait();
+                for chunk in keys_slice.chunks(BATCH_ROWS) {
+                    let col = ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::SYMBOL.code(),
+                        data: chunk.as_ptr() as u64,
+                        data_size: (chunk.len() * 4) as u64,
+                        identity_step: 1,
+                        symbols: sym_ptr,
+                        ..ColumnDesc::default()
+                    };
+                    // SAFETY: `chunk`, `probe_sym_initial`, and `probe_dict_full` outlive scope.
+                    unsafe {
+                        probe_driver.begin(&build, &[col], chunk.len()).unwrap();
+                    }
+                    loop {
+                        // SAFETY: as above.
+                        let p = unsafe { probe_driver.next(&build, None, usize::MAX, &mut out) }
+                            .unwrap();
+                        for row in read(out.columns(), out.rows()) {
+                            let id = i64::from_le_bytes(
+                                row[1].as_ref().unwrap()[..8].try_into().unwrap(),
+                            );
+                            got.insert(id);
+                        }
+                        if p == Progress::NeedsInput {
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(&got, expected);
+            });
+        }
+    });
+
+    // Now probe with `probe_sym_grown` containing newly appended key `5005` (`sym_late_5005`)
+    // above `up_to = 5000` (still within power-of-two `covered = 8191`, H5).
+    let probe_keys_grown: Vec<i32> = vec![0, 100, 5_005, 5_006, i32::MIN];
+    let probe_col_grown = ColumnDesc {
+        layout: layout::FIXED,
+        ty: SqlType::SYMBOL.code(),
+        data: probe_keys_grown.as_ptr() as u64,
+        data_size: (probe_keys_grown.len() * 4) as u64,
+        identity_step: 1,
+        symbols: &raw const probe_sym_grown as u64,
+        ..ColumnDesc::default()
+    };
+    let mut probe_driver = ProbeDriver::new(Arc::clone(&spec), &allocator).unwrap();
+    let mut out = RowBatch::new(&allocator);
+    let mut got_grown = HashSet::new();
+    // SAFETY: `probe_col_grown` and backing dictionary outlive probe.
+    unsafe {
+        probe_driver
+            .begin(&build, &[probe_col_grown], probe_keys_grown.len())
+            .unwrap();
+        loop {
+            let p = probe_driver
+                .next(&build, None, usize::MAX, &mut out)
+                .unwrap();
+            for row in read(out.columns(), out.rows()) {
+                let id = i64::from_le_bytes(row[1].as_ref().unwrap()[..8].try_into().unwrap());
+                got_grown.insert(id);
+            }
+            if p == Progress::NeedsInput {
+                break;
+            }
+        }
+    }
+    let expected_grown: HashSet<i64> = [0, 1, BUILD_SYMS as i64, 9_999].into_iter().collect();
+    assert_eq!(got_grown, expected_grown);
+
+    drop((out, probe_driver, build_driver, build, spec, allocator));
+    assert_eq!(tas.rss_mem_used(), 0);
+}

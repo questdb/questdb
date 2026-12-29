@@ -282,9 +282,14 @@ impl Table {
         let allocator = self.kept.failed.allocator();
         let size = |rows: usize| self.keys.room_size(rows) + rows * self.rows.stride();
         let own = size(self.rows.capacity());
-        let leaves_spare = |&rows: &usize| {
+        let text_per_row = self.kept.size() / self.rows.len().max(1);
+        let leaves_spare = |&target: &usize| {
+            let extra_texts = target
+                .saturating_sub(self.rows.len())
+                .saturating_mul(text_per_row);
             // the table has its old memory until it has moved
-            allocator.has_room(tables * size(rows).saturating_sub(own) + own + spare)
+            allocator
+                .has_room(tables * (size(target).saturating_sub(own) + extra_texts) + own + spare)
         };
         let Some(rows) = [2 * rows, rows + rows / 4].into_iter().find(leaves_spare) else {
             return Ok(false);

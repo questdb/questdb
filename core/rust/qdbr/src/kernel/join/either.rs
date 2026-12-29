@@ -106,8 +106,30 @@ impl EitherSpec {
                 "a join without a key by the numbers of its rows",
             ));
         }
-        let SpecParts { kind, stored, residual, is_marked, is_counting, .. } = parts;
-        let build = SideSpec::new(stored, kind.marks_build(), allocator)?;
+        let SpecParts {
+            kind,
+            stored,
+            residual,
+            is_marked,
+            is_counting,
+            extremes,
+            ..
+        } = parts;
+        let extremes = if let Some(col) = extremes {
+            if !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+                return Err(KernelError::invalid(
+                    "a join that returns pairs cannot fold to extremes",
+                ));
+            }
+            let &(_, ty) = stored.get(col as usize).ok_or_else(|| {
+                KernelError::invalid(format!("a join stores no build column {col}"))
+            })?;
+            crate::kernel::join::fold::Fold::extremes(0, ty)?;
+            Some((col, ty))
+        } else {
+            None
+        };
+        let build = SideSpec::with_extremes(stored, kind.marks_build(), extremes, allocator)?;
         let probe = BlockParts {
             kind,
             output: parts.output,

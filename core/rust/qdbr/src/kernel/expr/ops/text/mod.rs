@@ -37,7 +37,7 @@
 //!
 //! Every submodule is a family of its own.
 
-pub(super) mod compare;
+pub(crate) mod compare;
 pub(super) mod concat;
 pub(in crate::kernel) mod convert;
 pub(super) mod length;
@@ -45,10 +45,10 @@ pub(super) mod number;
 pub(super) mod pad;
 pub(super) mod render;
 pub(super) mod replace;
-pub(super) mod search;
+pub(crate) mod search;
 pub(super) mod slice;
 pub(super) mod split;
-pub(super) mod transform;
+pub(crate) mod transform;
 
 pub(crate) mod format;
 pub(super) mod kernels;
