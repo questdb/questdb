@@ -87,6 +87,7 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cutlass.parquet.CopyExportRequestTask;
 import io.questdb.griffin.batch.BatchExecution;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.ParquetPartitionSink;
 import io.questdb.griffin.batch.plan.PhysicalPlan;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.bind.ExpiryPolicyBinder;
@@ -6846,6 +6847,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             engine
                     );
                 } else {
+                    final long directCount = ParquetPartitionSink.tryCopyCreateTableAsSelect(
+                            engine,
+                            context,
+                            tableToken,
+                            cursor,
+                            cursorMetadata,
+                            reporter,
+                            configuration.getParquetExportCopyReportFrequencyLines()
+                    );
+                    if (directCount >= 0) {
+                        return directCount;
+                    }
                     writerAPI = engine.getTableWriterAPI(tableToken, "create as select");
                 }
 

@@ -41,11 +41,13 @@ import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.ParquetPartitionSink;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.locks.Lock;
@@ -156,10 +158,13 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
     }
 
     private class InsertSelectMethodImpl implements InsertMethod {
+        private final ObjList<ParquetPartitionSink.StagedDirectInsert> stagedDirectHolder = new ObjList<>(1);
+        private @Nullable ParquetPartitionSink.StagedDirectInsert stagedDirectParquet = null;
         private TableWriterAPI writer = null;
 
         @Override
         public void close() {
+            stagedDirectParquet = Misc.free(stagedDirectParquet);
             writer = Misc.free(writer);
         }
 
@@ -176,6 +181,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             // externalization point, the in-lock re-check here closes the entire SELECT-pump window;
             // no writer-generation barrier is needed.
             if (engine.isReadOnlyMode()) {
+                stagedDirectParquet = Misc.free(stagedDirectParquet);
                 writer.rollback();
                 throw CairoException.readOnlyAccess();
             }
@@ -188,10 +194,17 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                 // write acquire waits for this read hold to release). Concurrent commits on other
                 // tables/protocols share the read side and never serialize against each other.
                 if (engine.isReadOnlyMode()) {
+                    stagedDirectParquet = Misc.free(stagedDirectParquet);
                     writer.rollback();
                     throw CairoException.readOnlyAccess();
                 }
-                writer.commit();
+                if (stagedDirectParquet != null) {
+                    final ParquetPartitionSink.StagedDirectInsert staged = stagedDirectParquet;
+                    stagedDirectParquet = null;
+                    staged.commit(writer);
+                } else {
+                    writer.commit();
+                }
             } finally {
                 lock.unlock();
             }
@@ -206,10 +219,29 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             try {
                 final RecordCursor cursor = factory.getCursor(executionContext);
                 try (cursor) {
+                    stagedDirectParquet = Misc.free(stagedDirectParquet);
                     if (timestampIndex == -1) {
                         rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, factory.getMetadata(), targetColumns, writer, copier);
                     } else {
-                        if (batchSize > 0) {
+                        final long directRows = ParquetPartitionSink.tryStageInsertAsSelect(
+                                engine,
+                                executionContext,
+                                tableToken,
+                                writer,
+                                factory.getMetadata(),
+                                targetColumns,
+                                cursor,
+                                copier,
+                                timestampIndex,
+                                batchSize,
+                                o3MaxLag,
+                                stagedDirectHolder
+                        );
+                        if (directRows >= 0) {
+                            rowCount = directRows;
+                            stagedDirectParquet = stagedDirectHolder.size() > 0 ? stagedDirectHolder.getQuick(0) : null;
+                            stagedDirectHolder.clear();
+                        } else if (batchSize > 0) {
                             rowCount = SqlCompilerImpl.copyOrderedBatched(
                                     executionContext,
                                     writer,
@@ -226,6 +258,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                         }
                     }
                 } catch (Throwable e) {
+                    stagedDirectParquet = Misc.free(stagedDirectParquet);
                     // rollback data when system error occurs
                     try {
                         writer.rollback();

@@ -2507,6 +2507,242 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
+     * Checks whether this writer satisfies every precondition for bypassing WAL and committing
+     * newly built Parquet partitions directly.
+     */
+    public boolean isEligibleForDirectParquetCommit() {
+        if (distressed
+                || inTransaction()
+                || metadata.getTableFormat() != TableUtils.TABLE_FORMAT_PARQUET
+                || !PartitionBy.isPartitioned(partitionBy)
+                || metadata.getTimestampIndex() < 0
+                || txWriter.getLagRowCount() != 0
+                || txWriter.getLagTxnCount() != 0
+                || isDeduplicationEnabled()) {
+            return false;
+        }
+        if (tableToken.isWal()) {
+            final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
+            if (tracker.isSuspended() || txWriter.getSeqTxn() != tracker.getSeqTxn()) {
+                return false;
+            }
+        }
+        final ObjList<TableToken> depViews = new ObjList<>(0);
+        engine.getDependentViewGraph().getDependentViews(tableToken, depViews);
+        if (depViews.size() > 0) {
+            return false;
+        }
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final int colType = metadata.getColumnType(i);
+            if (colType <= 0 || metadata.isColumnIndexed(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Appends all currently committed partition timestamps to {@code out}.
+     */
+    public void copyPartitionTimestamps(LongList out) {
+        out.clear();
+        for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
+            out.add(txWriter.getPartitionTimestampByIndex(i));
+        }
+    }
+
+    /**
+     * Rolls back uncommitted symbol additions made before a failed direct Parquet encode.
+     */
+    public void rollbackDirectParquetSymbolTables() {
+        if (!distressed) {
+            rollbackSymbolTables(true);
+        }
+    }
+
+    /**
+     * Atomically publishes a batch of freshly encoded Parquet partitions from {@code stagingRoot}
+     * (subdirectories {@code p0}, {@code p1}, ..., each containing {@code data.parquet} and {@code _pm})
+     * in a single {@code _txn} commit.
+     *
+     * @param stagingRoot     parent directory holding {@code p<i>} partition directories
+     * @param partitionMeta   5 longs per partition: {@code [partitionTs, rowCount, minTs, maxTs, parquetFileSize]}
+     * @param symbolNullFlags bit set indexed by writer column index marking SYMBOL columns with NULL values
+     * @return total committed rows across all partitions, or {@code -1} if a precondition failed before publishing
+     */
+    public long commitDirectParquetPartitions(
+            Path stagingRoot,
+            LongList partitionMeta,
+            BitSet symbolNullFlags
+    ) {
+        checkDistressed();
+        final int partCount = partitionMeta.size() / 5;
+        if (partCount <= 0 || !isEligibleForDirectParquetCommit()) {
+            return -1;
+        }
+        for (int i = 0; i < partCount; i++) {
+            final long partTs = partitionMeta.getQuick(i * 5);
+            if (txWriter.findAttachedPartitionRawIndexByLoTimestamp(partTs) >= 0) {
+                return -1;
+            }
+        }
+
+        if (enrolledAdaptive && defersPartitionMoves()) {
+            engine.getTableSequencerAPI().getTxnTracker(tableToken).setDurableEpochCompletionRequired(true);
+        }
+
+        final long partitionNameTxn = getTxn();
+        final int flushMode = getFlushCommitMode();
+        final boolean isSync = flushMode != CommitMode.NOSYNC;
+        final boolean isPowerLossDurable = CommitMode.isPowerLossDurable(flushMode);
+        final Path srcPath = Path.getThreadLocal2(stagingRoot);
+        final int stagingLen = srcPath.size();
+        int movedCount = 0;
+        final long committedTxnBefore = txWriter.getCommittedTxn();
+
+        try {
+            // 1. Sync data.parquet before _pm and move each staged directory into its final txn-versioned slot.
+            for (int i = 0; i < partCount; i++) {
+                final long partTs = partitionMeta.getQuick(i * 5);
+                srcPath.trimTo(stagingLen).concat("p").put(i);
+                final int partSrcLen = srcPath.size();
+                if (isPowerLossDurable) {
+                    TableUtils.fsyncFileDurable(ff, srcPath.concat(PARQUET_PARTITION_NAME).$());
+                    srcPath.trimTo(partSrcLen);
+                }
+                if (isSync) {
+                    TableUtils.fsyncFileDurable(ff, srcPath.concat(PARQUET_METADATA_FILE_NAME).$());
+                    srcPath.trimTo(partSrcLen);
+                }
+
+                setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partTs, partitionNameTxn);
+                if (ff.exists(path.$())) {
+                    ff.rmdir(path);
+                }
+                if (ff.rename(srcPath.$(), path.$()) != Files.FILES_RENAME_OK) {
+                    throw CairoException.critical(ff.errno())
+                            .put("could not move staged direct parquet partition [from=").put(srcPath)
+                            .put(", to=").put(path).put(']');
+                }
+                movedCount++;
+            }
+
+            if (!Os.isWindows() && isPowerLossDurable) {
+                DurableEpochManifest.fsyncDirectory(configuration, path.trimTo(pathSize), pathSize);
+            }
+
+            // 2. Update symbol map null flags and sync symbol files before committing _txn.
+            for (int col = 0, n = metadata.getColumnCount(); col < n; col++) {
+                if (ColumnType.isSymbol(metadata.getColumnType(col))) {
+                    final MapWriter mapWriter = symbolMapWriters.getQuick(col);
+                    if (symbolNullFlags.get(col) && !mapWriter.getNullFlag()) {
+                        mapWriter.updateNullFlag(true);
+                    }
+                    if (isSync) {
+                        mapWriter.sync(flushMode == CommitMode.ASYNC);
+                        if (isPowerLossDurable) {
+                            mapWriter.fsyncFiles();
+                        }
+                    }
+                }
+            }
+
+            // 3. Publish all partitions in a single atomic _cv + _txn commit.
+            final long sizeBefore = size();
+            final long prevMaxTimestamp = txWriter.getMaxTimestamp();
+            long nextMinTimestamp = txWriter.getMinTimestamp();
+            long nextMaxTimestamp = prevMaxTimestamp;
+            long changedMinPartTs = Long.MAX_VALUE;
+            long changedMaxPartTs = Long.MIN_VALUE;
+            long totalRows = 0;
+
+            txWriter.beginPartitionSizeUpdate();
+            for (int i = 0; i < partCount; i++) {
+                final int base = i * 5;
+                final long partTs = partitionMeta.getQuick(base);
+                final long rowCount = partitionMeta.getQuick(base + 1);
+                final long minTs = partitionMeta.getQuick(base + 2);
+                final long maxTs = partitionMeta.getQuick(base + 3);
+                final long pqFileSize = partitionMeta.getQuick(base + 4);
+
+                assert partTs <= minTs && minTs <= maxTs;
+                if (minTs < nextMinTimestamp) {
+                    nextMinTimestamp = minTs;
+                }
+                if (maxTs > nextMaxTimestamp) {
+                    nextMaxTimestamp = maxTs;
+                }
+                if (partTs < changedMinPartTs) {
+                    changedMinPartTs = partTs;
+                }
+                if (partTs > changedMaxPartTs) {
+                    changedMaxPartTs = partTs;
+                }
+                totalRows += rowCount;
+
+                txWriter.updatePartitionSizeByTimestamp(partTs, rowCount, partitionNameTxn);
+                txWriter.setPartitionParquetGenerated(partTs, true);
+                txWriter.setPartitionParquet(partTs, pqFileSize);
+                zeroColumnTopsAfterFullMaterialization(partTs, rowCount, true);
+            }
+            txWriter.finishPartitionSizeUpdate(nextMinTimestamp, nextMaxTimestamp);
+            txWriter.bumpPartitionTableVersion();
+            txWriter.bumpTruncateVersion();
+            if (tableToken.isWal()) {
+                engine.getTableSequencerAPI().getTxnTracker(tableToken).recordPartitionAttach(txWriter.getTruncateVersion());
+            }
+
+            columnVersionWriter.commit();
+            txWriter.setColumnVersion(columnVersionWriter.getVersion());
+            try {
+                commitTxWriter();
+            } finally {
+                if (txWriter.getCommittedTxn() != committedTxnBefore) {
+                    recordCommittedChangedPartitionTimestamps(changedMinPartTs, changedMaxPartTs);
+                }
+            }
+
+            try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
+                metadataRW.setHasParquetPartitions(tableToken, true);
+            }
+
+            final boolean isAppendPartitionAttached = sizeBefore == 0
+                    || txWriter.getNextPartitionTimestamp(nextMaxTimestamp) > txWriter.getNextPartitionTimestamp(prevMaxTimestamp);
+            if (isAppendPartitionAttached) {
+                freeColumns(true);
+                configureAppendPosition();
+            }
+            if (enrolledAdaptive && !distressed) {
+                completeDurableEpochAfter("direct parquet sink");
+            }
+            tableWriterMetrics().addCommittedRows(totalRows);
+            checkDebugInvariants("directParquetCommit");
+            return totalRows;
+        } catch (Throwable e) {
+            if (txWriter.getCommittedTxn() == committedTxnBefore) {
+                for (int i = 0; i < movedCount; i++) {
+                    final long partTs = partitionMeta.getQuick(i * 5);
+                    setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partTs, partitionNameTxn);
+                    ff.rmdir(path);
+                }
+                path.trimTo(pathSize);
+                columnVersionWriter.readUnsafe();
+                txWriter.unsafeLoadAll();
+                rollbackSymbolTables(true);
+            }
+            if (engine.isDataSyncFailureFatal(e)) {
+                distressed = true;
+                engine.handleDataSyncFailure(e);
+            }
+            LOG.critical().$("failed to commit direct parquet partitions [table=").$(tableToken)
+                    .$(", error=").$(e).I$();
+            throw e;
+        } finally {
+            path.trimTo(pathSize);
+        }
+    }
+
+    /**
      * Swaps in a Parquet partition compacted off a {@link TableReader} snapshot, holding this writer only for the
      * metadata-only swap.
      *

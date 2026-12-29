@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DatabaseCheckpointAgent;
 import io.questdb.cairo.DurableEpochManifest;
@@ -39,6 +40,8 @@ import io.questdb.cairo.MapWriter;
 import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.SymbolMapWriter;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -46,8 +49,10 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cutlass.text.types.BadDateAdapter;
 import io.questdb.cutlass.text.types.BadTimestampAdapter;
@@ -56,12 +61,17 @@ import io.questdb.cutlass.text.types.TimestampAdapter;
 import io.questdb.cutlass.text.types.TimestampCompatibleAdapter;
 import io.questdb.cutlass.text.types.TypeAdapter;
 import io.questdb.cutlass.text.types.TypeManager;
+import io.questdb.griffin.batch.ParquetPartitionSink;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.Sequence;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal256;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
@@ -674,6 +684,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                     phaseUpdateSymbolKeys();
                     phaseBuildSymbolIndex();
                     movePartitions();
+                    convertStagedPartitionsToParquet();
                     attachPartitions();
                     flushImportedTable();
                     updateImportStatus(CopyImportTask.STATUS_FINISHED, rowsHandled, rowsImported, errors);
@@ -872,6 +883,212 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
     private void collectStub(final CopyImportTask task) {
         updateStatus(task);
+    }
+
+    private void convertStagedPartitionsToParquet() {
+        if (!ParquetPartitionSink.isEnabled()
+                || writer == null
+                || writer.getMetadata().getTableFormat() != TableUtils.TABLE_FORMAT_PARQUET
+                || writer.isDeduplicationEnabled()) {
+            return;
+        }
+        final TableRecordMetadata writerMeta = writer.getMetadata();
+        final int readerTsIdx = writerMeta.getTimestampIndex();
+        if (readerTsIdx < 0) {
+            return;
+        }
+        final int colCount = writerMeta.getColumnCount();
+        for (int i = 0; i < colCount; i++) {
+            final int colType = writerMeta.getColumnType(i);
+            if (colType <= 0 || writerMeta.isColumnIndexed(i)) {
+                return;
+            }
+        }
+
+        final int writerTsIdx = writerMeta.getColumnMetadata(readerTsIdx).getOriginalWriterIndex();
+        final long compressionCodec = ParquetCompression.packCompressionCodecLevel(
+                configuration.getPartitionEncoderParquetCompressionCodec(),
+                configuration.getPartitionEncoderParquetCompressionLevel()
+        );
+        final boolean isStatisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
+        final boolean isRawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+        final int rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+        final int dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
+        final int parquetVersion = configuration.getPartitionEncoderParquetVersion();
+        final double bloomFilterFpp = configuration.getPartitionEncoderParquetBloomFilterFpp();
+        final double minCompressionRatio = configuration.getPartitionEncoderParquetMinCompressionRatio();
+        final long seqTxn = writer.getSeqTxn();
+
+        final LongList mappedAddrs = new LongList();
+        final LongList mappedSizes = new LongList();
+        final Path partPath = localImportJob.getTmpPath1();
+        final Path destPath = localImportJob.getTmpPath2();
+
+        try (PartitionDescriptor descriptor = new PartitionDescriptor();
+             DirectIntList bloomFilterIndexes = new DirectIntList(4, MemoryTag.NATIVE_PARALLEL_IMPORT)) {
+            TableUtils.deriveBloomFilterColumnIndexes(writerMeta, bloomFilterIndexes);
+            final long bloomPtr = bloomFilterIndexes.size() > 0 ? bloomFilterIndexes.getAddress() : 0;
+            final int bloomCount = (int) bloomFilterIndexes.size();
+
+            for (int p = 0, pn = partitions.size(); p < pn; p++) {
+                final PartitionInfo partition = partitions.getQuick(p);
+                final long rowCount = partition.importedRows;
+                if (rowCount <= 0) {
+                    continue;
+                }
+
+                partPath.of(configuration.getDbRoot())
+                        .concat(tableToken)
+                        .concat(partition.name)
+                        .put(configuration.getAttachPartitionSuffix());
+                final int partDirLen = partPath.size();
+                mappedAddrs.clear();
+                mappedSizes.clear();
+                long metaFd = -1;
+
+                try {
+                    descriptor.clear();
+                    descriptor.of(tableToken.getTableName(), rowCount, writerTsIdx);
+
+                    for (int i = 0; i < colCount; i++) {
+                        final String colName = writerMeta.getColumnName(i);
+                        final int colType = writerMeta.getColumnType(i);
+                        final TableColumnMetadata colMeta = writerMeta.getColumnMetadata(i);
+                        final int colId = colMeta.getOriginalWriterIndex();
+                        final int encConfig = colMeta.getParquetEncodingConfig();
+
+                        partPath.trimTo(partDirLen);
+                        final boolean hasDataFile = ff.exists(TableUtils.dFile(partPath, colName));
+                        if (!hasDataFile) {
+                            descriptor.addColumn(colName, colType, colId, rowCount, 0, 0, 0, 0, 0, 0, encConfig);
+                            continue;
+                        }
+
+                        if (ColumnType.isVarSize(colType)) {
+                            partPath.trimTo(partDirLen);
+                            final long auxFileSize = ff.length(TableUtils.iFile(partPath, colName));
+                            final long auxAddr = TableUtils.mapRO(ff, partPath.$(), LOG, auxFileSize, MemoryTag.MMAP_PARQUET_PARTITION_CONVERTER);
+                            mappedAddrs.add(auxAddr);
+                            mappedSizes.add(auxFileSize);
+
+                            final ColumnTypeDriver ctd = ColumnType.getDriver(colType);
+                            final long auxSliceSize = ctd.auxRowsToBytes(rowCount);
+                            final long dataExtent = ctd.getDataVectorSizeAt(auxAddr, rowCount - 1);
+                            long dataAddr = 0;
+                            if (dataExtent > 0) {
+                                partPath.trimTo(partDirLen);
+                                final long dataFileSize = ff.length(TableUtils.dFile(partPath, colName));
+                                dataAddr = TableUtils.mapRO(ff, partPath.$(), LOG, dataFileSize, MemoryTag.MMAP_PARQUET_PARTITION_CONVERTER);
+                                mappedAddrs.add(dataAddr);
+                                mappedSizes.add(dataFileSize);
+                            }
+                            descriptor.addColumn(colName, colType, colId, 0, dataAddr, dataExtent, auxAddr, auxSliceSize, 0, 0, encConfig);
+                        } else if (ColumnType.isSymbol(colType)) {
+                            partPath.trimTo(partDirLen);
+                            final long dataFileSize = ff.length(TableUtils.dFile(partPath, colName));
+                            final long dataAddr = TableUtils.mapRO(ff, partPath.$(), LOG, dataFileSize, MemoryTag.MMAP_PARQUET_PARTITION_CONVERTER);
+                            mappedAddrs.add(dataAddr);
+                            mappedSizes.add(dataFileSize);
+
+                            final MapWriter symWriter = writer.getSymbolMapWriter(i);
+                            final int symCount = symWriter.getSymbolCount();
+                            final long symValsAddr;
+                            final long symValsSize;
+                            final long symOffsAddr;
+                            if (symCount > 0) {
+                                final MemoryR offsMem = symWriter.getSymbolOffsetsMemory();
+                                final MemoryR valsMem = symWriter.getSymbolValuesMemory();
+                                symValsSize = offsMem.getLong(SymbolMapWriter.keyToOffset(symCount));
+                                symValsAddr = symValsSize > 0 ? valsMem.addressOf(0) : 0;
+                                symOffsAddr = offsMem.addressOf(SymbolMapWriter.HEADER_SIZE);
+                            } else {
+                                symValsAddr = 0;
+                                symValsSize = 0;
+                                symOffsAddr = 0;
+                            }
+                            descriptor.addColumn(
+                                    colName,
+                                    colType,
+                                    colId,
+                                    0,
+                                    dataAddr,
+                                    rowCount * Integer.BYTES,
+                                    symValsAddr,
+                                    symValsSize,
+                                    symOffsAddr,
+                                    symCount,
+                                    encConfig
+                            );
+                        } else {
+                            partPath.trimTo(partDirLen);
+                            final long dataFileSize = ff.length(TableUtils.dFile(partPath, colName));
+                            final long dataAddr = TableUtils.mapRO(ff, partPath.$(), LOG, dataFileSize, MemoryTag.MMAP_PARQUET_PARTITION_CONVERTER);
+                            mappedAddrs.add(dataAddr);
+                            mappedSizes.add(dataFileSize);
+
+                            final int encodeColType = i == readerTsIdx
+                                    ? ColumnType.setDesignatedTimestampBit(colType, true)
+                                    : colType;
+                            descriptor.addColumn(
+                                    colName,
+                                    encodeColType,
+                                    colId,
+                                    0,
+                                    dataAddr,
+                                    rowCount * ColumnType.sizeOf(colType),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    encConfig
+                            );
+                        }
+                    }
+
+                    destPath.of(partPath).trimTo(partDirLen).concat(TableUtils.PARQUET_METADATA_FILE_NAME);
+                    metaFd = TableUtils.openRW(ff, destPath.$(), LOG, configuration.getWriterFileOpenOpts());
+                    destPath.trimTo(partDirLen).concat(TableUtils.PARQUET_PARTITION_NAME);
+
+                    PartitionEncoder.encodeWithOptions(
+                            descriptor,
+                            destPath,
+                            compressionCodec,
+                            isStatisticsEnabled,
+                            isRawArrayEncoding,
+                            rowGroupSize,
+                            dataPageSize,
+                            parquetVersion,
+                            bloomPtr,
+                            bloomCount,
+                            bloomFilterFpp,
+                            minCompressionRatio,
+                            Files.toOsFd(metaFd),
+                            -1L,
+                            seqTxn
+                    );
+                } finally {
+                    if (metaFd != -1) {
+                        ff.close(metaFd);
+                    }
+                    for (int m = 0, mn = mappedAddrs.size(); m < mn; m++) {
+                        ff.munmap(mappedAddrs.getQuick(m), mappedSizes.getQuick(m), MemoryTag.MMAP_PARQUET_PARTITION_CONVERTER);
+                    }
+                    mappedAddrs.clear();
+                    mappedSizes.clear();
+                }
+
+                // Remove the native column files so attachPartition attaches a clean Parquet partition.
+                for (int i = 0; i < colCount; i++) {
+                    final String colName = writerMeta.getColumnName(i);
+                    partPath.trimTo(partDirLen);
+                    ff.removeQuiet(TableUtils.dFile(partPath, colName));
+                    if (ColumnType.isVarSize(writerMeta.getColumnType(i))) {
+                        partPath.trimTo(partDirLen);
+                        ff.removeQuiet(TableUtils.iFile(partPath, colName));
+                    }
+                }
+            }
+        }
     }
 
     private void createWorkDir() {
