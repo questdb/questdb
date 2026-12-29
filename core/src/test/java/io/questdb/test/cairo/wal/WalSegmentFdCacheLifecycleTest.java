@@ -361,6 +361,16 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                         SequencerMetadata seqMeta = new SequencerMetadata(dynamicConfig, true);
                         TableTransactionLogV2 txLogV2 = new TableTransactionLogV2(dynamicConfig, 2, DefaultWalDirectoryPolicy.INSTANCE)
                 ) {
+                    // Prepare TableTransactionLogV2 with 4 txns across 2 parts (part size == 2).
+                    path.of(dynamicConfig.getDbRoot()).concat("dyn_tbl_v2_log").concat(WalUtils.SEQ_DIR);
+                    Assert.assertEquals(0, countingFf.mkdirs(path.slash(), dynamicConfig.getMkDirMode()));
+                    path.trimTo(path.size() - 1);
+                    txLogV2.create(path, 0);
+                    txLogV2.open(path);
+                    for (int i = 0; i < 4; i++) {
+                        txLogV2.addEntry(0, 1, 0, i, 1000L + i, -1, -1, -1);
+                    }
+
                     // Phase A: bypass == false -> all opens use openRO (cached).
                     bypass.set(false);
                     Assert.assertFalse(dynamicConfig.getBypassWalFdCache());
@@ -390,6 +400,20 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
 
                     Assert.assertTrue("cached phase must open via openRO", cachedOpens.get() > 0);
                     Assert.assertEquals("cached phase must not use openRONoCache", 0, noCacheOpens.get());
+
+                    // Populate TableTransactionLogV2's thread-local cursor under bypass == false.
+                    path.of(dynamicConfig.getDbRoot()).concat("dyn_tbl_v2_log").concat(WalUtils.SEQ_DIR);
+                    cachedOpens.set(0);
+                    noCacheOpens.set(0);
+                    try (TransactionLogCursor v2Cursor = txLogV2.getCursor(0, path)) {
+                        int count = 0;
+                        while (v2Cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(4, count);
+                    }
+                    Assert.assertEquals("cached V2 log cursor must open header and 2 parts via openRO", 3, cachedOpens.get());
+                    Assert.assertEquals("cached V2 log cursor must not use openRONoCache", 0, noCacheOpens.get());
 
                     // Phase B: flip to bypass == true on the SAME live objects.
                     bypass.set(true);
@@ -429,15 +453,8 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                     Assert.assertEquals("bypass readers must not use openRO", 0, cachedOpens.get());
                     Assert.assertTrue("bypass readers must open via openRONoCache", noCacheOpens.get() > 0);
 
-                    // Exercise TableTransactionLogV2 cursor across multiple parts (part size == 2, 4 txns -> 2 parts).
+                    // Reuse the pooled TableTransactionLogV2 cursor under bypass == true (hits cursor.of(...)).
                     path.of(dynamicConfig.getDbRoot()).concat("dyn_tbl_v2_log").concat(WalUtils.SEQ_DIR);
-                    Assert.assertEquals(0, countingFf.mkdirs(path.slash(), dynamicConfig.getMkDirMode()));
-                    path.trimTo(path.size() - 1);
-                    txLogV2.create(path, 0);
-                    txLogV2.open(path);
-                    for (int i = 0; i < 4; i++) {
-                        txLogV2.addEntry(0, 1, 0, i, 1000L + i, -1, -1, -1);
-                    }
                     cachedOpens.set(0);
                     noCacheOpens.set(0);
                     try (TransactionLogCursor v2Cursor = txLogV2.getCursor(0, path)) {
@@ -448,7 +465,31 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                         Assert.assertEquals(4, count);
                     }
                     Assert.assertEquals("bypass V2 log cursor must not use openRO", 0, cachedOpens.get());
-                    Assert.assertTrue("bypass V2 log cursor must open header and parts via openRONoCache", noCacheOpens.get() >= 3);
+                    Assert.assertEquals("bypass V2 log cursor must open header and 2 parts via openRONoCache", 3, noCacheOpens.get());
+
+                    // Mid-cursor bypass transition: open header and part 0 under bypass == false, flip bypass to true,
+                    // then advance into part 1 and verify openPart() switches to openRONoCache dynamically.
+                    bypass.set(false);
+                    cachedOpens.set(0);
+                    noCacheOpens.set(0);
+                    try (TransactionLogCursor v2Cursor = txLogV2.getCursor(0, path)) {
+                        Assert.assertEquals("mid-cursor header must open via openRO", 1, cachedOpens.get());
+                        Assert.assertEquals(0, noCacheOpens.get());
+                        Assert.assertTrue(v2Cursor.hasNext());
+                        Assert.assertTrue(v2Cursor.hasNext());
+                        Assert.assertEquals("mid-cursor part 0 must open via openRO", 2, cachedOpens.get());
+                        Assert.assertEquals(0, noCacheOpens.get());
+
+                        cachedOpens.set(0);
+                        noCacheOpens.set(0);
+                        bypass.set(true);
+
+                        Assert.assertTrue(v2Cursor.hasNext());
+                        Assert.assertTrue(v2Cursor.hasNext());
+                        Assert.assertFalse(v2Cursor.hasNext());
+                        Assert.assertEquals("mid-cursor part 1 after bypass flip must not use openRO", 0, cachedOpens.get());
+                        Assert.assertEquals("mid-cursor part 1 after bypass flip must open via openRONoCache", 1, noCacheOpens.get());
+                    }
 
                     // Phase C: apply WAL on a pooled TableWriter created with bypass == false, then
                     // flipped to bypass == true, then flipped back to bypass == false.
@@ -1074,6 +1115,16 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPostPromotionMultiSegmentReusesCachedFdsFixed() throws Exception {
+        assertPostPromotionMultiSegmentReusesCachedFds(false);
+    }
+
+    @Test
+    public void testPostPromotionMultiSegmentReusesCachedFdsVarchar() throws Exception {
+        assertPostPromotionMultiSegmentReusesCachedFds(true);
+    }
+
+    @Test
     public void testSeededSegmentCacheStateMachine() throws Exception {
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final AtomicBoolean bypass = new AtomicBoolean(false);
@@ -1266,6 +1317,23 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
         final TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor(ts));
         row.putVarchar(1, new Utf8String(value));
         row.append();
+    }
+
+    private static void commitPromoRows(WalWriter wal, long[] rows, long[] expectedLenSum, int count, boolean withVarchar) {
+        final long baseTs = MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z");
+        for (int i = 0; i < count; i++) {
+            final TableWriter.Row row = wal.newRow(baseTs + rows[0] * 1_000_000L);
+            rows[0]++;
+            if (withVarchar) {
+                final String val = "varchar-payload-" + rows[0] + "-0123456789";
+                row.putVarchar(1, new Utf8String(val));
+                expectedLenSum[0] += val.length();
+            } else {
+                row.putLong(1, rows[0]);
+            }
+            row.append();
+        }
+        wal.commit();
     }
 
     private static void commitSequentialRows(WalWriter wal, long[] rows, int count) {
@@ -1473,6 +1541,160 @@ public class WalSegmentFdCacheLifecycleTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .noLeakCheck()
                             .returns(expected);
+                }
+            }
+        });
+    }
+
+    /**
+     * Verifies that a pooled TableWriter promoted from bypass == true to bypass == false reuses cached
+     * WAL segment FDs across multi-segment blocks for both fixed-size and VARCHAR columns.
+     * <p>
+     * Phase 1 warms walColumnMemoryPool with two bypassed segment-groups (depth 0 and depth 1).
+     * Phase 2 runs 1-seg, 1-seg, 2-seg (both cache hits, popping depth 1 on fd > -1), 1-seg, 1-seg;
+     * if MemoryCMORImpl.close() fails to clear bypassedFdCache, depth 1 triggers hasBypassedFiles and
+     * flushes walFdCache on Block 3, doubling column openRO counts across Blocks 4 and 5.
+     */
+    private void assertPostPromotionMultiSegmentReusesCachedFds(boolean withVarchar) throws Exception {
+        final AtomicBoolean bypass = new AtomicBoolean(true);
+        final AtomicInteger cachedOpens = new AtomicInteger();
+        final AtomicInteger noCacheOpens = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd != -1 && Utf8s.containsAscii(name, "promo_tbl") && isColumnDataFile(name)) {
+                    cachedOpens.incrementAndGet();
+                }
+                return fd;
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                final long fd = super.openRONoCache(name);
+                if (fd != -1 && Utf8s.containsAscii(name, "promo_tbl") && isColumnDataFile(name)) {
+                    noCacheOpens.incrementAndGet();
+                }
+                return fd;
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            final String dbRoot = temp.newFolder("promo_reuse_" + (withVarchar ? "varchar" : "fixed")).getAbsolutePath();
+            final CairoConfiguration cfg = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public String getDbRoot() {
+                    return dbRoot;
+                }
+
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return ff;
+                }
+
+                @Override
+                public long getWalApplyBlockMaxRows() {
+                    return 20;
+                }
+
+                @Override
+                public long getWalApplyTableTimeQuota() {
+                    return -1;
+                }
+
+                @Override
+                public int getWalMaxSegmentFileDescriptorsCache() {
+                    return bypass.get() ? 0 : 30;
+                }
+            };
+
+            try (
+                    CairoEngine eng = new CairoEngine(cfg);
+                    ApplyWal2TableJob applyJob = new ApplyWal2TableJob(eng, 0)
+            ) {
+                if (withVarchar) {
+                    eng.execute("CREATE TABLE promo_tbl (ts TIMESTAMP, vc VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                } else {
+                    eng.execute("CREATE TABLE promo_tbl (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                }
+                final TableToken token = eng.verifyTableName("promo_tbl");
+                final long[] rows = {0};
+                final long[] expectedLenSum = {0};
+
+                try (
+                        WalWriter wal1 = eng.getWalWriter(token);
+                        WalWriter wal2 = eng.getWalWriter(token)
+                ) {
+                    // Phase 1 (bypass == true): 1 two-segment block warms depth 0 and depth 1 of walColumnMemoryPool.
+                    commitPromoRows(wal1, rows, expectedLenSum, 1, withVarchar);
+                    commitPromoRows(wal2, rows, expectedLenSum, 1, withVarchar);
+
+                    cachedOpens.set(0);
+                    noCacheOpens.set(0);
+                    applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
+                    Assert.assertEquals(2, eng.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                    Assert.assertEquals("bypass warmup must not open column files via openRO", 0, cachedOpens.get());
+                    Assert.assertEquals(
+                            "bypass warmup must open both segments via openRONoCache",
+                            withVarchar ? 7 : 4,
+                            noCacheOpens.get()
+                    );
+
+                    // Phase 2 (bypass == false): 1-seg (wal1/0), 1-seg (wal2/0), 2-seg cache hit (wal1/0 + wal2/0),
+                    // then 1-seg (wal1/0 last use) and 1-seg (wal2/0 last use) on the same pooled TableWriter.
+                    bypass.set(false);
+                    commitPromoRows(wal1, rows, expectedLenSum, 10, withVarchar);
+                    commitPromoRows(wal1, rows, expectedLenSum, 10, withVarchar);
+                    commitPromoRows(wal2, rows, expectedLenSum, 10, withVarchar);
+                    commitPromoRows(wal2, rows, expectedLenSum, 10, withVarchar);
+                    commitPromoRows(wal1, rows, expectedLenSum, 1, withVarchar);
+                    commitPromoRows(wal2, rows, expectedLenSum, 19, withVarchar);
+                    commitPromoRows(wal1, rows, expectedLenSum, 10, withVarchar);
+                    commitPromoRows(wal1, rows, expectedLenSum, 10, withVarchar);
+                    commitPromoRows(wal2, rows, expectedLenSum, 10, withVarchar);
+                    commitPromoRows(wal2, rows, expectedLenSum, 10, withVarchar);
+
+                    cachedOpens.set(0);
+                    noCacheOpens.set(0);
+                    applyJob.applyWalDirect(token, Job.RUNNING_STATUS);
+                    Assert.assertEquals(12, eng.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                    Assert.assertEquals("post-promotion apply must not bypass FdCache", 0, noCacheOpens.get());
+                    Assert.assertEquals(
+                            "post-promotion multi-segment blocks must reuse cached FDs across both segments",
+                            withVarchar ? 6 : 4,
+                            cachedOpens.get()
+                    );
+                }
+
+                final long total = rows[0];
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(eng)) {
+                    if (withVarchar) {
+                        final String expected = "c\tlo\thi\tlen_sum\tf\tl\n"
+                                + total + "\t2024-01-01T00:00:00.000000Z\t"
+                                + timestampText(total - 1) + "\t"
+                                + expectedLenSum[0] + "\t"
+                                + "varchar-payload-1-0123456789\t"
+                                + "varchar-payload-" + total + "-0123456789\n";
+                        assertQuery("SELECT count() c, min(ts) lo, max(ts) hi, sum(length(vc)) len_sum, first(vc) f, last(vc) l FROM promo_tbl")
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .expectSize()
+                                .noRandomAccess()
+                                .noLeakCheck()
+                                .returns(expected);
+                    } else {
+                        final String expected = "c\tlo\thi\ts\n"
+                                + total + "\t2024-01-01T00:00:00.000000Z\t"
+                                + timestampText(total - 1) + "\t"
+                                + total * (total + 1) / 2 + "\n";
+                        assertQuery("SELECT count() c, min(ts) lo, max(ts) hi, sum(v) s FROM promo_tbl")
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .expectSize()
+                                .noRandomAccess()
+                                .noLeakCheck()
+                                .returns(expected);
+                    }
                 }
             }
         });
