@@ -37,6 +37,7 @@ import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.LocalDurabilityPolicy;
+import io.questdb.cairo.wal.QdbrWalLocker;
 import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalDirectoryPolicy;
 import io.questdb.cairo.wal.WalEventCursor;
@@ -407,7 +408,15 @@ public class ViewWalWriterTest extends AbstractCairoTest {
             // releaseWalLock() throws a non-Error CairoException must preserve CairoError, suppress the unlock
             // failure, free path, and skip notifyWalClosure() while the lock remains held.
             final AtomicBoolean failUnlock = new AtomicBoolean();
-            try (io.questdb.cairo.wal.QdbrWalLocker throwingLocker = new io.questdb.cairo.wal.QdbrWalLocker() {
+            final AtomicInteger walClosedNotifications = new AtomicInteger();
+            final WalListener prevListener = engine.getWalListener();
+            engine.setWalListener(new DefaultWalListener() {
+                @Override
+                public void walClosed(TableToken tableToken, long txn, int walId) {
+                    walClosedNotifications.incrementAndGet();
+                }
+            });
+            try (QdbrWalLocker throwingLocker = new QdbrWalLocker() {
                 @Override
                 public void unlockWriter(TableToken token, int walId) {
                     if (failUnlock.compareAndSet(true, false)) {
@@ -424,7 +433,7 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                         throwingLocker
                 );
                 final int walId = writer.getWalId();
-                writer.replaceViewDefinition("select id from base_table", new io.questdb.std.LowerCaseCharSequenceObjHashMap<>(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+                writer.replaceViewDefinition("select id from base_table", new LowerCaseCharSequenceObjHashMap<>(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
                 failCloseDataSync.set(true);
                 failUnlock.set(true);
                 try {
@@ -435,12 +444,15 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                     assertTrue(engine.isDurabilityFailed());
                     assertEquals(1, e.getSuppressed().length);
                     TestUtils.assertContains(e.getSuppressed()[0].getMessage(), "injected view wal unlock failure");
+                    assertEquals("notifyWalClosure must be skipped when releaseWalLock throws", 0, walClosedNotifications.get());
                 } finally {
                     failCloseDataSync.set(false);
                     failUnlock.set(false);
                     throwingLocker.unlockWriter(viewToken, walId);
                     engine.resetDurabilityFailure();
                 }
+            } finally {
+                engine.setWalListener(prevListener);
             }
         });
     }

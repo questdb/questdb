@@ -2818,8 +2818,8 @@ public class CompositePreallocationTest extends AbstractCairoTest {
                         Assert.assertFalse("first slot must be cleared", entry0.isPopulated());
                         Assert.assertFalse("second slot must be cleared before evictAll throws", entry1.isPopulated());
                         Assert.assertEquals("second slot failure must attach as suppressed", 1, expected.getSuppressed().length);
-                        Assert.assertEquals("slot 0 skips secondary trim (1 read); slot 1 fails in resetReservation and close (2 reads)",
-                                3, ff.getFailedReads());
+                        Assert.assertEquals("slot 0 and slot 1 both skip secondary trim in close() after trim failure (1 read each)",
+                                2, ff.getFailedReads());
                         Assert.assertEquals("all cached fds must close before evictAll throws",
                                 fdsBefore, Files.getOpenFileCount());
                     } finally {

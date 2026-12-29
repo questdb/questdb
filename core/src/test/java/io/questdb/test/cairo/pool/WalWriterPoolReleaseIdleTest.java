@@ -33,8 +33,10 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.QdbrWalLocker;
 import io.questdb.cairo.wal.ViewWalWriter;
+import io.questdb.cairo.wal.WalListener;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.std.FilesFacade;
@@ -51,6 +53,7 @@ import org.junit.Test;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * {@code CairoEngine.releaseIdleWalWriters()} closes the WAL writers that sit idle in the WAL writer pools, which
@@ -656,6 +659,14 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             // non-Error CairoException must preserve CairoError, suppress unlock failure, free path/readers,
             // and skip notifyWalClosure() while the WAL lock remains held.
             final AtomicBoolean failUnlockWriter = new AtomicBoolean();
+            final AtomicInteger walClosedNotifications = new AtomicInteger();
+            final WalListener prevListener = engine.getWalListener();
+            engine.setWalListener(new DefaultWalListener() {
+                @Override
+                public void walClosed(TableToken tableToken, long txn, int walId) {
+                    walClosedNotifications.incrementAndGet();
+                }
+            });
             try (QdbrWalLocker throwingLocker = new QdbrWalLocker() {
                 @Override
                 public void unlockWriter(TableToken token, int walId) {
@@ -687,12 +698,15 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                     Assert.assertTrue(engine.isDurabilityFailed());
                     Assert.assertEquals("unlockWriter failure must be suppressed under CairoError", 1, expected.getSuppressed().length);
                     TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected wal unlock failure");
+                    Assert.assertEquals("notifyWalClosure must be skipped when releaseWalLock throws", 0, walClosedNotifications.get());
                 } finally {
                     failFirstCloseMsync.set(false);
                     failUnlockWriter.set(false);
                     throwingLocker.unlockWriter(t1, directWalId);
                     engine.resetDurabilityFailure();
                 }
+            } finally {
+                engine.setWalListener(prevListener);
             }
         });
     }

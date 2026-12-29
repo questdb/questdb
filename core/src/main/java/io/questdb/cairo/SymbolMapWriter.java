@@ -310,12 +310,42 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         // writer owns nothing.
         Throwable failure = Misc.freeBestEffortPreferringError(null, cache);
         cache = null;
-        failure = Misc.freeBestEffortPreferringError(failure, indexWriter);
-        failure = Misc.freeBestEffortPreferringError(failure, charMem);
+        if (indexWriter != null) {
+            if (failure == null) {
+                failure = Misc.freeBestEffortPreferringError(null, indexWriter);
+            } else {
+                try {
+                    indexWriter.closeNoTruncate();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
+            }
+        }
+        if (charMem != null) {
+            if (failure == null) {
+                failure = Misc.freeBestEffortPreferringError(null, charMem);
+            } else {
+                try {
+                    charMem.close(false);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
+            }
+        }
         if (offsetMem != null) {
             final long fd = offsetMem.getFd();
-            failure = Misc.freeBestEffortPreferringError(failure, offsetMem);
-            offsetMem = null;
+            if (failure == null) {
+                failure = Misc.freeBestEffortPreferringError(null, offsetMem);
+                offsetMem = null;
+            } else {
+                try {
+                    offsetMem.close(false);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                } finally {
+                    offsetMem = null;
+                }
+            }
             LOG.debug().$("closed [fd=").$(fd).$(']').$();
         }
         nullValue = false;

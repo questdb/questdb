@@ -244,9 +244,14 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
 
     @Override
     public void resetReservation(boolean isTrimUnused) {
-        super.resetReservation(isTrimUnused);
-        if (!isTrimUnused) {
-            isSkipIndexTruncateOnClose = true;
+        boolean isResetOk = false;
+        try {
+            super.resetReservation(isTrimUnused);
+            isResetOk = true;
+        } finally {
+            if (!isTrimUnused || !isResetOk) {
+                isSkipIndexTruncateOnClose = true;
+            }
         }
     }
 

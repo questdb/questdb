@@ -465,17 +465,20 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
 
     @Override
     public void resetReservation(boolean isTrimUnused) {
-        if (isTrimUnused) {
-            trimUnusedReservation();
+        try {
+            if (isTrimUnused) {
+                trimUnusedReservation();
+            }
+        } finally {
+            allocatedBytes = 0;
+            usedBytes = 0;
+            isAllocatedBytesKnown = false;
+            isPartialTrimPending = false;
+            isTrimOnClose = false;
+            committedRowCount = -1;
+            maxPreallocSize = 0;
+            preallocStep = 0;
         }
-        allocatedBytes = 0;
-        usedBytes = 0;
-        isAllocatedBytesKnown = false;
-        isPartialTrimPending = false;
-        isTrimOnClose = false;
-        committedRowCount = -1;
-        maxPreallocSize = 0;
-        preallocStep = 0;
     }
 
     @Override
@@ -553,10 +556,12 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             final long trimmedSize = Files.ceilPageSize(usedBytes);
             if (allocatedBytes > trimmedSize || isPartialTrimPending) {
                 if (mapAddr != 0) {
-                    ff.munmap(mapAddr, mapSize, MEMORY_TAG);
+                    final long addr = mapAddr;
+                    final long size = mapSize;
                     mapAddr = 0;
                     mapSize = 0;
                     dirtyMapHi = 0;
+                    ff.munmap(addr, size, MEMORY_TAG);
                 }
                 if (trimUnused(ff, fd, allocatedBytes, usedBytes, isPartialTrimPending, columnIndex)) {
                     allocatedBytes = Math.min(allocatedBytes, trimmedSize);

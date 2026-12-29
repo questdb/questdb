@@ -208,13 +208,15 @@ public class BitmapIndexWriter implements IndexWriter {
 
         if (valueMem.isOpen()) {
             boolean isSized = false;
-            try {
-                if (valueMemSize > -1) {
-                    valueMem.setSize(valueMemSize);
+            if (closeError == null) {
+                try {
+                    if (valueMemSize > -1) {
+                        valueMem.setSize(valueMemSize);
+                    }
+                    isSized = true;
+                } catch (Throwable th) {
+                    closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
                 }
-                isSized = true;
-            } catch (Throwable th) {
-                closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
             }
             try {
                 if (isSized) {

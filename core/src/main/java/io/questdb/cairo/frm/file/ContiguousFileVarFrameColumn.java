@@ -596,23 +596,26 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     @Override
     public void resetReservation(boolean isTrimUnused) {
         // See ContiguousFileFixFrameColumn#resetReservation.
-        if (isTrimUnused) {
-            trimUnusedReservation();
+        try {
+            if (isTrimUnused) {
+                trimUnusedReservation();
+            }
+        } finally {
+            allocatedAuxBytes = 0;
+            allocatedDataBytes = 0;
+            usedAuxBytes = 0;
+            usedDataBytes = 0;
+            isAllocatedAuxBytesKnown = false;
+            isAllocatedDataBytesKnown = false;
+            isAuxPartialTrimPending = false;
+            isDataPartialTrimPending = false;
+            isTrimOnClose = false;
+            committedRowCount = -1;
+            isCommittedDataBytesKnown = false;
+            maxPreallocSize = 0;
+            auxPreallocStep = 0;
+            dataPreallocStep = 0;
         }
-        allocatedAuxBytes = 0;
-        allocatedDataBytes = 0;
-        usedAuxBytes = 0;
-        usedDataBytes = 0;
-        isAllocatedAuxBytesKnown = false;
-        isAllocatedDataBytesKnown = false;
-        isAuxPartialTrimPending = false;
-        isDataPartialTrimPending = false;
-        isTrimOnClose = false;
-        committedRowCount = -1;
-        isCommittedDataBytesKnown = false;
-        maxPreallocSize = 0;
-        auxPreallocStep = 0;
-        dataPreallocStep = 0;
     }
 
     @Override
@@ -718,10 +721,12 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                 final long trimmedAux = Files.ceilPageSize(usedAuxBytes);
                 if (allocatedAuxBytes > trimmedAux || isAuxPartialTrimPending) {
                     if (auxMapAddr != 0) {
-                        ff.munmap(auxMapAddr, auxMapSize, MEMORY_TAG);
+                        final long addr = auxMapAddr;
+                        final long size = auxMapSize;
                         auxMapAddr = 0;
                         auxMapSize = 0;
                         dirtyAuxMapHi = 0;
+                        ff.munmap(addr, size, MEMORY_TAG);
                     }
                     if (ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, isAuxPartialTrimPending, columnIndex)) {
                         allocatedAuxBytes = Math.min(allocatedAuxBytes, trimmedAux);
@@ -733,10 +738,12 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                 final long trimmedData = Files.ceilPageSize(usedDataBytes);
                 if (allocatedDataBytes > trimmedData || isDataPartialTrimPending) {
                     if (dataMapAddr != 0) {
-                        ff.munmap(dataMapAddr, dataMapSize, MEMORY_TAG);
+                        final long addr = dataMapAddr;
+                        final long size = dataMapSize;
                         dataMapAddr = 0;
                         dataMapSize = 0;
                         dirtyDataMapHi = 0;
+                        ff.munmap(addr, size, MEMORY_TAG);
                     }
                     if (ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, isDataPartialTrimPending, columnIndex)) {
                         allocatedDataBytes = Math.min(allocatedDataBytes, trimmedData);

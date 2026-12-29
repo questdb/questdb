@@ -616,7 +616,7 @@ public class FrameImpl implements Frame {
                 }
             }
         }
-        if (!isTrimUnused && keptCoveringIndexWriters != null) {
+        if ((!isTrimUnused || failure != null) && keptCoveringIndexWriters != null) {
             for (int i = 0, n = keptCoveringIndexWriters.size(); i < n; i++) {
                 final IndexWriter writer = keptCoveringIndexWriters.getQuick(i);
                 if (writer != null) {

@@ -1441,6 +1441,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                             && failSymbolMapClose.compareAndSet(true, false)) {
                         final String dir = tableDirOf(path);
                         firstClosedTableDir.compareAndSet(null, dir);
+                        trackPostPoisonTruncate.set(true);
                         throw CairoException.critical(0).put("injected symbol map close failure");
                     }
                     if (failSymbolMapNoTruncIndex.get() && path.endsWith(".k")
@@ -1458,6 +1459,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                     if (failIndexWriterClose.get() && path.endsWith(".k")
                             && (isCalledFrom("freeIndexersOnClose") || isCalledFrom("freeIndexers"))
                             && failIndexWriterClose.compareAndSet(true, false)) {
+                        trackPostPoisonTruncate.set(true);
                         throw CairoException.critical(0).put("injected bitmap index close failure");
                     }
                     if (failIndexValueClose.get() && path.endsWith(".v")
@@ -1612,6 +1614,8 @@ public class CairoEngineTest extends AbstractCairoTest {
             execute("CREATE TABLE tw_sym_close (s SYMBOL INDEX, a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("INSERT INTO tw_sym_close VALUES ('alpha', 1, '2024-01-01T00:00:00.000000Z')");
             final TableToken symToken = engine.verifyTableName("tw_sym_close");
+            postPoisonTruncatedPaths.clear();
+            trackPostPoisonTruncate.set(false);
             failSymbolMapClose.set(true);
             try {
                 engine.releaseAllWriters();
@@ -1620,6 +1624,10 @@ public class CairoEngineTest extends AbstractCairoTest {
                 TestUtils.assertContains(expected.getFlyweightMessage(), "injected symbol map close failure");
             } finally {
                 failSymbolMapClose.set(false);
+                trackPostPoisonTruncate.set(false);
+            }
+            for (String truncated : postPoisonTruncatedPaths) {
+                Assert.assertFalse("offsetMem (.o) must not be truncated after charMem (.c) failed: " + truncated, truncated.endsWith(".o"));
             }
             Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
             for (String openPath : openFds.values()) {
@@ -1676,6 +1684,8 @@ public class CairoEngineTest extends AbstractCairoTest {
             // Case 2: BitmapIndexWriter.close() throwing inside SymbolColumnIndexer.close() must still free
             // SymbolColumnIndexer's 4 MiB native buffer and complete TableWriter.doClose() teardown.
             execute("INSERT INTO tw_sym_close VALUES ('beta', 2, '2024-01-01T00:00:01.000000Z')");
+            postPoisonTruncatedPaths.clear();
+            trackPostPoisonTruncate.set(false);
             failIndexWriterClose.set(true);
             try {
                 engine.releaseAllWriters();
@@ -1684,6 +1694,10 @@ public class CairoEngineTest extends AbstractCairoTest {
                 TestUtils.assertContains(expected.getFlyweightMessage(), "injected bitmap index close failure");
             } finally {
                 failIndexWriterClose.set(false);
+                trackPostPoisonTruncate.set(false);
+            }
+            for (String truncated : postPoisonTruncatedPaths) {
+                Assert.assertFalse("valueMem (.v) must not be truncated after keyMem (.k) failed: " + truncated, truncated.endsWith(".v"));
             }
             Assert.assertEquals("SymbolColumnIndexer 4 MiB buffer must be freed in finally", 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
             for (String openPath : openFds.values()) {
