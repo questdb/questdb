@@ -285,6 +285,11 @@ public final class ParquetFooterCache implements QuietCloseable {
             addr = isBypassFdCache
                     ? TableUtils.mapRONoCache(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER)
                     : TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+            if (fileSize > 0) {
+                // Disable Linux sequential readahead on whole-file Parquet mappings so striding across
+                // row groups for a subset of columns does not pull adjacent unrequested columns into page cache.
+                ff.madvise(addr, fileSize, Files.POSIX_MADV_RANDOM);
+            }
             if (isBypassFdCache && !Os.isWindows()) {
                 // On POSIX, an active mmap stays valid after closing its fd, avoiding holding open
                 // descriptors in the cache and preventing FdCache path collisions across file swaps.

@@ -120,12 +120,12 @@ final class ParquetExportColumnResolver {
             return ABSENT;
         }
         // The file wrote this very column, so its type matches; read_parquet() reads a SYMBOL
-        // column of a file that QuestDB wrote as VARCHAR. Check the tag all the same: the
-        // encoder must never receive a buffer laid out for another type.
+        // column (and, with binary_as_string enabled, a BINARY column) as VARCHAR. Check the tag
+        // all the same: the encoder must never receive a buffer laid out for another type.
         final int fileColumnType = decoder.getColumnType(parquetIndex);
         final int fileTag = ColumnType.tagOf(fileColumnType);
         final int tag = ColumnType.tagOf(metadata.getColumnType(columnIndex));
-        if (fileTag != tag && (fileTag != ColumnType.SYMBOL || tag != ColumnType.VARCHAR)) {
+        if (fileTag != tag && !((fileTag == ColumnType.SYMBOL || fileTag == ColumnType.BINARY) && tag == ColumnType.VARCHAR)) {
             throw conversionError(metadata, columnIndex, fileColumnType);
         }
         return parquetIndex;

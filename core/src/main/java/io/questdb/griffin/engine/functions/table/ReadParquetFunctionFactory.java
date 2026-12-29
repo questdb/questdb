@@ -69,6 +69,16 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext context
     ) throws SqlException {
+        return createCursorFunction(args, argPos, configuration, context, false);
+    }
+
+    protected Function createCursorFunction(
+            ObjList<Function> args,
+            IntList argPos,
+            CairoConfiguration configuration,
+            SqlExecutionContext context,
+            boolean isBinaryAsString
+    ) throws SqlException {
         final CharSequence filePath;
         try {
             filePath = args.getQuick(0).getStrA(null);
@@ -89,7 +99,7 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
                     decoder.of(cached.getDecoder());
                     final GenericRecordMetadata metadata = new GenericRecordMetadata();
                     // `read_parquet` function will request symbols to be converted to varchar
-                    decoder.metadata().copyToSansUnsupported(metadata, true);
+                    decoder.metadata().copyToSansUnsupported(metadata, true, isBinaryAsString);
                     // sorting_columns orders the rows of each row group, but says nothing about the order of the row groups.
                     if (metadata.getTimestampIndex() != -1
                             && !decoder.areRowGroupsInTimestampOrder(decoder.metadata().getTimestampIndex())) {
@@ -101,9 +111,9 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
 
                     context.storeTelemetry(TelemetryEvent.READ_PARQUET, TelemetryOrigin.NO_MATTERS);
                     if (context.isParallelReadParquetEnabled()) {
-                        return new CursorFunction(new ReadParquetPageFrameRecordCursorFactory(path, metadata));
+                        return new CursorFunction(new ReadParquetPageFrameRecordCursorFactory(path, metadata, isBinaryAsString));
                     } else {
-                        return new CursorFunction(new ReadParquetRecordCursorFactory(path, metadata));
+                        return new CursorFunction(new ReadParquetRecordCursorFactory(path, metadata, isBinaryAsString));
                     }
                 } catch (Throwable th) {
                     primary = th;
@@ -121,10 +131,13 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
             try (ParquetFileDecoder decoder = new ParquetFileDecoder()) {
                 fileSize = ff.length(fd);
                 addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+                if (fileSize > 0) {
+                    ff.madvise(addr, fileSize, Files.POSIX_MADV_RANDOM);
+                }
                 decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                 final GenericRecordMetadata metadata = new GenericRecordMetadata();
                 // `read_parquet` function will request symbols to be converted to varchar
-                decoder.metadata().copyToSansUnsupported(metadata, true);
+                decoder.metadata().copyToSansUnsupported(metadata, true, isBinaryAsString);
                 // sorting_columns orders the rows of each row group, but says nothing about the order of the row groups.
                 if (metadata.getTimestampIndex() != -1
                         && !decoder.areRowGroupsInTimestampOrder(decoder.metadata().getTimestampIndex())) {
@@ -136,9 +149,9 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
 
                 context.storeTelemetry(TelemetryEvent.READ_PARQUET, TelemetryOrigin.NO_MATTERS);
                 if (context.isParallelReadParquetEnabled()) {
-                    return new CursorFunction(new ReadParquetPageFrameRecordCursorFactory(path, metadata));
+                    return new CursorFunction(new ReadParquetPageFrameRecordCursorFactory(path, metadata, isBinaryAsString));
                 } else {
-                    return new CursorFunction(new ReadParquetRecordCursorFactory(path, metadata));
+                    return new CursorFunction(new ReadParquetRecordCursorFactory(path, metadata, isBinaryAsString));
                 }
             } finally {
                 ff.close(fd);

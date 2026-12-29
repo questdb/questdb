@@ -2234,13 +2234,18 @@ impl ParquetDecoder {
             )
         })?;
 
-        // Special case for handling symbol columns in QuestDB-created Parquet files.
-        // The `read_parquet` function does not support symbol columns,
-        // so this workaround allows them to be read as varchar columns.
-        if column_type.tag() == ColumnTypeTag::Symbol
+        // Special case for handling symbol and binary columns in Parquet files.
+        // `read_parquet` exposes symbol columns as varchar, and with
+        // `binary_as_string` enabled also exposes BYTE_ARRAY (binary) columns
+        // as varchar / varchar_slice.
+        let is_binary_as_varchar = column_type.tag() == ColumnTypeTag::Binary
+            && (to_column_type.tag() == ColumnTypeTag::Varchar
+                || to_column_type.tag() == ColumnTypeTag::VarcharSlice);
+        if (column_type.tag() == ColumnTypeTag::Symbol
             && (to_column_type.tag() == ColumnTypeTag::Varchar
                 || to_column_type.tag() == ColumnTypeTag::VarcharSlice
-                || to_column_type.tag() == ColumnTypeTag::String)
+                || to_column_type.tag() == ColumnTypeTag::String))
+            || is_binary_as_varchar
         {
             column_type = to_column_type;
         }
@@ -2277,12 +2282,15 @@ impl ParquetDecoder {
         }
 
         // Get the column's format from the "questdb" key-value metadata stored in the file.
-        let (column_top, format, ascii) = self
+        let (column_top, format, mut ascii) = self
             .qdb_meta
             .as_ref()
             .and_then(|m| m.schema.get(column_idx))
             .map(|c| (c.column_top, c.format, c.ascii))
             .unwrap_or((0, None, None));
+        if is_binary_as_varchar {
+            ascii = None;
+        }
 
         let accumulated_size = self.row_group_sizes_acc[row_group_index as usize];
         if column_top >= row_group_hi as usize + accumulated_size {
@@ -2463,6 +2471,17 @@ impl ParquetDecoder {
         row_group_bufs.reset_trailing_slots(columns.len());
         row_group_bufs.mmap_referenced = false;
 
+        let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
+        if row_group_lo == 0 && (row_group_hi as usize).saturating_mul(2) >= rg_row_count {
+            if let Ok(file_data) = file_of(ctx) {
+                Self::prefetch_row_group_chunks(
+                    file_data,
+                    self.metadata.row_groups[row_group_index as usize].columns(),
+                    columns,
+                );
+            }
+        }
+
         let mut decoded = 0usize;
         for (dest_col_idx, &(column, to_column_type)) in columns.iter().enumerate() {
             let column_idx = column as usize;
@@ -2573,6 +2592,81 @@ impl ParquetDecoder {
     /// With a progress in `ctx`, the rows are a window of the row group, see `decode_window`; a
     /// decode that fills the rows the filter skips reads each chunk without it.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(target_os = "linux")]
+    fn prefetch_row_group_chunks(
+        file_data: &[u8],
+        rg_columns: &[parquet2::metadata::ColumnChunkMetaData],
+        columns: &[(ParquetColumnIndex, ColumnType)],
+    ) {
+        // Skip small files (unit tests, tiny exports) and tiny chunks (< 32 KiB) where MADV_RANDOM
+        // already faults only the 1-8 pages needed with zero readahead spill and zero syscall cost.
+        const MIN_FILE_BYTES: usize = 1024 * 1024;
+        const MIN_CHUNK_BYTES: usize = 32 * 1024;
+        if file_data.len() < MIN_FILE_BYTES {
+            return;
+        }
+        static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+        let page_size = *PAGE_SIZE.get_or_init(|| {
+            // SAFETY: sysconf(_SC_PAGESIZE) is a standard POSIX query with no pointer arguments.
+            let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if sz > 0 && (sz as usize).is_power_of_two() {
+                sz as usize
+            } else {
+                4096
+            }
+        });
+        let page_mask = !(page_size - 1);
+        let file_start = file_data.as_ptr() as usize;
+        let file_end = file_start.saturating_add(file_data.len());
+        for &(column, _) in columns {
+            let col_idx = column as usize;
+            if col_idx >= rg_columns.len() {
+                continue;
+            }
+            let (chunk_start, chunk_len) = rg_columns[col_idx].byte_range();
+            let Ok(offset) = usize::try_from(chunk_start) else {
+                continue;
+            };
+            let Ok(len) = usize::try_from(chunk_len) else {
+                continue;
+            };
+            if len < MIN_CHUNK_BYTES {
+                continue;
+            }
+            let Some(end_offset) = offset.checked_add(len) else {
+                continue;
+            };
+            if end_offset > file_data.len() {
+                continue;
+            }
+            let chunk_ptr = file_start + offset;
+            let aligned_start = (chunk_ptr & page_mask).max(file_start);
+            let chunk_end = (file_start + end_offset).min(file_end);
+            if chunk_end <= aligned_start {
+                continue;
+            }
+            // SAFETY: [aligned_start, chunk_end) lies inside the live `file_data` mapping and
+            // `aligned_start` is page-aligned (or equals `file_start`). MADV_WILLNEED is an
+            // advisory read-ahead hint whose return value does not affect memory safety.
+            unsafe {
+                libc::madvise(
+                    aligned_start as *mut libc::c_void,
+                    chunk_end - aligned_start,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[inline(always)]
+    fn prefetch_row_group_chunks(
+        _file_data: &[u8],
+        _rg_columns: &[parquet2::metadata::ColumnChunkMetaData],
+        _columns: &[(ParquetColumnIndex, ColumnType)],
+    ) {
+    }
+
     pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
         &self,
         ctx: &mut DecodeContext,
@@ -2632,6 +2726,20 @@ impl ParquetDecoder {
             row_group_bufs.mmap_referenced = false;
         }
 
+        let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
+        if row_group_lo == 0
+            && (row_group_hi as usize).saturating_mul(2) >= rg_row_count
+            && rows_filter.len().saturating_mul(16) >= rg_row_count
+        {
+            if let Ok(file_data) = file_of(ctx) {
+                Self::prefetch_row_group_chunks(
+                    file_data,
+                    self.metadata.row_groups[row_group_index as usize].columns(),
+                    columns,
+                );
+            }
+        }
+
         let mut decoded = 0usize;
 
         for (i, &(column, to_column_type)) in columns.iter().enumerate() {
@@ -2653,11 +2761,15 @@ impl ParquetDecoder {
                 )
             })?;
 
-            // Special case for handling symbol columns in QuestDB-created Parquet files.
-            if column_type.tag() == ColumnTypeTag::Symbol
+            // Special case for handling symbol and binary columns in Parquet files.
+            let is_binary_as_varchar = column_type.tag() == ColumnTypeTag::Binary
+                && (to_column_type.tag() == ColumnTypeTag::Varchar
+                    || to_column_type.tag() == ColumnTypeTag::VarcharSlice);
+            if (column_type.tag() == ColumnTypeTag::Symbol
                 && (to_column_type.tag() == ColumnTypeTag::Varchar
                     || to_column_type.tag() == ColumnTypeTag::VarcharSlice
-                    || to_column_type.tag() == ColumnTypeTag::String)
+                    || to_column_type.tag() == ColumnTypeTag::String))
+                || is_binary_as_varchar
             {
                 column_type = to_column_type;
             }
@@ -2693,12 +2805,15 @@ impl ParquetDecoder {
                 row_group_bufs.decode_slot(dest_col_idx, progress.is_some())?;
 
             // Get the column's format from the "questdb" key-value metadata stored in the file.
-            let (column_top, format, ascii) = self
+            let (column_top, format, mut ascii) = self
                 .qdb_meta
                 .as_ref()
                 .and_then(|m| m.schema.get(column_idx))
                 .map(|c| (c.column_top, c.format, c.ascii))
                 .unwrap_or((0, None, None));
+            if is_binary_as_varchar {
+                ascii = None;
+            }
 
             if column_top >= row_group_hi as usize + accumulated_size {
                 column_chunk_bufs.reset();

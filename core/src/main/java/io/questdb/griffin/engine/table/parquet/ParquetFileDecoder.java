@@ -821,6 +821,19 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
          * If treatSymbolsAsVarchar is true, symbol columns are exposed as VARCHAR.
          */
         public void copyToSansUnsupported(GenericRecordMetadata dest, boolean treatSymbolsAsVarchar) {
+            copyToSansUnsupported(dest, treatSymbolsAsVarchar, false);
+        }
+
+        /**
+         * Copies supported columns into the provided metadata, skipping any with Undefined type.
+         * If treatSymbolsAsVarchar is true, symbol columns are exposed as VARCHAR.
+         * If treatBinaryAsVarchar is true, binary (unannotated BYTE_ARRAY) columns are exposed as VARCHAR.
+         */
+        public void copyToSansUnsupported(
+                GenericRecordMetadata dest,
+                boolean treatSymbolsAsVarchar,
+                boolean treatBinaryAsVarchar
+        ) {
             dest.clear();
             final int timestampIndex = getTimestampIndex();
             int copyTimestampIndex = -1;
@@ -846,6 +859,8 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
                                 null
                         ));
                     }
+                } else if (treatBinaryAsVarchar && columnType == ColumnType.BINARY) {
+                    dest.add(new TableColumnMetadata(columnName, ColumnType.VARCHAR));
                 } else {
                     dest.add(new TableColumnMetadata(columnName, columnType));
                     // Determine designated timestamp's index within the copy.

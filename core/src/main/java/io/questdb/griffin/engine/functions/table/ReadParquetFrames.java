@@ -43,6 +43,7 @@ import org.jetbrains.annotations.Nullable;
 final class ReadParquetFrames implements TableScan.PageFrames {
     private final @Nullable ObjList<PushdownFilterCondition> conditions;
     private final RecordCursorFactory factory;
+    private final boolean isBinaryAsString;
     private final RecordMetadata metadata;
     private final Path path;
     private ReadParquetPageFrameCursor cursor;
@@ -52,11 +53,12 @@ final class ReadParquetFrames implements TableScan.PageFrames {
      * groups that statistics prove hold no row that meets {@code conditions}. Owns the factory and the conditions.
      */
     ReadParquetFrames(RecordCursorFactory factory, Path path, RecordMetadata metadata,
-                      @Nullable ObjList<PushdownFilterCondition> conditions) {
+                      @Nullable ObjList<PushdownFilterCondition> conditions, boolean isBinaryAsString) {
         this.factory = factory;
         this.path = path;
         this.metadata = metadata;
         this.conditions = conditions;
+        this.isBinaryAsString = isBinaryAsString;
     }
 
     @Override
@@ -72,7 +74,12 @@ final class ReadParquetFrames implements TableScan.PageFrames {
     @Override
     public PageFrameCursor open(SqlExecutionContext executionContext) throws SqlException {
         if (cursor == null) {
-            cursor = new ReadParquetPageFrameCursor(executionContext.getCairoEngine().getConfiguration().getFilesFacade(), metadata, conditions);
+            cursor = new ReadParquetPageFrameCursor(
+                    executionContext.getCairoEngine().getConfiguration().getFilesFacade(),
+                    metadata,
+                    conditions,
+                    isBinaryAsString
+            );
         }
         try {
             cursor.of(path.$(), executionContext);

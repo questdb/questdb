@@ -55,6 +55,7 @@ import io.questdb.std.Decimal256;
 import io.questdb.std.DirectBinarySequence;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
@@ -92,6 +93,7 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
     private final FilesFacade ff;
     private final DirectLongList filterList;
     private final MemoryCARWImpl filterValues;
+    private final boolean isBinaryAsString;
     // doesn't include unsupported columns
     private final RecordMetadata metadata;
     private final @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
@@ -116,6 +118,16 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
     private long rowsProducedSinceSkip;
 
     public ReadParquetRecordCursor(FilesFacade ff, RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions) {
+        this(ff, metadata, pushdownFilterConditions, false);
+    }
+
+    public ReadParquetRecordCursor(
+            FilesFacade ff,
+            RecordMetadata metadata,
+            @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions,
+            boolean isBinaryAsString
+    ) {
+        this.isBinaryAsString = isBinaryAsString;
         try {
             this.ff = ff;
             this.metadata = metadata;
@@ -161,6 +173,16 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
             @Nullable DirectIntList columns,
             @Nullable ColumnMapping columnMapping
     ) {
+        return canProjectMetadata(metadata, decoder, columns, columnMapping, false);
+    }
+
+    public static boolean canProjectMetadata(
+            RecordMetadata metadata,
+            ParquetFileDecoder decoder,
+            @Nullable DirectIntList columns,
+            @Nullable ColumnMapping columnMapping,
+            boolean isBinaryAsString
+    ) {
         final ParquetFileDecoder.Metadata parquetMetadata = decoder.metadata();
 
         for (int i = 0; i < metadata.getColumnCount(); i++) {
@@ -182,16 +204,17 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
                         .put("]");
             }
 
-            final boolean isSymbolToVarcharConversion = (expectedType == ColumnType.VARCHAR && actualType == ColumnType.SYMBOL);
-            if (!isSymbolToVarcharConversion && expectedType != actualType) {
+            final boolean isVarcharCoercion = expectedType == ColumnType.VARCHAR
+                    && (actualType == ColumnType.SYMBOL || (isBinaryAsString && actualType == ColumnType.BINARY));
+            if (!isVarcharCoercion && expectedType != actualType) {
                 return false;
             }
 
             if (columns != null) {
                 columns.add(parquetIndex);
-                if (isSymbolToVarcharConversion) {
-                    // Decode SYMBOL as VARCHAR_SLICE so that the aux format
-                    // matches what ParquetRecord.getVarcharA() expects.
+                if (isVarcharCoercion) {
+                    // Decode SYMBOL (and BINARY when binary_as_string is enabled) as VARCHAR_SLICE
+                    // so that the aux format matches what ParquetRecord.getVarcharA() expects.
                     columns.add(ColumnType.VARCHAR_SLICE);
                 } else {
                     int decodedType = actualType;
@@ -328,6 +351,9 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
             this.fd = TableUtils.openRO(ff, path, LOG);
             this.fileSize = ff.length(fd);
             this.addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+            if (fileSize > 0) {
+                ff.madvise(addr, fileSize, Files.POSIX_MADV_RANDOM);
+            }
             decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
         }
         rowGroupBuffers.setMemoryTracker(executionContext.getMemoryTracker());
@@ -337,7 +363,7 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
         int n = metadata.getColumnCount();
         if (n > 0) {
             columns.setCapacity(2L * n);
-            if (!canProjectMetadata(metadata, decoder, columns, null)) {
+            if (!canProjectMetadata(metadata, decoder, columns, null, isBinaryAsString)) {
                 // We need to recompile the factory as the Parquet metadata has changed.
                 throw TableReferenceOutOfDateException.of(path);
             }
@@ -352,7 +378,9 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
                     pushdownFilterConditions,
                     filterList, filterValues,
                     // read_parquet() projects external files by name; resolve by name too.
-                    false
+                    false,
+                    null,
+                    isBinaryAsString
             );
             if (isFilterListPrepared) {
                 filterBufEnd = filterValues.getAddress() + filterValues.getAppendOffset();

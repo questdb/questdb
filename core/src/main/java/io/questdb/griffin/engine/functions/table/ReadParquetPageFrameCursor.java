@@ -54,6 +54,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -77,6 +78,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private final DirectLongList filterList;
     private final MemoryCARWImpl filterValues;
     private final ReadParquetPageFrame frame = new ReadParquetPageFrame();
+    private final boolean isBinaryAsString;
     private final RecordMetadata metadata;
     private final DirectLongList pendingSlices = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
     private final DirectIntList projectedParquetCols = new DirectIntList(16, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
@@ -116,8 +118,18 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private @Nullable CachedParquetFile unreleasedPages;
 
     public ReadParquetPageFrameCursor(FilesFacade ff, RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions) {
+        this(ff, metadata, pushdownFilterConditions, false);
+    }
+
+    public ReadParquetPageFrameCursor(
+            FilesFacade ff,
+            RecordMetadata metadata,
+            @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions,
+            boolean isBinaryAsString
+    ) {
         this.ff = ff;
         this.metadata = metadata;
+        this.isBinaryAsString = isBinaryAsString;
         this.decoder = new ParquetFileDecoder();
         this.pushdownFilterConditions = pushdownFilterConditions;
         if (pushdownFilterConditions != null && pushdownFilterConditions.size() > 0) {
@@ -281,7 +293,8 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
                 combinedFilterList,
                 combinedFilterValues,
                 false,
-                dynamicConditionIndexes
+                dynamicConditionIndexes,
+                isBinaryAsString
         );
         if (isDynamicFilterListPrepared) {
             dynamicFilterBufEnd = combinedFilterValues.getAddress() + combinedFilterValues.getAppendOffset();
@@ -505,6 +518,9 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
                     openedFd = TableUtils.openRO(ff, path, LOG);
                     size = ff.length(openedFd);
                     mappedAddr = TableUtils.mapRO(ff, openedFd, size, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+                    if (size > 0) {
+                        ff.madvise(mappedAddr, size, Files.POSIX_MADV_RANDOM);
+                    }
                     ownedDecoder = new ParquetFileDecoder();
                     ownedDecoder.of(mappedAddr, size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                     mappedPages = new CachedParquetFile(ff, openedFd, mappedAddr, size, ownedDecoder);
@@ -532,7 +548,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
                 }
             }
             columnMapping.clear();
-            if (!canProjectMetadata(metadata, decoder, null, columnMapping)) {
+            if (!canProjectMetadata(metadata, decoder, null, columnMapping, isBinaryAsString)) {
                 // We need to recompile the factory as the Parquet metadata has changed.
                 throw TableReferenceOutOfDateException.of(path);
             }
@@ -585,7 +601,9 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
                     filterList,
                     filterValues,
                     // read_parquet() projects external files by name; resolve by name too.
-                    false
+                    false,
+                    null,
+                    isBinaryAsString
             );
             if (isFilterListPrepared) {
                 filterBufEnd = filterValues.getAddress() + filterValues.getAppendOffset();

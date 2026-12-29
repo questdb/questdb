@@ -46,25 +46,35 @@ import org.jetbrains.annotations.Nullable;
  * Factory for single-threaded read_parquet() SQL function.
  */
 public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFactory implements BatchScanProvider {
+    private final boolean isBinaryAsString;
     private ReadParquetRecordCursor cursor;
     private Path path;
     private @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
 
     public ReadParquetRecordCursorFactory(@Transient Path path, RecordMetadata metadata) {
+        this(path, metadata, false);
+    }
+
+    public ReadParquetRecordCursorFactory(@Transient Path path, RecordMetadata metadata, boolean isBinaryAsString) {
         super(metadata);
         this.path = new Path().of(path);
+        this.isBinaryAsString = isBinaryAsString;
     }
 
     @Override
     public ExplainNode explain(ObjList<CharSequence> arguments) {
-        return new ExplainNode("Function Scan").table("read_parquet").detail("path", arguments.getQuick(0));
+        final ExplainNode node = new ExplainNode("Function Scan").table("read_parquet").detail("path", arguments.getQuick(0));
+        if (isBinaryAsString) {
+            node.detail("binaryAsString", "true");
+        }
+        return node;
     }
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         if (cursor == null) {
             final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
-            cursor = new ReadParquetRecordCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions);
+            cursor = new ReadParquetRecordCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions, isBinaryAsString);
         }
         try {
             cursor.of(path.$(), executionContext);
@@ -100,7 +110,7 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
 
     @Override
     public TableScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions) {
-        return new TableScan(metadata, new ReadParquetFrames(this, path, metadata, conditions));
+        return new TableScan(metadata, new ReadParquetFrames(this, path, metadata, conditions, isBinaryAsString));
     }
 
     @Override

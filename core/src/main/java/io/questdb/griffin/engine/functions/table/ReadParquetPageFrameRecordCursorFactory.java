@@ -52,6 +52,7 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
  * Factory for parallel read_parquet() SQL function.
  */
 public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCursorFactory implements BatchScanProvider {
+    private final boolean isBinaryAsString;
     private PageFrameRecordCursorImpl cursor;
     private ReadParquetPageFrameCursor pageFrameCursor;
     private Path path;
@@ -61,13 +62,26 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
             @Transient Path path,
             RecordMetadata metadata
     ) {
+        this(path, metadata, false);
+    }
+
+    public ReadParquetPageFrameRecordCursorFactory(
+            @Transient Path path,
+            RecordMetadata metadata,
+            boolean isBinaryAsString
+    ) {
         super(metadata);
         this.path = new Path().of(path);
+        this.isBinaryAsString = isBinaryAsString;
     }
 
     @Override
     public ExplainNode explain(ObjList<CharSequence> arguments) {
-        return new ExplainNode("Function Scan").table("read_parquet").detail("path", arguments.getQuick(0));
+        final ExplainNode node = new ExplainNode("Function Scan").table("read_parquet").detail("path", arguments.getQuick(0));
+        if (isBinaryAsString) {
+            node.detail("binaryAsString", "true");
+        }
+        return node;
     }
 
     @Override
@@ -83,7 +97,7 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
             );
         }
         if (pageFrameCursor == null) {
-            pageFrameCursor = new ReadParquetPageFrameCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions);
+            pageFrameCursor = new ReadParquetPageFrameCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions, isBinaryAsString);
         }
         pageFrameCursor.of(path.$(), executionContext);
         try {
@@ -111,7 +125,7 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
         assert order != ORDER_DESC;
         if (pageFrameCursor == null) {
             final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
-            pageFrameCursor = new ReadParquetPageFrameCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions);
+            pageFrameCursor = new ReadParquetPageFrameCursor(configuration.getFilesFacade(), getMetadata(), pushdownFilterConditions, isBinaryAsString);
         }
         pageFrameCursor.of(path.$(), executionContext);
         return pageFrameCursor;
@@ -131,7 +145,7 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
 
     @Override
     public TableScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions) {
-        return new TableScan(metadata, new ReadParquetFrames(this, path, metadata, conditions));
+        return new TableScan(metadata, new ReadParquetFrames(this, path, metadata, conditions, isBinaryAsString));
     }
 
     @Override

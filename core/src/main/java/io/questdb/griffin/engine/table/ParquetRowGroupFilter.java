@@ -209,7 +209,7 @@ public final class ParquetRowGroupFilter {
             MemoryCARWImpl filterValues,
             boolean resolveByColumnId
     ) {
-        return prepareFilterListImpl(metadata, null, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, null);
+        return prepareFilterListImpl(metadata, null, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, null, false);
     }
 
     /**
@@ -224,7 +224,23 @@ public final class ParquetRowGroupFilter {
             boolean resolveByColumnId,
             @Nullable IntList outConditionIndexes
     ) {
-        return prepareFilterListImpl(metadata, null, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, outConditionIndexes);
+        return prepareFilterListImpl(metadata, null, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, outConditionIndexes, false);
+    }
+
+    /**
+     * Overload for ParquetFileDecoder.Metadata with optional {@code isBinaryAsString} coercion for external
+     * {@code read_parquet(..., true)} queries where stored BINARY (BYTE_ARRAY) columns are exposed as VARCHAR.
+     */
+    public static boolean prepareFilterList(
+            ParquetFileDecoder.Metadata metadata,
+            ObjList<PushdownFilterCondition> pushdownFilterConditions,
+            DirectLongList filterList,
+            MemoryCARWImpl filterValues,
+            boolean resolveByColumnId,
+            @Nullable IntList outConditionIndexes,
+            boolean isBinaryAsString
+    ) {
+        return prepareFilterListImpl(metadata, null, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, outConditionIndexes, isBinaryAsString);
     }
 
     /**
@@ -237,7 +253,7 @@ public final class ParquetRowGroupFilter {
             MemoryCARWImpl filterValues,
             boolean resolveByColumnId
     ) {
-        return prepareFilterListImpl(null, parquetMetaReader, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, null);
+        return prepareFilterListImpl(null, parquetMetaReader, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, null, false);
     }
 
     /**
@@ -252,7 +268,7 @@ public final class ParquetRowGroupFilter {
             boolean resolveByColumnId,
             @Nullable IntList outConditionIndexes
     ) {
-        return prepareFilterListImpl(null, parquetMetaReader, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, outConditionIndexes);
+        return prepareFilterListImpl(null, parquetMetaReader, pushdownFilterConditions, filterList, filterValues, resolveByColumnId, outConditionIndexes, false);
     }
 
     private static boolean prepareFilterListImpl(
@@ -262,7 +278,8 @@ public final class ParquetRowGroupFilter {
             DirectLongList filterList,
             MemoryCARWImpl filterValues,
             boolean resolveByColumnId,
-            @Nullable IntList outConditionIndexes
+            @Nullable IntList outConditionIndexes,
+            boolean isBinaryAsString
     ) {
         try {
             if (outConditionIndexes != null) {
@@ -302,11 +319,14 @@ public final class ParquetRowGroupFilter {
                 final int parquetColumnType = legacyMetadata != null
                         ? legacyMetadata.getColumnType(columnIndex)
                         : parquetMetaReader.getColumnType(columnIndex);
-                // The metadata describes the stored type. read_parquet exposes a stored SYMBOL as
-                // VARCHAR while preserving the UTF-8 values in its footer statistics and bloom.
-                final boolean externalSymbol = legacyMetadata != null
-                        && parquetColumnType == ColumnType.SYMBOL && columnType == ColumnType.VARCHAR;
-                if (parquetColumnType != columnType && !externalSymbol) {
+                // The metadata describes the stored type. read_parquet exposes a stored SYMBOL
+                // (and, with binary_as_string enabled, a stored BINARY BYTE_ARRAY) as VARCHAR
+                // while preserving raw unsigned byte order in footer statistics and bloom.
+                final boolean isExternalVarcharCoercion = legacyMetadata != null
+                        && columnType == ColumnType.VARCHAR
+                        && (parquetColumnType == ColumnType.SYMBOL
+                        || (isBinaryAsString && parquetColumnType == ColumnType.BINARY));
+                if (parquetColumnType != columnType && !isExternalVarcharCoercion) {
                     continue;
                 }
 
