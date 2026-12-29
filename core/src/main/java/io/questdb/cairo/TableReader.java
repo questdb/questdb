@@ -2120,9 +2120,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                 );
             }
         } catch (Throwable th) {
-            closePartitionColumns(columnBase);
-            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE, -1);
-            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 0);
+            closePartitionResources(partitionIndex, offset);
             openPartitionCount--;
             throw th;
         } finally {
@@ -2172,7 +2170,7 @@ public class TableReader implements Closeable, SymbolTableSource {
             parquetMetaMem = new MemoryCMRDetachedImpl();
             parquetMetadataPartitions.setQuick(partitionIndex, parquetMetaMem);
         }
-        parquetMetaMem.ofWithSizeFromHeader(ff, path.$(), MemoryTag.MMAP_PARQUET_METADATA_READER);
+        parquetMetaMem.ofWithSizeFromHeader(ff, path.$(), MemoryTag.MMAP_PARQUET_METADATA_READER, Files.FS_CACHE_ENABLED);
 
         try {
             parquetMetaReader.of(parquetMetaMem.addressOf(0), parquetMetaMem.size());
@@ -2243,14 +2241,18 @@ public class TableReader implements Closeable, SymbolTableSource {
                                         .put("parquet partition file too short [expected=").put(parquetFileSize)
                                         .put(", actual=").put(parquetActualLength).put(", path=").put(path).put(']');
                             }
-                            MemoryCMR parquetMem = parquetPartitions.getQuick(partitionIndex);
+                            final MemoryCMR existing = parquetPartitions.getQuick(partitionIndex);
                             try {
-                                if (parquetMem != null && parquetMem != NullMemoryCMR.INSTANCE) {
-                                    parquetMem.of(ff, path.$(), parquetFileSize, parquetFileSize, MemoryTag.MMAP_TABLE_READER);
+                                // Keep the fd open while the file is mapped, as openOrCreateColumnMemory() does,
+                                // so that readers of the same partition share one mapping. Without the fd cache
+                                // they cannot share it, and nothing remaps the file through the fd.
+                                if (existing != null && existing != NullMemoryCMR.INSTANCE) {
+                                    ((MemoryCMRDetachedImpl) existing).of(ff, path.$(), parquetFileSize, parquetFileSize, MemoryTag.MMAP_TABLE_READER, 0, -1, Files.FS_CACHE_ENABLED);
                                 } else {
-                                    // Don't keep fd around to close/open reconciled parquet partitions instead of mremap'ping them.
-                                    parquetMem = new MemoryCMRDetachedImpl(ff, path.$(), parquetFileSize, MemoryTag.MMAP_TABLE_READER, false);
-                                    parquetPartitions.setQuick(partitionIndex, parquetMem);
+                                    parquetPartitions.setQuick(
+                                            partitionIndex,
+                                            new MemoryCMRDetachedImpl(ff, path.$(), parquetFileSize, MemoryTag.MMAP_TABLE_READER, Files.FS_CACHE_ENABLED)
+                                    );
                                 }
                             } catch (CairoException e) {
                                 if (!isRemoteSource) {
@@ -2503,9 +2505,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                                 } else {
                                     closePartition(partitionIndex);
                                 }
-                            } else {
-                                // Parquet _pm and data files are mapped with keepFdOpen=false,
-                                // so in-place remap is not possible. Close and re-open on next access.
+                            } else if (!retainParquetPartition(partitionIndex)) {
                                 closePartition(partitionIndex);
                             }
                         } else {
@@ -2578,9 +2578,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                                 } else {
                                     closePartition(partitionIndex);
                                 }
-                            } else {
-                                // Parquet _pm and data files are mapped with keepFdOpen=false,
-                                // so in-place remap is not possible. Close and re-open on next access.
+                            } else if (!retainParquetPartition(partitionIndex)) {
                                 closePartition(partitionIndex);
                             }
                         }
@@ -3080,6 +3078,34 @@ public class TableReader implements Closeable, SymbolTableSource {
                 renewSymbolMapReader(null, i);
             }
         }
+    }
+
+    /**
+     * Keeps an open Parquet partition mapped across a reload when the new transaction left its files alone. The
+     * caller has checked that the name txn is the same. Under one name txn an update only appends to data.parquet,
+     * so an equal file size means equal files. The column tops stay valid too: the writer changes the top of a
+     * Parquet partition only together with its name txn or file size. A partition without a local mapping, or mapped
+     * through a Delta catalog, always reopens. So does a remotely served one: the mapping would keep the disk space
+     * of the evicted data.parquet in use.
+     *
+     * @param partitionIndex index of partition
+     * @return false when the caller must close the partition
+     */
+    private boolean retainParquetPartition(int partitionIndex) {
+        final MemoryCMR parquetMem = parquetPartitions.getQuick(partitionIndex);
+        if (!parquetMem.isOpen()
+                || getPartitionBaseId(partitionIndex) != 0
+                || !txFile.isPartitionParquet(partitionIndex)
+                || txFile.isPartitionRemotelyServed(partitionIndex)
+                || txFile.getPartitionParquetFileSize(partitionIndex) != parquetMem.size()
+                || txFile.getPartitionSize(partitionIndex) != getPartitionRowCount(partitionIndex)) {
+            return false;
+        }
+        final int columnBase = getColumnBase(partitionIndex);
+        for (int i = 0; i < columnCount; i++) {
+            closeIndexReader(columnBase, i);
+        }
+        return true;
     }
 
     private void setPartitionBaseId(int partitionIndex, long baseId) {
