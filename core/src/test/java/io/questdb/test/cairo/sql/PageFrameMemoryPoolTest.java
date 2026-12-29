@@ -351,6 +351,34 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     Assert.assertEquals(30_002L, Unsafe.getLong(lateMem.getPageAddress(2)));
                     Assert.assertEquals(30_009L, Unsafe.getLong(lateMem.getPageAddress(2) + Long.BYTES));
 
+                    // 3b. Error inside populateRemainingColumns() must release the partition frame window
+                    //     so a subsequent navigateTo + populateRemainingColumns on the same pool re-prepares cleanly.
+                    pool.of(addressCache, ParquetDecodeHint.SCATTERED, columns(0, 2));
+                    final PageFrameMemory failingLateMem = pool.navigateTo(0, columns(0));
+                    final int releasesBefore = decoder.releaseWindowCalls;
+                    final int preparesBefore = decoder.prepareWindowCalls;
+                    decoder.throwOnMaterializeRemaining = true;
+                    try {
+                        failingLateMem.populateRemainingColumns(columns(0), filteredRows, false);
+                        Assert.fail("expected synthetic materializeRemaining failure");
+                    } catch (CairoException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "synthetic materializeRemaining failure");
+                    } finally {
+                        decoder.throwOnMaterializeRemaining = false;
+                    }
+                    Assert.assertTrue(
+                            "populateRemainingColumns() error must call releasePartitionFrameWindow()",
+                            decoder.releaseWindowCalls > releasesBefore
+                    );
+                    final PageFrameMemory recoveredMem = pool.navigateTo(0, columns(0));
+                    Assert.assertTrue(
+                            "re-navigating after populateRemainingColumns() failure must re-prepare window",
+                            decoder.prepareWindowCalls > preparesBefore
+                    );
+                    Assert.assertTrue(recoveredMem.populateRemainingColumns(columns(0), filteredRows, false));
+                    Assert.assertEquals(30_002L, Unsafe.getLong(recoveredMem.getPageAddress(2)));
+                    Assert.assertEquals(30_009L, Unsafe.getLong(recoveredMem.getPageAddress(2) + Long.BYTES));
+
                     // 4. Empty projection decodes zero columns.
                     pool.of(addressCache, ParquetDecodeHint.SCATTERED, new IntHashSet());
                     final PageFrameMemory emptyMem = pool.navigateTo(0);
@@ -1760,6 +1788,189 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetFrameWithNonMaterializingStateUsesParquetDecoder() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            final long state = allocCustomFrameState(ROWS_PER_DAY, 0);
+            final SyntheticCustomDecoder customDecoder = new SyntheticCustomDecoder(ROWS_PER_DAY);
+            try {
+                final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return customDecoder;
+                    }
+                };
+                try (RecordCursorFactory factory = select("t");
+                     PageFrameCursor baseCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                     PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig, Long.MAX_VALUE);
+                     PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
+                    final PageFrame first = baseCursor.next();
+                    Assert.assertNotNull(first);
+                    Assert.assertEquals(PartitionFormat.PARQUET, first.getFormat());
+                    final PageFrame wrapped = new PageFrame() {
+                        @Override
+                        public long getAuxPageAddress(int columnIndex) {
+                            return first.getAuxPageAddress(columnIndex);
+                        }
+
+                        @Override
+                        public long getAuxPageSize(int columnIndex) {
+                            return first.getAuxPageSize(columnIndex);
+                        }
+
+                        @Override
+                        public IndexReader getIndexReader(int columnIndex, int direction) {
+                            return first.getIndexReader(columnIndex, direction);
+                        }
+
+                        @Override
+                        public int getColumnCount() {
+                            return first.getColumnCount();
+                        }
+
+                        @Override
+                        public byte getFormat() {
+                            return first.getFormat();
+                        }
+
+                        @Override
+                        public long getPageAddress(int columnIndex) {
+                            return first.getPageAddress(columnIndex);
+                        }
+
+                        @Override
+                        public long getPageSize(int columnIndex) {
+                            return first.getPageSize(columnIndex);
+                        }
+
+                        @Override
+                        public io.questdb.griffin.engine.table.parquet.ParquetDecoder getParquetDecoder() {
+                            return first.getParquetDecoder();
+                        }
+
+                        @Override
+                        public int getParquetRowGroup() {
+                            return first.getParquetRowGroup();
+                        }
+
+                        @Override
+                        public int getParquetRowGroupHi() {
+                            return first.getParquetRowGroupHi();
+                        }
+
+                        @Override
+                        public int getParquetRowGroupLo() {
+                            return first.getParquetRowGroupLo();
+                        }
+
+                        @Override
+                        public long getPartitionFrameState() {
+                            return state;
+                        }
+
+                        @Override
+                        public long getPartitionHi() {
+                            return first.getPartitionHi();
+                        }
+
+                        @Override
+                        public int getPartitionIndex() {
+                            return first.getPartitionIndex();
+                        }
+
+                        @Override
+                        public long getPartitionLo() {
+                            return first.getPartitionLo();
+                        }
+                    };
+                    final PageFrameCursor customCursor = new PageFrameCursor() {
+                        @Override
+                        public void calculateSize(RecordCursor.Counter counter) {
+                            baseCursor.calculateSize(counter);
+                        }
+
+                        @Override
+                        public void close() {
+                            // closed by baseCursor
+                        }
+
+                        @Override
+                        public ColumnMapping getColumnMapping() {
+                            return baseCursor.getColumnMapping();
+                        }
+
+                        @Override
+                        public long getRemainingRowsInInterval() {
+                            return baseCursor.getRemainingRowsInInterval();
+                        }
+
+                        @Override
+                        public StaticSymbolTable getSymbolTable(int columnIndex) {
+                            return baseCursor.getSymbolTable(columnIndex);
+                        }
+
+                        @Override
+                        public boolean hasCustomFrames() {
+                            return true;
+                        }
+
+                        @Override
+                        public boolean isExternal() {
+                            return baseCursor.isExternal();
+                        }
+
+                        @Override
+                        public SymbolTable newSymbolTable(int columnIndex) {
+                            return baseCursor.newSymbolTable(columnIndex);
+                        }
+
+                        @Override
+                        public @Nullable PageFrame next(long skipTarget) {
+                            return baseCursor.next(skipTarget);
+                        }
+
+                        @Override
+                        public long size() {
+                            return baseCursor.size();
+                        }
+
+                        @Override
+                        public boolean supportsSizeCalculation() {
+                            return baseCursor.supportsSizeCalculation();
+                        }
+
+                        @Override
+                        public void toTop() {
+                            baseCursor.toTop();
+                        }
+                    };
+                    addressCache.of(factory.getMetadata(), customCursor);
+                    addressCache.add(0, wrapped);
+                    Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(0));
+                    Assert.assertEquals(state, addressCache.getPartitionFrameState(0));
+                    Assert.assertTrue(addressCache.isDecodedFrame(0));
+
+                    pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    final PageFrameMemory fm = pool.navigateTo(0);
+                    Assert.assertEquals(PartitionFormat.PARQUET, fm.getFrameFormat());
+                    Assert.assertEquals(0, customDecoder.prepareWindowCalls);
+                    Assert.assertEquals(0, customDecoder.decodeSubframeCalls);
+                    record.of(baseCursor);
+                    pool.navigateTo(0, record);
+                    record.setRowIndex(0);
+                    Assert.assertEquals(1, record.getInt(A));
+                    Assert.assertEquals(0.5, record.getDouble(B), 0);
+                    Assert.assertEquals(0, customDecoder.prepareWindowCalls);
+                }
+            } finally {
+                customDecoder.freeData();
+                Unsafe.free(state, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testPartitionColumnIdsOtherThanPositions() throws Exception {
         // The Parquet days of tp, converted after DROP COLUMN b, hold c, of writer index 2, at position 1:
         // the pool finds a column of a table partition by its writer index. c and c2 read the same file
@@ -2774,6 +2985,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         int materializeRemainingCalls;
         int overrideConsumedInput = -2;
         int overrideDecodedRows = Integer.MIN_VALUE;
+        int prepareWindowCalls;
         int releaseWindowCalls;
         int releasedResources;
         boolean returnZeroResource;
@@ -2781,6 +2993,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         long sourceTsAddr;
         int[] survivorsPerFrame;
         boolean throwOnLeading;
+        boolean throwOnMaterializeRemaining;
         boolean throwOnPrepareWindow;
         boolean throwOnSubframe;
         boolean throwOnTrailing;
@@ -2974,6 +3187,9 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             if (!enableMultiColumnDecode) {
                 throw new UnsupportedOperationException();
             }
+            if (throwOnMaterializeRemaining) {
+                throw CairoException.nonCritical().put("synthetic materializeRemaining failure");
+            }
             materializeRemainingCalls++;
             lastRemainingColumnCount = (int) (columns.size() / 2);
             lastSurvivorRowCount = survivorRowCount;
@@ -3026,6 +3242,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             if (throwOnPrepareWindow) {
                 throw CairoException.nonCritical().put("synthetic prepareWindow failure");
             }
+            prepareWindowCalls++;
             releaseWindowCharge();
             if (chargePreparedWindow && memoryTrackerAddress != 0) {
                 Unsafe.getUnsafe().getAndAddLong(null, memoryTrackerAddress + Unsafe.MEMORY_TRACKER_USED_OFFSET, WINDOW_CHARGE_BYTES);

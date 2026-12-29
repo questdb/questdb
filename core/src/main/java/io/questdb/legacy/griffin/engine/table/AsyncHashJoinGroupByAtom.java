@@ -873,8 +873,7 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
         if (buildFrames.hasDecodedFrames()) {
             // A frame's kept rows are its segments, one per partition.
             for (int frameIndex = 0; frameIndex < frameCount; frameIndex++) {
-                if (buildFrames.getAddressCache().getFrameFormat(frameIndex) != PartitionFormat.NATIVE
-                        || buildFrames.getAddressCache().getPartitionFrameState(frameIndex) != 0) {
+                if (buildFrames.getAddressCache().isDecodedFrame(frameIndex)) {
                     long keptRows = 0;
                     for (int partition = 0, n = getPartitionCount(); partition < n; partition++) {
                         keptRows += getSegmentRowCount(frameIndex, partition);
@@ -923,8 +922,7 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                     intBuild.appendFrame(buildRecord, buildKeyColumn, rowCount);
                 }
                 // The address cache gives the frame format that the payload readers go by.
-                if (buildFrames.getAddressCache().getFrameFormat(frameIndex) != PartitionFormat.NATIVE
-                        || buildFrames.getAddressCache().getPartitionFrameState(frameIndex) != 0) {
+                if (buildFrames.getAddressCache().isDecodedFrame(frameIndex)) {
                     countParquetFrame(frameIndex, isFiltered ? rows.size() : rowCount);
                 }
             } finally {

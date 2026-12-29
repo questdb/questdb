@@ -1604,8 +1604,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     private void activateDecoder(PageFrameAddressCache cache, int frameIndex) {
-        final long state = cache.getPartitionFrameState(frameIndex);
-        if (state != 0) {
+        if (usesCustomDecode(cache, frameIndex)) {
+            final long state = cache.getPartitionFrameState(frameIndex);
             if (partitionFrameWindowContext == null) {
                 partitionFrameWindowContext = new PartitionFrameWindowContext(configuration);
             }
@@ -2115,17 +2115,17 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     // A custom (cold-delta) frame materializes into native buffers, so it presents as NATIVE to
     // records and cursors even though its storage format is PARQUET (or NATIVE with delta runs).
     private byte getDecodedFrameFormat(int frameIndex, byte storageFormat) {
-        return addressCache.getPartitionFrameState(frameIndex) != 0 ? PartitionFormat.NATIVE : storageFormat;
+        return usesCustomDecode(frameIndex) ? PartitionFormat.NATIVE : storageFormat;
     }
 
     private long getFrameDecodeRowHi(int frameIndex) {
-        return addressCache.getPartitionFrameState(frameIndex) != 0
+        return usesCustomDecode(frameIndex)
                 ? addressCache.getPartitionFrameRowHi(frameIndex)
                 : addressCache.getParquetRowGroupHi(frameIndex);
     }
 
     private long getFrameDecodeRowLo(int frameIndex) {
-        return addressCache.getPartitionFrameState(frameIndex) != 0
+        return usesCustomDecode(frameIndex)
                 ? addressCache.getPartitionFrameRowLo(frameIndex)
                 : addressCache.getParquetRowGroupLo(frameIndex);
     }
@@ -2407,7 +2407,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         // A custom (cold-delta) frame addresses the base by stable column ID and materializes through the
         // partition frame decoder; a plain parquet frame goes through the file decoder and may carry a
         // lazy ALTER COLUMN TYPE conversion. The two never mix in one frame.
-        final boolean customFrame = addressCache.getPartitionFrameState(frameIndex) != 0;
+        final boolean customFrame = usesCustomDecode(frameIndex);
 
         decodeColumns.reopen();
         decodeColumns.clear();
@@ -4341,6 +4341,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                         );
                     }
                 } catch (Throwable th) {
+                    releasePartitionFrameWindow();
                     evictHalfInitialized(currentDecodedFrameBuffers);
                     clear();
                     throw th;
