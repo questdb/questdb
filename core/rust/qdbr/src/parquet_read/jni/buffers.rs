@@ -145,16 +145,22 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuff
     if buffers.is_null()
         || column_offset < 0
         || view_count < 0
-        || (view_count > 0 && views_addr == 0)
-        || !(views_addr as usize).is_multiple_of(std::mem::align_of::<ExternalColumnView>())
+        || (view_count > 0
+            && (views_addr == 0
+                || !(views_addr as usize)
+                    .is_multiple_of(std::mem::align_of::<ExternalColumnView>())))
     {
         CairoException::new("invalid external column view arguments").throw::<()>(&mut env);
         return;
     }
-    // SAFETY: Java supplies `view_count` four-long descriptors in a live direct
-    // buffer for the duration of this call; alignment and null are checked.
-    let views = unsafe {
-        slice::from_raw_parts(views_addr as *const ExternalColumnView, view_count as usize)
+    let views = if view_count == 0 {
+        &[]
+    } else {
+        // SAFETY: Java supplies `view_count` four-long descriptors in a live direct
+        // buffer for the duration of this call; alignment and non-null are checked.
+        unsafe {
+            slice::from_raw_parts(views_addr as *const ExternalColumnView, view_count as usize)
+        }
     };
     // SAFETY: `buffers` is a live RowGroupBuffers pointer created by `create`;
     // Java serialises mutation of one instance.
