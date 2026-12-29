@@ -574,10 +574,10 @@ public class AlterTableSetTypeRestartTest extends AbstractAlterTableSetTypeResta
                 drainWalQueue(engine);
 
                 try (TableReader reader = engine.getReader("t_skip")) {
-                    assertEquals(2L, reader.getMetadata().getDedupVersion());
+                    assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + 2L, reader.getMetadata().getDedupVersion());
                 }
                 try (TableReader reader = engine.getReader("t_upsert")) {
-                    assertEquals(2L, reader.getMetadata().getDedupVersion());
+                    assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + 2L, reader.getMetadata().getDedupVersion());
                 }
 
                 serverMain.execute("INSERT INTO t_skip VALUES ('2024-01-01', 1, 99)");

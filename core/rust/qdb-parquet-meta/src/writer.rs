@@ -33,7 +33,7 @@ use crate::reader::ParquetMetaReader;
 use crate::row_group::RowGroupBlockBuilder;
 use crate::types::{
     ColumnFlags, FooterFeatureFlags, SeqTxn, BLOCK_ALIGNMENT_SHIFT, COLUMN_CHUNK_SIZE,
-    FOOTER_CHECKSUM_SIZE, FOOTER_TRAILER_SIZE, HEADER_CRC_AREA_OFF,
+    DEDUP_SORT_VERSION_UNSET, FOOTER_CHECKSUM_SIZE, FOOTER_TRAILER_SIZE, HEADER_CRC_AREA_OFF,
     HEADER_PARQUET_META_FILE_SIZE_OFF,
 };
 
@@ -656,6 +656,17 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
     /// Skipping the setter silently inherits the prior footer's scratchpad.
     pub fn set_scratchpad_entries(&mut self, entries: Vec<(u32, Vec<u8>)>) -> &mut Self {
         self.scratchpad = Some(entries);
+        self
+    }
+
+    /// Drops every inherited dedup sort version and boundary-key offset from the updated footer.
+    /// Row groups added via `add_row_group` or `replace_row_group` are unaffected.
+    /// (`prior_scratchpad` already excludes `DEDUP_SORT_SCRATCHPAD_CODE` via
+    /// `ScratchpadIter::next()`.)
+    pub fn clear_prior_dedup_sort_versions(&mut self) -> &mut Self {
+        self.prior_dedup_sort_versions
+            .fill(DEDUP_SORT_VERSION_UNSET);
+        self.prior_dedup_sort_key_offsets.fill(0);
         self
     }
 
@@ -1376,6 +1387,84 @@ mod tests {
         );
         // The index row map after the section still resolves.
         assert!(index_row_map_of(&second, second_size).is_some());
+    }
+
+    #[test]
+    fn clear_prior_dedup_sort_versions_drops_inherited_claims_and_keys() {
+        let (original, size) = make_simple_file();
+        let (first, first_size) = index_row_map_apply(&original, size, |u| {
+            let mut rg0 = index_row_map_rg(200);
+            rg0.set_dedup_sort_version(7);
+            rg0.set_dedup_sort_keys(vec![1, 2], vec![3, 4]);
+            u.replace_row_group(0, rg0).unwrap();
+            let mut rg1 = index_row_map_rg(100);
+            rg1.set_dedup_sort_version(7);
+            rg1.set_dedup_sort_keys(vec![5, 6], vec![7, 8]);
+            u.add_row_group(rg1);
+        });
+        assert_eq!(
+            dedup_sort_versions_of(&first, first_size),
+            (true, vec![7, 7])
+        );
+        assert_eq!(
+            dedup_sort_keys_of(&first, first_size),
+            vec![
+                Some((vec![1, 2], vec![3, 4])),
+                Some((vec![5, 6], vec![7, 8])),
+            ]
+        );
+
+        // Footer-only update keeping claims vs clearing them: clearing omits the dedup section
+        // and the scratchpad bit when no user scratchpad entries exist, shrinking the footer.
+        let mut kept_updater = ParquetMetaUpdateWriter::new(&first, first_size).unwrap();
+        kept_updater.parquet_footer(2048, 128);
+        let (kept_append, _) = kept_updater.finish().unwrap();
+
+        let mut cleared_updater = ParquetMetaUpdateWriter::new(&first, first_size).unwrap();
+        cleared_updater.parquet_footer(2048, 128);
+        cleared_updater.clear_prior_dedup_sort_versions();
+        let (cleared_append, cleared_size) = cleared_updater.finish().unwrap();
+        assert!(
+            cleared_append.len() < kept_append.len(),
+            "clearing dedup sort claims should shrink the appended footer ({} vs {})",
+            cleared_append.len(),
+            kept_append.len()
+        );
+        let mut cleared_full = first.clone();
+        cleared_full.extend_from_slice(&cleared_append);
+        assert_eq!(
+            dedup_sort_versions_of(&cleared_full, cleared_size),
+            (false, vec![-1, -1])
+        );
+        assert_eq!(
+            dedup_sort_keys_of(&cleared_full, cleared_size),
+            vec![None, None]
+        );
+        let cleared_reader =
+            ParquetMetaReader::from_file_size(&cleared_full, cleared_size).unwrap();
+        assert!(!cleared_reader.footer().feature_flags().has_scratchpad());
+        // Earlier snapshot still resolves its original claims.
+        assert_eq!(
+            dedup_sort_versions_of(&cleared_full, first_size),
+            (true, vec![7, 7])
+        );
+
+        // Clearing prior claims while appending a new sorted row group preserves only the new RG.
+        let (mixed, mixed_size) = index_row_map_apply(&first, first_size, |u| {
+            u.clear_prior_dedup_sort_versions();
+            let mut rg2 = index_row_map_rg(50);
+            rg2.set_dedup_sort_version(42);
+            rg2.set_dedup_sort_keys(vec![9], vec![10]);
+            u.add_row_group(rg2);
+        });
+        assert_eq!(
+            dedup_sort_versions_of(&mixed, mixed_size),
+            (true, vec![-1, -1, 42])
+        );
+        assert_eq!(
+            dedup_sort_keys_of(&mixed, mixed_size),
+            vec![None, None, Some((vec![9], vec![10]))]
+        );
     }
 
     #[test]
