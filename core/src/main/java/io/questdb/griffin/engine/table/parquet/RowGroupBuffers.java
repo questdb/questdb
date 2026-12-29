@@ -343,6 +343,7 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
             }
         }
     }
+
     @Override
     public void reopen() {
         if (ptr == 0) {

@@ -1161,10 +1161,10 @@ final class RangeSelection extends RowSelection {
         final @Nullable IntHashSet exclude = isCollecting()
                 ? source.lateFilter.columns
                 : isLastWindowPrefilter
-                ? prefilterColumns
-                : isDecided()
-                ? decodedColumns()
-                : null;
+                  ? prefilterColumns
+                  : isDecided()
+                    ? decodedColumns()
+                    : null;
         return capSample(windows.sizeNext(rowHi - row, exclude));
     }
 

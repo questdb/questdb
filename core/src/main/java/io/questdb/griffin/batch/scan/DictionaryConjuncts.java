@@ -252,7 +252,9 @@ public final class DictionaryConjuncts {
         return isApplied && isRange && hasDroppedRows;
     }
 
-    /** Forgets the test of the morsel before the source claims the next. */
+    /**
+     * Forgets the test of the morsel before the source claims the next.
+     */
     void forget() {
         isApplied = false;
         isMorselDroppedCounted = false;
@@ -318,18 +320,24 @@ public final class DictionaryConjuncts {
         return isApplied && hasDroppedRows && filter != null ? filter.getKeptRows() : 0;
     }
 
-    /** The runs of neighbouring rows that the rows the test left form. */
+    /**
+     * The runs of neighbouring rows that the rows the test left form.
+     */
     int getKeptRunCount() {
         assert isApplied && filter != null;
         return filter.getKeptRunCount();
     }
 
-    /** Whether the filter selects the rows of the batches of the morsel through {@link #select}. */
+    /**
+     * Whether the filter selects the rows of the batches of the morsel through {@link #select}.
+     */
     public boolean isApplied() {
         return isApplied;
     }
 
-    /** Whether the test decided the whole filter: every row that it left passes. */
+    /**
+     * Whether the test decided the whole filter: every row that it left passes.
+     */
     public boolean isDecided() {
         if (!isApplied || filter == null || !filter.isDecided()) {
             return false;
@@ -343,7 +351,9 @@ public final class DictionaryConjuncts {
         return true;
     }
 
-    /** Whether the test decided the whole filter and no other binding can activate later. */
+    /**
+     * Whether the test decided the whole filter and no other binding can activate later.
+     */
     boolean isAllBindingsDecided() {
         if (!isDecided()) {
             return false;
@@ -351,12 +361,16 @@ public final class DictionaryConjuncts {
         return rfBindings == null || rfTestedBindingIndexes.size() == rfBindings.size();
     }
 
-    /** Whether every row of the batch passes. */
+    /**
+     * Whether every row of the batch passes.
+     */
     public boolean isPassing() {
         return isDecided() && !(isRange && hasDroppedRows);
     }
 
-    /** Lists the frame rows that the test left, see {@link ParquetDictionaryFilter#listKeptRows}. */
+    /**
+     * Lists the frame rows that the test left, see {@link ParquetDictionaryFilter#listKeptRows}.
+     */
     void listKeptRows(DirectIntList target, int rowLo, boolean isDescending) {
         assert filter != null;
         filter.listKeptRows(target, rowLo, isDescending);
@@ -396,7 +410,9 @@ public final class DictionaryConjuncts {
                 isBackward, selected);
     }
 
-    /** The next batch of the morsel holds rows that the test left alone. */
+    /**
+     * The next batch of the morsel holds rows that the test left alone.
+     */
     void setKeptBatch() {
         isRange = false;
         if (!isMorselDroppedCounted && lastMorselDroppedRows > 0) {
@@ -476,16 +492,16 @@ public final class DictionaryConjuncts {
             final long decompressedPages = progress.getDecompressedPageCount();
             final boolean ok = isRfMode
                     ? resolver.filterByDictionariesRf(
-                            frame.getParquetDecoder(),
-                            filter,
-                            effectiveConsumedColumns,
-                            frame.getParquetRowGroup(),
-                            frame.toRowGroupRow(rowLo),
-                            frame.toRowGroupRow(rowHi),
-                            progress
-                    )
+                    frame.getParquetDecoder(),
+                    filter,
+                    effectiveConsumedColumns,
+                    frame.getParquetRowGroup(),
+                    frame.toRowGroupRow(rowLo),
+                    frame.toRowGroupRow(rowHi),
+                    progress
+            )
                     : predicate.filterByDictionaries(resolver, filter, effectiveConsumedColumns, frame, rowLo, rowHi, progress,
-                            initialKeptAddr, initialKeptCount);
+                    initialKeptAddr, initialKeptCount);
             if (!ok) {
                 return false;
             }
@@ -508,7 +524,9 @@ public final class DictionaryConjuncts {
         return isApplied;
     }
 
-    /** Records deferred drop/decision metrics once a test result is accepted for the current morsel. */
+    /**
+     * Records deferred drop/decision metrics once a test result is accepted for the current morsel.
+     */
     void commitMetrics() {
         if (!isApplied || filter == null) {
             return;

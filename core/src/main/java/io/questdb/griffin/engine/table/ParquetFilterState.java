@@ -154,8 +154,8 @@ public final class ParquetFilterState implements QuietCloseable {
                 if (hasUnmatchedDynamic) {
                     isSkipped = isNewDynamicRg
                             ? ParquetRowGroupFilter.canSkipRowGroupWithDynamic(rowGroup, metadata, filterList, filterBufEnd,
-                                    dynamicStaticEntryCount, dynamicConditionIndexes, dynamicStaticConditionCount,
-                                    dynamicSingleFilterScratch, dynamicRowGroupListener)
+                            dynamicStaticEntryCount, dynamicConditionIndexes, dynamicStaticConditionCount,
+                            dynamicSingleFilterScratch, dynamicRowGroupListener)
                             : ParquetRowGroupFilter.canSkipRowGroup(rowGroup, metadata, filterList, filterBufEnd);
                 } else {
                     if (isNewDynamicRg && rfPageStatsListener != null) {
@@ -167,8 +167,8 @@ public final class ParquetFilterState implements QuietCloseable {
         } else {
             isSkipped = isNewDynamicRg
                     ? ParquetRowGroupFilter.canSkipRowGroupWithDynamic(rowGroup, metadata, filterList, filterBufEnd,
-                            dynamicStaticEntryCount, dynamicConditionIndexes, dynamicStaticConditionCount,
-                            dynamicSingleFilterScratch, dynamicRowGroupListener)
+                    dynamicStaticEntryCount, dynamicConditionIndexes, dynamicStaticConditionCount,
+                    dynamicSingleFilterScratch, dynamicRowGroupListener)
                     : ParquetRowGroupFilter.canSkipRowGroup(rowGroup, metadata, filterList, filterBufEnd);
         }
         if (isSkipped) {
@@ -1165,7 +1165,7 @@ public final class ParquetFilterState implements QuietCloseable {
                 pruneCount = decoder != null
                         ? decoder.pruneRowGroupPagesWithRf(rowGroup, staticList, staticEnd, rfPageFilters, rfPageStatsBuf, outRanges)
                         : metadata.pruneRowGroupPagesWithRf(rowGroup, metadata.getParquetFileSize(), 0, bufMeta, validBufs,
-                                staticList, staticEnd, rfPageFilters, rfPageStatsBuf, outRanges);
+                        staticList, staticEnd, rfPageFilters, rfPageStatsBuf, outRanges);
             } finally {
                 if (hasStatic) {
                     filterList.setPos(savedPos);

@@ -67,8 +67,8 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
     private final BoundExpression predicate;
 
     private PhysicalFilter(ExpressionPlanData planData, BatchTraits traits, boolean canFailMergeOrder, BoundExpression predicate, OutputSchema input,
-                             RecordMetadata metadata, int columnCount, DriverReads driverReads, ObjList<BoundExpression> dictionaryConjuncts,
-                             @Nullable ObjList<BatchFilter.MissingSymbolCheck> missingSymbolChecks, boolean isDirectBackwardSymbolEq) {
+                           RecordMetadata metadata, int columnCount, DriverReads driverReads, ObjList<BoundExpression> dictionaryConjuncts,
+                           @Nullable ObjList<BatchFilter.MissingSymbolCheck> missingSymbolChecks, boolean isDirectBackwardSymbolEq) {
         super(planData, traits);
         this.canFailMergeOrder = canFailMergeOrder;
         this.predicate = predicate;
@@ -90,7 +90,7 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
      * the planner lowers in {@code scope}.
      */
     public static PhysicalFilter of(BoundExpression predicate, OutputSchema input, RecordMetadata metadata, RecordMetadata rowMetadata,
-                               DriverReads driverReads, ExecutionScope scope) throws SqlException {
+                                    DriverReads driverReads, ExecutionScope scope) throws SqlException {
         final ExpressionPlanData planData = new ExpressionPlanData();
         try {
             if (BatchPredicate.isByRow(predicate)) {

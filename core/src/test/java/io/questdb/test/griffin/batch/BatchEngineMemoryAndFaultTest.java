@@ -5812,12 +5812,12 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
                     |  2 |   └─Top K        |       |       1 |
                     |  3 |     └─Table Scan | t     |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [id, p]
                       1 - columns: [id, rpad(id::VARCHAR, 1024, 'p')::VARCHAR AS p, r]
                       2 - keys: [r]
                           limit: 10
-
+                    
                     Note
                       - operation 1 computes the rows the sort below it emits
                     """);

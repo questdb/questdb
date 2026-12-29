@@ -245,11 +245,11 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                     || hasLeadingTsvQuotedField(bufAddr, bomLen, sampleLen);
             final boolean hasCompleteSampleRow = isFullFile
                     || CsvNativeDecoder.findFirstUnquotedNewline(
-                            bufAddr + bomLen,
-                            sampleLen - bomLen,
-                            false,
-                            isCandidateQuotes
-                    ) >= 0;
+                    bufAddr + bomLen,
+                    sampleLen - bomLen,
+                    false,
+                    isCandidateQuotes
+            ) >= 0;
 
             if (explicitMeta != null && !hasCompleteSampleRow) {
                 // First record exceeds the 256 KiB sniff sample; trust the caller's explicit schema
@@ -598,7 +598,8 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             case "STRING" -> ColumnType.STRING;
             case "UUID" -> ColumnType.UUID;
             case "IPV4" -> ColumnType.IPv4;
-            default -> throw SqlException.$(pos, "unsupported column type in csv schema specification: ").put(typeToken);
+            default ->
+                    throw SqlException.$(pos, "unsupported column type in csv schema specification: ").put(typeToken);
         };
     }
 }

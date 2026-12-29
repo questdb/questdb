@@ -875,7 +875,8 @@ public final class ColumnarTableSink {
                     );
                 }
             }
-            default -> throw CairoException.nonCritical().put("unsupported fixed column shift [shift=").put(shift).put(']');
+            default ->
+                    throw CairoException.nonCritical().put("unsupported fixed column shift [shift=").put(shift).put(']');
         }
     }
 

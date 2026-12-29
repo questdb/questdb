@@ -216,13 +216,17 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
                             } else {
                                 s.clear();
                                 switch (i % 9) {
-                                    case 0 -> s.put("https://search.google.com/alpha/").put(i).put("/end_payload_padding_xyz");
-                                    case 1 -> s.put("https://SEARCH.GOOGLE.COM/BETA/").put(i).put("/UPPER_CASE_PAYLOAD_XYZ");
-                                    case 2 -> s.put("https://news.yandex.ru/article/").put(i).put("/multi_needle_test_xyz");
+                                    case 0 ->
+                                            s.put("https://search.google.com/alpha/").put(i).put("/end_payload_padding_xyz");
+                                    case 1 ->
+                                            s.put("https://SEARCH.GOOGLE.COM/BETA/").put(i).put("/UPPER_CASE_PAYLOAD_XYZ");
+                                    case 2 ->
+                                            s.put("https://news.yandex.ru/article/").put(i).put("/multi_needle_test_xyz");
                                     case 3 -> s.put("order_987654_seq_").put(i).put("_class_run_payload_abcdef");
                                     case 4 -> s.put("café_google_🚀_utf8_").put(i).put("_multi_byte_payload");
                                     case 5 -> s.put("pre_match_middle_").put(i).put("_suf_regex_test_payload");
-                                    default -> s.put("https://plain.example.org/p/").put(i).put("/ordinary_content_padding");
+                                    default ->
+                                            s.put("https://plain.example.org/p/").put(i).put("/ordinary_content_padding");
                                 }
                                 row.putVarchar(2, s);
                                 row.putVarchar(3, s);

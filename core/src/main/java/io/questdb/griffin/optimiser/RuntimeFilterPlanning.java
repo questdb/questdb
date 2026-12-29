@@ -330,7 +330,8 @@ final class RuntimeFilterPlanning implements Mutable {
                 }
             } else {
                 final boolean isFallible = switch (family) {
-                    case SUM, AVG -> call.getArgumentCount() > 0 && ColumnType.isDecimal(call.argumentAt(0).getDataType());
+                    case SUM, AVG ->
+                            call.getArgumentCount() > 0 && ColumnType.isDecimal(call.argumentAt(0).getDataType());
                     case PERCENTILE_CONT, PERCENTILE_DISC, MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC,
                          CADENCE, LTTB, M4, MINMAX, SDT, UNIFORM -> true;
                     default -> false;
@@ -1296,7 +1297,8 @@ final class RuntimeFilterPlanning implements Mutable {
         switch (plan) {
             case ScanPlan scan -> pushToScan(scan, colId, colType, isWidenedCast, minBound, maxBound);
             case FunctionSourcePlan fn -> pushToFunctionSource(fn, colId, colType, isWidenedCast, minBound, maxBound);
-            case ProjectPlan project -> pushThroughProject(project, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
+            case ProjectPlan project ->
+                    pushThroughProject(project, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
             case FilterPlan filter -> {
                 if (filter.getAlgorithm() == FilterPlan.Algorithm.WINDOW_KEEP_FLAG
                         || isBarrierExpression(filter.getPredicate())) {
@@ -1305,16 +1307,26 @@ final class RuntimeFilterPlanning implements Mutable {
                     pushDown(filter.getChild(), colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
                 }
             }
-            case SortPlan sort -> pushDown(sort.getChild(), colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
-            case DistinctPlan distinct -> pushDown(distinct.getChild(), colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
-            case AggregatePlan agg -> pushThroughAggregate(agg, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
-            case JoinPlan join -> pushIntoJoin(join, join.getOrderedInputs().size() - 1, colId, colType, isWidenedCast, minBound, maxBound, false, joinDepth);
-            case SetOperationPlan setOp -> pushThroughSetOp(setOp, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
-            case GuardedReadPlan guarded -> pushThroughGuardedRead(guarded, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
-            case WindowPlan window -> pushThroughWindow(window, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
-            case LatestByPlan latest -> pushThroughLatestBy(latest, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
-            case HorizonJoinPlan horizon -> pushThroughHorizonJoin(horizon, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
-            case WindowJoinPlan windowJoin -> pushThroughWindowJoin(windowJoin, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
+            case SortPlan sort ->
+                    pushDown(sort.getChild(), colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
+            case DistinctPlan distinct ->
+                    pushDown(distinct.getChild(), colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
+            case AggregatePlan agg ->
+                    pushThroughAggregate(agg, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
+            case JoinPlan join ->
+                    pushIntoJoin(join, join.getOrderedInputs().size() - 1, colId, colType, isWidenedCast, minBound, maxBound, false, joinDepth);
+            case SetOperationPlan setOp ->
+                    pushThroughSetOp(setOp, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
+            case GuardedReadPlan guarded ->
+                    pushThroughGuardedRead(guarded, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
+            case WindowPlan window ->
+                    pushThroughWindow(window, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
+            case LatestByPlan latest ->
+                    pushThroughLatestBy(latest, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
+            case HorizonJoinPlan horizon ->
+                    pushThroughHorizonJoin(horizon, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
+            case WindowJoinPlan windowJoin ->
+                    pushThroughWindowJoin(windowJoin, colId, colType, isWidenedCast, minBound, maxBound, joinDepth);
             case LimitPlan _, SampleByPlan _, FillPlan _, SharedReadPlan _, SourceReadPlan _, DomainReadPlan _ ->
                     addBarrierCandidate(plan, colId, colType, isWidenedCast, minBound, maxBound);
         }

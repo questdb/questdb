@@ -1608,6 +1608,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
         return SqlException.$(createTableOp.getTableNamePosition(), e.getFlyweightMessage());
     }
+
     private static int estimateIndexValueBlockSizeFromReader(CairoConfiguration configuration, SqlExecutionContext executionContext, TableToken matViewToken, int columnIndex) {
         final int indexValueBlockSize;
         try (TableReader reader = executionContext.getReader(matViewToken)) {

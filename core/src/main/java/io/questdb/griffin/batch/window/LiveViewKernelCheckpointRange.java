@@ -254,10 +254,12 @@ abstract class LiveViewKernelCheckpointRange implements
         final long count = frameSize(state);
         final long sum = state + sumOffset;
         switch (countOffset - sumOffset) {
-            case 0 -> sink.putScalarState(valueType == ColumnType.DOUBLE ? Double.doubleToRawLongBits(Double.NaN) : 0, count);
+            case 0 ->
+                    sink.putScalarState(valueType == ColumnType.DOUBLE ? Double.doubleToRawLongBits(Double.NaN) : 0, count);
             case 8 -> sink.putScalarState(Unsafe.getLong(sum), count);
             case 16 -> sink.putScalarState(Unsafe.getLong(sum), Unsafe.getLong(sum + 8), count);
-            default -> sink.putScalarState(Unsafe.getLong(sum), Unsafe.getLong(sum + 8), Unsafe.getLong(sum + 16), Unsafe.getLong(sum + 24), count);
+            default ->
+                    sink.putScalarState(Unsafe.getLong(sum), Unsafe.getLong(sum + 8), Unsafe.getLong(sum + 16), Unsafe.getLong(sum + 24), count);
         }
         for (long i = first(state); i < end; i++) {
             final long entry = WindowRing.addressOf(ring, entrySize, i);

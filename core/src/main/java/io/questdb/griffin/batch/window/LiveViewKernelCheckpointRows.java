@@ -96,7 +96,8 @@ final class LiveViewKernelCheckpointRows implements LiveViewKernelCheckpoint {
                 case ColumnType.BOOLEAN -> sink.putBool(entry != 0 && Unsafe.getLong(entry) == ONE_BITS);
                 case ColumnType.DOUBLE -> sink.putLong(entry == 0 ? NULL_BITS : Unsafe.getLong(entry));
                 case ColumnType.DECIMAL8 -> sink.putByte(entry == 0 ? Decimals.DECIMAL8_NULL : Unsafe.getByte(entry));
-                case ColumnType.DECIMAL16 -> sink.putShort(entry == 0 ? Decimals.DECIMAL16_NULL : Unsafe.getShort(entry));
+                case ColumnType.DECIMAL16 ->
+                        sink.putShort(entry == 0 ? Decimals.DECIMAL16_NULL : Unsafe.getShort(entry));
                 case ColumnType.DECIMAL32 -> sink.putInt(entry == 0 ? Decimals.DECIMAL32_NULL : Unsafe.getInt(entry));
                 case ColumnType.DECIMAL64 -> sink.putLong(entry == 0 ? Decimals.DECIMAL64_NULL : Unsafe.getLong(entry));
                 case ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {

@@ -96,7 +96,7 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
      * session compiling it instantiated.
      */
     public BatchRecordCursorFactory(RecordMetadata metadata, PhysicalPlan plan, BatchExecution firstExecution, ObjList<String> notes, int scanDirection,
-                             @Nullable TableToken updateTable, boolean hasExternalDataSource, boolean hasTableScanTimestamp, boolean hasNonNullTimestamp) {
+                                    @Nullable TableToken updateTable, boolean hasExternalDataSource, boolean hasTableScanTimestamp, boolean hasNonNullTimestamp) {
         this(metadata, plan, firstExecution, null, notes, scanDirection, updateTable, hasExternalDataSource, hasTableScanTimestamp, hasNonNullTimestamp, true);
     }
 
@@ -106,7 +106,7 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
      * serves page frames holds them, or null.
      */
     public BatchRecordCursorFactory(RecordMetadata metadata, BatchPipeline pipeline, ExplainNode explainRoot, int scanDirection, @Nullable TableScan frameScan,
-                             boolean hasExternalDataSource, boolean hasTableScanTimestamp, boolean hasNonNullTimestamp) {
+                                    boolean hasExternalDataSource, boolean hasTableScanTimestamp, boolean hasNonNullTimestamp) {
         this(metadata, null, new BatchExecution(pipeline, 1, frameScan, new SelectOutput(pipeline), null, null, null, new ExecutionMemory(null)), explainRoot,
                 new ObjList<>(), scanDirection, null, hasExternalDataSource, hasTableScanTimestamp, hasNonNullTimestamp, false);
         assert frameScan == null || frameScan == pipeline.getFrameScan();
@@ -117,7 +117,7 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
      * sub-query's parent, see {@link SubqueryPlan#instantiate}. Takes the execution, also on failure.
      */
     public static BatchRecordCursorFactory ofSubquery(RecordMetadata metadata, PhysicalPlan plan, BatchExecution execution, ObjList<String> notes,
-                                               int scanDirection, boolean hasExternalDataSource, boolean hasTableScanTimestamp, boolean hasNonNullTimestamp) {
+                                                      int scanDirection, boolean hasExternalDataSource, boolean hasTableScanTimestamp, boolean hasNonNullTimestamp) {
         try {
             return new BatchRecordCursorFactory(metadata, plan, execution, null, notes, scanDirection, null, hasExternalDataSource, hasTableScanTimestamp, hasNonNullTimestamp, false);
         } catch (Throwable th) {

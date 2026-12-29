@@ -152,7 +152,9 @@ final class WindowFrameKernels {
         }
     }
 
-    /** A fixed ROWS frame contains a known number of rows at each position in the partition. */
+    /**
+     * A fixed ROWS frame contains a known number of rows at each position in the partition.
+     */
     private static final class CountStarRows extends Frame {
         private final long width;
 
@@ -278,8 +280,10 @@ final class WindowFrameKernels {
         @Nullable
         public WindowAccumulatorGroup.Family sharedFamily() {
             return switch (op) {
-                case AVG, SUM -> shape == RUNNING || shape == ROWS || shape == RANGE ? WindowAccumulatorGroup.Family.SUM_COUNT : null;
-                case VAR_POP, VAR_SAMP, STDDEV_POP, STDDEV_SAMP -> shape == RUNNING ? WindowAccumulatorGroup.Family.WELFORD : null;
+                case AVG, SUM ->
+                        shape == RUNNING || shape == ROWS || shape == RANGE ? WindowAccumulatorGroup.Family.SUM_COUNT : null;
+                case VAR_POP, VAR_SAMP, STDDEV_POP, STDDEV_SAMP ->
+                        shape == RUNNING ? WindowAccumulatorGroup.Family.WELFORD : null;
                 case CORR, COVAR_POP, COVAR_SAMP -> shape == RUNNING ? WindowAccumulatorGroup.Family.BIVARIATE : null;
                 default -> null;
             };
@@ -604,8 +608,10 @@ final class WindowFrameKernels {
                     Unsafe.putDouble(target, count != 0 ? Unsafe.getDouble(state) / count : Double.NaN);
                 }
                 case COUNT -> Unsafe.putLong(target, Unsafe.getLong(state));
-                case KSUM -> Unsafe.putDouble(target, Unsafe.getLong(state + 16) != 0 ? Unsafe.getDouble(state) : Double.NaN);
-                case SUM -> Unsafe.putDouble(target, Unsafe.getLong(state + 8) != 0 ? Unsafe.getDouble(state) : Double.NaN);
+                case KSUM ->
+                        Unsafe.putDouble(target, Unsafe.getLong(state + 16) != 0 ? Unsafe.getDouble(state) : Double.NaN);
+                case SUM ->
+                        Unsafe.putDouble(target, Unsafe.getLong(state + 8) != 0 ? Unsafe.getDouble(state) : Double.NaN);
                 case CORR -> Unsafe.putDouble(target, isWelford
                         ? AbstractBivariateStatWindowFunctionFactory.computeCorrWelford(Unsafe.getDouble(state + 32), Unsafe.getDouble(state + 16),
                         Unsafe.getDouble(state + 24), Unsafe.getLong(state + 40))
@@ -639,8 +645,9 @@ final class WindowFrameKernels {
             switch (op) {
                 case AVG, KSUM, SUM -> Unsafe.putDouble(target, v);
                 case COUNT -> Unsafe.putLong(target, Numbers.isFinite(v) ? 1 : 0);
-                case CORR, COVAR_POP, COVAR_SAMP -> Unsafe.putDouble(target, qualifies(v, Unsafe.getDouble(secondValues + ((long) row << 3)))
-                        && op == COVAR_POP ? 0.0 : Double.NaN);
+                case CORR, COVAR_POP, COVAR_SAMP ->
+                        Unsafe.putDouble(target, qualifies(v, Unsafe.getDouble(secondValues + ((long) row << 3)))
+                                && op == COVAR_POP ? 0.0 : Double.NaN);
                 default -> Unsafe.putDouble(target, Numbers.isFinite(v) && !isSample ? 0.0 : Double.NaN);
             }
         }
@@ -760,7 +767,8 @@ final class WindowFrameKernels {
             final int comparison = switch (tag) {
                 case ColumnType.DOUBLE -> isMax ? Double.compare(Unsafe.getDouble(value), Unsafe.getDouble(other))
                         : Numbers.compare(Unsafe.getDouble(value), Unsafe.getDouble(other));
-                case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128,
+                case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                     ColumnType.DECIMAL128,
                      ColumnType.DECIMAL256 -> DecimalLimbs.compare(value, other, shift);
                 // LONG, DATE and TIMESTAMP
                 default -> Long.compare(Unsafe.getLong(value), Unsafe.getLong(other));
@@ -1065,9 +1073,11 @@ final class WindowFrameKernels {
 
         boolean isBetter(long candidate, long existing) {
             final int comparison = switch (tag) {
-                case ColumnType.DOUBLE -> isMax ? Double.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing))
-                        : Numbers.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing));
-                case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128,
+                case ColumnType.DOUBLE ->
+                        isMax ? Double.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing))
+                                : Numbers.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing));
+                case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                     ColumnType.DECIMAL128,
                      ColumnType.DECIMAL256 -> DecimalLimbs.compare(candidate, existing, shift);
                 default -> Long.compare(Unsafe.getLong(candidate), Unsafe.getLong(existing));
             };

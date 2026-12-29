@@ -135,7 +135,9 @@ public final class ColumnView {
         skipRows(rowLo);
     }
 
-    /** Moves the first row of the current mapping forward by the given number of rows. */
+    /**
+     * Moves the first row of the current mapping forward by the given number of rows.
+     */
     void skipRows(int rowLo) {
         if (indexAddress == 0) {
             identityStart += identityStep * rowLo;
@@ -349,12 +351,16 @@ public final class ColumnView {
         mapIndexed(mapping.getAddress(), mapping.allocation);
     }
 
-    /** Attaches a slice of an index vector whose producer has already bounded its rows. */
+    /**
+     * Attaches a slice of an index vector whose producer has already bounded its rows.
+     */
     public void mapIndexed(long indexAddress) {
         mapIndexed(indexAddress, null);
     }
 
-    /** Attaches a slice of an index vector that {@code owner} holds, whose producer has already bounded its rows. */
+    /**
+     * Attaches a slice of an index vector that {@code owner} holds, whose producer has already bounded its rows.
+     */
     public void mapIndexed(long indexAddress, @Nullable BufferOwner owner) {
         assert indexAddress != 0;
         this.indexAddress = indexAddress;
@@ -742,7 +748,9 @@ public final class ColumnView {
         return symbolOwner;
     }
 
-    /** The address of the error of the cell at {@code physicalRow} of the column's storage, or 0. */
+    /**
+     * The address of the error of the cell at {@code physicalRow} of the column's storage, or 0.
+     */
     private long findError(long physicalRow) {
         int lo = 0;
         int hi = errorCount - 1;

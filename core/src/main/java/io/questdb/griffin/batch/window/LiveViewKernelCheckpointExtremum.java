@@ -34,7 +34,9 @@ import io.questdb.std.Unsafe;
 import static io.questdb.griffin.batch.window.WindowFrameKernels.Extremum.HAS_VALUE;
 import static io.questdb.griffin.batch.window.WindowFrameKernels.Extremum.VALUE;
 
-/** Legacy checkpoint layout for a running MIN or MAX. */
+/**
+ * Legacy checkpoint layout for a running MIN or MAX.
+ */
 final class LiveViewKernelCheckpointExtremum implements LiveViewKernelCheckpoint {
     private final int tag;
     private final int width;

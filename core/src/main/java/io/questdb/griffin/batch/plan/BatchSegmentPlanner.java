@@ -263,8 +263,8 @@ final class BatchSegmentPlanner {
      * whose rows they keep, whatever reads the rows next adds its stages to them, see {@link DriverRows}.
      */
     private PlanRows segmentRows(PhysicalTableScan described, LogicalPlan leaf, @Nullable ExplainNode sourceNode,
-                                   OutputSchema output, @Nullable BoundExpression gate, @Nullable BoundExpression residual,
-                                   @Nullable BoundExpression candidatePredicate, int base) throws SqlException {
+                                 OutputSchema output, @Nullable BoundExpression gate, @Nullable BoundExpression residual,
+                                 @Nullable BoundExpression candidatePredicate, int base) throws SqlException {
         final ScanPlan scan = leaf instanceof ScanPlan table ? table : null;
         final RecordMetadata scanMetadata = described.getMetadata();
         final boolean isIndexed = described.isIndexed();
@@ -320,7 +320,7 @@ final class BatchSegmentPlanner {
             final Parallelism parallelism = state.parallelism();
             final String serialReason = countFromScan ? "counts the rows the scan reports"
                     : parallelism.getWalReason() != null ? parallelism.getWalReason()
-                    : candidatePredicate != null && isSerial(candidatePredicate) ? "evaluates the latest by predicate in scan order" : null;
+                      : candidatePredicate != null && isSerial(candidatePredicate) ? "evaluates the latest by predicate in scan order" : null;
             final int batchRows = scanBatchRows(scan);
             isFrameFilter = consumerResidual != null && batchRows == Integer.MAX_VALUE && consumerResidual.isVolatile()
                     && !SqlExecutionRequirements.requiresLiveWalProgress(consumerResidual);
@@ -339,10 +339,10 @@ final class BatchSegmentPlanner {
                     : null;
             final boolean isLateFilterSplitAllowed = isFilterRead
                     && (ownedScan.getReadPath().canReadLate()
-                            || (ownedScan.isParquetRead() && generator.configuration.isBatchReadLateMaterializationEnabled()));
+                    || (ownedScan.isParquetRead() && generator.configuration.isBatchReadLateMaterializationEnabled()));
             final PlanRules.SplitPredicate lateFilterSplit = isLateFilterSplitAllowed
                     && ((scan != null && driverResidual != null && firstPredicate == driverResidual)
-                            || (firstChainFilter != null && firstPredicate == firstChainFilter.getPredicate()))
+                    || (firstChainFilter != null && firstPredicate == firstChainFilter.getPredicate()))
                     ? trySplitLateFilter(leaf, firstPredicate, output, fullFilterColumns, ownedScan.isParquetRead(), generator.expressionRewriter)
                     : null;
             final BoundExpression earlyDriverResidual = lateFilterSplit != null && scan != null ? lateFilterSplit.parallel() : driverResidual;
@@ -362,15 +362,15 @@ final class BatchSegmentPlanner {
                     : null;
             final PhysicalFilter.DriverReads filterReads = isFilterRead
                     ? filterReads(
-                            ownedScan,
-                            scan,
-                            output,
-                            filterColumns,
-                            lateAuxOnlyColumns,
-                            lateFilterSplit != null ? lateFilterSplit.serial() : null,
-                            consumerResidual,
-                            base
-                    )
+                    ownedScan,
+                    scan,
+                    output,
+                    filterColumns,
+                    lateAuxOnlyColumns,
+                    lateFilterSplit != null ? lateFilterSplit.serial() : null,
+                    consumerResidual,
+                    base
+            )
                     : PhysicalFilter.DriverReads.NONE;
             // Stage-0 DynamicFilterOperator runs BEFORE firstPredicate, so any column read by firstPredicate is also
             // consumed downstream of the runtime filter and must never be skipped when RLE dictionary filtering decides it.
@@ -389,18 +389,18 @@ final class BatchSegmentPlanner {
             final boolean isNativeWhereBeforeRf = !isParquetScan && hasCheapNativeScanWhere(scan, driverResidual, consumerTop);
             rfLeaf = state.runtimeFilters != null
                     ? state.runtimeFilters.buildLeafAttachment(
-                            leaf,
-                            scanMetadata,
-                            scan != null ? scan.getSourceColumnIndexes() : null,
-                            isParquetScan,
-                            !isNativeWhereBeforeRf && batchRows == BATCH_ROW_COUNT && !isIndexed && !isUpdate,
-                            rfConsumedColumns
-                    )
+                    leaf,
+                    scanMetadata,
+                    scan != null ? scan.getSourceColumnIndexes() : null,
+                    isParquetScan,
+                    !isNativeWhereBeforeRf && batchRows == BATCH_ROW_COUNT && !isIndexed && !isUpdate,
+                    rfConsumedColumns
+            )
                     : null;
             final boolean isCountFromScan = countFromScan && rfLeaf == null;
             final String effectiveSerialReason = countFromScan && !isCountFromScan
                     ? (parallelism.getWalReason() != null ? parallelism.getWalReason()
-                            : candidatePredicate != null && isSerial(candidatePredicate) ? "evaluates the latest by predicate in scan order" : null)
+                       : candidatePredicate != null && isSerial(candidatePredicate) ? "evaluates the latest by predicate in scan order" : null)
                     : serialReason;
             final StageChoice effectiveChoice = effectiveSerialReason != null ? parallelism.serial(effectiveSerialReason) : parallelism.parallel(null);
             final int effectiveDriverCount = effectiveChoice.workers();
@@ -423,11 +423,14 @@ final class BatchSegmentPlanner {
             // the drivers put the rows out for the stage above theirs to go on in drivers
             final boolean isDriven = (effectiveDriverCount > 1 && isLatestBy) || isWindowAfterOrder || isKeyOrderNoOpSort || switch (consuming) {
                 case null -> latestTop < base;
-                case AggregatePlan aggregate -> (effectiveDriverCount > 1 || generator.sharedResults.isProducer(aggregate))
-                        && BatchAggregatePlanner.canGroup(aggregate);
-                case DistinctPlan distinct -> effectiveDriverCount > 1 && distinct.getAlgorithm() == DistinctPlan.Algorithm.TIME_SERIES;
+                case AggregatePlan aggregate ->
+                        (effectiveDriverCount > 1 || generator.sharedResults.isProducer(aggregate))
+                                && BatchAggregatePlanner.canGroup(aggregate);
+                case DistinctPlan distinct ->
+                        effectiveDriverCount > 1 && distinct.getAlgorithm() == DistinctPlan.Algorithm.TIME_SERIES;
                 case SampleByPlan sample -> effectiveDriverCount > 1 && BatchAggregatePlanner.canSample(sample);
-                case SortPlan sort -> effectiveDriverCount > 1 && batchRows == BATCH_ROW_COUNT && generator.lowering.sortsInDrivers(sort);
+                case SortPlan sort ->
+                        effectiveDriverCount > 1 && batchRows == BATCH_ROW_COUNT && generator.lowering.sortsInDrivers(sort);
                 case WindowPlan window -> effectiveDriverCount > 1 && WindowSteps.isParallel(window);
                 default -> false;
             };
@@ -438,15 +441,15 @@ final class BatchSegmentPlanner {
                     && !fetchIndexRows
                     && effectiveSerialReason == null
                     && (consuming instanceof SampleByPlan sample
-                            && effectiveDriverCount > 1
-                            && BatchAggregatePlanner.canSample(sample)
+                    && effectiveDriverCount > 1
+                    && BatchAggregatePlanner.canSample(sample)
                     || consuming instanceof AggregatePlan aggregate
-                            && BatchAggregatePlanner.canGroup(aggregate)
-                            && !(LogicalPlans.isCount(aggregate) && isCountFromScan)
-                            && (effectiveDriverCount > 1
-                                    || generator.sharedResults.isProducer(aggregate)
-                                            && generator.lowering.groupLimit(aggregate) == null
-                                            && !GroupSpec.isMorselOrdered(aggregate)));
+                    && BatchAggregatePlanner.canGroup(aggregate)
+                    && !(LogicalPlans.isCount(aggregate) && isCountFromScan)
+                    && (effectiveDriverCount > 1
+                    || generator.sharedResults.isProducer(aggregate)
+                    && generator.lowering.groupLimit(aggregate) == null
+                    && !GroupSpec.isMorselOrdered(aggregate)));
             if (rfLeaf != null) {
                 ownedScan.setRuntimeFilters(rfLeaf.scanFilters());
             } else if ((ownedScan.getReadPath().isExplicit() || ownedScan.isParquetRead()) && !isUpdate && !isIndexed) {
@@ -484,8 +487,8 @@ final class BatchSegmentPlanner {
             rfLeaf = null;
             final @Nullable IntHashSet downstreamConsumed = isParquetScan && isFilterRead
                     ? (lateFilterSplit == null
-                            ? filterReads.consumedColumns()
-                            : consumedColumnsAfterFilter(scan, output, null, consumerResidual, base))
+                       ? filterReads.consumedColumns()
+                       : consumedColumnsAfterFilter(scan, output, null, consumerResidual, base))
                     : null;
             final PhysicalFilter.DriverReads stageFilterReads;
             final PhysicalFilter.DriverReads lateSplitFilterReads;
@@ -908,16 +911,16 @@ final class BatchSegmentPlanner {
     private static boolean hasServerOrVolatileClockCall(BoundExpression expression) {
         return NativeExecutionLowering.callsServer(expression)
                 || !expression.walk(node -> {
-                    if (node instanceof FunctionExpression call) {
-                        final ScalarLowering.Operation op = call.getOverload().getScalarLowering();
-                        if (op == ScalarLowering.Operation.SYSTIMESTAMP
-                                || op == ScalarLowering.Operation.SYSTIMESTAMP_NS
-                                || op == ScalarLowering.Operation.SYSDATE) {
-                            return TreeWalk.STOP;
-                        }
-                    }
-                    return TreeWalk.CONTINUE;
-                });
+            if (node instanceof FunctionExpression call) {
+                final ScalarLowering.Operation op = call.getOverload().getScalarLowering();
+                if (op == ScalarLowering.Operation.SYSTIMESTAMP
+                        || op == ScalarLowering.Operation.SYSTIMESTAMP_NS
+                        || op == ScalarLowering.Operation.SYSDATE) {
+                    return TreeWalk.STOP;
+                }
+            }
+            return TreeWalk.CONTINUE;
+        });
     }
 
     private static @Nullable IntIntHashMap buildVarcharColumnMap(OutputSchema output) {
@@ -1634,9 +1637,9 @@ final class BatchSegmentPlanner {
      * the scan, tell what they read.
      */
     private PhysicalFilter.DriverReads filterReads(PhysicalTableScan described, @Nullable ScanPlan scan, OutputSchema output,
-                                                     @Nullable IntHashSet lateColumns, @Nullable IntHashSet lateAuxOnlyColumns,
-                                                     @Nullable BoundExpression lateSplitResidual,
-                                                     @Nullable BoundExpression consumerResidual, int base) {
+                                                   @Nullable IntHashSet lateColumns, @Nullable IntHashSet lateAuxOnlyColumns,
+                                                   @Nullable BoundExpression lateSplitResidual,
+                                                   @Nullable BoundExpression consumerResidual, int base) {
         if (!described.isParquetRead()) {
             return new PhysicalFilter.DriverReads(lateColumns, lateAuxOnlyColumns, false, null, described.isRowBackward());
         }
@@ -2318,7 +2321,8 @@ final class BatchSegmentPlanner {
      */
     boolean runsInDrivers(LogicalPlan stage) {
         return switch (stage) {
-            case FilterPlan filter -> isGate(filter.getAlgorithm()) || isDriverStage(filter) && !PhysicalFilter.isByRow(filter.getPredicate());
+            case FilterPlan filter ->
+                    isGate(filter.getAlgorithm()) || isDriverStage(filter) && !PhysicalFilter.isByRow(filter.getPredicate());
             case LimitPlan limit -> isSortLimit(limit);
             case ProjectPlan project -> PlanRules.runsInDrivers(project);
             case SortPlan sort -> !sort.requiresSort();

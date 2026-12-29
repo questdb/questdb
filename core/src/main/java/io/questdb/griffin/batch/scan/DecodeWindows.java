@@ -784,7 +784,7 @@ final class DecodeWindows {
         final boolean isEnd = isProgressDescending
                 ? source.claimedRowLo == 0 && frame.getParquetRowGroupLo() == 0
                 : source.claimedRowHi == frame.getFrameSize()
-                && frame.getParquetRowGroupHi() == frame.getParquetDecoder().getRowGroupRows(frame.getParquetRowGroup());
+                  && frame.getParquetRowGroupHi() == frame.getParquetDecoder().getRowGroupRows(frame.getParquetRowGroup());
         if (isEnd) {
             progress.endWithNext();
         }

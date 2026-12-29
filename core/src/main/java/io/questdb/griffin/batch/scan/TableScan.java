@@ -185,8 +185,8 @@ public final class TableScan extends AbstractTableScan {
      * {@link #waitsAtOpen}. {@code isFrameSplitFixed}: see {@link PhysicalTableScan#fixFrames}.
      */
     public TableScan(ReadPathPolicy.ReadPath readPath, RecordMetadata metadata, PartitionFrameCursorFactory partitionFrames, IntList columnIndexes,
-              IntList columnSizeShifts, boolean isBackward, @Nullable IndexScan index, @Nullable TableToken liveView, boolean isUpdate,
-              boolean isOpenWaiting, boolean isFrameSplitFixed) {
+                     IntList columnSizeShifts, boolean isBackward, @Nullable IndexScan index, @Nullable TableToken liveView, boolean isUpdate,
+                     boolean isOpenWaiting, boolean isFrameSplitFixed) {
         super(metadata, columnIndexes, isBackward, isFrameSplitFixed);
         readPath.onBuild(ReadPathPolicy.Path.MAPPED);
         assert liveView == null || index == null;

@@ -155,17 +155,23 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
         }
     }
 
-    /** See {@link NativeExpression#addInputColumns}. */
+    /**
+     * See {@link NativeExpression#addInputColumns}.
+     */
     boolean addInputColumns(IntHashSet columns) {
         return expression.addInputColumns(columns);
     }
 
-    /** See {@link NativeExpression#addTestableColumns}. */
+    /**
+     * See {@link NativeExpression#addTestableColumns}.
+     */
     void addTestableColumns(IntHashSet columns) {
         expression.addTestableColumns(columns);
     }
 
-    /** See {@link NativeExpression#canDeferOpen}. */
+    /**
+     * See {@link NativeExpression#canDeferOpen}.
+     */
     boolean canDeferOpen() {
         return expression.canDeferOpen();
     }
@@ -353,12 +359,16 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
         }
     }
 
-    /** The columns of the input that the expression reads. */
+    /**
+     * The columns of the input that the expression reads.
+     */
     IntList getColumns() {
         return expression.getColumns();
     }
 
-    /** The types of {@link #getColumns}. */
+    /**
+     * The types of {@link #getColumns}.
+     */
     IntList getColumnTypes() {
         return expression.getColumnTypes();
     }
@@ -372,32 +382,44 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
         return expression.isSelfContained() ? state : 0;
     }
 
-    /** See {@link NativeExpression#hasCostlyRows}. */
+    /**
+     * See {@link NativeExpression#hasCostlyRows}.
+     */
     boolean hasCostlyRows() {
         return expression.hasCostlyRows();
     }
 
-    /** See {@link NativeExpression#hasOpenTimeInputs}. */
+    /**
+     * See {@link NativeExpression#hasOpenTimeInputs}.
+     */
     boolean hasOpenTimeInputs() {
         return expression.hasOpenTimeInputs();
     }
 
-    /** See {@link NativeExpression#isSelfContained}. */
+    /**
+     * See {@link NativeExpression#isSelfContained}.
+     */
     boolean isSelfContained() {
         return expression.isSelfContained();
     }
 
-    /** See {@link NativeExpression#shouldDeferFilterOpen}. */
+    /**
+     * See {@link NativeExpression#shouldDeferFilterOpen}.
+     */
     boolean shouldDeferFilterOpen() {
         return expression.shouldDeferFilterOpen();
     }
 
-    /** See {@link NativeExpression#isVolatile}. */
+    /**
+     * See {@link NativeExpression#isVolatile}.
+     */
     boolean isVolatile() {
         return expression.isVolatile();
     }
 
-    /** The bytes that the values between the columns and the results may take, or 0 without a memory limit. */
+    /**
+     * The bytes that the values between the columns and the results may take, or 0 without a memory limit.
+     */
     long getScratchShare() {
         return execution.scratchShare();
     }
@@ -486,13 +508,17 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
         NativeExpressions.renewState(state, memory.getExcessBytes());
     }
 
-    /** The failure that the record at {@code cell} tells. */
+    /**
+     * The failure that the record at {@code cell} tells.
+     */
     private RuntimeException getFailure(long cell) {
         final int kind = Unsafe.getShort(cell + NativeExpressions.CELL_ERROR_KIND_OFFSET) & 0xFFFF;
         return kind == NativeExpressions.ERROR_SERVER ? execution.getServerColumns().getFailure() : NativeExpressions.cellError(cell);
     }
 
-    /** Column {@code index} of those the expression reads, see {@link NativeExpression#getColumns}. */
+    /**
+     * Column {@code index} of those the expression reads, see {@link NativeExpression#getColumns}.
+     */
     private ColumnView columnAt(BatchView input, int index) {
         final int count = expression.getInputColumnCount();
         return index < count ? input.getColumn(index) : execution.getServerColumns().getColumn(index - count);
@@ -524,7 +550,9 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
         }
     }
 
-    /** The address of the description of the last values of expression {@code index}. */
+    /**
+     * The address of the description of the last values of expression {@code index}.
+     */
     private long output(int index) {
         return Unsafe.getLong(values + NativeExpressions.VALUES_DESC_OUTPUTS_OFFSET) + (long) index * NativeExpressions.OUTPUT_DESC_SIZE;
     }

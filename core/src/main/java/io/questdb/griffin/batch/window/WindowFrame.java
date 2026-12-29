@@ -84,33 +84,44 @@ final class WindowFrame {
     static WindowFrame of(FunctionExpression call, WindowSpec spec, int timestampType) {
         final WindowFrame frame = of(spec, timestampType);
         return switch (call.getOverload().getWindowLowering()) {
-            case CADENCE, CUME_DIST, DENSE_RANK, EMA, LAG, LEAD, LTTB, M4, MINMAX, NTILE, PERCENT_RANK, RANK, ROW_NUMBER, SDT, UNIFORM, VWEMA ->
+            case CADENCE, CUME_DIST, DENSE_RANK, EMA, LAG, LEAD, LTTB, M4, MINMAX, NTILE, PERCENT_RANK, RANK,
+                 ROW_NUMBER, SDT, UNIFORM, VWEMA ->
                     new WindowFrame(false, Long.MIN_VALUE, 0, frame.isOrdered, frame.isIgnoreNulls, false, frame.isAnchored);
             case null, default -> frame;
         };
     }
 
-    /** An anchored default RANGE with EXCLUDE CURRENT ROW ends one timestamp tick before the current row. */
+    /**
+     * An anchored default RANGE with EXCLUDE CURRENT ROW ends one timestamp tick before the current row.
+     */
     boolean isAnchoredExcludedRange() {
         return isAnchored && isRange && lo == Long.MIN_VALUE && hi == -1;
     }
 
-    /** A bounded timestamp interval ending at the current row or before it. */
+    /**
+     * A bounded timestamp interval ending at the current row or before it.
+     */
     boolean isBoundedPrecedingRange() {
         return isRange && lo != Long.MIN_VALUE && lo <= hi && hi <= 0;
     }
 
-    /** A ROWS frame starting a finite number of rows back and ending by the current row. */
+    /**
+     * A ROWS frame starting a finite number of rows back and ending by the current row.
+     */
     boolean isBoundedPrecedingRows() {
         return !isRange && lo != Long.MIN_VALUE && lo < 0 && lo <= hi && hi <= 0;
     }
 
-    /** A RANGE frame ending at or before the current row, excluding the running frame UNBOUNDED..CURRENT ROW. */
+    /**
+     * A RANGE frame ending at or before the current row, excluding the running frame UNBOUNDED..CURRENT ROW.
+     */
     boolean isPrecedingRange() {
         return isRange && lo <= hi && hi <= 0 && (lo != Long.MIN_VALUE || hi < 0);
     }
 
-    /** A ROWS frame ending at or before the current row, excluding running and current-row-only frames. */
+    /**
+     * A ROWS frame ending at or before the current row, excluding running and current-row-only frames.
+     */
     boolean isPrecedingRows() {
         return !isRange && lo <= hi && hi <= 0 && (lo != Long.MIN_VALUE ? lo < 0 : hi < 0);
     }

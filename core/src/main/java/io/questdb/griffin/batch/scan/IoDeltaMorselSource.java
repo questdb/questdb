@@ -1492,9 +1492,9 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
             payLease.buffers.reopen();
             payLease.resource = decoder.supportsLazyRemainingBase()
                     ? decoder.materializeRemainingWithBase(payLease.buffers, 0, remainingPairs, subLo, subHi,
-                            survivors.getAddress(), survivors.size(), false, remainingBaseViewsAddr, remainingBaseViewsCount, remainingBaseLayout)
+                    survivors.getAddress(), survivors.size(), false, remainingBaseViewsAddr, remainingBaseViewsCount, remainingBaseLayout)
                     : decoder.materializeRemaining(payLease.buffers, 0, remainingPairs, subLo, subHi,
-                            survivors.getAddress(), survivors.size(), false);
+                    survivors.getAddress(), survivors.size(), false);
             final int observed = decoder.observedSelectivityPermille();
             if (observed >= 0) {
                 lastObservedSelectivityPermille = observed;
@@ -1531,7 +1531,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
         }
         final DirectLongList idList = !scan.isServingRowIds() ? null
                 : isBaseOnlyWindow ? (currentWindowPin != null ? currentWindowPin.baseOnlyRowIds : null)
-                : currentSubframeLease.encodedRowIds;
+                  : currentSubframeLease.encodedRowIds;
         final ColumnView idView = bindEncodedRowIdsView(batch, idList, isBaseOnlyWindow ? currentWindowPin : currentSubframeLease);
         if (idView != null) {
             idView.mapIdentity(start, step);

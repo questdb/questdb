@@ -1913,11 +1913,11 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
     /**
      * CRITICAL-1: Verifies {@code CREATE LIVE VIEW} over direct-to-Parquet tables at {@code seqTxn == 0}:
      * (1) sequential Live View created after direct CTAS seeds 100% of pre-existing rows and processes
-     *     subsequent WAL inserts incrementally,
+     * subsequent WAL inserts incrementally,
      * (2) sequential Live View created after direct bulk {@code INSERT} seeds 100% of pre-existing rows,
      * (3) an existing Live View forces WAL fallback (no direct bypass), and
      * (4) a concurrent {@code CREATE LIVE VIEW} landing in the post-commit {@code postDepViews} window
-     *     is cleanly invalidated instead of silently missing direct-committed rows.
+     * is cleanly invalidated instead of silently missing direct-committed rows.
      */
     @Test
     public void testLiveViewSequentialExistingAndPostCommitRace() throws Exception {
@@ -2188,11 +2188,11 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
     /**
      * HIGH-1 & HIGH-4:
      * (1) Tripping the circuit breaker INSIDE {@code drainToWriter()} during CTAS fallback
-     *     ({@code drainAndFinishCreateTableFallback}) must close {@code StagedDirectInsert} in
-     *     {@code finally} with zero native memory leaks and clean tracker release.
+     * ({@code drainAndFinishCreateTableFallback}) must close {@code StagedDirectInsert} in
+     * {@code finally} with zero native memory leaks and clean tracker release.
      * (2) Flipping HA read-only mode before CTAS direct publish or before an {@code INSERT BATCH}
-     *     fallback intermediate commit ({@code ic()}) must throw {@link CairoException#readOnlyAccess()}
-     *     with zero rows published.
+     * fallback intermediate commit ({@code ic()}) must throw {@link CairoException#readOnlyAccess()}
+     * with zero rows published.
      */
     @Test
     public void testCtasFallbackDrainExceptionZeroLeaksAndHaReadOnlyFence() throws Exception {
@@ -2361,10 +2361,10 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
     /**
      * HIGH-3 & MEDIUM-1:
      * (1) A {@link WalWriter} holding pre-existing uncommitted rows ({@code getUncommittedRowCount() != 0})
-     *     causes {@link ParquetPartitionSink#tryStageInsertAsSelect} to decline cleanly ({@code -1}).
+     * causes {@link ParquetPartitionSink#tryStageInsertAsSelect} to decline cleanly ({@code -1}).
      * (2) A concurrent {@code CREATE MATERIALIZED VIEW} firing inside {@link TableWriter}'s actual
-     *     post-commit {@code postDepViews} window queues a refresh range instead of invalidating the MV,
-     *     so the MV stays {@code valid} and materializes 100% of rows!
+     * post-commit {@code postDepViews} window queues a refresh range instead of invalidating the MV,
+     * so the MV stays {@code valid} and materializes 100% of rows!
      */
     @Test
     public void testUncommittedWalWriterDeclinesAndPostCommitMatViewRefreshRange() throws Exception {

@@ -51,7 +51,9 @@ final class WindowValueKernels {
     private WindowValueKernels() {
     }
 
-    /** LAST_VALUE reads the row itself whenever its frame includes that row and respects NULLs. */
+    /**
+     * LAST_VALUE reads the row itself whenever its frame includes that row and respects NULLs.
+     */
     static boolean isCurrentLastValue(WindowFrame frame) {
         return frame.hi == 0 && !frame.isEmpty() && !frame.isExcludingCurrent && !frame.isIgnoreNulls;
     }

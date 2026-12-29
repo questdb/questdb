@@ -304,7 +304,9 @@ final class WindowRowValue implements QuietCloseable {
         clearMemoizers();
     }
 
-    /** Takes the wide decimal the read loaded into the value {@link #put} writes. */
+    /**
+     * Takes the wide decimal the read loaded into the value {@link #put} writes.
+     */
     private void takeDecimal() {
         assert decimal256 != null;
         if (tag == ColumnType.DECIMAL128) {

@@ -406,7 +406,9 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
         }
     }
 
-    /** Called after this call replaces the compiled function in the factory's owning columns. */
+    /**
+     * Called after this call replaces the compiled function in the factory's owning columns.
+     */
     void releaseCompilerBinding(WindowFunction binding) {
         if (binding != planBinding) {
             Misc.free(binding);
@@ -487,7 +489,9 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
         return lo + kernels.stream(call, inputLo + lo, hi - lo, rowStates + ((long) lo << 3), output + offset, lo, states);
     }
 
-    /** Releases pending resets and any saved key error when the stage finishes or abandons a batch. */
+    /**
+     * Releases pending resets and any saved key error when the stage finishes or abandons a batch.
+     */
     void clearPending() {
         keyFailure = null;
         resetRows.clear();
@@ -575,7 +579,9 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
         return completed;
     }
 
-    /** Evaluates the failed input row's own key before its value, when its bound function does. */
+    /**
+     * Evaluates the failed input row's own key before its value, when its bound function does.
+     */
     void readKeyBeforeArgumentFailure(BatchView input, int row) {
         if (map != null && kernels.readsKeyBeforeValue(call)) {
             rows.of(input);

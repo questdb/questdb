@@ -1385,7 +1385,8 @@ public final class CopySimdCsvImporter {
         return switch (pattern) {
             case "yyyy-MM-ddTHH:mm:ss.SSSUUUz", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ" -> CsvNativeDecoder.TS_FMT_ISO_T_MICROS_Z;
             case "yyyy-MM-ddTHH:mm:ss.SSSUUU" -> CsvNativeDecoder.TS_FMT_ISO_T_MICROS;
-            case "yyyy-MM-ddTHH:mm:ss.SSSUUUNNNz", "yyyy-MM-ddTHH:mm:ss.SSSUUUNNNZ" -> CsvNativeDecoder.TS_FMT_ISO_T_NANOS_Z;
+            case "yyyy-MM-ddTHH:mm:ss.SSSUUUNNNz", "yyyy-MM-ddTHH:mm:ss.SSSUUUNNNZ" ->
+                    CsvNativeDecoder.TS_FMT_ISO_T_NANOS_Z;
             case "yyyy-MM-ddTHH:mm:ss.SSSUUUNNN" -> CsvNativeDecoder.TS_FMT_ISO_T_NANOS;
             case "yyyy-MM-ddTHH:mm:ss.SSSz", "yyyy-MM-ddTHH:mm:ss.SSSZ" -> CsvNativeDecoder.TS_FMT_ISO_T_MILLIS_Z;
             case "yyyy-MM-ddTHH:mm:ss.SSS" -> CsvNativeDecoder.TS_FMT_ISO_T_MILLIS;
@@ -1398,9 +1399,11 @@ public final class CopySimdCsvImporter {
             case "yyyy-MM-ddTHH:mm:ss.U+z", "yyyy-MM-ddTHH:mm:ss.U+Z" -> CsvNativeDecoder.TS_FMT_ISO_T_VAR_FRAC_6_Z;
             case "yyyy-MM-ddTHH:mm:ss.N+" -> CsvNativeDecoder.TS_FMT_ISO_T_VAR_FRAC_9;
             case "yyyy-MM-ddTHH:mm:ss.N+z", "yyyy-MM-ddTHH:mm:ss.N+Z" -> CsvNativeDecoder.TS_FMT_ISO_T_VAR_FRAC_9_Z;
-            case "yyyy-MM-dd HH:mm:ss.SSSUUUz", "yyyy-MM-dd HH:mm:ss.SSSUUUZ" -> CsvNativeDecoder.TS_FMT_ISO_SPACE_MICROS_Z;
+            case "yyyy-MM-dd HH:mm:ss.SSSUUUz", "yyyy-MM-dd HH:mm:ss.SSSUUUZ" ->
+                    CsvNativeDecoder.TS_FMT_ISO_SPACE_MICROS_Z;
             case "yyyy-MM-dd HH:mm:ss.SSSUUU" -> CsvNativeDecoder.TS_FMT_ISO_SPACE_MICROS;
-            case "yyyy-MM-dd HH:mm:ss.SSSUUUNNNz", "yyyy-MM-dd HH:mm:ss.SSSUUUNNNZ" -> CsvNativeDecoder.TS_FMT_ISO_SPACE_NANOS_Z;
+            case "yyyy-MM-dd HH:mm:ss.SSSUUUNNNz", "yyyy-MM-dd HH:mm:ss.SSSUUUNNNZ" ->
+                    CsvNativeDecoder.TS_FMT_ISO_SPACE_NANOS_Z;
             case "yyyy-MM-dd HH:mm:ss.SSSUUUNNN" -> CsvNativeDecoder.TS_FMT_ISO_SPACE_NANOS;
             case "yyyy-MM-dd HH:mm:ss.SSSz", "yyyy-MM-dd HH:mm:ss.SSSZ" -> CsvNativeDecoder.TS_FMT_ISO_SPACE_MILLIS_Z;
             case "yyyy-MM-dd HH:mm:ss.SSS" -> CsvNativeDecoder.TS_FMT_ISO_SPACE_MILLIS;
@@ -1579,20 +1582,20 @@ public final class CopySimdCsvImporter {
             while (offset < rows) {
                 final int run = tableWriter.isColumnarAppendSupported()
                         ? appendSerialTableColumnarRun(
-                                tableWriter,
-                                outDescAddr,
-                                offset,
-                                rows - offset,
-                                numProj,
-                                projTargetCols,
-                                projColTypes,
-                                omittedTargetCols,
-                                designatedTsProjIdx,
-                                targetTsIdx,
-                                isNanoTs,
-                                utf8View,
-                                strSink
-                        )
+                        tableWriter,
+                        outDescAddr,
+                        offset,
+                        rows - offset,
+                        numProj,
+                        projTargetCols,
+                        projColTypes,
+                        omittedTargetCols,
+                        designatedTsProjIdx,
+                        targetTsIdx,
+                        isNanoTs,
+                        utf8View,
+                        strSink
+                )
                         : 0;
                 if (run > 0) {
                     offset += run;

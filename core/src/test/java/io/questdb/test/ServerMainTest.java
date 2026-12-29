@@ -999,7 +999,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.analytic.tree.max.pages\tQDB_CAIRO_SQL_ANALYTIC_TREE_MAX_PAGES\t2147483647\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.analytic.tree.page.size\tQDB_CAIRO_SQL_ANALYTIC_TREE_PAGE_SIZE\t524288\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.batch.read.direct.io.enabled\tQDB_CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED\t"
-                                            + (Overrides.isBootstrapDirectIoEnabled() ? "true\tconf" : "false\tdefault") + "\tfalse\tfalse\n" +
+                                    + (Overrides.isBootstrapDirectIoEnabled() ? "true\tconf" : "false\tdefault") + "\tfalse\tfalse\n" +
                                     "cairo.sql.batch.read.late.gap.bytes\tQDB_CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES\t16384\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.batch.read.late.materialization.enabled\tQDB_CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.batch.read.locator.open.partitions\tQDB_CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS\t16\tdefault\tfalse\tfalse\n" +
@@ -1777,6 +1777,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
             throw e;
         }
     }
+
     private void assertLiveViewRefreshEngine(QueryEngine serverEngine, QueryEngine requestEngine) throws Exception {
         assertMemoryLeak(() -> {
             try (

@@ -1917,7 +1917,8 @@ public final class ParquetPartitionSink {
             switch (ColumnType.tagOf(type)) {
                 case ColumnType.BOOLEAN -> row.putBool(dstCol, Unsafe.getBool(dataPtr + r));
                 case ColumnType.BYTE, ColumnType.DECIMAL8 -> row.putByte(dstCol, Unsafe.getByte(dataPtr + r));
-                case ColumnType.SHORT, ColumnType.DECIMAL16 -> row.putShort(dstCol, Unsafe.getShort(dataPtr + (r << 1)));
+                case ColumnType.SHORT, ColumnType.DECIMAL16 ->
+                        row.putShort(dstCol, Unsafe.getShort(dataPtr + (r << 1)));
                 case ColumnType.CHAR -> row.putChar(dstCol, Unsafe.getChar(dataPtr + (r << 1)));
                 case ColumnType.INT, ColumnType.DECIMAL32 -> row.putInt(dstCol, Unsafe.getInt(dataPtr + (r << 2)));
                 case ColumnType.LONG, ColumnType.DECIMAL64 -> row.putLong(dstCol, Unsafe.getLong(dataPtr + (r << 3)));

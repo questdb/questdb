@@ -169,7 +169,9 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         Misc.free(timestamps);
     }
 
-    /** Copies a survivor's fixed state and any ring it owns before the old arena is reclaimed. */
+    /**
+     * Copies a survivor's fixed state and any ring it owns before the old arena is reclaimed.
+     */
     public void copyState(int call, long source, long target, GroupByAllocator heap) {
         Vect.memcpy(target, source, getStateSize(call));
         checkpoints.getQuick(call).relocate(source, target, heap);
@@ -220,17 +222,23 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         return groups == null ? null : groups.getQuick(call);
     }
 
-    /** The bytes of the state of a partition of call {@code call}, 8-byte aligned. */
+    /**
+     * The bytes of the state of a partition of call {@code call}, 8-byte aligned.
+     */
     public int getStateSize(int call) {
         return kernels.getQuick(call).stateSize();
     }
 
-    /** Whether a row with a NULL argument can leave its key absent from the partition map. */
+    /**
+     * Whether a row with a NULL argument can leave its key absent from the partition map.
+     */
     public boolean hasSparsePartitions(int call) {
         return checkpoints.getQuick(call) instanceof LiveViewKernelCheckpointExtremum extremum && extremum.hasSparsePartitions();
     }
 
-    /** Whether an anchor reset materializes an absent partition with its NULL sentinel even on a NULL row. */
+    /**
+     * Whether an anchor reset materializes an absent partition with its NULL sentinel even on a NULL row.
+     */
     public boolean isPartitionCreatedOnReset(int call) {
         return checkpoints.getQuick(call) instanceof LiveViewKernelCheckpointExtremum extremum && extremum.isPartitionCreatedOnReset();
     }
@@ -300,7 +308,9 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         return stop;
     }
 
-    /** The first call whose prepared argument failed at the given row. */
+    /**
+     * The first call whose prepared argument failed at the given row.
+     */
     public int firstArgumentFailure(int row) {
         return arguments.firstFailure(row) / BatchWindowCompiler.ARGUMENTS;
     }
@@ -313,7 +323,9 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         arguments.raise(row);
     }
 
-    /** Whether the binding reads its partition key before the current row's value. */
+    /**
+     * Whether the binding reads its partition key before the current row's value.
+     */
     public boolean readsKeyBeforeValue(int call) {
         final WindowKernel kernel = kernels.getQuick(call);
         return kernel instanceof WindowValueKernels.Value
@@ -325,7 +337,9 @@ public final class LiveViewWindowKernels implements QuietCloseable {
                 || kernel instanceof WindowFrameKernels.Accumulate accumulate && accumulate.readsKeyBeforeValue();
     }
 
-    /** Raises the error at the first uncompleted row of the call's last stream. */
+    /**
+     * Raises the error at the first uncompleted row of the call's last stream.
+     */
     public void raiseKernelFailure(int call) {
         final WindowRowValue rowValue = rowValues.getQuick(call);
         if (rowValue != null && rowValue.isFallibleDefault()) {
@@ -375,7 +389,9 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         ((LiveViewKernelCheckpoint.Ring) checkpoints.getQuick(call)).restoreRing(source, state, heap);
     }
 
-    /** LAG's legacy partition map keeps expired keys and resets them when their anchor is seen again. */
+    /**
+     * LAG's legacy partition map keeps expired keys and resets them when their anchor is seen again.
+     */
     public boolean retainsExpiredPartitions(int call) {
         return checkpoints.getQuick(call) instanceof LiveViewKernelCheckpointLag;
     }
@@ -406,7 +422,9 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         return completed;
     }
 
-    /** Writes the result if legacy leaves this partition absent after this row. */
+    /**
+     * Writes the result if legacy leaves this partition absent after this row.
+     */
     public boolean writeAbsentPartition(int call, int row, long output) {
         return ((LiveViewKernelCheckpointExtremum) checkpoints.getQuick(call)).writeAbsentPartition(arguments, slot(call, 0), row, output);
     }
@@ -552,13 +570,18 @@ public final class LiveViewWindowKernels implements QuietCloseable {
                     BatchWindowCompiler.argumentType(call, 0), type, frame, call.argumentAt(0).getPosition())
                     : WindowFrameKernels.aggregate(WindowFrameKernels.AVG, ColumnType.DOUBLE, frame, isPartitioned);
             case CORR -> WindowFrameKernels.aggregate(WindowFrameKernels.CORR, ColumnType.DOUBLE, frame, isPartitioned);
-            case COUNT -> WindowFrameKernels.aggregate(WindowFrameKernels.COUNT, BatchWindowCompiler.argumentType(call, 0), frame, isPartitioned);
-            case COVAR_POP -> WindowFrameKernels.aggregate(WindowFrameKernels.COVAR_POP, ColumnType.DOUBLE, frame, isPartitioned);
-            case COVAR_SAMP -> WindowFrameKernels.aggregate(WindowFrameKernels.COVAR_SAMP, ColumnType.DOUBLE, frame, isPartitioned);
-            case DENSE_RANK, RANK -> new WindowRankingKernels.Rank(family == WindowLowering.Family.DENSE_RANK, spec.getOrderByColumnIds().size() == 0 ? null
-                    // legacy's unpartitioned streamed rank compares the bytes of the keys, its partitioned one compiles a comparator
-                    : new WindowPeerKeys(BatchWindowCompiler.orderColumns(spec, schema), base, !isPartitioned));
-            case EMA, VWEMA -> new WindowEmaKernel(family == WindowLowering.Family.VWEMA, Double.longBitsToDouble(parameters.getQuick(0)), parameters.getQuick(1));
+            case COUNT ->
+                    WindowFrameKernels.aggregate(WindowFrameKernels.COUNT, BatchWindowCompiler.argumentType(call, 0), frame, isPartitioned);
+            case COVAR_POP ->
+                    WindowFrameKernels.aggregate(WindowFrameKernels.COVAR_POP, ColumnType.DOUBLE, frame, isPartitioned);
+            case COVAR_SAMP ->
+                    WindowFrameKernels.aggregate(WindowFrameKernels.COVAR_SAMP, ColumnType.DOUBLE, frame, isPartitioned);
+            case DENSE_RANK, RANK ->
+                    new WindowRankingKernels.Rank(family == WindowLowering.Family.DENSE_RANK, spec.getOrderByColumnIds().size() == 0 ? null
+                            // legacy's unpartitioned streamed rank compares the bytes of the keys, its partitioned one compiles a comparator
+                            : new WindowPeerKeys(BatchWindowCompiler.orderColumns(spec, schema), base, !isPartitioned));
+            case EMA, VWEMA ->
+                    new WindowEmaKernel(family == WindowLowering.Family.VWEMA, Double.longBitsToDouble(parameters.getQuick(0)), parameters.getQuick(1));
             case FIRST_VALUE -> WindowValueKernels.of(WindowValueKernels.FIRST, type, frame, 0, isPartitioned);
             case KSUM -> WindowFrameKernels.aggregate(WindowFrameKernels.KSUM, ColumnType.DOUBLE, frame, isPartitioned);
             case LAG -> WindowLagKernel.forLiveView(type, parameters.getQuick(0), spec.isIgnoreNulls());
@@ -566,17 +589,24 @@ public final class LiveViewWindowKernels implements QuietCloseable {
             case MAX, MIN -> frame.isBoundedPrecedingRows()
                     ? WindowFrameKernels.liveViewRowsExtremum(family == WindowLowering.Family.MAX, type, frame)
                     : WindowFrameKernels.extremum(family == WindowLowering.Family.MAX, type, frame);
-            case NTH_VALUE -> WindowValueKernels.of(WindowValueKernels.NTH, type, frame, parameters.getQuick(0), isPartitioned);
+            case NTH_VALUE ->
+                    WindowValueKernels.of(WindowValueKernels.NTH, type, frame, parameters.getQuick(0), isPartitioned);
             case ROW_NUMBER -> new WindowRankingKernels.RowNumber();
-            case STDDEV_POP -> WindowFrameKernels.aggregate(WindowFrameKernels.STDDEV_POP, ColumnType.DOUBLE, frame, isPartitioned);
-            case STDDEV_SAMP -> WindowFrameKernels.aggregate(WindowFrameKernels.STDDEV_SAMP, ColumnType.DOUBLE, frame, isPartitioned);
+            case STDDEV_POP ->
+                    WindowFrameKernels.aggregate(WindowFrameKernels.STDDEV_POP, ColumnType.DOUBLE, frame, isPartitioned);
+            case STDDEV_SAMP ->
+                    WindowFrameKernels.aggregate(WindowFrameKernels.STDDEV_SAMP, ColumnType.DOUBLE, frame, isPartitioned);
             case SUM -> BatchWindowCompiler.isDecimal(call)
                     ? WindowDecimalKernels.accumulate(WindowDecimalKernels.SUM, BatchWindowCompiler.argumentType(call, 0), type, frame, call.argumentAt(0).getPosition())
                     : WindowFrameKernels.aggregate(WindowFrameKernels.SUM, ColumnType.DOUBLE, frame, isPartitioned);
-            case VAR_POP -> WindowFrameKernels.aggregate(WindowFrameKernels.VAR_POP, ColumnType.DOUBLE, frame, isPartitioned);
-            case VAR_SAMP -> WindowFrameKernels.aggregate(WindowFrameKernels.VAR_SAMP, ColumnType.DOUBLE, frame, isPartitioned);
-            case CADENCE, CUME_DIST, LEAD, LTTB, M4, MINMAX, MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC, NTILE, PERCENTILE_CONT,
-                 PERCENTILE_DISC, PERCENT_RANK, SDT, UNIFORM -> throw new AssertionError("no checkpoint layout of " + call.getSignature());
+            case VAR_POP ->
+                    WindowFrameKernels.aggregate(WindowFrameKernels.VAR_POP, ColumnType.DOUBLE, frame, isPartitioned);
+            case VAR_SAMP ->
+                    WindowFrameKernels.aggregate(WindowFrameKernels.VAR_SAMP, ColumnType.DOUBLE, frame, isPartitioned);
+            case CADENCE, CUME_DIST, LEAD, LTTB, M4, MINMAX, MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC, NTILE,
+                 PERCENTILE_CONT,
+                 PERCENTILE_DISC, PERCENT_RANK, SDT, UNIFORM ->
+                    throw new AssertionError("no checkpoint layout of " + call.getSignature());
         };
     }
 
@@ -618,8 +648,10 @@ public final class LiveViewWindowKernels implements QuietCloseable {
             final int tag = ColumnType.tagOf(call.argumentAt(0).getDataType());
             final boolean compatibleValue = switch (argType) {
                 case ColumnType.DATE, ColumnType.TIMESTAMP -> tag == argType;
-                case ColumnType.DOUBLE -> tag == ColumnType.DOUBLE || tag == ColumnType.FLOAT || tag == ColumnType.STRING || tag == ColumnType.VARCHAR;
-                case ColumnType.LONG -> tag == ColumnType.LONG || tag == ColumnType.INT || tag == ColumnType.SHORT || tag == ColumnType.BYTE || tag == ColumnType.CHAR;
+                case ColumnType.DOUBLE ->
+                        tag == ColumnType.DOUBLE || tag == ColumnType.FLOAT || tag == ColumnType.STRING || tag == ColumnType.VARCHAR;
+                case ColumnType.LONG ->
+                        tag == ColumnType.LONG || tag == ColumnType.INT || tag == ColumnType.SHORT || tag == ColumnType.BYTE || tag == ColumnType.CHAR;
                 case ColumnType.DECIMAL -> ColumnType.isDecimalType(tag);
                 default -> false;
             };

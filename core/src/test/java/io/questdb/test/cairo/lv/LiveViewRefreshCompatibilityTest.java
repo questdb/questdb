@@ -2404,8 +2404,8 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
     @Test
     public void testLiveViewKernelDecimalRowsCheckpointSegments() throws Exception {
         assertKernelCheckpointsMatchLegacy(new String[]{"sum(x::DECIMAL(2,0))", "avg(y::DECIMAL(2,0))", "sum(x::DECIMAL(4,1))", "avg(y::DECIMAL(4,1))",
-                "sum(x::DECIMAL(9,2))", "avg(y::DECIMAL(9,2))", "sum(x::DECIMAL(18,2))", "avg(y::DECIMAL(18,2))",
-                "sum(x::DECIMAL(38,2))", "avg(y::DECIMAL(38,2))", "sum(x::DECIMAL(76,2))", "avg(y::DECIMAL(76,2))"},
+                        "sum(x::DECIMAL(9,2))", "avg(y::DECIMAL(9,2))", "sum(x::DECIMAL(18,2))", "avg(y::DECIMAL(18,2))",
+                        "sum(x::DECIMAL(38,2))", "avg(y::DECIMAL(38,2))", "sum(x::DECIMAL(76,2))", "avg(y::DECIMAL(76,2))"},
                 "ROWS BETWEEN 17 PRECEDING AND 5 PRECEDING");
     }
 

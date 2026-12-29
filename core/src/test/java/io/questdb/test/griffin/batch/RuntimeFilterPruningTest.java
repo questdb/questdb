@@ -1579,55 +1579,55 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
         assertOnWorkers((engine, compiler, context, runtime) -> {
             engine.execute(
                     """
-                    CREATE TABLE rf_dict_fact (
-                        id INT,
-                        k INT,
-                        v VARCHAR PARQUET(RLE_DICTIONARY, SNAPPY),
-                        ts TIMESTAMP
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE rf_dict_fact (
+                                id INT,
+                                k INT,
+                                v VARCHAR PARQUET(RLE_DICTIONARY, SNAPPY),
+                                ts TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             engine.execute(
                     """
-                    INSERT INTO rf_dict_fact
-                    SELECT
-                        x::INT id,
-                        (x % 200)::INT k,
-                        CASE
-                            WHEN x % 31 = 0 THEN NULL
-                            WHEN x % 17 = 0 THEN 'caf\u00e9_' || (x % 4)
-                            ELSE 'dict_bucket_' || (x % 64)
-                        END::VARCHAR v,
-                        timestamp_sequence('2024-06-01', 10_000_000L) ts
-                    FROM long_sequence(12_000)
-                    """,
+                            INSERT INTO rf_dict_fact
+                            SELECT
+                                x::INT id,
+                                (x % 200)::INT k,
+                                CASE
+                                    WHEN x % 31 = 0 THEN NULL
+                                    WHEN x % 17 = 0 THEN 'caf\u00e9_' || (x % 4)
+                                    ELSE 'dict_bucket_' || (x % 64)
+                                END::VARCHAR v,
+                                timestamp_sequence('2024-06-01', 10_000_000L) ts
+                            FROM long_sequence(12_000)
+                            """,
                     context
             );
             engine.execute("ALTER TABLE rf_dict_fact CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
             engine.execute(
                     """
-                    CREATE TABLE rf_dict_dim AS (
-                        SELECT
-                            (x * 13 % 200)::INT k,
-                            CASE WHEN x = 1 THEN 'caf\u00e9_1' ELSE 'dict_bucket_' || (x * 7 % 64) END::VARCHAR v,
-                            ('lbl_' || x)::VARCHAR label
-                        FROM long_sequence(5)
-                    )
-                    """,
+                            CREATE TABLE rf_dict_dim AS (
+                                SELECT
+                                    (x * 13 % 200)::INT k,
+                                    CASE WHEN x = 1 THEN 'caf\u00e9_1' ELSE 'dict_bucket_' || (x * 7 % 64) END::VARCHAR v,
+                                    ('lbl_' || x)::VARCHAR label
+                                FROM long_sequence(5)
+                            )
+                            """,
                     context
             );
             engine.execute("CREATE TABLE rf_dict_empty (k INT, v VARCHAR, label VARCHAR)", context);
             engine.execute("CREATE TABLE rf_dict_keys AS (SELECT (x * 5 - 1)::INT k FROM long_sequence(40))", context);
             engine.execute(
                     """
-                    CREATE TABLE rf_dict_all AS (
-                        SELECT
-                            ('dict_bucket_' || (x - 1))::VARCHAR v,
-                            ('all_' || x)::VARCHAR label
-                        FROM long_sequence(64)
-                    )
-                    """,
+                            CREATE TABLE rf_dict_all AS (
+                                SELECT
+                                    ('dict_bucket_' || (x - 1))::VARCHAR v,
+                                    ('all_' || x)::VARCHAR label
+                                FROM long_sequence(64)
+                            )
+                            """,
                     context
             );
 
@@ -1766,25 +1766,25 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 2_048);
             engine.execute(
                     """
-                    CREATE TABLE rf_reuse_fact (
-                        id LONG,
-                        k_mono LONG,
-                        payload VARCHAR,
-                        ts TIMESTAMP
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE rf_reuse_fact (
+                                id LONG,
+                                k_mono LONG,
+                                payload VARCHAR,
+                                ts TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             engine.execute(
                     """
-                    INSERT INTO rf_reuse_fact
-                    SELECT
-                        x,
-                        x,
-                        rpad('payload_' || x, 64, '.')::VARCHAR,
-                        timestamp_sequence('2024-06-01', 1_000_000L)
-                    FROM long_sequence(20_000)
-                    """,
+                            INSERT INTO rf_reuse_fact
+                            SELECT
+                                x,
+                                x,
+                                rpad('payload_' || x, 64, '.')::VARCHAR,
+                                timestamp_sequence('2024-06-01', 1_000_000L)
+                            FROM long_sequence(20_000)
+                            """,
                     context
             );
             // Trailing partition so 2024-06-01 is non-last and converts to Parquet!
@@ -1795,11 +1795,11 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             engine.execute("ALTER TABLE rf_reuse_fact CONVERT PARTITION TO PARQUET LIST '2024-06-01'", context);
             engine.execute(
                     """
-                    CREATE TABLE rf_reuse_dim AS (
-                        SELECT (10_000L + x) k_mono, ('lbl_' || x)::VARCHAR label
-                        FROM long_sequence(5)
-                    )
-                    """,
+                            CREATE TABLE rf_reuse_dim AS (
+                                SELECT (10_000L + x) k_mono, ('lbl_' || x)::VARCHAR label
+                                FROM long_sequence(5)
+                            )
+                            """,
                     context
             );
             // Put rf_reuse_dim (5 rows) on master and rf_reuse_fact (20,001 rows + ts interval so isSlaveCounted=false)
@@ -1908,42 +1908,42 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
         assertOnWorkers((engine, compiler, context, runtime) -> {
             engine.execute(
                     """
-                    CREATE TABLE rf_ts_l AS (
-                        SELECT x::INT id, (x % 40)::INT k, (x * 3)::LONG val,
-                               rpad('lpad_' || x, 64, '.')::VARCHAR lpad,
-                               timestamp_sequence('2024-07-01', 1_000_000L) ts
-                        FROM long_sequence(4_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE rf_ts_l AS (
+                                SELECT x::INT id, (x % 40)::INT k, (x * 3)::LONG val,
+                                       rpad('lpad_' || x, 64, '.')::VARCHAR lpad,
+                                       timestamp_sequence('2024-07-01', 1_000_000L) ts
+                                FROM long_sequence(4_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE rf_ts_r AS (
-                        SELECT x::INT rid, (x % 40)::INT k, (x * 5)::LONG rval,
-                               rpad('rpad_' || x, 256, '.')::VARCHAR rpad,
-                               timestamp_sequence('2024-07-01', 1_000_000L) ts
-                        FROM long_sequence(4_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE rf_ts_r AS (
+                                SELECT x::INT rid, (x % 40)::INT k, (x * 5)::LONG rval,
+                                       rpad('rpad_' || x, 256, '.')::VARCHAR rpad,
+                                       timestamp_sequence('2024-07-01', 1_000_000L) ts
+                                FROM long_sequence(4_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE rf_ts_dim AS (
-                        SELECT (x * 7 % 40)::INT k, ('d_' || x)::VARCHAR tag
-                        FROM long_sequence(4)
-                    )
-                    """,
+                            CREATE TABLE rf_ts_dim AS (
+                                SELECT (x * 7 % 40)::INT k, ('d_' || x)::VARCHAR tag
+                                FROM long_sequence(4)
+                            )
+                            """,
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE rf_ts_dim_dbl AS (
-                        SELECT (x * 7 % 40)::DOUBLE k, ('dd_' || x)::VARCHAR tag
-                        FROM long_sequence(4)
-                    )
-                    """,
+                            CREATE TABLE rf_ts_dim_dbl AS (
+                                SELECT (x * 7 % 40)::DOUBLE k, ('dd_' || x)::VARCHAR tag
+                                FROM long_sequence(4)
+                            )
+                            """,
                     context
             );
 
@@ -2172,12 +2172,12 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
             //    runtime_filter across parallel & parallel(1).
             engine.execute(
                     """
-                    CREATE TABLE rf_ts_dim_5k AS (
-                        SELECT (x % 40)::INT k, ('d5k_' || x)::VARCHAR tag,
-                               timestamp_sequence('2024-07-01', 1_000_000L) ts
-                        FROM long_sequence(5_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE rf_ts_dim_5k AS (
+                                SELECT (x % 40)::INT k, ('d5k_' || x)::VARCHAR tag,
+                                       timestamp_sequence('2024-07-01', 1_000_000L) ts
+                                FROM long_sequence(5_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     context
             );
             final String windowPartitionedRf = """

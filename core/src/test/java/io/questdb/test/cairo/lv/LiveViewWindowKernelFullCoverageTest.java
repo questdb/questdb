@@ -1281,7 +1281,7 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
 
             // Bounded ROWS extremum relocates its single contiguous ring+deque slab across sweeps without dangling pointers.
             assertSweepParity("SELECT ts, k, min(v) OVER w a, max(x) OVER w b, min(d8) OVER w c, max(d256) OVER w d "
-                    + "FROM base WINDOW w AS (PARTITION BY k ORDER BY ts ROWS BETWEEN 4 PRECEDING AND 1 PRECEDING)", 1, false,
+                            + "FROM base WINDOW w AS (PARTITION BY k ORDER BY ts ROWS BETWEEN 4 PRECEDING AND 1 PRECEDING)", 1, false,
                     new long[]{4, 4}, new int[]{8, 8, 1, 32});
         });
     }
@@ -1743,7 +1743,9 @@ public class LiveViewWindowKernelFullCoverageTest extends AbstractLiveViewTest {
             }
         }
 
-        /** Formats each row identically to CursorPrinter, replacing DOUBLE columns with exact raw IEEE 754 hex bits. */
+        /**
+         * Formats each row identically to CursorPrinter, replacing DOUBLE columns with exact raw IEEE 754 hex bits.
+         */
         private String foldWithDoubleBits(long lo, long hi) throws SqlException {
             try (RecordCursor base = openRange(plan, context, lo, hi);
                  RecordCursor window = plan.getWindowFactory().getIncrementalCursor(plan.wrapWindowInput(base, context), context)) {

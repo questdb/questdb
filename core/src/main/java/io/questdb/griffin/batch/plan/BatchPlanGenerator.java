@@ -132,7 +132,9 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+
 import java.io.Closeable;
+
 import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.batch.plan.BatchOperatorLowering.isSortLimit;
@@ -183,6 +185,7 @@ public final class BatchPlanGenerator {
     public void claimSubquery(io.questdb.griffin.plan.logical.Subquery subquery, boolean pageFrames) {
         subqueries.claim(subquery, pageFrames);
     }
+
     // the result feeds a table writer, which reads only the text of its SYMBOL columns
     boolean isTableWriterResult;
     // how the scans of the plan the generator describes read their tables
@@ -508,7 +511,9 @@ public final class BatchPlanGenerator {
         }
     }
 
-    /** Transfers the result to the caller only after all temporary planning resources have been released. */
+    /**
+     * Transfers the result to the caller only after all temporary planning resources have been released.
+     */
     private void end(boolean ownsSnapshots, @Nullable Throwable primary, @Nullable Closeable result) {
         if (ownsSnapshots) {
             functionInstantiator.takeWalTargets();
@@ -755,7 +760,8 @@ public final class BatchPlanGenerator {
                 yield sort.getColumnIds().size() > 0
                         && child.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)) == childTsIdx;
             }
-            case GuardedReadPlan read -> hasTableScanTimestamp(read.getOpen()) && hasTableScanTimestamp(read.getFiltered());
+            case GuardedReadPlan read ->
+                    hasTableScanTimestamp(read.getOpen()) && hasTableScanTimestamp(read.getFiltered());
             default -> false;
         };
     }
@@ -1615,7 +1621,7 @@ public final class BatchPlanGenerator {
      * hands to drivers, see {@link #fansOut}. The stages may read a source that is a driver segment.
      */
     PlanRows pipeline(PhysicalSource<?> source, RecordMetadata metadata, int base, int top, @Nullable ScanPlan scan,
-                     ObjList<PhysicalOperator<?>> operators) throws SqlException {
+                      ObjList<PhysicalOperator<?>> operators) throws SqlException {
         return pipeline(source, metadata, base, top, scan, operators, true);
     }
 
@@ -1909,9 +1915,12 @@ public final class BatchPlanGenerator {
                 return sharedResults.sharedReadRows(read, base);
             }
             return switch (leaf) {
-                case ScanPlan scan when scan.getAccessPath() == ScanPlan.AccessPath.UPDATE_STUB && scan.isUpdate() -> segments.updateStubRows(scan, base);
-                case ScanPlan scan when scan.getAccessPath() == ScanPlan.AccessPath.UPDATE_STUB -> segments.emptyScanRows(scan, base);
-                case ScanPlan scan when scan.getAccessPath() == ScanPlan.AccessPath.POSTING_DISTINCT -> segments.distinctKeysRows(scan, base);
+                case ScanPlan scan when scan.getAccessPath() == ScanPlan.AccessPath.UPDATE_STUB && scan.isUpdate() ->
+                        segments.updateStubRows(scan, base);
+                case ScanPlan scan when scan.getAccessPath() == ScanPlan.AccessPath.UPDATE_STUB ->
+                        segments.emptyScanRows(scan, base);
+                case ScanPlan scan when scan.getAccessPath() == ScanPlan.AccessPath.POSTING_DISTINCT ->
+                        segments.distinctKeysRows(scan, base);
                 case ScanPlan scan when isEmpty(scan) -> segments.emptyScanRows(scan, base);
                 case ScanPlan scan -> segments.scanRows(scan, base);
                 case FunctionSourcePlan source -> segments.functionSourceRows(source, base);
@@ -1919,7 +1928,8 @@ public final class BatchPlanGenerator {
                     final Subplan input = emptied(subplan(filter.getChild()), filter.getOutput());
                     yield pipeline(input.pipeline(), input.metadata(), base, state.chain.size() - 1, null, new ObjList<>());
                 }
-                case SetOperationPlan operation -> sets.setOperationRows(operation, base, operation == state.deferredResultStage);
+                case SetOperationPlan operation ->
+                        sets.setOperationRows(operation, base, operation == state.deferredResultStage);
                 case JoinPlan join -> {
                     final int dictMark = segments.pushJoinProbeDictKeys(join);
                     try {
@@ -1931,8 +1941,10 @@ public final class BatchPlanGenerator {
                 case WindowJoinPlan join -> timeSeriesJoins.windowJoinRows(join, base);
                 case HorizonJoinPlan horizon -> timeSeriesJoins.horizonRows(horizon, base);
                 case GuardedReadPlan guarded -> guardedReadRows(guarded, base);
-                case ReadPlan sharedRead -> throw new AssertionError(sharedRead.getClass().getSimpleName() + " has no shared producer");
-                case UnaryPlan stage -> throw new AssertionError("unary stage escaped its chain: " + stage.getClass().getSimpleName());
+                case ReadPlan sharedRead ->
+                        throw new AssertionError(sharedRead.getClass().getSimpleName() + " has no shared producer");
+                case UnaryPlan stage ->
+                        throw new AssertionError("unary stage escaped its chain: " + stage.getClass().getSimpleName());
             };
         } finally {
             state.chain.setPos(base);
@@ -2117,7 +2129,7 @@ public final class BatchPlanGenerator {
      * {@code algorithm}, that the predicate has one value for the execution.
      */
     PhysicalOperator<?> describeFilter(BoundExpression predicate, @Nullable FilterPlan.Algorithm algorithm, OutputSchema input, RecordMetadata metadata,
-                                         RecordMetadata rowMetadata, PhysicalFilter.DriverReads driverReads) throws SqlException {
+                                       RecordMetadata rowMetadata, PhysicalFilter.DriverReads driverReads) throws SqlException {
         if (isGate(algorithm)) {
             return new PhysicalBatchGate(new PhysicalGate(predicate), rowMetadata.getColumnCount());
         }
@@ -2155,6 +2167,7 @@ public final class BatchPlanGenerator {
      * ids the result keeps, or null.
      */
     private record GeneratedPlan(PhysicalPlan plan, RecordMetadata metadata, ObjList<String> notes, int scanDirection,
-                                 @Nullable TableToken table, boolean hasTableScanTimestamp, boolean hasNonNullTimestamp) {
+                                 @Nullable TableToken table, boolean hasTableScanTimestamp,
+                                 boolean hasNonNullTimestamp) {
     }
 }

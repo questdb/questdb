@@ -204,25 +204,45 @@ final class ScanRuntimeFilters implements TablePageFrameCursor.DynamicRowGroupLi
         prunedPartitionCount = -1;
     }
 
-    @Nullable ObjList<PushdownFilterCondition> getDynamicConditions() { return dynamicConditions; }
+    @Nullable ObjList<PushdownFilterCondition> getDynamicConditions() {
+        return dynamicConditions;
+    }
 
-    @Nullable LongList getDynamicIntervals() { return dynamicIntervals; }
+    @Nullable LongList getDynamicIntervals() {
+        return dynamicIntervals;
+    }
 
-    long getPrunedPartitionCount() { return prunedPartitionCount; }
+    long getPrunedPartitionCount() {
+        return prunedPartitionCount;
+    }
 
-    @Nullable IntList getRfPageColumnTypes() { return rfPageColumnTypes; }
+    @Nullable IntList getRfPageColumnTypes() {
+        return rfPageColumnTypes;
+    }
 
-    @Nullable LongList getRfPageHandles() { return rfPageHandles; }
+    @Nullable LongList getRfPageHandles() {
+        return rfPageHandles;
+    }
 
-    @Nullable IntList getRfPageWriterIndexes() { return rfPageWriterIndexes; }
+    @Nullable IntList getRfPageWriterIndexes() {
+        return rfPageWriterIndexes;
+    }
 
-    boolean hasDynamicConditions() { return dynamicConditions != null && dynamicConditions.size() > 0; }
+    boolean hasDynamicConditions() {
+        return dynamicConditions != null && dynamicConditions.size() > 0;
+    }
 
-    boolean hasDynamicIntervals() { return hasDynamicIntervals; }
+    boolean hasDynamicIntervals() {
+        return hasDynamicIntervals;
+    }
 
-    boolean hasDynamicPageFilters() { return rfPageWriterIndexes != null && rfPageWriterIndexes.size() > 0; }
+    boolean hasDynamicPageFilters() {
+        return rfPageWriterIndexes != null && rfPageWriterIndexes.size() > 0;
+    }
 
-    boolean hasFilters() { return bindings != null && bindings.size() > 0; }
+    boolean hasFilters() {
+        return bindings != null && bindings.size() > 0;
+    }
 
     boolean hasPartitionFilter() {
         if (bindings != null) {

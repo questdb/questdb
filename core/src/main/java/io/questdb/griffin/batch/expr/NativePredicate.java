@@ -59,7 +59,9 @@ public final class NativePredicate implements BatchPredicate {
         this.state = state;
     }
 
-    /** The predicate over rows of {@code input}, which cannot wait for WAL progress, see {@link BatchPredicate#of}. */
+    /**
+     * The predicate over rows of {@code input}, which cannot wait for WAL progress, see {@link BatchPredicate#of}.
+     */
     public static NativePredicate of(BoundExpression predicate, OutputSchema input, ExecutionScope scope) throws SqlException {
         return of(predicate, input, scope, true);
     }
@@ -73,7 +75,9 @@ public final class NativePredicate implements BatchPredicate {
                 scope.getMemory(), isCustomClockPerRow));
     }
 
-    /** The expressions of the program of {@code predicate}, see {@link NativeExpression#of}. */
+    /**
+     * The expressions of the program of {@code predicate}, see {@link NativeExpression#of}.
+     */
     public static ObjList<BoundExpression> expressions(BoundExpression predicate) {
         final ObjList<BoundExpression> expressions = new ObjList<>(1);
         expressions.add(predicate);
@@ -85,12 +89,16 @@ public final class NativePredicate implements BatchPredicate {
         return state.addInputColumns(columns);
     }
 
-    /** See {@link NativeExpression#addTestableColumns}. */
+    /**
+     * See {@link NativeExpression#addTestableColumns}.
+     */
     public void addTestableColumns(IntHashSet columns) {
         state.addTestableColumns(columns);
     }
 
-    /** See {@link NativeExpressionState#canDeferOpen}. */
+    /**
+     * See {@link NativeExpressionState#canDeferOpen}.
+     */
     public boolean canDeferOpen() {
         return state.canDeferOpen();
     }
@@ -100,7 +108,9 @@ public final class NativePredicate implements BatchPredicate {
         state.close();
     }
 
-    /** Finishes an open started with {@link #init}, allocating native state and reading slot values on first use. */
+    /**
+     * Finishes an open started with {@link #init}, allocating native state and reading slot values on first use.
+     */
     public void completeOpen(SymbolTableSource input, SqlExecutionContext context) {
         state.completeOpen(input, context);
     }
@@ -134,22 +144,30 @@ public final class NativePredicate implements BatchPredicate {
         return state.hasCostlyRows();
     }
 
-    /** See {@link NativeExpressionState#hasOpenTimeInputs}. */
+    /**
+     * See {@link NativeExpressionState#hasOpenTimeInputs}.
+     */
     boolean hasOpenTimeInputs() {
         return state.hasOpenTimeInputs();
     }
 
-    /** Initializes slot functions without allocating native state or reading slot values yet. */
+    /**
+     * Initializes slot functions without allocating native state or reading slot values yet.
+     */
     public void init(SymbolTableSource input, SqlExecutionContext context) throws SqlException {
         state.init(input, context);
     }
 
-    /** See {@link NativeExpressionState#isSelfContained}. */
+    /**
+     * See {@link NativeExpressionState#isSelfContained}.
+     */
     public boolean isSelfContained() {
         return state.isSelfContained();
     }
 
-    /** See {@link NativeExpressionState#shouldDeferFilterOpen}. */
+    /**
+     * See {@link NativeExpressionState#shouldDeferFilterOpen}.
+     */
     boolean shouldDeferFilterOpen() {
         return state.shouldDeferFilterOpen();
     }
@@ -176,7 +194,9 @@ public final class NativePredicate implements BatchPredicate {
         state.publish(0, rowCount, column);
     }
 
-    /** See {@link NativeExpressionState#readFromTail}. */
+    /**
+     * See {@link NativeExpressionState#readFromTail}.
+     */
     void readFromTail() {
         state.readFromTail();
     }
@@ -198,14 +218,16 @@ public final class NativePredicate implements BatchPredicate {
         return false;
     }
 
-    /** Tests the rows of {@code frame} on its dictionaries, see {@link NativeExpressionState#filterByDictionaries}. */
+    /**
+     * Tests the rows of {@code frame} on its dictionaries, see {@link NativeExpressionState#filterByDictionaries}.
+     */
     public boolean filterByDictionaries(ParquetColumnResolver resolver, ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns, MorselFrame frame,
-                                 int rowLo, int rowHi, ParquetDecodeProgress progress) {
+                                        int rowLo, int rowHi, ParquetDecodeProgress progress) {
         return state.filterByDictionaries(resolver, filter, consumedColumns, frame, rowLo, rowHi, progress, 0, -1);
     }
 
     public boolean filterByDictionaries(ParquetColumnResolver resolver, ParquetDictionaryFilter filter, @Nullable IntHashSet consumedColumns, MorselFrame frame,
-                                 int rowLo, int rowHi, ParquetDecodeProgress progress, long initialKeptAddr, int initialKeptCount) {
+                                        int rowLo, int rowHi, ParquetDecodeProgress progress, long initialKeptAddr, int initialKeptCount) {
         return state.filterByDictionaries(resolver, filter, consumedColumns, frame, rowLo, rowHi, progress, initialKeptAddr, initialKeptCount);
     }
 
