@@ -54,6 +54,8 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.BooleanSupplier;
+
 /**
  * Neighbouring stages of a chain that the Rust engine takes a batch through in one call, see
  * {@code kernel/pipeline.rs}: filters, projections and the probes of joins. The batches between the stages stay in Rust,
@@ -82,6 +84,8 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     private final KeptBlock descriptions;
     // by input column: the dictionary of a SYMBOL whose texts a step reads, or null; those of the executions before stay
     private final ObjList<NativeDictionary> dictionaries = new ObjList<>();
+    // input column indices whose SYMBOL dictionary a step of this execution reads
+    private final IntList dictionaryColumns = new IntList();
     private final IntList nextOrigins = new IntList();
     // by column of the last step: the input column it passes on, COMPUTED or BUILT
     private final IntList origins = new IntList();
@@ -237,18 +241,43 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     /**
      * Does what {@link BatchOperator#execute} of its stages does one after another, for a long batch too. The values that a
      * stage computes for a batch are to take {@code batchByteLimit} bytes at most, or as many as they need for 0. The
-     * consumer of the last stage has enough with {@code enoughRows} rows, see {@link BatchOperator#enoughRows}.
+     * consumer of the last stage has enough with {@code enoughRows} rows, see {@link BatchOperator#enoughRows}. Exits
+     * cleanly with zero output rows if {@code isStopped} reports that the owning segment has stopped.
      */
-    public BatchOperator.Progress execute(BatchView input, BatchView output, long batchByteLimit, long enoughRows) {
+    public BatchOperator.Progress execute(
+            BatchView input,
+            BatchView output,
+            long batchByteLimit,
+            long enoughRows,
+            @Nullable BooleanSupplier isStopped
+    ) {
+        if (isStopped != null && isStopped.getAsBoolean()) {
+            isBegun = false;
+            output.setRowCount(0);
+            output.clearRowIds();
+            return BatchOperator.Progress.NEED_INPUT;
+        }
         final NativeOutputs rows = output.getNativeOutputs(NativeOutputs.Kind.ROWS);
         if (!isBegun) {
             begin(input, batchByteLimit);
         }
         while (true) {
+            if (isStopped != null && isStopped.getAsBoolean()) {
+                isBegun = false;
+                output.setRowCount(0);
+                output.clearRowIds();
+                return BatchOperator.Progress.NEED_INPUT;
+            }
             BatchDriver.throwIfCancelled(circuitBreaker);
             final Runnable observer = nativeStepObserver;
             if (observer != null) {
                 observer.run();
+                if (isStopped != null && isStopped.getAsBoolean()) {
+                    isBegun = false;
+                    output.setRowCount(0);
+                    output.clearRowIds();
+                    return BatchOperator.Progress.NEED_INPUT;
+                }
             }
             switch (NativePipelines.next(pipeline, address, stepCount, rows.allocation != null, enoughRows, rows.getAddress())) {
                 case NativeRowBatch.PROGRESS_NOT_DONE -> {
@@ -384,8 +413,13 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
         if (origin >= 0) {
             assert types.getQuick(origin) == 0 || types.getQuick(origin) == type;
             types.setQuick(origin, type);
-            if (isDictionaryNeeded && ColumnType.isSymbol(type) && dictionaries.getQuiet(origin) == null) {
-                dictionaries.extendAndSet(origin, new NativeDictionary(memory));
+            if (isDictionaryNeeded && ColumnType.isSymbol(type)) {
+                if (dictionaries.getQuiet(origin) == null) {
+                    dictionaries.extendAndSet(origin, new NativeDictionary(memory));
+                }
+                if (!dictionaryColumns.contains(origin)) {
+                    dictionaryColumns.add(origin);
+                }
             }
         }
     }
@@ -402,6 +436,7 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
             descriptions.destroy();
         }
         columns.clear();
+        dictionaryColumns.clear();
         origins.clear();
         steps.clear();
         symbols.clear();
@@ -454,12 +489,16 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     private void begin(BatchView input, long batchByteLimit) {
         final int rowCount = input.getRowCount();
         for (int i = 0, n = types.size(); i < n; i++) {
-            final ColumnView column = input.getColumn(i);
-            final long descriptor = inputAddress(i);
-            column.describe(descriptor, types.getQuick(i));
-            final NativeDictionary dict = dictionaries.getQuiet(i);
-            if (dict != null && ColumnType.isSymbol(types.getQuick(i)) && column.getSymbolTable() != null) {
-                Unsafe.putLong(descriptor + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, dict.describe(column, rowCount, tracker));
+            input.getColumn(i).describe(inputAddress(i), types.getQuick(i));
+        }
+        for (int i = 0, n = dictionaryColumns.size(); i < n; i++) {
+            final int colIdx = dictionaryColumns.getQuick(i);
+            final ColumnView column = input.getColumn(colIdx);
+            if (column.getSymbolTable() != null) {
+                Unsafe.putLong(
+                        inputAddress(colIdx) + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET,
+                        dictionaries.getQuick(colIdx).describe(column, rowCount, tracker)
+                );
             }
         }
         if (groupTarget != null) {

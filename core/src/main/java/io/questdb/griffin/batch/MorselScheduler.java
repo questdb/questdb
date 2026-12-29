@@ -373,6 +373,13 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
         }
     }
 
+    @Override
+    public synchronized void refreshClaimWindow() {
+        if (delivery != null) {
+            this.window = delivery.claimWindow();
+        }
+    }
+
     /**
      * Starts an execution whose drivers read {@code rows}, as far ahead of their consumer as {@code delivery} lets them, in
      * morsels as {@link SegmentRows#nextMorselRows} cuts them. No phase is open yet, see {@link #openPhases}.

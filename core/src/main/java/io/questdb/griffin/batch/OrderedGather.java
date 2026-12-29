@@ -82,6 +82,8 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     private final IntList waitOrdinals = new IntList();
     private final ObjList<BatchDriver> waiters = new ObjList<>();
     private final int window;
+    // the active claim lookahead limit (1 <= claimWindow <= window), narrowed under small LIMIT
+    private int claimWindow;
     // the capacity charged to the slots ahead of the head, their reservations included
     private long aheadBytes;
     // the pages of the file that the batches of the completed morsels ahead of the head keep, beside aheadBytes. Those of a
@@ -121,6 +123,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         this.driverCount = driverCount;
         this.ownedRowBytes = ownedRowBytes;
         this.window = Math.max(Math.min((scan ? 4 : 2) * driverCount, 256), 2 * driverCount);
+        this.claimWindow = this.window;
         this.slots = new ObjList<>(window);
         for (int i = 0; i < window; i++) {
             slots.add(new Slot());
@@ -218,7 +221,15 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
 
     @Override
     public int claimWindow() {
-        return window;
+        return claimWindow;
+    }
+
+    /**
+     * Bounds the active claim lookahead window to {@code limit} slots, clamped to {@code [1, window]},
+     * without resizing the slot ring buffer.
+     */
+    synchronized void setClaimWindow(int limit) {
+        this.claimWindow = Math.clamp(limit, 1, window);
     }
 
     /**
@@ -664,6 +675,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
 
     synchronized void reset(@Nullable MemoryTracker tracker, @Nullable IntConsumer gatherWaitObserver, @Nullable PlanAnalysis metrics) {
         assert aheadAccount.getBudget() == null && taken == null && owners.getTotalCapacity() == 0 && aheadBytes == 0 && aheadPageBytes == 0;
+        this.claimWindow = window;
         this.gatherWaitObserver = gatherWaitObserver;
         this.metrics = metrics;
         observedRetainedBytes = 0;
@@ -997,7 +1009,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         if (waitedOrdinal == nextOrdinal) {
             return;
         }
-        for (int ordinal = nextOrdinal + 1, hi = Math.min(end, nextOrdinal + window); ordinal < hi; ordinal++) {
+        for (int ordinal = nextOrdinal + 1, hi = Math.min(end, nextOrdinal + claimWindow); ordinal < hi; ordinal++) {
             final Slot slot = slot(ordinal);
             if (slot.size() > 0 || slot.isComplete) {
                 waitedOrdinal = nextOrdinal;

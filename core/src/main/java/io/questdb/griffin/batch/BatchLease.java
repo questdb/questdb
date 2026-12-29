@@ -86,7 +86,7 @@ public final class BatchLease implements QuietCloseable, Consumer<BatchView> {
         view.passRows(result);
         view.setRowError(null);
         if (driver != null) {
-            driver.getWindowCopier().copySmallWindows(view, this, driver.isParallelDelivery());
+            driver.getWindowCopier().copySmallWindows(view, this, driver.isParallelDelivery(), driver.getEnoughRows());
         } else {
             view.retainColumns(this);
         }

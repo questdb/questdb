@@ -212,6 +212,26 @@ public final class BatchTestHooks {
     }
 
     @TestOnly
+    public static int getSegmentClaimWindow(DriverSegment segment) {
+        return segment.getDelivery().claimWindow();
+    }
+
+    @TestOnly
+    public static int getSegmentClaimedCount(DriverSegment segment) {
+        return segment.coordinator().getClaimedCount();
+    }
+
+    @TestOnly
+    public static int getSegmentLaunchedDriverCount(DriverSegment segment) {
+        return segment.getLaunchedDriverCount();
+    }
+
+    @TestOnly
+    public static int getSegmentMorselRowLimit(DriverSegment segment) {
+        return segment.getMorselRowLimit();
+    }
+
+    @TestOnly
     public static long getWarmByteLimit(BatchDriver driver) {
         return ScanTestHooks.getWarmByteLimit(driver.getSource());
     }

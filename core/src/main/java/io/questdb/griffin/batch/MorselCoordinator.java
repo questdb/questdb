@@ -76,6 +76,9 @@ interface MorselCoordinator {
 
     void openPhases(int openPhases, @Nullable ObjList<BatchDriver> wakeups);
 
+    default void refreshClaimWindow() {
+    }
+
     default void reset(SegmentDelivery delivery, SegmentRows rows) {
         reset(delivery, rows, null);
     }

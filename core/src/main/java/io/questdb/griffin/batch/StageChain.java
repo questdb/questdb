@@ -44,6 +44,7 @@ import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -879,7 +880,9 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 if (run != null && run.hasGroupPush()) {
                     run.setGroupMorsel(tailGroupMorsel);
                 }
-                progress = run != null ? run.execute(rows, output, byteLimit, enoughRows(next, stageCount)) : rows != null ? operator.execute(rows, output) : operator.finish(output);
+                progress = run != null
+                        ? run.execute(rows, output, byteLimit, enoughRows(next, stageCount), stopCheck())
+                        : rows != null ? operator.execute(rows, output) : operator.finish(output);
                 if (slicedInput != null) {
                     slicedInput.add(output.getWrittenBytes());
                 }
@@ -943,6 +946,13 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             resumedRun = null;
         }
         return input;
+    }
+
+    /**
+     * Returns a lightweight check reporting whether the owning segment has stopped, or null when the chain has none.
+     */
+    @Nullable BooleanSupplier stopCheck() {
+        return null;
     }
 
     /**

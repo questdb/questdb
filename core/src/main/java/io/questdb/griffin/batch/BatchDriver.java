@@ -153,6 +153,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         this.pageAccount = new QueryBudget.Handle(QueryBudget.Kind.DECODE_DRIVER, segment);
         this.driverIndex = driverIndex;
         this.pipeline = pipeline;
+        this.pipeline.setStopCheck(segment::isStopped);
         this.source = pipeline.getSource();
         this.local = local;
     }
@@ -717,10 +718,12 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         }
         try {
             final int completeResult = delivery.complete(completed, completeWakeups);
+            final int consumed = delivery.consumed();
             if (completeResult != SegmentDelivery.COMPLETE_NONE) {
+                segment.maybeRampUpSmallLimitDrivers(consumed, completeWakeups);
                 segment.signal();
             }
-            if (scheduler.complete(delivery.consumed(), completeWakeups)) {
+            if (scheduler.complete(consumed, completeWakeups)) {
                 segment.signal();
             }
             for (int i = 0, n = completeWakeups.size(); i < n; i++) {

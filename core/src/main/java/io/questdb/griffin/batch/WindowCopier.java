@@ -49,7 +49,8 @@ import org.jetbrains.annotations.Nullable;
  * <p>
  * Mapped native pages ({@code SnapshotPages}) and operator-owned buffers ({@link BufferPool}) are
  * never window-copied, except that sparse indexed selections ({@code <= ~5.5%} selectivity) on
- * parallel multi-driver delivery are densified into driver-owned pooled {@link NativeOutputs} to
+ * parallel multi-driver delivery are densified into driver-owned pooled {@link NativeOutputs} when
+ * consumer demand exceeds one batch ({@code enoughRows > BatchRuntime.BATCH_ROW_COUNT}) to
  * eliminate serial consumer cache misses; batches with row ids, deferred projections, or cell
  * errors keep their pages as they are; out-of-memory failures while copying or densifying fall
  * back cleanly to keeping the original pages.
@@ -112,7 +113,7 @@ final class WindowCopier implements QuietCloseable {
      * Copies small window-owned columns of {@code view} where the window's cumulative copies fit
      * within one quarter of the window's bytes, then retains all remaining owners on {@code lease}.
      */
-    void copySmallWindows(BatchView view, BatchLease lease, boolean isParallelDelivery) {
+    void copySmallWindows(BatchView view, BatchLease lease, boolean isParallelDelivery, long enoughRows) {
         final int rowCount = view.getRowCount();
         if (rowCount == 0 || metadata == null || pool == null
                 || view.hasRowIds() || view.deferredProjection != null || view.hasRowErrors()) {
@@ -120,6 +121,7 @@ final class WindowCopier implements QuietCloseable {
             return;
         }
         final int columnCount = view.getColumnCount();
+        final boolean isDensifyEligible = isParallelDelivery && enoughRows > BatchRuntime.BATCH_ROW_COUNT;
         windows.clear();
         boolean hasIndexedNonWindow = false;
         for (int i = 0; i < columnCount; i++) {
@@ -129,7 +131,7 @@ final class WindowCopier implements QuietCloseable {
                 if (windows.indexOf(w) < 0) {
                     windows.add(w);
                 }
-            } else if (isParallelDelivery && !hasIndexedNonWindow && rowCount >= SPARSE_MIN_ROWS
+            } else if (isDensifyEligible && !hasIndexedNonWindow && rowCount >= SPARSE_MIN_ROWS
                     && col.getIndexAddress() != 0 && !col.isConstant()
                     && col.getLayout() != ColumnView.LAYOUT_ABSENT) {
                 hasIndexedNonWindow = true;

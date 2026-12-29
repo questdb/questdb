@@ -35,6 +35,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -60,6 +61,7 @@ public final class DriverPipeline extends StageChain {
     private @Nullable BatchView output;
     // the late rows that the morsel reads, or null for a morsel of the source
     private @Nullable LateRows.Reader late;
+    private @Nullable BooleanSupplier stopCheck;
 
     /**
      * The pipeline of {@code operators}, of which it owns the first {@code ownedCount}, over the phases of
@@ -306,6 +308,15 @@ public final class DriverPipeline extends StageChain {
     @Nullable ScanAccess scanAccess(int stage) {
         // a driver reads one morsel at a time, which no stage reads the scan of
         return null;
+    }
+
+    void setStopCheck(BooleanSupplier stopCheck) {
+        this.stopCheck = stopCheck;
+    }
+
+    @Override
+    @Nullable BooleanSupplier stopCheck() {
+        return stopCheck;
     }
 
     /**
