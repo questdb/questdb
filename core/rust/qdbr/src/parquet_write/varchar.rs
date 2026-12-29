@@ -2,6 +2,11 @@
 //! the writer finds in them. The encoders (`varchar_to_page`, `varchar_to_dict_pages`) live in
 //! `parquet_write/encoders/plain.rs`, and the appender of rows in `parquet_read/column_sink/rows.rs`.
 
+use std::simd::num::SimdUint;
+use std::simd::{u8x16, u8x64};
+
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
+
 pub(crate) const HEADER_FLAG_INLINED: u8 = 1 << 0;
 pub(crate) const HEADER_FLAG_ASCII: u8 = 1 << 1;
 pub(crate) const HEADER_FLAG_NULL: u8 = 1 << 2;
@@ -26,33 +31,107 @@ pub fn is_column_ascii(aux: &[[u8; 16]]) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// Calls of [`are_bytes_ascii`] on this thread: tests count them to prove that a writer
-    /// which keeps no ASCII flags skips the check.
+    /// Calls of [`are_bytes_ascii`] or [`are_slices_ascii`] on this thread: tests count them to
+    /// prove that a writer which keeps no ASCII flags skips the check.
     pub(crate) static ARE_BYTES_ASCII_CALLS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
-/// Whether every byte is ASCII. Faster than `<[u8]>::is_ascii` on the large slices the VARCHAR
-/// writers check, the values of a page: it ORs the bytes in blocks the compiler vectorizes and
-/// stops at the first block with a non-ASCII byte.
-pub fn are_bytes_ascii(bytes: &[u8]) -> bool {
-    #[cfg(test)]
-    ARE_BYTES_ASCII_CALLS.with(|calls| calls.set(calls.get() + 1));
-    const LANES: usize = 64;
+#[inline(always)]
+fn slice_is_ascii_simd(bytes: &[u8]) -> bool {
     const BLOCK: usize = 4096;
-    let (blocks, remainder) = bytes.as_chunks::<BLOCK>();
+    let (blocks, mut rem) = bytes.as_chunks::<BLOCK>();
     for block in blocks {
-        let mut acc = [0u8; LANES];
-        for chunk in block.as_chunks::<LANES>().0 {
-            for (acc, &byte) in acc.iter_mut().zip(chunk) {
-                *acc |= byte;
-            }
+        let mut acc = u8x64::splat(0);
+        for chunk in block.as_chunks::<64>().0 {
+            acc |= u8x64::from_array(*chunk);
         }
-        if acc.iter().fold(0u8, |a, &b| a | b) & 0x80 != 0 {
+        if (acc.reduce_or() & 0x80) != 0 {
             return false;
         }
     }
-    remainder.is_ascii()
+    let (chunks64, tail64) = rem.as_chunks::<64>();
+    if !chunks64.is_empty() {
+        let mut acc = u8x64::splat(0);
+        for chunk in chunks64 {
+            acc |= u8x64::from_array(*chunk);
+        }
+        if (acc.reduce_or() & 0x80) != 0 {
+            return false;
+        }
+    }
+    rem = tail64;
+    let (chunks16, tail16) = rem.as_chunks::<16>();
+    if !chunks16.is_empty() {
+        let mut acc = u8x16::splat(0);
+        for chunk in chunks16 {
+            acc |= u8x16::from_array(*chunk);
+        }
+        if (acc.reduce_or() & 0x80) != 0 {
+            return false;
+        }
+    }
+    rem = tail16;
+    let (chunks8, tail8) = rem.as_chunks::<8>();
+    let mut word_acc = 0u64;
+    for chunk in chunks8 {
+        word_acc |= u64::from_le_bytes(*chunk);
+    }
+    if (word_acc & 0x8080_8080_8080_8080) != 0 {
+        return false;
+    }
+    let mut byte_acc = 0u8;
+    for &b in tail8 {
+        byte_acc |= b;
+    }
+    (byte_acc & 0x80) == 0
+}
+
+struct AreBytesAscii<'a> {
+    bytes: &'a [u8],
+}
+
+impl SimdTask for AreBytesAscii<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        slice_is_ascii_simd(self.bytes)
+    }
+}
+
+struct AreSlicesAscii<'a> {
+    slices: &'a [&'a [u8]],
+}
+
+impl SimdTask for AreSlicesAscii<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        for &slice in self.slices {
+            if !slice_is_ascii_simd(slice) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Whether every byte is ASCII, dispatched on the active SIMD tier (`AVX-512` / `AVX2` / `NEON`).
+/// OR-reduces 4 KiB blocks in 64-byte SIMD vectors and stops at the first non-ASCII block.
+pub fn are_bytes_ascii(bytes: &[u8]) -> bool {
+    #[cfg(test)]
+    ARE_BYTES_ASCII_CALLS.with(|calls| calls.set(calls.get() + 1));
+    dispatch(Tier::detect(), AreBytesAscii { bytes })
+}
+
+/// Whether every byte across all `slices` is ASCII, using a single SIMD tier dispatch for the
+/// entire slice batch (used by `RleDictionary` and `Plain` VARCHAR encoders).
+pub fn are_slices_ascii(slices: &[&[u8]]) -> bool {
+    #[cfg(test)]
+    ARE_BYTES_ASCII_CALLS.with(|calls| calls.set(calls.get() + 1));
+    dispatch(Tier::detect(), AreSlicesAscii { slices })
 }
 
 /// The first 4 bytes of the entry of a NULL in a VarcharSlice column: its NULL bit alone. The JIT

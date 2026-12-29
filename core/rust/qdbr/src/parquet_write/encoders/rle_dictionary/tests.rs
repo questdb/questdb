@@ -545,17 +545,27 @@ fn dict_single_value_partition() {
 }
 
 #[test]
-fn dict_keeps_single_data_page_per_chunk() {
-    let data: Vec<i32> = (0..20).collect();
+fn dict_splits_data_pages_by_data_page_size_with_exact_per_page_stats() {
+    let data: Vec<i32> = (0..200).collect();
     let col = make_column_with_top("col", ColumnTypeTag::Int, &data, 0, 0);
     let pt = primitive_type_for(ColumnTypeTag::Int);
+    // 200 distinct keys => 8 bits/key + 1 def bit => 200 rows ~ 225 B encoded.
+    // With data_page_size = Some(64), splits into multiple pages with exact per-page min/max!
     let opts = WriteOptions { data_page_size: Some(64), ..write_options() };
     let pages = encode_simd::<i32, false>(&[col], 0, data.len(), &pt, opts, None).expect("encode");
 
     assert_eq!(dict_pages(&pages).len(), 1);
+    assert_eq!(dict_pages(&pages)[0].num_values, 200);
     let datas = data_pages(&pages);
-    assert_eq!(datas.len(), 1);
-    assert_eq!(page_v2_header(datas[0]).num_values, 20);
+    assert!(datas.len() >= 3, "expected >= 3 pages, got {}", datas.len());
+    let mut offset = 0i32;
+    for page in datas {
+        let n = page_v2_header(page).num_values;
+        assert!(n > 0);
+        assert_eq!(page_i32_min_max(page), (offset, offset + n - 1));
+        offset += n;
+    }
+    assert_eq!(offset, 200);
 }
 
 #[test]
@@ -912,6 +922,7 @@ fn encode_primitive_required_with_null_in_slice_errors() {
         |column| -> ParquetResult<&[i8]> { Ok(unsafe { transmute_slice(column.primary_data) }) },
         |v: i8| v == i8::MIN,
         |v: i8| v as i32,
+        None,
     );
 
     let err = result.expect_err("expected error");
@@ -946,6 +957,7 @@ fn encode_primitive_required_with_column_top_no_default_errors() {
         |column| -> ParquetResult<&[i8]> { Ok(unsafe { transmute_slice(column.primary_data) }) },
         |_v: i8| false,
         |v: i8| v as i32,
+        None,
     );
 
     let err = result.expect_err("expected error");
@@ -1028,4 +1040,209 @@ fn dict_global_uniqueness_binary() {
     let dicts = dict_pages(&pages);
     assert_eq!(dicts.len(), 1);
     assert_eq!(dicts[0].num_values, 3);
+}
+
+#[test]
+fn dict_simd_kernels_handle_all_lengths_and_boundaries() {
+    // Verify ExtractValidityFromKeys and CompactNonNullKeys at every SIMD boundary
+    for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130] {
+        let row_keys: Vec<u32> = (0..len)
+            .map(|i| {
+                if i % 3 == 0 {
+                    NULL_KEY
+                } else {
+                    (i % 19) as u32
+                }
+            })
+            .collect();
+        let expected_nulls = row_keys.iter().filter(|&&k| k == NULL_KEY).count();
+        let expected_non_null: Vec<u32> = row_keys
+            .iter()
+            .copied()
+            .filter(|&k| k != NULL_KEY)
+            .collect();
+
+        let mut bits = vec![0u8; len.div_ceil(8)];
+        let nulls = simd_extract_validity(&row_keys, &mut bits);
+        assert_eq!(nulls, expected_nulls, "len={len}");
+        for (i, &k) in row_keys.iter().enumerate() {
+            let bit = (bits[i / 8] >> (i % 8)) & 1 != 0;
+            assert_eq!(bit, k != NULL_KEY, "bit mismatch at i={i} len={len}");
+        }
+
+        let mut compacted = vec![0u32; expected_non_null.len()];
+        simd_compact_non_null_keys(&row_keys, &mut compacted);
+        assert_eq!(compacted, expected_non_null, "compacted mismatch len={len}");
+    }
+
+    // Verify uniform_bit_run_len across 1-, 2-, 4-, 8-byte widths and SIMD boundaries
+    // (runs < MIN_SIMD_RUN_TRIGGER intentionally return 1; runs >= 4 return exact length).
+    for run in [1usize, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 65, 130] {
+        let expected = if run >= MIN_SIMD_RUN_TRIGGER { run } else { 1 };
+
+        let mut v8 = vec![42u8; run + 5];
+        v8[run] = 99;
+        assert_eq!(uniform_bit_run_len(&v8), expected, "u8 run={run}");
+
+        let mut v16 = vec![1234u16; run + 5];
+        v16[run] = 5678;
+        assert_eq!(uniform_bit_run_len(&v16), expected, "u16 run={run}");
+
+        let mut v32 = vec![0xDEAD_BEEFu32; run + 5];
+        v32[run] = 0xCAFE_BABE;
+        assert_eq!(uniform_bit_run_len(&v32), expected, "u32 run={run}");
+
+        let mut v64 = vec![0x0123_4567_89AB_CDEFu64; run + 5];
+        v64[run] = 0xFEDC_BA98_7654_3210;
+        assert_eq!(uniform_bit_run_len(&v64), expected, "u64 run={run}");
+    }
+
+    // Float bit equality: -0.0 and +0.0 must break a run so sign bits are preserved!
+    let zeros = [-0.0f64, -0.0f64, -0.0f64, -0.0f64, 0.0f64, 0.0f64];
+    assert_eq!(uniform_bit_run_len(&zeros), 4);
+}
+
+#[test]
+fn dict_multipage_all_fixed_and_varlen_types_exact_per_page_stats() {
+    use crate::parquet_write::decimal::{Decimal128, Decimal32, Decimal8};
+
+    // 1. IPv4 unsigned min/max across multiple pages (u32::MAX > 100 in unsigned order, despite i32::from(-1) < 100!)
+    let ips: Vec<u32> = (0..256)
+        .map(|i| {
+            if i < 128 {
+                10 + i
+            } else {
+                u32::MAX - (i - 128)
+            }
+        })
+        .collect();
+    let col_ip = Column::from_raw_data(
+        0,
+        "ip",
+        ColumnTypeTag::IPv4.into_type().code(),
+        0,
+        ips.len(),
+        ips.as_ptr() as *const u8,
+        ips.len() * 4,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        0,
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    let pt_ip = primitive_type_for(ColumnTypeTag::IPv4);
+    let opts64 = WriteOptions { data_page_size: Some(64), ..write_options() };
+    let pages_ip = encode_int_nullable::<crate::parquet_write::IPv4, i32, true>(
+        &[col_ip],
+        0,
+        ips.len(),
+        &pt_ip,
+        opts64,
+        None,
+    )
+    .expect("ipv4");
+    assert_eq!(dict_pages(&pages_ip).len(), 1);
+    let ip_datas = data_pages(&pages_ip);
+    assert!(
+        ip_datas.len() >= 4,
+        "expected >= 4 IPv4 pages, got {}",
+        ip_datas.len()
+    );
+    let first_n = page_v2_header(ip_datas[0]).num_values as u32;
+    assert!(first_n < 128);
+    assert_eq!(
+        page_i32_min_max(ip_datas[0]),
+        (10, (10 + first_n - 1) as i32)
+    );
+    let last_page = ip_datas.last().unwrap();
+    let last_n = page_v2_header(last_page).num_values as u32;
+    assert!(last_n < 128);
+    let last_min = (u32::MAX - 127) as i32;
+    let last_max = (u32::MAX - (128 - last_n)) as i32;
+    assert_eq!(page_i32_min_max(last_page), (last_min, last_max));
+
+    // 2. Decimal8, Decimal32, Decimal128 multi-page dictionary encoding (data_page_size = 12 bytes)
+    let d8: Vec<Decimal8> = (0..120).map(|i| Decimal8((i % 5) as i8)).collect();
+    let ct8 = ColumnType::new_decimal(2, 0).expect("d8");
+    let col_d8 = build_decimal_column(&d8, ct8);
+    let pt_d8 = match column_type_to_parquet_type(0, "d8", ct8, false, false).unwrap() {
+        ParquetType::PrimitiveType(pt) => pt,
+        _ => panic!("expected primitive"),
+    };
+    let pages_d8 = encode_decimal::<Decimal8>(
+        &[col_d8],
+        0,
+        d8.len(),
+        &pt_d8,
+        WriteOptions { data_page_size: Some(12), ..write_options() },
+        None,
+    )
+    .expect("d8");
+    assert_eq!(dict_pages(&pages_d8).len(), 1);
+    assert_eq!(dict_pages(&pages_d8)[0].num_values, 5);
+    assert!(data_pages(&pages_d8).len() >= 2);
+
+    let d32: Vec<Decimal32> = (0..120).map(|i| Decimal32(i % 7)).collect();
+    let ct32 = ColumnType::new_decimal(9, 2).expect("d32");
+    let col_d32 = build_decimal_column(&d32, ct32);
+    let pt_d32 = match column_type_to_parquet_type(0, "d32", ct32, false, false).unwrap() {
+        ParquetType::PrimitiveType(pt) => pt,
+        _ => panic!("expected primitive"),
+    };
+    let pages_d32 = encode_decimal::<Decimal32>(
+        &[col_d32],
+        0,
+        d32.len(),
+        &pt_d32,
+        WriteOptions { data_page_size: Some(12), ..write_options() },
+        None,
+    )
+    .expect("d32");
+    assert_eq!(dict_pages(&pages_d32).len(), 1);
+    assert!(data_pages(&pages_d32).len() >= 2);
+
+    let d128: Vec<Decimal128> = (0..120).map(|i| Decimal128(0, (i % 4) as u64)).collect();
+    let ct128 = ColumnType::new_decimal(30, 4).expect("d128");
+    let col_d128 = build_decimal_column(&d128, ct128);
+    let pt_d128 = match column_type_to_parquet_type(0, "d128", ct128, false, false).unwrap() {
+        ParquetType::PrimitiveType(pt) => pt,
+        _ => panic!("expected primitive"),
+    };
+    let pages_d128 = encode_decimal::<Decimal128>(
+        &[col_d128],
+        0,
+        d128.len(),
+        &pt_d128,
+        WriteOptions { data_page_size: Some(12), ..write_options() },
+        None,
+    )
+    .expect("d128");
+    assert_eq!(dict_pages(&pages_d128).len(), 1);
+    assert!(data_pages(&pages_d128).len() >= 2);
+
+    // 3. UUID multi-page dictionary encoding with column_top = 4
+    let uuids: Vec<[u8; 16]> = (0..120)
+        .map(|i| ((i % 6) as u128 + 1).to_le_bytes())
+        .collect();
+    let col_uuid = make_column_with_top("u", ColumnTypeTag::Uuid, &uuids, 4, 0);
+    let pt_uuid = primitive_type_for(ColumnTypeTag::Uuid);
+    let pages_uuid = encode_fixed_len_bytes::<16>(
+        &[col_uuid],
+        0,
+        124,
+        &pt_uuid,
+        WriteOptions { data_page_size: Some(12), ..write_options() },
+        true,
+        None,
+    )
+    .expect("uuid");
+    assert_eq!(dict_pages(&pages_uuid).len(), 1);
+    assert_eq!(dict_pages(&pages_uuid)[0].num_values, 6);
+    let uuid_datas = data_pages(&pages_uuid);
+    assert!(uuid_datas.len() >= 2);
+    assert_eq!(page_v2_header(uuid_datas[0]).num_nulls, 4);
+    assert_eq!(page_v2_header(uuid_datas[1]).num_nulls, 0);
 }

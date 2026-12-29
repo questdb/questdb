@@ -995,6 +995,18 @@ public final class MorselSource extends MorselReaderBase {
     }
 
     /**
+     * Publishes {@code rowCount} rows with no columns and no row ids (used when a dictionary
+     * filter fully decided a zero-column query such as {@code SELECT COUNT(*) WHERE ...}).
+     */
+    void publishAbsent(int rowCount) {
+        for (int i = 0, n = batch.getColumnCount(); i < n; i++) {
+            batch.getColumn(i).ofAbsent();
+        }
+        batch.clearRowIds();
+        batch.setRowCount(rowCount);
+    }
+
+    /**
      * Publishes the ids of {@code rowCount} frame rows of a deferred read, which the storage lists at
      * {@code rowsAddress}, and no column: its fetch reads the rows in key order.
      */

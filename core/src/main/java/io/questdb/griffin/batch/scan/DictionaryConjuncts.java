@@ -316,6 +316,14 @@ public final class DictionaryConjuncts {
         return true;
     }
 
+    /** Whether the test decided the whole filter and no other binding can activate later. */
+    boolean isAllBindingsDecided() {
+        if (!isDecided()) {
+            return false;
+        }
+        return rfBindings == null || rfTestedBindingIndexes.size() == rfBindings.size();
+    }
+
     /** Whether every row of the batch passes. */
     public boolean isPassing() {
         return isDecided() && !(isRange && hasDroppedRows);

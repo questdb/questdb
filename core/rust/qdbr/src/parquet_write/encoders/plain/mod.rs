@@ -20,7 +20,11 @@ pub use primitive::{
     boolean_to_page, encode_boolean, encode_boolean_nullable, encode_decimal,
     encode_designated_timestamp_strided, encode_int_notnull, encode_int_nullable, encode_simd,
 };
+#[cfg(test)]
 pub(crate) use varlen::varchar_to_page_checking_ascii;
+pub(crate) use varlen::{
+    append_utf8_from_utf16, binary_get_slice, string_get_utf16_at_offset, varchar_get_slice,
+};
 pub use varlen::{
     binary_to_page, encode_binary, encode_string, encode_varchar, string_to_page, varchar_to_page,
 };

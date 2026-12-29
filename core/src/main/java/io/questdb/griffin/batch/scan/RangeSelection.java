@@ -93,6 +93,8 @@ final class RangeSelection extends RowSelection {
     private boolean isFilterSampled;
     // whether it kept few of the rows of the last window it sampled, or has sampled none
     private boolean isFilterSelective = true;
+    // whether the dictionaries decided the whole filter and downstream consumes zero columns and zero row ids
+    private boolean isDecidedCount;
     // whether the last decoded window in windows held only prefilterColumns
     private boolean isLastWindowPrefilter;
     // whether the source reads the listed rows of the morsel, which row and rowHi then are places of
@@ -138,6 +140,16 @@ final class RangeSelection extends RowSelection {
             }
             if (row == rowHi) {
                 return null;
+            }
+            if (isDecidedCount) {
+                final MorselSource source = this.source;
+                final boolean isLong = source.hasLongBatches && source.batchRows == source.batchRowCount;
+                final int batchRows = isLong ? BatchRuntime.LONG_BATCH_ROW_COUNT : source.batchRows;
+                final int rowCount = Math.min(batchRows, rowHi - row);
+                source.publishAbsent(rowCount);
+                source.dictionaries.setKeptBatch();
+                row += rowCount;
+                return source.batch;
             }
             if (isWindowRead()) {
                 if (canUsePrefilter()) {
@@ -191,6 +203,13 @@ final class RangeSelection extends RowSelection {
         prefilterEmitted = 0;
         testDictionaries();
         final LateFilterRows filter = source.lateFilter;
+        if (isDecidedCount) {
+            if (filter != null) {
+                filter.beginWindow(false, 0);
+            }
+            source.frameMemory = null;
+            return;
+        }
         if (source.isWindowedMorsel()) {
             windows.beginProgress(source.scan.isBackward());
             if (filter != null) {
@@ -270,19 +289,23 @@ final class RangeSelection extends RowSelection {
 
     @Override
     int pendingWindowRows() {
-        if (prefilterState != PREFILTER_NONE) {
+        if (prefilterState != PREFILTER_NONE || isDecidedCount) {
             return 0;
         }
         if (windows.isOpen()) {
             return isWindowRead() && row < rowHi ? sizeNextWindow() : 0;
         }
         testDictionaries();
+        if (isDecidedCount) {
+            return 0;
+        }
         return capSample(isListed ? windows.rowsOf((int) listedRows.size()) : super.pendingWindowRows());
     }
 
     @Override
     @Nullable Throwable release(@Nullable Throwable failure) {
         reset();
+        isDecidedCount = false;
         isListed = false;
         isSamplingFilter = false;
         filterExamined = 0;
@@ -300,6 +323,7 @@ final class RangeSelection extends RowSelection {
     void claim() {
         row = source.claimedRowLo;
         rowHi = source.claimedRowHi;
+        isDecidedCount = false;
         isListed = false;
         isTested = false;
         isLastWindowPrefilter = false;
@@ -577,7 +601,7 @@ final class RangeSelection extends RowSelection {
     }
 
     private boolean canUsePrefilter() {
-        if (!source.isDecoded || source.lateFilter != null || source.dictionaries != null || isListed || isPrefilterDense) {
+        if (!source.isDecoded || source.lateFilter != null || source.dictionaries != null || isDecidedCount || isListed || isPrefilterDense) {
             return false;
         }
         if (activePrefilter == null) {
@@ -1060,9 +1084,20 @@ final class RangeSelection extends RowSelection {
         final int rowLo = source.claimedRowLo;
         final int rows = source.claimedRowHi - rowLo;
         windows.beginProgress(source.scan.isBackward());
+        final @Nullable IntHashSet consumedCols = decidedConsumedColumns();
         // a wait for the pages of the dictionaries leaves the test for later
-        final boolean isApplied = windows.testDictionaries(dictionaries, rowLo, source.claimedRowHi, decidedConsumedColumns());
+        final boolean isApplied = windows.testDictionaries(dictionaries, rowLo, source.claimedRowHi, consumedCols);
         isTested = true;
+        if (isApplied
+                && dictionaries.isAllBindingsDecided()
+                && consumedCols != null
+                && consumedCols.size() == 0
+                && source.scan.rowIds() == TableScan.RowIds.NONE) {
+            isDecidedCount = true;
+            row = 0;
+            rowHi = dictionaries.getKeptRowCount();
+            return;
+        }
         if (isApplied
                 && dictionaries.getKeptRowCount() * 100L <= rows * (long) MAX_LISTED_PERCENT
                 && dictionaries.getKeptRunCount() * (long) ROWS_PER_LISTED_RUN <= rows) {

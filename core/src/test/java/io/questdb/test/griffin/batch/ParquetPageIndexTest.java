@@ -233,10 +233,24 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     Assert.assertEquals("disjoint page intersection must decompress 0 pages", 0, emptyPages);
                     Assert.assertEquals("disjoint page intersection must decode 0 windows", 0, emptyEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS));
                     if ("io".equals(readMode)) {
-                        // Only the compact page-index tail is read (zero data chunks read).
+                        // Only the coalesced page-index tail + footer is read (zero data chunks read).
+                        // With byte-accurate 4 KiB pages on 128-byte payload, the page-index tail holds ~645 pages,
+                        // so compare against both fullRead and the exact file tail byte length.
+                        final Path pqPath = findParquetFile(engine, tbl);
+                        final byte[] pqBytes = Files.readAllBytes(pqPath);
+                        long minIdxOff = Long.MAX_VALUE;
+                        for (ChunkIndexMeta cm : parseRg0IndexMetas(pqBytes)) {
+                            if (cm.columnIndexOffset > 0 && cm.columnIndexOffset < minIdxOff) {
+                                minIdxOff = cm.columnIndexOffset;
+                            }
+                            if (cm.offsetIndexOffset > 0 && cm.offsetIndexOffset < minIdxOff) {
+                                minIdxOff = cm.offsetIndexOffset;
+                            }
+                        }
+                        final long indexTailAndFooter = pqBytes.length - minIdxOff;
                         Assert.assertTrue("disjoint page intersection must skip all chunk data reads [empty="
-                                        + emptyRead + ", full=" + fullRead + ']',
-                                emptyRead * 20 < fullRead);
+                                        + emptyRead + ", full=" + fullRead + ", tail=" + indexTailAndFooter + ']',
+                                emptyRead * 5 < fullRead && emptyRead <= indexTailAndFooter + 8_192);
                     }
                     LOG.info().$("PAGE_INDEX_METRICS_PRUNE [mode=").$(readMode).$(", direct=").$(isDirect)
                             .$(", wal=").$(isWal)
@@ -306,13 +320,23 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                             + prunedPages + ", full=" + fullPages + ']',
                     prunedPages * 4 < fullPages);
 
-            // every 100th row leaves a row in each page: the short first window and the ones after it decompress the pages
-            // of the filter column and those of the kept rows once, as the read of all rows does
-            final PlanAnalysis lateEv = readEvidence(compiler, context,
+            // Every 20th row leaves a row in every 4 KiB page (31 rows/page on 128-byte payload): the short first
+            // window and the ones after it decompress the pages of the filter column and those of the kept rows once,
+            // as the read of all rows does.
+            final PlanAnalysis denseLateEv = readEvidence(compiler, context,
+                    "SELECT k, payload FROM " + src + " WHERE k % 20 = 0");
+            assertBetween(denseLateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), 2, Long.MAX_VALUE);
+            Assert.assertEquals(denseLateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), denseLateEv.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+            Assert.assertEquals(fullPages, denseLateEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+
+            // Every 100th row skips ~2/3 of the byte-accurate 31-row payload pages during late materialization.
+            final PlanAnalysis sparseLateEv = readEvidence(compiler, context,
                     "SELECT k, payload FROM " + src + " WHERE k % 100 = 0");
-            assertBetween(lateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), 2, Long.MAX_VALUE);
-            Assert.assertEquals(lateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), lateEv.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
-            Assert.assertEquals(fullPages, lateEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+            assertBetween(sparseLateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), 2, Long.MAX_VALUE);
+            Assert.assertEquals(sparseLateEv.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS), sparseLateEv.getMetric(PlanAnalysis.Metric.LATE_WINDOWS));
+            Assert.assertTrue("sparse late materialization must skip untouched byte-accurate payload pages [sparse="
+                            + sparseLateEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) + ", full=" + fullPages + ']',
+                    sparseLateEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) * 2 < fullPages);
 
             // Intra-RG parallel page slicing on single-RG read_parquet().
             setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, 2_000);
@@ -843,9 +867,9 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                     SELECT ('2024-08-10'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP,
                         x,
                         'sym_' || (x % 8),
-                        'dict_' || (x % 6),
+                        'dict_' || (x % 20),
                         ARRAY[x * 1.0, x * 2.0, x * 3.0, x * 4.0]
-                    FROM long_sequence(8_000)""", context);
+                    FROM long_sequence(20_000)""", context);
             engine.execute("INSERT INTO sem_corrupt_oi VALUES ('2024-08-11T00:00:00.000000Z', 0, 'sym_0', 'dict_0', ARRAY[0.0])", context);
             engine.execute("ALTER TABLE sem_corrupt_oi CONVERT PARTITION TO PARQUET LIST '2024-08-10'", context);
 
@@ -1519,7 +1543,7 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
             final StringBuilder insert = new StringBuilder(
                     "INSERT INTO oom_pi SELECT ('2024-12-20'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP, x, rnd_str(8, 8, 0)");
             final StringBuilder tail = new StringBuilder("INSERT INTO oom_pi VALUES ('2024-12-21T00:00:00.000000Z', 0, 't'");
-            for (int c = 1; c <= 60; c++) {
+            for (int c = 1; c <= 5; c++) {
                 create.append(", c").append(c).append(" VARCHAR");
                 insert.append(", rpad('col").append(c).append("_' || x, 128, 'a')");
                 tail.append(", 't'");

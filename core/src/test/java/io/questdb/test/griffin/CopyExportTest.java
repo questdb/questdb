@@ -3181,9 +3181,9 @@ public class CopyExportTest extends AbstractCairoTest {
         // COMPRESSION_CODEC sets the codec of the file and a column's PARQUET(..., ZSTD(3)) setting overrides it.
         // 100_000 LONG values take 800_000 bytes as uncompressed PLAIN, so only a compressed v fits a smaller file.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE compressed (v LONG PARQUET(default, ZSTD(3)), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE compressed (v LONG PARQUET(PLAIN, ZSTD(3)), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO compressed SELECT 7, timestamp_sequence('2024-01-01', 100_000) FROM long_sequence(100_000)");
-            execute("CREATE TABLE uncompressed (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE uncompressed (v LONG PARQUET(PLAIN), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO uncompressed SELECT v, ts FROM compressed");
 
             for (String tableName : new String[]{"compressed", "uncompressed"}) {
@@ -3710,7 +3710,7 @@ public class CopyExportTest extends AbstractCairoTest {
                                 .noLeakCheck()
                                 .returns("""
                                         path\tdiskSizeHuman
-                                        output_large.parquet\t126.2 KiB
+                                        output_large.parquet\t125.9 KiB
                                         """);
                     });
 

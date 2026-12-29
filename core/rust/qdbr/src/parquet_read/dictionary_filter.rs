@@ -80,6 +80,7 @@ use parquet2::page::{DataPageHeader, DataPageHeaderV1};
 use parquet2::schema::types::PhysicalType;
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 use std::ops::Range;
+use std::simd::u64x4;
 use std::sync::Arc;
 
 /// The entries that evaluate at once: the rows of a batch.
@@ -346,6 +347,10 @@ struct Test {
     /// The claims the conjuncts rest the next time, and those they still do.
     pause: u32,
     rest: u32,
+    /// Whether this test ran and produced a decision in the current claim.
+    was_tested: bool,
+    /// Whether this test met the low-drop idle criterion in the current claim.
+    was_idle_candidate: bool,
 }
 
 /// What a test told of the rows of a claim.
@@ -356,6 +361,8 @@ enum Told {
     All(Outcome),
     /// The bits of the rows in [`Rows`]. `is_costly` tells whether it took any page.
     Rows { is_costly: bool },
+    /// Single-test fast path wrote passing rows directly into [`Rows::kept`].
+    KeptDirect { is_costly: bool },
     /// Not yet: the bytes in [`Chunks::missing`] are not there.
     Missing,
 }
@@ -376,8 +383,10 @@ struct Pause {
 struct Rows {
     /// The rows of the claim.
     count: usize,
-    /// Whether the bits are those of the claim.
+    /// Whether `kept` holds the bits of the current claim.
     is_begun: bool,
+    /// Whether `stuck` has been zeroed/initialized for the current claim.
+    has_stuck_init: bool,
     /// Those that are left.
     kept: AcVec<u64>,
     /// Those of them that no conjunct may drop any more.
@@ -438,6 +447,7 @@ impl DictionaryFilter {
             rows: Rows {
                 count: 0,
                 is_begun: false,
+                has_stuck_init: false,
                 kept: bits(),
                 stuck: bits(),
                 passing: bits(),
@@ -576,11 +586,17 @@ impl DictionaryFilter {
             None => {
                 bits.count = claim.rows.len();
                 bits.is_begun = false;
+                bits.has_stuck_init = false;
+                for test in tests.iter_mut() {
+                    test.was_tested = false;
+                    test.was_idle_candidate = false;
+                }
                 (0, bits.count, 0)
             }
         };
         let is_only_test = tests.len() == 1
             && claim.state.program().conjuncts().len() == tests[0].members.count_ones() as usize;
+        let mut cached_runs: Option<usize> = None;
         for (at, test) in tests.iter_mut().enumerate().skip(first) {
             if left == 0 {
                 break;
@@ -612,35 +628,59 @@ impl DictionaryFilter {
                     }
                 }
             };
-            let is_costly = match told {
+            let before = left;
+            let (count, is_proven, is_costly) = match told {
                 Told::Nothing if test.can_fail => break,
                 Told::Nothing => continue,
                 Told::All(outcome) => {
-                    bits.tell_all(outcome)?;
-                    false
+                    let (count, is_proven, runs_hint) =
+                        bits.apply_all(outcome, left, test.can_fail, entries.tier)?;
+                    if runs_hint.is_some() {
+                        cached_runs = runs_hint;
+                    }
+                    (count, is_proven, false)
                 }
-                Told::Rows { is_costly } => is_costly,
+                Told::Rows { is_costly } => {
+                    cached_runs = None;
+                    let (count, is_proven) = bits.keep(test.can_fail, entries.tier);
+                    (count, is_proven, is_costly)
+                }
+                Told::KeptDirect { is_costly } => {
+                    let (count, runs) =
+                        dispatch(entries.tier, CountBitsAndRuns { words: &bits.kept });
+                    cached_runs = Some(runs);
+                    (count, true, is_costly)
+                }
                 Told::Missing => {
                     let (row_group, rows) = (claim.row_group, claim.rows.clone());
                     *pause = Some(Pause { row_group, rows, at, left, proven });
                     return Ok(());
                 }
             };
-            let before = left;
-            let (count, is_proven) = bits.keep(test.can_fail);
             left = count;
             if is_proven {
                 proven |= test.bits;
             }
-            test.pace(is_costly && test.is_light && (before - left) * WORTHWHILE < before);
+            test.was_tested = true;
+            test.was_idle_candidate =
+                is_costly && test.is_light && (before - left) * WORTHWHILE < before;
         }
         let is_proven = |conjunct: &Conjunct| conjunct.bit().is_some_and(|bit| proven & bit != 0);
         let is_decided = claim.state.program().conjuncts().iter().all(is_proven);
-        if is_decided {
-            // Filter-only columns will not be decoded for this morsel; drop their
-            // decompressed dictionary and data pages immediately so they do not stay
-            // pinned alongside the decoded payload columns.
-            for test in tests.iter() {
+        for test in tests.iter_mut() {
+            if test.was_tested {
+                // When the filter decides all rows and no downstream stage consumes this column,
+                // dictionary evaluation eliminates column decoding completely; never put it to
+                // sleep even when selectivity is high (e.g. `IsRefresh = 0`, `AdvEngineID <> 0`).
+                let saves_decode = is_decided && test.discard_column.is_some();
+                test.pace(test.was_idle_candidate && !saves_decode);
+                test.was_tested = false;
+                test.was_idle_candidate = false;
+            }
+            if is_decided {
+                // Filter-only columns will not be decoded for this morsel; drop their
+                // decompressed dictionary and data pages immediately so they do not stay
+                // pinned alongside the decoded payload columns.
                 if let Some(column) = test.discard_column {
                     chunks.progress.discard_pages(column);
                 }
@@ -655,6 +695,13 @@ impl DictionaryFilter {
             self.execution = None;
             self.tests = AcVec::new_in(self.allocator.clone());
         }
+        let runs = if !bits.is_begun {
+            1
+        } else if let Some(runs) = cached_runs {
+            runs
+        } else {
+            bits.runs(entries.tier)
+        };
         self.applied = Applied {
             kept: if bits.is_begun {
                 bits.kept.as_ptr()
@@ -662,7 +709,7 @@ impl DictionaryFilter {
                 std::ptr::null()
             },
             count: left as u64,
-            runs: if bits.is_begun { bits.runs() as u64 } else { 1 },
+            runs: runs as u64,
             proven,
             is_decided: is_decided as u64,
         };
@@ -715,6 +762,8 @@ impl DictionaryFilter {
                     seen: 0,
                     pause: 0,
                     rest: 0,
+                    was_tested: false,
+                    was_idle_candidate: false,
                 })?;
             }
         }
@@ -727,10 +776,12 @@ impl DictionaryFilter {
             None => {
                 bits.count = rows.len();
                 bits.is_begun = false;
+                bits.has_stuck_init = false;
                 (0, bits.count, 0)
             }
         };
         let is_only_test = tests.len() == 1 && rf_filters.len() == 1;
+        let mut cached_runs: Option<usize> = None;
         for (at, test) in tests.iter_mut().enumerate().skip(first) {
             if left == 0 {
                 break;
@@ -755,18 +806,31 @@ impl DictionaryFilter {
                     return Err(error);
                 }
             };
-            match told {
+            let (count, is_proven) = match told {
                 Told::Nothing => continue,
                 Told::All(outcome) => {
-                    bits.tell_all(outcome)?;
+                    let (count, is_proven, runs_hint) =
+                        bits.apply_all(outcome, left, false, entries.tier)?;
+                    if runs_hint.is_some() {
+                        cached_runs = runs_hint;
+                    }
+                    (count, is_proven)
                 }
-                Told::Rows { .. } => {}
+                Told::Rows { .. } => {
+                    cached_runs = None;
+                    bits.keep(false, entries.tier)
+                }
+                Told::KeptDirect { .. } => {
+                    let (count, runs) =
+                        dispatch(entries.tier, CountBitsAndRuns { words: &bits.kept });
+                    cached_runs = Some(runs);
+                    (count, true)
+                }
                 Told::Missing => {
                     *pause = Some(Pause { row_group, rows, at, left, proven });
                     return Ok(());
                 }
-            }
-            let (count, is_proven) = bits.keep(false);
+            };
             left = count;
             if is_proven {
                 proven |= test.bits;
@@ -798,6 +862,13 @@ impl DictionaryFilter {
             self.rf_signature = AcVec::new_in(self.allocator.clone());
             self.tests = AcVec::new_in(self.allocator.clone());
         }
+        let runs = if !bits.is_begun {
+            1
+        } else if let Some(runs) = cached_runs {
+            runs
+        } else {
+            bits.runs(entries.tier)
+        };
         self.applied = Applied {
             kept: if bits.is_begun {
                 bits.kept.as_ptr()
@@ -805,7 +876,7 @@ impl DictionaryFilter {
                 std::ptr::null()
             },
             count: left as u64,
-            runs: if bits.is_begun { bits.runs() as u64 } else { 1 },
+            runs: runs as u64,
             proven,
             is_decided: is_decided as u64,
         };
@@ -874,6 +945,8 @@ fn tests_of(
             seen: 0,
             pause: 0,
             rest: 0,
+            was_tested: false,
+            was_idle_candidate: false,
         })?;
     }
     Ok(())
@@ -1098,15 +1171,11 @@ impl Test {
                 }
             }
         }
-        bits.begin_test()?;
-        let kept = WantedRows::Bits { first: rows.start, words: &bits.kept };
-        let mut is_costly = false;
-        let mut end = rows.start;
         let from = state
             .pages
             .partition_point(|page| page.rows().end <= rows.start);
-        // Only discard decompressed dictionary data pages mid-loop when the entire claim is
-        // covered by dictionary pages (never a mixed dict+plain fallback chunk that will re-decode).
+        // True iff dictionary pages referencing the first dictionary cover `[rows.start, rows.end)`
+        // contiguously without gaps or plain fallback pages.
         let is_all_dict_covered = {
             let mut covered = rows.start;
             let mut all_dict = true;
@@ -1114,7 +1183,7 @@ impl Test {
                 if entry.row >= rows.end {
                     break;
                 }
-                if !entry.indexes_first_dictionary() {
+                if entry.row > covered || !entry.indexes_first_dictionary() {
                     all_dict = false;
                     break;
                 }
@@ -1122,11 +1191,67 @@ impl Test {
             }
             all_dict && covered >= rows.end
         };
+        if is_all_dict_covered {
+            if let Some(outcome) = every {
+                return Ok(Told::All(outcome));
+            }
+        }
         let is_page_discardable = !pages.is_consumed
             && is_only_test
             && self.fails.is_empty()
             && !fails_null
             && is_all_dict_covered;
+
+        // Single-test fast path: write passing row bits directly into `bits.kept` without
+        // allocating/clearing `passing`, `open`, or `stuck` or running a second `keep` pass.
+        if is_only_test
+            && !bits.is_begun
+            && is_all_dict_covered
+            && !self.can_fail
+            && self.fails.is_empty()
+            && !fails_null
+            && every.is_none()
+        {
+            bits.begin_direct_kept()?;
+            let mut is_costly = false;
+            for (entry, at) in state.pages[from..].iter_mut().zip(from..) {
+                let first = entry.row.max(rows.start);
+                if first >= rows.end {
+                    break;
+                }
+                let end = entry.rows().end.min(rows.end);
+                let place = first - rows.start;
+                let count = end - first;
+                is_costly = true;
+                if entry.shared.is_none() && entry.is_compressed() {
+                    *decompressed_pages += 1;
+                    entry.share(chunk, &allocator, &mut entries.zstd_dctx)?;
+                    keep_page(&mut state.kept, at);
+                }
+                let Entries { scratch, tier, page_buf, zstd_dctx, .. } = entries;
+                page_buf.clear();
+                let data = entry.data(chunk, page_buf, zstd_dctx)?;
+                test_rows(
+                    *tier,
+                    &data,
+                    first - entry.row,
+                    count,
+                    &self.passes,
+                    holds_null,
+                    scratch,
+                    &mut RowBits::new(&mut bits.kept, place),
+                )?;
+                if is_page_discardable || !bits.has_any_kept(place, count) {
+                    entry.shared = None;
+                }
+            }
+            return Ok(Told::KeptDirect { is_costly });
+        }
+
+        bits.begin_test()?;
+        let kept = WantedRows::Bits { first: rows.start, words: &bits.kept };
+        let mut is_costly = false;
+        let mut end = rows.start;
         for (entry, at) in state.pages[from..].iter_mut().zip(from..) {
             // the rows of the claim that the page holds
             let first = entry.row.max(rows.start);
@@ -1494,6 +1619,16 @@ impl Entries {
 }
 
 impl Rows {
+    /// Initializes only `kept` (zeroed) for the single-test direct write fast path.
+    fn begin_direct_kept(&mut self) -> ParquetResult<()> {
+        let words = self.count.div_ceil(64);
+        self.kept.clear();
+        self.kept.resize(words, 0)?;
+        self.is_begun = true;
+        self.has_stuck_init = false;
+        Ok(())
+    }
+
     /// Clears the bits of a test. The first one of a claim starts with all of its rows.
     fn begin_test(&mut self) -> ParquetResult<()> {
         let words = self.count.div_ceil(64);
@@ -1508,8 +1643,61 @@ impl Rows {
             }
             RowBits::new(&mut self.kept, 0).push_all(true, self.count);
             self.is_begun = true;
+            self.has_stuck_init = true;
+        } else if !self.has_stuck_init {
+            self.stuck.clear();
+            self.stuck.resize(words, 0)?;
+            self.has_stuck_init = true;
         }
         Ok(())
+    }
+
+    /// Applies a uniform `Outcome` across all rows without touching `passing`/`open`/`stuck`
+    /// on the common `Holds`/`Drops` paths. Returns `(left_count, is_proven, optional_runs_hint)`.
+    fn apply_all(
+        &mut self,
+        outcome: Outcome,
+        current_left: usize,
+        can_fail: bool,
+        tier: Tier,
+    ) -> ParquetResult<(usize, bool, Option<usize>)> {
+        match outcome {
+            Outcome::Holds => {
+                if !self.is_begun {
+                    let words = self.count.div_ceil(64);
+                    self.kept.clear();
+                    self.kept.resize(words, 0)?;
+                    RowBits::new(&mut self.kept, 0).push_all(true, self.count);
+                    self.is_begun = true;
+                    self.has_stuck_init = false;
+                    return Ok((self.count, true, Some(usize::from(self.count > 0))));
+                }
+                // Existing `kept` and `stuck` are unchanged; every kept row passes.
+                Ok((current_left, true, None))
+            }
+            Outcome::Drops => {
+                if !self.is_begun {
+                    let words = self.count.div_ceil(64);
+                    self.kept.clear();
+                    self.kept.resize(words, 0)?;
+                    self.is_begun = true;
+                    self.has_stuck_init = false;
+                    return Ok((0, true, Some(0)));
+                }
+                if !self.has_stuck_init {
+                    self.kept.fill(0);
+                    return Ok((0, true, Some(0)));
+                }
+                self.tell_all(Outcome::Drops)?;
+                let (count, is_proven) = self.keep(can_fail, tier);
+                Ok((count, is_proven, None))
+            }
+            Outcome::Fails => {
+                self.tell_all(Outcome::Fails)?;
+                let (count, is_proven) = self.keep(can_fail, tier);
+                Ok((count, is_proven, None))
+            }
+        }
     }
 
     /// Tells the same of all rows.
@@ -1525,27 +1713,19 @@ impl Rows {
     }
 
     /// Drops the rows that the current test tells to. Returns how many are left, and
-    /// whether its conjuncts hold for all of them. This and [`Rows::runs`] each take about
-    /// 0.2 instructions a row on any x86-64, so they need no better tier.
-    fn keep(&mut self, can_fail: bool) -> (usize, bool) {
+    /// whether its conjuncts hold for all of them. Dispatched through [`SimdTask`] so
+    /// x86-64 AVX2/AVX-512 uses SIMD bitwise ops and hardware `popcnt`.
+    fn keep(&mut self, can_fail: bool, tier: Tier) -> (usize, bool) {
         let Self { kept, stuck, passing, open, .. } = self;
-        let mut count = 0;
-        let mut unproven = 0;
-        for (((kept, stuck), &passing), &open) in kept
-            .iter_mut()
-            .zip(stuck.iter_mut())
-            .zip(passing.iter())
-            .zip(open.iter())
-        {
-            *kept &= passing | open | *stuck;
-            unproven |= *kept & (open | !passing);
-            if can_fail {
-                // an earlier conjunct may fail for them, or this one
-                *stuck |= *kept & open;
-            }
-            count += kept.count_ones() as usize;
-        }
-        (count, unproven == 0)
+        dispatch(tier, KeepRows { kept, stuck, passing, open, can_fail })
+    }
+
+    /// Whether `kept` has any bit set in `[first, first + count)`.
+    fn has_any_kept(&self, first: usize, count: usize) -> bool {
+        (0..count).step_by(64).any(|at| {
+            let taken = u64::MAX >> (64 - (count - at).min(64));
+            word_at(&self.kept, first + at) & taken != 0
+        })
     }
 
     /// Whether the current test leaves any of the `count` rows from `first` on.
@@ -1559,14 +1739,103 @@ impl Rows {
     }
 
     /// The runs of neighbouring rows that are left.
-    fn runs(&self) -> usize {
-        let mut before = 0;
-        let starts = self.kept.iter().map(|&kept| {
+    fn runs(&self, tier: Tier) -> usize {
+        dispatch(tier, CountBitsAndRuns { words: &self.kept }).1
+    }
+}
+
+/// Intersects `kept` with `passing | open | stuck`, updates `stuck` if `can_fail`,
+/// and returns `(kept_row_count, is_proven)` using SIMD bitwise lanes + hardware `popcnt`.
+struct KeepRows<'a> {
+    kept: &'a mut [u64],
+    stuck: &'a mut [u64],
+    passing: &'a [u64],
+    open: &'a [u64],
+    can_fail: bool,
+}
+
+impl SimdTask for KeepRows<'_> {
+    type Output = (usize, bool);
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> (usize, bool) {
+        let Self { kept, stuck, passing, open, can_fail } = self;
+        let n = kept
+            .len()
+            .min(stuck.len())
+            .min(passing.len())
+            .min(open.len());
+        let mut count = 0usize;
+        let mut unproven_v = u64x4::splat(0);
+        let mut i = 0usize;
+
+        while i + 4 <= n {
+            let k_v = u64x4::from_array([kept[i], kept[i + 1], kept[i + 2], kept[i + 3]]);
+            let s_v = u64x4::from_array([stuck[i], stuck[i + 1], stuck[i + 2], stuck[i + 3]]);
+            let p_v =
+                u64x4::from_array([passing[i], passing[i + 1], passing[i + 2], passing[i + 3]]);
+            let o_v = u64x4::from_array([open[i], open[i + 1], open[i + 2], open[i + 3]]);
+            let new_k = k_v & (p_v | o_v | s_v);
+            unproven_v |= new_k & (o_v | !p_v);
+            let k_arr = new_k.to_array();
+            kept[i] = k_arr[0];
+            kept[i + 1] = k_arr[1];
+            kept[i + 2] = k_arr[2];
+            kept[i + 3] = k_arr[3];
+            if can_fail {
+                let new_s = (s_v | (new_k & o_v)).to_array();
+                stuck[i] = new_s[0];
+                stuck[i + 1] = new_s[1];
+                stuck[i + 2] = new_s[2];
+                stuck[i + 3] = new_s[3];
+            }
+            count += k_arr[0].count_ones() as usize
+                + k_arr[1].count_ones() as usize
+                + k_arr[2].count_ones() as usize
+                + k_arr[3].count_ones() as usize;
+            i += 4;
+        }
+
+        let u_arr = unproven_v.to_array();
+        let mut unproven = u_arr[0] | u_arr[1] | u_arr[2] | u_arr[3];
+        while i < n {
+            let p = passing[i];
+            let o = open[i];
+            let s = stuck[i];
+            let k = kept[i] & (p | o | s);
+            kept[i] = k;
+            unproven |= k & (o | !p);
+            if can_fail {
+                stuck[i] = s | (k & o);
+            }
+            count += k.count_ones() as usize;
+            i += 1;
+        }
+        (count, unproven == 0)
+    }
+}
+
+/// Fused single-pass bit-count and run-count over a `u64` row bitmap, compiled inside
+/// [`SimdTask`] so x86-64 AVX2/AVX-512 tiers emit hardware `popcnt`.
+struct CountBitsAndRuns<'a> {
+    words: &'a [u64],
+}
+
+impl SimdTask for CountBitsAndRuns<'_> {
+    type Output = (usize, usize);
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut runs = 0usize;
+        let mut before = 0u64;
+        for &kept in self.words {
+            count += kept.count_ones() as usize;
             let starts = kept & !(kept << 1 | before);
             before = kept >> 63;
-            starts.count_ones() as usize
-        });
-        starts.sum()
+            runs += starts.count_ones() as usize;
+        }
+        (count, runs)
     }
 }
 
@@ -3719,5 +3988,126 @@ mod tests {
 
         drop((decoder, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn unconsumed_high_selectivity_light_conjunct_never_rests_and_discards_pages() {
+        let tas = TestAllocatorState::new();
+        let file = File::new(WriterVersion::PARQUET_1_0, Compression::SNAPPY, &[]);
+        // LONG values are 0..40 (with 1/7 nulls): `LONG < 38` drops ~15% (< 25% WORTHWHILE),
+        // mimicking ClickBench `IsRefresh = 0` / `AdvEngineID <> 0`.
+        let terms = [Term::Below(LONG, 38)];
+        let mut s = state(&conjunction(&terms), &tas);
+        let size = file.parquet.len() as u64;
+        let decoder =
+            ParquetDecoder::read(tas.allocator(), &mut Cursor::new(&file.parquet), size).unwrap();
+        let mut filter = DictionaryFilter::new(&tas.allocator());
+        let mut progress = DecodeProgress::default();
+
+        // Run 12 consecutive claims of 80 rows with `is_consumed = false`:
+        // because the filter decides all rows and no downstream stage consumes LONG,
+        // it must NEVER rest across all 12 claims and must discard decompressed data pages.
+        for claim_idx in 0..12 {
+            let start = (claim_idx * 80) % (ROWS - 80);
+            let rows = start..start + 80;
+            let mut missing = Vec::new();
+            let mut claim = Claim {
+                state: &mut s,
+                row_group: 0,
+                rows: rows.clone(),
+                share: 0,
+            };
+            let mut chunks = Chunks {
+                progress: &mut progress,
+                gap_bytes: 0,
+                missing: &mut missing,
+            };
+            filter
+                .apply(&mut claim, &mut chunks, COLUMNS, |column| {
+                    Ok(decoder
+                        .filter_chunk(
+                            &file.parquet,
+                            column as i32,
+                            ColumnTypeTag::Long.into_type(),
+                            0,
+                            rows.end as u32,
+                        )?
+                        .with_consumed(false))
+                })
+                .unwrap();
+            assert_eq!(
+                filter.applied().is_decided,
+                1,
+                "unconsumed deciding filter rested on claim {claim_idx}"
+            );
+            let actual: Vec<usize> = kept(&filter, rows.len())
+                .into_iter()
+                .map(|r| start + r)
+                .collect();
+            assert_eq!((actual, None), expected(&terms, &file, rows));
+        }
+
+        drop((filter, progress, decoder, s));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn direct_kept_all_outcomes_and_stuck_reset_match_exact() {
+        let tas = TestAllocatorState::new();
+        let file = File::new(
+            WriterVersion::PARQUET_1_0,
+            Compression::SNAPPY,
+            &[2, 10, 64],
+        );
+
+        // 1. Test direct-kept (selective), Told::All(Holds), and Told::All(Drops) across
+        //    non-64-aligned claim sizes (LONG has 40 dict entries, so claims >= 40 judge immediately;
+        //    NULL chunk has 0 entries so even len = 1 decides immediately).
+        let cases: [(&[Term], usize); 10] = [
+            (&[Term::IsNull(NULL)], 1),   // Told::All(Holds) len=1
+            (&[Term::Below(NULL, 9)], 1), // Told::All(Drops) len=1
+            (&[Term::Below(LONG, 17)], 63),
+            (&[Term::Below(LONG, 17)], 64),
+            (&[Term::Below(LONG, 17)], 65),
+            (&[Term::Below(LONG, 17)], 127),
+            (&[Term::Below(LONG, 17)], 257),
+            (&[Term::Below(LONG, 1_000)], 129), // Holds for all non-null, Drops null
+            (&[Term::Below(NULL, 9)], 129),     // Told::All(Drops)
+            (&[Term::IsNull(NULL)], 129),       // Told::All(Holds)
+        ];
+        for (terms, len) in cases {
+            let mut s = state(&conjunction(terms), &tas);
+            let mut driver = Driver::new(&tas, Source::Mapped);
+            driver.apply(&file, &mut s, 0..len).unwrap();
+            assert_eq!(driver.filter.applied().is_decided, 1, "{terms:?} len={len}");
+            let actual = kept(&driver.filter, len);
+            assert_eq!(
+                (actual, None),
+                expected(terms, &file, 0..len),
+                "{terms:?} len={len}"
+            );
+        }
+
+        // 2. Regression test for `has_stuck_init`:
+        //    Claim 1 sets `stuck` bits via `can_fail` (`IsTrue` with failing rows [2, 10, 64]).
+        //    Claim 2 has the SAME length (100 rows), starts with `Told::All(Holds)` (`IsNull(NULL)`),
+        //    then runs `Below(LONG, 10)` — must NOT inherit stale `stuck` bits from Claim 1!
+        let mut driver = Driver::new(&tas, Source::Mapped);
+        {
+            let terms1 = [Term::IsTrue, Term::Below(LONG, 10)];
+            let mut s1 = state(&conjunction(&terms1), &tas);
+            driver.apply(&file, &mut s1, 0..100).unwrap();
+            // Failing rows 2, 10, 64 must remain in `kept` via `stuck` during claim 1.
+            let k1 = kept(&driver.filter, 100);
+            assert!(k1.contains(&2) && k1.contains(&10) && k1.contains(&64));
+        }
+        {
+            let terms2 = [Term::IsNull(NULL), Term::Below(LONG, 10)];
+            let mut s2 = state(&conjunction(&terms2), &tas);
+            driver.apply(&file, &mut s2, 0..100).unwrap();
+            assert_eq!(driver.filter.applied().is_decided, 1);
+            let k2 = kept(&driver.filter, 100);
+            assert_eq!((k2, None), expected(&terms2, &file, 0..100));
+        }
     }
 }

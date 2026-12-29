@@ -340,7 +340,7 @@ final class BatchSegmentPlanner {
             final PlanRules.SplitPredicate lateFilterSplit = isLateFilterSplitAllowed
                     && ((scan != null && driverResidual != null && firstPredicate == driverResidual)
                             || (firstChainFilter != null && firstPredicate == firstChainFilter.getPredicate()))
-                    ? trySplitLateFilter(leaf, firstPredicate, output, fullFilterColumns, generator.expressionRewriter)
+                    ? trySplitLateFilter(leaf, firstPredicate, output, fullFilterColumns, ownedScan.isParquetRead(), generator.expressionRewriter)
                     : null;
             final BoundExpression earlyDriverResidual = lateFilterSplit != null && scan != null ? lateFilterSplit.parallel() : driverResidual;
             final BoundExpression lateDriverResidual = lateFilterSplit != null && scan != null ? lateFilterSplit.serial() : null;
@@ -681,6 +681,7 @@ final class BatchSegmentPlanner {
             BoundExpression predicate,
             OutputSchema output,
             @Nullable IntHashSet fullFilterColumns,
+            boolean isParquetRead,
             io.questdb.griffin.plan.logical.BoundExpressionRewriter rewriter
     ) throws SqlException {
         if (!isCheapNativeFilter(predicate)) {
@@ -711,6 +712,24 @@ final class BatchSegmentPlanner {
         }
         // Case 1: fixed-width conjuncts before variable-size conjuncts.
         if (fixed.size() > 0 && variable.size() > 0) {
+            // On Parquet scans, keep aux-only VARCHAR conjuncts (e.g. <> '', = '', IS [NOT] NULL)
+            // in the same filter stage when no data-reading variable conjunct exists, so
+            // DictionaryFilter and metadata null proofs can decide every conjunct without decoding
+            // any data pages (e.g. zero-decode COUNT(*)).
+            if (isParquetRead) {
+                final IntIntHashMap varcharColMap = buildVarcharColumnMap(output);
+                final IntHashSet needsData = varcharColMap != null ? new IntHashSet() : null;
+                boolean hasDataVar = false;
+                for (int i = 0, n = variable.size(); i < n; i++) {
+                    if (!isAuxOnlyVarConjunct(variable.getQuick(i), output, varcharColMap, needsData)) {
+                        hasDataVar = true;
+                        break;
+                    }
+                }
+                if (!hasDataVar) {
+                    return null;
+                }
+            }
             return tryBuildSplit(leaf, conjuncts, fixed, variable, isVarReordered, output, fullFilterColumns, rewriter);
         }
         // Cases 2 & 3: all conjuncts touch variable-size columns.

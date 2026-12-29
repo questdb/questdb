@@ -14,9 +14,10 @@ use parquet2::write::{
 use qdb_parquet_meta::convert::QUESTDB_CREATED_BY;
 use qdb_parquet_meta::SeqTxn;
 
-use crate::parquet_write::encode::encode_column_chunk_checking_ascii;
+use crate::parquet_write::encode::encode_column_chunk_adaptive_checking_ascii;
+use crate::parquet_write::encoders::rle_dictionary;
 use crate::parquet_write::schema::{
-    to_compressions, to_encodings, to_parquet_schema, Column, Partition,
+    encoding_map, to_compressions, to_encodings, to_parquet_schema, Column, Partition,
 };
 
 use crate::parquet::error::{ParquetError, ParquetResult};
@@ -554,7 +555,18 @@ pub fn create_row_group_from_partitions(
                 columns[0].strided_row_group_slice(first_partition_start, last_partition_end)?;
         }
 
-        let (pages, is_ascii) = encode_column_chunk_checking_ascii(
+        // Whole-row-group adaptive RleDictionary applies only when the column uses
+        // DEFAULT encoding (no explicit user override), is not a designated timestamp,
+        // and uses its type's default baseline encoding.
+        let is_adaptive = first_partition_column
+            .parquet_encoding_config
+            .encoding()
+            .is_none()
+            && !first_partition_column.designated_timestamp
+            && col_encoding == encoding_map(first_partition_column.data_type)
+            && rle_dictionary::is_adaptive_dict_type(first_partition_column.data_type.tag());
+
+        let (pages, is_ascii) = encode_column_chunk_adaptive_checking_ascii(
             col_encoding,
             column_type,
             &columns,
@@ -563,6 +575,7 @@ pub fn create_row_group_from_partitions(
             col_options,
             bloom_set,
             check_ascii,
+            is_adaptive,
         )?;
 
         let compressor = Compressor::new(

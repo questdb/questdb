@@ -382,7 +382,7 @@ public class ParquetScanPlanAndCacheTest extends AbstractBatchEngineTest {
                     CREATE TABLE pq_hits AS (
                         SELECT CASE WHEN x <= 2_400 AND x % 40 = 0 THEN 62
                                     WHEN x % 50 = 0 THEN 10
-                                    ELSE ((x % 199) + 100)::INT END CounterID,
+                                    ELSE (1_000 + x)::INT END CounterID,
                                x::LONG UserID,
                                (x % 4)::BYTE Flag,
                                CASE WHEN x % 25 = 0 THEN NULL

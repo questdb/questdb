@@ -2877,6 +2877,8 @@ mod tests {
         let col_data: Vec<i64> = vec![0i64; 500];
         let row_count = col_data.len();
 
+        // Explicit PLAIN ensures the page payload is Snappy-compressible (default adaptive
+        // RleDictionary already collapses 500 identical zeros to 13 bytes, which Snappy cannot shrink).
         let col = Column::from_raw_data(
             0,
             "val",
@@ -2891,7 +2893,7 @@ mod tests {
             0,
             false,
             false,
-            0,
+            crate::parquet_write::schema::ParquetEncodingConfig::new(1, 0, -1).raw(),
         )
         .unwrap();
 
@@ -2950,6 +2952,8 @@ mod tests {
         let col_data: Vec<i64> = vec![0i64; 500];
         let row_count = col_data.len();
 
+        // Explicit PLAIN ensures the page payload is Snappy-compressible (default adaptive
+        // RleDictionary already collapses 500 identical zeros to 13 bytes, which Snappy cannot shrink).
         let col = Column::from_raw_data(
             0,
             "val",
@@ -2964,7 +2968,7 @@ mod tests {
             0,
             false,
             false,
-            0,
+            crate::parquet_write::schema::ParquetEncodingConfig::new(1, 0, -1).raw(),
         )
         .unwrap();
 
@@ -5277,5 +5281,1220 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn build_varchar_buffers(values: &[Option<&str>]) -> (Vec<u8>, Vec<[u8; 16]>) {
+        let mut data = Vec::new();
+        let mut aux = Vec::with_capacity(values.len());
+        for val in values {
+            match val {
+                None => {
+                    let mut entry = [0u8; 16];
+                    entry[0] = 4; // NULL flag
+                    aux.push(entry);
+                }
+                Some(s) => {
+                    let b = s.as_bytes();
+                    let ascii_flag = if b.is_ascii() { 2u32 } else { 0u32 };
+                    let mut entry = [0u8; 16];
+                    if b.len() <= 9 {
+                        entry[0] = ((b.len() as u8) << 4) | 1 | (ascii_flag as u8);
+                        entry[1..1 + b.len()].copy_from_slice(b);
+                    } else {
+                        let offset = data.len();
+                        data.extend_from_slice(b);
+                        let header = ((b.len() as u32) << 4) | ascii_flag;
+                        entry[0..4].copy_from_slice(&header.to_le_bytes());
+                        entry[4..10].copy_from_slice(&b[..6]);
+                        entry[10..12].copy_from_slice(&(offset as u16).to_le_bytes());
+                        entry[12..16].copy_from_slice(&((offset >> 16) as u32).to_le_bytes());
+                    }
+                    aux.push(entry);
+                }
+            }
+        }
+        (data, aux)
+    }
+
+    fn build_string_buffers(values: &[Option<&str>]) -> (Vec<u8>, Vec<i64>) {
+        let mut data = Vec::new();
+        let mut offsets = Vec::with_capacity(values.len());
+        for val in values {
+            offsets.push(data.len() as i64);
+            match val {
+                None => data.extend_from_slice(&(-1i32).to_le_bytes()),
+                Some(s) => {
+                    let utf16: Vec<u16> = s.encode_utf16().collect();
+                    data.extend_from_slice(&(utf16.len() as i32).to_le_bytes());
+                    for unit in utf16 {
+                        data.extend_from_slice(&unit.to_le_bytes());
+                    }
+                }
+            }
+        }
+        (data, offsets)
+    }
+
+    fn build_binary_buffers(values: &[Option<&[u8]>]) -> (Vec<u8>, Vec<i64>) {
+        let mut data = Vec::new();
+        let mut offsets = Vec::with_capacity(values.len());
+        for val in values {
+            offsets.push(data.len() as i64);
+            match val {
+                None => data.extend_from_slice(&(-1i64).to_le_bytes()),
+                Some(b) => {
+                    data.extend_from_slice(&(b.len() as i64).to_le_bytes());
+                    data.extend_from_slice(b);
+                }
+            }
+        }
+        (data, offsets)
+    }
+
+    fn inspect_column_pages(bytes: &Bytes, rg_idx: usize, col_idx: usize) -> (bool, usize, usize) {
+        use parquet::column::page::Page;
+        use parquet::file::reader::FileReader;
+        use parquet::file::serialized_reader::SerializedFileReader;
+
+        let reader = SerializedFileReader::new(bytes.clone()).expect("file reader");
+        let mut page_reader = reader
+            .get_row_group(rg_idx)
+            .expect("rg")
+            .get_column_page_reader(col_idx)
+            .expect("page reader");
+        let mut has_dict = false;
+        let mut dict_entries = 0usize;
+        let mut data_pages = 0usize;
+        while let Some(page) = page_reader.get_next_page().expect("page") {
+            match page {
+                Page::DictionaryPage { num_values, .. } => {
+                    has_dict = true;
+                    dict_entries = num_values as usize;
+                }
+                Page::DataPage { .. } | Page::DataPageV2 { .. } => {
+                    data_pages += 1;
+                }
+            }
+        }
+        (has_dict, dict_entries, data_pages)
+    }
+
+    fn slice_as_bytes<T>(s: &[T]) -> &[u8] {
+        // SAFETY: `T` is a plain primitive integer/float test slice.
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+    }
+
+    #[test]
+    fn test_byte_array_page_sizing_clickbench_url_and_oversized_values() {
+        use crate::parquet_write::schema::ParquetEncodingConfig;
+
+        // 1. 100K-row ~95B unique URL column under default (256 KiB varlen target) vs explicit 64 KiB
+        //    for BOTH DELTA_LENGTH_BYTE_ARRAY and PLAIN.
+        let n = 100_000usize;
+        let urls: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    "https://example.clickbench.org/category/{:03}/product/{:07}/detail?ref=search&session={:08x}",
+                    i % 1_000,
+                    i,
+                    i.wrapping_mul(2_654_435_761)
+                )
+            })
+            .collect();
+        let url_refs: Vec<Option<&str>> = urls.iter().map(|s| Some(s.as_str())).collect();
+        let (vc_data, vc_aux) = build_varchar_buffers(&url_refs);
+
+        for (enc_id, enc_name) in [(3, "DELTA_LENGTH_BYTE_ARRAY"), (1, "PLAIN")] {
+            // Default varlen target (None -> 256 KiB)
+            let col_default = Column::from_raw_data(
+                0,
+                "url",
+                ColumnTypeTag::Varchar.into_type().code(),
+                0,
+                n,
+                vc_data.as_ptr(),
+                vc_data.len(),
+                vc_aux.as_ptr() as *const u8,
+                vc_aux.len() * 16,
+                null(),
+                0,
+                false,
+                false,
+                if enc_id == 3 {
+                    0 // default adaptive -> bails out in Stage 1 to DELTA_LENGTH_BYTE_ARRAY
+                } else {
+                    ParquetEncodingConfig::new(enc_id, 0, -1).raw()
+                },
+            )
+            .unwrap();
+            let mut buf = Cursor::new(Vec::new());
+            ParquetWriter::new(&mut buf)
+                .with_compression(parquet2::compression::CompressionOptions::Lz4Raw)
+                .with_statistics(true)
+                .with_row_group_size(Some(n))
+                .with_data_page_size(None)
+                .finish(Partition {
+                    table: "urls".to_string(),
+                    columns: vec![col_default],
+                })
+                .expect("write default");
+            let bytes_default: Bytes = buf.into_inner().into();
+            let (has_dict, _, pages_default) = inspect_column_pages(&bytes_default, 0, 0);
+            assert!(!has_dict, "{enc_name}: unique URLs must stay non-dict");
+            assert!(
+                (30..=55).contains(&pages_default),
+                "{enc_name}: expected ~36 pages at 256 KiB target for 9.5 MiB URLs, got {pages_default}"
+            );
+
+            // Explicit data_page_size: Some(64 * 1024) must be strictly respected (~4x pages)
+            let col_64k = Column::from_raw_data(
+                0,
+                "url",
+                ColumnTypeTag::Varchar.into_type().code(),
+                0,
+                n,
+                vc_data.as_ptr(),
+                vc_data.len(),
+                vc_aux.as_ptr() as *const u8,
+                vc_aux.len() * 16,
+                null(),
+                0,
+                false,
+                false,
+                ParquetEncodingConfig::new(enc_id, 0, -1).raw(),
+            )
+            .unwrap();
+            let mut buf64 = Cursor::new(Vec::new());
+            ParquetWriter::new(&mut buf64)
+                .with_compression(parquet2::compression::CompressionOptions::Lz4Raw)
+                .with_statistics(true)
+                .with_row_group_size(Some(n))
+                .with_data_page_size(Some(64 * 1024))
+                .finish(Partition { table: "urls".to_string(), columns: vec![col_64k] })
+                .expect("write 64k");
+            let bytes_64k: Bytes = buf64.into_inner().into();
+            let (_, _, pages_64k) = inspect_column_pages(&bytes_64k, 0, 0);
+            assert!(
+                pages_64k >= pages_default * 3,
+                "{enc_name}: explicit 64 KiB page size must emit ~4x pages ({pages_64k} vs {pages_default})"
+            );
+
+            // Verify exact round-trip via Arrow reader
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes_default)
+                .expect("reader")
+                .with_batch_size(16_384)
+                .build()
+                .expect("build");
+            let mut row_i = 0usize;
+            for batch in reader {
+                let batch = batch.expect("batch");
+                let arr = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .expect("string");
+                for j in 0..arr.len() {
+                    assert_eq!(arr.value(j), urls[row_i]);
+                    row_i += 1;
+                }
+            }
+            assert_eq!(row_i, n);
+        }
+
+        // 2. Oversized value (> max_page_size) + empty + NULL + 4-byte UTF-8 across STRING/VARCHAR/BINARY
+        let huge = "X".repeat(4_096);
+        let values: Vec<Option<&str>> = vec![
+            Some("aaa"),
+            None,
+            Some(""),
+            Some(huge.as_str()),
+            Some("🚀emoji🚀"),
+            None,
+            Some("zzz"),
+        ];
+        let (v_data, v_aux) = build_varchar_buffers(&values);
+        let (s_data, s_off) = build_string_buffers(&values);
+        let bin_refs: Vec<Option<&[u8]>> = values.iter().map(|v| v.map(str::as_bytes)).collect();
+        let (b_data, b_off) = build_binary_buffers(&bin_refs);
+
+        for enc_id in [1, 3] {
+            let enc_cfg = ParquetEncodingConfig::new(enc_id, 0, -1).raw();
+            let vc_col = Column::from_raw_data(
+                0,
+                "vc",
+                ColumnTypeTag::Varchar.into_type().code(),
+                0,
+                values.len(),
+                v_data.as_ptr(),
+                v_data.len(),
+                v_aux.as_ptr() as *const u8,
+                v_aux.len() * 16,
+                null(),
+                0,
+                false,
+                false,
+                enc_cfg,
+            )
+            .unwrap();
+            let st_col = Column::from_raw_data(
+                1,
+                "st",
+                ColumnTypeTag::String.into_type().code(),
+                0,
+                values.len(),
+                s_data.as_ptr(),
+                s_data.len(),
+                s_off.as_ptr() as *const u8,
+                s_off.len() * 8,
+                null(),
+                0,
+                false,
+                false,
+                enc_cfg,
+            )
+            .unwrap();
+            let bn_col = Column::from_raw_data(
+                2,
+                "bn",
+                ColumnTypeTag::Binary.into_type().code(),
+                0,
+                values.len(),
+                b_data.as_ptr(),
+                b_data.len(),
+                b_off.as_ptr() as *const u8,
+                b_off.len() * 8,
+                null(),
+                0,
+                false,
+                false,
+                enc_cfg,
+            )
+            .unwrap();
+
+            let mut buf = Cursor::new(Vec::new());
+            ParquetWriter::new(&mut buf)
+                .with_statistics(true)
+                .with_data_page_size(Some(16))
+                .finish(Partition {
+                    table: "oversized".to_string(),
+                    columns: vec![vc_col, st_col, bn_col],
+                })
+                .expect("write oversized");
+            let bytes: Bytes = buf.into_inner().into();
+            for col_idx in 0..3 {
+                let (_, _, data_pages) = inspect_column_pages(&bytes, 0, col_idx);
+                assert!(
+                    data_pages >= 2,
+                    "enc_id={enc_id} col={col_idx}: expected multiple pages, got {data_pages}"
+                );
+            }
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .expect("reader")
+                .build()
+                .expect("build");
+            let mut got_vc = Vec::new();
+            let mut got_st = Vec::new();
+            let mut got_bn = Vec::new();
+            for batch in reader {
+                let batch = batch.expect("batch");
+                let vc = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .unwrap();
+                let st = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .unwrap();
+                let bn = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<arrow::array::BinaryArray>()
+                    .unwrap();
+                for i in 0..batch.num_rows() {
+                    got_vc.push(if vc.is_null(i) {
+                        None
+                    } else {
+                        Some(vc.value(i).to_string())
+                    });
+                    got_st.push(if st.is_null(i) {
+                        None
+                    } else {
+                        Some(st.value(i).to_string())
+                    });
+                    got_bn.push(if bn.is_null(i) {
+                        None
+                    } else {
+                        Some(bn.value(i).to_vec())
+                    });
+                }
+            }
+            let exp_s: Vec<Option<String>> = values.iter().map(|v| v.map(str::to_string)).collect();
+            let exp_b: Vec<Option<Vec<u8>>> = values
+                .iter()
+                .map(|v| v.map(|s| s.as_bytes().to_vec()))
+                .collect();
+            assert_eq!(got_vc, exp_s);
+            assert_eq!(got_st, exp_s);
+            assert_eq!(got_bn, exp_b);
+        }
+    }
+
+    #[test]
+    fn test_multipage_rle_dictionary_column_index_and_round_trip() {
+        use crate::parquet_write::schema::ParquetEncodingConfig;
+
+        // 100K-row low-cardinality INT & VARCHAR with Java's default data_page_size = Some(1_048_576):
+        // must emit 1 DictPage + 5 DataPages (20_000 rows each), with exact per-page ColumnIndex
+        // min/max/null_count reflecting each page's distinct range (including an all-NULL page!).
+        let n = 100_000usize;
+        let mut ints = Vec::with_capacity(n);
+        let mut strs = Vec::with_capacity(n);
+        for i in 0..n {
+            let page = i / 20_000;
+            match page {
+                0 => {
+                    ints.push(if i % 10 == 0 {
+                        i32::MIN
+                    } else {
+                        10 + (i % 10) as i32
+                    });
+                    strs.push(if i % 10 == 0 { None } else { Some("alpha") });
+                }
+                1 => {
+                    ints.push(100 + (i % 50) as i32);
+                    strs.push(Some("bravo"));
+                }
+                2 => {
+                    ints.push(i32::MIN); // entire page 2 is NULL
+                    strs.push(None);
+                }
+                3 => {
+                    ints.push(-50 + (i % 40) as i32);
+                    strs.push(Some("delta"));
+                }
+                _ => {
+                    ints.push(1_000 + (i % 5) as i32);
+                    strs.push(Some("zulu"));
+                }
+            }
+        }
+        let (vc_data, vc_aux) = build_varchar_buffers(&strs);
+        let (st_data, st_off) = build_string_buffers(&strs);
+
+        let col_i = Column::from_raw_data(
+            0,
+            "i",
+            ColumnTypeTag::Int.into_type().code(),
+            0,
+            n,
+            ints.as_ptr() as *const u8,
+            ints.len() * 4,
+            null(),
+            0,
+            null(),
+            0,
+            false,
+            false,
+            0, // default adaptive -> RleDictionary
+        )
+        .unwrap();
+        let col_vc = Column::from_raw_data(
+            1,
+            "vc",
+            ColumnTypeTag::Varchar.into_type().code(),
+            0,
+            n,
+            vc_data.as_ptr(),
+            vc_data.len(),
+            vc_aux.as_ptr() as *const u8,
+            vc_aux.len() * 16,
+            null(),
+            0,
+            false,
+            false,
+            0, // default adaptive -> RleDictionary
+        )
+        .unwrap();
+        let col_st = Column::from_raw_data(
+            2,
+            "st",
+            ColumnTypeTag::String.into_type().code(),
+            0,
+            n,
+            st_data.as_ptr(),
+            st_data.len(),
+            st_off.as_ptr() as *const u8,
+            st_off.len() * 8,
+            null(),
+            0,
+            false,
+            false,
+            ParquetEncodingConfig::new(2, 0, -1).raw(), // explicit RleDictionary
+        )
+        .unwrap();
+
+        let mut buf = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf)
+            .with_statistics(true)
+            .with_compression(parquet2::compression::CompressionOptions::Lz4Raw)
+            .with_row_group_size(Some(n))
+            .with_data_page_size(Some(1_048_576))
+            .finish(Partition {
+                table: "dict_mp".to_string(),
+                columns: vec![col_i, col_vc, col_st],
+            })
+            .expect("write");
+        let bytes: Bytes = buf.into_inner().into();
+
+        for col_idx in 0..3 {
+            let (has_dict, _, data_pages) = inspect_column_pages(&bytes, 0, col_idx);
+            assert!(has_dict, "col {col_idx} should have dict page");
+            assert_eq!(
+                data_pages, 5,
+                "col {col_idx} should have 5 20K-row data pages"
+            );
+        }
+
+        // Verify per-page ColumnIndex min/max and null counts using parquet2 page index reader!
+        let meta = parquet2::read::read_metadata_with_size(
+            &mut std::io::Cursor::new(bytes.as_ref()),
+            bytes.len() as u64,
+        )
+        .expect("meta");
+        let col_i_meta = &meta.row_groups[0].columns()[0];
+        let mut cursor = std::io::Cursor::new(bytes.as_ref());
+        let page_locs =
+            parquet2::read::read_pages_locations(&mut cursor, std::slice::from_ref(col_i_meta))
+                .expect("oi");
+        assert_eq!(page_locs[0].len(), 5);
+        let col_indexes =
+            parquet2::read::read_columns_indexes(&mut cursor, std::slice::from_ref(col_i_meta))
+                .expect("ci");
+        let idx = col_indexes[0]
+            .as_any()
+            .downcast_ref::<parquet2::indexes::NativeIndex<i32>>()
+            .expect("expected NativeIndex<i32>");
+        assert_eq!(idx.indexes.len(), 5);
+        assert_eq!(
+            (
+                idx.indexes[0].min,
+                idx.indexes[0].max,
+                idx.indexes[0].null_count
+            ),
+            (Some(11), Some(19), Some(2_000))
+        );
+        assert_eq!(
+            (
+                idx.indexes[1].min,
+                idx.indexes[1].max,
+                idx.indexes[1].null_count
+            ),
+            (Some(100), Some(149), Some(0))
+        );
+        assert_eq!(
+            (
+                idx.indexes[2].min,
+                idx.indexes[2].max,
+                idx.indexes[2].null_count
+            ),
+            (None, None, Some(20_000))
+        );
+        assert_eq!(
+            (
+                idx.indexes[3].min,
+                idx.indexes[3].max,
+                idx.indexes[3].null_count
+            ),
+            (Some(-50), Some(-11), Some(0))
+        );
+        assert_eq!(
+            (
+                idx.indexes[4].min,
+                idx.indexes[4].max,
+                idx.indexes[4].null_count
+            ),
+            (Some(1_000), Some(1_004), Some(0))
+        );
+
+        // Verify exact round-trip via Arrow reader!
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .expect("reader")
+            .with_batch_size(16_384)
+            .build()
+            .expect("build");
+        let mut row_i = 0usize;
+        for batch in reader {
+            let batch = batch.expect("batch");
+            let ai = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int32Array>()
+                .unwrap();
+            let avc = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap();
+            let ast = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap();
+            for j in 0..batch.num_rows() {
+                if ints[row_i] == i32::MIN {
+                    assert!(ai.is_null(j));
+                } else {
+                    assert_eq!(ai.value(j), ints[row_i]);
+                }
+                assert_eq!(
+                    if avc.is_null(j) {
+                        None
+                    } else {
+                        Some(avc.value(j))
+                    },
+                    strs[row_i]
+                );
+                assert_eq!(
+                    if ast.is_null(j) {
+                        None
+                    } else {
+                        Some(ast.value(j))
+                    },
+                    strs[row_i]
+                );
+                row_i += 1;
+            }
+        }
+        assert_eq!(row_i, n);
+    }
+
+    #[test]
+    fn test_adaptive_rle_dictionary_decisions_circuit_breakers_and_overrides() {
+        use crate::parquet_write::schema::ParquetEncodingConfig;
+
+        let n = 10_000usize;
+        // 0: low-card INT (20 distinct) -> RleDictionary
+        let low_int: Vec<i32> = (0..n).map(|i| (i % 20) as i32).collect();
+        // 1: high-card unique LONG (WatchID-like) -> Stage 1 bailout -> PLAIN
+        let uniq_long: Vec<i64> = (0..n).map(|i| 1_000_000 + i as i64 * 17).collect();
+        // 2: skewed prefix INT (first 2_000 constant, rest unique!) -> strided probe / Stage 2 CB -> PLAIN
+        let skewed_int: Vec<i32> = (0..n)
+            .map(|i| if i < 2_000 { 42 } else { i as i32 })
+            .collect();
+        // 3: BYTE with 12 distinct (<= 16) -> RleDictionary
+        let byte_low: Vec<i8> = (0..n).map(|i| (i % 12) as i8).collect();
+        // 4: BYTE with 20 distinct (> 16) -> PLAIN
+        let byte_high: Vec<i8> = (0..n).map(|i| (i % 20) as i8).collect();
+        // 5: low-card VARCHAR (SearchPhrase-like: 87% "", 13% 500 phrases) -> RleDictionary
+        let phrase_pool: Vec<String> = (0..500).map(|i| format!("search term #{i:04}")).collect();
+        let search_phrases: Vec<Option<&str>> = (0..n)
+            .map(|i| {
+                if i % 100 < 87 {
+                    Some("")
+                } else {
+                    Some(phrase_pool[i % phrase_pool.len()].as_str())
+                }
+            })
+            .collect();
+        let (sp_data, sp_aux) = build_varchar_buffers(&search_phrases);
+        // 6: CB 2 dict_bytes > 1 MiB (1_200 distinct 1_024B strings over 10K rows: entries << 65_536, bytes > 1 MiB!) -> DELTA_LENGTH_BYTE_ARRAY
+        let big_pool: Vec<String> = (0..1_200)
+            .map(|i| format!("{i:08}-{}", "A".repeat(1_016)))
+            .collect();
+        let big_vals: Vec<Option<&str>> = (0..n)
+            .map(|i| Some(big_pool[i % big_pool.len()].as_str()))
+            .collect();
+        let (big_data, big_aux) = build_varchar_buffers(&big_vals);
+        // 7: explicit PARQUET(PLAIN) on low-card INT -> MUST stay PLAIN
+        // 8: explicit PARQUET(DELTA_LENGTH_BYTE_ARRAY) on low-card VARCHAR -> MUST stay DELTA_LENGTH_BYTE_ARRAY
+        // 9: explicit PARQUET(RLE_DICTIONARY) on unique LONG -> MUST stay RleDictionary
+        // 10: designated timestamp (even repeated!) -> MUST stay non-dict
+        let ts_rep: Vec<i64> = (0..n).map(|i| (i / 500) as i64 * 1_000).collect();
+        // 11: BOOLEAN -> MUST stay PLAIN
+        let bools: Vec<u8> = (0..n).map(|i| (i % 2) as u8).collect();
+        // 12: all-NULL INT -> MUST stay PLAIN (no empty DictPage)
+        let all_null_int: Vec<i32> = vec![i32::MIN; n];
+        // 13: FLOAT with NaN, -0.0, +0.0, +/-Inf (low card) -> RleDictionary
+        let floats: Vec<f32> = (0..n)
+            .map(|i| match i % 6 {
+                0 => f32::NAN,
+                1 => -0.0f32,
+                2 => 0.0f32,
+                3 => f32::INFINITY,
+                4 => f32::NEG_INFINITY,
+                _ => 3.5f32,
+            })
+            .collect();
+
+        let mk_fixed = |id: i32,
+                        name: &'static str,
+                        tag: ColumnTypeTag,
+                        bytes: &[u8],
+                        designated: bool,
+                        cfg: i32| {
+            Column::from_raw_data(
+                id,
+                name,
+                tag.into_type().code(),
+                0,
+                n,
+                bytes.as_ptr(),
+                bytes.len(),
+                null(),
+                0,
+                null(),
+                0,
+                designated,
+                designated,
+                cfg,
+            )
+            .unwrap()
+        };
+        let mk_vc = |id: i32, name: &'static str, data: &[u8], aux: &[[u8; 16]], cfg: i32| {
+            Column::from_raw_data(
+                id,
+                name,
+                ColumnTypeTag::Varchar.into_type().code(),
+                0,
+                n,
+                data.as_ptr(),
+                data.len(),
+                aux.as_ptr() as *const u8,
+                aux.len() * 16,
+                null(),
+                0,
+                false,
+                false,
+                cfg,
+            )
+            .unwrap()
+        };
+
+        let plain_cfg = ParquetEncodingConfig::new(1, 0, -1).raw();
+        let dict_cfg = ParquetEncodingConfig::new(2, 0, -1).raw();
+        let dlba_cfg = ParquetEncodingConfig::new(3, 0, -1).raw();
+
+        let columns = vec![
+            mk_fixed(
+                0,
+                "low_int",
+                ColumnTypeTag::Int,
+                slice_as_bytes(&low_int),
+                false,
+                0,
+            ),
+            mk_fixed(
+                1,
+                "uniq_long",
+                ColumnTypeTag::Long,
+                slice_as_bytes(&uniq_long),
+                false,
+                0,
+            ),
+            mk_fixed(
+                2,
+                "skewed_int",
+                ColumnTypeTag::Int,
+                slice_as_bytes(&skewed_int),
+                false,
+                0,
+            ),
+            mk_fixed(
+                3,
+                "byte_low",
+                ColumnTypeTag::Byte,
+                slice_as_bytes(&byte_low),
+                false,
+                0,
+            ),
+            mk_fixed(
+                4,
+                "byte_high",
+                ColumnTypeTag::Byte,
+                slice_as_bytes(&byte_high),
+                false,
+                0,
+            ),
+            mk_vc(5, "search_phrase", &sp_data, &sp_aux, 0),
+            mk_vc(6, "big_dict_vc", &big_data, &big_aux, 0),
+            mk_fixed(
+                7,
+                "explicit_plain",
+                ColumnTypeTag::Int,
+                slice_as_bytes(&low_int),
+                false,
+                plain_cfg,
+            ),
+            mk_vc(8, "explicit_dlba", &sp_data, &sp_aux, dlba_cfg),
+            mk_fixed(
+                9,
+                "explicit_dict",
+                ColumnTypeTag::Long,
+                slice_as_bytes(&uniq_long),
+                false,
+                dict_cfg,
+            ),
+            mk_fixed(
+                10,
+                "ts",
+                ColumnTypeTag::Timestamp,
+                slice_as_bytes(&ts_rep),
+                true,
+                0,
+            ),
+            mk_fixed(11, "flag", ColumnTypeTag::Boolean, &bools, false, 0),
+            mk_fixed(
+                12,
+                "all_null",
+                ColumnTypeTag::Int,
+                slice_as_bytes(&all_null_int),
+                false,
+                0,
+            ),
+            mk_fixed(
+                13,
+                "floats",
+                ColumnTypeTag::Float,
+                slice_as_bytes(&floats),
+                false,
+                0,
+            ),
+        ];
+
+        let mut bloom_cols = std::collections::HashSet::new();
+        bloom_cols.insert(2); // skewed_int falls back in Stage 2 — verify bloom not polluted
+        bloom_cols.insert(6); // big_dict_vc falls back via CB 2 — verify bloom still works
+
+        let mut buf = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf)
+            .with_statistics(true)
+            .with_compression(parquet2::compression::CompressionOptions::Lz4Raw)
+            .with_row_group_size(Some(n))
+            .with_bloom_filter_columns(bloom_cols)
+            .finish(Partition { table: "adaptive_test".to_string(), columns })
+            .expect("write adaptive");
+        let bytes: Bytes = buf.into_inner().into();
+
+        let expected_dict: [(usize, &str, bool); 14] = [
+            (0, "low_int", true),
+            (1, "uniq_long", false),
+            (2, "skewed_int", false),
+            (3, "byte_low", true),
+            (4, "byte_high", false),
+            (5, "search_phrase", true),
+            (6, "big_dict_vc", false),
+            (7, "explicit_plain", false),
+            (8, "explicit_dlba", false),
+            (9, "explicit_dict", true),
+            (10, "ts", false),
+            (11, "flag", false),
+            (12, "all_null", false),
+            (13, "floats", true),
+        ];
+        for (idx, name, want_dict) in expected_dict {
+            let (has_dict, dict_entries, data_pages) = inspect_column_pages(&bytes, 0, idx);
+            assert_eq!(
+                has_dict, want_dict,
+                "col {idx} ({name}): expected has_dict={want_dict}, got {has_dict} (dict_entries={dict_entries}, data_pages={data_pages})"
+            );
+            assert!(data_pages >= 1);
+            if want_dict && idx != 9 {
+                assert!(dict_entries <= 65_536);
+            }
+        }
+
+        // Verify Stage 0 boundary: 63 identical INTs stay PLAIN, 64 identical INTs choose RleDictionary.
+        for (rows, want_dict) in [(63usize, false), (64usize, true)] {
+            let vals = vec![7i32; rows];
+            let col = Column::from_raw_data(
+                0,
+                "x",
+                ColumnTypeTag::Int.into_type().code(),
+                0,
+                rows,
+                vals.as_ptr() as *const u8,
+                vals.len() * 4,
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap();
+            let mut b = Cursor::new(Vec::new());
+            ParquetWriter::new(&mut b)
+                .finish(Partition { table: "stage0".to_string(), columns: vec![col] })
+                .expect("write stage0");
+            let b_bytes: Bytes = b.into_inner().into();
+            let (has_dict, _, _) = inspect_column_pages(&b_bytes, 0, 0);
+            assert_eq!(
+                has_dict, want_dict,
+                "Stage 0 boundary failed for rows={rows}"
+            );
+        }
+
+        // Verify full round-trip of all 14 columns via Arrow reader (including NaN / -0.0 / +0.0 / +/-Inf).
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .expect("reader")
+            .with_batch_size(4096)
+            .build()
+            .expect("build");
+        let mut row_i = 0usize;
+        for batch in reader {
+            let batch = batch.expect("batch");
+            let c0 = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int32Array>()
+                .unwrap();
+            let c2 = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<arrow::array::Int32Array>()
+                .unwrap();
+            let c3 = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<arrow::array::Int8Array>()
+                .unwrap();
+            let c5 = batch
+                .column(5)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap();
+            let c6 = batch
+                .column(6)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap();
+            let c12 = batch
+                .column(12)
+                .as_any()
+                .downcast_ref::<arrow::array::Int32Array>()
+                .unwrap();
+            let c13 = batch
+                .column(13)
+                .as_any()
+                .downcast_ref::<arrow::array::Float32Array>()
+                .unwrap();
+            for j in 0..batch.num_rows() {
+                assert_eq!(c0.value(j), low_int[row_i]);
+                assert_eq!(c2.value(j), skewed_int[row_i]);
+                assert_eq!(c3.value(j), byte_low[row_i]);
+                assert_eq!(c5.value(j), search_phrases[row_i].unwrap());
+                assert_eq!(c6.value(j), big_vals[row_i].unwrap());
+                assert!(c12.is_null(j));
+                if floats[row_i].is_nan() {
+                    assert!(c13.is_null(j));
+                } else {
+                    assert_eq!(c13.value(j).to_bits(), floats[row_i].to_bits());
+                }
+                row_i += 1;
+            }
+        }
+        assert_eq!(row_i, n);
+    }
+
+    #[test]
+    fn test_clickbench_100k_ab_adaptive_and_page_sizing_report() {
+        use crate::parquet_write::schema::ParquetEncodingConfig;
+        use std::time::Instant;
+
+        // Seeded xorshift64 so values have realistic non-periodic entropy (matching real ClickBench).
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let n = 100_000usize;
+        let watch_id: Vec<i64> = (0..n).map(|_| next_u64() as i64).collect();
+        let adv_engine_id: Vec<i8> = (0..n)
+            .map(|_| {
+                let r = next_u64() % 100;
+                if r < 86 {
+                    0
+                } else {
+                    (1 + (r % 14)) as i8
+                }
+            })
+            .collect();
+        let is_refresh: Vec<i8> = (0..n)
+            .map(|_| if next_u64() % 50 == 0 { 1 } else { 0 })
+            .collect();
+        let counter_id: Vec<i32> = (0..n).map(|_| 10_000 + (next_u64() % 500) as i32).collect();
+        let region_id: Vec<i32> = (0..n).map(|_| 1 + (next_u64() % 250) as i32).collect();
+        let sp_pool: Vec<String> = (0..4_000)
+            .map(|i| format!("clickbench query {i:04}"))
+            .collect();
+        let sp_vals: Vec<Option<&str>> = (0..n)
+            .map(|_| {
+                let r = next_u64();
+                if r % 100 < 87 {
+                    Some("")
+                } else {
+                    Some(sp_pool[(r as usize) % sp_pool.len()].as_str())
+                }
+            })
+            .collect();
+        let url_strings: Vec<String> = (0..n)
+            .map(|i| {
+                let r = next_u64();
+                format!(
+                    "https://shop.example.com/region/{:03}/cat/{:04}/item/{:07}?utm_source=cb&sid={:08x}",
+                    r % 250,
+                    (r >> 8) % 2_000,
+                    i,
+                    r as u32
+                )
+            })
+            .collect();
+        let url_vals: Vec<Option<&str>> = url_strings.iter().map(|s| Some(s.as_str())).collect();
+
+        let (sp_data, sp_aux) = build_varchar_buffers(&sp_vals);
+        let (url_data, url_aux) = build_varchar_buffers(&url_vals);
+
+        let build_partition = |explicit_baseline: bool| {
+            let fixed_cfg = if explicit_baseline {
+                ParquetEncodingConfig::new(1, 0, -1).raw() // PLAIN
+            } else {
+                0
+            };
+            let vc_cfg = if explicit_baseline {
+                ParquetEncodingConfig::new(3, 0, -1).raw() // DELTA_LENGTH_BYTE_ARRAY
+            } else {
+                0
+            };
+            Partition {
+                table: "hits_100k".to_string(),
+                columns: vec![
+                    Column::from_raw_data(
+                        0,
+                        "WatchID",
+                        ColumnTypeTag::Long.into_type().code(),
+                        0,
+                        n,
+                        watch_id.as_ptr() as *const u8,
+                        n * 8,
+                        null(),
+                        0,
+                        null(),
+                        0,
+                        false,
+                        false,
+                        fixed_cfg,
+                    )
+                    .unwrap(),
+                    Column::from_raw_data(
+                        1,
+                        "AdvEngineID",
+                        ColumnTypeTag::Byte.into_type().code(),
+                        0,
+                        n,
+                        adv_engine_id.as_ptr() as *const u8,
+                        n,
+                        null(),
+                        0,
+                        null(),
+                        0,
+                        false,
+                        false,
+                        fixed_cfg,
+                    )
+                    .unwrap(),
+                    Column::from_raw_data(
+                        2,
+                        "IsRefresh",
+                        ColumnTypeTag::Byte.into_type().code(),
+                        0,
+                        n,
+                        is_refresh.as_ptr() as *const u8,
+                        n,
+                        null(),
+                        0,
+                        null(),
+                        0,
+                        false,
+                        false,
+                        fixed_cfg,
+                    )
+                    .unwrap(),
+                    Column::from_raw_data(
+                        3,
+                        "CounterID",
+                        ColumnTypeTag::Int.into_type().code(),
+                        0,
+                        n,
+                        counter_id.as_ptr() as *const u8,
+                        n * 4,
+                        null(),
+                        0,
+                        null(),
+                        0,
+                        false,
+                        false,
+                        fixed_cfg,
+                    )
+                    .unwrap(),
+                    Column::from_raw_data(
+                        4,
+                        "RegionID",
+                        ColumnTypeTag::Int.into_type().code(),
+                        0,
+                        n,
+                        region_id.as_ptr() as *const u8,
+                        n * 4,
+                        null(),
+                        0,
+                        null(),
+                        0,
+                        false,
+                        false,
+                        fixed_cfg,
+                    )
+                    .unwrap(),
+                    Column::from_raw_data(
+                        5,
+                        "SearchPhrase",
+                        ColumnTypeTag::Varchar.into_type().code(),
+                        0,
+                        n,
+                        sp_data.as_ptr(),
+                        sp_data.len(),
+                        sp_aux.as_ptr() as *const u8,
+                        sp_aux.len() * 16,
+                        null(),
+                        0,
+                        false,
+                        false,
+                        vc_cfg,
+                    )
+                    .unwrap(),
+                    Column::from_raw_data(
+                        6,
+                        "URL",
+                        ColumnTypeTag::Varchar.into_type().code(),
+                        0,
+                        n,
+                        url_data.as_ptr(),
+                        url_data.len(),
+                        url_aux.as_ptr() as *const u8,
+                        url_aux.len() * 16,
+                        null(),
+                        0,
+                        false,
+                        false,
+                        vc_cfg,
+                    )
+                    .unwrap(),
+                ],
+            }
+        };
+
+        let t0 = Instant::now();
+        let mut buf_base = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf_base)
+            .with_compression(parquet2::compression::CompressionOptions::Lz4Raw)
+            .with_statistics(true)
+            .with_row_group_size(Some(n))
+            .with_data_page_size(Some(1_048_576))
+            .finish(build_partition(true))
+            .expect("write baseline");
+        let base_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let base_bytes: Bytes = buf_base.into_inner().into();
+
+        let t1 = Instant::now();
+        let mut buf_adapt = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf_adapt)
+            .with_compression(parquet2::compression::CompressionOptions::Lz4Raw)
+            .with_statistics(true)
+            .with_row_group_size(Some(n))
+            .with_data_page_size(None)
+            .finish(build_partition(false))
+            .expect("write adaptive");
+        let adapt_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+        let adapt_bytes: Bytes = buf_adapt.into_inner().into();
+
+        let base_meta = parquet2::read::read_metadata_with_size(
+            &mut std::io::Cursor::new(base_bytes.as_ref()),
+            base_bytes.len() as u64,
+        )
+        .unwrap();
+        let adapt_meta = parquet2::read::read_metadata_with_size(
+            &mut std::io::Cursor::new(adapt_bytes.as_ref()),
+            adapt_bytes.len() as u64,
+        )
+        .unwrap();
+
+        let names = [
+            "WatchID",
+            "AdvEngineID",
+            "IsRefresh",
+            "CounterID",
+            "RegionID",
+            "SearchPhrase",
+            "URL",
+        ];
+        eprintln!(
+            "CLICKBENCH_100K_AB: baseline={}B ({:.2}ms) vs adaptive={}B ({:.2}ms) ratio={:.3}x",
+            base_bytes.len(),
+            base_ms,
+            adapt_bytes.len(),
+            adapt_ms,
+            adapt_bytes.len() as f64 / base_bytes.len() as f64
+        );
+        for (i, name) in names.iter().enumerate() {
+            let (b_dict, _, b_pages) = inspect_column_pages(&base_bytes, 0, i);
+            let (a_dict, a_entries, a_pages) = inspect_column_pages(&adapt_bytes, 0, i);
+            let b_sz = base_meta.row_groups[0].columns()[i].compressed_size();
+            let a_sz = adapt_meta.row_groups[0].columns()[i].compressed_size();
+            eprintln!(
+                "  col={name:12} base(dict={b_dict},pages={b_pages:2},sz={b_sz:7}) -> adapt(dict={a_dict},entries={a_entries:4},pages={a_pages:2},sz={a_sz:7})"
+            );
+        }
+
+        // Functional invariants for ClickBench 100K synthetic schema:
+        assert!(
+            !inspect_column_pages(&adapt_bytes, 0, 0).0,
+            "WatchID must stay PLAIN"
+        );
+        assert!(
+            inspect_column_pages(&adapt_bytes, 0, 1).0,
+            "AdvEngineID must choose RleDictionary"
+        );
+        assert!(
+            inspect_column_pages(&adapt_bytes, 0, 2).0,
+            "IsRefresh must choose RleDictionary"
+        );
+        assert!(
+            inspect_column_pages(&adapt_bytes, 0, 3).0,
+            "CounterID must choose RleDictionary"
+        );
+        assert!(
+            inspect_column_pages(&adapt_bytes, 0, 4).0,
+            "RegionID must choose RleDictionary"
+        );
+        assert!(
+            inspect_column_pages(&adapt_bytes, 0, 5).0,
+            "SearchPhrase must choose RleDictionary"
+        );
+        let (url_dict, _, url_pages) = inspect_column_pages(&adapt_bytes, 0, 6);
+        assert!(!url_dict, "URL must stay DELTA_LENGTH_BYTE_ARRAY");
+        assert!(
+            url_pages >= 30,
+            "URL must split into ~36 pages for PageIndex, got {url_pages}"
+        );
+        assert!(
+            adapt_bytes.len() < base_bytes.len(),
+            "adaptive total size ({}) must beat baseline ({})",
+            adapt_bytes.len(),
+            base_bytes.len()
+        );
     }
 }

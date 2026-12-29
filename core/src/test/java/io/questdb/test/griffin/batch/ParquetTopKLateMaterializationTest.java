@@ -160,10 +160,11 @@ public class ParquetTopKLateMaterializationTest extends AbstractBatchEngineTest 
                         "expected late fetch decodes on direct Q23 (workers=" + workers + ")",
                         directMetrics.getMetric(PlanAnalysis.Metric.FETCH_DECODES) > 0
                 );
-                // Full scan of 30 cols x 8 RGs decompresses > 450 pages; late mat stays under 80 pages.
+                // Full scan of 30 cols x 8 RGs decompresses > 5,000 pages (at 16 KiB byte-accurate varlen pages);
+                // late materialization scans only URL (64 pages) + EventTime (16 pages) + late fetch (< 120 pages).
                 Assert.assertTrue(
                         "direct Q23 decompressed far too many pages: " + directMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES),
-                        directMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) < 80
+                        directMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) < 120
                 );
 
                 // 2. CTE with cast(EventTime::TIMESTAMP, EventDate::DATE) on shuffled 30-col file:
@@ -184,7 +185,7 @@ public class ParquetTopKLateMaterializationTest extends AbstractBatchEngineTest 
                 Assert.assertTrue(
                         "CTE Q23 decompressed too many pages (partial retention regression): "
                                 + cteMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES),
-                        cteMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) < 80
+                        cteMetrics.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) < 120
                 );
 
                 // 3. Monotonic EventTime file: Top-K Bar skips trailing row groups on both direct and CTE Q23.
