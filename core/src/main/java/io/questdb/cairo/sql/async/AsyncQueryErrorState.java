@@ -93,6 +93,49 @@ public final class AsyncQueryErrorState {
         }
     }
 
+    /**
+     * Copies the recorded error from {@code source} into this state without allocating an exception.
+     */
+    public void copyFrom(AsyncQueryErrorState source) {
+        if (source == this) {
+            synchronized (this) {
+                if (!hasError) {
+                    throw new IllegalStateException("async query error is not set");
+                }
+            }
+            return;
+        }
+        final int thisHash = System.identityHashCode(this);
+        final int sourceHash = System.identityHashCode(source);
+        final Object firstLock;
+        final Object secondLock;
+        if (thisHash < sourceHash) {
+            firstLock = this;
+            secondLock = source;
+        } else if (thisHash > sourceHash) {
+            firstLock = source;
+            secondLock = this;
+        } else {
+            firstLock = AsyncQueryErrorState.class;
+            secondLock = null;
+        }
+        if (secondLock != null) {
+            synchronized (firstLock) {
+                synchronized (secondLock) {
+                    copyFromLocked(source);
+                }
+            }
+        } else {
+            synchronized (firstLock) {
+                synchronized (this) {
+                    synchronized (source) {
+                        copyFromLocked(source);
+                    }
+                }
+            }
+        }
+    }
+
     public boolean hasError() {
         return hasError;
     }
@@ -178,6 +221,29 @@ public final class AsyncQueryErrorState {
     private void copyFlyweightMessage(FlyweightMessageContainer error) {
         errorMessage.put(error.getFlyweightMessage());
         errorMessagePosition = error.getPosition();
+    }
+
+    private void copyFromLocked(AsyncQueryErrorState source) {
+        if (!source.hasError) {
+            throw new IllegalStateException("async query error is not set");
+        }
+        hasError = false;
+        errno = source.errno;
+        errorKind = source.errorKind;
+        if (errorMessage != null) {
+            errorMessage.clear();
+        } else {
+            errorMessage = new StringSink();
+        }
+        if (source.errorMessage != null) {
+            errorMessage.put(source.errorMessage);
+        }
+        errorMessagePosition = source.errorMessagePosition;
+        interruptionReason = source.interruptionReason;
+        isOutOfMemory = source.isOutOfMemory;
+        isSourceRetentionExpired = source.isSourceRetentionExpired;
+        retainedError = source.retainedError;
+        hasError = true;
     }
 
     private void copyUnexpectedMessage(Throwable error) {

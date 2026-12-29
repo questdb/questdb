@@ -135,11 +135,12 @@ abstract class SharedInput<R extends SharedRows> implements SegmentInput {
     }
 
     /**
-     * Computes the rows, or waits until another consumer has. It may return with saved state after registering a task wait,
+     * Computes the rows, or waits until another consumer has. Returns {@code true} once the rows are complete, or
+     * {@code false} if this reader already finished. It may return with saved state after registering a task wait,
      * and the next call goes on.
      */
-    final void complete() {
-        rows.complete(this, wait);
+    final boolean complete() {
+        return rows.complete(this, wait);
     }
 
     /**

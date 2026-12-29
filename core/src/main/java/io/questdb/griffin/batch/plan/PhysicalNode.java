@@ -168,6 +168,13 @@ public abstract class PhysicalNode<T extends QuietCloseable> implements QuietClo
     }
 
     /**
+     * Whether {@link #show} has attached at least one EXPLAIN label to this node.
+     */
+    public final boolean hasLabels() {
+        return labels != null;
+    }
+
+    /**
      * Has the node, where it shows no label, do part of the work of the operation over it, as the stage that finds the
      * buckets of a SAMPLE BY does, rather than of its input's, as the filter that a scan shows does.
      */

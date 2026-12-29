@@ -71,15 +71,29 @@ public final class ParallelFree {
             IntConsumer freePart,
             @Nullable Throwable failure
     ) {
+        return runBestEffort(context, Integer.MAX_VALUE, partCount, freePart, failure);
+    }
+
+    /**
+     * Runs {@code freePart} for every index in {@code [0, partCount)}, capped to at most {@code maxDrivers}
+     * drivers (for example, respecting a query's {@code parallel(n)} limit).
+     */
+    public static @Nullable Throwable runBestEffort(
+            @Nullable SqlExecutionContext context,
+            int maxDrivers,
+            int partCount,
+            IntConsumer freePart,
+            @Nullable Throwable failure
+    ) {
         if (partCount <= 0) {
             return failure;
         }
-        if (partCount == 1 || context == null) {
+        if (partCount == 1 || maxDrivers <= 1 || context == null) {
             return runSerial(partCount, freePart, failure);
         }
         final QueryParallelFiberDispatcher dispatcher = context.getCairoEngine().getMessageBus().getQueryParallelFiberDispatcher();
-        final int maxDrivers = BatchRuntime.executionDriverCount(context);
-        return runWithLauncher(dispatcher, maxDrivers, partCount, freePart, failure, null);
+        final int effectiveDrivers = Math.min(maxDrivers, BatchRuntime.executionDriverCount(context));
+        return runWithLauncher(dispatcher, effectiveDrivers, partCount, freePart, failure, null);
     }
 
     /**

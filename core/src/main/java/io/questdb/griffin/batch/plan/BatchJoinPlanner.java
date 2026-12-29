@@ -199,12 +199,14 @@ final class BatchJoinPlanner {
         );
         PlanRows joined = null;
         boolean hasMemoryFallback = false;
-        final boolean isLimited = generator.deliveries.of(join).isLimited();
+        final BatchDelivery joinDelivery = generator.deliveries.of(join);
+        final boolean isLimited = joinDelivery.isLimited();
+        final boolean isBrief = joinDelivery.isBrief();
         try {
             for (int position = 1; position < n; position++) {
                 final StepChoice choice = JoinStepRules.choose(steps, position, state.parallelism(), chainReason,
-                        generator.timeSteps.algorithm(join, position, chainReason != null, generator.deliveries.of(join)),
-                        isLimited, state.observedDrivingPlans);
+                        generator.timeSteps.algorithm(join, position, chainReason != null, joinDelivery),
+                        isLimited, isBrief, state.observedDrivingPlans);
                 final PlanRows previous = joined;
                 joined = null;
                 // each step takes the rows of the steps before it, on success or failure

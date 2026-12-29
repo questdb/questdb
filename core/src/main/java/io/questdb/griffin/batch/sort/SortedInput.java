@@ -58,6 +58,7 @@ final class SortedInput implements SegmentInput {
     private int driverCount = 1;
     private boolean isSolo;
     private int morselRows = BatchRuntime.BATCH_ROW_COUNT;
+    private int workFactor = 1;
     private long nextRow;
     private int preparedMorselRows = Integer.MAX_VALUE;
 
@@ -119,10 +120,16 @@ final class SortedInput implements SegmentInput {
 
     @Override
     public int sizeMorsels(int morselRows, int driverCount) {
+        return sizeMorsels(morselRows, driverCount, 1);
+    }
+
+    @Override
+    public int sizeMorsels(int morselRows, int driverCount, int workFactor) {
         this.morselRows = morselRows;
         this.driverCount = driverCount;
+        this.workFactor = workFactor;
         preparedMorselRows = Integer.MAX_VALUE;
-        return SegmentInput.morselRows(rowBound(), morselRows, driverCount, false);
+        return SegmentInput.morselRows(rowBound(), morselRows, driverCount, false, workFactor);
     }
 
     @Override
@@ -171,11 +178,11 @@ final class SortedInput implements SegmentInput {
             isSolo = true;
             host.useOneDriver();
             preparedMorselRows = morselRows;
-        } else if (BatchRuntime.isSmall(rowCount)) {
+        } else if (workFactor <= 1 && BatchRuntime.isSmall(rowCount)) {
             host.useOwner();
             preparedMorselRows = morselRows;
         } else {
-            preparedMorselRows = SegmentInput.morselRows(rowCount, morselRows, Math.min(driverCount, host.getActiveDriverCount()), false);
+            preparedMorselRows = SegmentInput.morselRows(rowCount, morselRows, Math.min(driverCount, host.getActiveDriverCount()), false, workFactor);
         }
         return phase;
     }

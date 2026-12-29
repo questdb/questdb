@@ -134,7 +134,7 @@ public final class PhysicalJoinBuild extends PhysicalNode<JoinBuild> {
      * Adds the pipelines that fill the build to {@code graph}, where pipeline {@code reader} reads the build.
      */
     public void addTo(PipelineGraph graph, int reader) {
-        if (runtimeFilters == null || sides != null) {
+        if (runtimeFilters == null) {
             input.addTo(graph, reader);
             return;
         }
@@ -154,7 +154,7 @@ public final class PhysicalJoinBuild extends PhysicalNode<JoinBuild> {
      */
     ExplainNode explain() {
         final ExplainNode built = input.explain();
-        if (sides != null && getStep() == null) {
+        if (sides != null && !hasLabels()) {
             return explainOver(built, null);
         }
         if (segment != null) {

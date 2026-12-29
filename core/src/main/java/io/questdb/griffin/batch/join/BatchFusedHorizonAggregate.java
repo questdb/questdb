@@ -197,6 +197,16 @@ final class BatchFusedHorizonAggregate implements BatchOperator {
     }
 
     @Override
+    public boolean hasCostlyRows() {
+        return spec.offsetCount > 1;
+    }
+
+    @Override
+    public int morselWorkFactor() {
+        return Math.max(1, spec.offsetCount);
+    }
+
+    @Override
     public boolean hasSmallSecondInput() {
         for (int i = 0, n = slaves.size(); i < n; i++) {
             if (!slaves.getQuick(i).isSmall()) {

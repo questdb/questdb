@@ -372,6 +372,11 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
         return expression.hasCostlyRows();
     }
 
+    /** See {@link NativeExpression#hasOpenTimeInputs}. */
+    boolean hasOpenTimeInputs() {
+        return expression.hasOpenTimeInputs();
+    }
+
     /** See {@link NativeExpression#isSelfContained}. */
     boolean isSelfContained() {
         return expression.isSelfContained();

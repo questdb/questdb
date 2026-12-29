@@ -92,9 +92,4 @@ public final class PhysicalGuardedInput extends PhysicalEitherInput {
     public ExplainNode explain() {
         return explainOver(first.explain(), second.explain(), drivers);
     }
-
-    @Override
-    public boolean fixMorsels() {
-        return first.getInput().fixMorsels() && second.getInput().fixMorsels();
-    }
 }

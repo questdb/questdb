@@ -61,6 +61,14 @@ public interface PipelineSink {
     }
 
     /**
+     * How many input rows may be enough for this sink to end input early (for example, a single-key LATEST ON),
+     * or {@link Long#MAX_VALUE} when unbounded.
+     */
+    default long enoughRows() {
+        return Long.MAX_VALUE;
+    }
+
+    /**
      * Cuts the work of the next round into parts, and returns their number, 0 when the result is complete. The other
      * drivers wait meanwhile, so it only plans.
      */

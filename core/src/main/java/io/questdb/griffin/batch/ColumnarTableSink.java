@@ -192,63 +192,68 @@ public final class ColumnarTableSink {
         while (batch.ensureRows()) {
             breaker.statefulThrowExceptionIfTrippedOrYield();
 
+            final BatchView eligibleView;
+            if (batch.canReadByColumn()) {
+                final BatchView view = batch.currentBatch();
+                eligibleView = isBatchLayoutEligible(view, planSrcCols, planColTypes, sourceTimestampIndex) ? view : null;
+            } else {
+                eligibleView = null;
+            }
+
             while (batch.remaining() > 0) {
                 final int maxChunk = computeMaxChunk(batch.remaining(), count, commitTarget, reportFrequency);
                 int written = 0;
 
-                if (batch.canReadByColumn()) {
-                    final BatchView view = batch.currentBatch();
+                if (eligibleView != null) {
                     final int rowOffset = batch.currentRowIndex();
-                    if (isBatchLayoutEligible(view, planSrcCols, planColTypes, sourceTimestampIndex)) {
-                        if (tableWriter != null && tableWriter.isColumnarAppendSupported()) {
-                            written = appendTableWriterRun(
-                                    tableWriter,
-                                    view,
-                                    rowOffset,
-                                    maxChunk,
-                                    planSrcCols,
-                                    planDstCols,
-                                    planColTypes,
-                                    omittedDstCols,
-                                    sourceTimestampIndex,
-                                    writerTsIndex,
-                                    isNanoTs,
-                                    timestampConverter,
-                                    symRemaps,
-                                    symLastTables,
-                                    symLastGens,
-                                    varcharView,
-                                    strView
-                            );
-                        } else if (walWriter != null && walWriter.isColumnarAppendSupported()) {
-                            final int currentSegmentId = walWriter.getColumnarSegmentId();
-                            if (currentSegmentId != lastWalSegmentId) {
-                                clearSymbolRemaps(symRemaps, symLastTables, symLastGens);
-                                lastWalSegmentId = currentSegmentId;
-                            }
-                            written = appendWalWriterRun(
-                                    walWriter,
-                                    view,
-                                    rowOffset,
-                                    maxChunk,
-                                    planSrcCols,
-                                    planDstCols,
-                                    planColTypes,
-                                    sourceTimestampIndex,
-                                    writerTsIndex,
-                                    isNanoTs,
-                                    timestampConverter,
-                                    symRemaps,
-                                    symLastTables,
-                                    symLastGens,
-                                    varcharView,
-                                    strView
-                            );
-                            final int afterSegmentId = walWriter.getColumnarSegmentId();
-                            if (afterSegmentId != lastWalSegmentId) {
-                                clearSymbolRemaps(symRemaps, symLastTables, symLastGens);
-                                lastWalSegmentId = afterSegmentId;
-                            }
+                    if (tableWriter != null && tableWriter.isColumnarAppendSupported()) {
+                        written = appendTableWriterRun(
+                                tableWriter,
+                                eligibleView,
+                                rowOffset,
+                                maxChunk,
+                                planSrcCols,
+                                planDstCols,
+                                planColTypes,
+                                omittedDstCols,
+                                sourceTimestampIndex,
+                                writerTsIndex,
+                                isNanoTs,
+                                timestampConverter,
+                                symRemaps,
+                                symLastTables,
+                                symLastGens,
+                                varcharView,
+                                strView
+                        );
+                    } else if (walWriter != null && walWriter.isColumnarAppendSupported()) {
+                        final int currentSegmentId = walWriter.getColumnarSegmentId();
+                        if (currentSegmentId != lastWalSegmentId) {
+                            clearSymbolRemaps(symRemaps, symLastTables, symLastGens);
+                            lastWalSegmentId = currentSegmentId;
+                        }
+                        written = appendWalWriterRun(
+                                walWriter,
+                                eligibleView,
+                                rowOffset,
+                                maxChunk,
+                                planSrcCols,
+                                planDstCols,
+                                planColTypes,
+                                sourceTimestampIndex,
+                                writerTsIndex,
+                                isNanoTs,
+                                timestampConverter,
+                                symRemaps,
+                                symLastTables,
+                                symLastGens,
+                                varcharView,
+                                strView
+                        );
+                        final int afterSegmentId = walWriter.getColumnarSegmentId();
+                        if (afterSegmentId != lastWalSegmentId) {
+                            clearSymbolRemaps(symRemaps, symLastTables, symLastGens);
+                            lastWalSegmentId = afterSegmentId;
                         }
                     }
                 }

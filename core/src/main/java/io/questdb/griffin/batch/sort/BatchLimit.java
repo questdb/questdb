@@ -388,8 +388,7 @@ final class BatchLimit implements BatchOperator {
         freeChunks.addAll(chunks);
         chunks.clear();
         retainedRowCount = 0;
-        rowError.clear();
-        rowError.setError(error.buildException());
+        rowError.copyFrom(error);
     }
 
     /**

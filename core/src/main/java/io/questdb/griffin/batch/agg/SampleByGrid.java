@@ -182,7 +182,10 @@ final class SampleByGrid implements QuietCloseable {
         }
         final long toValue = driver.from(bound, ColumnType.getTimestampType(to.getType()));
         final long localTo = isSubDay ? CommonUtils.shiftWithinRange(toValue, tzOffset) : toValue;
-        return CommonUtils.shiftWithinRange(sampler.localAnchorAsUtc(localTo), -tzOffset);
+        final long end = CommonUtils.shiftWithinRange(sampler.localAnchorAsUtc(localTo), -tzOffset);
+        // When FROM + OFFSET pushes firstBucket at or past TO (offset longer than the FROM..TO range),
+        // data rows clamped into firstBucket must still be emitted with no trailing gap fill, matching LEGACY.
+        return end <= firstBucket ? Long.MAX_VALUE : end;
     }
 
     /**

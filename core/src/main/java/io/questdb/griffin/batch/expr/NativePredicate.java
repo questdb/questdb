@@ -134,6 +134,11 @@ public final class NativePredicate implements BatchPredicate {
         return state.hasCostlyRows();
     }
 
+    /** See {@link NativeExpressionState#hasOpenTimeInputs}. */
+    boolean hasOpenTimeInputs() {
+        return state.hasOpenTimeInputs();
+    }
+
     /** Initializes slot functions without allocating native state or reading slot values yet. */
     public void init(SymbolTableSource input, SqlExecutionContext context) throws SqlException {
         state.init(input, context);

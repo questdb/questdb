@@ -122,7 +122,7 @@ public final class ProgressWait implements HeldWork.Held, QuietCloseable {
     /**
      * As above, a wait that {@code pending} tells of.
      */
-    private void await(QueryPendingException pending) {
+    void await(QueryPendingException pending) {
         final TaskWait.Sink sink = TaskWait.current();
         if (sink != null) {
             bindRegistration();

@@ -51,7 +51,9 @@ abstract class SideWork implements HeldWork.Held, TaskWait.Sink {
      * saved state after each step it helps.
      */
     static boolean isBesideOther() {
-        return TaskWait.current() instanceof SideWork work && work.hasOtherWork;
+        final TaskWait.Sink sink = TaskWait.current();
+        return sink instanceof SideWork work && work.hasOtherWork
+                || sink instanceof SharedRows.ProducerSink producer && producer.hasOtherWork();
     }
 
     /**
@@ -60,7 +62,9 @@ abstract class SideWork implements HeldWork.Held, TaskWait.Sink {
      */
     static boolean isInDriver() {
         final TaskWait.Sink sink = TaskWait.current();
-        return sink instanceof QueryTaskGroup.Task || sink instanceof SideWork work && work.isInDriver;
+        return sink instanceof QueryTaskGroup.Task
+                || sink instanceof SideWork work && work.isInDriver
+                || sink instanceof SharedRows.ProducerSink producer && producer.isInDriver();
     }
 
     @Override

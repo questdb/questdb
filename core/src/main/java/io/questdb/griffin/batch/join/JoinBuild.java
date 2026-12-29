@@ -535,7 +535,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
             try {
                 final int parts = Math.toIntExact(NativeJoins.freePartCount(handle));
                 if (parts > 1 && NativeJoins.partBytes(handle) >= ParallelFree.MIN_BYTES) {
-                    failure = ParallelFree.runBestEffort(context, parts, part -> NativeJoins.freePart(handle, part), failure);
+                    failure = ParallelFree.runBestEffort(context, drivers.size(), parts, part -> NativeJoins.freePart(handle, part), failure);
                 }
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
@@ -544,7 +544,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         if (memory != null && failure == null) {
             // the first driver collects few rows alone; after completion drivers 1..N are empty shells
             if (!isComplete && countActiveDriverHandles(1) > 1) {
-                failure = ParallelFree.runBestEffort(context, drivers.size() - 1, i -> drivers.getQuick(i + 1).destroy(), failure);
+                failure = ParallelFree.runBestEffort(context, drivers.size(), drivers.size() - 1, i -> drivers.getQuick(i + 1).destroy(), failure);
             } else {
                 for (int i = drivers.size() - 1; i > 0; i--) {
                     drivers.getQuick(i).destroy();
@@ -552,7 +552,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
             }
         } else {
             if (!isComplete && countActiveDriverHandles(0) > 1) {
-                failure = ParallelFree.runBestEffort(context, drivers.size(), i -> drivers.getQuick(i).destroy(), failure);
+                failure = ParallelFree.runBestEffort(context, drivers.size(), drivers.size(), i -> drivers.getQuick(i).destroy(), failure);
             }
             // the objects may have stopped half way
             destroy();

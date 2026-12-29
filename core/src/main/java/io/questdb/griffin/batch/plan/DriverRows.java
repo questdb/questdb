@@ -744,6 +744,10 @@ final class DriverRows implements PlanRows {
         return drivers;
     }
 
+    @Nullable String getOrder() {
+        return isOrdered ? order : null;
+    }
+
     /**
      * The turns that the drivers take at the memory of the query, in all of their stages that need a lot of it.
      */

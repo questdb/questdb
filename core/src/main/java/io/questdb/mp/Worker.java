@@ -341,11 +341,10 @@ public class Worker extends Thread {
     }
 
     private void loopFiberHost() {
-        // Pure fiber-host query workers receive explicit wakeups via WorkerWakeController.
+        // Fiber-host query workers receive explicit wakeups via WorkerWakeController.
         // Bound their default idle spin (napThreshold == FIBER_QUERY_DEFAULT_NAP_THRESHOLD)
         // to ~40 us of onSpinWait() before parking while honoring every explicit napThreshold override.
-        final boolean isTimedIdleSpin = jobs.size() == 0
-                && napThreshold == WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD
+        final boolean isTimedIdleSpin = napThreshold == WorkerPoolConfiguration.FIBER_QUERY_DEFAULT_NAP_THRESHOLD
                 && sleepThreshold >= napThreshold;
         long ticker = 0L;
         long idleSpinStartNanos = 0L;

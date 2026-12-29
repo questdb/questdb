@@ -94,6 +94,11 @@ final class GuardedInput extends EitherInput {
         return isChosenOpen ? chosen().releasePreparations(failure) : failure;
     }
 
+    @Override
+    protected boolean isChosen() {
+        return isChosenOpen;
+    }
+
     private void evaluateGuard(BatchOpen open) throws SqlException {
         isGuardOpen = true;
         try {

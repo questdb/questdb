@@ -74,7 +74,12 @@ final class SeriesInput implements SegmentInput {
 
     @Override
     public int sizeMorsels(int morselRows, int driverCount) {
-        return SegmentInput.morselRows(series.getSize(), morselRows, driverCount, false);
+        return sizeMorsels(morselRows, driverCount, 1);
+    }
+
+    @Override
+    public int sizeMorsels(int morselRows, int driverCount, int workFactor) {
+        return SegmentInput.morselRows(series.getSize(), morselRows, driverCount, false, workFactor);
     }
 
     @Override

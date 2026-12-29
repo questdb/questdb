@@ -352,7 +352,28 @@ public final class SegmentRows implements QuietCloseable {
      * share them: the execution then runs a single driver, on the consumer.
      */
     boolean isSmall() {
-        return hasSmallSecondInputs() && BatchRuntime.isSmall(workBound());
+        if (!hasSmallSecondInputs()) {
+            return false;
+        }
+        final long bound = workBound();
+        if (bound < 0) {
+            return false;
+        }
+        final int factor = morselWorkFactor();
+        return factor <= 1
+                ? BatchRuntime.isSmall(bound)
+                : bound <= Math.max(1, BatchRuntime.BATCH_ROW_COUNT / factor);
+    }
+
+    int morselWorkFactor() {
+        int factor = 1;
+        for (int i = 0, n = firstStages.size(); i < n; i++) {
+            final int stageFactor = firstStages.getQuick(i).morselWorkFactor();
+            if (stageFactor > 1) {
+                factor = (int) Math.min((long) factor * stageFactor, SegmentInput.MIN_MORSEL_ROWS);
+            }
+        }
+        return factor;
     }
 
     /**
@@ -531,6 +552,10 @@ public final class SegmentRows implements QuietCloseable {
         return !isRowPreserving ? -1 : isClosed() ? 0 : input.reportedSize();
     }
 
+    boolean retainsNativePages() {
+        return spec.getLateRows().size() == 0 && input.retainsNativePages() && traits.isStream();
+    }
+
     /**
      * The number of rows at most when the open input tells it, see {@link BatchSource#rowBound()}, or -1.
      */
@@ -617,7 +642,15 @@ public final class SegmentRows implements QuietCloseable {
      * rows of one, see {@link SegmentInput#sizeMorsels}.
      */
     public int sizeMorsels(int morselRows, int driverCount) {
-        return morselRowLimit = input.sizeMorsels(morselRows, driverCount);
+        return sizeMorsels(morselRows, driverCount, 1);
+    }
+
+    public int sizeMorsels(int morselRows, int driverCount, int externalWorkFactor) {
+        final int ownFactor = morselWorkFactor();
+        final int factor = externalWorkFactor > 1
+                ? (int) Math.min((long) ownFactor * externalWorkFactor, SegmentInput.MIN_MORSEL_ROWS)
+                : ownFactor;
+        return morselRowLimit = input.sizeMorsels(morselRows, driverCount, factor);
     }
 
     /**

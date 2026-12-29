@@ -204,6 +204,15 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Factor by which this operator amplifies per-row work (for example, the offset count of a HORIZON JOIN or
+     * the window scan of a WINDOW JOIN), used to cut finer morsels when the input has fewer rows than
+     * {@link SegmentInput#MIN_MORSEL_ROWS}. Always at least 1.
+     */
+    default int morselWorkFactor() {
+        return 1;
+    }
+
+    /**
      * Whether the operator joins the rows it executes over to those of another input, however few these are.
      */
     default boolean hasSecondInput() {

@@ -306,9 +306,23 @@ public final class BatchPipeline extends StageChain implements BatchSource {
         return access;
     }
 
+    private boolean hasAlwaysEmptyInputStage() {
+        for (int i = 0, n = operators.size(); i < n; i++) {
+            final BatchOperator op = operators.getQuick(i);
+            if (op.isAlwaysEmpty()) {
+                return true;
+            }
+            final BatchTraits traits = op.traits();
+            if (!traits.isStream() || traits.evaluation() != BatchTraits.Evaluation.AHEAD) {
+                return false;
+            }
+        }
+        return false;
+    }
+
     private boolean drive(Consumer<BatchView> sink, boolean stopAfterBatch, long rows) {
         prepareChain(false);
-        if (finishStage < 0 && operators.size() > 0 && operators.getQuick(0).isAlwaysEmpty()) {
+        if (finishStage < 0 && hasAlwaysEmptyInputStage()) {
             final ScanAccess access = source.scanAccess();
             if (access != null && access.frameScan() != null) {
                 finishStage = 0;

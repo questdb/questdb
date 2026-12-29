@@ -845,8 +845,20 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      */
     private void keepFrames(SegmentDelivery delivery) {
         if (hasFramePages() && !delivery.canKeepPages(ordinal, this)) {
-            releasePages(releaseFrames());
-            updateWindowByteLimit();
+            final long held = framePageBytes;
+            Throwable failure = null;
+            try {
+                releaseFrames();
+            } catch (Throwable th) {
+                failure = th;
+            }
+            try {
+                releasePages(held);
+                updateWindowByteLimit();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 
@@ -909,9 +921,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     }
 
     /**
-     * Lets go of the decoded frames of the driver's lookups, and returns their reservation.
+     * Lets go of the decoded frames of the driver's lookups and resets their tracked reservation.
      */
-    private long releaseFrames() {
+    private void releaseFrames() {
         Throwable failure = null;
         try {
             for (int i = 0, n = frameHolders.size(); i < n; i++) {
@@ -934,7 +946,6 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             }
         }
         CairoException.rethrowCleanupFailure(failure);
-        return held;
     }
 
     /**
@@ -1520,7 +1531,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
      * Runs the pipeline to its next output, which the local sinks take, see {@link LocalSinks}.
      */
     DriverPipeline.Step produceLocally() {
-        return pipeline.advanceLocal(localOutput);
+        return pipeline.advanceLocal(localOutput, local != null ? local.enoughRows() : segment.getEnoughRows());
     }
 
     /**
@@ -1811,6 +1822,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             final DriverScope driverScope = ACTIVE_DRIVER.get();
             final BatchDriver previousDriver = driverScope.current;
             driverScope.current = BatchDriver.this;
+            final HeldWork previousHeld = HeldWork.enter(null);
             segment.enterStopSignal(scope);
             try {
                 if (wait != null) {
@@ -1853,6 +1865,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 return;
             } finally {
                 // the run may have moved to another carrier
+                HeldWork.enter(previousHeld);
                 ACTIVE_DRIVER.get().current = previousDriver;
                 SuspensionScope.enterSupplementalCancellationSignal(previousStop, previousStopGeneration);
             }

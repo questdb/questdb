@@ -93,6 +93,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
+import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
@@ -200,6 +201,21 @@ final class TimeStepPlanner {
             plan = plan.inputAt(0);
         }
         return plan instanceof LimitPlan limit && BatchOperatorLowering.readsFewRows(limit);
+    }
+
+    /**
+     * Whether the right input of an ASOF/LT join is a single-stream ordered plan (non-brief LIMIT or window function)
+     * where building an {@code Ordered Build} copies the entire right side for little gain. Brief constant LIMITs stay
+     * on {@code ORDERED_BUILD} so a tiny right side still probes a large left side in parallel.
+     */
+    private static boolean isSingleStreamOrderedRight(LogicalPlan plan) {
+        while (plan instanceof ProjectPlan || plan instanceof FilterPlan) {
+            plan = plan.inputAt(0);
+        }
+        if (plan instanceof LimitPlan limit) {
+            return !BatchOperatorLowering.readsFewRows(limit);
+        }
+        return plan instanceof WindowPlan;
     }
 
     /**
@@ -611,11 +627,13 @@ final class TimeStepPlanner {
             return StepAlgorithm.FRAME_LOOKUP;
         }
         // One driver sweeps both sides in time order without materializing the right side when running serially,
-        // under an observed driving or right path, or under a small LIMIT.
+        // under an observed driving or right path, under a small LIMIT, or when the right side is already a
+        // single-stream ordered plan (non-brief LIMIT or window function) where laying out keys copies the whole right side.
         final boolean isSerialOrBrief = isChainSerial
                 || !generator.state.parallelism().isParallel()
                 || delivery.isBrief()
                 || isBriefLeft(join, position)
+                || isSingleStreamOrderedRight(step.getInput())
                 || JoinStepRules.hasObservedDrivingStep(join.getOrderedInputs(), position, generator.state.observedDrivingPlans)
                 || JoinStepRules.hasObservedDrivingPlan(step.getInput(), generator.state.observedDrivingPlans);
         return isSerialOrBrief && PhysicalProperties.isInTimeOrder(join, position)

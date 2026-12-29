@@ -30,6 +30,11 @@ import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.cairo.sql.async.AsyncQueryProgressState;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
+import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.mp.continuation.FiberWaitCoordinator;
+import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
@@ -42,13 +47,19 @@ import org.jetbrains.annotations.Nullable;
  */
 abstract class SharedRows {
     private static final int BEGIN_COMPLETE = 1;
+    private static final int BEGIN_FINISHED = 3;
     private static final int BEGIN_PRODUCE = 0;
     private static final int BEGIN_WAIT = 2;
     private final AsyncQueryErrorState error = new AsyncQueryErrorState();
     // nested producers, armed waits, and shared work currently held while producing the rows
     private final HeldWork held = new HeldWork();
+    // captures the producer's saved wait so it is armed under isProducing and closed cleanly on hand-back
+    private final ProducerSink producerSink = new ProducerSink();
     // the progress of the producer, which the readers that wait for another to compute the rows observe
     private final AsyncQueryProgressState progress = new AsyncQueryProgressState();
+    private final Runnable producerWake = progress::signalProgress;
+    // the armed wait owned by the suspended producer, closed on hand-back or stop; guarded by this
+    private @Nullable TaskWait armedWait;
     private boolean isComplete;
     // whether a thread is currently releasing held resources outside this monitor
     private boolean isLettingGo;
@@ -74,6 +85,7 @@ abstract class SharedRows {
                 unfinishedReaders = 1;
                 error.clear();
                 held.clear();
+                armedWait = null;
                 isComplete = false;
                 isLettingGo = false;
                 isProducing = false;
@@ -91,45 +103,188 @@ abstract class SharedRows {
 
     /**
      * Completes the rows for {@code reader}, which waits with {@code wait}: computes them, or waits for the reader that
-     * does. A reader that stops before the rows are complete leaves the producer to another. It may return with saved
-     * state after registering a task wait, and the next call goes on.
+     * does. Returns {@code true} once the rows are complete, or {@code false} if {@code reader} already finished. A
+     * reader that stops before the rows are complete leaves the producer to another. It may return with saved state
+     * after registering a task wait, and the next call goes on.
      */
-    final void complete(SharedInput<?> reader, ProgressWait wait) {
+    final boolean complete(SharedInput<?> reader, ProgressWait wait) {
         wait.resume();
         while (true) {
             wait.observe();
-            final int state = beginProducing(reader);
+            final int state;
+            TaskWait resumedWait = null;
+            synchronized (this) {
+                if (isLettingGo) {
+                    state = BEGIN_WAIT;
+                } else if (error.hasError()) {
+                    error.throwError();
+                    state = BEGIN_WAIT;
+                } else if (reader.isFinished()) {
+                    state = BEGIN_FINISHED;
+                } else if (isComplete) {
+                    reader.markComplete();
+                    state = BEGIN_COMPLETE;
+                } else if (isProducing || producingReader != null && producingReader != reader) {
+                    state = BEGIN_WAIT;
+                } else {
+                    producingReader = reader;
+                    resumedWait = armedWait;
+                    armedWait = null;
+                    isProducing = true;
+                    state = BEGIN_PRODUCE;
+                }
+            }
             if (state == BEGIN_PRODUCE) {
                 boolean isCompleted = false;
-                boolean isPending = false;
+                boolean isReaderFinished = false;
+                QueryPendingException pendingCaught = null;
+                TaskWait pendingWait = null;
                 Throwable thrown = null;
-                final HeldWork outerHeld = HeldWork.enter(held);
-                if (outerHeld != null) {
-                    outerHeld.add(reader.producerHold);
-                }
+                boolean isLeaving = true;
+                final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
+                final FiberCancellationSignal previousStop = SuspensionScope.getSupplementalCancellationSignal(scope);
+                final long previousStopGeneration = SuspensionScope.getSupplementalCancellationSignalGeneration(scope);
+                final TaskWait.Sink outerSink = TaskWait.current();
+                final boolean isInDriver = SideWork.isInDriver();
+                final boolean hasOtherWork = SideWork.isBesideOther();
+                HeldWork outerHeld = null;
+                boolean isHeldEntered = false;
+                boolean isProducerSinkEntered = false;
+                boolean isStopHidden = false;
                 try {
+                    outerHeld = HeldWork.enter(held);
+                    isHeldEntered = true;
+                    if (outerHeld != null) {
+                        outerHeld.add(reader.producerHold);
+                    }
+                    if (outerSink != null) {
+                        producerSink.enter(isInDriver, hasOtherWork);
+                        TaskWait.enter(producerSink);
+                        isProducerSinkEntered = true;
+                    }
+                    // Hide the reader's own segment stop signal so stopping one reader never cancels the shared producer
+                    // for surviving readers; primary query cancellation remains active.
+                    SuspensionScope.enterSupplementalCancellationSignal(scope, null, CancellationBinding.NO_GENERATION);
+                    isStopHidden = true;
+                    if (resumedWait != null) {
+                        final int reason = resumedWait.getReason();
+                        final TaskWait toClose = resumedWait;
+                        resumedWait = null;
+                        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(null, toClose));
+                        if (reason == FiberWaitCoordinator.REASON_CANCEL || reason == FiberWaitCoordinator.REASON_SHUTDOWN) {
+                            throw CairoException.queryCancelled();
+                        }
+                    }
                     produce();
                     isCompleted = true;
                 } catch (QueryPendingException pending) {
-                    isPending = true;
-                    thrown = pending;
-                    throw pending;
+                    pendingCaught = pending;
+                    if (isProducerSinkEntered) {
+                        pendingWait = producerSink.takePending();
+                    }
+                    if (pendingWait != null) {
+                        // Observe before arming so an immediate/concurrent producerWake never misses this wait.
+                        wait.observe();
+                        final boolean isFinishedBeforeArm;
+                        synchronized (this) {
+                            isFinishedBeforeArm = reader.isFinished();
+                        }
+                        if (!isFinishedBeforeArm) {
+                            // Arm while isProducing is still true so concurrent finish/yield cannot close pendingWait
+                            // mid-arm or hand producingReader to another reader on the same wait registration.
+                            try {
+                                pendingWait.arm(producerWake);
+                            } catch (Throwable armErr) {
+                                pendingCaught = null;
+                                thrown = armErr;
+                                throw armErr;
+                            }
+                        }
+                    }
                 } catch (Throwable th) {
                     thrown = th;
                     throw th;
                 } finally {
-                    HeldWork.enter(outerHeld);
-                    final Throwable cleanupFailure = endProducing(reader, outerHeld, isCompleted, isPending, thrown);
+                    Throwable cleanupFailure = null;
+                    if (resumedWait != null) {
+                        cleanupFailure = Misc.freeBestEffort(cleanupFailure, resumedWait);
+                    }
+                    if (isProducerSinkEntered) {
+                        final TaskWait stray = producerSink.takePending();
+                        if (stray != null && stray != pendingWait) {
+                            cleanupFailure = Misc.freeBestEffort(cleanupFailure, stray);
+                        }
+                        TaskWait.enter(outerSink);
+                    }
+                    if (isHeldEntered) {
+                        HeldWork.enter(outerHeld);
+                    }
+                    if (isStopHidden) {
+                        SuspensionScope.enterSupplementalCancellationSignal(previousStop, previousStopGeneration);
+                    }
+                    final boolean isPending = pendingCaught != null;
+                    final boolean hasHeldToRelease;
+                    synchronized (this) {
+                        isReaderFinished = reader.isFinished();
+                        if (isCompleted) {
+                            isComplete = true;
+                            if (!isReaderFinished) {
+                                reader.markComplete();
+                            }
+                        } else if (thrown != null && !isPending) {
+                            error.setError(thrown);
+                        }
+                        isLeaving = !isPending || pendingWait == null || isReaderFinished;
+                        if (!isLeaving) {
+                            armedWait = pendingWait;
+                            isProducing = false;
+                            hasHeldToRelease = false;
+                        } else if (held.hasHeld() || pendingWait != null || armedWait != null) {
+                            if (pendingWait != null) {
+                                armedWait = pendingWait;
+                            }
+                            isLettingGo = true;
+                            hasHeldToRelease = true;
+                        } else {
+                            isProducing = false;
+                            leaveProducer();
+                            if (isComplete && unfinishedReaders == 0) {
+                                cleanupFailure = releaseRowsOnce(cleanupFailure);
+                            }
+                            hasHeldToRelease = false;
+                        }
+                    }
+                    if (outerHeld != null && isLeaving) {
+                        outerHeld.remove(reader.producerHold);
+                    }
+                    if (hasHeldToRelease) {
+                        cleanupFailure = letGoOutsideMonitor(cleanupFailure, false);
+                    }
                     if (thrown == null) {
-                        CairoException.rethrowCleanupFailure(cleanupFailure);
+                        if (cleanupFailure != null && (!isPending || isLeaving)) {
+                            CairoException.rethrowCleanupFailure(cleanupFailure);
+                        }
                     } else if (cleanupFailure != null && cleanupFailure != thrown) {
                         Misc.foldCleanupFailure(thrown, cleanupFailure);
                     }
                 }
-                return;
+                if (isCompleted) {
+                    return !isReaderFinished;
+                }
+                if (isLeaving) {
+                    if (pendingCaught != null && !isReaderFinished) {
+                        throw pendingCaught;
+                    }
+                    return false;
+                }
+                wait.await(pendingCaught);
             }
-            if (state == BEGIN_COMPLETE) {
-                return;
+            if (state == BEGIN_COMPLETE || state == BEGIN_FINISHED) {
+                final HeldWork currentOuter = HeldWork.current();
+                if (currentOuter != null) {
+                    currentOuter.remove(reader.producerHold);
+                }
+                return state == BEGIN_COMPLETE;
             }
             wait.await();
         }
@@ -197,7 +352,7 @@ abstract class SharedRows {
         }
         if (isLast) {
             synchronized (this) {
-                assert producingReader == null && !isProducing && !isLettingGo && !held.hasHeld()
+                assert producingReader == null && !isProducing && !isLettingGo && !held.hasHeld() && armedWait == null
                         : "shared rows released with active producer state";
             }
             failure = getProducer().release(failure);
@@ -233,7 +388,7 @@ abstract class SharedRows {
             if (producingReader != reader || isComplete || isProducing) {
                 return failure;
             }
-            if (!held.hasHeld()) {
+            if (!held.hasHeld() && armedWait == null) {
                 leaveProducer();
                 return failure;
             }
@@ -241,75 +396,6 @@ abstract class SharedRows {
             isLettingGo = true;
         }
         return letGoOutsideMonitor(failure, false);
-    }
-
-    /**
-     * Decides under this monitor whether {@code reader} produces the rows, finds them already complete (marking
-     * {@code reader} complete before returning), or waits for another producing reader.
-     */
-    private synchronized int beginProducing(SharedInput<?> reader) {
-        if (isLettingGo) {
-            return BEGIN_WAIT;
-        }
-        if (error.hasError()) {
-            error.throwError();
-        }
-        if (isComplete) {
-            if (!reader.isFinished()) {
-                reader.markComplete();
-            }
-            return BEGIN_COMPLETE;
-        }
-        if (isProducing || producingReader != null && producingReader != reader) {
-            return BEGIN_WAIT;
-        }
-        producingReader = reader;
-        isProducing = true;
-        return BEGIN_PRODUCE;
-    }
-
-    private @Nullable Throwable endProducing(
-            SharedInput<?> reader,
-            @Nullable HeldWork outerHeld,
-            boolean isCompleted,
-            boolean isPending,
-            @Nullable Throwable failure
-    ) {
-        final boolean isLeaving;
-        final boolean hasHeldToRelease;
-        Throwable cleanupFailure = null;
-        synchronized (this) {
-            if (isCompleted) {
-                isComplete = true;
-                if (!reader.isFinished()) {
-                    reader.markComplete();
-                }
-            } else if (failure != null && !isPending) {
-                error.setError(failure);
-            }
-            isLeaving = !isPending || reader.isFinished();
-            if (!isLeaving) {
-                isProducing = false;
-                hasHeldToRelease = false;
-            } else if (held.hasHeld()) {
-                isLettingGo = true;
-                hasHeldToRelease = true;
-            } else {
-                isProducing = false;
-                leaveProducer();
-                if (isComplete && unfinishedReaders == 0) {
-                    cleanupFailure = releaseRowsOnce(null);
-                }
-                hasHeldToRelease = false;
-            }
-        }
-        if (outerHeld != null && isLeaving) {
-            outerHeld.remove(reader.producerHold);
-        }
-        if (hasHeldToRelease) {
-            return letGoOutsideMonitor(cleanupFailure, false);
-        }
-        return cleanupFailure;
     }
 
     private @Nullable Throwable finish(SharedInput<?> reader, @Nullable Throwable failure, boolean onlyIfIncomplete) {
@@ -325,7 +411,7 @@ abstract class SharedRows {
             final boolean isLast = --unfinishedReaders == 0;
             if (producingReader == reader) {
                 if (isProducing) {
-                    // defer leaveProducer() and (when isComplete && isLast) releaseRowsOnce() to endProducing()
+                    // defer leaveProducer() and (when isComplete && isLast) releaseRowsOnce() to complete()
                     if (isLast && !isComplete) {
                         if (isLettingGo) {
                             isStopPending = true;
@@ -336,7 +422,7 @@ abstract class SharedRows {
                     } else {
                         isStopRequired = false;
                     }
-                } else if (held.hasHeld()) {
+                } else if (held.hasHeld() || armedWait != null) {
                     isProducing = true;
                     isLettingGo = true;
                     hasHeldToRelease = true;
@@ -383,8 +469,14 @@ abstract class SharedRows {
      */
     private @Nullable Throwable letGoOutsideMonitor(@Nullable Throwable failure, boolean isStopRequired) {
         boolean isDeferredStop = isStopRequired;
+        final TaskWait waitToClose;
+        synchronized (this) {
+            waitToClose = armedWait;
+            armedWait = null;
+        }
         try {
             failure = held.letGo(failure);
+            failure = Misc.freeBestEffort(failure, waitToClose);
         } finally {
             synchronized (this) {
                 isProducing = false;
@@ -415,5 +507,41 @@ abstract class SharedRows {
             return releaseRows(failure);
         }
         return failure;
+    }
+
+    /**
+     * Task-wait sink active while a reader runs {@link #produce()}, capturing the producer's internal wait so
+     * {@link SharedRows} arms it while {@code isProducing} is true and closes it cleanly on hand-back.
+     */
+    static final class ProducerSink implements TaskWait.Sink {
+        private boolean hasOtherWork;
+        private boolean isInDriver;
+        private @Nullable TaskWait pending;
+
+        @Override
+        public void accept(TaskWait wait) {
+            assert pending == null;
+            pending = wait;
+        }
+
+        void enter(boolean isInDriver, boolean hasOtherWork) {
+            assert pending == null;
+            this.isInDriver = isInDriver;
+            this.hasOtherWork = hasOtherWork;
+        }
+
+        boolean hasOtherWork() {
+            return hasOtherWork;
+        }
+
+        boolean isInDriver() {
+            return isInDriver;
+        }
+
+        @Nullable TaskWait takePending() {
+            final TaskWait wait = pending;
+            pending = null;
+            return wait;
+        }
     }
 }

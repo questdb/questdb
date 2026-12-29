@@ -120,7 +120,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
         this.scheduler = scheduler;
         this.driverCount = driverCount;
         this.ownedRowBytes = ownedRowBytes;
-        this.window = Math.min((scan ? 4 : 2) * driverCount, 256);
+        this.window = Math.max(Math.min((scan ? 4 : 2) * driverCount, 256), 2 * driverCount);
         this.slots = new ObjList<>(window);
         for (int i = 0; i < window; i++) {
             slots.add(new Slot());

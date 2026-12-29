@@ -68,6 +68,10 @@ final class LocalSinks extends SegmentDelivery.Headless {
         return sink != null && sink.canEndInput();
     }
 
+    long enoughRows() {
+        return sink != null ? sink.enoughRows() : Long.MAX_VALUE;
+    }
+
     @Override
     public Finish finishNext(BatchDriver driver) {
         final int index = driver.getDriverIndex();

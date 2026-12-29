@@ -78,6 +78,8 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     private final BatchTraits traits;
     // the rows the consumer still reads from the output, see BatchOperator#demand
     private long demand = Long.MAX_VALUE;
+    // the rows that are enough for downstream stages and consumer, see BatchOperator#enoughRows
+    private long enoughRows = Long.MAX_VALUE;
     private @Nullable DictionaryConjuncts dictionaries;
     private int directSymbolColIndex = -1;
     private @Nullable SymbolMapReader directSymbolReader;
@@ -151,6 +153,12 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     }
 
     @Override
+    public long enoughRows(long outputRows) {
+        enoughRows = outputRows;
+        return Long.MAX_VALUE;
+    }
+
+    @Override
     public Progress execute(BatchView input, BatchView output) {
         if (isAlwaysEmpty) {
             output.setRowCount(0);
@@ -166,7 +174,7 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
             output.setRowCount(0);
             return Progress.NEED_INPUT;
         }
-        if (directSymbolTargetKey >= 0 && !isResuming
+        if (isDirectSymbolScan() && !isResuming
                 && (lateRows == null || !lateRows.isKept())
                 && (dictionaries == null || !dictionaries.isApplied())) {
             final Progress direct = tryExecuteDirectSymbolEq(input, output);
@@ -183,7 +191,7 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         final int totalRows = input.getRowCount();
         final int from = rowLo;
         final int remaining = totalRows - from;
-        final int sliceRows = isDirectBackwardSymbolEq && (lateRows == null || !lateRows.isKept()) && remaining > BatchRuntime.BATCH_ROW_COUNT
+        final int sliceRows = isDirectSymbolScan() && (lateRows == null || !lateRows.isKept()) && remaining > BatchRuntime.BATCH_ROW_COUNT
                 ? BatchRuntime.BATCH_ROW_COUNT : remaining;
         final BatchMapping selection = output.getIntList(0, sliceRows);
         if (!isResuming) {
@@ -265,51 +273,62 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         }
         rowLo = 0;
         final int target = directSymbolTargetKey;
-        boolean hasHit = false;
-        int p = minPhys;
-        final int unrolledHi = maxPhys - 3;
-        for (; p <= unrolledHi; p += 4) {
-            final long off = base + ((long) p << 2);
-            if (Unsafe.getInt(off) == target
-                    | Unsafe.getInt(off + 4) == target
-                    | Unsafe.getInt(off + 8) == target
-                    | Unsafe.getInt(off + 12) == target) {
-                hasHit = true;
+        final long stride = (long) step << 2;
+        long ptr = base + ((long) firstPhys << 2);
+        int r = from;
+        final int unrolledEnd = rows - 3;
+        int firstHit = -1;
+        for (; r < unrolledEnd; r += 4, ptr += stride << 2) {
+            if (Unsafe.getInt(ptr) == target) {
+                firstHit = r;
+                break;
+            }
+            if (Unsafe.getInt(ptr + stride) == target) {
+                firstHit = r + 1;
+                ptr += stride;
+                break;
+            }
+            if (Unsafe.getInt(ptr + (stride << 1)) == target) {
+                firstHit = r + 2;
+                ptr += stride << 1;
+                break;
+            }
+            if (Unsafe.getInt(ptr + stride * 3) == target) {
+                firstHit = r + 3;
+                ptr += stride * 3;
                 break;
             }
         }
-        if (!hasHit) {
-            for (; p <= maxPhys; p++) {
-                if (Unsafe.getInt(base + ((long) p << 2)) == target) {
-                    hasHit = true;
+        if (firstHit < 0) {
+            for (; r < rows; r++, ptr += stride) {
+                if (Unsafe.getInt(ptr) == target) {
+                    firstHit = r;
                     break;
                 }
             }
         }
-        if (!hasHit) {
+        if (firstHit < 0) {
             isInputPending = false;
             output.setRowCount(0);
             return Progress.NEED_INPUT;
         }
-        final long stride = (long) step << 2;
-        long ptr = base + ((long) firstPhys << 2);
-        int r = from;
-        for (; r < rows; r++, ptr += stride) {
-            if (Unsafe.getInt(ptr) == target) {
-                break;
-            }
-        }
-        final long cap = Math.max(1L, Math.min(demand, BatchRuntime.BATCH_ROW_COUNT));
+        r = firstHit;
+        final long cap = Math.max(1L, Math.min(Math.min(demand, enoughRows), BatchRuntime.BATCH_ROW_COUNT));
         final int initCap = (int) Math.min(rows - r, cap);
         final BatchMapping selection = output.getIntList(0, initCap);
         selection.clear();
-        int matched = 0;
-        for (; r < rows; r++, ptr += stride) {
-            if (Unsafe.getInt(ptr) == target) {
-                selection.add(r);
-                if (++matched >= cap) {
-                    r++;
-                    break;
+        selection.add(r);
+        r++;
+        ptr += stride;
+        int matched = 1;
+        if (matched < cap) {
+            for (; r < rows; r++, ptr += stride) {
+                if (Unsafe.getInt(ptr) == target) {
+                    selection.add(r);
+                    if (++matched >= cap) {
+                        r++;
+                        break;
+                    }
                 }
             }
         }
@@ -398,7 +417,17 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
             this.isAlwaysEmpty = checkAllMissingSymbols(input, executionContext);
             if (isAlwaysEmpty) {
                 this.executionContext = executionContext;
-                this.isPredicateOpen = false;
+                if (predicate instanceof NativePredicate np) {
+                    if (np.hasOpenTimeInputs()) {
+                        predicate.open(input, executionContext);
+                        this.isPredicateOpen = true;
+                    } else {
+                        this.isPredicateOpen = false;
+                    }
+                } else {
+                    predicate.open(input, executionContext);
+                    this.isPredicateOpen = true;
+                }
                 return;
             }
         } else {
@@ -462,6 +491,7 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         }
         failure = predicate.releaseScratch(failure, retainScratch);
         demand = Long.MAX_VALUE;
+        enoughRows = Long.MAX_VALUE;
         directSymbolColIndex = -1;
         directSymbolReader = null;
         directSymbolTargetKey = -1;
@@ -502,6 +532,10 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
             ((NativePredicate) predicate).completeOpen(input, executionContext);
             isPredicateOpen = true;
         }
+    }
+
+    private boolean isDirectSymbolScan() {
+        return directSymbolTargetKey >= 0 && Math.min(demand, enoughRows) < BatchRuntime.BATCH_ROW_COUNT;
     }
 
     private boolean checkAllMissingSymbols(SymbolTableSource source, SqlExecutionContext context) {
@@ -701,22 +735,22 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
      */
     @Override
     public boolean isApart() {
-        return isInputPending || dictionaries != null && dictionaries.isApplied() || lateRows != null && lateRows.isKept();
+        return isDirectSymbolScan() || isInputPending || dictionaries != null && dictionaries.isApplied() || lateRows != null && lateRows.isKept();
     }
 
     @Override
     public boolean isDeferredOpen() {
-        return !isPredicateOpen;
+        return !isAlwaysEmpty && !isPredicateOpen;
     }
 
     @Override
     public boolean isNative() {
-        return !isDirectBackwardSymbolEq && (isPredicateOpen ? predicate.getKernelState() != 0 : predicate instanceof NativePredicate np && np.isSelfContained());
+        return !isAlwaysEmpty && (isPredicateOpen ? predicate.getKernelState() != 0 : predicate instanceof NativePredicate np && np.isSelfContained());
     }
 
     @Override
     public boolean readsLongBatches() {
-        return isDirectBackwardSymbolEq && configuredDictionaries == null || predicate.readsLongBatches();
+        return isDirectSymbolScan() && configuredDictionaries == null || predicate.readsLongBatches();
     }
 
     @Override

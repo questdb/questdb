@@ -1354,7 +1354,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 final int threshold = 16_384;
                 for (String key : new String[]{"far", "k"}) {
                     for (int rows : new int[]{999, threshold - 1, threshold, 80_000}) {
-                        final String sql = "SELECT t.id, b.w FROM t JOIN (SELECT * FROM big WHERE k <= " + rows + ") b ON t." + key + " = b." + key;
+                        final String sql = "SELECT t.id, b.w FROM (SELECT * FROM t WHERE id > 0) t JOIN (SELECT * FROM big WHERE k <= " + rows + ") b ON t." + key + " = b." + key;
                         isPartitioned.set(false);
                         assertParallelMatchesLegacy(compiler, context, sql);
                         Assert.assertEquals(sql, rows >= threshold, isPartitioned.get());
@@ -3228,7 +3228,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                 }
                 return id;
             });
-            final String sql = "SELECT t.id, w.c, y.id FROM t JOIN (SELECT * FROM w WHERE see_w(j) >= 0) w ON t.j = w.j"
+            final String sql = "SELECT t.id, w.c, y.id FROM (SELECT * FROM t WHERE id > 0) t JOIN (SELECT * FROM w WHERE see_w(j) >= 0) w ON t.j = w.j"
                     + " JOIN (SELECT * FROM y WHERE fail_y(id) > 0) y ON w.c = y.c";
             final QueryEngine previousEngine = context.getQueryEngine();
             try {

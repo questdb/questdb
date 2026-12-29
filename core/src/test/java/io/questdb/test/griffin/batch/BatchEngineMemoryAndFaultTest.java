@@ -3821,13 +3821,14 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
                 "SELECT m.id, s.id, s.st, s.ip FROM m LT JOIN s ON (n) TOLERANCE 20s WHERE s.id IS NULL OR s.id <> m.id",
                 "SELECT m.id, s.id, s.late FROM m ASOF JOIN (s WHERE k <> 'b') s ON (k) TOLERANCE 5s WHERE s.id IS NULL OR s.id > 0",
                 "SELECT m.id, m.k, m.sy, s.id FROM m ASOF JOIN s ON m.k = s.k AND m.sy = s.k WHERE s.id IS NULL OR s.id > 0",
-                // a sub-query, whose rows one driver sweeps and several collect
+                // parallel non-table sub-queries (Ordered Build on 4 workers) and single-stream LIMIT sub-queries (sweep)
+                "SELECT m.id, s.id, s.v, s.a FROM m ASOF JOIN ((SELECT * FROM s WHERE id % 2 = 0 UNION ALL SELECT * FROM s WHERE id % 2 = 1 ORDER BY ts) TIMESTAMP(ts)) s ON (k)",
+                "SELECT m.id, s.id, s.v FROM m ASOF JOIN ((SELECT * FROM s WHERE id % 2 = 0 UNION ALL SELECT * FROM s WHERE id % 2 = 1 ORDER BY ts) TIMESTAMP(ts)) s",
+                "SELECT m.id, s.id, s.v, s.g FROM m ASOF JOIN ((SELECT * FROM s WHERE id % 2 = 0 UNION ALL SELECT * FROM s WHERE id % 2 = 1 ORDER BY ts) TIMESTAMP(ts)) s ON (n) TOLERANCE 10s",
                 "SELECT m.id, s.id, s.v, s.a FROM m ASOF JOIN (SELECT * FROM s LIMIT 7_000) s ON (k)",
-                "SELECT m.id, s.id, s.v FROM m ASOF JOIN (SELECT * FROM s LIMIT 7_000) s",
-                "SELECT m.id, s.id, s.v, s.g FROM m ASOF JOIN (SELECT * FROM s LIMIT 7_000) s ON (n) TOLERANCE 10s",
                 // each master row reads the key of the slave row 5 seconds before it
                 "SELECT me.id, se.id, se.v FROM me ASOF JOIN se ON (n) TOLERANCE 10s WHERE se.id IS NULL OR se.id > 0",
-                "SELECT me.id, se.id, se.v FROM me ASOF JOIN (SELECT * FROM se LIMIT 6_000) se ON (n) TOLERANCE 10s"
+                "SELECT me.id, se.id, se.v FROM me ASOF JOIN ((SELECT * FROM se WHERE id % 2 = 0 UNION ALL SELECT * FROM se WHERE id % 2 = 1 ORDER BY ts) TIMESTAMP(ts)) se ON (n) TOLERANCE 10s"
         };
         final CustomisableRunnable joins = (engine, compiler, context) -> {
             createTemporalPayloads(engine, context);
@@ -3842,7 +3843,8 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
                     assertParallelMatchesLegacy(compiler, context, sql);
                 }
                 for (String sql : asofs) {
-                    assertPlanLine(compiler, context, sql, sql.contains(" LT JOIN ") ? "Lt Join" : "Asof Join", workers);
+                    final int expectedWorkers = sql.contains(" LIMIT ") ? 1 : workers;
+                    assertPlanLine(compiler, context, sql, sql.contains(" LT JOIN ") ? "Lt Join" : "Asof Join", expectedWorkers);
                     assertParallelMatchesLegacy(compiler, context, sql);
                 }
                 if (pass == 0) {

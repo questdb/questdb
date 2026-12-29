@@ -74,6 +74,11 @@ final class RoundsInput extends ResultInput implements PipelineSink {
     }
 
     @Override
+    public long enoughRows() {
+        return kernel.enoughRows();
+    }
+
+    @Override
     public boolean canOpenLate() {
         return true;
     }

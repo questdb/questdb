@@ -361,8 +361,8 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
                             "(SELECT ts, k, sym, max(id) rid FROM b SAMPLE BY 4s)"
                     },
                     {
-                            "(SELECT ts, k, sym, id rid FROM b LIMIT 4_000)",
-                            "(SELECT ts, k, sym, id rid FROM b LIMIT 4_000)"
+                            "((SELECT ts, k, sym, id rid FROM b WHERE id % 2 = 0 UNION ALL SELECT ts, k, sym, id rid FROM b WHERE id % 2 = 1 ORDER BY ts) TIMESTAMP(ts))",
+                            "((SELECT ts, k, sym, id rid FROM b WHERE id % 2 = 0 UNION ALL SELECT ts, k, sym, id rid FROM b WHERE id % 2 = 1 ORDER BY ts) TIMESTAMP(ts))"
                     },
                     // Unsorted GROUP BY output: BATCH sorts by ts in Ordered Build, matching LEGACY with explicit ORDER BY ts
                     {
@@ -660,15 +660,18 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
         runOnWorkers(4, (engine, compiler, context, runtime) -> {
             engine.execute("CREATE TABLE ml AS (SELECT x id, (x % 16)::INT k, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
             engine.execute("CREATE TABLE mr AS (SELECT x id, (x % 16)::INT k, rpad(x::VARCHAR, 256, 'z') wide, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(30_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
-            engine.execute("CREATE TABLE mr_med AS (SELECT x id, (x % 16)::INT k, rpad(x::VARCHAR, 32, 'z') med, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(40_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
-            engine.execute("CREATE TABLE mr_med_unord AS (SELECT * FROM mr_med ORDER BY id * 7_919 % 40_009)", context);
+            engine.execute("CREATE TABLE mr_med AS (SELECT x id, (x % 16)::INT k, rpad(x::VARCHAR, 32, 'z') med, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(50_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            engine.execute("CREATE TABLE mr_med_unord AS (SELECT * FROM mr_med ORDER BY id * 7_919 % 50_021)", context);
+
+            final String mrMedOrderedSubquery = "(SELECT id, k, med, ts FROM mr_med WHERE now() >= 0)";
+            final String mrWideOrderedSubquery = "(SELECT id, abs(k) k, wide, ts FROM mr)";
 
             // 1a) In-order fanned-out left + 40k-row right under 512 KiB limit: AdaptiveAsofSource falls back
             //     at open time to streaming BatchAsofSweep (O(distinct keys) memory) and SUCCEEDS without OOM!
             //     Reuse the SAME compiled factory across tight limit -> unlimited -> generous limit -> tight limit.
             for (String joinKind : new String[]{"ASOF JOIN", "LT JOIN"}) {
                 final String buildSql = "SELECT count(), max(length(r.med)) FROM (SELECT * FROM ml LIMIT 5_000) l "
-                        + joinKind + " (SELECT id, k, med, ts FROM mr_med LIMIT 40_000) r ON (k)";
+                        + joinKind + " " + mrMedOrderedSubquery + " r ON (k)";
                 final String plan = explainBatch(compiler, context, buildSql);
                 assertPlanContainsLine(plan, "Ordered Build", 4);
                 final String expectedBuild = rows(compiler, context, QueryEngine.LEGACY, buildSql);
@@ -687,7 +690,7 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
 
             // 1b) Wide 256B VARCHAR right (30k rows -> ~9 MiB Ordered Build) under 2 MiB limit succeeds via Sweep fallback
             final String wideFallbackSql = "SELECT count(), max(length(r.wide)) FROM (SELECT * FROM ml LIMIT 5_000) l "
-                    + "ASOF JOIN (SELECT id, k, wide, ts FROM mr LIMIT 30_000) r ON (k)";
+                    + "ASOF JOIN " + mrWideOrderedSubquery + " r ON (k)";
             final String expectedWideFallback = rows(compiler, context, QueryEngine.LEGACY, wideFallbackSql);
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L << 20);
             try {
@@ -722,7 +725,7 @@ public class BatchSubqueryAsofTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
             final String aggFallbackSql = "SELECT count(), max(length(r.med)) FROM (SELECT * FROM ml LIMIT 5_000) l "
-                    + "ASOF JOIN (SELECT id, k, med, ts FROM mr_med LIMIT 40_000) r ON (k)";
+                    + "ASOF JOIN " + mrMedOrderedSubquery + " r ON (k)";
             final String expectedAggFallback = rows(compiler, context, QueryEngine.LEGACY, aggFallbackSql);
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512L << 10);
             try {

@@ -982,7 +982,7 @@ final class MorselScheduler extends MorselSchedulerTrailingPadding implements Mo
             return;
         }
         if (window < Integer.MAX_VALUE && next > consumed) {
-            final int wakeThreshold = Math.max(1, window >>> 2);
+            final int wakeThreshold = Math.min(Math.max(1, window >>> 2), 16);
             if (freeSlots < wakeThreshold) {
                 return;
             }

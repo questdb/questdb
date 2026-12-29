@@ -55,6 +55,8 @@ import org.jetbrains.annotations.Nullable;
 final class BatchWindowJoin implements BatchOperator {
     // a row per master row, with the aggregates of its window
     static final BatchTraits TRAITS = BatchTraits.sameRows().secondInput().demandTransparent();
+    // Each left row aggregates a window of right rows; cut morsels finer when left has < MIN_MORSEL_ROWS.
+    private static final int WINDOW_WORK_FACTOR = 32;
     private final WindowJoinLayout layout;
     // the rows of the master as the kernel reads them, with the bounds of their windows
     private final NativeBatch master;
@@ -167,6 +169,16 @@ final class BatchWindowJoin implements BatchOperator {
     @Override
     public SymbolTable getSymbolTable(int columnIndex) {
         return columnIndex < masterColumnCount ? input.getSymbolTable(columnIndex) : symbols.getQuick(columnIndex - masterColumnCount);
+    }
+
+    @Override
+    public boolean hasCostlyRows() {
+        return !layout.isEmptied();
+    }
+
+    @Override
+    public int morselWorkFactor() {
+        return layout.isEmptied() ? 1 : WINDOW_WORK_FACTOR;
     }
 
     @Override

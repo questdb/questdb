@@ -194,7 +194,9 @@ public final class HandedOutInput extends SharedInput<HandedOutRows> {
      */
     boolean takeRows() {
         isDemanded = true;
-        complete();
+        if (!complete()) {
+            return false;
+        }
         segment.throwIfFailed();
         return isPrepared;
     }

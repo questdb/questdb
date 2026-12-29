@@ -209,6 +209,11 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
     }
 
     @Override
+    public long enoughRows() {
+        return canEndInput && rowBound > 0 ? rowBound : Long.MAX_VALUE;
+    }
+
+    @Override
     public void close() {
         final Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(release(null), keysDesc), directSlab);
         destroy();

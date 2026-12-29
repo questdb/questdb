@@ -987,8 +987,9 @@ public final class BatchPlanGenerator {
      * {@code HashGroupBy} without local sinks.
      */
     private boolean collectsGroups(AggregatePlan aggregate, DriverRows rows) {
+        final boolean isParallelOrShared = rows.getDrivers() > 1 || rows.isShared() || sharedResults.isProducer(aggregate);
         if (GroupSpec.isMorselOrdered(aggregate)) {
-            if (rows.getDrivers() > 1 || rows.isShared() || sharedResults.isProducer(aggregate)) {
+            if (isParallelOrShared) {
                 return rows.fixMorsels();
             }
             if (GroupSpec.isMorselRounded(aggregate)) {
@@ -996,7 +997,10 @@ public final class BatchPlanGenerator {
             }
             return false;
         }
-        return rows.getDrivers() > 1 || rows.isShared() || sharedResults.isProducer(aggregate);
+        if (isParallelOrShared) {
+            return true;
+        }
+        return !rows.isFannedOut() && rows.getStages().size() > 0 && !BatchAggregatePlanner.canStream(aggregate);
     }
 
     /**
@@ -1014,7 +1018,9 @@ public final class BatchPlanGenerator {
                 return fusedGroups(rows, aggregate, fused, base);
             }
         }
-        final int drivers = state.parallelism().getDrivers();
+        final int inputDrivers = rows.getDrivers();
+        final int drivers = inputDrivers > 1 ? state.parallelism().getDrivers() : 1;
+        final boolean isParallelOrShared = inputDrivers > 1 || rows.isShared();
         final LimitPlan aggLimit = lowering.aggregateGroupLimit(aggregate);
         final GroupSpec spec = GroupSpec.of(aggregate, rows.metadata(), aggLimit == null ? state.rowNumbers.get(aggregate) : null);
         final PhysicalHashGroups groups = aggLimit != null
@@ -1028,9 +1034,9 @@ public final class BatchPlanGenerator {
             throw th;
         }
         final ExplainNode label = explainer.explain(aggregate);
-        if (groups.getSpec().isMorselOrdered()) {
+        if (groups.getSpec().isMorselOrdered() && isParallelOrShared) {
             label.note("merges the partial states of the morsels in scan order");
-        } else if (drivers > 1) {
+        } else if (inputDrivers > 1) {
             label.note("merges partial groups");
         }
         if (!aggregate.isSingleGroup() && (drivers > 1 || sharedResults.isProducer(aggregate) || feedsSharedProducer(base, top))) {
@@ -1075,7 +1081,7 @@ public final class BatchPlanGenerator {
      * emits the merged distinct group count in O(1) without retaining partitions or reading keys back out.
      */
     private PlanRows countedGroups(DriverRows rows, AggregatePlan inner, AggregatePlan outer, int base, int top) throws SqlException {
-        final int drivers = state.parallelism().getDrivers();
+        final int drivers = rows.getDrivers();
         final PhysicalHashGroups groups = new PhysicalHashGroups(GroupSpec.ofCountOnly(inner, rows.metadata()));
         final PhysicalSegment segment;
         try {
@@ -1127,7 +1133,7 @@ public final class BatchPlanGenerator {
      * {@code HashGroupsReader}.
      */
     private PlanRows fusedGroups(DriverRows rows, AggregatePlan inner, FusedGroupMatch match, int base) throws SqlException {
-        final int drivers = state.parallelism().getDrivers();
+        final int drivers = rows.getDrivers();
         final PhysicalHashGroups groups = match.groups;
         final PhysicalSegment segment;
         try {

@@ -304,12 +304,11 @@ public final class JoinStepRules {
      * The input that relational step {@code index} builds, whose rows its probes keep nothing of the order of: the plan's
      * choice, which follows a hint, or the slave where the plan has none; without a hint, the master of a RIGHT step without
      * keys, whose rows follow the slave's order. A step the plan leaves to the input that reports fewer rows as the
-     * execution opens, see {@link BuildSide#smaller}, builds the slave where one of them reports none, as the rows of a
-     * step before it do, or where its residual waits, which only the driver of the step's consumer evaluates. A step that
-     * marks its rows for a later one builds its slave, whose unmatched rows are those without a master row.
-     * <p>
-     * Which input is the smaller one when it cannot tell its rows, behind a filter, a GROUP BY or a join, is for the
-     * optimiser to estimate from statistics, which it does not have: until then the leading hint decides.
+     * execution opens, see {@link BuildSide#SMALLER}, falls back to the slave when the master reports none (as behind a
+     * filter, GROUP BY, or earlier step), when the slave is an unordered or aggregated source rather than an ordered scan
+     * or row-reporting input, or when its residual waits, which only the driver of the step's consumer evaluates; when the
+     * master reports its count and the slave is a filtered ordered scan, {@link JoinSides} builds the master if it is small.
+     * A step that marks its rows for a later one builds its slave, whose unmatched rows are those without a master row.
      */
     public static BuildSide buildSide(ObjList<JoinInput> steps, int index, ObjIntHashMap<LogicalPlan> observedCache) {
         final JoinInput step = steps.getQuick(index);
@@ -320,13 +319,17 @@ public final class JoinStepRules {
             return BuildSide.MASTER;
         }
         if (step.getBuildSide() == BuildSide.SMALLER) {
-            // only the first step reads its master from an input, which reports its rows
+            final LogicalPlan master = steps.getQuick(0).getInput();
+            final LogicalPlan slave = step.getInput();
+            // only the first step reads its master from an input, which reports its rows; JoinSides handles
+            // the master knowing its count (FEW_ROWS threshold) when the slave is a filtered scan, while an
+            // unordered GROUP BY slave or a filtered master against an unfiltered slave builds the slave directly
             return index == 1
-                    && canReportRows(steps.getQuick(0).getInput(), false)
-                    && canReportRows(step.getInput(), false)
+                    && canReportRows(master, false)
+                    && (canReportRows(slave, false) || isOrderedBoundSource(slave))
                     && canProbeInParallel(stepFilter(step))
-                    && !hasObservedDrivingPlan(steps.getQuick(0).getInput(), observedCache)
-                    && !hasObservedDrivingPlan(step.getInput(), observedCache)
+                    && !hasObservedDrivingPlan(master, observedCache)
+                    && !hasObservedDrivingPlan(slave, observedCache)
                     ? BuildSide.SMALLER : BuildSide.SLAVE;
         }
         return step.getBuildSide() == BuildSide.MASTER ? BuildSide.MASTER : BuildSide.SLAVE;
@@ -490,7 +493,7 @@ public final class JoinStepRules {
      * {@code TimeStepPlanner#algorithm}.
      */
     public static StepChoice choose(ObjList<JoinInput> steps, int index, Parallelism parallelism, @Nullable String chainReason,
-                             @Nullable StepAlgorithm timeAlgorithm, boolean isLimited, ObjIntHashMap<LogicalPlan> observedCache) {
+                             @Nullable StepAlgorithm timeAlgorithm, boolean isLimited, boolean isBrief, ObjIntHashMap<LogicalPlan> observedCache) {
         final JoinInput step = steps.getQuick(index);
         final JoinKind kind = step.getJoinType();
         final boolean isTimeSeries = kind.isTemporal() || step.isMarkout();
@@ -503,7 +506,9 @@ public final class JoinStepRules {
                     : hasObservedDrivingStep(steps, index, observedCache)
                             || hasObservedDrivingPlan(step.getInput(), observedCache)
                             ? "passes its consumer's demand to an earlier step that cannot run in parallel"
-                    : timeAlgorithm == StepAlgorithm.SERIAL ? "streams rows for a small LIMIT" : null;
+                    : timeAlgorithm == StepAlgorithm.SERIAL
+                            ? (isBrief ? "streams rows for a small LIMIT" : "sweeps ordered inputs without materializing the right side")
+                            : null;
             return new StepChoice(timeAlgorithm, reason != null ? parallelism.serial(reason) : parallelism.parallel(null));
         }
         final StepAlgorithm algorithm = isTimeSeries ? StepAlgorithm.SERIAL
@@ -566,6 +571,31 @@ public final class JoinStepRules {
     private static boolean isColumn(OutputSchema rows, ColumnExpression column) {
         final int index = rows.getColumnIndexById(column.getColumnId());
         return index >= 0 && rows.getColumnType(index) == column.getDataType();
+    }
+
+    /**
+     * Whether {@code plan} reads from ordered scan/table-function source(s) (possibly filtered, projected, sorted,
+     * limited, or unioned) without passing through an unordered aggregate or relational join.
+     */
+    private static boolean isOrderedBoundSource(LogicalPlan plan) {
+        LogicalPlan node = plan;
+        while (true) {
+            switch (node) {
+                case ProjectPlan _, FilterPlan _, SortPlan _, WindowPlan _, LimitPlan _ -> node = node.inputAt(0);
+                case ScanPlan _, FunctionSourcePlan _ -> {
+                    return true;
+                }
+                case GuardedReadPlan guarded -> {
+                    return isOrderedBoundSource(guarded.getFiltered()) && isOrderedBoundSource(guarded.getOpen());
+                }
+                case SetOperationPlan setOp -> {
+                    return isOrderedBoundSource(setOp.getLeft()) && isOrderedBoundSource(setOp.getRight());
+                }
+                default -> {
+                    return false;
+                }
+            }
+        }
     }
 
     /**

@@ -333,6 +333,11 @@ public final class NativeExpression implements QuietCloseable {
         return hasFixedSizeOutputs;
     }
 
+    /** Whether opening this expression reads runtime slots or server columns that can fail at open time. */
+    boolean hasOpenTimeInputs() {
+        return bindings.getSlots().size() > 0 || bindings.hasServerColumns();
+    }
+
     /**
      * The state of one driver of an execution that evaluates {@code expressions}, as values of {@code types}, see
      * {@link #of}, over rows of {@code input}, which the caller owns, over the program of the node whose build compiles

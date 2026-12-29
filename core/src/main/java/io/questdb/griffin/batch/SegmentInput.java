@@ -49,6 +49,8 @@ public interface SegmentInput extends QuietCloseable {
     int FIXED_MORSEL_COUNT = 64;
     // the fewest rows of a morsel cut for a small table so tiny tables stay on one driver
     int MIN_MORSEL_ROWS = 8 * BatchRuntime.BATCH_ROW_COUNT;
+    // floor for costly per-row operators (such as HORIZON or WINDOW JOIN) so tiny tables stay on one driver
+    int MIN_COSTLY_MORSEL_ROWS = 64;
     // the morsels a driver gets of a small table so none holds up the others
     int MORSELS_PER_DRIVER = 4;
 
@@ -58,11 +60,29 @@ public interface SegmentInput extends QuietCloseable {
      * on {@code driverCount}.
      */
     static int morselRows(long rows, int morselRows, int driverCount, boolean hasFixedMorsels) {
+        return morselRows(rows, morselRows, driverCount, hasFixedMorsels, 1);
+    }
+
+    /**
+     * Sizes the morsels of {@code rows} rows for {@code driverCount} drivers up to {@code morselRows}, scaling down
+     * {@link #MIN_MORSEL_ROWS} by {@code workFactor} (clamped at {@link #MIN_COSTLY_MORSEL_ROWS}) when an operator
+     * amplifies per-row work (e.g. HORIZON or WINDOW JOIN).
+     */
+    static int morselRows(long rows, int morselRows, int driverCount, boolean hasFixedMorsels, int workFactor) {
         if (rows < 0 || (!hasFixedMorsels && driverCount <= 1)) {
             return morselRows;
         }
-        final int minRows = Math.min(MIN_MORSEL_ROWS, morselRows);
+        final int minFloor = workFactor > 1
+                ? Math.max(MIN_COSTLY_MORSEL_ROWS, MIN_MORSEL_ROWS / workFactor)
+                : MIN_MORSEL_ROWS;
+        final int minRows = Math.min(minFloor, morselRows);
         final long parts = hasFixedMorsels ? FIXED_MORSEL_COUNT : (long) MORSELS_PER_DRIVER * driverCount;
+        if (workFactor > 1 && minRows < BatchRuntime.BATCH_ROW_COUNT) {
+            final long target = Numbers.ceilDiv(rows, parts);
+            if (target <= BatchRuntime.BATCH_ROW_COUNT) {
+                return (int) Math.clamp(target, minRows, morselRows);
+            }
+        }
         return BatchRuntime.toBatches(rows / parts, minRows, morselRows);
     }
 
@@ -303,6 +323,15 @@ public interface SegmentInput extends QuietCloseable {
     long reportedSize();
 
     /**
+     * Whether batches served by this input keep their underlying native pages pinned until released, see
+     * {@link BatchSource#retainsNativePages()}.
+     */
+    default boolean retainsNativePages() {
+        final MorselScan scan = getScan();
+        return scan != null && scan.hasMappedPages();
+    }
+
+    /**
      * How a consumer keeps the rows of the input by locator, or null where no consumer can.
      */
     default @Nullable RowRetention rowRetention() {
@@ -341,6 +370,13 @@ public interface SegmentInput extends QuietCloseable {
      */
     default int sizeMorsels(int morselRows, int driverCount) {
         return BatchRuntime.BATCH_ROW_COUNT;
+    }
+
+    /**
+     * As {@link #sizeMorsels(int, int)}, scaling the minimum morsel floor by {@code workFactor} for costly per-row stages.
+     */
+    default int sizeMorsels(int morselRows, int driverCount, int workFactor) {
+        return sizeMorsels(morselRows, driverCount);
     }
 
     /**

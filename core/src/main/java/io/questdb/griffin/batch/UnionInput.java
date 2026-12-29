@@ -406,9 +406,14 @@ final class UnionInput implements SegmentInput {
      */
     @Override
     public int sizeMorsels(int morselRows, int driverCount) {
+        return sizeMorsels(morselRows, driverCount, 1);
+    }
+
+    @Override
+    public int sizeMorsels(int morselRows, int driverCount, int workFactor) {
         int limit = 0;
         for (int i = 0, n = branches.size(); i < n; i++) {
-            limit = Math.max(limit, branches.getQuick(i).rows.sizeMorsels(morselRows, driverCount));
+            limit = Math.max(limit, branches.getQuick(i).rows.sizeMorsels(morselRows, driverCount, workFactor));
         }
         return limit;
     }

@@ -51,6 +51,13 @@ interface RoundsKernel extends QuietCloseable {
     }
 
     /**
+     * See {@link io.questdb.griffin.batch.PipelineSink#enoughRows()}.
+     */
+    default long enoughRows() {
+        return Long.MAX_VALUE;
+    }
+
+    /**
      * Counts the parts of the output, which follow each other, once every round ended.
      */
     int countParts();

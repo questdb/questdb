@@ -39,6 +39,7 @@ import io.questdb.griffin.optimiser.RuntimeFilterCatalog.RuntimeFilterPlan;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
+import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -277,7 +278,9 @@ final class RuntimeFilterRegistry {
             final boolean isGrouped = groupedForLate.contains(target);
             final boolean canPrunePartitions = target.canPrunePartitions();
             final boolean canPruneRowGroups = target.canPruneRowGroups() && isParquetRead;
-            final boolean isSingleLate = target.canLateFilter() && !isGrouped && (isParquetRead || !isNativeTextKey(colType));
+            final boolean isSingleLate = target.canLateFilter() && !isGrouped
+                    && !isDirectKeySetSemiScan(target, isParquetRead)
+                    && (isParquetRead || !isNativeTextKey(colType));
             if (!canPrunePartitions && !canPruneRowGroups && !isSingleLate) {
                 continue;
             }
@@ -522,6 +525,33 @@ final class RuntimeFilterRegistry {
         return alias != null ? alias + "." + colName : colName.toString();
     }
 
+    /**
+     * A native scan with no residual filter feeding a direct KeySet SEMI join probes the same hash set once in the
+     * join stage; adding a Level-3 dynamic filter on the scan would hash-probe every row twice without pruning Parquet
+     * pages. Level-1 partition pruning and Parquet row-group/page pruning remain active.
+     */
+    private static boolean isDirectKeySetSemiScan(ConsumerTarget target, boolean isParquetRead) {
+        if (isParquetRead || target.getPlacement() != Placement.LEAF_SCAN) {
+            return false;
+        }
+        final RuntimeFilterPlan rf = target.getFilter();
+        if (rf.getProducerStepPosition() != 1) {
+            return false;
+        }
+        final JoinPlan join = rf.getProducerJoin();
+        final JoinInput step = join.getOrderedInputs().getQuick(1);
+        if (step.getJoinType() != JoinKind.SEMI
+                || step.getMatchFilter() != null
+                || step.getSlaveFilter() != null
+                || step.getPostJoinFilter() != null
+                || step.getJoinedRowFilter() != null) {
+            return false;
+        }
+        final LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
+        return master == target.getTargetPlan()
+                && (!(master instanceof ScanPlan scan) || scan.getResidual() == null);
+    }
+
     private static boolean isNativeTextKey(int colType) {
         final int tag = ColumnType.tagOf(colType);
         return tag == ColumnType.VARCHAR || tag == ColumnType.STRING;
@@ -543,7 +573,8 @@ final class RuntimeFilterRegistry {
             if (colIdx < 0) {
                 return false;
             }
-            if (group.getPlacement() == Placement.LEAF_SCAN && !member.canLateFilter()) {
+            if (group.getPlacement() == Placement.LEAF_SCAN
+                    && (!member.canLateFilter() || isDirectKeySetSemiScan(member, isParquetRead))) {
                 return false;
             }
             if (!isParquetRead && isNativeTextKey(schema.getColumnType(colIdx))) {
@@ -592,7 +623,9 @@ final class RuntimeFilterRegistry {
                 if (target.canPrunePartitions() || (target.canPruneRowGroups() && isParquet)) {
                     return true;
                 }
-                if (target.canLateFilter() && !isCoveredByActiveComposite(target, isParquet) && (isParquet || !isNativeTextKey(colType))) {
+                if (target.canLateFilter() && !isCoveredByActiveComposite(target, isParquet)
+                        && !isDirectKeySetSemiScan(target, isParquet)
+                        && (isParquet || !isNativeTextKey(colType))) {
                     return true;
                 }
             }

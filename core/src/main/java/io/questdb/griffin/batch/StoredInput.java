@@ -64,8 +64,7 @@ public final class StoredInput extends SharedInput<StoredRows> {
      */
     @Override
     public int prepare(int phase, SegmentPreparation.Host host) {
-        complete();
-        if (rows.getPartCount() == 0) {
+        if (!complete() || rows.getPartCount() == 0) {
             return phase + 1;
         }
         if (rows.getPartCount() == 1 || host.getActiveDriverCount() == 1) {

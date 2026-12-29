@@ -106,9 +106,9 @@ public final class DriverPipeline extends StageChain {
     /**
      * Hands the next output batch of the driver to {@code sink}, the local sink of its lane.
      */
-    Step advanceLocal(Consumer<BatchView> sink) {
+    Step advanceLocal(Consumer<BatchView> sink, long enoughRows) {
         assert outputs.size() == operators.size();
-        return drive(sink, outputs, Long.MAX_VALUE, Long.MAX_VALUE) == Step.END ? Step.END : Step.NO_OUTPUT;
+        return drive(sink, outputs, Long.MAX_VALUE, enoughRows) == Step.END ? Step.END : Step.NO_OUTPUT;
     }
 
     public void beginOpen(BatchOpen open) throws SqlException {
@@ -185,7 +185,20 @@ public final class DriverPipeline extends StageChain {
     }
 
     boolean hasAlwaysEmptyInputStage() {
-        return lateRows.size() == 0 && operators.size() > 0 && operators.getQuick(0).isAlwaysEmpty();
+        if (lateRows.size() != 0) {
+            return false;
+        }
+        for (int i = 0, n = operators.size(); i < n; i++) {
+            final BatchOperator op = operators.getQuick(i);
+            if (op.isAlwaysEmpty()) {
+                return true;
+            }
+            final BatchTraits traits = op.traits();
+            if (!traits.isStream() || traits.evaluation() != BatchTraits.Evaluation.AHEAD) {
+                return false;
+            }
+        }
+        return false;
     }
 
     /**

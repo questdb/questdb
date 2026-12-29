@@ -249,7 +249,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     {"SELECT k, sum(v) s FROM d" + filter + " GROUP BY k", "Partial Group By"},
                     {"SELECT k, sum((v % 10)::DECIMAL(4, 0)) s FROM d" + filter + " GROUP BY k", "Partial Group By"},
                     {"SELECT count(), sum(v) FROM d" + filter, "Partial Group By"},
-                    {"SELECT u.v, d.id FROM u JOIN (SELECT * FROM d" + filter + ") d ON u.k = d.k", "Hash Build"}
+                    {"SELECT u.v, d.id FROM (SELECT * FROM u WHERE v > 0) u JOIN (SELECT * FROM d" + filter + ") d ON u.k = d.k", "Hash Build"}
             };
             try {
                 for (String[] query : ordered) {

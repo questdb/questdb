@@ -70,6 +70,13 @@ public final class HeldWork {
     }
 
     /**
+     * Returns the active {@link HeldWork} scope on the current fiber or thread, or null.
+     */
+    static @Nullable HeldWork current() {
+        return SCOPE.get().current;
+    }
+
+    /**
      * Makes {@code next} the active scope on the current fiber or thread and returns the previous one.
      */
     static @Nullable HeldWork enter(@Nullable HeldWork next) {

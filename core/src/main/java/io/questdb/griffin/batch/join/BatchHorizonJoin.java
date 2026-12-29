@@ -209,6 +209,16 @@ final class BatchHorizonJoin implements BatchOperator {
     }
 
     @Override
+    public boolean hasCostlyRows() {
+        return offsetCount > 1;
+    }
+
+    @Override
+    public int morselWorkFactor() {
+        return Math.max(1, offsetCount);
+    }
+
+    @Override
     public boolean hasSmallSecondInput() {
         for (int i = 0, n = slaves.size(); i < n; i++) {
             if (!slaves.getQuick(i).isSmall()) {

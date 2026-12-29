@@ -70,8 +70,7 @@ public final class BatchLease implements QuietCloseable, Consumer<BatchView> {
             if (rowError == null) {
                 rowError = new AsyncQueryErrorState();
             }
-            rowError.clear();
-            rowError.setError(error.buildException());
+            rowError.copyFrom(error);
             view.clearEncodedBlock();
             view.setRowCount(0);
             view.setRowError(rowError);

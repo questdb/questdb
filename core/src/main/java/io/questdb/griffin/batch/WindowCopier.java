@@ -145,11 +145,11 @@ final class WindowCopier implements QuietCloseable {
         }
         Throwable failure = null;
         try {
-            for (int wi = 0, wn = windows.size(); wi < wn; wi++) {
-                tryReleaseWindow(view, columnCount, rowCount, windows.getQuick(wi));
-            }
             if (hasIndexedNonWindow) {
                 tryDensifySparseColumns(view, columnCount, rowCount);
+            }
+            for (int wi = 0, wn = windows.size(); wi < wn; wi++) {
+                tryReleaseWindow(view, columnCount, rowCount, windows.getQuick(wi));
             }
             view.retainColumns(lease);
         } catch (Throwable th) {

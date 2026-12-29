@@ -238,13 +238,25 @@ final class NativeSetLowering {
         // the WHEN values as keys, null for one no key equals, and the comparisons of those that are none
         final ObjList<Function> keys = new ObjList<>(count);
         final ObjList<FunctionExpression> equalities = new ObjList<>(count);
-        // the key as a call reads it more than once; a FLOAT is looked up as a DOUBLE
-        int operand = scope.lower(key);
-        if (ColumnType.tagOf(keyType) == ColumnType.FLOAT) {
-            scope.argument(operand);
-            operand = writer.call(ScalarLowering.Operation.CAST.name(), flags, ColumnType.DOUBLE, 1);
+        // the key as a call reads it more than once; a FLOAT is looked up as a DOUBLE.
+        // Skip LET for a direct input column so SWITCH_KEY reads the column directly and Rust builds a
+        // per-symbol lookup table instead of falling back to row-by-row text comparison.
+        final boolean isDirectColumn = key instanceof ColumnExpression column
+                && ColumnType.tagOf(keyType) != ColumnType.FLOAT
+                && scope.bindings().getLocal(column) < 0
+                && scope.input().getColumnIndexById(column.getColumnId()) >= 0;
+        int operand = -1;
+        final ColumnExpression local;
+        if (isDirectColumn) {
+            local = (ColumnExpression) key;
+        } else {
+            operand = scope.lower(key);
+            if (ColumnType.tagOf(keyType) == ColumnType.FLOAT) {
+                scope.argument(operand);
+                operand = writer.call(ScalarLowering.Operation.CAST.name(), flags, ColumnType.DOUBLE, 1);
+            }
+            local = scope.bindings().local(operand, keyType, key.getPosition());
         }
-        final ColumnExpression local = scope.bindings().local(operand, keyType, key.getPosition());
         Throwable primary = null;
         try {
             for (int i = 0; i < count; i++) {
@@ -290,7 +302,7 @@ final class NativeSetLowering {
                 equalities.add(equality);
             }
             final int body = chooseFrom(0, call, flags, local, keys, equalities, otherwise, scope);
-            return writer.let(operand, body, flags);
+            return isDirectColumn ? body : writer.let(operand, body, flags);
         } catch (Throwable th) {
             primary = th;
             throw th;

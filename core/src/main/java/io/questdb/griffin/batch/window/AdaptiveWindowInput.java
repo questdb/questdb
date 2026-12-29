@@ -79,6 +79,7 @@ final class AdaptiveWindowInput extends EitherInput {
     private final SegmentRows upstreamRows;
     private int activeDrivers;
     private @Nullable PlanAnalysis analysis;
+    private boolean isChosen;
     private boolean isSegmentOpen;
     private boolean isStored;
     private boolean isUpstreamOpen;
@@ -117,6 +118,7 @@ final class AdaptiveWindowInput extends EitherInput {
         isSegmentOpen = false;
         isUpstreamOpen = true;
         activeDrivers = segment.getDriverCount();
+        isChosen = false;
         analysis = PlanAnalysis.of(open.getExecutionContext());
         upstreamRows.beginOpen(open);
         open.then(chooseAndOpenStep);
@@ -149,6 +151,7 @@ final class AdaptiveWindowInput extends EitherInput {
             }
         }
         analysis = null;
+        isChosen = false;
         if (isSegmentOpen) {
             isSegmentOpen = false;
             isUpstreamOpen = false;
@@ -170,8 +173,14 @@ final class AdaptiveWindowInput extends EitherInput {
         }
     }
 
+    @Override
+    protected boolean isChosen() {
+        return isChosen;
+    }
+
     private void chooseAndOpen(BatchOpen open) throws SqlException {
         isStored = shouldUseStored(open.getExecutionContext());
+        isChosen = true;
         if (isStored) {
             isSegmentOpen = true;
             storedInput.beginOpenWithOpenRows(open);
@@ -273,6 +282,11 @@ final class AdaptiveWindowInput extends EitherInput {
         @Override
         public int prepare(int phase, SegmentPreparation.Host host) {
             return upstreamHost.prepare(phase, host);
+        }
+
+        @Override
+        public boolean retainsNativePages() {
+            return false;
         }
 
         private final class StreamedReader extends PipelineSource {

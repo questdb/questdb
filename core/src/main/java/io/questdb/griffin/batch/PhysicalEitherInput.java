@@ -51,6 +51,11 @@ public abstract class PhysicalEitherInput extends PhysicalSegmentInput {
     public abstract void addTo(PipelineGraph graph, int reader, boolean isCollected);
 
     @Override
+    public boolean fixMorsels() {
+        return first.getInput().fixMorsels() && second.getInput().fixMorsels();
+    }
+
+    @Override
     protected final SegmentInput build(ExecutionScope scope, int driver) throws SqlException {
         SegmentRows firstRows = null;
         SegmentRows secondRows = null;

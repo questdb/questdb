@@ -162,6 +162,7 @@ public final class BatchView implements QuietCloseable {
         } else if (buffer == null || buffer.allocation.isShared()) {
             // a batch that still reads the buffer keeps it, and the view writes another
             if (buffer != null) {
+                buffers.setQuick(index, null);
                 CairoException.rethrowCleanupFailure(buffer.allocation.release(null));
             }
             buffer = localCache != null ? localCache.takeColumn(type) : null;
@@ -213,6 +214,7 @@ public final class BatchView implements QuietCloseable {
             }
         } else if (list == null || list.allocation.isShared()) {
             if (list != null) {
+                intLists.setQuick(index, null);
                 CairoException.rethrowCleanupFailure(list.allocation.release(null));
             }
             list = localCache != null ? localCache.takeMapping() : null;

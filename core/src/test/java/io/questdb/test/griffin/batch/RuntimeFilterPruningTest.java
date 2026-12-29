@@ -1911,14 +1911,14 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
 
             // 1. AdaptiveAsofSource (Item 3A) + outer RF:
             //    - Unlimited / generous budget runs primary parallel Ordered Build (no fallback note).
-            //    - Tight MemoryTracker limit (768 KiB -> budget = 384 KiB < 3,500 * ~280B right build) ACTUALLY enters
+            //    - Tight MemoryTracker limit (768 KiB -> budget = 384 KiB < 4,000 * 172B right build) ACTUALLY enters
             //      AdaptiveAsofSource fallback (BatchAsofSweep) with outer RF attached while leaving headroom for direct_io!
             final String asofOuterRf = """
                     SELECT /*+ leading(a d) runtime_filter */ a.id, a.k, a.rval, length(a.rpad) rlen, d.tag
                     FROM (
                         SELECT l.id, l.k, r.rval, r.rpad, l.ts
                         FROM (SELECT id, k, ts FROM rf_ts_l LIMIT 3_000) l
-                        ASOF JOIN (SELECT ts, k, rval, rpad FROM rf_ts_r LIMIT 3_500) r ON (k)
+                        ASOF JOIN (SELECT ts, abs(k) k, rval, rpad FROM rf_ts_r WHERE rid <= 3_500) r ON (k)
                     ) a
                     JOIN rf_ts_dim d ON a.k = d.k
                     """;

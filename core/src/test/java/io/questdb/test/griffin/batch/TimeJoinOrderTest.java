@@ -114,9 +114,13 @@ public class TimeJoinOrderTest extends AbstractCairoTest {
                     final String projected = sql.replace("$s", "(SELECT ts, k, g, id + 0 id FROM s)");
                     TestUtils.assertEquals(projected, expected, rows(compiler, context, QueryEngine.BATCH, projected, "id"));
                     assertPlan(compiler, context, projected, " Join Frame Lookup", "Ordered Build");
-                    // a non-table in-order right sweeps for brief left LIMITs and builds in parallel for non-brief lefts
+                    // a single-stream ordered LIMIT right sweeps without materializing an Ordered Build
+                    final String limitRight = sql.replace("$s", "(SELECT * FROM s LIMIT 6_000)");
+                    TestUtils.assertEquals(limitRight, expected, rows(compiler, context, QueryEngine.BATCH, limitRight, "id"));
+                    assertPlan(compiler, context, limitRight, " Join Sweep", "Ordered Build");
+                    // a parallel in-order non-table right sweeps for brief left LIMITs and builds in parallel for non-brief lefts
                     final boolean isBriefLeft = left.equals("(m LIMIT 3)") || left.equals("(m WHERE id < 0 LIMIT 5)");
-                    final String nonTable = sql.replace("$s", "(SELECT * FROM s LIMIT 6_000)");
+                    final String nonTable = sql.replace("$s", "((SELECT * FROM s WHERE id % 2 = 0 UNION ALL SELECT * FROM s WHERE id % 2 = 1 ORDER BY ts) TIMESTAMP(ts))");
                     TestUtils.assertEquals(nonTable, expected, rows(compiler, context, QueryEngine.BATCH, nonTable, "id"));
                     if (isBriefLeft) {
                         assertPlan(compiler, context, nonTable, " Join Sweep", "Ordered Build");
@@ -131,9 +135,10 @@ public class TimeJoinOrderTest extends AbstractCairoTest {
                 }
             }
             // a step after one that the drivers of a scan run is theirs, too: computed table projection uses Frame Lookup,
-            // while a true non-table right uses Ordered Build
+            // a single-stream LIMIT right sweeps, and a parallel non-table right uses Ordered Build
             assertPlan(compiler, context, "SELECT m.id, s.id sid, r.id rid FROM m ASOF JOIN s ASOF JOIN (SELECT ts, id + 0 id FROM s) r", " Join Frame Lookup", "Ordered Build");
-            assertPlan(compiler, context, "SELECT m.id, s.id sid, r.id rid FROM m ASOF JOIN s ASOF JOIN (SELECT * FROM s LIMIT 6_000) r", "Ordered Build", " Join Sweep");
+            assertPlan(compiler, context, "SELECT m.id, s.id sid, r.id rid FROM m ASOF JOIN s ASOF JOIN (SELECT * FROM s LIMIT 6_000) r", " Join Sweep", "Ordered Build");
+            assertPlan(compiler, context, "SELECT m.id, s.id sid, r.id rid FROM m ASOF JOIN s ASOF JOIN ((SELECT * FROM s WHERE id % 2 = 0 UNION ALL SELECT * FROM s WHERE id % 2 = 1 ORDER BY ts) TIMESTAMP(ts)) r", "Ordered Build", " Join Sweep");
         });
     }
 
@@ -286,10 +291,12 @@ public class TimeJoinOrderTest extends AbstractCairoTest {
             final CairoEngine engine = context.getCairoEngine();
             engine.execute("CREATE TABLE l AS (SELECT x id, (x * 1_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
             engine.execute("CREATE TABLE r AS (SELECT x id, (x * 1_000)::TIMESTAMP ts FROM long_sequence(1_000_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            // Use LIMIT 1_000_000 on ASOF/LT so the right side genuinely builds an Ordered Build (a plain
-            // projection over table r now uses Frame Lookup and never materializes all 1M rows).
+            engine.execute("CREATE TABLE r_empty (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            // Use an ordered UNION ALL on ASOF/LT so the right side genuinely builds an Ordered Build (a plain
+            // projection over table r uses Frame Lookup, and a single-stream LIMIT sweeps without materializing all 1M rows).
             final String wide = "(SELECT id, ts, rpad(id::VARCHAR, 200, 'x') t FROM r)";
-            final String wideSubquery = "(SELECT id, ts, rpad(id::VARCHAR, 200, 'x') t FROM r LIMIT 1_000_000)";
+            final String wideSubquery = "((SELECT id, ts, rpad(id::VARCHAR, 200, 'x') t FROM r"
+                    + " UNION ALL SELECT id, ts, rpad(id::VARCHAR, 200, 'x') t FROM r_empty ORDER BY ts) TIMESTAMP(ts))";
             for (String join : new String[]{
                     "SELECT max(length(r.t)) n, max(r.id) id FROM $l l ASOF JOIN " + wideSubquery + " r",
                     "SELECT max(length(r.t)) n, max(r.id) + 1 id FROM $l l LT JOIN " + wideSubquery + " r",

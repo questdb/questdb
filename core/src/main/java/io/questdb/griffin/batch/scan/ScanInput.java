@@ -186,14 +186,30 @@ public final class ScanInput implements SegmentInput {
      */
     @Override
     public int sizeMorsels(int morselRows, int driverCount) {
+        return sizeMorsels(morselRows, driverCount, 1);
+    }
+
+    @Override
+    public int sizeMorsels(int morselRows, int driverCount, int workFactor) {
         if (scan.isIndexed()) {
             final long rows = hasFixedMorsels || !scan.hasMappedPages() ? -1 : scan.estimateRows();
-            return rows < 0 ? morselRows : BatchRuntime.toBatches(rows / INDEXED_MORSEL_COUNT, Math.min(MIN_MORSEL_ROWS, morselRows), morselRows);
+            if (rows < 0) {
+                return morselRows;
+            }
+            if (workFactor > 1) {
+                return SegmentInput.morselRows(rows, morselRows, driverCount, false, workFactor);
+            }
+            return BatchRuntime.toBatches(rows / INDEXED_MORSEL_COUNT, Math.min(MIN_MORSEL_ROWS, morselRows), morselRows);
         }
         if (!hasFixedMorsels && !scan.hasMappedPages()) {
-            return driverCount <= 1 ? Integer.MAX_VALUE : morselRows;
+            if (driverCount <= 1) {
+                return Integer.MAX_VALUE;
+            }
+            return workFactor > 1
+                    ? SegmentInput.morselRows(scan.estimateRows(), morselRows, driverCount, false, workFactor)
+                    : morselRows;
         }
-        return SegmentInput.morselRows(scan.estimateRows(), morselRows, driverCount, hasFixedMorsels);
+        return SegmentInput.morselRows(scan.estimateRows(), morselRows, driverCount, hasFixedMorsels, workFactor);
     }
 
     /**

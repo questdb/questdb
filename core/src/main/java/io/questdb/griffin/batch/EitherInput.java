@@ -64,6 +64,11 @@ public abstract class EitherInput implements SegmentInput {
     }
 
     @Override
+    public final boolean canOpenLate() {
+        return isChosen() ? chosen().canOpenLate() : first.canOpenLate() && second.canOpenLate();
+    }
+
+    @Override
     public final boolean canOverlap() {
         return chosen().canOverlap();
     }
@@ -183,6 +188,11 @@ public abstract class EitherInput implements SegmentInput {
     }
 
     @Override
+    public final boolean retainsNativePages() {
+        return isChosen() ? chosen().retainsNativePages() : first.retainsNativePages() && second.retainsNativePages();
+    }
+
+    @Override
     public final long rowBound() {
         return chosen().rowBound();
     }
@@ -200,6 +210,11 @@ public abstract class EitherInput implements SegmentInput {
     @Override
     public final int sizeMorsels(int morselRows, int driverCount) {
         return chosen().sizeMorsels(morselRows, driverCount);
+    }
+
+    @Override
+    public final int sizeMorsels(int morselRows, int driverCount, int workFactor) {
+        return chosen().sizeMorsels(morselRows, driverCount, workFactor);
     }
 
     @Override
@@ -221,6 +236,11 @@ public abstract class EitherInput implements SegmentInput {
      * The input of the execution, one of the two, also before it chose them.
      */
     public abstract SegmentInput chosen();
+
+    /**
+     * Whether the open execution has chosen a branch.
+     */
+    protected abstract boolean isChosen();
 
     /**
      * Whether the chosen branch has {@code phase}, which only the other branch may have.
@@ -390,6 +410,11 @@ public abstract class EitherInput implements SegmentInput {
         }
 
         @Override
+        public boolean retainsNativePages() {
+            return rows.retainsNativePages();
+        }
+
+        @Override
         public long rowBound() {
             return rows.rowBound();
         }
@@ -407,6 +432,11 @@ public abstract class EitherInput implements SegmentInput {
         @Override
         public int sizeMorsels(int morselRows, int driverCount) {
             return rows.sizeMorsels(morselRows, driverCount);
+        }
+
+        @Override
+        public int sizeMorsels(int morselRows, int driverCount, int workFactor) {
+            return rows.sizeMorsels(morselRows, driverCount, workFactor);
         }
 
         @Override

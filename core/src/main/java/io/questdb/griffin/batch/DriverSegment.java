@@ -150,7 +150,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private final RecordMetadata metadata;
     // how the plan delivers the output to the consumer
     private final BatchDelivery plannedDelivery;
-    private final boolean retainsNativePages;
     private final LoneMorselScheduler loneScheduler = new LoneMorselScheduler();
     private final SegmentRows rows;
     private final FiberCancellationSignal stopSignal = new FiberCancellationSignal();
@@ -284,7 +283,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         // a consumer that reads the frames of the scan passes no gate
         this.isFrameProjection = isScanOutput && !scan.isIndexed() && traits.isProjection() && spec.getGates().size() == 0;
         this.isFrameColumnSelection = isFrameProjection && traits.isColumnSelection();
-        this.retainsNativePages = isScanOutput && scan.hasMappedPages() && traits.isStream();
         this.hasPhases = rows.getPhaseCount() > 1;
         this.handedInput = rows.getHandedInput();
         final int driverCount = rows.getDriverCount();
@@ -1782,7 +1780,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     @Override
     public boolean retainsNativePages() {
-        return retainsNativePages;
+        return rows.retainsNativePages();
     }
 
     boolean isStopped() {

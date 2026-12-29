@@ -199,7 +199,7 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
 
     private @Nullable Throwable freeRows(@Nullable Throwable failure) {
         if (countActiveDriverHandles() > 1) {
-            failure = ParallelFree.runBestEffort(executionContext, drivers.size(), freeDriverRows, failure);
+            failure = ParallelFree.runBestEffort(executionContext, drivers.size(), drivers.size(), freeDriverRows, failure);
         } else {
             for (int i = 0, n = drivers.size(); i < n; i++) {
                 drivers.getQuick(i).freeRows();
@@ -626,7 +626,7 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
                             final int parts = Math.toIntExact(NativeWindow.freePartCount(exec));
                             if (parts > 1 && NativeWindow.partBytes(exec) >= ParallelFree.MIN_BYTES) {
                                 freeExec = exec;
-                                failure = ParallelFree.runBestEffort(context, parts, freePart, failure);
+                                failure = ParallelFree.runBestEffort(context, drivers.size(), parts, freePart, failure);
                             }
                         } catch (Throwable th) {
                             failure = Misc.foldCleanupFailure(failure, th);

@@ -122,9 +122,11 @@ final class DriverJoinPlanner {
         final BuildRowNumbers.Build numbered = numbers != null ? numbers.getBuild(position) : null;
         final int drivers = choice.stage().workers();
         final BuildSide plannedSide = JoinStepRules.buildSide(steps, position, state.observedDrivingPlans);
-        final boolean isRederivedBuildSide = drivers == 1 && state.parallelism().getDrivers() == 1
-                && !isCountingRows && numbered == null
+        final boolean isRederivedBuildSide = !isCountingRows && numbered == null
+                && (drivers == 1 && state.parallelism().getDrivers() == 1
+                || !isOrdered && drivers == state.parallelism().getDrivers())
                 && !feedsSharedProducer(join)
+                && !isDrivingSerial(steps, position)
                 && plannedSide != BuildSide.SMALLER
                 && JoinStepRules.canRederiveBuildSide(steps, position, state.observedDrivingPlans);
         final BuildSide side = isRederivedBuildSide
@@ -209,7 +211,10 @@ final class DriverJoinPlanner {
                     }
                     master = slave = null;
                     sidesHandle = sides.getHandle();
-                    rows = new DriverRows(generator, sides, join, joined, drivers, "restores probe order");
+                    final String probeOrder = isRederivedBuildSide
+                            ? (isExplainMasterBuilt ? slaveRows.getOrder() : masterRows.getOrder())
+                            : "restores probe order";
+                    rows = new DriverRows(generator, sides, join, joined, drivers, probeOrder);
                     final PhysicalJoinSides sidesRef = sides;
                     sides = null;
                     segment = new PhysicalSegment(generator.configuration,
@@ -310,13 +315,14 @@ final class DriverJoinPlanner {
             if (numbered != null) {
                 numbers.setBuild(numbered, build, rows, null);
             }
-            if (sidesHandle == null) {
-                final ExplainNode buildNode = generator.joinSteps.explainBuild(step, builtOutput, isExplainMasterBuilt, summary, isCountingRows, build.isParallel() ? state.parallelism().getDrivers() : 1);
+            if (sidesHandle == null || isRederivedBuildSide) {
+                final int buildWorkers = sidesHandle != null ? drivers : (build.isParallel() ? state.parallelism().getDrivers() : 1);
+                final ExplainNode buildNode = generator.joinSteps.explainBuild(step, builtOutput, isExplainMasterBuilt, summary, isCountingRows, buildWorkers);
                 if (rfBuildDetail != null) {
                     buildNode.detail("dynamic filter build", rfBuildDetail);
                 }
                 build.show(buildNode);
-                if (step.getJoinType() == JoinKind.INNER) {
+                if (sidesHandle == null && step.getJoinType() == JoinKind.INNER) {
                     rows.addEqualColumns(step, builtOutput);
                 }
             }

@@ -53,6 +53,7 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
     private final EitherInput.Rows master;
     private final SegmentInput probed;
     private final EitherInput.Rows slave;
+    private boolean isChosen;
     private boolean isMasterBuilt;
 
     /**
@@ -105,6 +106,7 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
 
     private void choose(BatchOpen open) {
         isMasterBuilt = chooseMasterBuilt(master.get().rowBound(), slave.get().preDynamicFilterReportedSize(), isPlannedMasterBuilt);
+        isChosen = true;
     }
 
     /**
@@ -123,6 +125,7 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
         @Override
         public void beginOpen(BatchOpen open) throws SqlException {
             if (!isBuilt) {
+                isChosen = false;
                 master.get().beginOpen(open);
                 open.then(openSlaveStep);
                 open.then(chooseStep);
@@ -146,7 +149,11 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
 
         @Override
         public @Nullable Throwable release(@Nullable Throwable failure) {
-            return isBuilt ? failure : slave.release(master.release(failure));
+            if (isBuilt) {
+                return failure;
+            }
+            isChosen = false;
+            return slave.release(master.release(failure));
         }
 
         @Override
@@ -157,6 +164,11 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
         @Override
         public Rows chosen() {
             return isMasterBuilt == isBuilt ? master : slave;
+        }
+
+        @Override
+        protected boolean isChosen() {
+            return JoinSides.this.isChosen;
         }
 
         private void openSlave(BatchOpen open) throws SqlException {

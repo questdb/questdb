@@ -67,14 +67,18 @@ final class ParkedPageEvictor {
     }
 
     void evictParkedPages(@Nullable QueryBudget.Handle budgetHandle) {
-        BatchDriver singleDriver = null;
-        QueryTaskGroup.Task singleTask = null;
-        ObjList<BatchDriver> multiDrivers = null;
-        ObjList<QueryTaskGroup.Task> multiTasks = null;
-        synchronized (monitor) {
-            if (holdingCount > 0) {
+        final int n = states.length;
+        int scanFrom = 0;
+        while (scanFrom < n) {
+            BatchDriver driverToEvict = null;
+            QueryTaskGroup.Task taskToEvict = null;
+            synchronized (monitor) {
+                if (holdingCount == 0) {
+                    return;
+                }
                 final QueryBudget budget = budgetHandle != null ? budgetHandle.getBudget() : null;
-                for (int i = 0, n = states.length; i < n; i++) {
+                while (scanFrom < n) {
+                    final int i = scanFrom++;
                     final byte state = states[i];
                     if ((state & (STATE_HOLDING_PAGES | STATE_EVICTING_PAGES)) != STATE_HOLDING_PAGES) {
                         continue;
@@ -89,28 +93,15 @@ final class ParkedPageEvictor {
                         continue;
                     }
                     states[i] = (byte) (state | STATE_EVICTING_PAGES);
-                    if (singleTask == null) {
-                        singleDriver = driver;
-                        singleTask = task;
-                    } else {
-                        if (multiTasks == null) {
-                            multiDrivers = new ObjList<>(n);
-                            multiTasks = new ObjList<>(n);
-                            multiDrivers.add(singleDriver);
-                            multiTasks.add(singleTask);
-                        }
-                        multiDrivers.add(driver);
-                        multiTasks.add(task);
-                    }
+                    driverToEvict = driver;
+                    taskToEvict = task;
+                    break;
                 }
             }
-        }
-        if (multiTasks != null) {
-            for (int i = 0, n = multiTasks.size(); i < n; i++) {
-                multiDrivers.getQuick(i).evictParkedPagesInPlace(multiTasks.getQuick(i));
+            if (taskToEvict == null) {
+                return;
             }
-        } else if (singleTask != null) {
-            singleDriver.evictParkedPagesInPlace(singleTask);
+            driverToEvict.evictParkedPagesInPlace(taskToEvict);
         }
     }
 
