@@ -216,7 +216,11 @@ final class NullExtendedFilterCopy implements OptimiserPass {
      */
     private BoundExpression combineCopies(BoundExpression copy, BoundExpression predicate) throws SqlException {
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            return combineCopies(combineCopies(copy, call.argumentAt(0)), call.argumentAt(1));
+            BoundExpression combined = copy;
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                combined = combineCopies(combined, call.argumentAt(i));
+            }
+            return combined;
         }
         final BoundExpression conjunctCopy = context.getRewriter().copy(predicate);
         return context.getRewriter().combineConjunction(copy, conjunctCopy, conjunctCopy.getPosition());

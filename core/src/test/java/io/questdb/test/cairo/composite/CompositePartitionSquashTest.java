@@ -688,6 +688,10 @@ public class CompositePartitionSquashTest extends AbstractCairoTest {
         Assert.assertTrue("fixture produced nothing to fold", siblingsBefore > 1);
         final String before = fingerprintOfDay();
         final long rowsBefore = rowsOfDay();
+        long seqTxnBefore = -1;
+        for (int i = 0; i < siblingsBefore; i++) {
+            seqTxnBefore = Math.max(seqTxnBefore, seqTxnOfSibling(i));
+        }
 
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 1);
         // A row in a LATER day, so the commit touches nothing in the day under test and only its
@@ -704,6 +708,8 @@ public class CompositePartitionSquashTest extends AbstractCairoTest {
         );
         Assert.assertEquals("the fold changed the day's row count", rowsBefore, rowsOfDay());
         Assert.assertEquals("the fold changed the day's rows or their order", before, fingerprintOfDay());
+        // Not the later commit's: the fold changes none of the day's rows.
+        Assert.assertEquals("the fold changed the day's seqTxn", seqTxnBefore, seqTxnOfSibling(0));
         assertDayReadsBack();
     }
 

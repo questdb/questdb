@@ -55,7 +55,9 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.ColumnPurgeTask;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TableModel;
@@ -71,6 +73,8 @@ import org.junit.Test;
 
 import java.io.File;
 import java.util.Arrays;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -184,6 +188,131 @@ public class FuzzRunnerTest extends AbstractCairoTest {
             }
             Assert.assertFalse(staleFile.exists());
             assertQuery("SELECT x FROM t").noLeakCheck().expectSize().returns("x\n2\n");
+        });
+    }
+
+    @Test
+    public void testApplyManyWalParallelDoesNotLivelockWhenRepublishMakesNoProgress() throws Exception {
+        // When an external holder keeps a WAL table writer locked, ApplyWal2TableJob bumps
+        // unpublishedWalTxnCount on each attempt without advancing writerTxn. applyManyWalParallel()
+        // must stop bypassing sequencerCheckMinInterval once fallback rescans make no progress.
+        setProperty(PropertyKey.CAIRO_WAL_SEQUENCER_CHECK_MIN_INTERVAL, 60_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, -1);
+        assertMemoryLeak(() -> {
+            createWalTable("locked_parallel");
+            final TableToken targetToken = engine.verifyTableName("locked_parallel");
+            execute("INSERT INTO locked_parallel VALUES ('initial', 'value', 0)");
+            drainWalQueue();
+
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final CountDownLatch finished = new CountDownLatch(1);
+            final FuzzRunner runner = newRunner();
+            final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
+            transactions.add(new ObjList<>());
+            final Thread drainer = new Thread(() -> {
+                try {
+                    runner.applyManyWalParallel(transactions, new Rnd(), "locked_parallel", false, true);
+                } catch (Throwable th) {
+                    error.compareAndSet(null, th);
+                } finally {
+                    Path.clearThreadLocals();
+                    finished.countDown();
+                }
+            });
+            drainer.setDaemon(true);
+
+            final boolean isFinishedWhileLocked;
+            boolean isDrainerStarted = false;
+            try {
+                try (TableWriter ignored = engine.getWriter(targetToken, "external_lock")) {
+                    execute("INSERT INTO locked_parallel VALUES ('blocked', 'value', 1)");
+                    drainer.start();
+                    isDrainerStarted = true;
+                    isFinishedWhileLocked = finished.await(5, TimeUnit.SECONDS);
+                }
+            } finally {
+                if (isDrainerStarted && finished.await(30, TimeUnit.SECONDS)) {
+                    drainer.join();
+                }
+            }
+
+            Assert.assertFalse("drainer did not stop after external lock release", drainer.isAlive());
+            TestUtils.rethrowFirst(error);
+            Assert.assertTrue(
+                    "applyManyWalParallel() livelocked while table writer remained locked",
+                    isFinishedWhileLocked
+            );
+
+            // Once the external lock releases, a subsequent drain applies the deferred row.
+            drainWalQueue();
+            assertQuery("SELECT sym FROM locked_parallel ORDER BY sym").expectSize().returns("sym\nblocked\ninitial\n");
+        });
+    }
+
+    @Test
+    public void testApplyManyWalParallelDrainsAfterRepublishWithinCheckMinInterval() throws Exception {
+        // Set a large sequencer check min interval so CheckWalTransactionsJob throttles any
+        // rescan after its startup scan. applyManyWalParallel() must still drain transactions
+        // committed after notifyWalTxnRepublisher() instead of returning early.
+        setProperty(PropertyKey.CAIRO_WAL_SEQUENCER_CHECK_MIN_INTERVAL, 60_000);
+        // Disable background compaction sweeps so only apply threads' CheckWalTransactionsJob scans _txn.
+        setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, -1);
+        final AtomicBoolean isTargetTxnHidden = new AtomicBoolean();
+        final Set<Long> targetScanThreads = ConcurrentHashMap.newKeySet();
+        final AtomicReference<String> targetTxnSuffix = new AtomicReference<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean exists(LPSZ path) {
+                final String suffix = targetTxnSuffix.get();
+                if (isTargetTxnHidden.get() && suffix != null && Utf8s.endsWithAscii(path, suffix)) {
+                    targetScanThreads.add(Thread.currentThread().threadId());
+                    return false;
+                }
+                return super.exists(path);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createWalTable("republish_drain");
+            final TableToken targetToken = engine.verifyTableName("republish_drain");
+            // Apply an initial row so targetToken has seqTxn == 1 (>= 1); after notifyWalTxnRepublisher()
+            // resets writerTxn to UNINITIALIZED (-1), subsequent commits return false from notifyOnCommit().
+            execute("INSERT INTO republish_drain VALUES ('ingest', 'value', 0)");
+            drainWalQueue();
+            targetTxnSuffix.set(Files.SEPARATOR + targetToken.getDirName() + Files.SEPARATOR + TableUtils.TXN_FILE_NAME);
+
+            // Reset targetToken's tracker to uninitialized and hide its _txn while counting initial
+            // scans: each of the 4 apply threads runs CheckWalTransactionsJob once on startup,
+            // records lastScanMs = now, and checks targetToken/_txn. Once all 4 threads check it,
+            // every apply thread has visited targetToken and throttles rescans for 60s.
+            engine.notifyWalTxnRepublisher(targetToken);
+            isTargetTxnHidden.set(true);
+
+            final FuzzRunner runner = newRunner();
+            ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
+            transactions.add(new ObjList<>());
+
+            try {
+                runner.applyManyWalParallel(transactions, new Rnd(), "republish_drain", false, true, () -> {
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                    while (targetScanThreads.size() < 4) {
+                        Assert.assertTrue(
+                                "apply threads did not finish initial scans [targetScanThreads=" + targetScanThreads.size() + "]",
+                                System.nanoTime() < deadline
+                        );
+                        Os.pause();
+                    }
+                    isTargetTxnHidden.set(false);
+                    Assert.assertEquals(4, targetScanThreads.size());
+                    // Reset target's tracker to UNINITIALIZED and bump unpublishedWalTxnCount.
+                    // Subsequent commits return false from notifyOnCommit() and rely on CheckWalTransactionsJob.
+                    engine.notifyWalTxnRepublisher(targetToken);
+                    TestUtils.unchecked(() -> execute("INSERT INTO republish_drain VALUES ('after_republish', 'value', 1)"));
+                });
+            } finally {
+                isTargetTxnHidden.set(false);
+            }
+
+            assertQuery("SELECT sym FROM republish_drain ORDER BY sym").expectSize().returns("sym\nafter_republish\ningest\n");
         });
     }
 
@@ -348,6 +477,118 @@ public class FuzzRunnerTest extends AbstractCairoTest {
             for (String tableName : new String[]{"non_wal", "wal", "parallel"}) {
                 assertQuery("SELECT x FROM " + tableName).noLeakCheck().expectSize().returns("x\n2\n");
             }
+        });
+    }
+
+    @Test
+    public void testApplyWalDoesNotLivelockWhenRepublishMakesNoProgress() throws Exception {
+        // When an external holder keeps a WAL table writer locked, ApplyWal2TableJob bumps
+        // unpublishedWalTxnCount on each attempt without advancing writerTxn. applyWal()'s
+        // drainWalQueue() must stop bypassing sequencerCheckMinInterval once fallback rescans
+        // make no progress.
+        setProperty(PropertyKey.CAIRO_WAL_SEQUENCER_CHECK_MIN_INTERVAL, 60_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, -1);
+        assertMemoryLeak(() -> {
+            createWalTable("locked_single");
+            final TableToken targetToken = engine.verifyTableName("locked_single");
+            execute("INSERT INTO locked_single VALUES ('initial', 'value', 0)");
+            drainWalQueue();
+
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final CountDownLatch finished = new CountDownLatch(1);
+            final FuzzRunner runner = newRunner();
+            final Thread drainer = new Thread(() -> {
+                try {
+                    runner.applyWal(new ObjList<>(), "locked_single", 1, new Rnd());
+                } catch (Throwable th) {
+                    error.compareAndSet(null, th);
+                } finally {
+                    Path.clearThreadLocals();
+                    finished.countDown();
+                }
+            });
+            drainer.setDaemon(true);
+
+            final boolean isFinishedWhileLocked;
+            boolean isDrainerStarted = false;
+            try {
+                try (TableWriter ignored = engine.getWriter(targetToken, "external_lock")) {
+                    execute("INSERT INTO locked_single VALUES ('blocked', 'value', 1)");
+                    drainer.start();
+                    isDrainerStarted = true;
+                    isFinishedWhileLocked = finished.await(5, TimeUnit.SECONDS);
+                }
+            } finally {
+                if (isDrainerStarted && finished.await(30, TimeUnit.SECONDS)) {
+                    drainer.join();
+                }
+            }
+
+            Assert.assertFalse("drainer did not stop after external lock release", drainer.isAlive());
+            TestUtils.rethrowFirst(error);
+            Assert.assertTrue(
+                    "applyWal() livelocked while table writer remained locked",
+                    isFinishedWhileLocked
+            );
+
+            // Once the external lock releases, a subsequent drain applies the deferred row.
+            newRunner().applyWal(new ObjList<>(), "locked_single", 1, new Rnd());
+            assertQuery("SELECT sym FROM locked_single ORDER BY sym").expectSize().returns("sym\nblocked\ninitial\n");
+        });
+    }
+
+    @Test
+    public void testApplyWalDrainsAfterRepublishWithinCheckMinInterval() throws Exception {
+        // Set a large sequencer check min interval so CheckWalTransactionsJob throttles any
+        // rescan after its initial scan. applyWal()'s drainWalQueue() must still drain
+        // transactions committed after notifyWalTxnRepublisher().
+        setProperty(PropertyKey.CAIRO_WAL_SEQUENCER_CHECK_MIN_INTERVAL, 60_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, -1);
+        assertMemoryLeak(() -> {
+            createWalTable("probe");
+            createWalTable("republish_single");
+            final TableToken probeToken = engine.verifyTableName("probe");
+            final TableToken targetToken = engine.verifyTableName("republish_single");
+
+            // Advance both tables to seqTxn 1 and drain so subsequent commits after
+            // notifyWalTxnRepublisher() return false from notifyOnCommit() and rely on CheckWalTransactionsJob.
+            execute("INSERT INTO probe VALUES ('p0', 'v', 0)");
+            execute("INSERT INTO republish_single VALUES ('ingest', 'value', 0)");
+            drainWalQueue();
+
+            // Reset probe's tracker BEFORE inserting its second row so INSERT does not push a
+            // WAL notification; only checkWalTransactionsJob's initial scan notifies probe.
+            engine.notifyWalTxnRepublisher(probeToken);
+            execute("INSERT INTO probe VALUES ('p1', 'v', 1)");
+
+            final AtomicBoolean isRepublished = new AtomicBoolean();
+            final PoolListener previousListener = engine.getPoolListener();
+            engine.setPoolListener((factoryType, thread, token, event, segment, position) -> {
+                if (previousListener != null) {
+                    previousListener.onEvent(factoryType, thread, token, event, segment, position);
+                }
+                if (factoryType == PoolListener.SRC_WRITER
+                        && event == PoolListener.EV_RETURN
+                        && token != null
+                        && token.equals(probeToken)
+                        && isRepublished.compareAndSet(false, true)) {
+                    // ApplyWal2TableJob just finished applying probe after checkWalTransactionsJob
+                    // burned its initial scan. Request a republish and commit a new row that
+                    // notifyOnCommit() does not notify.
+                    engine.notifyWalTxnRepublisher(targetToken);
+                    TestUtils.unchecked(() -> execute("INSERT INTO republish_single VALUES ('after_republish', 'value', 1)"));
+                }
+            });
+
+            try {
+                final FuzzRunner runner = newRunner();
+                runner.applyWal(new ObjList<>(), "republish_single", 1, new Rnd());
+            } finally {
+                engine.setPoolListener(previousListener);
+            }
+
+            Assert.assertTrue("pool listener did not trigger republish after probe apply", isRepublished.get());
+            assertQuery("SELECT sym FROM republish_single ORDER BY sym").expectSize().returns("sym\nafter_republish\ningest\n");
         });
     }
 

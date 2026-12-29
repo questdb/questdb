@@ -46,6 +46,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.cutlass.qwp.QwpWireTestFixtures;
+import io.questdb.test.tools.ConnectHookNetworkFacade;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -144,23 +145,17 @@ public class JavaTlsClientSocketTest {
                 serverThread.setDaemon(true);
                 serverThread.start();
 
-                final AtomicInteger connectDelayMillis = new AtomicInteger(300);
                 final AtomicInteger socketTcpCalls = new AtomicInteger();
-                final NetworkFacade nf = new NetworkFacadeImpl() {
-                    @Override
-                    public int connectAddrInfo(long fd, long lpAddrInfo) {
-                        final int rc = super.connectAddrInfo(fd, lpAddrInfo);
-                        final int delay = connectDelayMillis.get();
-                        if (delay > 0) {
-                            Os.sleep(delay);
-                        }
-                        return rc;
-                    }
-
+                final NetworkFacade nf = new ConnectHookNetworkFacade() {
                     @Override
                     public long socketTcp(boolean blocking) {
                         socketTcpCalls.incrementAndGet();
                         return super.socketTcp(blocking);
+                    }
+
+                    @Override
+                    protected void onConnect() {
+                        Os.sleep(300);
                     }
                 };
                 final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {
@@ -240,12 +235,10 @@ public class JavaTlsClientSocketTest {
                 serverThread.setDaemon(true);
                 serverThread.start();
 
-                final NetworkFacade nf = new NetworkFacadeImpl() {
+                final NetworkFacade nf = new ConnectHookNetworkFacade() {
                     @Override
-                    public int connectAddrInfo(long fd, long lpAddrInfo) {
-                        final int rc = super.connectAddrInfo(fd, lpAddrInfo);
+                    protected void onConnect() {
                         Os.sleep(120);
-                        return rc;
                     }
                 };
                 final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {

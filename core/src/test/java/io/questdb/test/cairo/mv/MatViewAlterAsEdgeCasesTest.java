@@ -47,6 +47,49 @@ import org.junit.Test;
 public class MatViewAlterAsEdgeCasesTest extends AbstractCairoTest {
 
     @Test
+    public void testAlterAsAddsHaving() throws Exception {
+        // ALTER ... AS leaves the rows of the old definition until a refresh replaces their bucket, and the bucket it
+        // replaces keeps only the groups the new HAVING clause keeps, before and after a restart.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'a', 1.0),
+                        ('2024-01-01T00:10:00.000000Z', 'b', 5.0),
+                        ('2024-01-01T01:00:00.000000Z', 'a', 2.0)
+                    """);
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, sum(v) AS sv FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            final String havingSql = "SELECT ts, k, sum(v) AS sv FROM base SAMPLE BY 1h HAVING sum(v) > 1";
+            execute("ALTER MATERIALIZED VIEW mv AS (" + havingSql + ")");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base VALUES ('2024-01-01T00:20:00.000000Z', 'c', 0.5)");
+            drainWalAndMatViewQueues();
+            assertQuery("mv ORDER BY ts, k").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    ts\tk\tsv
+                    2024-01-01T00:00:00.000000Z\tb\t5.0
+                    2024-01-01T01:00:00.000000Z\ta\t2.0
+                    """);
+            assertQuery("SELECT view_status, view_sql FROM materialized_views()").noLeakCheck().noRandomAccess()
+                    .returns("view_status\tview_sql\nvalid\t" + havingSql + '\n');
+            restartEngine((restarted, context) -> {
+                Assert.assertEquals(
+                        havingSql,
+                        restarted.getDependentViewGraph().getViewDefinition(restarted.verifyTableName("mv")).getMatViewSql()
+                );
+                restarted.execute("INSERT INTO base VALUES ('2024-01-01T01:30:00.000000Z', 'a', -5.0)", context);
+                drainWalAndMatViewQueues(restarted);
+                assertQuery("mv ORDER BY ts, k").withEngine(restarted).withContext(context).timestamp("ts").noLeakCheck().expectSize()
+                        .returns("""
+                                ts\tk\tsv
+                                2024-01-01T00:00:00.000000Z\tb\t5.0
+                                """);
+            });
+        });
+    }
+
+    @Test
     public void testAlterAsKeepsExpirePolicyOfPassthroughView() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");

@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.PropertyKey;
 import io.questdb.ServerMain;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.PartitionBy;
@@ -90,6 +91,7 @@ import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -225,6 +227,8 @@ public class PGJobContextTest extends BasePGTest {
     @Override
     @Before
     public void setUp() {
+        // The tests wait for a line that CairoEngine logs, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(CairoEngine.class);
         super.setUp();
         selectCacheBlockCount = -1;
         sendBufferSize = 512 * (1 + bufferSizeRnd.nextInt(15));
@@ -244,6 +248,16 @@ public class PGJobContextTest extends BasePGTest {
         node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, walEnabled);
         node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
         inputRoot = TestUtils.getCsvRoot();
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(CairoEngine.class);
+        }
     }
 
     @Test
@@ -5225,6 +5239,35 @@ if __name__ == "__main__":
                         <31000000043200000004540000002f00027800000000000001000000140008ffffffff000024310000000000000200000413ffffffffffff000044000000100002000000013100000001334400000010000200000001320000000133430000000d53454c454354203200
                         """
         );
+    }
+
+    @Test
+    public void testHavingWithBindVariables() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
+            execute("create table t1 as (select x % 3 k, x v from long_sequence(10));");
+            try (final PreparedStatement statement = conn.prepareStatement("select k, sum(v) s from t1 group by k having sum(v) > ? and k <> ? order by k")) {
+                // the sums are 18, 22 and 15 for k = 0, 1 and 2
+                statement.setLong(1, 10);
+                statement.setLong(2, 2);
+                try (ResultSet rs = statement.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("""
+                            k[BIGINT],s[BIGINT]
+                            0,18
+                            1,22
+                            """, sink, rs);
+                }
+                statement.setLong(1, 15);
+                statement.setLong(2, 1);
+                try (ResultSet rs = statement.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("""
+                            k[BIGINT],s[BIGINT]
+                            0,18
+                            """, sink, rs);
+                }
+            }
+        });
     }
 
     @Test

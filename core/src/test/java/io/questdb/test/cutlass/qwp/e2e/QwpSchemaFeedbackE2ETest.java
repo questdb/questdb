@@ -500,6 +500,9 @@ public class QwpSchemaFeedbackE2ETest extends AbstractQwpWebSocketTest {
                     if (isDeferred) {
                         encoder.setDeferCommit(true);
                         sendSchema(client, encoder, table);
+                        // The reply shows that the server is done with the deferred frame, so the
+                        // frame cannot race the RENAME.
+                        describeKnown(client, 91, tableName);
                         execute("rename table " + tableName + " to " + renamedName);
                         sendCommit(client, encoder);
                     } else {

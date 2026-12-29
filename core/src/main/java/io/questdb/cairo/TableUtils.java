@@ -1981,9 +1981,7 @@ public final class TableUtils {
     }
 
     /**
-     * A lock reason the WAL apply machinery did not arrange itself is unsolicited - including {@link
-     * io.questdb.cairo.pool.WriterPool#OWNERSHIP_REASON_UNKNOWN}, reported while a holder is still constructing the
-     * writer and has not stamped its reason yet.
+     * Returns true for a lock reason the WAL apply machinery did not arrange itself.
      */
     public static boolean isUnsolicitedTableLock(String lockReason) {
         return !WAL_2_TABLE_WRITE_REASON.equals(lockReason)
