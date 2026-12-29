@@ -147,6 +147,8 @@ public class TableReaderTest extends AbstractCairoTest {
         Assert.assertEquals(Numbers.LONG_NULL, r.getDate(20));
     };
     private static final int CANNOT_DELETE = -1;
+    // Windows reads 5 as ERROR_ACCESS_DENIED, which openRO() reports as a missing file.
+    private static final int ERRNO_EIO = Os.isWindows() ? 30 : 5;
     private static final int blobLen = 64 * 1024;
     private static final RecordAssert BATCH1_ASSERTER = (r, exp, ts, blob) -> {
         if (exp.nextBoolean()) {
@@ -2567,7 +2569,7 @@ public class TableReaderTest extends AbstractCairoTest {
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public int errno() {
-                return isDataOpenFailing.get() ? 5 : super.errno(); // EIO
+                return isDataOpenFailing.get() ? ERRNO_EIO : super.errno();
             }
 
             @Override
@@ -2614,7 +2616,7 @@ public class TableReaderTest extends AbstractCairoTest {
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public int errno() {
-                return isIndexOpenFailing.get() ? 5 : super.errno(); // EIO
+                return isIndexOpenFailing.get() ? ERRNO_EIO : super.errno();
             }
 
             @Override
