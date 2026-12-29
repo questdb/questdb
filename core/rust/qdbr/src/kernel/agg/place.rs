@@ -88,6 +88,24 @@ pub trait Choice: Copy + Default + Send + Sync + 'static {
         kept: (Self::Key, i64),
         is_null: impl Fn(usize) -> bool,
     ) -> Option<usize>;
+
+    /// Dispatches [`Best`] without monomorphizing on value type `T` for choices that ignore
+    /// `is_null` ([`ByToken`] and [`ByKey`]).
+    fn dispatch_best<T: Nullable>(
+        tier: Tier,
+        choices: Choices<'_, Self>,
+        sel: Sel<'_>,
+        kept: Chosen<Self>,
+        _values: &Column<'_, T>,
+    ) -> Option<(usize, Chosen<Self>)> {
+        dispatch(tier, Best { choices, sel, kept, is_null: unused_is_null })
+    }
+}
+
+/// Shared zero-sized null predicate for choices whose [`Choice::best`] never inspects values.
+#[inline(always)]
+pub(super) fn unused_is_null(_: usize) -> bool {
+    false
 }
 
 /// `first`, or `last` for `IS_LAST`.
@@ -106,22 +124,44 @@ pub fn is_nearer<const IS_LAST: bool>(token: i64, kept: i64) -> bool {
 }
 
 /// Whether one of `tokens` is nearer than `kept`.
+/// Runs out of line in the active SIMD tier so every `Best<C, N>` shares one compiled scan per
+/// direction (`IS_LAST`).
 #[inline(always)]
 fn has_nearer<const IS_LAST: bool, S: IsaSimd>(simd: S, tokens: &[i64], kept: i64) -> bool {
-    const LANES: usize = 8;
-    if IS_LAST {
-        any(
-            simd,
-            tokens,
-            NO_TOKEN,
-            #[inline(always)]
-            |tokens: Simd<i64, LANES>| tokens.simd_gt(Simd::splat(kept)),
-        )
-    } else {
-        // any row comes before no row
-        let is_nearer = #[inline(always)]
-        |tokens: Simd<i64, LANES>| tokens.simd_lt(Simd::splat(kept));
-        !tokens.is_empty() && (kept == NO_TOKEN || any(simd, tokens, i64::MAX, is_nearer))
+    if tokens.is_empty() {
+        return false;
+    }
+    if !IS_LAST && kept == NO_TOKEN {
+        return true;
+    }
+    simd.call(HasNearer::<IS_LAST> { tokens, kept })
+}
+
+struct HasNearer<'a, const IS_LAST: bool> {
+    tokens: &'a [i64],
+    kept: i64,
+}
+
+impl<const IS_LAST: bool> SimdTask for HasNearer<'_, IS_LAST> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, simd: S) -> bool {
+        const LANES: usize = 8;
+        let Self { tokens, kept } = self;
+        if IS_LAST {
+            any(
+                simd,
+                tokens,
+                NO_TOKEN,
+                #[inline(always)]
+                |tokens: Simd<i64, LANES>| tokens.simd_gt(Simd::splat(kept)),
+            )
+        } else {
+            let is_nearer = #[inline(always)]
+            |tokens: Simd<i64, LANES>| tokens.simd_lt(Simd::splat(kept));
+            any(simd, tokens, i64::MAX, is_nearer)
+        }
     }
 }
 
@@ -269,23 +309,18 @@ impl<const IS_LAST: bool> Choice for NotNull<IS_LAST> {
         (Bool(is_kept_null), kept): (Bool, i64),
         is_null: impl Fn(usize) -> bool,
     ) -> Option<usize> {
-        if is_kept_null == 0 {
-            return nearest::<IS_LAST, S>(
-                simd,
-                tokens,
-                kept,
-                #[inline(always)]
-                |row| !is_null(row),
-            );
-        }
+        let bound = if is_kept_null == 0 { kept } else { NO_TOKEN };
         if let Some(row) = nearest::<IS_LAST, S>(
             simd,
             tokens,
-            NO_TOKEN,
+            bound,
             #[inline(always)]
             |row| !is_null(row),
         ) {
             return Some(row);
+        }
+        if is_kept_null == 0 {
+            return None;
         }
         nearest::<false, S>(
             simd,
@@ -294,6 +329,18 @@ impl<const IS_LAST: bool> Choice for NotNull<IS_LAST> {
             #[inline(always)]
             |_| true,
         )
+    }
+
+    fn dispatch_best<T: Nullable>(
+        tier: Tier,
+        choices: Choices<'_, Self>,
+        sel: Sel<'_>,
+        kept: Chosen<Self>,
+        values: &Column<'_, T>,
+    ) -> Option<(usize, Chosen<Self>)> {
+        let is_null = #[inline(always)]
+        |row| values.at(row).is_null();
+        dispatch(tier, Best { choices, sel, kept, is_null })
     }
 }
 
@@ -632,9 +679,7 @@ impl<T: Nullable + Send + Sync, C: Choice> Aggregate for Place<T, C> {
         let values = Column::<T>::of(argument(args, 0)?, sel)?;
         let choices = Choices::<C>::of(args, sel)?;
         let kept = Self::read(state).1;
-        let is_null = |row| values.at(row).is_null();
-        let task = Best { choices, sel, kept, is_null };
-        if let Some((row, chosen)) = dispatch(self.tier, task) {
+        if let Some((row, chosen)) = C::dispatch_best(self.tier, choices, sel, kept, &values) {
             Self::write(state, values.at(row), chosen);
         }
         Ok(())

@@ -140,11 +140,7 @@ pub fn per_lane2<A: Lane, B: Lane, R: Lane>(a: V<A>, b: V<B>, f: impl Fn(A, B) -
 pub fn dense_values<'a, T: Value>(cx: &Cx, vector: &'a Vector) -> KernelResult<&'a [T]> {
     let values = vector.values::<T>()?;
     if values.len() != cx.rows {
-        return Err(KernelError::invalid(format!(
-            "an operand of {} rows in a batch of {}",
-            values.len(),
-            cx.rows
-        )));
+        return Err(bad_operand_rows(values.len(), cx.rows));
     }
     Ok(values)
 }
@@ -597,10 +593,7 @@ where
     O: Results<LANES, Value = R>,
     F: Fn(V<A>) -> O + Copy,
 {
-    dispatch(
-        cx.tier,
-        Map1::<_, _, _, IS_LIGHT, LANES> { cx, a, out, f, types: PhantomData },
-    )
+    run_map1_n::<A, R, O, F, IS_LIGHT, LANES>(cx, a, out, f)
 }
 
 /// [`run_map1`] with an explicit lane count `N` (e.g. `16`/`32`/`64` for `i16`/`i8`).
@@ -617,10 +610,25 @@ where
     O: Results<N, Value = R>,
     F: Fn(Simd<A, N>) -> O + Copy,
 {
+    if a.is_scalar() {
+        let val = a.first::<A>()?;
+        let mut res = R::default();
+        dispatch(
+            cx.tier,
+            Map1::<_, _, _, IS_LIGHT, N> { args: Map1Args::Scalar { val, out: &mut res }, f },
+        );
+        return out.set_scalar(res);
+    }
+    let xs = dense_values::<A>(cx, a)?;
+    let ys = out.dense::<R>(cx.rows)?;
     dispatch(
         cx.tier,
-        Map1::<_, _, _, IS_LIGHT, N> { cx, a, out, f, types: PhantomData },
-    )
+        Map1::<_, _, _, IS_LIGHT, N> {
+            args: Map1Args::Dense { xs, ys, sel: cx.sel, rows: cx.rows },
+            f,
+        },
+    );
+    Ok(())
 }
 
 /// [`run_map1`] of a light formula of [`WIDE`] rows at once, see [`map1_by_width`].
@@ -656,45 +664,67 @@ where
     O: Results<N, Value = R>,
     F: Fn(Simd<A, N>) -> O + Copy,
 {
-    tier.run(Map1::<_, _, _, true, N> { cx, a, out, f, types: PhantomData })
+    if a.is_scalar() {
+        let val = a.first::<A>()?;
+        let mut res = R::default();
+        tier.run(Map1::<_, _, _, true, N> { args: Map1Args::Scalar { val, out: &mut res }, f });
+        return out.set_scalar(res);
+    }
+    let xs = dense_values::<A>(cx, a)?;
+    let ys = out.dense::<R>(cx.rows)?;
+    tier.run(Map1::<_, _, _, true, N> {
+        args: Map1Args::Dense { xs, ys, sel: cx.sel, rows: cx.rows },
+        f,
+    });
+    Ok(())
 }
 
-struct Map1<'a, 'c, A, R, F, const IS_LIGHT: bool, const N: usize> {
-    cx: &'a Cx<'c>,
-    a: &'a Vector,
-    out: &'a mut Vector,
+enum Map1Args<'a, A, R> {
+    Scalar {
+        val: A,
+        out: &'a mut R,
+    },
+    Dense {
+        xs: &'a [A],
+        ys: &'a mut [R],
+        sel: Sel<'a>,
+        rows: usize,
+    },
+}
+
+struct Map1<'a, A, R, F, const IS_LIGHT: bool, const N: usize> {
+    args: Map1Args<'a, A, R>,
     f: F,
-    types: PhantomData<(A, R)>,
 }
 
-impl<A, R, O, F, const IS_LIGHT: bool, const N: usize> SimdTask
-    for Map1<'_, '_, A, R, F, IS_LIGHT, N>
+impl<A, R, O, F, const IS_LIGHT: bool, const N: usize> SimdTask for Map1<'_, A, R, F, IS_LIGHT, N>
 where
     A: Lane,
     R: Lane,
     O: Results<N, Value = R>,
     F: Fn(Simd<A, N>) -> O + Copy,
 {
-    type Output = KernelResult<()>;
+    type Output = ();
 
     #[inline(always)]
-    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
-        let Self { cx, a, out, f, .. } = self;
-        if a.is_scalar() {
-            return out.set_scalar(f(splat(a.first::<A>()?)).values()[0]);
-        }
-        let xs = dense_values::<A>(cx, a)?;
-        let ys = out.dense::<R>(cx.rows)?;
-        if let Some(selected) = sparse(cx.sel, cx.rows) {
-            for chunk in selected.chunks(N) {
-                let (rows, enable) = lanes(chunk);
-                let values = f(gather(xs, rows, enable)).values();
-                scatter(Simd::from_array(values), ys, rows, enable);
+    fn run<S: Isa>(self, simd: S) {
+        let Self { args, f } = self;
+        match args {
+            Map1Args::Scalar { val, out } => {
+                *out = f(splat(val)).values()[0];
             }
-            return Ok(());
+            Map1Args::Dense { xs, ys, sel, rows } => {
+                if let Some(selected) = sparse(sel, rows) {
+                    for chunk in selected.chunks(N) {
+                        let (rows, enable) = lanes(chunk);
+                        let values = f(gather(xs, rows, enable)).values();
+                        scatter(Simd::from_array(values), ys, rows, enable);
+                    }
+                    return;
+                }
+                map_dense::<S, _, _, IS_LIGHT, N>(simd, xs, ys, f);
+            }
         }
-        map_dense::<S, _, _, IS_LIGHT, N>(simd, xs, ys, f);
-        Ok(())
     }
 }
 

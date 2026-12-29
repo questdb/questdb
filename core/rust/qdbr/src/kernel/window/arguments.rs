@@ -146,7 +146,7 @@ impl Loaded {
     /// # Safety
     /// As for [`Loaded::load`]. The caller must not mutate `cache` while the vectors borrowed from
     /// `self` remain in use, and must call [`Loaded::detach`] before returning to another pass.
-    #[inline(always)]
+    #[inline(never)]
     pub unsafe fn load_cached(
         &mut self,
         order: Order,

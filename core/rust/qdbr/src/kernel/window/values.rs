@@ -538,13 +538,40 @@ impl Values {
         )
     }
 
+    /// Populates `finder.sources` for every partition run in `piece` and records cell failures
+    /// once per piece, outside width monomorphization.
+    #[inline(always)]
+    fn find_piece(
+        &self,
+        rows: &Rows,
+        piece: &Range<usize>,
+        bounds: (&[usize], &[usize]),
+        finder: &mut Finder,
+    ) -> KernelResult<()> {
+        finder.start(self, piece)?;
+        rows.partitions.for_each_run(
+            piece.clone(),
+            #[inline(always)]
+            |run| {
+                let at = run.lo - piece.start..run.hi - piece.start;
+                finder.find(self, run, at, bounds);
+                Ok(())
+            },
+        )?;
+        if rows.failed.is_some() {
+            self.fail_sources(rows, piece, &finder.sources)?;
+        }
+        Ok(())
+    }
+
     /// Writes the results of `piece`, whose frames have `bounds` if the pick has one.
+    /// For the general path, the caller populates `finder.sources` via [`Values::find_piece`]
+    /// beforehand so `Finder::find` compiles once per SIMD tier rather than once per column width.
     #[inline(always)]
     fn write<T: Value>(
         &self,
         rows: &Rows,
         piece: &Range<usize>,
-        bounds: (&[usize], &[usize]),
         finder: &mut Finder,
         buffer: &mut Buffer,
     ) -> KernelResult<()> {
@@ -558,7 +585,10 @@ impl Values {
                 |out| {
                     if let Some(shift) = self.shift() {
                         self.shifted(rows, shift, piece, &mut finder.values, out)?;
-                        return self.fail_shifted(rows, shift, piece);
+                        if rows.failed.is_some() {
+                            return self.fail_shifted(rows, shift, piece);
+                        }
+                        return Ok(());
                     }
                     if let Some((is_last, is_excl)) = self.whole_ignoring_nulls() {
                         return self.write_whole_ignoring_nulls(rows, piece, is_last, is_excl, out);
@@ -574,16 +604,13 @@ impl Values {
                             );
                         }
                     }
-                    finder.start(self, piece)?;
                     rows.partitions.for_each_run(
                         piece.clone(),
                         #[inline(always)]
                         |run| {
                             let at = run.lo - piece.start..run.hi - piece.start;
-                            finder.find(self, run, at.clone(), bounds);
                             let (sources, out) = (&finder.sources[at.clone()], &mut out[at]);
                             let positions = run.lo..run.hi;
-                            self.fail(rows, positions.clone().zip(sources.iter().copied()))?;
                             with_row_of!(rows.order, row => {
                                 for ((position, &source), out) in positions.zip(sources).zip(out) {
                                     *out = if source == NONE {
@@ -601,6 +628,18 @@ impl Values {
         }
     }
 
+    /// Fails the results of `piece` whose resolved source row in `sources` carried a cell error.
+    #[cold]
+    #[inline(never)]
+    fn fail_sources(
+        &self,
+        rows: &Rows,
+        piece: &Range<usize>,
+        sources: &[usize],
+    ) -> KernelResult<()> {
+        self.fail(rows, (piece.start..piece.end).zip(sources.iter().copied()))
+    }
+
     /// A bit for each of up to 64 `positions`: whether its value failed.
     #[cold]
     fn failed(&self, rows: &Rows, positions: Range<usize>, failed: &FailedCells) -> u64 {
@@ -612,7 +651,8 @@ impl Values {
 
     /// Fails the results that take a value which failed. `sources` has the position of each
     /// result, and that of the value it takes, or [`NONE`] for the default.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn fail(&self, rows: &Rows, sources: impl Iterator<Item = (usize, usize)>) -> KernelResult<()> {
         let Some(failed) = rows.failed else {
             return Ok(());
@@ -633,7 +673,8 @@ impl Values {
 
     /// Fails the results of the rows at `positions` that take a value which failed from the rows
     /// `shift` positions on.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn fail_shifted(
         &self,
         rows: &Rows,
@@ -813,14 +854,20 @@ impl Function for Values {
                 }
                 _ => (&[][..], &[][..]),
             };
+            let is_general = self.shift().is_none()
+                && self.whole_ignoring_nulls().is_none()
+                && (rows.failed.is_some() || self.steady_rows().is_none());
             let (finder, buffer) = (&mut finder, &mut buffer);
             dispatch(
                 self.tier,
                 Loop(
                     #[inline(always)]
                     || {
+                        if is_general && !piece.is_empty() {
+                            self.find_piece(rows, piece, bounds, finder)?;
+                        }
                         with_width!(self.width, T => {
-                            self.write::<T>(rows, piece, bounds, finder, buffer)
+                            self.write::<T>(rows, piece, finder, buffer)
                         })
                     },
                 ),

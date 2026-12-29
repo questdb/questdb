@@ -435,32 +435,66 @@ pub fn compute_on(
     f: impl RowView,
 ) -> KernelResult<()> {
     let tier = cx.tier;
-    dispatch(tier, Compute { cx, is_shared, out, f })
+    let (rows, sel) = if is_shared {
+        (1, Sel::All(1))
+    } else {
+        (cx.rows, cx.sel)
+    };
+    let views = out.dense::<View>(rows)?;
+    let arena = text_arena(&mut cx.texts)?;
+    let shared = dispatch(
+        tier,
+        Compute {
+            views,
+            arena,
+            failures: &mut *cx.failures,
+            sel,
+            is_shared,
+            f,
+        },
+    )?;
+    if !is_shared {
+        return Ok(());
+    }
+    let Some(error) = shared else {
+        return out.share_first();
+    };
+    fail_shared_views(cx, out, error)
 }
 
-struct Compute<'a, 'c, F> {
-    cx: &'a mut Cx<'c>,
+#[cold]
+#[inline(never)]
+fn fail_shared_views(
+    cx: &mut Cx,
+    out: &mut Vector,
+    error: crate::kernel::expr::errors::RowError,
+) -> KernelResult<()> {
+    let views = out.dense::<View>(cx.rows)?;
+    for index in 0..cx.sel.len() {
+        let row = cx.sel.row(index);
+        views[row] = View::NULL;
+        cx.failures.fail(row, error)?;
+    }
+    Ok(())
+}
+
+struct Compute<'a, F> {
+    views: &'a mut [View],
+    arena: &'a mut Arena,
+    failures: &'a mut crate::kernel::expr::errors::Failures,
+    sel: Sel<'a>,
     is_shared: bool,
-    out: &'a mut Vector,
     f: F,
 }
 
-impl<F: RowView> SimdTask for Compute<'_, '_, F> {
-    type Output = KernelResult<()>;
+impl<F: RowView> SimdTask for Compute<'_, F> {
+    type Output = KernelResult<Option<crate::kernel::expr::errors::RowError>>;
 
     #[inline(always)]
-    fn run<S: Isa>(self, simd: S) -> KernelResult<()> {
-        let Self { cx, is_shared, out, mut f } = self;
-        let failures = &mut *cx.failures;
-        let (rows, sel) = if is_shared {
-            (1, Sel::All(1))
-        } else {
-            (cx.rows, cx.sel)
-        };
+    fn run<S: Isa>(self, simd: S) -> Self::Output {
+        let Self { views, arena, failures, sel, is_shared, mut f } = self;
         // the failure of every row, when they share their operands
         let mut shared = None;
-        let views = out.dense::<View>(rows)?;
-        let arena = text_arena(&mut cx.texts)?;
         for index in 0..sel.len() {
             let row = sel.row(index);
             let Some(out) = views.get_mut(row) else {
@@ -478,18 +512,6 @@ impl<F: RowView> SimdTask for Compute<'_, '_, F> {
                 Err(Fault::Kernel(error)) => return Err(error),
             }
         }
-        if !is_shared {
-            return Ok(());
-        }
-        let Some(error) = shared else {
-            return out.share_first();
-        };
-        let views = out.dense::<View>(cx.rows)?;
-        for index in 0..cx.sel.len() {
-            let row = cx.sel.row(index);
-            views[row] = View::NULL;
-            failures.fail(row, error)?;
-        }
-        Ok(())
+        Ok(shared)
     }
 }

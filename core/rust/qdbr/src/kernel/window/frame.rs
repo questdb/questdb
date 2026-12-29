@@ -145,7 +145,7 @@ impl ArgCache {
     ///
     /// # Safety
     /// Every row of `order` at `positions` has a readable value of `width` bytes in `cells`.
-    #[inline(always)]
+    #[inline(never)]
     pub unsafe fn ensure(
         &mut self,
         cells: Cells,

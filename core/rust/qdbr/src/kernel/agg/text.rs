@@ -272,7 +272,12 @@ impl<C: Choice> Pick for ByChoice<C> {
         tier: Tier,
     ) -> KernelResult<Option<(View, Chosen<C>)>> {
         let choices = Choices::<C>::of(args, sel)?;
-        let task = Best { choices, sel, kept, is_null: |_| false };
+        let task = Best {
+            choices,
+            sel,
+            kept,
+            is_null: crate::kernel::agg::place::unused_is_null,
+        };
         view_of(values, dispatch(tier, task))
     }
 }

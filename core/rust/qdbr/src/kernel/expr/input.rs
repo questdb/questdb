@@ -700,6 +700,183 @@ impl<E: Encoding, F: TextPred<E::Unit>, V: Fn(&[E::Unit]) -> bool + Copy, const 
     }
 }
 
+/// Encoding-specific layout dispatch for [`load_pattern_matches_cached`] and
+/// [`load_substring_matches_counted`] so `Utf8` never monomorphizes `STRING` kernels and
+/// `Utf16` never monomorphizes `VARCHAR` / `VARCHAR_SLICE` / `DICT` kernels.
+pub trait PatternEncoding: Encoding + Sized {
+    /// Evaluates a direct pattern match over layouts valid for `Self`.
+    ///
+    /// # Safety
+    /// As for [`load_pattern_matches_cached`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dispatch_pattern_matches<const CHECKED: bool>(
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        head: PatternHead,
+        f: impl TextPred<Self::Unit>,
+        is_valid: impl Fn(&[Self::Unit]) -> bool + Copy,
+        cache: Option<&mut DictBitCache>,
+        out: &mut Vector,
+    ) -> KernelResult<()>;
+
+    /// Evaluates a contiguous buffer substring prefilter over layouts valid for `Self`.
+    ///
+    /// # Safety
+    /// As for [`load_substring_matches_counted`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dispatch_substring_buffer<const CHECKED: bool, const EXACT_CONTAINS: bool>(
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        head: PatternHead,
+        needle: &SearchNeedle<Self>,
+        f: impl TextPred<Self::Unit>,
+        is_valid: impl Fn(&[Self::Unit]) -> bool + Copy,
+        out: &mut Vector,
+    ) -> KernelResult<BufferOutcome>
+    where
+        Self: SearchEncoding;
+}
+
+impl PatternEncoding for Utf8 {
+    unsafe fn dispatch_pattern_matches<const CHECKED: bool>(
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        head: PatternHead,
+        f: impl TextPred<u8>,
+        is_valid: impl Fn(&[u8]) -> bool + Copy,
+        cache: Option<&mut DictBitCache>,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller, in this block.
+        unsafe {
+            match desc.layout {
+                layout::VARCHAR => {
+                    let check = PatternCheck::<Utf8, _, _, CHECKED> {
+                        is_decided: head.is_decided,
+                        f,
+                        is_valid,
+                        encoding: std::marker::PhantomData,
+                    };
+                    match head.prefix_bytes {
+                        0 => {
+                            match_varchar_pattern::<0, CHECKED>(desc, column, cx, head, check, out)
+                        }
+                        1..=4 => {
+                            match_varchar_pattern::<1, CHECKED>(desc, column, cx, head, check, out)
+                        }
+                        _ => {
+                            match_varchar_pattern::<2, CHECKED>(desc, column, cx, head, check, out)
+                        }
+                    }
+                }
+                layout::VARCHAR_SLICE => {
+                    let is_decided = head.is_decided && head.prefix_bytes == 0;
+                    let check = PatternCheck::<Utf8, _, _, CHECKED> {
+                        is_decided,
+                        f,
+                        is_valid,
+                        encoding: std::marker::PhantomData,
+                    };
+                    match_slice_pattern::<CHECKED>(desc, column, cx, head, is_decided, check, out)
+                }
+                layout::DICT => {
+                    let is_decided = head.is_decided && head.prefix_bytes == 0;
+                    let check = PatternCheck::<Utf8, _, _, CHECKED> {
+                        is_decided,
+                        f,
+                        is_valid,
+                        encoding: std::marker::PhantomData,
+                    };
+                    match_dict_slice_pattern::<CHECKED>(
+                        desc, column, cx, head, is_decided, check, cache, out,
+                    )
+                }
+                _ => Err(another_layout(desc, column, Utf8::TYPE)),
+            }
+        }
+    }
+
+    unsafe fn dispatch_substring_buffer<const CHECKED: bool, const EXACT_CONTAINS: bool>(
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        head: PatternHead,
+        needle: &SearchNeedle<Utf8>,
+        f: impl TextPred<u8>,
+        is_valid: impl Fn(&[u8]) -> bool + Copy,
+        out: &mut Vector,
+    ) -> KernelResult<BufferOutcome> {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            match desc.layout {
+                layout::VARCHAR => match_varchar_buffer::<Utf8, CHECKED, EXACT_CONTAINS>(
+                    desc, column, cx, head, needle, f, is_valid, out,
+                ),
+                layout::VARCHAR_SLICE if desc.data != 0 && desc.data_size > 0 => {
+                    match_slice_buffer::<Utf8, CHECKED, EXACT_CONTAINS>(
+                        desc, column, cx, head, needle, f, is_valid, out,
+                    )
+                }
+                _ => Ok(BufferOutcome::Unhandled),
+            }
+        }
+    }
+}
+
+impl PatternEncoding for Utf16 {
+    unsafe fn dispatch_pattern_matches<const CHECKED: bool>(
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        head: PatternHead,
+        f: impl TextPred<[u8; 2]>,
+        is_valid: impl Fn(&[[u8; 2]]) -> bool + Copy,
+        _cache: Option<&mut DictBitCache>,
+        out: &mut Vector,
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            match desc.layout {
+                layout::STRING => {
+                    let is_decided = head.is_decided && head.prefix_bytes <= 4;
+                    let check = PatternCheck::<Utf16, _, _, CHECKED> {
+                        is_decided,
+                        f,
+                        is_valid,
+                        encoding: std::marker::PhantomData,
+                    };
+                    match_string_pattern::<CHECKED>(desc, column, cx, head, is_decided, check, out)
+                }
+                _ => Err(another_layout(desc, column, Utf16::TYPE)),
+            }
+        }
+    }
+
+    unsafe fn dispatch_substring_buffer<const CHECKED: bool, const EXACT_CONTAINS: bool>(
+        desc: &ColumnDesc,
+        column: u32,
+        cx: &mut Cx,
+        head: PatternHead,
+        needle: &SearchNeedle<Utf16>,
+        f: impl TextPred<[u8; 2]>,
+        is_valid: impl Fn(&[[u8; 2]]) -> bool + Copy,
+        out: &mut Vector,
+    ) -> KernelResult<BufferOutcome> {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            match desc.layout {
+                layout::STRING => match_string_buffer::<Utf16, CHECKED, EXACT_CONTAINS>(
+                    desc, column, cx, head, needle, f, is_valid, out,
+                ),
+                _ => Ok(BufferOutcome::Unhandled),
+            }
+        }
+    }
+}
+
 /// Evaluates a text pattern directly over a column of encoding `E` without materializing a `View`
 /// vector. `VarcharEntries` checks up to 6 inline prefix bytes in SIMD before touching data memory;
 /// `StringEntries` checks length and up to 2 UTF-16 units in one 8-byte load.
@@ -712,7 +889,7 @@ impl<E: Encoding, F: TextPred<E::Unit>, V: Fn(&[E::Unit]) -> bool + Copy, const 
 ///
 /// # Safety
 /// As for [`load`].
-pub unsafe fn load_pattern_matches<E: Encoding, const CHECKED: bool>(
+pub unsafe fn load_pattern_matches<E: PatternEncoding, const CHECKED: bool>(
     desc: &ColumnDesc,
     column: u32,
     cx: &mut Cx,
@@ -733,7 +910,7 @@ pub unsafe fn load_pattern_matches<E: Encoding, const CHECKED: bool>(
 /// # Safety
 /// As for [`load`].
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn load_pattern_matches_cached<E: Encoding, const CHECKED: bool>(
+pub unsafe fn load_pattern_matches_cached<E: PatternEncoding, const CHECKED: bool>(
     desc: &ColumnDesc,
     column: u32,
     cx: &mut Cx,
@@ -753,56 +930,7 @@ pub unsafe fn load_pattern_matches_cached<E: Encoding, const CHECKED: bool>(
     }
     // SAFETY: forwarded to the caller, in this block.
     unsafe {
-        match (E::TYPE.tag(), desc.layout) {
-            (tag::VARCHAR, layout::VARCHAR) => {
-                let check = PatternCheck::<E, _, _, CHECKED> {
-                    is_decided: head.is_decided,
-                    f,
-                    is_valid,
-                    encoding: std::marker::PhantomData,
-                };
-                match head.prefix_bytes {
-                    0 => match_varchar_pattern::<0, CHECKED>(desc, column, cx, head, check, out),
-                    1..=4 => {
-                        match_varchar_pattern::<1, CHECKED>(desc, column, cx, head, check, out)
-                    }
-                    _ => match_varchar_pattern::<2, CHECKED>(desc, column, cx, head, check, out),
-                }
-            }
-            (tag::VARCHAR, layout::VARCHAR_SLICE) => {
-                let is_decided = head.is_decided && head.prefix_bytes == 0;
-                let check = PatternCheck::<E, _, _, CHECKED> {
-                    is_decided,
-                    f,
-                    is_valid,
-                    encoding: std::marker::PhantomData,
-                };
-                match_slice_pattern::<CHECKED>(desc, column, cx, head, is_decided, check, out)
-            }
-            (tag::VARCHAR, layout::DICT) => {
-                let is_decided = head.is_decided && head.prefix_bytes == 0;
-                let check = PatternCheck::<E, _, _, CHECKED> {
-                    is_decided,
-                    f,
-                    is_valid,
-                    encoding: std::marker::PhantomData,
-                };
-                match_dict_slice_pattern::<CHECKED>(
-                    desc, column, cx, head, is_decided, check, cache, out,
-                )
-            }
-            (tag::STRING, layout::STRING) => {
-                let is_decided = head.is_decided && head.prefix_bytes <= 4;
-                let check = PatternCheck::<E, _, _, CHECKED> {
-                    is_decided,
-                    f,
-                    is_valid,
-                    encoding: std::marker::PhantomData,
-                };
-                match_string_pattern::<CHECKED>(desc, column, cx, head, is_decided, check, out)
-            }
-            _ => Err(another_layout(desc, column, E::TYPE)),
-        }?;
+        E::dispatch_pattern_matches::<CHECKED>(desc, column, cx, head, f, is_valid, cache, out)?;
         if desc.error_count > 0 {
             fail_errors(desc, column, cx)?;
         }
@@ -977,54 +1105,9 @@ pub unsafe fn load_substring_matches_counted<
     }
     // SAFETY: forwarded to the caller.
     let outcome = unsafe {
-        match (E::TYPE.tag(), desc.layout) {
-            (tag::VARCHAR, layout::VARCHAR) => {
-                let Some(utf8_needle) = E::as_utf8(needle) else {
-                    return Err(another_layout(desc, column, E::TYPE));
-                };
-                match_varchar_buffer::<E, CHECKED, EXACT_CONTAINS>(
-                    desc,
-                    column,
-                    cx,
-                    head,
-                    utf8_needle,
-                    f,
-                    is_valid,
-                    out,
-                )?
-            }
-            (tag::STRING, layout::STRING) => {
-                let Some(utf16_needle) = E::as_utf16(needle) else {
-                    return Err(another_layout(desc, column, E::TYPE));
-                };
-                match_string_buffer::<E, CHECKED, EXACT_CONTAINS>(
-                    desc,
-                    column,
-                    cx,
-                    head,
-                    utf16_needle,
-                    f,
-                    is_valid,
-                    out,
-                )?
-            }
-            (tag::VARCHAR, layout::VARCHAR_SLICE) if desc.data != 0 && desc.data_size > 0 => {
-                let Some(utf8_needle) = E::as_utf8(needle) else {
-                    return Err(another_layout(desc, column, E::TYPE));
-                };
-                match_slice_buffer::<E, CHECKED, EXACT_CONTAINS>(
-                    desc,
-                    column,
-                    cx,
-                    head,
-                    utf8_needle,
-                    f,
-                    is_valid,
-                    out,
-                )?
-            }
-            _ => BufferOutcome::Unhandled,
-        }
+        E::dispatch_substring_buffer::<CHECKED, EXACT_CONTAINS>(
+            desc, column, cx, head, needle, f, is_valid, out,
+        )?
     };
     let BufferOutcome::Handled(candidate_count) = outcome else {
         // SAFETY: forwarded to the caller.
@@ -2736,110 +2819,135 @@ impl<T: Copy, F: ChunkStep<T>> SimdTask for ChunkedMap<'_, '_, T, F> {
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> bool {
         let Self { mapping, sel, step, out } = self;
-        let values = match out {
-            ChunkOut::Shared { row, slot } => {
-                let Some(chunk_values) = step.step(simd, &[row; LANES]) else {
-                    return false;
-                };
-                *slot = chunk_values[0];
-                return true;
-            }
-            ChunkOut::Dense(values) => values,
+        let ChunkOut::Dense(values) = out else {
+            return simd.call(ChunkedMapRest { mapping, sel, step, out, dense_pos: 0 });
         };
-        match sel {
-            Sel::All(rows) => {
-                let is_inside = match *mapping {
-                    Mapping::Run { start, step: 1 } => Self::whole(
-                        simd,
-                        &step,
-                        values,
-                        #[inline(always)]
-                        |row| array::from_fn(|lane| start as usize + row + lane),
-                    ),
-                    Mapping::Index(index) => Self::whole(
-                        simd,
-                        &step,
-                        values,
-                        #[inline(always)]
-                        |row| {
-                            array::from_fn(|lane| {
-                                index.get(row + lane).map_or(0, |&row| row as usize)
-                            })
-                        },
-                    ),
-                    _ => Self::whole(
-                        simd,
-                        &step,
-                        values,
-                        #[inline(always)]
-                        |row| mapping.lanes(row),
-                    ),
-                };
-                is_inside && Self::some(simd, mapping, &step, values, rows - rows % LANES..rows)
-            }
-            Sel::Rows(rows) => {
-                for chunk in rows.chunks(LANES) {
-                    if !Self::some(
-                        simd,
-                        mapping,
-                        &step,
-                        values,
-                        chunk.iter().map(|&row| row as usize),
-                    ) {
-                        return false;
-                    }
-                }
-                true
-            }
+        let (Sel::All(rows), Mapping::Run { start, step: 1 }) = (sel, mapping) else {
+            return simd.call(ChunkedMapRest {
+                mapping,
+                sel,
+                step,
+                out: ChunkOut::Dense(values),
+                dense_pos: 0,
+            });
+        };
+        let start = *start;
+        let chunks = values.as_chunks_mut::<LANES>().0;
+        for (chunk, dst) in chunks.iter_mut().enumerate() {
+            let base = start as usize + chunk * LANES;
+            let physical = array::from_fn(|lane| base + lane);
+            let Some(chunk_values) = step.step(simd, &physical) else {
+                return false;
+            };
+            *dst = chunk_values;
         }
+        let done = chunks.len() * LANES;
+        if done >= rows {
+            return true;
+        }
+        simd.call(ChunkedMapRest {
+            mapping,
+            sel,
+            step,
+            out: ChunkOut::Dense(values),
+            dense_pos: done,
+        })
     }
 }
 
-impl<T: Copy, F: ChunkStep<T>> ChunkedMap<'_, '_, T, F> {
-    /// Processes every full [`LANES`]-row chunk, reading physical rows from `physical(row)`.
+/// Out-of-line SIMD task for [`ChunkedMap`]'s non-contiguous, selected, shared, and tail paths.
+/// Keeps the hot unit-stride loop free of slow-path live ranges and compiles one fallback per step.
+struct ChunkedMapRest<'a, 'b, T, F> {
+    mapping: &'a Mapping<'b>,
+    sel: Sel<'a>,
+    step: F,
+    out: ChunkOut<'a, T>,
+    dense_pos: usize,
+}
+
+impl<T: Copy, F: ChunkStep<T>> SimdTask for ChunkedMapRest<'_, '_, T, F> {
+    type Output = bool;
+
     #[inline(always)]
-    fn whole<S: Simd>(
-        simd: S,
-        step: &F,
-        values: &mut [T],
-        physical: impl Fn(usize) -> [usize; LANES],
-    ) -> bool {
-        let chunks = values.as_chunks_mut::<LANES>().0;
-        for (chunk, out) in chunks.iter_mut().enumerate() {
-            let Some(chunk_values) = step.step(simd, &physical(chunk * LANES)) else {
+    fn run<S: Simd>(self, simd: S) -> bool {
+        let Self { mapping, sel, step, mut out, mut dense_pos } = self;
+        let mut sel_pos = 0usize;
+        loop {
+            let mut physical;
+            match (&out, sel) {
+                (ChunkOut::Shared { row, .. }, _) => {
+                    physical = [*row; LANES];
+                }
+                (ChunkOut::Dense(_), Sel::All(rows)) => {
+                    if dense_pos >= rows {
+                        return true;
+                    }
+                    let count = (rows - dense_pos).min(LANES);
+                    if count == LANES {
+                        physical = match mapping {
+                            Mapping::Index(index) => array::from_fn(|lane| {
+                                index.get(dense_pos + lane).map_or(0, |&row| row as usize)
+                            }),
+                            _ => mapping.lanes(dense_pos),
+                        };
+                    } else {
+                        physical = [mapping.physical(dense_pos); LANES];
+                        for (slot, row) in physical.iter_mut().zip(dense_pos..rows) {
+                            *slot = mapping.physical(row);
+                        }
+                    }
+                }
+                (ChunkOut::Dense(_), Sel::Rows(rows)) => {
+                    if sel_pos >= rows.len() {
+                        return true;
+                    }
+                    let chunk = &rows[sel_pos..(sel_pos + LANES).min(rows.len())];
+                    physical = [mapping.physical(chunk[0] as usize); LANES];
+                    for (slot, &row) in physical.iter_mut().zip(chunk) {
+                        *slot = mapping.physical(row as usize);
+                    }
+                }
+            }
+            let Some(chunk_values) = step.step(simd, &physical) else {
                 return false;
             };
-            *out = chunk_values;
-        }
-        true
-    }
-
-    /// Processes at most [`LANES`] rows, repeating the first physical row in unused lanes.
-    #[inline(always)]
-    fn some<S: Simd>(
-        simd: S,
-        mapping: &Mapping,
-        step: &F,
-        values: &mut [T],
-        rows: impl Iterator<Item = usize> + Clone,
-    ) -> bool {
-        let Some(first) = rows.clone().next() else {
-            return true;
-        };
-        // a lane without a row reads the first one again
-        let mut physical = [mapping.physical(first); LANES];
-        for (physical, row) in physical.iter_mut().zip(rows.clone()) {
-            *physical = mapping.physical(row);
-        }
-        let Some(chunk_values) = step.step(simd, &physical) else {
-            return false;
-        };
-        for (row, val) in rows.zip(chunk_values) {
-            if let Some(slot) = values.get_mut(row) {
-                *slot = val;
+            match (&mut out, sel) {
+                (ChunkOut::Shared { slot, .. }, _) => {
+                    **slot = chunk_values[0];
+                    return true;
+                }
+                (ChunkOut::Dense(values), Sel::All(rows)) => {
+                    let count = (rows - dense_pos).min(LANES);
+                    if count == LANES {
+                        if let Some(dst) = values
+                            .get_mut(dense_pos..dense_pos + LANES)
+                            .and_then(|s| <&mut [T; LANES]>::try_from(s).ok())
+                        {
+                            *dst = chunk_values;
+                        }
+                    } else {
+                        for (slot, val) in values
+                            .get_mut(dense_pos..dense_pos + count)
+                            .unwrap_or_default()
+                            .iter_mut()
+                            .zip(chunk_values)
+                        {
+                            *slot = val;
+                        }
+                    }
+                    dense_pos += count;
+                }
+                (ChunkOut::Dense(values), Sel::Rows(rows)) => {
+                    let chunk = &rows[sel_pos..(sel_pos + LANES).min(rows.len())];
+                    for (&row, val) in chunk.iter().zip(chunk_values) {
+                        if let Some(slot) = values.get_mut(row as usize) {
+                            *slot = val;
+                        }
+                    }
+                    sel_pos += chunk.len();
+                }
             }
         }
-        true
     }
 }
 
@@ -5437,7 +5545,7 @@ fn build_chunk_sel_mask(chunk_sel: &[u32], chunk_start: usize) -> [u64; CANDIDAT
 }
 
 /// Outcome of attempting a buffer-oriented substring match fast path.
-enum BufferOutcome {
+pub enum BufferOutcome {
     /// The layout or mapping is ineligible; fall back to row-by-row `load_pattern_matches_cached`.
     Unhandled,
     /// The buffer path populated `out`. Holds `Some(candidate_count)` when every chunk ran the

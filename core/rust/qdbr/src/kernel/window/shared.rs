@@ -793,9 +793,13 @@ impl<F: WindowFold> SimdTask for SharedPrepare<'_, F> {
                             loaded.load(source.order, piece.clone())?;
                         }
                         let columns = loaded.part::<F::Row>(&piece)?;
-                        state = source
-                            .fold
-                            .add_rows(simd, state, &columns, Sel::All(piece.len()));
+                        state = crate::kernel::agg::fold::add_rows_out_of_line(
+                            source.fold,
+                            simd,
+                            state,
+                            &columns,
+                            Sel::All(piece.len()),
+                        );
                     }
                     Ok(state)
                 },

@@ -89,7 +89,8 @@ impl<U: Copy + 'static, T: PrimitiveDictDecoder<U>> PackConsumer for PrimitiveGa
         Ok(())
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn consume_u8_tail<const CHECK_BOUNDS: bool>(
         &mut self,
         indices: &[u8; NARROW_STEP],
@@ -121,7 +122,8 @@ impl<U: Copy + 'static, T: PrimitiveDictDecoder<U>> PackConsumer for PrimitiveGa
         Ok(())
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn consume_u16_tail<const CHECK_BOUNDS: bool>(
         &mut self,
         indices: &[u16; WIDE_STEP],
@@ -148,7 +150,8 @@ impl<U: Copy + 'static, T: PrimitiveDictDecoder<U>> PackConsumer for PrimitiveGa
         Ok(())
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn consume_u32_tail<const CHECK_BOUNDS: bool>(
         &mut self,
         indices: &[u32; WIDE_STEP],

@@ -539,7 +539,6 @@ pub(crate) trait PackConsumer {
 
 /// Streams `count` bit-packed indices from `packed` into `consumer` in a single
 /// [`dispatch`] call, computing in-register SIMD `reduce_max` when `CHECK_BOUNDS` is true.
-#[inline]
 pub(crate) fn decode_bitpacked_stream<const CHECK_BOUNDS: bool, C: PackConsumer>(
     tier: Tier,
     plan: BitUnpackPlan,
@@ -573,12 +572,10 @@ impl<const CHECK_BOUNDS: bool, C: PackConsumer> SimdTask for StreamTask<'_, '_, 
             BitUnpackPlan::Zero => {
                 let zeros = [0u8; NARROW_STEP];
                 let mut rem = count;
-                while rem >= NARROW_STEP {
-                    consumer.consume_u8_full::<CHECK_BOUNDS>(&zeros, 0)?;
-                    rem -= NARROW_STEP;
-                }
-                if rem > 0 {
-                    consumer.consume_u8_tail::<CHECK_BOUNDS>(&zeros, rem, 0)?;
+                while rem > 0 {
+                    let n = rem.min(NARROW_STEP);
+                    consumer.consume_u8_tail::<CHECK_BOUNDS>(&zeros, n, 0)?;
+                    rem -= n;
                 }
                 Ok(())
             }
@@ -617,16 +614,14 @@ impl<const CHECK_BOUNDS: bool, C: PackConsumer> SimdTask for StreamTask<'_, '_, 
                         0
                     };
                     let arr = v.to_array();
+                    consumer.consume_u8_tail::<CHECK_BOUNDS>(&arr, n, max_idx)?;
                     if n == NARROW_STEP {
-                        consumer.consume_u8_full::<CHECK_BOUNDS>(&arr, max_idx)?;
                         let adv = p.step_bytes.min(packed_rem);
                         // SAFETY: `adv <= packed_rem`.
                         unsafe {
                             ptr = ptr.add(adv);
                         }
                         packed_rem -= adv;
-                    } else {
-                        consumer.consume_u8_tail::<CHECK_BOUNDS>(&arr, n, max_idx)?;
                     }
                     rem -= n;
                 }
@@ -639,12 +634,10 @@ impl<const CHECK_BOUNDS: bool, C: PackConsumer> SimdTask for StreamTask<'_, '_, 
                     if count > n_avail {
                         let zeros = [0u8; NARROW_STEP];
                         let mut rem = count - n_avail;
-                        while rem >= NARROW_STEP {
-                            consumer.consume_u8_full::<false>(&zeros, 0)?;
-                            rem -= NARROW_STEP;
-                        }
-                        if rem > 0 {
-                            consumer.consume_u8_tail::<false>(&zeros, rem, 0)?;
+                        while rem > 0 {
+                            let n = rem.min(NARROW_STEP);
+                            consumer.consume_u8_tail::<false>(&zeros, n, 0)?;
+                            rem -= n;
                         }
                     }
                     return Ok(());
@@ -663,11 +656,7 @@ impl<const CHECK_BOUNDS: bool, C: PackConsumer> SimdTask for StreamTask<'_, '_, 
                     let copy = n.min(avail);
                     tail[..copy].copy_from_slice(&packed[offset..offset + copy]);
                     let max_idx = u8x64::from_array(tail).reduce_max() as u32;
-                    if n == NARROW_STEP {
-                        consumer.consume_u8_full::<true>(&tail, max_idx)?;
-                    } else {
-                        consumer.consume_u8_tail::<true>(&tail, n, max_idx)?;
-                    }
+                    consumer.consume_u8_tail::<true>(&tail, n, max_idx)?;
                     offset += copy;
                     rem -= n;
                 }
@@ -702,11 +691,7 @@ impl<const CHECK_BOUNDS: bool, C: PackConsumer> SimdTask for StreamTask<'_, '_, 
                         0
                     };
                     let arr = v.to_array();
-                    if n == WIDE_STEP {
-                        consumer.consume_u16_full::<CHECK_BOUNDS>(&arr, max_idx)?;
-                    } else {
-                        consumer.consume_u16_tail::<CHECK_BOUNDS>(&arr, n, max_idx)?;
-                    }
+                    consumer.consume_u16_tail::<CHECK_BOUNDS>(&arr, n, max_idx)?;
                     offset += copy;
                     rem -= n;
                 }
@@ -750,16 +735,14 @@ impl<const CHECK_BOUNDS: bool, C: PackConsumer> SimdTask for StreamTask<'_, '_, 
                     };
                     buf[..16].copy_from_slice(lo.as_array());
                     buf[16..].copy_from_slice(hi.as_array());
+                    consumer.consume_u32_tail::<CHECK_BOUNDS>(&buf, n, max_idx)?;
                     if n == WIDE_STEP {
-                        consumer.consume_u32_full::<CHECK_BOUNDS>(&buf, max_idx)?;
                         let adv = p.step_bytes.min(packed_rem);
                         // SAFETY: `adv <= packed_rem`.
                         unsafe {
                             ptr = ptr.add(adv);
                         }
                         packed_rem -= adv;
-                    } else {
-                        consumer.consume_u32_tail::<CHECK_BOUNDS>(&buf, n, max_idx)?;
                     }
                     rem -= n;
                 }
@@ -801,11 +784,9 @@ impl<const CHECK_BOUNDS: bool, C: PackConsumer> SimdTask for StreamTask<'_, '_, 
                     } else {
                         0
                     };
+                    consumer.consume_u32_tail::<CHECK_BOUNDS>(&buf, n, max_idx)?;
                     if n == WIDE_STEP {
-                        consumer.consume_u32_full::<CHECK_BOUNDS>(&buf, max_idx)?;
                         offset = (offset + step_bytes).min(packed.len());
-                    } else {
-                        consumer.consume_u32_tail::<CHECK_BOUNDS>(&buf, n, max_idx)?;
                     }
                     rem -= n;
                 }

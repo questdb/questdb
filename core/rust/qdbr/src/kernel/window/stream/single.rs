@@ -206,7 +206,72 @@ impl<F: WindowFold, S: Follow<F>> SingleCore<F, S> {
         if batch.rows == 0 {
             return Ok(());
         }
-        dispatch(self.tier, SingleBatch { core: self, batch, results })
+        let Self {
+            frame,
+            scan,
+            buffer,
+            arguments,
+            cells,
+            from,
+            to,
+            range,
+            rows,
+            tier,
+            ..
+        } = self;
+        let start = *rows;
+        let end = start + batch.rows;
+        let keep_first = match range {
+            Some(range) => scan
+                .first()
+                .min(range.edges.first_pos())
+                .min(range.last_from),
+            None => scan.first(),
+        };
+        if let Some(range) = range.as_mut() {
+            let times = batch
+                .times
+                .ok_or_else(|| KernelError::invalid("a RANGE frame without timestamps"))?;
+            // SAFETY: the batch has a timestamp for each row.
+            unsafe {
+                range.detect_direction(times, batch.rows);
+                range.times.add(times, batch.rows, keep_first, start)?;
+            }
+            range.edges.set_times(range.times.cells());
+        }
+        cells.clear();
+        for (tail, &own) in arguments.iter_mut().zip(batch.arguments) {
+            // SAFETY: the batch has a value of the argument for each row.
+            unsafe { tail.add(own, batch.rows, keep_first, start) }?;
+            cells.push(tail.cells())?;
+        }
+        *rows = end;
+        scan.follow(cells, end)?;
+        // SAFETY: the batch has a cell for each result, which nothing else uses.
+        unsafe {
+            results.write(
+                batch.results,
+                Order::Same(batch.rows),
+                0..batch.rows,
+                buffer,
+                |out| {
+                    dispatch(
+                        *tier,
+                        SingleBatch {
+                            frame: *frame,
+                            scan,
+                            from,
+                            to,
+                            range: range.as_mut(),
+                            start,
+                            end,
+                            out,
+                            fold: PhantomData::<F>,
+                        },
+                    )
+                },
+            )
+        }
     }
 
     fn is_switching_to_slid(&self) -> bool {
@@ -393,110 +458,85 @@ impl<F: WindowFold, R: Results<F::Out>, P: Follow<F>> Step for AdaptiveRange<F, 
     }
 }
 
-/// A batch, compiled for the CPU's SIMD tier.
-struct SingleBatch<'a, F, R, S> {
-    core: &'a mut SingleCore<F, S>,
-    batch: &'a Batch<'a>,
-    results: &'a R,
+/// Out-of-line SIMD task for RANGE edge evaluation inside [`SingleBatch`] so every fold shares
+/// one compiled copy per SIMD tier.
+struct FillSingleRange<'a> {
+    range: &'a mut RangeState,
+    end: usize,
+    piece: &'a std::ops::Range<usize>,
+    run: Run,
+    from: &'a mut [usize],
+    to: &'a mut [usize],
 }
 
-impl<F: WindowFold, R: Results<F::Out>, P: Follow<F>> SimdTask for SingleBatch<'_, F, R, P> {
+impl SimdTask for FillSingleRange<'_> {
     type Output = KernelResult<()>;
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
-        let SingleCore {
-            frame,
-            scan,
-            buffer,
-            arguments,
-            cells,
-            from,
-            to,
-            range,
-            rows,
-            ..
-        } = self.core;
-        let batch = self.batch;
-        let results = self.results;
-        let start = *rows;
-        let end = start + batch.rows;
-        let keep_first = match range {
-            Some(range) => scan
-                .first()
-                .min(range.edges.first_pos())
-                .min(range.last_from),
-            None => scan.first(),
-        };
-        if let Some(range) = range.as_mut() {
-            let times = batch
-                .times
-                .ok_or_else(|| KernelError::invalid("a RANGE frame without timestamps"))?;
-            // SAFETY: the batch has a timestamp for each row.
-            unsafe {
-                range.detect_direction(times, batch.rows);
-                range.times.add(times, batch.rows, keep_first, start)?;
-            }
-            range.edges.set_times(range.times.cells());
-        }
-        cells.clear();
-        for (tail, &own) in arguments.iter_mut().zip(batch.arguments) {
-            // SAFETY: the batch has a value of the argument for each row.
-            unsafe { tail.add(own, batch.rows, keep_first, start) }?;
-            cells.push(tail.cells())?;
-        }
-        *rows = end;
-        scan.follow(cells, end)?;
-        // SAFETY: the batch has a cell for each result, which nothing else uses.
+        let Self { range, end, piece, run, from, to } = self;
+        let is_desc = range.is_descending.unwrap_or(false);
+        // SAFETY: `SingleCore::run_with` populated `range.times` up to `end`.
         unsafe {
-            results.write(
-                batch.results,
-                Order::Same(batch.rows),
-                0..batch.rows,
-                buffer,
-                #[inline(always)]
-                |out| {
-                    for piece in pieces(start..end) {
-                        let run = Run { start: 0, end, lo: piece.start, hi: piece.end };
-                        from.resize(piece.len(), 0)?;
-                        to.resize(piece.len(), 0)?;
-                        match range.as_mut() {
-                            Some(range) => {
-                                let is_desc = range.is_descending.unwrap_or(false);
-                                range.edges.load(Order::Same(end), &piece)?;
-                                range.edges.fill(
-                                    simd,
-                                    Order::Same(end),
-                                    Some(is_desc),
-                                    run,
-                                    from,
-                                    to,
-                                )?;
-                                let last = piece.len() - 1;
-                                range.last_from = from[last];
-                                range.last_to = to[last];
-                                let span_hi = (to[0] - from[0]).max(to[last] - from[last]);
-                                if span_hi > range.max_frame {
-                                    range.max_frame = span_hi;
-                                }
-                                if range.slid_rows < 1024 {
-                                    for (&f, &t) in from.iter().zip(to.iter()) {
-                                        if f > 0 {
-                                            range.slid_rows += 1;
-                                            range.slid_frame_sum += (t - f) as u64;
-                                        }
-                                    }
-                                }
-                            }
-                            None => count_rows(*frame, run, from, to),
-                        }
-                        let out = &mut out[piece.start - start..piece.end - start];
-                        scan.run(simd, &piece, run, (from, to), out)?;
-                    }
-                    Ok(())
-                },
-            )
+            range.edges.load(Order::Same(end), piece)?;
+            range
+                .edges
+                .fill(simd, Order::Same(end), Some(is_desc), run, from, to)?;
         }
+        let last = piece.len() - 1;
+        range.last_from = from[last];
+        range.last_to = to[last];
+        let span_hi = (to[0] - from[0]).max(to[last] - from[last]);
+        if span_hi > range.max_frame {
+            range.max_frame = span_hi;
+        }
+        if range.slid_rows < 1024 {
+            for (&f, &t) in from.iter().zip(to.iter()) {
+                if f > 0 {
+                    range.slid_rows += 1;
+                    range.slid_frame_sum += (t - f) as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A batch, compiled for the CPU's SIMD tier.
+struct SingleBatch<'a, F: WindowFold, P> {
+    frame: Frame,
+    scan: &'a mut P,
+    from: &'a mut AcVec<usize>,
+    to: &'a mut AcVec<usize>,
+    range: Option<&'a mut RangeState>,
+    start: usize,
+    end: usize,
+    out: &'a mut [F::Out],
+    fold: PhantomData<F>,
+}
+
+impl<F: WindowFold, P: Follow<F>> SimdTask for SingleBatch<'_, F, P> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
+        let Self {
+            frame, scan, from, to, mut range, start, end, out, ..
+        } = self;
+        for piece in pieces(start..end) {
+            let run = Run { start: 0, end, lo: piece.start, hi: piece.end };
+            from.resize(piece.len(), 0)?;
+            to.resize(piece.len(), 0)?;
+            match range.as_deref_mut() {
+                Some(range) => {
+                    simd.call(FillSingleRange { range, end, piece: &piece, run, from, to })?;
+                }
+                None => count_rows(frame, run, from, to),
+            }
+            let out = &mut out[piece.start - start..piece.end - start];
+            scan.run(simd, &piece, run, (from, to), out)?;
+        }
+        Ok(())
     }
 }
 
@@ -542,7 +582,7 @@ impl Tail {
     ///
     /// # Safety
     /// The rows have a readable value.
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) unsafe fn add(
         &mut self,
         cells: Cells,

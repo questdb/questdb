@@ -272,6 +272,22 @@ impl Cells {
             // SAFETY: the run is of rows of the order.
             return Ok(unsafe { slice::from_raw_parts(from, positions.len()) });
         }
+        // SAFETY: forwarded to the caller.
+        unsafe { self.values_gathered(order, positions, buffer) }
+    }
+
+    /// Gathers non-contiguous values into `buffer` out of line so callers keep only the
+    /// contiguous-slice fast path inline.
+    ///
+    /// # Safety
+    /// As for [`Cells::values`].
+    #[inline(never)]
+    unsafe fn values_gathered<'a, T: Value>(
+        self,
+        order: Order,
+        positions: Range<usize>,
+        buffer: &'a mut Buffer,
+    ) -> KernelResult<&'a [T]> {
         let out = buffer.of::<T>(positions.len())?;
         // SAFETY: forwarded to the caller.
         unsafe { self.gather(order, positions, out) };
@@ -339,17 +355,19 @@ impl Cells {
         mut fill: impl FnMut(&mut [T]) -> KernelResult<()>,
     ) -> KernelResult<()> {
         assert!(positions.end <= order.len() && positions.start <= positions.end);
-        if positions.is_empty() {
-            return fill(&mut []);
-        }
-        let run = self.run::<T>(order, &positions);
-        let values = match run {
-            // SAFETY: the run is of rows of the order, whose cells are the caller's alone.
-            Some(to) => unsafe { slice::from_raw_parts_mut(to, positions.len()) },
-            None => buffer.of::<T>(positions.len())?,
+        let (run, values) = if positions.is_empty() {
+            (None, &mut [][..])
+        } else {
+            let run = self.run::<T>(order, &positions);
+            let values = match run {
+                // SAFETY: the run is of rows of the order, whose cells are the caller's alone.
+                Some(to) => unsafe { slice::from_raw_parts_mut(to, positions.len()) },
+                None => buffer.of::<T>(positions.len())?,
+            };
+            (run, values)
         };
         fill(values)?;
-        if run.is_none() {
+        if !positions.is_empty() && run.is_none() {
             // SAFETY: forwarded to the caller.
             unsafe { self.scatter(order, positions, values) };
         }
@@ -401,7 +419,7 @@ impl Stretch {
     /// # Safety
     /// Every row of `order` has a readable `T` in its cell, which does not change as long as the
     /// values are in use.
-    #[inline(always)]
+    #[inline(never)]
     pub unsafe fn load<T: Value>(
         &mut self,
         order: Order,

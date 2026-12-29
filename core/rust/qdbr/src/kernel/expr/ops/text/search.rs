@@ -196,7 +196,10 @@ struct StartsWithConst<E: Units, const AS_STRING: bool> {
     view_mask: u64,
 }
 
-fn prepare_starts_with<E: Units, const AS_STRING: bool>(
+fn prepare_starts_with<
+    E: Units + crate::kernel::expr::input::PatternEncoding,
+    const AS_STRING: bool,
+>(
     cx: &SetupCx,
     args: &Args,
 ) -> Result<Prepared, Fault> {
@@ -236,7 +239,9 @@ fn prepare_starts_with<E: Units, const AS_STRING: bool>(
     )?)
 }
 
-impl<E: Units, const AS_STRING: bool> PreparedKernel for StartsWithConst<E, AS_STRING> {
+impl<E: Units + crate::kernel::expr::input::PatternEncoding, const AS_STRING: bool> PreparedKernel
+    for StartsWithConst<E, AS_STRING>
+{
     type Scratch = DictBitCache;
 
     fn scratch(&self, allocator: &QdbAllocator) -> KernelResult<DictBitCache> {

@@ -548,22 +548,21 @@ impl<'a, F: WindowFold> Source<'a, F> {
         positions: Range<usize>,
         loaded: &mut Loaded,
     ) -> KernelResult<F::State> {
-        let mut rest = positions.clone();
-        if let Some(tree) = self.tree {
-            let blocks = positions.start.div_ceil(BLOCK)..positions.end / BLOCK;
-            if blocks.start < blocks.end {
-                rest.start = blocks.end * BLOCK;
-                let first = positions.start..blocks.start * BLOCK;
-                state = self.add_each(simd, state, first, loaded)?;
-                state = tree.add(
-                    state,
-                    blocks,
-                    #[inline(always)]
-                    |state, block| self.add_each(simd, state, block, loaded),
-                )?;
-            }
+        if positions.is_empty() {
+            return Ok(state);
         }
-        self.add_each(simd, state, rest, loaded)
+        if positions.len() < 16 && loaded.has(&positions) {
+            let columns = loaded.columns::<F::Row>()?;
+            let base = loaded.positions.start;
+            for pos in positions {
+                // SAFETY: `loaded.has(&positions)` guarantees every row in `positions` is loaded.
+                state = self
+                    .fold
+                    .add(state, unsafe { F::Row::get(&columns, pos - base) });
+            }
+            return Ok(state);
+        }
+        simd.call(AddRange { source: self, state, positions, loaded })
     }
 
     /// As [`Source::add`], without the tree.
@@ -571,16 +570,74 @@ impl<'a, F: WindowFold> Source<'a, F> {
     fn add_each<S: Simd>(
         self,
         simd: S,
-        mut state: F::State,
+        state: F::State,
         positions: Range<usize>,
         loaded: &mut Loaded,
     ) -> KernelResult<F::State> {
+        if positions.is_empty() {
+            return Ok(state);
+        }
+        simd.call(AddEach { source: self, state, positions, loaded })
+    }
+}
+
+/// Out-of-line SIMD task for [`Source::add`] so every window scan shares one copy per fold.
+struct AddRange<'a, F: WindowFold> {
+    source: Source<'a, F>,
+    state: F::State,
+    positions: Range<usize>,
+    loaded: &'a mut Loaded,
+}
+
+impl<F: WindowFold> SimdTask for AddRange<'_, F> {
+    type Output = KernelResult<F::State>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> KernelResult<F::State> {
+        let Self { source, mut state, positions, loaded } = self;
+        let mut rest = positions.clone();
+        if let Some(tree) = source.tree {
+            let blocks = positions.start.div_ceil(BLOCK)..positions.end / BLOCK;
+            if blocks.start < blocks.end {
+                rest.start = blocks.end * BLOCK;
+                let first = positions.start..blocks.start * BLOCK;
+                state = source.add_each(simd, state, first, loaded)?;
+                state = tree.add(
+                    state,
+                    blocks,
+                    #[inline(always)]
+                    |state, block| source.add_each(simd, state, block, loaded),
+                )?;
+            }
+        }
+        source.add_each(simd, state, rest, loaded)
+    }
+}
+
+/// Out-of-line SIMD task for [`Source::add_each`] shared by [`AddRange`] and [`Prepare`].
+struct AddEach<'a, F: WindowFold> {
+    source: Source<'a, F>,
+    state: F::State,
+    positions: Range<usize>,
+    loaded: &'a mut Loaded,
+}
+
+impl<F: WindowFold> SimdTask for AddEach<'_, F> {
+    type Output = KernelResult<F::State>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> KernelResult<F::State> {
+        let Self { source, mut state, positions, loaded } = self;
         for piece in pieces(positions) {
-            self.load(&piece, loaded)?;
+            source.load(&piece, loaded)?;
             let columns = loaded.part::<F::Row>(&piece)?;
-            state = self
-                .fold
-                .add_rows(simd, state, &columns, Sel::All(piece.len()));
+            state = crate::kernel::agg::fold::add_rows_out_of_line(
+                source.fold,
+                simd,
+                state,
+                &columns,
+                Sel::All(piece.len()),
+            );
         }
         Ok(state)
     }
@@ -1079,7 +1136,20 @@ impl<F: WindowFold> Slide<F> {
         cache: Option<&mut ArgCache>,
         out: &mut [F::Out],
     ) -> KernelResult<()> {
-        if F::HAS_UNDO {
+        simd.call(RunSlide { slide: self, source, start, bounds, cache, out })
+    }
+
+    #[inline(always)]
+    fn run_cached_inner<S: Simd>(
+        &mut self,
+        simd: S,
+        source: Source<F>,
+        start: usize,
+        bounds: (&[usize], &[usize]),
+        cache: Option<&mut ArgCache>,
+        out: &mut [F::Out],
+    ) -> KernelResult<()> {
+        if const { F::HAS_UNDO } {
             self.undo::<S, true>(simd, source, start, bounds, cache, out)
         } else if self.is_open {
             self.undo::<S, false>(simd, source, start, bounds, cache, out)
@@ -1340,6 +1410,33 @@ impl<F: WindowFold> Slide<F> {
     }
 }
 
+/// Out-of-line SIMD task for [`Slide::run_cached`] so `Sliding`, `SlidingSums`, `SingleBatch`,
+/// and `SharedScan` share one compiled sliding kernel per fold `F`.
+struct RunSlide<'a, F: WindowFold> {
+    slide: &'a mut Slide<F>,
+    source: Source<'a, F>,
+    start: usize,
+    bounds: (&'a [usize], &'a [usize]),
+    cache: Option<&'a mut ArgCache>,
+    out: &'a mut [F::Out],
+}
+
+impl<F: WindowFold> SimdTask for RunSlide<'_, F> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
+        self.slide.run_cached_inner(
+            simd,
+            self.source,
+            self.start,
+            self.bounds,
+            self.cache,
+            self.out,
+        )
+    }
+}
+
 /// Sums a task up for the [`Tree`], compiled for the CPU's SIMD tier.
 struct Prepare<'a, F: WindowFold> {
     source: Source<'a, F>,
@@ -1367,64 +1464,33 @@ impl<F: WindowFold> SimdTask for Prepare<'_, F> {
 }
 
 /// Writes the results of a piece, compiled for the CPU's SIMD tier.
-struct Next<'a, F: WindowFold, R, P> {
-    function: &'a Aggregate<F, R>,
+struct Next<'a, F: WindowFold, P> {
     rows: &'a Rows<'a>,
     scan: &'a mut P,
     piece: &'a Range<usize>,
     bounds: (&'a [usize], &'a [usize]),
     cache: &'a mut ArgCache,
-    buffer: &'a mut Buffer,
+    out: &'a mut [F::Out],
 }
 
-impl<F: WindowFold, R: Results<F::Out>, P: Scan<F>> SimdTask for Next<'_, F, R, P> {
+impl<F: WindowFold, P: Scan<F>> SimdTask for Next<'_, F, P> {
     type Output = KernelResult<()>;
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
-        let Self {
-            function,
-            rows,
-            scan,
-            piece,
-            bounds: (from, to),
-            cache,
-            buffer,
-        } = self;
-        // SAFETY: `Aggregate::new` asked for a cell per result, and a position is in one task.
-        let res = unsafe {
-            function.results.write_staged(
-                function.cells,
-                rows.output_order(),
-                rows.order,
-                piece.clone(),
-                buffer,
-                #[inline(always)]
-                |out| {
-                    rows.partitions.for_each_run(
-                        piece.clone(),
-                        #[inline(always)]
-                        |run| {
-                            let at = run.lo - piece.start..run.hi - piece.start;
-                            let bounds = match P::HAS_BOUNDS {
-                                true => (&from[at.clone()], &to[at.clone()]),
-                                false => (from, to),
-                            };
-                            scan.run_cached(
-                                simd,
-                                piece,
-                                run,
-                                bounds,
-                                Some(&mut *cache),
-                                &mut out[at],
-                            )
-                        },
-                    )
-                },
-            )
-        };
-        scan.end_piece();
-        res
+        let Self { rows, scan, piece, bounds: (from, to), cache, out } = self;
+        rows.partitions.for_each_run(
+            piece.clone(),
+            #[inline(always)]
+            |run| {
+                let at = run.lo - piece.start..run.hi - piece.start;
+                let bounds = match P::HAS_BOUNDS {
+                    true => (&from[at.clone()], &to[at.clone()]),
+                    false => (from, to),
+                };
+                scan.run_cached(simd, piece, run, bounds, Some(&mut *cache), &mut out[at])
+            },
+        )
     }
 }
 
@@ -1446,52 +1512,38 @@ impl<F: WindowFold, R: Results<F::Out>> Aggregate<F, R> {
             let (bounds, cache) =
                 unsafe { frames.of_with_args(P::HAS_BOUNDS.then_some(self.frame), piece) }?;
             let (scan, buffer) = (&mut scan, &mut buffer);
-            dispatch(
-                self.tier,
-                Next {
-                    function: self,
-                    rows,
-                    scan,
-                    piece,
-                    bounds,
-                    cache,
+            // SAFETY: `Aggregate::new` asked for a cell per result, and a position is in one task.
+            let res = unsafe {
+                self.results.write_staged(
+                    self.cells,
+                    rows.output_order(),
+                    rows.order,
+                    piece.clone(),
                     buffer,
-                },
-            )
+                    |out| dispatch(self.tier, Next { rows, scan, piece, bounds, cache, out }),
+                )
+            };
+            scan.end_piece();
+            res
         })
     }
 }
 
 /// The next piece of a task with frames of whole partitions.
-struct NextWhole<'a, 'b, F: WindowFold, R> {
-    function: &'a Aggregate<F, R>,
+struct NextWhole<'a, 'b, F: WindowFold> {
     rows: &'a Rows<'a>,
     whole: &'a mut Whole<'b, F>,
     piece: &'a Range<usize>,
     cache: &'a mut ArgCache,
-    buffer: &'a mut Buffer,
 }
 
-impl<F: WindowFold, R: Results<F::Out>> SimdTask for NextWhole<'_, '_, F, R> {
+impl<F: WindowFold> SimdTask for NextWhole<'_, '_, F> {
     type Output = KernelResult<()>;
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
-        let Self { function, rows, whole, piece, cache, buffer } = self;
-        whole.run(simd, rows, piece, cache)?;
-        let (ends, results) = (&whole.ends, &whole.results);
-        // SAFETY: `Aggregate::new` asked for a cell per result, and a position is in one task.
-        unsafe {
-            function.results.write_runs_staged(
-                function.cells,
-                rows.output_order(),
-                rows.order,
-                piece.clone(),
-                buffer,
-                ends,
-                results,
-            )
-        }
+        let Self { rows, whole, piece, cache } = self;
+        whole.run(simd, rows, piece, cache)
     }
 }
 
@@ -1556,10 +1608,19 @@ impl<F: WindowFold, R: Results<F::Out>> Function for Aggregate<F, R> {
                 // SAFETY: `frame` is `None`, so no timestamps are read.
                 let (_, cache) = unsafe { frames.of_with_args(None, piece) }?;
                 let (whole, buffer) = (&mut whole, &mut buffer);
-                dispatch(
-                    self.tier,
-                    NextWhole { function: self, rows, whole, piece, cache, buffer },
-                )
+                dispatch(self.tier, NextWhole { rows, whole, piece, cache })?;
+                // SAFETY: `Aggregate::new` asked for a cell per result, and a position is in one task.
+                unsafe {
+                    self.results.write_runs_staged(
+                        self.cells,
+                        rows.output_order(),
+                        rows.order,
+                        piece.clone(),
+                        buffer,
+                        &whole.ends,
+                        &whole.results,
+                    )
+                }
             })
         }))
     }

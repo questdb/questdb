@@ -67,7 +67,7 @@ pub struct Probes<U> {
 }
 
 /// An encoding whose texts the search reads.
-pub trait SearchEncoding: Encoding + Sized {
+pub trait SearchEncoding: crate::kernel::expr::input::PatternEncoding + Sized {
     /// The places that [`SearchEncoding::has_place`] tests, four times those of the widest
     /// step.
     const PLACES: usize;

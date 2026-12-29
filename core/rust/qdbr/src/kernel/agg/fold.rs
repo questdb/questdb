@@ -796,10 +796,22 @@ fn each_value<R: Row>(
     is_far: bool,
     sel: Sel,
     columns: &R::Columns<'_>,
-    f: impl FnMut(State, R),
+    mut f: impl FnMut(State, R),
 ) -> KernelResult<()> {
     if let Some(value) = R::shared(columns) {
-        return each_row(states, is_far, sel, |_| value, f);
+        states.check(sel.len())?;
+        if is_far {
+            states.each_ahead(
+                false,
+                #[inline(always)]
+                |_, state| f(state, value),
+            );
+        } else {
+            for state in states.iter() {
+                f(state, value);
+            }
+        }
+        return Ok(());
     }
     if is_held::<R>(columns, sel) {
         if R::is_dense(columns) {
@@ -821,7 +833,11 @@ fn each_value<R: Row>(
             f,
         );
     }
-    each_row(states, is_far, sel, |row| R::at(columns, row), f)
+    states.check(sel.len())?;
+    for (index, state) in states.iter().enumerate() {
+        f(state, R::at(columns, sel.row(index)));
+    }
+    Ok(())
 }
 
 /// Calls `f` with each state, the row that adds to it and what `at` loads of the
@@ -976,7 +992,7 @@ impl<F: Fold> SimdTask for ReduceRuns<'_, F> {
                     }
                 } else if let Sel::Rows(rows) = sel {
                     let rows = Sel::Rows(rows.get(from..to).unwrap_or_default());
-                    run = fold.add_rows(simd, run, &self.columns, rows);
+                    run = add_rows_out_of_line(fold, simd, run, &self.columns, rows);
                 }
                 state.write(run);
             },
@@ -1014,7 +1030,36 @@ pub(super) fn add_range<F: Fold, S: Simd>(
         return state;
     }
     let columns = F::Row::part(columns, range.start, range.end);
-    fold.add_rows(simd, state, &columns, Sel::All(rows))
+    add_rows_out_of_line(fold, simd, state, &columns, Sel::All(rows))
+}
+
+/// Invokes [`Fold::add_rows`] out of line in the active SIMD tier so `Reduce`, `ReduceRuns`,
+/// `Each`, `Rising`, and window `AddEach` share one compiled SIMD reduction per fold `F`.
+#[inline(always)]
+pub(crate) fn add_rows_out_of_line<F: Fold, S: Simd>(
+    fold: F,
+    simd: S,
+    state: F::State,
+    columns: &<F::Row as Row>::Columns<'_>,
+    sel: Sel<'_>,
+) -> F::State {
+    simd.call(AddRowsTask { fold, state, columns, sel })
+}
+
+struct AddRowsTask<'a, 'b, 'c, F: Fold> {
+    fold: F,
+    state: F::State,
+    columns: &'a <F::Row as Row>::Columns<'b>,
+    sel: Sel<'c>,
+}
+
+impl<F: Fold> SimdTask for AddRowsTask<'_, '_, '_, F> {
+    type Output = F::State;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> F::State {
+        self.fold.add_rows(simd, self.state, self.columns, self.sel)
+    }
 }
 
 struct Reduce<'a, F: Fold> {
@@ -1029,8 +1074,7 @@ impl<F: Fold> SimdTask for Reduce<'_, F> {
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> F::State {
-        self.fold
-            .add_rows(simd, self.state, &self.columns, self.sel)
+        add_rows_out_of_line(self.fold, simd, self.state, &self.columns, self.sel)
     }
 }
 
