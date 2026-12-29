@@ -2676,6 +2676,153 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRuntimeInnerIntervalWithStaticOuterLowerBound() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName()
+                    + ", k VARCHAR, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-01T10:00:00.000000Z', 'k0', 1),
+                    ('2026-01-01T11:00:00.000000Z', 'k1', 10),
+                    ('2026-01-02T10:00:00.000000Z', 'k1', 2),
+                    ('2026-01-02T12:00:00.000000Z', 'k2', 3),
+                    ('2026-01-03T10:00:00.000000Z', 'k3', 4),
+                    ('2026-01-04T10:00:00.000000Z', 'k1', 5),
+                    ('2026-01-05T14:30:00.000000Z', 'k4', 6)
+                    """);
+
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            final String tsHiSuffix = timestampType == TestTimestampType.NANO ? ".999999999Z" : ".999999Z";
+            engine.releaseAllReaders();
+            ff = failOpenForPartitions("2026-01-01", "2026-01-05");
+
+            final boolean isSavedParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+            try {
+                for (boolean isParanoia : new boolean[]{false, true}) {
+                    ParanoiaState.PLAN_PARANOIA_MODE = isParanoia;
+
+                    // 1. Runtime inner upper bound + static outer lower bound:
+                    //    exercises outerStaticLo intersection on IntervalScan.RUNTIME.
+                    final String runtimeInnerSql = """
+                            SELECT k, v FROM (
+                                SELECT * FROM t WHERE ts < dateadd('d', -1, now()) LATEST ON ts PARTITION BY k
+                            ) WHERE ts >= '2026-01-02T00:00:00.000000Z'
+                            """;
+                    assertQuery(runtimeInnerSql)
+                            .noLeakCheck()
+                            .withPlanContaining(
+                                    "Interval backward scan on: t",
+                                    "intervals: [(\"2026-01-02T00:00:00" + tsSuffix + "\",\"2026-01-04T14:59:59" + tsHiSuffix + "\")]"
+                            )
+                            .returns("""
+                                    k\tv
+                                    k2\t3
+                                    k3\t4
+                                    k1\t5
+                                    """);
+
+                    // 2. Runtime inner upper bound + static outer closed range:
+                    //    scan keeps the runtime inner upper bound so k1's Jan 4 update still suppresses its Jan 2 row.
+                    final String runtimeInnerClosedOuterSql = """
+                            SELECT k, v FROM (
+                                SELECT * FROM t WHERE ts < dateadd('d', -1, now()) LATEST ON ts PARTITION BY k
+                            ) WHERE ts >= '2026-01-02T00:00:00.000000Z' AND ts < '2026-01-03T00:00:00.000000Z'
+                            """;
+                    assertQuery(runtimeInnerClosedOuterSql)
+                            .noLeakCheck()
+                            .withPlanContaining(
+                                    "Interval backward scan on: t",
+                                    "intervals: [(\"2026-01-02T00:00:00" + tsSuffix + "\",\"2026-01-04T14:59:59" + tsHiSuffix + "\")]"
+                            )
+                            .returns("""
+                                    k\tv
+                                    k2\t3
+                                    """);
+
+                    // 3. Runtime inner upper bound + static outer disjoint OR:
+                    //    scan starts at outer minLo (Jan 2 10:00) and still sees k1's Jan 4 gap update.
+                    final String runtimeInnerDisjointOuterSql = """
+                            SELECT k, v FROM (
+                                SELECT * FROM t WHERE ts < dateadd('d', -1, now()) LATEST ON ts PARTITION BY k
+                            ) WHERE ts = '2026-01-02T10:00:00.000000Z' OR ts = '2026-01-03T10:00:00.000000Z'
+                            """;
+                    assertQuery(runtimeInnerDisjointOuterSql)
+                            .noLeakCheck()
+                            .withPlanContaining(
+                                    "Interval backward scan on: t",
+                                    "intervals: [(\"2026-01-02T10:00:00" + tsSuffix + "\",\"2026-01-04T14:59:59" + tsHiSuffix + "\")]"
+                            )
+                            .returns("""
+                                    k\tv
+                                    k3\t4
+                                    """);
+
+                    // 4. Static inner upper bound + static outer lower bound under both paranoia modes.
+                    final String staticInnerSql = """
+                            SELECT k, v FROM (
+                                SELECT * FROM t WHERE ts < '2026-01-05T00:00:00.000000Z' LATEST ON ts PARTITION BY k
+                            ) WHERE ts >= '2026-01-02T00:00:00.000000Z'
+                            """;
+                    assertQuery(staticInnerSql)
+                            .noLeakCheck()
+                            .withPlanContaining(
+                                    "Interval backward scan on: t",
+                                    "intervals: [(\"2026-01-02T00:00:00" + tsSuffix + "\",\"2026-01-04T23:59:59" + tsHiSuffix + "\")]"
+                            )
+                            .returns("""
+                                    k\tv
+                                    k2\t3
+                                    k3\t4
+                                    k1\t5
+                                    """);
+
+                    // 5. Reused factory with bind-variable inner bound + static outer lower bound.
+                    final String bindSql = """
+                            SELECT k, v FROM (
+                                SELECT * FROM t WHERE ts < :hi LATEST ON ts PARTITION BY k
+                            ) WHERE ts >= '2026-01-02T00:00:00.000000Z'
+                            """;
+                    bindVariableService.setTimestamp("hi", MicrosTimestampDriver.floor("2026-01-04T00:00:00.000000Z"));
+                    assertQuery(bindSql)
+                            .noLeakCheck()
+                            .assertsPlanContaining(
+                                    "Interval backward scan on: t",
+                                    "intervals: [(\"2026-01-02T00:00:00" + tsSuffix + "\",\"2026-01-03T23:59:59" + tsHiSuffix + "\")]"
+                            );
+                    try (RecordCursorFactory factory = select(bindSql)) {
+                        assertFactory(factory).withContext(sqlExecutionContext).returns("""
+                                k\tv
+                                k1\t2
+                                k2\t3
+                                k3\t4
+                                """);
+
+                        // Inner bound below outerStaticLo -> empty intersection, never opens 2026-01-01.
+                        bindVariableService.setTimestamp("hi", MicrosTimestampDriver.floor("2026-01-01T12:00:00.000000Z"));
+                        assertFactory(factory).withContext(sqlExecutionContext).returns("k\tv\n");
+
+                        // NULL inner bound -> empty intersection.
+                        bindVariableService.setTimestamp("hi", Long.MIN_VALUE);
+                        assertFactory(factory).withContext(sqlExecutionContext).returns("k\tv\n");
+
+                        // Wider inner bound sees Jan 4 update for k1 while still skipping 2026-01-01 and 2026-01-05.
+                        bindVariableService.setTimestamp("hi", MicrosTimestampDriver.floor("2026-01-05T00:00:00.000000Z"));
+                        assertFactory(factory).withContext(sqlExecutionContext).returns("""
+                                k\tv
+                                k2\t3
+                                k3\t4
+                                k1\t5
+                                """);
+                    }
+                }
+            } finally {
+                ParanoiaState.PLAN_PARANOIA_MODE = isSavedParanoia;
+            }
+        });
+    }
+
+    @Test
     public void testSqlContextsJoinsGroupBySampleByOrderLimitUnionCte() throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
@@ -3762,6 +3909,142 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                         .timestamp("ts")
                         .withPlanContaining("Interval backward scan on: mv", "Interval forward scan on: quotes")
                         .returns("k\tts\ttotal\nk1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n");
+            }
+        });
+    }
+
+    @Test
+    public void testWindowJoinMasterUnionAllWithKeepLatestDoesNotMisPruneSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            final String tsType = timestampType.getTypeName();
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            execute("CREATE TABLE base ("
+                    + "ts " + tsType + ", "
+                    + "k SYMBOL, "
+                    + "v INT"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS KEEP LATEST PARTITION BY k");
+            execute("CREATE TABLE other ("
+                    + "ts " + tsType + ", "
+                    + "k SYMBOL, "
+                    + "v INT"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave ("
+                    + "ts " + tsType + ", "
+                    + "k SYMBOL, "
+                    + "sv INT"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2026-01-10T12:00:00.000000Z', 'k1', 1),
+                    ('2026-01-20T12:00:00.000000Z', 'k1', 2)
+                    """);
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO other VALUES ('2026-01-10T12:00:00.000000Z', 'k1', 10)");
+            execute("""
+                    INSERT INTO slave VALUES
+                    ('2026-01-10T12:00:00.000000Z', 'k1', 100),
+                    ('2026-01-20T12:00:00.000000Z', 'k1', 200)
+                    """);
+
+            final String expected = "k\tts\ttotal\n"
+                    + "k1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n"
+                    + "k1\t2026-01-20T12:00:00" + tsSuffix + "\t200\n";
+
+            final boolean isSavedParallel = sqlExecutionContext.isParallelWindowJoinEnabled();
+            try {
+                for (boolean isParallel : new boolean[]{false, true}) {
+                    sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+
+                    // 1. UNION ALL master with static-filtered KEEP LATEST MV in branch 1 and unfiltered table in branch 2:
+                    //    findMasterIntervalScan must return null on SetOperationPlan so slave is not pruned to Jan 20+.
+                    assertQuery("""
+                            SELECT m.k, m.ts, sum(s.sv) AS total
+                            FROM (
+                                (
+                                    SELECT ts, k FROM mv WHERE ts >= '2026-01-20'
+                                    UNION ALL
+                                    SELECT ts, k FROM other
+                                    ORDER BY ts
+                                ) TIMESTAMP(ts)
+                            ) m
+                            WINDOW JOIN slave s ON (m.k = s.k)
+                            RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                            """)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: slave")
+                            .returns(expected);
+
+                    // 2. Reversed branch order: unfiltered table first, static-filtered KEEP LATEST MV second.
+                    assertQuery("""
+                            SELECT m.k, m.ts, sum(s.sv) AS total
+                            FROM (
+                                (
+                                    SELECT ts, k FROM other
+                                    UNION ALL
+                                    SELECT ts, k FROM mv WHERE ts >= '2026-01-20'
+                                    ORDER BY ts
+                                ) TIMESTAMP(ts)
+                            ) m
+                            WINDOW JOIN slave s ON (m.k = s.k)
+                            RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                            """)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: slave")
+                            .returns(expected);
+
+                    // 3. Both UNION ALL branches static-filtered on disjoint days: neither branch may prune the slave.
+                    assertQuery("""
+                            SELECT m.k, m.ts, sum(s.sv) AS total
+                            FROM (
+                                (
+                                    SELECT ts, k FROM mv WHERE ts >= '2026-01-20'
+                                    UNION ALL
+                                    SELECT ts, k FROM (SELECT ts, k FROM other LATEST ON ts PARTITION BY k)
+                                    WHERE ts >= '2026-01-10' AND ts < '2026-01-15'
+                                    ORDER BY ts
+                                ) TIMESTAMP(ts)
+                            ) m
+                            WINDOW JOIN slave s ON (m.k = s.k)
+                            RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                            """)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .withPlanContaining(
+                                    "Interval backward scan on: mv",
+                                    "Interval backward scan on: other",
+                                    "Frame forward scan on: slave"
+                            )
+                            .returns(expected);
+
+                    // 4. Deduplicating UNION master with static-filtered KEEP LATEST MV branch.
+                    assertQuery("""
+                            SELECT m.k, m.ts, sum(s.sv) AS total
+                            FROM (
+                                (
+                                    SELECT ts, k FROM mv WHERE ts >= '2026-01-20'
+                                    UNION
+                                    SELECT ts, k FROM other
+                                    ORDER BY ts
+                                ) TIMESTAMP(ts)
+                            ) m
+                            WINDOW JOIN slave s ON (m.k = s.k)
+                            RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                            """)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: slave")
+                            .returns(expected);
+                }
+            } finally {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isSavedParallel);
             }
         });
     }
