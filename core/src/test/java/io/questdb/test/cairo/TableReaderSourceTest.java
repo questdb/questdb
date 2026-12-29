@@ -27,6 +27,7 @@ package io.questdb.test.cairo;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
@@ -45,9 +46,12 @@ import io.questdb.std.DirectIntList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -58,12 +62,178 @@ import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Tests TableReader's consumer contract; Rust catalog tests cover actual snapshot selection and pins.
  */
 public class TableReaderSourceTest extends AbstractCairoTest {
+    @Test
+    public void testCloseIsolatesHistoricalColumnAndPartitionFrameStateFailures() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE source_hist (k INT, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO source_hist VALUES (1, 10, '1970-01-01T00:00:00'), (2, 20, '1970-01-02T00:00:00')");
+            final TableToken token = engine.verifyTableName("source_hist");
+            // Keep a reader open during ALTER COLUMN TYPE so the historical k.d files stay on disk.
+            try (TableReader ignoredPin = engine.getReader(token)) {
+                execute("ALTER TABLE source_hist ALTER COLUMN k TYPE LONG");
+            }
+            final Source[] sources = new Source[2];
+            try (TableReader reader = engine.getReader(token)) {
+                final long cvVersion = reader.getColumnVersionReader().getVersion();
+                sources[0] = new Source(PartitionFrameSource.NATIVE, reader.getTxFile().getPartitionNameTxn(0), cvVersion, 0, -1, 1);
+                sources[1] = new Source(PartitionFrameSource.NATIVE, reader.getTxFile().getPartitionNameTxn(1), cvVersion, 0, -1, 1);
+            }
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            try (TableWriter writer = newOffPoolWriter(configuration, "source_hist")) {
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(0);
+                writer.getTxWriter().setPartitionHasDelta(0, true);
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(io.questdb.std.datetime.microtime.Micros.DAY_MICROS);
+                writer.getTxWriter().setPartitionHasDelta(1, true);
+                writer.bumpPartitionTableVersion();
+            }
+
+            final AtomicBoolean isReleaseQueryMemoryFailing = new AtomicBoolean();
+            final AtomicBoolean isHistP1MunmapFailing = new AtomicBoolean();
+            final AtomicBoolean isP0ColumnMunmapFailing = new AtomicBoolean();
+            final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+            final ConcurrentHashMap<Long, String> mappedAddrs = new ConcurrentHashMap<>();
+            final FilesFacade customFf = new TestFilesFacadeImpl() {
+                @Override
+                public boolean close(long fd) {
+                    openFds.remove(fd);
+                    return super.close(fd);
+                }
+
+                @Override
+                public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                    final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                    final String path = openFds.get(fd);
+                    if (addr != -1 && path != null) {
+                        mappedAddrs.put(addr, path);
+                    }
+                    return addr;
+                }
+
+                @Override
+                public void munmap(long address, long size, int memoryTag) {
+                    final String path = mappedAddrs.get(address);
+                    if (isHistP1MunmapFailing.get() && path != null
+                            && path.contains("1970-01-02") && path.contains("k.d")
+                            && isHistP1MunmapFailing.compareAndSet(true, false)) {
+                        throw new CairoError("injected historical column p1 munmap Error");
+                    }
+                    if (isP0ColumnMunmapFailing.get() && path != null
+                            && path.contains("1970-01-01") && path.contains("x.d")
+                            && isP0ColumnMunmapFailing.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected p0 column munmap failure in goPassive");
+                    }
+                    mappedAddrs.remove(address);
+                    super.munmap(address, size, memoryTag);
+                }
+
+                @Override
+                public long openRO(LPSZ name) {
+                    final long fd = super.openRO(name);
+                    if (fd > -1) {
+                        openFds.put(fd, name.asAsciiCharSequence().toString());
+                    }
+                    return fd;
+                }
+            };
+
+            final AtomicReference<SourceFactory> factoryRef = new AtomicReference<>();
+            final CairoConfiguration bindingConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return customFf;
+                }
+
+                @Override
+                public PartitionFrameStateFactory newPartitionFrameStateFactory(TableToken ignored) {
+                    final SourceFactory factory = new SourceFactory(new AtomicReference<>(sources[0]), this, token) {
+                        @Override
+                        public long open(TableReader reader, int partitionIndex, long readerSeqTxn) {
+                            selected.set(sources[partitionIndex]);
+                            return super.open(reader, partitionIndex, readerSeqTxn);
+                        }
+
+                        @Override
+                        public void releaseQueryMemory() {
+                            if (isReleaseQueryMemoryFailing.compareAndSet(true, false)) {
+                                throw CairoException.critical(0).put("injected goPassive releaseQueryMemory failure");
+                            }
+                        }
+                    };
+                    factoryRef.set(factory);
+                    return factory;
+                }
+            };
+
+            // Case 1: goPassive() throws before destroying partitionFrameStates, then freeColumns()
+            // closes H_p0 cleanly while H_p1 throws CairoError. TableReader must NOT leave a null hole
+            // in historicalColumns (no NPE in closeHistoricalColumns), must immediately destroy p0's
+            // partitionFrameState while keeping p1's state pinned for H_p1, promote H_p1's CairoError
+            // over goPassive()'s CairoException, and finish cleanly on retry close().
+            final TableReader reader = newOffPoolReader(bindingConfiguration, "source_hist");
+            try {
+                Assert.assertEquals(1, reader.openPartition(0));
+                Assert.assertEquals(1, reader.openPartition(1));
+                Assert.assertTrue(reader.isPartitionFrameStateOpen(0));
+                Assert.assertTrue(reader.isPartitionFrameStateOpen(1));
+                final int kColId = reader.getMetadata().getOriginalWriterIndex(0);
+                Assert.assertNotNull(reader.getHistoricalColumn(0, kColId, ColumnType.INT));
+                Assert.assertNotNull(reader.getHistoricalColumn(1, kColId, ColumnType.INT));
+
+                isReleaseQueryMemoryFailing.set(true);
+                isHistP1MunmapFailing.set(true);
+                try {
+                    reader.close();
+                    Assert.fail("expected CairoError from historical column p1 munmap");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected historical column p1 munmap Error");
+                    Assert.assertEquals("only goPassive failure should be suppressed (no NPE)", 1, expected.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(),
+                            "injected goPassive releaseQueryMemory failure");
+                } finally {
+                    isReleaseQueryMemoryFailing.set(false);
+                    isHistP1MunmapFailing.set(false);
+                }
+                Assert.assertFalse("p0 state must be destroyed once p0 resources closed cleanly", reader.isPartitionFrameStateOpen(0));
+                Assert.assertTrue("p1 state must remain pinned while H_p1 is still mapped", reader.isPartitionFrameStateOpen(1));
+                Assert.assertEquals(1, factoryRef.get().states.size());
+                Assert.assertTrue(reader.isOpen());
+            } finally {
+                reader.close();
+            }
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertTrue("all partition frame states must be destroyed on retry", factoryRef.get().states.isEmpty());
+            Assert.assertTrue("all fds must be closed after retry: " + openFds.values(), openFds.isEmpty());
+
+            // Case 2: goPassive() -> destroyPartitionFrameStates() isolates per-partition failures so
+            // partition 1's state is still destroyed when partition 0's column close throws.
+            try (TableReader reader2 = newOffPoolReader(bindingConfiguration, "source_hist")) {
+                Assert.assertEquals(1, reader2.openPartition(0));
+                Assert.assertEquals(1, reader2.openPartition(1));
+                isP0ColumnMunmapFailing.set(true);
+                try {
+                    reader2.goPassive();
+                    Assert.fail("expected CairoException from p0 column close in goPassive()");
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected p0 column munmap failure in goPassive");
+                } finally {
+                    isP0ColumnMunmapFailing.set(false);
+                }
+                Assert.assertTrue("p0 state must stay pinned while p0 column failed to close", reader2.isPartitionFrameStateOpen(0));
+                Assert.assertFalse("p1 state must still be destroyed despite p0 throwing", reader2.isPartitionFrameStateOpen(1));
+            }
+            Assert.assertTrue("all fds must be closed after Case 2: " + openFds.values(), openFds.isEmpty());
+        });
+    }
+
     @Test
     public void testNativeSourceBinding() throws Exception {
         assertSourceBinding(false);
@@ -208,8 +378,8 @@ public class TableReaderSourceTest extends AbstractCairoTest {
 
     private static class SourceFactory implements PartitionFrameStateFactory {
         private static final String PARTITION_NAME = "1970-01-01.";
+        protected final AtomicReference<Source> selected;
         private final CairoConfiguration configuration;
-        private final AtomicReference<Source> selected;
         private final Map<Long, Captured> states = new HashMap<>();
         private final TableToken token;
 
