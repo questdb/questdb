@@ -5,6 +5,7 @@ use crate::allocator::QdbAllocator;
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::decode_progress::WantedRows;
 use crate::parquet_read::jni::{validate_jni_column_types, DecodeMode};
+use crate::parquet_read::meta::MAX_FOOTER_BYTES;
 use crate::parquet_read::row_groups::{file_source_of, FileSource, ParquetColumnIndex};
 use crate::parquet_read::{
     ColumnFilterPacked, ColumnMeta, DecodeContext, ParquetDecoder, RowGroupBuffers,
@@ -76,17 +77,16 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
         let err = fmt_err!(InvalidLayout, "footer pointer is null");
         return err.into_cairo_exception().throw(env);
     }
-    let footer_len_usize = match usize::try_from(footer_len) {
-        Ok(v) => v,
-        Err(_) => {
-            let err = fmt_err!(
-                InvalidLayout,
-                "footer size {} exceeds addressable range",
-                footer_len
-            );
-            return err.into_cairo_exception().throw(env);
-        }
-    };
+    if footer_len == 0 || footer_len > MAX_FOOTER_BYTES as u64 {
+        let err = fmt_err!(
+            InvalidLayout,
+            "invalid parquet footer size {} (must be in 1..={})",
+            footer_len,
+            MAX_FOOTER_BYTES
+        );
+        return err.into_cairo_exception().throw(env);
+    }
+    let footer_len_usize = footer_len as usize;
     let footer = unsafe { slice::from_raw_parts(footer_ptr, footer_len_usize) };
     let allocator = unsafe { &*allocator }.clone();
     match ParquetDecoder::read_from_footer(allocator, footer) {

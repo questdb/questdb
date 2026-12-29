@@ -755,19 +755,26 @@ public final class IoParquetFile implements ChunkSource {
 
         @Override
         public void close() {
-            finish();
-            synchronized (memLock) {
-                Misc.free(bufMeta);
-                Misc.free(filterStubs);
-                Misc.free(offsetCols);
-                Misc.free(plannedRanges);
-                tracker = null;
-                readMemory.setMemoryTracker(null);
-                bufMeta.setMemoryTracker(null);
-                filterStubs.setMemoryTracker(null);
-                offsetCols.setMemoryTracker(null);
-                plannedRanges.setMemoryTracker(null);
+            Throwable failure = null;
+            try {
+                finish();
+            } catch (Throwable th) {
+                failure = th;
+            } finally {
+                synchronized (memLock) {
+                    failure = Misc.freeBestEffort(failure, bufMeta);
+                    failure = Misc.freeBestEffort(failure, filterStubs);
+                    failure = Misc.freeBestEffort(failure, offsetCols);
+                    failure = Misc.freeBestEffort(failure, plannedRanges);
+                    tracker = null;
+                    readMemory.setMemoryTracker(null);
+                    bufMeta.setMemoryTracker(null);
+                    filterStubs.setMemoryTracker(null);
+                    offsetCols.setMemoryTracker(null);
+                    plannedRanges.setMemoryTracker(null);
+                }
             }
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         public void finish() {

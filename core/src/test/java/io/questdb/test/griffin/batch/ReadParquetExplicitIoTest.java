@@ -32,6 +32,7 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.read.FileTask;
+import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -46,6 +47,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
@@ -54,6 +56,7 @@ import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -74,10 +77,14 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Exhaustive tests for explicit {@code io} and {@code direct_io} read modes on {@code read_parquet()}
@@ -477,6 +484,121 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testHostileFooterExceeding128MiBCapAndOfFooterGuards() throws Exception {
+        assertMemoryLeak(() -> {
+            final String file = "synthetic_huge_footer.parquet";
+            Files.write(java.nio.file.Path.of(root, file), new byte[64]);
+
+            final AtomicLong fakeFileSize = new AtomicLong();
+            final AtomicInteger fakeFooterLen = new AtomicInteger();
+            final AtomicInteger readCalls = new AtomicInteger();
+            final Set<Long> targetFds = ConcurrentHashMap.newKeySet();
+
+            final FilesFacade hostileFf = new TestFilesFacadeImpl() {
+                private boolean isTarget(LPSZ name) {
+                    return Utf8s.endsWithAscii(name, file);
+                }
+
+                @Override
+                public boolean close(long fd) {
+                    targetFds.remove(fd);
+                    return super.close(fd);
+                }
+
+                @Override
+                public long length(long fd) {
+                    if (targetFds.contains(fd)) {
+                        return fakeFileSize.get();
+                    }
+                    return super.length(fd);
+                }
+
+                @Override
+                public long openRODirect(LPSZ name) {
+                    final long fd = super.openRODirect(name);
+                    if (fd >= 0 && isTarget(name)) {
+                        targetFds.add(fd);
+                    }
+                    return fd;
+                }
+
+                @Override
+                public long openRONoCache(LPSZ name) {
+                    final long fd = super.openRONoCache(name);
+                    if (fd >= 0 && isTarget(name)) {
+                        targetFds.add(fd);
+                    }
+                    return fd;
+                }
+
+                @Override
+                public long read(long fd, long buf, long len, long offset) {
+                    if (targetFds.contains(fd)) {
+                        readCalls.incrementAndGet();
+                        final long size = fakeFileSize.get();
+                        final long avail = Math.min(len, Math.max(0L, size - offset));
+                        if (avail >= 8 && offset + avail == size) {
+                            final long trailer = avail - 8;
+                            Unsafe.getUnsafe().putInt(buf + trailer, fakeFooterLen.get());
+                            Unsafe.getUnsafe().putInt(buf + trailer + 4, 'P' | ('A' << 8) | ('R' << 16) | ('1' << 24));
+                        }
+                        return avail;
+                    }
+                    return super.read(fd, buf, len, offset);
+                }
+            };
+
+            final long[][] cases = {
+                    // (128 MiB + 1 byte) inside a 129 MiB virtual file: passes fileSize - 12 check, hits 128 MiB cap.
+                    {(128L << 20) + (1L << 20), (128 << 20) + 1},
+                    // Unsigned 0x8000_0000 (2 GiB) inside a 3 GiB virtual file: verifies unsigned length & 128 MiB cap.
+                    {3L << 30, 0x8000_0000},
+            };
+
+            try (Path p = new Path().of(root).concat(file)) {
+                for (long[] tc : cases) {
+                    fakeFileSize.set(tc[0]);
+                    fakeFooterLen.set((int) tc[1]);
+                    for (boolean isDirect : new boolean[]{false, true}) {
+                        readCalls.set(0);
+                        try (ParquetFileDecoder dec = new ParquetFileDecoder()) {
+                            IoParquetFile.readFooterOnly(hostileFf, p.$(), isDirect, dec);
+                            Assert.fail("expected hostile footer rejection for len=" + Integer.toUnsignedLong((int) tc[1]));
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "invalid parquet footer length");
+                        }
+                        // Rejected on the initial tail read before attempting any second pread or huge malloc.
+                        Assert.assertEquals("hostile footer must fail on initial tail read", 1, readCalls.get());
+                    }
+                }
+            }
+
+            // Direct ParquetFileDecoder.ofFooter boundary guards (must hold identically under -ea and -da).
+            final long buf = Unsafe.malloc(64, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            try (ParquetFileDecoder dec = new ParquetFileDecoder()) {
+                final long[][] badArgs = {
+                        {0L, 16L, 64L},
+                        {buf, 0L, 64L},
+                        {buf, -1L, 64L},
+                        {buf, (128L << 20) + 1L, 256L << 20},
+                        {buf, 16L, 0L},
+                        {buf, 16L, -8L},
+                };
+                for (long[] args : badArgs) {
+                    try {
+                        dec.ofFooter(args[0], args[1], args[2], MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                        Assert.fail("expected CairoException for ofFooter(" + args[0] + ", " + args[1] + ", " + args[2] + ")");
+                    } catch (CairoException expected) {
+                        // expected
+                    }
+                }
+            } finally {
+                Unsafe.free(buf, 64, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
             }
         });
     }
@@ -918,10 +1040,20 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
             final AtomicInteger mmapCalls = new AtomicInteger();
             final AtomicInteger openDirectCalls = new AtomicInteger();
             final AtomicInteger openNoCacheCalls = new AtomicInteger();
+            final AtomicInteger directAlignedReadCalls = new AtomicInteger();
+            final AtomicBoolean enforceDirectAlignment = new AtomicBoolean();
+            final AtomicReference<AssertionError> alignmentFailure = new AtomicReference<>();
+            final Set<Long> directTargetFds = ConcurrentHashMap.newKeySet();
 
             final FilesFacade countingFf = new TestFilesFacadeImpl() {
                 private boolean isTarget(LPSZ name) {
                     return Utf8s.endsWithAscii(name, file);
+                }
+
+                @Override
+                public boolean close(long fd) {
+                    directTargetFds.remove(fd);
+                    return super.close(fd);
                 }
 
                 @Override
@@ -934,10 +1066,14 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
 
                 @Override
                 public long openRODirect(LPSZ name) {
+                    final long fd = super.openRODirect(name);
                     if (isTarget(name)) {
                         openDirectCalls.incrementAndGet();
+                        if (fd >= 0) {
+                            directTargetFds.add(fd);
+                        }
                     }
-                    return super.openRODirect(name);
+                    return fd;
                 }
 
                 @Override
@@ -947,12 +1083,30 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
                     }
                     return super.openRONoCache(name);
                 }
+
+                @Override
+                public long read(long fd, long buf, long len, long offset) {
+                    if (enforceDirectAlignment.get() && directTargetFds.contains(fd)) {
+                        directAlignedReadCalls.incrementAndGet();
+                        if ((buf & 4095L) != 0 || (len & 4095L) != 0 || (offset & 4095L) != 0) {
+                            alignmentFailure.compareAndSet(
+                                    null,
+                                    new AssertionError("unaligned direct_io pread [buf=0x" + Long.toHexString(buf)
+                                            + ", len=" + len + ", offset=" + offset + ']')
+                            );
+                        }
+                    }
+                    return super.read(fd, buf, len, offset);
+                }
             };
 
             for (String mode : EXPLICIT_MODES) {
                 mmapCalls.set(0);
                 openDirectCalls.set(0);
                 openNoCacheCalls.set(0);
+                directAlignedReadCalls.set(0);
+                alignmentFailure.set(null);
+                enforceDirectAlignment.set("direct_io".equals(mode));
 
                 final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
                     @Override
@@ -1033,6 +1187,10 @@ public class ReadParquetExplicitIoTest extends AbstractCairoTest {
                     Assert.assertEquals("explicit " + mode + " must never mmap parquet files", 0, mmapCalls.get());
                     if ("direct_io".equals(mode)) {
                         Assert.assertTrue("direct_io must open parquet files with openRODirect", openDirectCalls.get() > 0);
+                        Assert.assertTrue("direct_io must execute aligned pread calls", directAlignedReadCalls.get() > 0);
+                        if (alignmentFailure.get() != null) {
+                            throw alignmentFailure.get();
+                        }
                     } else {
                         Assert.assertTrue("io must open parquet files with openRONoCache", openNoCacheCalls.get() > 0);
                     }

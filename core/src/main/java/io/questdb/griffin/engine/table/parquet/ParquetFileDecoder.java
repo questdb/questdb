@@ -751,13 +751,24 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         metadata.init();
     }
 
+    private static final long MAX_FOOTER_BYTES = 128L << 20;
+
     /**
      * Parses Parquet metadata directly from Thrift-encoded footer bytes without mapping the whole file.
      */
     public void ofFooter(long footerAddr, long footerLen, long fileSize, int memoryTag) {
-        assert footerAddr != 0;
-        assert footerLen > 0;
-        assert fileSize > 0;
+        if (footerAddr == 0) {
+            throw CairoException.critical(0).put("parquet footer address is null");
+        }
+        if (footerLen <= 0 || footerLen > MAX_FOOTER_BYTES) {
+            throw CairoException.critical(0)
+                    .put("invalid parquet footer length [footerLen=").put(footerLen)
+                    .put(", max=").put(MAX_FOOTER_BYTES).put(']');
+        }
+        if (fileSize <= 0) {
+            throw CairoException.critical(0)
+                    .put("invalid parquet file size [fileSize=").put(fileSize).put(']');
+        }
         destroy();
         this.owned = true;
         this.extentsAddr = 0;
