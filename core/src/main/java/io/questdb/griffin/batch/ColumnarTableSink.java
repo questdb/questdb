@@ -25,6 +25,8 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.StringTypeDriver;
 import io.questdb.cairo.TableUtils;
@@ -53,6 +55,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8SplitString;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.concurrent.locks.Lock;
 import java.util.function.ToLongFunction;
 
 /**
@@ -347,7 +350,7 @@ public final class ColumnarTableSink {
                     batch.skip(written);
                     count += written;
                     if (count == commitTarget) {
-                        writer.ic(o3MaxLag);
+                        commitIntermediateFenced(context, writer, o3MaxLag);
                         commitTarget += commitInterval;
                         if (walWriter != null) {
                             clearSymbolRemaps(symRemaps, symLastTables, symLastGens);
@@ -365,7 +368,7 @@ public final class ColumnarTableSink {
                     copier.copy(context, record, row);
                     row.append();
                     if (++count == commitTarget) {
-                        writer.ic(o3MaxLag);
+                        commitIntermediateFenced(context, writer, o3MaxLag);
                         commitTarget += commitInterval;
                         if (walWriter != null) {
                             clearSymbolRemaps(symRemaps, symLastTables, symLastGens);
@@ -384,6 +387,25 @@ public final class ColumnarTableSink {
             reporter.onProgress(CopyDataProgressReporter.Stage.Finish, count);
         }
         return count;
+    }
+
+    private static void commitIntermediateFenced(SqlExecutionContext context, TableWriterAPI writer, long o3MaxLag) {
+        final CairoEngine engine = context.getCairoEngine();
+        if (engine == null) {
+            writer.ic(o3MaxLag);
+            return;
+        }
+        final Lock roleLock = engine.getRoleSwitchReadLock();
+        roleLock.lock();
+        try {
+            if (engine.isReadOnlyMode()) {
+                writer.rollback();
+                throw CairoException.readOnlyAccess();
+            }
+            writer.ic(o3MaxLag);
+        } finally {
+            roleLock.unlock();
+        }
     }
 
     private static int appendTableWriterRun(

@@ -1952,25 +1952,26 @@ public class CairoEngine implements Closeable, WriterSource {
         // WalPurgeJob reads as "no floor at all" (lvConsumed > -1). Fall back to the
         // base table's own applied seqTxn - the same value the tracker initialises
         // from - so the head is a real coordinate either way.
-        long baseHeadSeqTxn = tableSequencerAPI.getTxnTracker(baseTableToken).getWriterTxn();
-        if (baseHeadSeqTxn == SeqTxnTracker.UNINITIALIZED_TXN) {
+        final SeqTxnTracker baseTxnTracker = tableSequencerAPI.getTxnTracker(baseTableToken);
+        final long attachVersionBefore = baseTxnTracker.getPartitionAttachTruncateVersion();
+        long baseHeadSeqTxn = baseTxnTracker.getWriterTxn();
+        boolean hasBaseRowsAtZeroSeqTxn = false;
+        if (baseHeadSeqTxn <= 0) {
             try (TableReader baseReader = getReader(baseTableToken)) {
-                baseHeadSeqTxn = baseReader.getSeqTxn();
+                final long readerSeqTxn = baseReader.getSeqTxn();
+                baseHeadSeqTxn = baseHeadSeqTxn == SeqTxnTracker.UNINITIALIZED_TXN
+                        ? readerSeqTxn
+                        : Math.max(baseHeadSeqTxn, readerSeqTxn);
+                hasBaseRowsAtZeroSeqTxn = baseHeadSeqTxn == 0 && baseReader.size() > 0;
             }
         }
         final long subscribeFromSeqTxn = baseHeadSeqTxn + 1;
-        // The seed exists to cover the base's pre-CREATE history, and a base with no
-        // committed transaction has none: seqTxn 0 means no commit has ever landed, so the
-        // snapshot the seed would scan is empty by construction and the view can start
-        // ACTIVE. This is not an optimisation - it is what keeps the seed from reaching
-        // forward. The sweep cannot pin a reader at an exact past seqTxn, so it scans
-        // whatever the base has applied by the time its first turn runs; over an empty base
-        // that snapshot would already hold the rows of any commit that landed between CREATE
-        // and that turn, and the seed would swallow commits the incremental drain owns -
-        // bypassing the FLUSH EVERY cadence and the in-memory tier for them. Membership is
-        // unaffected either way (both paths apply the same boundary), but the drain is the
-        // path that is meant to carry post-CREATE rows.
-        final boolean hasBaseHistory = baseHeadSeqTxn > 0;
+        // The seed exists to cover the base's pre-CREATE history. A base at seqTxn 0 with no rows
+        // has none, so the view can start ACTIVE and let the incremental drain carry post-CREATE
+        // rows. A base at seqTxn 0 whose reader already holds rows (e.g. direct-to-Parquet ingest
+        // that committed partitions without minting a WAL seqTxn) must seed from that snapshot at
+        // seedTargetSeqTxn = 0 so none of those pre-existing rows are skipped.
+        final boolean hasBaseHistory = baseHeadSeqTxn > 0 || hasBaseRowsAtZeroSeqTxn;
         final byte seedState = hasBaseHistory
                 ? LiveViewState.SEED_STATE_SEEDING
                 : LiveViewState.SEED_STATE_ACTIVE;
@@ -2124,6 +2125,12 @@ public class CairoEngine implements Closeable, WriterSource {
                 liveViewRegistry.registerView(instance);
                 dependentViewGraph.addLiveView(liveViewToken, definition.getBaseTableName());
                 liveViewStateStore.registerBaseTable(definition.getBaseTableName());
+                if (!hasBaseHistory && baseTxnTracker.getPartitionAttachTruncateVersion() != attachVersionBefore) {
+                    // Dekker re-check against a concurrent direct-to-Parquet commit or partition
+                    // attach that published rows after our initial baseHeadSeqTxn check and before
+                    // dependentViewGraph.addLiveView().
+                    invalidateLiveView(instance, "direct parquet partition commit");
+                }
 
                 // _lv.s and _lv are now durable; in-memory registries are populated.
                 // Flip the registry name as the last step so concurrent readers

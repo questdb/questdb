@@ -33,6 +33,9 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
@@ -49,6 +52,7 @@ import io.questdb.cutlass.text.CopyImportRequestJob;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -59,6 +63,7 @@ import io.questdb.std.BitSet;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -67,6 +72,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -91,6 +97,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
     @After
     public void resetDirectSinkFlags() {
         ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(null);
+        TableWriter.setAfterDirectParquetCommitBeforePostDepViewCheckHookForTesting(null);
         ParquetPartitionSink.setEnabledForTesting(true);
         ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
     }
@@ -1361,6 +1368,126 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 } catch (CairoException expected) {
                     Assert.assertTrue(expected.getMessage().contains("duplicate direct parquet partition timestamp"));
                 }
+
+                // Negative partTs must be rejected at runtime (both -ea and -da).
+                final LongList negPart = new LongList();
+                negPart.add(-86_400_000_000L);
+                negPart.add(1L);
+                negPart.add(-86_400_000_000L);
+                negPart.add(-86_400_000_000L + 10);
+                negPart.add(128L);
+                try {
+                    writer.commitDirectParquetPartitions(dummyRoot, negPart, nullFlags, 0, 0, 0, "val_pq", null, null, false);
+                    Assert.fail("expected negative partTs rejection");
+                } catch (CairoException expected) {
+                    Assert.assertTrue(expected.getMessage().contains("invalid direct parquet partition metadata"));
+                }
+
+                // Negative partTs (even with non-negative minTs on PARTITION BY DAY) must be rejected.
+                final LongList negPartOnly = new LongList();
+                negPartOnly.add(-86_400_000_000L);
+                negPartOnly.add(1L);
+                negPartOnly.add(0L);
+                negPartOnly.add(10L);
+                negPartOnly.add(128L);
+                try {
+                    writer.commitDirectParquetPartitions(dummyRoot, negPartOnly, nullFlags, 0, 0, 0, "val_pq", null, null, false);
+                    Assert.fail("expected negative partTs with day floor mismatch rejection");
+                } catch (CairoException expected) {
+                    Assert.assertTrue(expected.getMessage().contains("invalid direct parquet partition metadata"));
+                }
+
+                // Unaligned partTs (not equal to partition floor) must be rejected.
+                final LongList unalignedPart = new LongList();
+                unalignedPart.add(86_400_000_000L + 1_000L);
+                unalignedPart.add(1L);
+                unalignedPart.add(86_400_000_000L + 1_000L);
+                unalignedPart.add(86_400_000_000L + 2_000L);
+                unalignedPart.add(128L);
+                try {
+                    writer.commitDirectParquetPartitions(dummyRoot, unalignedPart, nullFlags, 0, 0, 0, "val_pq", null, null, false);
+                    Assert.fail("expected unaligned partTs rejection");
+                } catch (CairoException expected) {
+                    Assert.assertTrue(expected.getMessage().contains("invalid direct parquet partition metadata"));
+                }
+
+                // maxTs >= nextPartTs (spilling out of partition period) must be rejected.
+                final LongList overflowMaxTs = new LongList();
+                overflowMaxTs.add(86_400_000_000L);
+                overflowMaxTs.add(1L);
+                overflowMaxTs.add(86_400_000_000L);
+                overflowMaxTs.add(2L * 86_400_000_000L);
+                overflowMaxTs.add(128L);
+                try {
+                    writer.commitDirectParquetPartitions(dummyRoot, overflowMaxTs, nullFlags, 0, 0, 0, "val_pq", null, null, false);
+                    Assert.fail("expected maxTs >= nextPartTs rejection");
+                } catch (CairoException expected) {
+                    Assert.assertTrue(expected.getMessage().contains("invalid direct parquet partition metadata"));
+                }
+
+                // pqFileSize <= 0 must be rejected.
+                final LongList badFileSize = new LongList();
+                badFileSize.add(86_400_000_000L);
+                badFileSize.add(1L);
+                badFileSize.add(86_400_000_000L);
+                badFileSize.add(86_400_000_000L + 10);
+                badFileSize.add(0L);
+                try {
+                    writer.commitDirectParquetPartitions(dummyRoot, badFileSize, nullFlags, 0, 0, 0, "val_pq", null, null, false);
+                    Assert.fail("expected pqFileSize <= 0 rejection");
+                } catch (CairoException expected) {
+                    Assert.assertTrue(expected.getMessage().contains("invalid direct parquet partition metadata"));
+                }
+            }
+        });
+
+        // 4. MEDIUM-2: Pre-commit rename rollback under CommitMode.ADAPTIVE must not leak durableEpochCompletionRequired.
+        final File adaptiveFiRoot = temp.newFolder("pq_adaptive_fi_" + System.nanoTime());
+        final AtomicInteger adaptiveRenameHits = new AtomicInteger(0);
+        final FilesFacade adaptiveFailRenameFf = new TestFilesFacadeImpl() {
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (Utf8s.containsAscii(from, ".pq_direct_") && adaptiveRenameHits.incrementAndGet() == 2) {
+                    return Files.FILES_RENAME_ERR_OTHER;
+                }
+                return super.rename(from, to);
+            }
+        };
+        final DefaultTestCairoConfiguration adaptiveFiCfg = new DefaultTestCairoConfiguration(adaptiveFiRoot.getAbsolutePath()) {
+            @Override
+            public int getCommitMode() {
+                return CommitMode.ADAPTIVE;
+            }
+
+            @Override
+            public FilesFacade getFilesFacade() {
+                return adaptiveFailRenameFf;
+            }
+        };
+        TestUtils.assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            try (CairoEngine adEngine = new CairoEngine(adaptiveFiCfg);
+                 SqlExecutionContextImpl adCtx = new SqlExecutionContextImpl(adEngine, 1)) {
+                adCtx.with(AllowAllSecurityContext.INSTANCE);
+                adEngine.execute(
+                        "CREATE TABLE ad_src AS (SELECT x AS id, timestamp_sequence('2024-12-01T00:00:00.000000Z', 43_200_000_000L) AS ts FROM long_sequence(6)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        adCtx
+                );
+                adEngine.execute("CREATE TABLE ad_pq (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET", adCtx);
+                final TableToken adTok = adEngine.verifyTableName("ad_pq");
+                Assert.assertFalse(adEngine.getTableSequencerAPI().getTxnTracker(adTok).isDurableEpochCompletionRequired());
+                adCtx.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    adEngine.execute("INSERT INTO ad_pq SELECT * FROM ad_src", adCtx);
+                    Assert.fail("expected ADAPTIVE rename failure");
+                } catch (CairoException expected) {
+                    Assert.assertTrue(expected.getMessage().contains("could not move staged direct parquet partition"));
+                }
+                Assert.assertEquals(2, adaptiveRenameHits.get());
+                Assert.assertFalse(
+                        "pre-commit rollback must restore durableEpochCompletionRequired to false",
+                        adEngine.getTableSequencerAPI().getTxnTracker(adTok).isDurableEpochCompletionRequired()
+                );
             }
         });
     }
@@ -1705,6 +1832,495 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             inputRoot = oldInputRoot;
             inputWorkRoot = oldInputWorkRoot;
         }
+    }
+
+    /**
+     * CRITICAL-1: Verifies {@code CREATE LIVE VIEW} over direct-to-Parquet tables at {@code seqTxn == 0}:
+     * (1) sequential Live View created after direct CTAS seeds 100% of pre-existing rows and processes
+     *     subsequent WAL inserts incrementally,
+     * (2) sequential Live View created after direct bulk {@code INSERT} seeds 100% of pre-existing rows,
+     * (3) an existing Live View forces WAL fallback (no direct bypass), and
+     * (4) a concurrent {@code CREATE LIVE VIEW} landing in the post-commit {@code postDepViews} window
+     *     is cleanly invalidated instead of silently missing direct-committed rows.
+     */
+    @Test
+    public void testLiveViewSequentialExistingAndPostCommitRace() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            execute("""
+                    CREATE TABLE lv_src AS (
+                        SELECT
+                            x AS id,
+                            ('s_' || (x % 4))::SYMBOL AS sym,
+                            timestamp_sequence('2024-08-01T00:00:00.000000Z', 3_600_000_000L) AS ts
+                        FROM long_sequence(48)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            try (LiveViewRefreshJob lvJob = new LiveViewRefreshJob(0, engine, 1)) {
+                // 1. Sequential CREATE LIVE VIEW after direct-to-Parquet CTAS (seqTxn == 0, 48 rows on disk).
+                executeWithEngine(
+                        QueryEngine.BATCH,
+                        "CREATE TABLE lv_ctas AS (SELECT * FROM lv_src) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
+                );
+                assertZeroWalTransactions("lv_ctas");
+                assertAllPartitionsParquet("lv_ctas", 2);
+
+                execute("""
+                        CREATE LIVE VIEW lv_after_ctas FLUSH EVERY 100ms START FROM BEGINNING AS
+                        SELECT ts, sym, id, sum(id) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS s
+                        FROM lv_ctas""");
+                final LiveViewInstance ctasLv = engine.getLiveViewRegistry().getViewInstance("lv_after_ctas");
+                Assert.assertNotNull(ctasLv);
+                Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, ctasLv.getStateReader().getSeedState());
+                Assert.assertEquals(0L, ctasLv.getStateReader().getSeedTargetSeqTxn());
+
+                driveLiveViewToQuiescence(lvJob, "lv_after_ctas");
+                Assert.assertFalse("lv_after_ctas must stay valid after seeding", ctasLv.isInvalid());
+                Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, ctasLv.getStateReader().getSeedState());
+
+                final String expectedCtas = dumpQuery(
+                        QueryEngine.LEGACY,
+                        "SELECT ts, sym, id, sum(id) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS s FROM lv_ctas ORDER BY ts, sym"
+                );
+                TestUtils.assertEquals(
+                        expectedCtas,
+                        dumpQuery(QueryEngine.LEGACY, "SELECT ts, sym, id, s FROM lv_after_ctas ORDER BY ts, sym")
+                );
+                assertQuery("SELECT count() FROM lv_after_ctas").noLeakCheck().noRandomAccess().expectSize().returns("count\n48\n");
+
+                // Subsequent WAL INSERT on lv_ctas must apply incrementally without duplicating seeded rows!
+                execute("INSERT INTO lv_ctas VALUES (99, 's_1', '2024-08-03T00:00:00.000000Z')");
+                drainWalQueue();
+                driveLiveViewToQuiescence(lvJob, "lv_after_ctas");
+                Assert.assertFalse("lv_after_ctas must stay valid after incremental WAL insert", ctasLv.isInvalid());
+                final String expectedCtasAfterWal = dumpQuery(
+                        QueryEngine.LEGACY,
+                        "SELECT ts, sym, id, sum(id) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS s FROM lv_ctas ORDER BY ts, sym"
+                );
+                TestUtils.assertEquals(
+                        expectedCtasAfterWal,
+                        dumpQuery(QueryEngine.LEGACY, "SELECT ts, sym, id, s FROM lv_after_ctas ORDER BY ts, sym")
+                );
+                assertQuery("SELECT count() FROM lv_after_ctas").noLeakCheck().noRandomAccess().expectSize().returns("count\n49\n");
+
+                // 2. Sequential CREATE LIVE VIEW after direct-to-Parquet bulk INSERT (seqTxn == 0, 48 rows).
+                execute("CREATE TABLE lv_ins (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO lv_ins SELECT * FROM lv_src");
+                assertZeroWalTransactions("lv_ins");
+                assertAllPartitionsParquet("lv_ins", 2);
+
+                execute("""
+                        CREATE LIVE VIEW lv_after_ins FLUSH EVERY 100ms START FROM BEGINNING AS
+                        SELECT ts, sym, id, sum(id) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS s
+                        FROM lv_ins""");
+                final LiveViewInstance insLv = engine.getLiveViewRegistry().getViewInstance("lv_after_ins");
+                Assert.assertNotNull(insLv);
+                Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, insLv.getStateReader().getSeedState());
+                driveLiveViewToQuiescence(lvJob, "lv_after_ins");
+                Assert.assertFalse(insLv.isInvalid());
+                assertQuery("SELECT count() FROM lv_after_ins").noLeakCheck().noRandomAccess().expectSize().returns("count\n48\n");
+
+                // 3. Existing Live View on base table forces WAL fallback (never bypasses WAL).
+                execute("CREATE TABLE lv_exist_base (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                execute("""
+                        CREATE LIVE VIEW lv_exist FLUSH EVERY 100ms START FROM BEGINNING AS
+                        SELECT ts, sym, id, sum(id) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS s
+                        FROM lv_exist_base""");
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO lv_exist_base SELECT * FROM lv_src");
+                drainWalQueue();
+                assertWalTableHealthy("lv_exist_base", 1, 1);
+                driveLiveViewToQuiescence(lvJob, "lv_exist");
+                final LiveViewInstance existLv = engine.getLiveViewRegistry().getViewInstance("lv_exist");
+                Assert.assertNotNull(existLv);
+                Assert.assertFalse("existing live view must stay valid via WAL fallback", existLv.isInvalid());
+                assertQuery("SELECT count() FROM lv_exist").noLeakCheck().noRandomAccess().expectSize().returns("count\n48\n");
+
+                // 4. Concurrent CREATE LIVE VIEW firing inside TableWriter's post-commit postDepViews window
+                //    must be cleanly invalidated instead of silently missing the direct-committed rows.
+                execute("CREATE TABLE lv_post_base (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                final AtomicBoolean lvRaceFired = new AtomicBoolean(false);
+                TableWriter.setAfterDirectParquetCommitBeforePostDepViewCheckHookForTesting(() -> {
+                    if (lvRaceFired.compareAndSet(false, true)) {
+                        try {
+                            execute("""
+                                    CREATE LIVE VIEW lv_post_race FLUSH EVERY 100ms START FROM BEGINNING AS
+                                    SELECT ts, sym, id, sum(id) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS s
+                                    FROM lv_post_base""");
+                        } catch (SqlException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                });
+                try {
+                    executeWithEngine(QueryEngine.BATCH, "INSERT INTO lv_post_base SELECT * FROM lv_src");
+                } finally {
+                    TableWriter.setAfterDirectParquetCommitBeforePostDepViewCheckHookForTesting(null);
+                }
+                Assert.assertTrue("post-commit live view race hook must have fired", lvRaceFired.get());
+                final LiveViewInstance postRaceLv = engine.getLiveViewRegistry().getViewInstance("lv_post_race");
+                Assert.assertNotNull(postRaceLv);
+                Assert.assertTrue("live view racing post-commit window must be invalidated", postRaceLv.isInvalid());
+                Assert.assertEquals("direct parquet partition commit", postRaceLv.getInvalidationReason().toString());
+            }
+            assertNoStagingDirsUnderDbRoot();
+        });
+    }
+
+    /**
+     * HIGH-2: Non-retainable {@link LimitedMemoryTracker} (whose {@link MemoryTracker#tryRetain()}
+     * returns {@code false}) must NEVER be dropped to {@code null}:
+     * (1) CTAS enforces its tight byte ceiling directly (throwing OOM with zero leaks), and
+     * (2) bulk {@code INSERT} declines async direct staging and routes through WAL cleanly.
+     */
+    @Test
+    public void testNonRetainableMemoryTrackerLimitEnforced() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            execute("""
+                    CREATE TABLE nrt_src AS (
+                        SELECT
+                            x AS id,
+                            'payload_' || lpad(x::VARCHAR, 240, 'x') AS vc,
+                            timestamp_sequence('2024-03-01T00:00:00.000000Z', 1_000_000L) AS ts
+                        FROM long_sequence(12_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            // 1. Tight non-retainable LimitedMemoryTracker on CTAS must enforce the limit (not bypass it!).
+            try (LimitedMemoryTracker tightTracker = new LimitedMemoryTracker(64 * 1024L);
+                 SqlExecutionContextImpl tightCtx = new SqlExecutionContextImpl(engine, 1) {
+                     @Override
+                     public MemoryTracker getMemoryTracker() {
+                         return tightTracker;
+                     }
+                 }) {
+                Assert.assertFalse("LimitedMemoryTracker must be non-retainable", tightTracker.tryRetain());
+                tightCtx.with(AllowAllSecurityContext.INSTANCE);
+                tightCtx.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    engine.execute(
+                            "CREATE TABLE nrt_ctas AS (SELECT * FROM nrt_src) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET",
+                            tightCtx
+                    );
+                    Assert.fail("expected non-retainable LimitedMemoryTracker OOM on CTAS");
+                } catch (CairoException expected) {
+                    Assert.assertTrue("expected memory limit error: " + expected.getMessage(),
+                            expected.isOutOfMemory() || expected.getMessage().toLowerCase().contains("memory"));
+                }
+                Assert.assertNull("failed CTAS table must be cleaned up", engine.getTableTokenIfExists("nrt_ctas"));
+            }
+            assertNoStagingDirsUnderDbRoot();
+
+            // 2. Non-retainable LimitedMemoryTracker on bulk INSERT must decline async direct staging
+            //    and commit cleanly via WAL (never bypassing tracker!).
+            execute("CREATE TABLE nrt_ins (id LONG, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            try (LimitedMemoryTracker genTracker = new LimitedMemoryTracker(64 * 1024 * 1024L);
+                 SqlExecutionContextImpl insCtx = new SqlExecutionContextImpl(engine, 1) {
+                     @Override
+                     public MemoryTracker getMemoryTracker() {
+                         return genTracker;
+                     }
+                 }) {
+                Assert.assertFalse(genTracker.tryRetain());
+                insCtx.with(AllowAllSecurityContext.INSTANCE);
+                insCtx.setQueryEngine(QueryEngine.BATCH);
+                engine.execute("INSERT INTO nrt_ins SELECT * FROM nrt_src", insCtx);
+            }
+            drainWalQueue();
+            assertWalTableHealthy("nrt_ins", 1, 1);
+            assertQuery("SELECT count() FROM nrt_ins").noLeakCheck().noRandomAccess().expectSize().returns("count\n12000\n");
+            assertNoStagingDirsUnderDbRoot();
+        });
+    }
+
+    /**
+     * HIGH-1 & HIGH-4:
+     * (1) Tripping the circuit breaker INSIDE {@code drainToWriter()} during CTAS fallback
+     *     ({@code drainAndFinishCreateTableFallback}) must close {@code StagedDirectInsert} in
+     *     {@code finally} with zero native memory leaks and clean tracker release.
+     * (2) Flipping HA read-only mode before CTAS direct publish or before an {@code INSERT BATCH}
+     *     fallback intermediate commit ({@code ic()}) must throw {@link CairoException#readOnlyAccess()}
+     *     with zero rows published.
+     */
+    @Test
+    public void testCtasFallbackDrainExceptionZeroLeaksAndHaReadOnlyFence() throws Exception {
+        // 1. HIGH-1: Trip cancellation inside drainToWriter during CTAS fallback under assertMemoryLeak().
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE fb_leak_src AS (
+                        SELECT
+                            x AS id,
+                            'val_' || x AS vc,
+                            timestamp_sequence('2024-06-01T00:00:00.000000Z', 3_600_000_000L) AS ts
+                        FROM long_sequence(48)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            final AtomicBoolean tripDuringDrain = new AtomicBoolean(false);
+            final AtomicBoolean hookFired = new AtomicBoolean(false);
+            final SqlExecutionCircuitBreakerConfiguration cbConfig = new DefaultSqlExecutionCircuitBreakerConfiguration();
+            final NetworkSqlExecutionCircuitBreaker drainCancelBreaker = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig) {
+                @Override
+                public boolean isThreadSafe() {
+                    return true;
+                }
+
+                @Override
+                public void statefulThrowExceptionIfTripped() {
+                    if (tripDuringDrain.get()) {
+                        throw CairoException.queryCancelled();
+                    }
+                    super.statefulThrowExceptionIfTripped();
+                }
+
+                @Override
+                protected boolean testConnection(long fd) {
+                    return false;
+                }
+            };
+
+            // Hold no writer during staging; inside afterStageBeforePublishHook, inject a concurrent WAL
+            // commit so publishStagedPartitions() returns -1 and enters drainAndFinishCreateTableFallback,
+            // AND arm tripDuringDrain so drainToWriter() throws immediately on row 0!
+            ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(() -> {
+                if (hookFired.compareAndSet(false, true)) {
+                    try {
+                        execute("INSERT INTO fb_leak_ctas VALUES (999, 'race', '2024-06-05T00:00:00.000000Z')");
+                    } catch (SqlException e) {
+                        throw new RuntimeException(e);
+                    }
+                    tripDuringDrain.set(true);
+                }
+            });
+
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1) {
+                @Override
+                public @org.jetbrains.annotations.NotNull io.questdb.cairo.sql.SqlExecutionCircuitBreaker getCircuitBreaker() {
+                    return drainCancelBreaker;
+                }
+            }) {
+                ctx.with(AllowAllSecurityContext.INSTANCE, null, null, 1, drainCancelBreaker);
+                ctx.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    engine.execute(
+                            "CREATE TABLE fb_leak_ctas AS (SELECT * FROM fb_leak_src) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET",
+                            ctx
+                    );
+                    Assert.fail("expected cancellation inside CTAS fallback drainToWriter");
+                } catch (CairoException expected) {
+                    Assert.assertTrue("expected cancellation: " + expected.getMessage(),
+                            expected.isCancellation() || expected.isInterruption());
+                }
+            } finally {
+                ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(null);
+                drainCancelBreaker.close();
+            }
+            Assert.assertTrue("afterStageBeforePublishHook must have fired", hookFired.get());
+            Assert.assertNull("failed CTAS table must be dropped", engine.getTableTokenIfExists("fb_leak_ctas"));
+            assertNoStagingDirsUnderDbRoot();
+        });
+
+        // 2. HIGH-4: HA read-only demote before CTAS direct publish and before INSERT BATCH fallback ic()
+        //    must refuse with CairoException.readOnlyAccess() and publish 0 rows.
+        final File roRoot = temp.newFolder("pq_ha_ro_" + System.nanoTime());
+        final DefaultTestCairoConfiguration roCfg = new DefaultTestCairoConfiguration(roRoot.getAbsolutePath());
+        final AtomicBoolean isReadOnly = new AtomicBoolean(false);
+        final AtomicInteger readOnlyArmAfterChecks = new AtomicInteger(-1);
+        final AtomicBoolean icReadOnlyTriggered = new AtomicBoolean(false);
+        TestUtils.assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            try (CairoEngine roEngine = new CairoEngine(roCfg) {
+                @Override
+                public boolean isReadOnlyMode() {
+                    if (isReadOnly.get()) {
+                        return true;
+                    }
+                    final int rem = readOnlyArmAfterChecks.get();
+                    if (rem >= 0) {
+                        if (readOnlyArmAfterChecks.decrementAndGet() < 0) {
+                            icReadOnlyTriggered.set(true);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            };
+                 SqlExecutionContextImpl roCtx = new SqlExecutionContextImpl(roEngine, 1)) {
+                roCtx.with(AllowAllSecurityContext.INSTANCE);
+                roEngine.execute(
+                        "CREATE TABLE ro_src AS (SELECT x AS id, timestamp_sequence('2024-07-01T00:00:00.000000Z', 3_600_000_000L) AS ts FROM long_sequence(48)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        roCtx
+                );
+
+                // 2a. Flip read-only right after staging (before CTAS direct publish).
+                ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(() -> isReadOnly.set(true));
+                roCtx.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    roEngine.execute(
+                            "CREATE TABLE ro_ctas AS (SELECT * FROM ro_src) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET",
+                            roCtx
+                    );
+                    Assert.fail("expected read-only refusal on CTAS direct publish");
+                } catch (CairoException expected) {
+                    Assert.assertTrue("expected read-only error: " + expected.getMessage(),
+                            expected.getMessage().toLowerCase().contains("read-only")
+                                    || expected.getMessage().toLowerCase().contains("readonly")
+                                    || expected.getMessage().toLowerCase().contains("read only"));
+                } finally {
+                    ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(null);
+                    isReadOnly.set(false);
+                }
+
+                // 2b. Flip read-only specifically on the intermediate ic() call INSIDE drainToWriter() during
+                //     INSERT BATCH fallback: let commit()'s pre-publish and pre-drain checks pass so
+                //     publishStagedPartitions() returns -1 and drainToWriter() enters commitIntermediateFenced!
+                roEngine.execute("CREATE TABLE ro_batch (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET", roCtx);
+                roCtx.setQueryEngine(QueryEngine.BATCH);
+                final AtomicBoolean flipBeforeIc = new AtomicBoolean(false);
+                ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(() -> {
+                    if (flipBeforeIc.compareAndSet(false, true)) {
+                        try {
+                            roEngine.execute("INSERT INTO ro_batch VALUES (0, '2024-07-05T00:00:00.000000Z')", roCtx);
+                        } catch (SqlException e) {
+                            throw new RuntimeException(e);
+                        }
+                        // Allow the 2 checks in InsertSelectMethodImpl.commit() (pre-publish & pre-drain),
+                        // then flip read-only on check #3 inside StagedDirectInsert.drainToWriter() -> ic()!
+                        readOnlyArmAfterChecks.set(2);
+                    }
+                });
+                try {
+                    roEngine.execute("INSERT BATCH 10 INTO ro_batch SELECT * FROM ro_src", roCtx);
+                    Assert.fail("expected read-only refusal on INSERT BATCH fallback ic()");
+                } catch (CairoException expected) {
+                    Assert.assertTrue("expected read-only error: " + expected.getMessage(),
+                            expected.getMessage().toLowerCase().contains("read-only")
+                                    || expected.getMessage().toLowerCase().contains("readonly")
+                                    || expected.getMessage().toLowerCase().contains("read only"));
+                } finally {
+                    ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(null);
+                    readOnlyArmAfterChecks.set(-1);
+                    isReadOnly.set(false);
+                }
+                Assert.assertTrue("read-only fence inside drainToWriter ic() must have fired", icReadOnlyTriggered.get());
+            }
+        });
+    }
+
+    /**
+     * HIGH-3 & MEDIUM-1:
+     * (1) A {@link WalWriter} holding pre-existing uncommitted rows ({@code getUncommittedRowCount() != 0})
+     *     causes {@link ParquetPartitionSink#tryStageInsertAsSelect} to decline cleanly ({@code -1}).
+     * (2) A concurrent {@code CREATE MATERIALIZED VIEW} firing inside {@link TableWriter}'s actual
+     *     post-commit {@code postDepViews} window queues a refresh range instead of invalidating the MV,
+     *     so the MV stays {@code valid} and materializes 100% of rows!
+     */
+    @Test
+    public void testUncommittedWalWriterDeclinesAndPostCommitMatViewRefreshRange() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            execute("""
+                    CREATE TABLE mv_post_src AS (
+                        SELECT
+                            x AS id,
+                            ('s_' || (x % 4))::SYMBOL AS sym,
+                            timestamp_sequence('2024-08-01T00:00:00.000000Z', 3_600_000_000L) AS ts
+                        FROM long_sequence(48)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            // 1. MEDIUM-1: WalWriter with prior uncommitted rows must decline tryStageInsertAsSelect (-1).
+            execute("CREATE TABLE uncom_pq (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            final TableToken uncomTok = engine.verifyTableName("uncom_pq");
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (TableWriterAPI walWriter = engine.getTableWriterAPI(uncomTok, "uncommitted test");
+                 RecordCursorFactory srcFactory = select("SELECT * FROM mv_post_src");
+                 RecordCursor srcCursor = srcFactory.getCursor(sqlExecutionContext)) {
+                final TableWriter.Row r = walWriter.newRow(MicrosTimestampDriver.floor("2024-08-05T00:00:00.000000Z"));
+                r.putLong(0, 777L);
+                r.putSym(1, "pre_row");
+                r.append();
+                Assert.assertEquals(1L, walWriter.getUncommittedRowCount());
+
+                final ObjList<ParquetPartitionSink.StagedDirectInsert> outStaged = new ObjList<>(1);
+                final RecordToRowCopier noopCopier = (ctx, src, dst) -> {
+                };
+                final long res = ParquetPartitionSink.tryStageInsertAsSelect(
+                        engine,
+                        sqlExecutionContext,
+                        uncomTok,
+                        walWriter,
+                        srcFactory.getMetadata(),
+                        null,
+                        srcCursor,
+                        noopCopier,
+                        2,
+                        -1L,
+                        -1L,
+                        outStaged
+                );
+                Assert.assertEquals("WalWriter with uncommitted rows must decline direct staging", -1L, res);
+                Assert.assertEquals(0, outStaged.size());
+                walWriter.commit();
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+            drainWalQueue();
+            assertQuery("SELECT id, sym FROM uncom_pq").noLeakCheck().expectSize().returns("id\tsym\n777\tpre_row\n");
+
+            // 2. HIGH-3: Exercise TableWriter's actual post-commit postDepViews window for CREATE MATERIALIZED VIEW.
+            //    MV must stay VALID (never marked invalid!) and materialize 100% of the 48 rows!
+            execute("CREATE TABLE mv_post_base (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            final AtomicBoolean mvPostFired = new AtomicBoolean(false);
+            TableWriter.setAfterDirectParquetCommitBeforePostDepViewCheckHookForTesting(() -> {
+                if (mvPostFired.compareAndSet(false, true)) {
+                    try {
+                        execute("CREATE MATERIALIZED VIEW mv_post_race AS (SELECT ts, count() AS cnt FROM mv_post_base SAMPLE BY 1d) PARTITION BY DAY");
+                    } catch (SqlException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            });
+            try {
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO mv_post_base SELECT * FROM mv_post_src");
+            } finally {
+                TableWriter.setAfterDirectParquetCommitBeforePostDepViewCheckHookForTesting(null);
+            }
+            Assert.assertTrue("post-commit MV race hook must have fired", mvPostFired.get());
+            assertZeroWalTransactions("mv_post_base");
+            assertAllPartitionsParquet("mv_post_base", 2);
+
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            drainMatViewQueue(engine);
+            drainWalQueue();
+
+            assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = 'mv_post_race'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("view_status\tinvalidation_reason\nvalid\t\n");
+            assertQuery("SELECT sum(cnt) FROM mv_post_race")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("sum\n48\n");
+            assertNoStagingDirsUnderDbRoot();
+        });
+    }
+
+    private void driveLiveViewToQuiescence(LiveViewRefreshJob job, String viewName) {
+        for (int pass = 0; pass < 256; pass++) {
+            setCurrentMicros(currentMicros + 250_000L);
+            drainWalQueue();
+            boolean progressed = false;
+            for (int j = 0; j < 64 && job.run(); j++) {
+                progressed = true;
+            }
+            drainWalQueue();
+            final LiveViewInstance inst = engine.getLiveViewRegistry().getViewInstance(viewName);
+            if (!progressed && (inst == null || inst.getStateReader().getSeedState() != LiveViewState.SEED_STATE_SEEDING)) {
+                return;
+            }
+        }
+        Assert.fail("live view '" + viewName + "' did not converge within 256 passes");
     }
 
     private void assertAllPartitionsParquet(String tableName, int expectedPartitionCount) throws SqlException {

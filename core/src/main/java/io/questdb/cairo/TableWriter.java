@@ -43,6 +43,7 @@ import io.questdb.cairo.idx.PostingIndexChainWriter;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.idx.PostingSealPurgeSink;
+import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.security.AllowAllSecurityContext;
@@ -305,6 +306,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private static final double WAL_BLOCK_COPY_RATIO_MERGE = 0.15;
     private static final double WAL_BLOCK_COPY_RATIO_REWRITE = 1.0;
     private static final AtomicLong WRITER_ID_GENERATOR = new AtomicLong();
+    private static volatile @Nullable Runnable afterDirectParquetCommitBeforePostDepViewCheckHook;
     final ObjList<MemoryMA> columns;
     private final FragileCode RECOVER_FROM_COLUMN_OPEN_FAILURE = this::recoverOpenColumnFailure;
     private final FragileCode RECOVER_FROM_META_RENAME_FAILURE = this::recoverFromMetaRenameFailure;
@@ -2507,6 +2509,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         checkDebugInvariants("walCommit");
     }
 
+    @TestOnly
+    public static void setAfterDirectParquetCommitBeforePostDepViewCheckHookForTesting(@Nullable Runnable hook) {
+        afterDirectParquetCommitBeforePostDepViewCheckHook = hook;
+    }
+
     /**
      * Checks whether this writer satisfies every precondition for bypassing WAL and committing
      * newly built Parquet partitions directly.
@@ -2600,23 +2607,40 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         final int partCount = partitionMeta.size() / 5;
         final LongHashSet seenPartTs = new LongHashSet(partCount);
+        long changedMinTs = Long.MAX_VALUE;
+        long changedMaxTs = Long.MIN_VALUE;
         for (int i = 0; i < partCount; i++) {
             final int base = i * 5;
             final long partTs = partitionMeta.getQuick(base);
             final long rowCount = partitionMeta.getQuick(base + 1);
             final long minTs = partitionMeta.getQuick(base + 2);
             final long maxTs = partitionMeta.getQuick(base + 3);
-            if (rowCount <= 0 || partTs > minTs || minTs > maxTs) {
+            final long pqFileSize = partitionMeta.getQuick(base + 4);
+            if (minTs < 0
+                    || rowCount <= 0
+                    || pqFileSize <= 0
+                    || partTs != txWriter.getPartitionFloor(minTs)
+                    || partTs != txWriter.getPartitionFloor(partTs)
+                    || partTs > minTs
+                    || minTs > maxTs
+                    || maxTs >= txWriter.getNextPartitionTimestamp(partTs)) {
                 throw CairoException.nonCritical()
                         .put("invalid direct parquet partition metadata [index=").put(i)
                         .put(", partTs=").put(partTs)
                         .put(", rowCount=").put(rowCount)
                         .put(", minTs=").put(minTs)
-                        .put(", maxTs=").put(maxTs).put(']');
+                        .put(", maxTs=").put(maxTs)
+                        .put(", pqFileSize=").put(pqFileSize).put(']');
             }
             if (!seenPartTs.add(partTs)) {
                 throw CairoException.nonCritical()
                         .put("duplicate direct parquet partition timestamp [partTs=").put(partTs).put(']');
+            }
+            if (minTs < changedMinTs) {
+                changedMinTs = minTs;
+            }
+            if (maxTs > changedMaxTs) {
+                changedMaxTs = maxTs;
             }
         }
 
@@ -2672,12 +2696,47 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             metadataRW.setHasParquetPartitions(tableToken, true);
         }
 
-        // Close the microsecond race window where a new materialized view registered after our
-        // pre-commit check: invalidate any dependent view so it does not freeze at the old seqTxn.
-        final ObjList<TableToken> postDepViews = new ObjList<>(0);
-        engine.getDependentViewGraph().getDependentViews(tableToken, postDepViews);
-        if (postDepViews.size() > 0) {
-            engine.getMatViewStateStore().enqueueInvalidateDependentViews(tableToken, "direct parquet partition commit");
+        // Close the microsecond race window where a dependent view registered between our
+        // pre-commit check and _txn publish: queue a refresh range for materialized views (so
+        // they stay VALID and pick up the committed rows) and invalidate live views.
+        final Runnable postCommitHook = afterDirectParquetCommitBeforePostDepViewCheckHook;
+        if (postCommitHook != null) {
+            postCommitHook.run();
+        }
+        try {
+            final ObjList<TableToken> postDepViews = new ObjList<>(0);
+            engine.getDependentViewGraph().getDependentViews(tableToken, postDepViews);
+            if (postDepViews.size() > 0) {
+                final long committedSeqTxn = txWriter.getSeqTxn();
+                for (int i = 0, n = postDepViews.size(); i < n; i++) {
+                    final TableToken viewToken = postDepViews.getQuick(i);
+                    try {
+                        if (viewToken.isMatView()) {
+                            engine.getMatViewStateStore().enqueueAddRefreshRange(
+                                    viewToken,
+                                    tableToken,
+                                    changedMinTs,
+                                    changedMaxTs,
+                                    committedSeqTxn
+                            );
+                        } else if (viewToken.isLiveView()) {
+                            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(viewToken.getTableName());
+                            if (instance != null) {
+                                engine.invalidateLiveView(instance, "direct parquet partition commit");
+                            }
+                        }
+                    } catch (Throwable th) {
+                        LOG.error().$("could not notify dependent view after direct parquet commit [view=").$(viewToken)
+                                .$(", baseTable=").$(tableToken)
+                                .$(", error=").$(th)
+                                .I$();
+                    }
+                }
+            }
+        } catch (Throwable th) {
+            LOG.error().$("could not resolve dependent views after direct parquet commit [baseTable=").$(tableToken)
+                    .$(", error=").$(th)
+                    .I$();
         }
 
         final boolean isAppendPartitionAttached = sizeBefore == 0
@@ -2734,8 +2793,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
         }
 
-        if (enrolledAdaptive && defersPartitionMoves()) {
-            engine.getTableSequencerAPI().getTxnTracker(tableToken).setDurableEpochCompletionRequired(true);
+        final SeqTxnTracker adaptiveTracker = (enrolledAdaptive && defersPartitionMoves())
+                ? engine.getTableSequencerAPI().getTxnTracker(tableToken)
+                : null;
+        final boolean wasCompletionRequired = adaptiveTracker != null && adaptiveTracker.isDurableEpochCompletionRequired();
+        if (adaptiveTracker != null) {
+            adaptiveTracker.setDurableEpochCompletionRequired(true);
         }
 
         final long partitionNameTxn = getTxn();
@@ -2878,6 +2941,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 columnVersionWriter.readUnsafe();
                 rollbackColumnVersionToTxn();
                 rollbackSymbolTables(true);
+                if (adaptiveTracker != null && !wasCompletionRequired) {
+                    adaptiveTracker.setDurableEpochCompletionRequired(false);
+                }
             }
             if (engine.isDataSyncFailureFatal(e)) {
                 distressed = true;
