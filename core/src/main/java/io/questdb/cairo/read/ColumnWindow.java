@@ -244,12 +244,15 @@ public final class ColumnWindow extends FileWindow {
     }
 
     /**
-     * Whether the window read the column, whose buffers then hold its values unless it is absent.
+     * Whether the window read only the aux (.i) file of the VARCHAR column, leaving its .d data buffer empty.
      */
     public boolean isAuxOnly(int columnIndex) {
         return columns.getQuick(columnIndex).isAuxOnly;
     }
 
+    /**
+     * Whether the window read the column, whose buffers then hold its values unless it is absent.
+     */
     public boolean isRead(int columnIndex) {
         return columns.getQuick(columnIndex).isRead;
     }
